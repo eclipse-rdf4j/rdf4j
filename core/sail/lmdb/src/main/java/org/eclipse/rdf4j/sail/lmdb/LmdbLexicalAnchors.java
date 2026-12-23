@@ -100,6 +100,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void recordLayout(Layout layout) {
+		for (var run = runs; run != null; run = run.next) {
+			for (var block = run.first; block != null; block = block.next) {
+				checkBuild();
+				layout.groups += block.bases.length;
+				layout.events += block.offsets.length / 3;
+				layout.arrayBytes += block.offsets.length + 4L * block.ends.length + 8L * block.bases.length;
+			}
+		}
 		layout.groups += groups.size();
 		for (var head : groups.values()) {
 			for (var part = head; part != null; part = part.next) {
@@ -123,7 +131,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	boolean empty() {
-		return !missing && frequencies == null && coverage == ALL && groups.isEmpty();
+		return !missing && frequencies == null && coverage == ALL && runs == null && groups.isEmpty();
 	}
 
 	LmdbLexicalAnchors retain() {
@@ -442,10 +450,177 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	// Each run is sorted by signed group base. A folded copy shares the immutable arrays.
+	// Ordinary writers may subsequently add IDs at any position in the original domain.
+	private Run runs;
+	private static final int GROUPS = 1 << (24 - SHIFT);
+	private static final int MAX_EVENTS = 1 << 24;
+
+	private static final class Run {
+		final Run next;
+		final Charge charge;
+		Block first;
+
+		Run(Run next, Charge charge) {
+			this.next = next;
+			this.charge = charge;
+		}
+	}
+
+	private record Block(Block next, LmdbAdjacencySharedCharge charge, long[] bases, int[] ends, byte[] offsets) {
+		int read(int index) {
+			int i = 3 * index;
+			return ((offsets[i] & 255) << 16) | ((offsets[i + 1] & 255) << 8) | (offsets[i + 2] & 255);
+		}
+	}
+
+	// Terminal worker union only. Keep the original representation for small populations,
+	// native slabs and every group that cannot pay for its own directory.
+	void finishPublication() {
+		if (frequencies == null || allocationRefused || nativePostings || groups.isEmpty()
+				|| !Boolean.getBoolean("rdf4j.lmdb.adjacency.featureFirstPostings")) {
+			return;
+		}
+		if (owners.get() != 1 || runs != null) {
+			throw new IllegalStateException("Expected exclusive lexical workers");
+		}
+		try (var workspace = LmdbTrigramIndex.reserve(account, 512L + GROUPS * 16L)) {
+			if (workspace == null) {
+				return;
+			}
+			var heads = new Segment[GROUPS];
+			var bases = new Long[GROUPS];
+			var cursor = groups.lastEntry();
+			while (cursor != null) {
+				long oldBytes = 0;
+				int count = 0;
+				int n = 0;
+				while (cursor != null && n < GROUPS) {
+					long events = 0;
+					long size = 0;
+					for (var part = cursor.getValue(); part != null; part = part.next) {
+						checkBuild();
+						// A worker can switch to heap after a native refusal. Slab charges
+						// belong to the first slot and cannot be retired one group at a time.
+						if (part.slab != null || part.payload != part.charge || !part.sealed) {
+							return;
+						}
+						events += part.size;
+						size += part.charge.bytes();
+					}
+					if (events > MAX_EVENTS - count) {
+						if (n == 0) {
+							cursor = groups.lowerEntry(cursor.getKey());
+						}
+						break;
+					}
+					count += (int) events;
+					oldBytes += size;
+					bases[n] = cursor.getKey();
+					heads[n++] = cursor.getValue();
+					cursor = groups.lowerEntry(cursor.getKey());
+				}
+				long directory = 512L + BUCKETS * 4L + n * 8L;
+				if (oldBytes <= directory + 3L * count + 128) {
+					continue;
+				}
+				try (var memory = LmdbTrigramIndex.reserve(account, directory + 11L * count + 256)) {
+					if (memory == null) {
+						return;
+					}
+					if (runs == null) {
+						runs = new Run(null, memory.split(128));
+						bytes += runs.charge.bytes();
+					}
+					runs.first = transpose(runs.first, bases, heads, n, count, directory, memory);
+					bytes += runs.first.charge.bytes() - oldBytes;
+					for (int i = 0; i < n; i++) {
+						release(groups.remove(bases[i]));
+						heads[i] = null;
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkBuild() {
+		if (Thread.currentThread().isInterrupted()) {
+			throw new CancellationException("lexical publication interrupted");
+		}
+	}
+
+	private static Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count,
+			long directory, Charge memory) {
+		long[] sorted = new long[n];
+		int[] ends = new int[BUCKETS + 1];
+		int[] values = new int[count];
+		for (int pass = 0; pass < 2; pass++) {
+			for (int group = 0; group < n; group++) {
+				sorted[group] = bases[n - 1 - group];
+				for (var part = heads[n - 1 - group]; part != null; part = part.next) {
+					checkBuild();
+					int prefix = 0;
+					for (int i = 0; i < part.size; i++) {
+						int entry;
+						if (part.ids == null) {
+							while (i >= part.end(prefix)) {
+								prefix++;
+							}
+							entry = ((prefix ^ 128) << 24) | part.suffix(i);
+						} else {
+							entry = part.ids[i];
+						}
+						int bucket = entry >>> SHIFT;
+						if (pass == 0) {
+							ends[bucket + 1]++;
+						} else {
+							values[ends[bucket]++] = (group << SHIFT) | (entry & MASK);
+						}
+					}
+				}
+			}
+			if (pass == 0) {
+				for (int i = 1; i < ends.length; i++) {
+					ends[i] += ends[i - 1];
+				}
+			}
+		}
+		int used = 0;
+		int from = 0;
+		for (int i = 0; i < BUCKETS; i++) {
+			int end = ends[i];
+			if (end > from) {
+				checkBuild();
+				Arrays.sort(values, from, end);
+				int previous = -1;
+				while (from < end) {
+					int value = values[from++];
+					if (value != previous) {
+						values[used++] = value;
+						previous = value;
+					}
+				}
+			}
+			ends[i] = used;
+		}
+		byte[] packed = new byte[3 * used];
+		for (int i = 0; i < used; i++) {
+			if ((i & 16383) == 0) {
+				checkBuild();
+			}
+			int value = values[i];
+			packed[3 * i] = (byte) (value >>> 16);
+			packed[3 * i + 1] = (byte) (value >>> 8);
+			packed[3 * i + 2] = (byte) value;
+		}
+		return new Block(next, new LmdbAdjacencySharedCharge(memory, directory + packed.length), sorted, ends, packed);
+	}
+
 	// Only unpublished, exclusive workers can splice chains. Each segment retains
 	// its original reservation, including slack for the map entry and partial head.
 	void absorbWorker(LmdbLexicalAnchors part) {
-		if (part == this || owners.get() != 1 || part.owners.get() != 1 || account != part.account) {
+		if (runs != null || part.runs != null || part == this || owners.get() != 1 || part.owners.get() != 1
+				|| account != part.account) {
 			throw new IllegalStateException("Cannot consume shared lexical segments");
 		}
 		restrict(part.coverage);
@@ -483,6 +658,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (part.missing || !mergeCoverage(part, false)) {
 			discard();
 			return;
+		}
+		for (var run = part.runs; run != null; run = run.next) {
+			var reservation = LmdbTrigramIndex.reserve(account, 128);
+			if (reservation == null) {
+				discard();
+				return;
+			}
+			runs = new Run(runs, reservation);
+			bytes += reservation.bytes();
+			for (var block = run.first; block != null; block = block.next) {
+				block.charge.retain();
+				bytes += block.charge.bytes();
+			}
+			runs.first = run.first;
 		}
 		for (var entry : part.groups.entrySet()) {
 			Long base = entry.getKey();
@@ -588,15 +777,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private void clear() {
 		writerSlab = null;
-		for (var head : groups.values()) {
-			for (var part = head; part != null; part = part.next) {
-				if (part.charge != part.payload) {
-					part.charge.close();
-				}
-				if (part.payload.releaseLast() && part.slab != null) {
-					part.slab.release();
-				}
+		while (runs != null) {
+			for (var block = runs.first; block != null; block = block.next) {
+				block.charge.close();
 			}
+			runs.charge.close();
+			runs = runs.next;
+		}
+		for (var head : groups.values()) {
+			release(head);
 		}
 		groups.clear();
 		if (tracking != null) {
@@ -606,6 +795,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 		bytes = 0;
 		packedSavings = 0;
+	}
+
+	private static void release(Segment head) {
+		for (var part = head; part != null; part = part.next) {
+			if (part.charge != part.payload) {
+				part.charge.close();
+			}
+			if (part.payload.releaseLast() && part.slab != null) {
+				part.slab.release();
+			}
+		}
 	}
 
 	private static final class Slab {
@@ -764,8 +964,81 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	// One forward cursor per selected feature and immutable run. Only the first feature
+	// drives group selection. Later features seek directly to that group or a later one.
+	private static final class Probe {
+		final Probe next;
+		final int bucket;
+		Block block;
+		int at;
+		int limit;
+		boolean initialized;
+
+		Probe(Probe next, int key, Block block) {
+			this.next = next;
+			this.bucket = key >>> SHIFT;
+			this.block = block;
+		}
+
+		long base() {
+			return block.bases[block.read(at) >>> SHIFT];
+		}
+
+		boolean seek(long target, Runnable checkpoint) {
+			while (block != null) {
+				if (!initialized) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return false;
+					}
+					at = bucket == 0 ? 0 : block.ends[bucket - 1];
+					limit = block.ends[bucket];
+					initialized = true;
+				}
+				if (at < limit && base() < target) {
+					int hi = limit;
+					while (at < hi) {
+						int mid = (at + hi) >>> 1;
+						if (block.bases[block.read(mid) >>> SHIFT] < target) {
+							at = mid + 1;
+						} else {
+							hi = mid;
+						}
+					}
+				}
+				if (at < limit) {
+					break;
+				}
+				block = block.next;
+				initialized = false;
+			}
+			return true;
+		}
+
+		boolean collect(long target, long[] bits, Runnable checkpoint) {
+			if (!seek(target, checkpoint)) {
+				return false;
+			}
+			while (block != null && at < limit && base() == target) {
+				if ((at & (CAPACITY - 1)) == 0) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return false;
+					}
+				}
+				int offset = block.read(at++) & MASK;
+				bits[offset >>> 6] |= 1L << offset;
+			}
+			return true;
+		}
+	}
+
 	private final class Matches implements ToIntFunction<long[]> {
 		private final Iterator<Map.Entry<Long, Segment>> groups;
+		private final Probe[] probes;
+		private Map.Entry<Long, Segment> pending;
 		private final int[] keys;
 		private final long[] other;
 		private final Runnable checkpoint;
@@ -775,6 +1048,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint) {
 			this.groups = groups;
+			probes = runs == null ? null : new Probe[keys.length];
+			for (var run = runs; run != null; run = run.next) {
+				for (int i = 0; i < keys.length; i++) {
+					probes[i] = new Probe(probes[i], keys[i], run.first);
+				}
+			}
 			this.keys = keys;
 			other = keys.length > 1 ? new long[bits.length] : null;
 			this.checkpoint = checkpoint;
@@ -796,15 +1075,37 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			int used = 0;
 			while (used < ids.length) {
 				if (word == bits.length) {
-					if (!groups.hasNext()) {
+					if (pending == null && groups.hasNext()) {
+						pending = groups.next();
+					}
+					// OFFSET bits are always clear, so Long.MAX_VALUE cannot be a group.
+					base = pending == null ? Long.MAX_VALUE : pending.getKey();
+					for (var probe = probes == null ? null : probes[0]; probe != null; probe = probe.next) {
+						if (!probe.seek(Long.MIN_VALUE, checkpoint)) {
+							return -1;
+						}
+						if (probe.block != null) {
+							base = Math.min(base, probe.base());
+						}
+					}
+					if (base == Long.MAX_VALUE) {
 						break;
 					}
-					var entry = groups.next();
-					base = entry.getKey();
+					Segment head = null;
+					if (pending != null && pending.getKey() == base) {
+						head = pending.getValue();
+						pending = null;
+					}
 					word = 0;
 					for (int i = 0; i < keys.length; i++) {
 						long[] target = i == 0 ? bits : other;
-						for (var part = entry.getValue(); part != null; part = part.next) {
+						// Union worker and delta witnesses before intersecting features.
+						for (var probe = probes == null ? null : probes[i]; probe != null; probe = probe.next) {
+							if (!probe.collect(base, target, checkpoint)) {
+								return -1;
+							}
+						}
+						for (var part = head; part != null; part = part.next) {
 							if (checkpoint != null) {
 								checkpoint.run();
 							} else if (Thread.currentThread().isInterrupted()) {

@@ -1125,6 +1125,128 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void selectiveFeatureSkipsUnrelatedPostingGroups() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+			var writer = worker.characters(1);
+			for (int group = 0; group < 1024; group++) {
+				char[] text = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					writer.add(((long) group << 22) | ((long) i << 8) | 9, text, 2, 2, 1);
+				}
+			}
+			try (var result = worker.combineCharacters(1, 1024L * 1536);
+					var fold = result.copyForFold(account)) {
+				int[] checks = { 0 };
+				var batch = fold.candidateBatches("東" + (char) 0x5000, true, () -> checks[0]++);
+				assertNotNull(batch);
+				long[] ids = new long[65];
+				int seen = 0;
+				for (int n; (n = batch.applyAsInt(ids)) != 0;) {
+					assertTrue(n > 0);
+					for (int i = 0; i < n; i++) {
+						assertEquals(((long) seen++ << 8) | 9, ids[i]);
+					}
+				}
+				assertEquals(1536, seen);
+				assertTrue(checks[0] > 0 && checks[0] <= 16, "posting groups visited " + checks[0]);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featurePublicationPreservesPinnedAndRefusedGroups() {
+		for (boolean refuse : new boolean[] { false, true }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+				var writer = worker.characters(1);
+				char[] match = "東京都".toCharArray();
+				for (int group = 0; group < 1024; group++) {
+					char[] other = { '大', (char) (0x5000 + group) };
+					for (int i = 0; i < 2048; i++) {
+						writer.add(((long) group << 22) | ((long) i << 8) | 9, other, 2, 2, 1);
+					}
+				}
+				long id = (512L << 22) | 9;
+				writer.add(id, match, 3, 3, 1);
+				long before = writer.anchorBytes();
+				if (refuse) {
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try (var result = worker.combineCharacters(1, 1024L * 2048 + 1)) {
+					account.clearRefusalForTest();
+					assertEquals(refuse, account.refusedCount() > 0);
+					assertEquals(!refuse, result.anchorBytes() < before);
+					try (var fold = result.copyForFold(account)) {
+						fold.add(id, match, 3, 3, 1);
+						fold.add(id - 256, match, 3, 3, 1);
+						fold.add(id + 256, match, 3, 3, 1);
+						long[] ids = new long[3];
+						var batch = fold.candidateBatches("東京都", true, null);
+						assertEquals(3, batch.applyAsInt(ids));
+						assertArrayEquals(new long[] { id - 256, id, id + 256 }, ids);
+						assertEquals(0, batch.applyAsInt(ids));
+						assertEquals(1, result.candidateBatches("東京都", true, null).applyAsInt(ids));
+						assertEquals(id, ids[0]);
+					}
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featureRunsIntersectAcrossSignedBoundariesAndRetainTheirLastReader() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		char[] hit = "東京都".toCharArray();
+		for (int group = 1024; group >= -1024; group--) {
+			char[] other = { '大', (char) (0x5000 + group) };
+			long base = ((long) group << 22) | 9;
+			for (int i = 0; i < 1536; i++) {
+				reader.add(base | ((long) i << 8), other, 2);
+			}
+			if ((group & 1023) == 0) {
+				reader.add(base | (16383L << 8), hit, 3);
+				reader.add(base | (16383L << 8), hit, 3);
+			}
+		}
+		reader.sealWorker();
+		long original = reader.bytes();
+		try {
+			Thread.currentThread().interrupt();
+			assertThrows(CancellationException.class, reader::finishPublication);
+		} finally {
+			Thread.interrupted();
+		}
+		assertEquals(original, account.totalChargedBytes());
+		reader.finishPublication();
+		assertTrue(reader.bytes() < original);
+		assertEquals(reader.bytes(), account.totalChargedBytes());
+		long[] ids = new long[4];
+		var batch = reader.candidates("東京都", null);
+		assertEquals(3, batch.applyAsInt(ids));
+		for (int i = 0; i < 3; i++) {
+			assertEquals(((long) (i - 1) << 32) | (16383L << 8) | 9, ids[i]);
+		}
+		assertEquals(0, batch.applyAsInt(ids));
+		var cancelled = reader.candidates("東京都", () -> {
+			reader.close();
+			assertTrue(account.totalChargedBytes() > 0);
+			throw new CancellationException();
+		});
+		assertThrows(CancellationException.class, () -> cancelled.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void weightedTrigramsSurviveFoldCopiesAndDeclineIncompleteWorkers() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);

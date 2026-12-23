@@ -190,6 +190,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	void finishPublication() {
+		if (trigrams != null) {
+			trigrams.finishPublication();
+		}
+	}
+
 	void merge(LmdbCharacterSummary part) {
 		if (weight < 0 || part.weight < 0 || part.weight > Long.MAX_VALUE - weight
 				|| part.length > Long.MAX_VALUE - length) {

@@ -278,6 +278,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 							result.takePostings(w.characters[slot]);
 						}
 					}
+					result.finishPublication();
 				}
 				retained = true;
 				return result;

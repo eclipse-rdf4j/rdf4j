@@ -623,6 +623,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return blocks[b];
 	}
 
+	void finishPublication() {
+		anchors.finishPublication();
+	}
+
 	void sealWorker() {
 		anchors.sealWorker();
 	}
