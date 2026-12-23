@@ -46,7 +46,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int SHIFT = 7;
 	private static final int WIDTH = 1 << SHIFT;
 	private static final int LIMIT = 4;
-	private static final long POSTING_PAYLOAD = 384L + WIDTH * (Long.BYTES * (1 + LIMIT) + Short.BYTES + 1);
+	private static final long POSTING_PAYLOAD = 384L + WIDTH * (Long.BYTES + Short.BYTES + 1);
+	private static final long INLINE_BYTES = 128L + WIDTH * Long.BYTES * LIMIT;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
 	private final Block[] blocks;
@@ -879,7 +880,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private void discard(int b) {
 		missing[b] = true;
 		if (blocks[b] != null) {
-			bytes -= blocks[b].charge.bytes();
+			bytes -= blocks[b].bytes();
 			blocks[b].release();
 			blocks[b] = null;
 		}
@@ -895,7 +896,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// A boundary block still needs counts for the weighted slots before the first wildcard.
 		boolean weighted = (b << SHIFT) < wildcardBase;
-		var charge = reserve(account, POSTING_PAYLOAD + (weighted ? WIDTH * Long.BYTES : 0));
+		long payload = POSTING_PAYLOAD + (weighted ? WIDTH * Long.BYTES : 0);
+		var charge = reserve(account, old == null ? payload + INLINE_BYTES : payload);
 		if (charge == null) {
 			discard(b);
 			return null;
@@ -910,7 +912,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (old != null) {
 			old.release();
 		} else {
-			bytes += charge.bytes();
+			bytes += blocks[b].bytes();
 		}
 		return blocks[b];
 	}
@@ -959,7 +961,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					source.charge.retain();
 					blocks[b] = source;
 					borrowed[b] = true;
-					bytes += source.charge.bytes();
+					bytes += source.bytes();
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
@@ -1024,7 +1026,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// a union of hash suffixes for the lifetime of the block, including across folds.
 		private final short[] stampsOrMasks = new short[WIDTH];
 		private final byte[] sizes;
-		private final long[] ids;
+		// Multiplicity changes copy counts and stamps, but the inline candidate IDs stay immutable
+		// across generations until a previously unseen ID actually needs a slot.
+		private long[] ids;
+		private LmdbAdjacencySharedCharge idCharge;
+		private boolean borrowedIds;
 
 		Block(LmdbAdjacencyMemoryAccount account, Charge reservation, Block original, boolean weighted,
 				int firstMixed) {
@@ -1032,8 +1038,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			charge = new LmdbAdjacencySharedCharge(reservation);
 			counts = weighted ? (original == null ? new long[WIDTH] : original.counts.clone()) : null;
 			sizes = original == null ? new byte[WIDTH] : original.sizes.clone();
-			ids = original == null ? new long[WIDTH * LIMIT] : original.ids.clone();
-			if (original != null) {
+			if (original == null) {
+				ids = new long[WIDTH * LIMIT];
+				idCharge = new LmdbAdjacencySharedCharge(reservation, INLINE_BYTES);
+			} else {
+				ids = original.ids;
+				idCharge = original.idCharge;
+				idCharge.retain();
+				borrowedIds = true;
 				System.arraycopy(original.stampsOrMasks, firstMixed, stampsOrMasks, firstMixed, WIDTH - firstMixed);
 				for (int i = 0; i < WIDTH; i++) {
 					if (original.postings[i] != null) {
@@ -1045,8 +1057,35 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
+		long bytes() {
+			return charge.bytes() + INLINE_BYTES;
+		}
+
+		private boolean writableIds() {
+			if (!borrowedIds) {
+				return true;
+			}
+			var reservation = reserve(account, INLINE_BYTES);
+			if (reservation == null) {
+				return false;
+			}
+			var previous = idCharge;
+			try {
+				var copy = ids.clone();
+				idCharge = new LmdbAdjacencySharedCharge(reservation);
+				ids = copy;
+				borrowedIds = false;
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+			previous.close();
+			return true;
+		}
+
 		void release() {
 			if (charge.releaseLast()) {
+				idCharge.close();
 				for (Posting list : postings) {
 					if (list != null) {
 						list.release();
@@ -1138,7 +1177,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			if (size == LIMIT && id != 0 && batches > 0) {
 				append(slot, id, batches);
-			} else if (size == LIMIT || id == 0) {
+			} else if (size == LIMIT || id == 0 || !writableIds()) {
 				invalidate(slot);
 			} else {
 				ids[base + size] = id;

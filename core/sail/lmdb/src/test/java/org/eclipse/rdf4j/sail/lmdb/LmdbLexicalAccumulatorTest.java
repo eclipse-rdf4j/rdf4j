@@ -157,6 +157,66 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void reweightRetainsInlinePostingIdsUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var base = LmdbTrigramIndex.create(account)) {
+			base.add(7, text, text.length, 2);
+			base.finishPublication();
+			long before = account.totalChargedBytes();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Three weighted blocks (literal, dot and folded) fit if their four-ID arrays stay shared.
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 10_240)) {
+					assertNotNull(held);
+					fold.adjust(7, text, text.length, 1, false);
+					assertEquals(3, fold.count(key));
+					assertArrayEquals(new long[] { 7 }, fold.candidates("abc", false));
+					assertArrayEquals(new long[] { 7 }, fold.candidates("abc", true));
+				}
+				fold.add(8, text, text.length, 1);
+				assertEquals(4, fold.count(key));
+				assertArrayEquals(new long[] { 7, 8 }, fold.candidates("abc", false));
+				assertArrayEquals(new long[] { 7, 8 }, fold.candidates("abc", true));
+				assertEquals(2, base.count(key));
+				assertArrayEquals(new long[] { 7 }, base.candidates("abc", false));
+			}
+			assertEquals(before, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedInlineGrowthLosesOnlyTheChangedList() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var next = LmdbTrigramIndex.create(account)) {
+			try (var base = LmdbTrigramIndex.create(account)) {
+				base.add(7, text, text.length, 2);
+				base.add(9, "abd".toCharArray(), 3, 1);
+				base.finishPublication();
+				next.merge(base);
+				next.adjust(7, text, text.length, -1, false);
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+					assertNotNull(held);
+					next.add(8, text, text.length, 1);
+					assertEquals(2, next.count(key));
+					assertNull(next.candidates("abc", false));
+					assertArrayEquals(new long[] { 7 }, base.candidates("abc", false));
+				}
+				assertArrayEquals(new long[] { 9 }, next.candidates("abd", false));
+			}
+			assertEquals(next.bytes(), account.totalChargedBytes());
+			next.add(10, "abd".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 9, 10 }, next.candidates("abd", false));
+			assertNull(next.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void foldedCountsSurviveSaturationAndSignedEdits() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long com = 0x5000_0000_0063_6f6dL;
