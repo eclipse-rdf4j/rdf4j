@@ -1016,6 +1016,7 @@ final class LmdbNativeValueCodec {
 	private static final class LiteralReader
 			implements ValueStore.ValueDataReader<Decision>, Function<ValueStoreRecordVisitor.Record, Decision> {
 		private static final int RECENT_MATCHES = 8;
+		private final LiteralHeader header = new LiteralHeader();
 		private LiteralMatchMemo[] recentMatches;
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
@@ -1068,9 +1069,8 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			LiteralHeader header;
 			try {
-				header = readLiteralHeader(address, length);
+				readLiteralHeader(address, length, header);
 			} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
 				// Keep the regular decoder in charge of errors from malformed record headers.
 				return Decision.DECLINE;
@@ -1222,6 +1222,7 @@ final class LmdbNativeValueCodec {
 			Function<ValueStoreRecordVisitor.Record, ExtremaCandidate> {
 		private LmdbNativeValueCodec codec;
 		private String incumbent;
+		private final LiteralHeader header = new LiteralHeader();
 		private Runnable cancellationPoll;
 		private DecodedValue replacement;
 		private boolean min;
@@ -1231,13 +1232,12 @@ final class LmdbNativeValueCodec {
 			if (length == 0) {
 				return DecodedValue.ERROR;
 			}
-			LiteralHeader header;
 			try {
 				byte type = rawType(address);
 				if (type != LITERAL_VALUE) {
 					return codec.decodeStoredPayload(readRawPayload(type, address, length));
 				}
-				header = readLiteralHeader(address, length);
+				readLiteralHeader(address, length, header);
 				if (!codec.isStoredSimpleString(header.referenceId, header.direction, header.languageLength)) {
 					return codec.decodeStoredLiteral(readRawLiteral(address, length, header));
 				}
@@ -1468,6 +1468,7 @@ final class LmdbNativeValueCodec {
 	private static final class NumericReader implements ValueStore.ValueDataReader<Decision>,
 			Function<ValueStoreRecordVisitor.Record, Decision>, CharSequence {
 		private static final int CHUNK = LmdbNativeStringMatcher.CHUNK_BYTES;
+		private final LiteralHeader header = new LiteralHeader();
 		private CoreDatatype.XSD type;
 		private boolean parse;
 		private long reference;
@@ -1487,7 +1488,7 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			var header = readLiteralHeader(address, length);
+			readLiteralHeader(address, length, header);
 			if (!typedLiteral(header.referenceId, header.direction, header.languageLength)) {
 				return Decision.DECLINE;
 			}
@@ -1599,7 +1600,8 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			return readLiteralHeader(address, length).languageLength > 0 ? Decision.TRUE : Decision.FALSE;
+			return readLiteralHeader(address, length, new LiteralHeader()).languageLength > 0 ? Decision.TRUE
+					: Decision.FALSE;
 		}, record -> {
 			if (record.kind() != ValueStoreRecordView.Kind.LITERAL) {
 				return Decision.DECLINE;
@@ -1671,7 +1673,7 @@ final class LmdbNativeValueCodec {
 		return width;
 	}
 
-	private static LiteralHeader readLiteralHeader(long address, int length) {
+	private static LiteralHeader readLiteralHeader(long address, int length, LiteralHeader header) {
 		int offset = 1 + checkedWidth(address + 1, length - 1);
 		if (offset == length) {
 			throw new BufferUnderflowException();
@@ -1691,10 +1693,19 @@ final class LmdbNativeValueCodec {
 		if (languageLength < 0 || languageLength > length - offset) {
 			throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
 		}
-		return new LiteralHeader(referenceId, direction, languageLength, offset);
+		header.referenceId = referenceId;
+		header.direction = direction;
+		header.languageLength = languageLength;
+		header.languageOffset = offset;
+		return header;
 	}
 
-	private record LiteralHeader(long referenceId, int direction, int languageLength, int languageOffset) {
+	// Reader-local scratch keeps repeated reads allocation-free even when the decoder is not inlined.
+	private static final class LiteralHeader {
+		private long referenceId;
+		private int direction;
+		private int languageLength;
+		private int languageOffset;
 	}
 
 	private StoredPayload readStoredPayload(long id) throws IOException {
@@ -1712,7 +1723,7 @@ final class LmdbNativeValueCodec {
 		}
 		case BNODE_VALUE, NAMESPACE_VALUE -> new StoredPayload(type, 0L, 0, null,
 				decodeUtf8(address + 1, length - 1));
-		case LITERAL_VALUE -> readRawLiteral(address, length, readLiteralHeader(address, length));
+		case LITERAL_VALUE -> readRawLiteral(address, length, readLiteralHeader(address, length, new LiteralHeader()));
 		default -> null;
 		};
 	}
