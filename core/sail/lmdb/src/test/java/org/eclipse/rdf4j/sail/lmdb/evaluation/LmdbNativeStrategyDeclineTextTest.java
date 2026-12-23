@@ -16,8 +16,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.management.ManagementFactory;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
 
-import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.junit.jupiter.api.Test;
 
 import com.sun.management.ThreadMXBean;
@@ -34,7 +39,7 @@ class LmdbNativeStrategyDeclineTextTest {
 
 	@Test
 	void repeatedDeclinesBuildTheirTextOnce() {
-		SingletonSet operand = new SingletonSet();
+		PlainOperand operand = new PlainOperand();
 		operand.setRuntimeTelemetryEnabled(true);
 		long allocated = allocatedByDeclines(operand);
 		assertEquals("irKernel:below-threshold | wcoj:not-cyclic",
@@ -44,7 +49,7 @@ class LmdbNativeStrategyDeclineTextTest {
 
 	@Test
 	void withoutAnExplanationNothingIsBuilt() {
-		SingletonSet operand = new SingletonSet();
+		PlainOperand operand = new PlainOperand();
 		long allocated = allocatedByDeclines(operand);
 		assertNull(operand.getStringMetricActual("nativeStrategyDeclines"));
 		assertTrue(allocated <= ALLOWED_BYTES, OPENS + " opens allocated " + allocated + " bytes");
@@ -52,7 +57,7 @@ class LmdbNativeStrategyDeclineTextTest {
 
 	@Test
 	void declinesThatShareAPrefixStayApart() {
-		SingletonSet operand = new SingletonSet();
+		PlainOperand operand = new PlainOperand();
 		operand.setRuntimeTelemetryEnabled(true);
 		for (String[] decline : new String[][] { { "wcoj", "not-cyclic" }, { "wcoj", "not" }, { "wco", "not-cyclic" },
 				{ "wcoj", "not-cyclic" } }) {
@@ -62,7 +67,7 @@ class LmdbNativeStrategyDeclineTextTest {
 				operand.getStringMetricActual("nativeStrategyDeclines"));
 	}
 
-	private static long allocatedByDeclines(SingletonSet operand) {
+	static long allocatedByDeclines(TupleExpr operand) {
 		ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
 		// The first calls link the string concatenation and create the summary.
 		LmdbNativeExplain.recordStrategyDecline(operand, "irKernel", "below-threshold");
@@ -73,5 +78,103 @@ class LmdbNativeStrategyDeclineTextTest {
 			LmdbNativeExplain.recordStrategyDecline(operand, "wcoj", "not-cyclic");
 		}
 		return threads.getCurrentThreadAllocatedBytes() - before;
+	}
+
+	/**
+	 * An operand that keeps what an explanation reads and writes in fields of its own. The algebra's nodes all extend
+	 * one base class, and once any test of the fork has mocked a node, Mockito's inline mock maker has instrumented
+	 * that base class and the default methods of its interfaces for the rest of the fork: each of those accessors then
+	 * allocates, whatever the caller builds. So every accessor that recording a decline calls is overridden here.
+	 */
+	static final class PlainOperand implements TupleExpr {
+		private final Map<Object, Object> metadata = new HashMap<>();
+		private final Map<String, String> stringMetrics = new HashMap<>();
+		private boolean runtimeTelemetryEnabled;
+		private QueryModelNode parent;
+
+		@Override
+		public boolean isExecutionSummaryEnabled() {
+			return false;
+		}
+
+		@Override
+		public boolean isRuntimeTelemetryEnabled() {
+			return runtimeTelemetryEnabled;
+		}
+
+		@Override
+		public void setRuntimeTelemetryEnabled(boolean runtimeTelemetryEnabled) {
+			this.runtimeTelemetryEnabled = runtimeTelemetryEnabled;
+		}
+
+		@Override
+		public Object getQueryModelMetadata(Object key) {
+			return metadata.get(key);
+		}
+
+		@Override
+		public void setQueryModelMetadata(Object key, Object value) {
+			metadata.put(key, value);
+		}
+
+		@Override
+		public String getStringMetricActual(String metricName) {
+			return stringMetrics.get(metricName);
+		}
+
+		@Override
+		public void setStringMetricActual(String metricName, String metricValue) {
+			stringMetrics.put(metricName, metricValue);
+		}
+
+		@Override
+		public Set<String> getBindingNames() {
+			return Set.of();
+		}
+
+		@Override
+		public Set<String> getAssuredBindingNames() {
+			return Set.of();
+		}
+
+		@Override
+		public <X extends Exception> void visit(QueryModelVisitor<X> visitor) throws X {
+			visitor.meetOther(this);
+		}
+
+		@Override
+		public <X extends Exception> void visitChildren(QueryModelVisitor<X> visitor) {
+			// no children
+		}
+
+		@Override
+		public QueryModelNode getParentNode() {
+			return parent;
+		}
+
+		@Override
+		public void setParentNode(QueryModelNode parent) {
+			this.parent = parent;
+		}
+
+		@Override
+		public void replaceChildNode(QueryModelNode current, QueryModelNode replacement) {
+			throw new IllegalArgumentException("no children");
+		}
+
+		@Override
+		public void replaceWith(QueryModelNode replacement) {
+			throw new UnsupportedOperationException("not part of a tree");
+		}
+
+		@Override
+		public String getSignature() {
+			return "PlainOperand";
+		}
+
+		@Override
+		public PlainOperand clone() {
+			throw new UnsupportedOperationException("not cloned by the test");
+		}
 	}
 }
