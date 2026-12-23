@@ -1160,8 +1160,7 @@ final class AggState {
 			prepareDistinctChannel(channel, row);
 		for (int i : indices) {
 			AggregateSpec spec = specs[i];
-			if (spec.rowSlots != null || spec.custom != null || spec.kind == AggKind.GROUP_CONCAT
-					|| spec.kind == AggKind.SAMPLE)
+			if (!spec.reducer.supportsMarginal())
 				throw new IllegalArgumentException("Order-sensitive or full-row aggregate in a marginal projection");
 			if (!spec.hasInput(row))
 				continue;
