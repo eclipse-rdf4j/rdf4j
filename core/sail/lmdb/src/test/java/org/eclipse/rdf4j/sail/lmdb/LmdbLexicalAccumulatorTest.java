@@ -847,6 +847,64 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void alignedPostingBlocksAvoidRepeatedPeerScans() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helmet".toCharArray();
+			for (int i = 1; i <= 12291; i++) {
+				index.add(i, text, text.length, 1);
+			}
+			int[] visits = { 0 };
+			var stream = index.candidateBatches("helmet", true, () -> visits[0]++);
+			long[] batch = new long[4096];
+			boolean[] seen = new boolean[12292];
+			int n, total = 0;
+			while ((n = stream.applyAsInt(batch)) != 0) {
+				for (int i = 0; i < n; i++) {
+					int id = Math.toIntExact(batch[i]);
+					assertTrue(id > 0 && id < seen.length);
+					assertFalse(seen[id]);
+					seen[id] = true;
+				}
+				total += n;
+			}
+			assertEquals(12291, total);
+			// One checkpoint per peer block inspected. Three peers for each of four driver
+			// batches plus three newer sealed blocks visited for driver deduplication.
+			assertTrue(visits[0] > 0 && visits[0] <= 15, "posting block visits " + visits[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void equalPostingLengthsDoNotProveIntersection() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helm".toCharArray();
+			for (int i = 1; i <= 8195; i++) {
+				// Equal lengths and identical first IDs. Only the last ID differs in one
+				// sealed block and the mutable tail. The middle block is identical.
+				if (i == 4096 || i == 8195) {
+					index.add(i, "hel".toCharArray(), 3, 1);
+					index.add(i + 10000, "elm".toCharArray(), 3, 1);
+				} else {
+					index.add(i, text, text.length, 1);
+				}
+			}
+			var stream = index.candidateBatches("helm", true, null);
+			long[] batch = new long[4096];
+			assertEquals(2, stream.applyAsInt(batch));
+			assertEquals(8193, batch[0]);
+			assertEquals(8194, batch[1]);
+			assertEquals(4096, stream.applyAsInt(batch));
+			assertEquals(4095, stream.applyAsInt(batch));
+			assertEquals(4095, batch[4094]);
+			assertEquals(0, stream.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void repeatedIdsAcrossSealedBatchesAreVerifiedOnlyOnce() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {

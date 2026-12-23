@@ -585,6 +585,34 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					next = current.previous;
 				}
+				// Compare before sorting. If one peer block contains every driver ID, that
+				// remains true after deduplication and all subsequent intersections.
+				int covered = 0;
+				for (int i = 1; i < count; i++) {
+					Posting peer = lists[i];
+					if (first && peer.size != size || !first && batch.length != POSTING_LIMIT) {
+						continue;
+					}
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else if (Thread.currentThread().isInterrupted()) {
+						return -1;
+					}
+					if (first) {
+						if (Arrays.equals(batch, 0, size, peer.ids, 0, size)) {
+							covered |= 1 << i;
+						}
+					} else {
+						// The smallest driver has no more sealed blocks than any peer.
+						var part = peer.sealed;
+						while (part.count > current.count) {
+							part = part.previous;
+						}
+						if (part.sameIds(batch)) {
+							covered |= 1 << i;
+						}
+					}
+				}
 				Arrays.sort(batch, 0, size);
 				int unique = 0;
 				for (int j = 0; j < size; j++) {
@@ -594,6 +622,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				size = unique;
 				for (int i = first ? 1 : 0; i < count && size > 0; i++) {
+					if ((covered & (1 << i)) != 0) {
+						continue;
+					}
 					Arrays.fill(hits, 0);
 					Posting probe = lists[i];
 					for (int j = 0; j < probe.size; j++) {
