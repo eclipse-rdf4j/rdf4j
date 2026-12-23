@@ -477,7 +477,8 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 				&& propagateServices(info.getServices())
 				&& queryInfo.getQueryType() != QueryType.UPDATE && queryInfo.getQueryType() != QueryType.DESCRIBE
 				&& !hasBlankNodeBindings(bindings)
-				&& hasCompleteGraphSourceCoverage(members, relevantSources.iterator().next(), queryInfo, info)) {
+				&& hasCompleteGraphSourceCoverage(members, relevantSources.iterator().next(), queryInfo, info)
+				&& EmptyPathNodes.areInOneMember(query)) {
 			return new SingleSourceQuery(query, relevantSources.iterator().next(), queryInfo);
 		}
 
@@ -1267,10 +1268,7 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 				&& !selectedContext.hasEnclosingProjection()
 						? new DatasetQueryEvaluationContext(selectedContext, selectedContext.getDataset(), true)
 						: selectedContext;
-		return (bindings) -> new FedXPathIteration(FederationEvaluationStrategy.this, alp.getScope(),
-				alp.getSubjectVar(),
-				alp.getPathExpression(), alp.getObjectVar(), alp.getContextVar(), alp.getMinLength(), bindings,
-				alp.getQueryInfo(), pathContext, alp.getResolvedGraphSelection());
+		return bindings -> new FedXPathIteration(this, alp, bindings, pathContext);
 	}
 
 	protected CloseableIteration<BindingSet> evaluateZeroLengthPath(FedXZeroLengthPath zlp,

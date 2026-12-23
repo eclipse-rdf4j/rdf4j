@@ -25,6 +25,7 @@ import java.util.stream.StreamSupport;
 import org.eclipse.rdf4j.federated.FedXFactory;
 import org.eclipse.rdf4j.federated.endpoint.Endpoint;
 import org.eclipse.rdf4j.federated.endpoint.EndpointFactory;
+import org.eclipse.rdf4j.federated.repository.FedXRepository;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.repository.Repository;
@@ -114,6 +115,54 @@ class FedXPathFilterTest {
 		assertRows(federation, "SELECT * { ?x :p? ?y FILTER(?x = :n1) }", "x=:n1 y=:n1", "x=:n1 y=:n2");
 		assertRows(federation, "SELECT * { ?x :p? ?y FILTER(?y != :n1 && ?x = :n1) }", "x=:n1 y=:n2");
 		assertRows(federation, "SELECT * { { ?x :p ?y } UNION { ?x :q ?w } FILTER(?y = :n2) }", "x=:n1 y=:n2");
+	}
+
+	@ParameterizedTest(name = "SPARQL text: {0}")
+	@ValueSource(booleans = { false, true })
+	void emptyPathReturnsTheNodesOfAllMembers(boolean sparqlText) throws IOException {
+		Repository federation = federation(sparqlText, ":n1 :p :n2 .", ":n3 :q :n4 .");
+		String[] nodes = { "x=:n1 y=:n1", "x=:n2 y=:n2", "x=:n3 y=:n3", "x=:n4 y=:n4" };
+		assertRows(federation, "SELECT * { ?x (:q/:q)* ?y }", nodes);
+		assertRows(federation, "SELECT * { ?x (:q/:q)? ?y }", nodes);
+		assertRows(federation, "SELECT * { ?x (:r/:r)* ?y }", nodes);
+		assertRows(federation, "SELECT * { ?x :r? ?y }", nodes);
+		String[] nodesAndStep = { nodes[0], nodes[1], nodes[2], nodes[3], "x=:n3 y=:n4" };
+		assertRows(federation, "SELECT * { ?x (:q|:r)* ?y }", nodesAndStep);
+		assertRows(federation, "SELECT * { ?x :q* ?y }", nodesAndStep);
+		assertRows(federation, "SELECT * { ?x :q? ?y }", nodesAndStep);
+		assertRows(federation, "SELECT * { ?x (:q/:q)* ?y . ?x :p ?z }", "x=:n1 y=:n1 z=:n2");
+		assertRows(federation, "SELECT * { :n1 (:q/:q)* ?y }", "y=:n1");
+		assertRows(federation, "SELECT ?x ?c { ?x :q ?z { SELECT (COUNT(*) AS ?c) { ?a (:q/:q)* ?b } } }",
+				"c=\"4\"^^<http://www.w3.org/2001/XMLSchema#integer> x=:n3");
+		assertRows(federation, "SELECT ?x ?y { ?x :q ?z MINUS { { ?x :r ?y } UNION { ?a :q ?z } } ?x (:q/:q)* ?y }");
+		assertRows(federation, "SELECT ?x ?y { { ?x :q ?z } UNION { ?a :q ?z } ?x (:q/:q)* ?y }", nodes[0], nodes[1],
+				nodes[2], nodes[2], nodes[3]);
+		assertRows(federation, "SELECT ?x ?y { ?a :q ?z OPTIONAL { ?a :r ?x } ?x (:q/:q)* ?y }", nodes);
+	}
+
+	@ParameterizedTest(name = "SPARQL text: {0}")
+	@ValueSource(booleans = { false, true })
+	void memberWithTheNodesOfAnEmptyPathReceivesTheWholeQuery(boolean sparqlText) throws IOException {
+		Repository federation = federation(sparqlText, ":n1 a :C ; :p :n2 ; :label 1 . :n2 :q :n3 .", ":n4 :r :n5 .");
+		String[] rows = { "x=:n1 y=:n1", "x=:n1 y=:n2", "x=:n1 y=:n3" };
+		for (String pattern : List.of("?x a :C . ?x (:p|:q)* ?y", "?x a :C . ?x (:p?/:q?)+ ?y",
+				"?x a :C OPTIONAL { ?x :label ?l } ?x (:p|:q)* ?y", "?x a :C OPTIONAL { ?x (:p|:q)* ?y }",
+				"?x a :C BIND(STR(?x) AS ?s) ?x (:p|:q)* ?y", "{ ?x a :C FILTER(?x != :n9) } ?x (:p|:q)* ?y",
+				"{ SELECT DISTINCT ?x { ?x a :C } } ?x (:p|:q)* ?y",
+				"{ SELECT ?x (COUNT(*) AS ?c) { ?x a :C } GROUP BY ?x LIMIT 5 } ?x (:p|:q)* ?y",
+				"{ ?x a :C } UNION { ?x a :C . ?x :none ?z } ?x (:p|:q)* ?y",
+				"?x (:p/:q)+ ?z . ?x (:p|:q)* ?y")) {
+			assertSentToOneMember(federation, "SELECT ?x ?y { " + pattern + " }", rows);
+		}
+		assertSentToOneMember(federation, "SELECT ?x { ?x a :C FILTER EXISTS { ?x (:p|:q)* ?y FILTER(?y != ?x) } }",
+				"x=:n1");
+		assertSentToOneMember(federation, "SELECT ?x { ?x a :C MINUS { ?x (:p|:q)* ?y } }");
+	}
+
+	private static void assertSentToOneMember(Repository federation, String query, String... expected) {
+		assertRows(federation, query, expected);
+		String plan = ((FedXRepository) federation).getQueryManager().getQueryPlan(PREFIXES + query);
+		assertThat(plan).as("%s", query).contains("SingleSourceQuery");
 	}
 
 	private static void assertRows(Repository federation, String query, String... expected) {

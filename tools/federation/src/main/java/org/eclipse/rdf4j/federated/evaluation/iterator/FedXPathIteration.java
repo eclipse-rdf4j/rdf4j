@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
+import org.eclipse.rdf4j.federated.algebra.FedXArbitraryLengthPath;
 import org.eclipse.rdf4j.federated.algebra.FedXZeroLengthPath;
 import org.eclipse.rdf4j.federated.algebra.ResolvedGraphSelection;
 import org.eclipse.rdf4j.federated.algebra.StatementSource;
@@ -108,6 +109,7 @@ public class FedXPathIteration extends LookAheadIteration<BindingSet> {
 
 	private final QueryEvaluationContext context;
 	private final ResolvedGraphSelection graphSelection;
+	private final List<StatementSource> nodeSources;
 
 	public FedXPathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
 			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
@@ -128,6 +130,23 @@ public class FedXPathIteration extends LookAheadIteration<BindingSet> {
 			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
 			QueryInfo queryInfo, QueryEvaluationContext context, ResolvedGraphSelection graphSelection)
 			throws QueryEvaluationException {
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, queryInfo, context,
+				graphSelection, List.of());
+	}
+
+	@InternalUseOnly
+	public FedXPathIteration(EvaluationStrategy strategy, FedXArbitraryLengthPath path, BindingSet bindings,
+			QueryEvaluationContext context) throws QueryEvaluationException {
+		this(strategy, path.getScope(), path.getSubjectVar(), path.getPathExpression(), path.getObjectVar(),
+				path.getContextVar(), path.getMinLength(), bindings, path.getQueryInfo(), context,
+				path.getResolvedGraphSelection(), path.getNodeSources());
+	}
+
+	private FedXPathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
+			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
+			QueryInfo queryInfo, QueryEvaluationContext context, ResolvedGraphSelection graphSelection,
+			List<StatementSource> nodeSources) throws QueryEvaluationException {
+		this.nodeSources = nodeSources;
 		this.context = context;
 		this.graphSelection = graphSelection;
 		this.strategy = strategy;
@@ -391,8 +410,8 @@ public class FedXPathIteration extends LookAheadIteration<BindingSet> {
 			// For the federation we need to path through statement sources and query info
 
 			// determine statement sources relevant in the current path scope
-			var statementSources = new ArrayList<StatementSource>();
-			if (pathExpression instanceof StatementTupleExpr) {
+			var statementSources = new ArrayList<>(nodeSources);
+			if (statementSources.isEmpty() && pathExpression instanceof StatementTupleExpr) {
 				statementSources.addAll(((StatementTupleExpr) pathExpression).getStatementSources());
 			}
 
