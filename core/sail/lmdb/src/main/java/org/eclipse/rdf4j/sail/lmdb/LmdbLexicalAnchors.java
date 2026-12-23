@@ -46,6 +46,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private boolean missing;
 	private boolean allocationRefused;
 	private boolean nativePostings = Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
+	private final int successorBits = nativePostings ? 0 : Successors.configuredBits();
 	// Non-owning. Every populated slot owns one reference through its shared payload.
 	private Slab writerSlab;
 	// Track large populations only. A bucket includes every colliding feature. Its value is
@@ -105,6 +106,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				checkBuild();
 				layout.groups += block.bases.length;
 				layout.events += block.offsets.length / 3;
+				if (block.successors != null) {
+					layout.arrayBytes += block.successors.data.length;
+				}
 				layout.arrayBytes += block.offsets.length + 4L * block.ends.length + 8L * block.bases.length;
 			}
 		}
@@ -115,6 +119,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					throw new CancellationException("lexical publication interrupted");
 				}
 				layout.events += part.size;
+				if (part.successors != null) {
+					layout.arrayBytes += part.successors.data.length;
+				}
 				if (part.ids == null) {
 					layout.packedSegments++;
 					layout.packedBytes += Segment.PACKED_BYTES;
@@ -186,7 +193,107 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// every feature are zero, so -1 unambiguously signals the absence of a constraint.
 	private final Windows writer = new Windows();
 
+	// This is optional rejection evidence. A missing vector, a conflicting occurrence or
+	// the reserved all-ones code always leaves verification to the original expression.
+	private static final class Successors {
+		static final int UNKNOWN = 31;
+		private final int bits;
+		private final int mask;
+		private final byte[] data;
+
+		static int configuredBits() {
+			int bits = Integer.getInteger("rdf4j.lmdb.adjacency.lexicalSuccessorBits", 0);
+			return bits == 3 || bits == 5 ? bits : 0;
+		}
+
+		private Successors(int bits, int size) {
+			this.bits = bits;
+			mask = (1 << bits) - 1;
+			// Every field can be read as a two-byte window, including the last.
+			data = new byte[length(bits, size)];
+		}
+
+		private static int length(int bits, int size) {
+			return ((size * bits + 7) >>> 3) + 1;
+		}
+
+		static long bytes(int bits, int size) {
+			return bits == 0 ? 0 : 64L + length(bits, size);
+		}
+
+		static int code(int cp) {
+			int c = Character.toLowerCase(cp);
+			return c >= 'a' && c <= 'z' ? c - 'a' + 1 : c == ' ' ? 27 : 0;
+		}
+
+		int get(int index) {
+			int bit = index * bits;
+			int at = bit >>> 3;
+			int value = (data[at] & 255) | (data[at + 1] << 8);
+			int code = (value >>> (bit & 7)) & mask;
+			return code == mask ? UNKNOWN : code;
+		}
+
+		void put(int index, int code) {
+			int bit = index * bits;
+			int at = bit >>> 3;
+			int shift = bit & 7;
+			int value = (data[at] & 255) | (data[at + 1] << 8);
+			value = (value & ~(mask << shift)) | ((code & mask) << shift);
+			data[at] = (byte) value;
+			data[at + 1] = (byte) (value >>> 8);
+		}
+
+		boolean allows(int index, int required) {
+			int code = get(index);
+			return code == UNKNOWN || code == (required & mask);
+		}
+
+		Successors resize(int capacity) {
+			var copy = new Successors(bits, capacity);
+			System.arraycopy(data, 0, copy.data, 0, Math.min(data.length, copy.data.length));
+			return copy;
+		}
+
+		// Keep the original signed sort order without allocating a second array per
+		// active group. Each segment is bounded by CAPACITY.
+		void sort(int[] ids, int size) {
+			for (int root = size / 2 - 1; root >= 0; root--) {
+				sift(ids, root, size);
+			}
+			for (int end = size - 1; end > 0; end--) {
+				int value = ids[end];
+				int code = get(end);
+				ids[end] = ids[0];
+				put(end, get(0));
+				ids[0] = value;
+				put(0, code);
+				sift(ids, 0, end);
+			}
+		}
+
+		private void sift(int[] ids, int root, int end) {
+			int value = ids[root];
+			int code = get(root);
+			while (2 * root + 1 < end) {
+				int child = 2 * root + 1;
+				if (child + 1 < end && ids[child] < ids[child + 1]) {
+					child++;
+				}
+				if (value >= ids[child]) {
+					break;
+				}
+				ids[root] = ids[child];
+				put(root, get(child));
+				root = child;
+			}
+			ids[root] = value;
+			put(root, code);
+		}
+	}
+
 	private static final class Windows {
+		private boolean sampled;
 		private int run;
 		private int han;
 		private long letters;
@@ -200,12 +307,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		int takeExtra() {
+			sampled = false;
 			int result = extra;
 			extra = -1;
 			return result;
 		}
 
 		int advance(int cp, int coverage) {
+			sampled = false;
 			extra = -1;
 			int c = Character.toLowerCase(cp);
 			if (c < 'a' || c > 'z') {
@@ -228,6 +337,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				extra = feature(wide);
 			}
 			if (run >= 5 && (coverage == ALL || (mix(window & 0xffffffL) >>> 48) < coverage)) {
+				sampled = true;
 				return feature(window);
 			}
 			return takeExtra();
@@ -249,10 +359,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			int cp = Character.codePointAt(text, i, units);
 			i += Character.charCount(cp);
 			for (int key = writer.advance(cp, coverage); key != -1; key = writer.takeExtra()) {
-				if (key == previous) {
+				int context = successorBits != 0 && writer.sampled && i < units
+						? Successors.code(Character.codePointAt(text, i, units))
+						: 0;
+				if (key == previous && (segment.successors == null
+						|| segment.successors.allows(segment.size - 1, context))) {
 					continue;
 				}
-				previous = key;
+				previous = -1;
 				int bucket = key >>> SHIFT;
 				if (frequencies != null && (frequencies[bucket] == INCOMPLETE || ++frequencies[bucket] == INCOMPLETE)) {
 					continue;
@@ -280,9 +394,23 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						return;
 					}
 				}
+				previous = key;
+				if (segment.successors != null) {
+					segment.successors.put(segment.size, context);
+				}
 				segment.ids[segment.size++] = key | offset;
 			}
 		}
+	}
+
+	private Charge reserveSegment(long baseBytes, int capacity, int bits) {
+		if (bits != 0) {
+			var tagged = LmdbTrigramIndex.reserve(account, baseBytes + Successors.bytes(bits, capacity));
+			if (tagged != null) {
+				return tagged;
+			}
+		}
+		return LmdbTrigramIndex.reserve(account, baseBytes);
 	}
 
 	private Segment grow(long base, Segment old) {
@@ -293,7 +421,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				return old;
 			}
 			// The exclusive writer can reuse its buffer. Charge only the immutable packed copy.
-			var reservation = LmdbTrigramIndex.reserve(account, 256L + Segment.PACKED_BYTES);
+			var reservation = reserveSegment(256L + Segment.PACKED_BYTES, CAPACITY, old.bits());
 			if (reservation == null) {
 				return null;
 			}
@@ -309,13 +437,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		int capacity = resize ? old.size * 2 : 16;
-		var charge = LmdbTrigramIndex.reserve(account, 256L + (long) capacity * Integer.BYTES);
+		long baseBytes = 256L + (long) capacity * Integer.BYTES;
+		int bits = resize ? old.bits() : successorBits;
+		var charge = reserveSegment(baseBytes, capacity, bits);
 		if (charge == null) {
 			return null;
 		}
 		Segment next;
 		try {
 			next = new Segment(charge, new int[capacity], null, resize ? old.next : old);
+			if (charge.bytes() > baseBytes) {
+				next.successors = resize ? old.successors.resize(capacity) : new Successors(bits, capacity);
+			}
 			if (resize) {
 				System.arraycopy(old.ids, 0, next.ids, 0, old.size);
 				next.size = old.size;
@@ -421,7 +554,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (head.sealed) {
 				continue;
 			}
-			Arrays.sort(head.ids, 0, head.size);
+			head.sort();
 			head.sealed = true;
 			// A full segment leaves its 2048-slot writer behind for the next event.
 			// Avoid copying for less than a segment header's worth of savings.
@@ -429,7 +562,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (allocationRefused || slack < 256) {
 				continue;
 			}
-			var charge = LmdbTrigramIndex.reserve(account, 256L + (long) head.size * Integer.BYTES);
+			long baseBytes = 256L + (long) head.size * Integer.BYTES;
+			var charge = reserveSegment(baseBytes, head.size, head.bits());
 			if (charge == null) {
 				// Optional shrinking must not keep retrying under pressure.
 				allocationRefused = true;
@@ -437,6 +571,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 			try {
 				var trimmed = new Segment(charge, Arrays.copyOf(head.ids, head.size), null, head.next);
+				if (charge.bytes() > baseBytes) {
+					trimmed.successors = head.successors.resize(head.size);
+				}
 				trimmed.size = head.size;
 				trimmed.sealed = true;
 				entry.setValue(trimmed);
@@ -444,7 +581,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				charge.close();
 				throw failure;
 			}
-			bytes -= slack;
+			bytes -= head.charge.bytes() - charge.bytes();
 			packedSavings += slack;
 			head.charge.close();
 		}
@@ -467,7 +604,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private record Block(Block next, LmdbAdjacencySharedCharge charge, long[] bases, int[] ends, byte[] offsets) {
+	private record Block(Block next, LmdbAdjacencySharedCharge charge, long[] bases, int[] ends, byte[] offsets,
+			Successors successors) {
 		int read(int index) {
 			int i = 3 * index;
 			return ((offsets[i] & 255) << 16) | ((offsets[i + 1] & 255) << 8) | (offsets[i + 2] & 255);
@@ -492,6 +630,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			var bases = new Long[GROUPS];
 			var cursor = groups.lastEntry();
 			while (cursor != null) {
+				int bits = 0;
 				long oldBytes = 0;
 				int count = 0;
 				int n = 0;
@@ -505,6 +644,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						if (part.slab != null || part.payload != part.charge || !part.sealed) {
 							return;
 						}
+						bits = Math.max(bits, part.bits());
 						events += part.size;
 						size += part.charge.bytes();
 					}
@@ -521,10 +661,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					cursor = groups.lowerEntry(cursor.getKey());
 				}
 				long directory = 512L + BUCKETS * 4L + n * 8L;
-				if (oldBytes <= directory + 3L * count + 128) {
+				long tags = Successors.bytes(bits, count);
+				if (oldBytes <= directory + 3L * count + tags + 128) {
 					continue;
 				}
-				try (var memory = LmdbTrigramIndex.reserve(account, directory + 11L * count + 256)) {
+				try (var memory = LmdbTrigramIndex.reserve(account, directory + 11L * count + tags + 256)) {
 					if (memory == null) {
 						return;
 					}
@@ -532,7 +673,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						runs = new Run(null, memory.split(128));
 						bytes += runs.charge.bytes();
 					}
-					runs.first = transpose(runs.first, bases, heads, n, count, directory, memory);
+					runs.first = transpose(runs.first, bases, heads, n, count, bits, directory, memory);
 					bytes += runs.first.charge.bytes() - oldBytes;
 					for (int i = 0; i < n; i++) {
 						release(groups.remove(bases[i]));
@@ -549,7 +690,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private static Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count,
+	private static Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count, int bits,
 			long directory, Charge memory) {
 		long[] sorted = new long[n];
 		int[] ends = new int[BUCKETS + 1];
@@ -574,7 +715,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						if (pass == 0) {
 							ends[bucket + 1]++;
 						} else {
-							values[ends[bucket]++] = (group << SHIFT) | (entry & MASK);
+							// Sort and deduplicate pairs. A shared ID can have several
+							// successors and must remain a candidate for each of them.
+							int tag = part.successors != null && part.bits() == bits
+									? part.successors.get(i)
+									: Successors.UNKNOWN;
+							int position = (group << SHIFT) | (entry & MASK);
+							values[ends[bucket]++] = (position << 5) | tag;
 						}
 					}
 				}
@@ -603,17 +750,22 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 			ends[i] = used;
 		}
+		Successors tags = bits == 0 ? null : new Successors(bits, used);
 		byte[] packed = new byte[3 * used];
 		for (int i = 0; i < used; i++) {
 			if ((i & 16383) == 0) {
 				checkBuild();
 			}
-			int value = values[i];
+			if (tags != null) {
+				tags.put(i, values[i] & Successors.UNKNOWN);
+			}
+			int value = values[i] >>> 5;
 			packed[3 * i] = (byte) (value >>> 16);
 			packed[3 * i + 1] = (byte) (value >>> 8);
 			packed[3 * i + 2] = (byte) value;
 		}
-		return new Block(next, new LmdbAdjacencySharedCharge(memory, directory + packed.length), sorted, ends, packed);
+		long retained = directory + packed.length + Successors.bytes(bits, used);
+		return new Block(next, new LmdbAdjacencySharedCharge(memory, retained), sorted, ends, packed, tags);
 	}
 
 	// Only unpublished, exclusive workers can splice chains. Each segment retains
@@ -690,6 +842,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						source.payload.retain();
 						retained = true;
 						copy.payload = source.payload;
+						copy.successors = source.successors;
 						copy.slab = source.slab;
 						copy.offset = source.offset;
 					} else {
@@ -735,15 +888,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// Counts start at promotion and include collisions. Use them only to rank
 				// complete probes, including those with no sampled occurrences.
 				int at = 0;
-				while (at < count && keys[at] != key && frequency(keys[at]) <= frequency) {
+				while (at < count && (keys[at] & ~MASK) != key && frequency(keys[at]) <= frequency) {
 					at++;
 				}
-				if (at == keys.length || at < count && keys[at] == key) {
+				if (at == keys.length || at < count && (keys[at] & ~MASK) == key) {
 					continue;
 				}
 				count = Math.min(count + 1, keys.length);
 				System.arraycopy(keys, at, keys, at + 1, count - at - 1);
-				keys[at] = key;
+				// Keys are aligned on SHIFT. The low bits carry an optional necessary
+				// successor for this probe only. A terminal window accepts every context.
+				int required = reader.sampled && i < needle.length() ? Successors.code(needle.codePointAt(i)) : 0;
+				keys[at] = key | required;
 				if (count == keys.length && frequency(keys[count - 1]) == 0) {
 					return new Matches(groups.entrySet().iterator(), keys, checkpoint);
 				}
@@ -871,6 +1027,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		final int[] ids;
 		private static final ValueLayout.OfShort END = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
 		private static final ValueLayout.OfInt ENTRY = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+		Successors successors;
+
+		int bits() {
+			return successors == null ? 0 : successors.bits;
+		}
+
+		void sort() {
+			if (successors == null) {
+				Arrays.sort(ids, 0, size);
+			} else {
+				successors.sort(ids, size);
+			}
+		}
+
 		final byte[] packed;
 		Slab slab;
 		int offset;
@@ -889,7 +1059,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// Signed sort puts byte 0x80 first. Store the exclusive end of each high-byte
 		// run and retain all remaining 24 bits, including the full 14-bit ID offset.
 		Segment pack(Charge reservation, Slab slab) {
-			Arrays.sort(ids);
+			sort();
 			byte[] heap = slab == null ? new byte[PACKED_BYTES] : null;
 			MemorySegment data = slab == null ? MemorySegment.ofArray(heap)
 					: slab.data.asSlice(slab.used, PACKED_BYTES);
@@ -905,6 +1075,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				data.set(END, 2 * prefix, (short) at);
 			}
 			Segment result = new Segment(reservation, null, heap, next);
+			if (slab == null && reservation.bytes() > 256L + PACKED_BYTES) {
+				result.successors = successors.resize(size);
+			}
 			result.slab = slab;
 			result.offset = slab == null ? 0 : slab.used;
 			result.sealed = true;
@@ -934,6 +1107,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		void collect(int key, long[] bits) {
+			int required = key & MASK;
+			key &= ~MASK;
 			int from = 0;
 			int limit = size;
 			if (ids == null) {
@@ -956,7 +1131,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			for (int i = from; i < limit; i++) {
 				int offset = (ids != null ? ids[i] : suffix(i)) ^ key;
 				if ((offset & ~MASK) == 0) {
-					bits[offset >>> 6] |= 1L << offset;
+					if (required == 0 || successors == null || successors.allows(i, required)) {
+						bits[offset >>> 6] |= 1L << offset;
+					}
 				} else if (sealed) {
 					break;
 				}
@@ -969,6 +1146,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final class Probe {
 		final Probe next;
 		final int bucket;
+		final int required;
 		Block block;
 		int at;
 		int limit;
@@ -977,6 +1155,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		Probe(Probe next, int key, Block block) {
 			this.next = next;
 			this.bucket = key >>> SHIFT;
+			this.required = key & MASK;
 			this.block = block;
 		}
 
@@ -1028,8 +1207,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						return false;
 					}
 				}
-				int offset = block.read(at++) & MASK;
-				bits[offset >>> 6] |= 1L << offset;
+				if (required == 0 || block.successors == null || block.successors.allows(at, required)) {
+					int offset = block.read(at) & MASK;
+					bits[offset >>> 6] |= 1L << offset;
+				}
+				at++;
 			}
 			return true;
 		}

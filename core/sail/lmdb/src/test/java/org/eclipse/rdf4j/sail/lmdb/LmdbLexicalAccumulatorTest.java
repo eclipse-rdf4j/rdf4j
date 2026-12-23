@@ -240,6 +240,129 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void successorProofKeepsShortAndRepeatedWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			String[] labels = { "Helme", "HELMER", "heLMeT", "helmer helMET", "helme 1", "helme東京" };
+			for (int i = labels.length - 1; i >= 0; i--) {
+				char[] label = labels[i].toCharArray();
+				worker.add(9 + 256L * i, label, label.length);
+			}
+			worker.sealWorker();
+			assertSuccessorIds(worker, "helme", 9, 265, 521, 777, 1033, 1289);
+			assertSuccessorIds(worker, "helmet", 521, 777);
+			assertSuccessorIds(worker, "helmer", 265, 777);
+			assertSuccessorIds(worker, "helme ", 1033);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void assertSuccessorIds(LmdbLexicalAnchors source, String needle, long... expected) {
+		var batch = source.candidates(needle, null);
+		assertNotNull(batch);
+		long[] ids = new long[expected.length + 1];
+		assertEquals(expected.length, batch.applyAsInt(ids), needle);
+		assertArrayEquals(expected, Arrays.copyOf(ids, expected.length));
+		assertEquals(0, batch.applyAsInt(ids));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featureFirstRetainsSuccessorProofAcrossFolds() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var writer = new LmdbLexicalAnchors(account)) {
+			writer.restrict(1607);
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] filler = { '東', (char) (0x5000 + group) };
+				for (int offset = 0; offset < 2090; offset++) {
+					char[] text = group != 0 ? filler : switch (offset) {
+					case 0 -> "helmer".toCharArray();
+					case 1 -> "HELMET".toCharArray();
+					case 63 -> "helmer helmet".toCharArray();
+					case 2048 -> "Helme".toCharArray();
+					case 2089 -> "Helmet".toCharArray();
+					default -> filler;
+					};
+					writer.add(base | ((long) offset << 8), text, text.length);
+				}
+			}
+			writer.sealWorker();
+			assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			long before = writer.bytes();
+			writer.finishPublication();
+			assertTrue(writer.bytes() < before);
+			assertEquals(account.totalChargedBytes(), writer.bytes());
+			assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			assertSuccessorIds(writer, "helme", 9, 265, 16137, 524297, 534793);
+			try (var fold = writer.retain().writable()) {
+				fold.add(521, "helmer".toCharArray(), 6);
+				fold.add(777, "helmet".toCharArray(), 6);
+				assertSuccessorIds(fold, "helmet", 265, 777, 16137, 534793);
+				assertSuccessorIds(fold, "helmer", 9, 521, 16137);
+				assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void refusedSuccessorsPreserveTheOriginalPosting() {
+		var account = new LmdbAdjacencyMemoryAccount(320);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			worker.add(9, "helmer".toCharArray(), 6);
+			worker.add(265, "helmet".toCharArray(), 6);
+			worker.sealWorker();
+			assertTrue(account.refusedCount() > 0);
+			assertEquals(320, worker.bytes());
+			assertSuccessorIds(worker, "helme", 9, 265);
+			assertSuccessorIds(worker, "helmet", 9, 265);
+			assertSuccessorIds(worker, "helmer", 9, 265);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void successorCodesFollowOffsetsThroughPackingAndMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			try (var source = new LmdbLexicalAnchors(account)) {
+				source.restrict(1607);
+				for (int i = 4097; i >= 0; i--) {
+					char[] text = { 'H', 'E', 'L', 'M', 'E', (char) ('A' + i % 26) };
+					source.add(9 + 256L * i, text, text.length);
+				}
+				source.add(9 + 256L * 4098, "helmeİ".toCharArray(), 6);
+				source.add(9 + 256L * 4099, "helme🐾".toCharArray(), 7);
+				source.sealWorker();
+				reader.merge(source);
+			}
+			assertEquals(reader.bytes(), account.totalChargedBytes());
+			for (int i = 0; i < 26; i++) {
+				long[] expected = new long[160];
+				int n = 0;
+				for (int j = i; j < 4098; j += 26) {
+					expected[n++] = 9 + 256L * j;
+				}
+				if (i == 'i' - 'a') {
+					expected[n++] = 9 + 256L * 4098;
+				}
+				assertSuccessorIds(reader, "helme" + (char) ('a' + i), Arrays.copyOf(expected, n));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void emptyGroupsSkipRemainingAnchorProbes() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var worker = new LmdbLexicalAnchors(account)) {
