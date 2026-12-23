@@ -1701,6 +1701,12 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public NativeLmdbQuerySource.NativeAdjacency lexicalPlane() {
+			// The posting covers the entire predicate. Only intersect it with pages inside this window.
+			return boundPredicateOrdinal() < 0 ? null : delegate.lexicalPlane();
+		}
+
+		@Override
 		public int boundPredicateOrdinal() {
 			return bound && delegate.boundPredicateOrdinal() == predicateOrdinal ? 0 : -1;
 		}

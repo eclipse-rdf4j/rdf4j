@@ -660,8 +660,21 @@ final class LmdbNativeParallelKernelAggregate {
 	static boolean usesPagePartitions(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.Node root) {
 		LmdbNativeProducerSchedule schedule = root == null ? null : kernel.producerSchedules.forNode(root);
 		LmdbNativeWeightedPipeline weighted = kernel.countPlan.weights();
-		return schedule != null && schedule.aggregate && schedule.layout.additivePageWeights()
+		return schedule != null && schedule.layout.additivePageWeights()
+				&& (schedule.aggregate || groupedWildcardCount(kernel, schedule))
 				&& (weighted == null || !weighted.overlaps(kernel.pipeline, schedule.firstIndex, schedule.nextIndex));
+	}
+
+	// Predicate grouping can stream without a folded schedule. Every physical quad contributes once
+	// to its predicate, even when a logical object continues across two workers' pages.
+	private static boolean groupedWildcardCount(LmdbNativeKernelIr.Kernel kernel, LmdbNativeProducerSchedule schedule) {
+		return schedule.firstIndex == 0 && schedule.nextIndex == kernel.pipeline.size()
+				&& schedule.layout.deliveryGrain() == LmdbNativeProducerSchedule.QUAD
+				&& schedule.wildcardFilter() >= 0
+				&& kernel.terminal instanceof Aggregate aggregate && aggregate.groupCols.length == 1
+				&& aggregate.groupCols[0] == schedule.layout.predicateCol()
+				&& aggregate.outputs.length == 1 && aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+				&& !aggregate.outputs[0].hookDistinct;
 	}
 
 	// Splitting a lexical page into root ordinals loses its learned mask and prevents

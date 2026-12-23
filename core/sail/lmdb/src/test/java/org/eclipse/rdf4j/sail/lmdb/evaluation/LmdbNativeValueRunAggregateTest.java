@@ -60,6 +60,8 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "4")
 	void wildcardSearchCombinesIndexedAndUncoveredPredicates(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -105,6 +107,47 @@ class LmdbNativeValueRunAggregateTest {
 				if (!strategy.equals("auto")) {
 					assertThat(work).contains(strategy.equals("irKernelWildcard") ? "nativeIrFusedWildcardScansActual=1"
 							: "nativeIrInterpretedWildcardScansActual=1");
+				}
+			}
+			for (var strategy : List.of("irAggregateParallel", "irAggregateParallelInterpreted", "auto",
+					"irAggregate", "irAggregateInterpreted")) {
+				for (boolean grouped : List.of(false, true)) {
+					String count = query.replace("SELECT ?s ?p ?o", grouped ? "SELECT ?p (COUNT(*) AS ?n)"
+							: "SELECT (COUNT(*) AS ?n)") + (grouped ? " GROUP BY ?p" : "");
+					var aggregate = (SailTupleQuery) connection.prepareTupleQuery(count);
+					if (!strategy.equals("auto")) {
+						aggregate.setForcedLmdbExecutionStrategy(strategy);
+					}
+					try (var result = aggregate.evaluate()) {
+						var rows = result.stream()
+								.map(r -> (grouped ? r.getValue("p").stringValue() + " " : "")
+										+ r.getValue("n").stringValue())
+								.toList();
+						if (grouped) {
+							assertThat(rows).containsExactlyInAnyOrder("urn:large 2", "urn:small 1");
+						} else {
+							assertThat(rows).containsExactly("3");
+						}
+					}
+					assertThat(aggregate.explain(Explanation.Level.Telemetry).toString())
+							.as("%s grouped=%s", strategy, grouped)
+							.containsPattern("nativeIr(?:Parallel)?RootsVisitedActual=3\\b");
+				}
+			}
+			// No character in either needle supplies an anchor. The small plane alone contains the hit.
+			for (String needle : List.of(" / ", " / / / ")) {
+				var fallback = connection.prepareTupleQuery(query.replace("Bergen", needle)
+						.replace("SELECT ?s ?p ?o", "SELECT ?p (COUNT(*) AS ?n)") + " GROUP BY ?p");
+				try (var result = fallback.evaluate()) {
+					var rows = result.stream()
+							.map(r -> r.getValue("p").stringValue() + " "
+									+ r.getValue("n").stringValue())
+							.toList();
+					if (needle.equals(" / ")) {
+						assertThat(rows).containsExactly("urn:small 1");
+					} else {
+						assertThat(rows).isEmpty();
+					}
 				}
 			}
 			// An empty posting on the large plane must not hide a new match on the small one.
