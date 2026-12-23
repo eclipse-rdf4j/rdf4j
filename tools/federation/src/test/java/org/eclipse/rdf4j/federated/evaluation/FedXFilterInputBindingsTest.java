@@ -78,6 +78,17 @@ class FedXFilterInputBindingsTest {
 		assertRows(federation, "SELECT * { :n2 :u ?x . { ?x :s :k FILTER(isIRI(?x)) } }", "x=:x2");
 	}
 
+	@ParameterizedTest(name = "SPARQL text: {0}")
+	@ValueSource(booleans = { false, true })
+	void valueOfAnEqualityFilterIsJoinedWithTheOtherValues(boolean sparqlText) throws IOException {
+		Repository federation = federation(sparqlText, ONE, TWO);
+		assertRows(federation, "SELECT * { ?n :u ?x . { ?x :r ?w FILTER(?x = :x2) } }", "n=:n2 w=:x2 x=:x2");
+		assertRows(federation, "SELECT * { ?n :u ?x . { ?x :s ?w FILTER(?x = :x2) } }", "n=:n2 w=:k x=:x2");
+		assertRows(federation, "SELECT * { ?n :u ?x ; :uu ?y . ?x :r ?w ; :t ?k FILTER(?w = :x9) }",
+				"k=:k1 n=:n1 w=:x9 x=:x1 y=:y1");
+		assertRows(federation, "SELECT * { ?n :u ?x OPTIONAL { ?x :r ?w } FILTER(?w = :x9) }", "n=:n1 w=:x9 x=:x1");
+	}
+
 	private static void assertRows(Repository federation, String query, String... expected) {
 		List<String> rows = new ArrayList<>();
 		try (RepositoryConnection connection = federation.getConnection()) {

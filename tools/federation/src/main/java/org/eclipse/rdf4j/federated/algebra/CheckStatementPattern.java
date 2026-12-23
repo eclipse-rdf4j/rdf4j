@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.federated.evaluation.TripleSource;
 import org.eclipse.rdf4j.federated.evaluation.iterator.FilteringIteration;
 import org.eclipse.rdf4j.federated.evaluation.iterator.SingleBindingSetIteration;
 import org.eclipse.rdf4j.federated.structures.QueryInfo;
+import org.eclipse.rdf4j.federated.util.QueryAlgebraUtil;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -184,10 +185,14 @@ public class CheckStatementPattern implements StatementTupleExpr, BoundJoinTuple
 	}
 
 	@Override
-	public CloseableIteration<BindingSet> evaluate(BindingSet bindings)
+	public CloseableIteration<BindingSet> evaluate(BindingSet inputRow)
 			throws QueryEvaluationException {
 
 		StatementPattern st = (StatementPattern) stmt;
+		BindingSet bindings = QueryAlgebraUtil.getInputBindings(st, inputRow);
+		if (bindings == null) {
+			return new EmptyIteration<>();
+		}
 
 		try {
 			// return true if at least one endpoint has a result for this binding set

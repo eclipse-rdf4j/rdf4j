@@ -19,10 +19,10 @@ import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.federated.endpoint.Endpoint;
 import org.eclipse.rdf4j.federated.evaluation.TripleSource;
 import org.eclipse.rdf4j.federated.evaluation.iterator.FilteringIteration;
-import org.eclipse.rdf4j.federated.evaluation.iterator.InsertBindingsIteration;
 import org.eclipse.rdf4j.federated.evaluation.iterator.SingleBindingSetIteration;
 import org.eclipse.rdf4j.federated.exception.IllegalQueryException;
 import org.eclipse.rdf4j.federated.structures.QueryInfo;
+import org.eclipse.rdf4j.federated.util.QueryAlgebraUtil;
 import org.eclipse.rdf4j.federated.util.QueryStringUtil;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -51,7 +51,12 @@ public class ExclusiveStatement extends FedXStatementPattern implements Exclusiv
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(
-			BindingSet bindings) throws QueryEvaluationException {
+			BindingSet inputRow) throws QueryEvaluationException {
+
+		BindingSet bindings = QueryAlgebraUtil.getInputBindings(this, inputRow);
+		if (bindings == null) {
+			return new EmptyIteration<>();
+		}
 
 		CloseableIteration<BindingSet> res = null;
 
@@ -80,11 +85,6 @@ public class ExclusiveStatement extends FedXStatementPattern implements Exclusiv
 					/* all vars are bound, this must be handled as a check query, can occur in joins */
 					if (t.hasStatements(this, bindings, queryInfo, getExecutionDataset())) {
 						res = new SingleBindingSetIteration(bindings);
-						if (boundFilters != null) {
-							// make sure to insert any values from FILTER expressions that are directly
-							// bound in this expression
-							res = new InsertBindingsIteration(res, boundFilters);
-						}
 						return filterExpr == null ? res
 								: new FilteringIteration(filterExpr, res, queryInfo.getStrategy());
 					}
@@ -95,12 +95,6 @@ public class ExclusiveStatement extends FedXStatementPattern implements Exclusiv
 
 			} else {
 				res = t.getStatements(this, bindings, filterExpr, queryInfo);
-			}
-
-			if (boundFilters != null) {
-				// make sure to insert any values from FILTER expressions that are directly
-				// bound in this expression
-				res = new InsertBindingsIteration(res, boundFilters);
 			}
 
 			return res;

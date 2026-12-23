@@ -127,6 +127,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -888,8 +889,12 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 		} else {
 			sources = ((TripleRefJoinGroup) expression).getStatementSources();
 		}
-		return bindings -> evaluateNativeAtStatementSources(NativeGraphQuery.select(expression, bindings), sources,
-				query.getQueryInfo());
+		return bindings -> {
+			BindingSet input = QueryAlgebraUtil.getInputBindings(expression, bindings);
+			return input == null ? new EmptyIteration<>()
+					: evaluateNativeAtStatementSources(NativeGraphQuery.select(expression, input), sources,
+							query.getQueryInfo());
+		};
 	}
 
 	private CloseableIteration<BindingSet> evaluateNativeAtStatementSources(NativeGraphQuery.Prepared prepared,
@@ -1537,10 +1542,14 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	}
 
 	public CloseableIteration<BindingSet> evaluateExclusiveGroup(
-			ExclusiveGroup group, BindingSet bindings) throws RepositoryException,
+			ExclusiveGroup group, BindingSet inputRow) throws RepositoryException,
 			MalformedQueryException, QueryEvaluationException {
-		if (NativeGraphQuery.isRequired(group, bindings)) {
-			return prepareNativeGraphQuery(group).evaluate(bindings);
+		if (NativeGraphQuery.isRequired(group, inputRow)) {
+			return prepareNativeGraphQuery(group).evaluate(inputRow);
+		}
+		BindingSet bindings = QueryAlgebraUtil.getInputBindings(group, inputRow);
+		if (bindings == null) {
+			return new EmptyIteration<>();
 		}
 
 		TripleSource tripleSource = group.getOwnedEndpoint().getTripleSource();
@@ -1551,11 +1560,8 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 				List<TupleExpr> children = new ArrayList<>(group.getExclusiveExpressions().size());
 				group.getExclusiveExpressions().forEach(expression -> children.add(expression.clone()));
 				CloseableIteration<BindingSet> result = evaluate(new NJoin(children, group.getQueryInfo()), bindings);
-				if (group.getFilterExpr() != null) {
-					result = new FilteringIteration(group.getFilterExpr(), result, this);
-				}
-				return group.getBoundFilters() == null ? result
-						: new InsertBindingsIteration(result, group.getBoundFilters());
+				return group.getFilterExpr() == null ? result
+						: new FilteringIteration(group.getFilterExpr(), result, this);
 			}
 			return local.getStatements(group, bindings);
 		}
@@ -1570,11 +1576,6 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 			/* no projection vars, e.g. local vars only, can occur in joins */
 			if (tripleSource.hasStatements(group, bindings)) {
 				CloseableIteration<BindingSet> res = new SingleBindingSetIteration(bindings);
-				if (group.getBoundFilters() != null) {
-					// make sure to insert any values from FILTER expressions that are directly
-					// bound in this expression
-					res = new InsertBindingsIteration(res, group.getBoundFilters());
-				}
 				return group.getFilterExpr() == null ? res : new FilteringIteration(group.getFilterExpr(), res, this);
 			}
 			return new EmptyIteration<>();
@@ -1672,8 +1673,18 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 	 * @throws QueryEvaluationException
 	 */
 	public CloseableIteration<BindingSet> evaluateBoundJoinStatementPattern(
-			StatementTupleExpr stmt, List<BindingSet> bindings)
+			StatementTupleExpr stmt, List<BindingSet> inputRows)
 			throws QueryEvaluationException {
+		List<BindingSet> bindings = new ArrayList<>(inputRows.size());
+		for (BindingSet inputRow : inputRows) {
+			BindingSet row = QueryAlgebraUtil.getInputBindings((TupleExpr) stmt, inputRow);
+			if (row != null) {
+				bindings.add(row);
+			}
+		}
+		if (bindings.isEmpty()) {
+			return new EmptyIteration<>();
+		}
 		if ((!NativeGraphQuery.isRequired((TupleExpr) stmt)
 				&& bindings.stream().anyMatch(row -> NativeGraphQuery.isRequired((TupleExpr) stmt, row)))
 				|| (stmt instanceof StatementPattern statement
@@ -1778,10 +1789,19 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 							stmt.getStatementSources(), stmt.getQueryInfo())
 					: evaluateAtStatementSources(preparedQuery, stmt.getStatementSources(), stmt.getQueryInfo());
 
+			// the query does not return the values that filters have fixed
+			BindingSet fixed = stmt instanceof FilterTuple filtered && filtered.getBoundFilters() != null
+					? filtered.getBoundFilters()
+					: EmptyBindingSet.getInstance();
+			if (!fixed.isEmpty()) {
+				result = new InsertBindingsIteration(result, fixed);
+			}
+
 			FilterValueExpr residualFilter = isEvaluated.get() ? null : filterExpr;
 			result = new BindLeftJoinIteration(result, bindings, row -> {
 				try {
-					return (residualFilter == null || isTrue(residualFilter, row))
+					return QueryResults.bindingSetsCompatible(fixed, row)
+							&& (residualFilter == null || isTrue(residualFilter, row))
 							&& (condition == null || condition.test(row));
 				} catch (ValueExprEvaluationException error) {
 					return false;

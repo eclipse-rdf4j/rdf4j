@@ -22,13 +22,13 @@ import org.eclipse.rdf4j.federated.FederationContext;
 import org.eclipse.rdf4j.federated.endpoint.Endpoint;
 import org.eclipse.rdf4j.federated.evaluation.TripleSource;
 import org.eclipse.rdf4j.federated.evaluation.iterator.FilteringIteration;
-import org.eclipse.rdf4j.federated.evaluation.iterator.InsertBindingsIteration;
 import org.eclipse.rdf4j.federated.evaluation.iterator.SingleBindingSetIteration;
 import org.eclipse.rdf4j.federated.evaluation.union.ParallelPreparedUnionTask;
 import org.eclipse.rdf4j.federated.evaluation.union.ParallelUnionTask;
 import org.eclipse.rdf4j.federated.evaluation.union.WorkerUnionBase;
 import org.eclipse.rdf4j.federated.exception.IllegalQueryException;
 import org.eclipse.rdf4j.federated.structures.QueryInfo;
+import org.eclipse.rdf4j.federated.util.QueryAlgebraUtil;
 import org.eclipse.rdf4j.federated.util.QueryStringUtil;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
@@ -142,7 +142,12 @@ public class TripleRefStatementPattern extends FedXStatementPattern {
 	}
 
 	@Override
-	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) throws QueryEvaluationException {
+	public CloseableIteration<BindingSet> evaluate(BindingSet inputRow) throws QueryEvaluationException {
+
+		BindingSet bindings = QueryAlgebraUtil.getInputBindings(this, inputRow);
+		if (bindings == null) {
+			return new EmptyIteration<>();
+		}
 
 		WorkerUnionBase<BindingSet> union = null;
 		try {
@@ -169,9 +174,6 @@ public class TripleRefStatementPattern extends FedXStatementPattern {
 							/* all vars are bound, this must be handled as a check query, can occur in joins */
 							CloseableIteration<BindingSet> res = handleStatementSourcePatternCheck(
 									bindings);
-							if (boundFilters != null && !(res instanceof EmptyIteration)) {
-								res = new InsertBindingsIteration(res, boundFilters);
-							}
 							return filterExpr == null ? res
 									: new FilteringIteration(filterExpr, res, queryInfo.getStrategy());
 						}
@@ -188,13 +190,7 @@ public class TripleRefStatementPattern extends FedXStatementPattern {
 
 			union.run(); // execute the union in this thread
 
-			if (boundFilters != null) {
-				// make sure to insert any values from FILTER expressions that are directly
-				// bound in this expression
-				return new InsertBindingsIteration(union, boundFilters);
-			} else {
-				return union;
-			}
+			return union;
 
 		} catch (RepositoryException | MalformedQueryException e) {
 			if (union != null) {
