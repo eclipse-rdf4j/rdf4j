@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.common.xml;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 
@@ -49,6 +52,70 @@ class XMLWriterTest {
 		Document document = parse(output.toString());
 		assertThat(document.getDocumentElement().getFirstChild().getNodeValue().replace(" ", ""))
 				.isEqualTo("a---b-");
+	}
+
+	@Test
+	void refusesCharactersThatXmlCannotRepresent() {
+		for (char character : "\0\u0001\b\u000B\f\u000E\u001F\uFFFE\uFFFF".toCharArray()) {
+			String text = "ab" + character;
+			String name = String.format("U+%04X", (int) character);
+			XMLWriter writer = new XMLWriter(new StringWriter());
+
+			assertThatThrownBy(() -> writer.text(text)).isInstanceOf(IOException.class)
+					.hasMessageContaining(name)
+					.hasMessageContaining("index 2");
+			writer.setAttribute("name", text);
+			assertThatThrownBy(() -> writer.startTag("root")).isInstanceOf(IOException.class)
+					.hasMessageContaining(name);
+		}
+	}
+
+	@Test
+	void namesThePositionOfTheCharacterInALongText() {
+		for (int index : new int[] { 1023, 1024, 2047, 5000 }) {
+			String text = "a".repeat(index) + "\u0001" + "a".repeat(10);
+
+			assertThatThrownBy(() -> new XMLWriter(new StringWriter()).text(text)).isInstanceOf(IOException.class)
+					.hasMessageContaining("U+0001")
+					.hasMessageContaining("index " + index + " ");
+		}
+	}
+
+	@Test
+	void keepsEveryCharacterThatXmlCanRepresent() throws Exception {
+		String text = "\t\n\r \u007F\u0085\uD7FF\uE000\uFFFD\uD83D\uDCDA\uDBFF\uDFFF";
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		XMLWriter writer = new XMLWriter(output);
+		writer.setAttribute("name", text);
+		writer.textElement("root", text);
+		writer.endDocument();
+
+		Document document = parse(output.toString(StandardCharsets.UTF_8));
+		assertThat(document.getDocumentElement().getAttribute("name")).isEqualTo(text);
+		assertThat(document.getDocumentElement().getTextContent()).isEqualTo(text);
+	}
+
+	@Test
+	void unpairedSurrogatesLeaveTheDocumentWellFormed() throws Exception {
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		XMLWriter writer = new XMLWriter(output);
+		writer.textElement("root", "a\uD83Db\uDCDA");
+		writer.endDocument();
+
+		assertThat(parse(output.toString(StandardCharsets.UTF_8)).getDocumentElement().getTextContent())
+				.isEqualTo("a?b?");
+	}
+
+	@Test
+	void commentTextCannotMakeTheDocumentUnreadable() throws Exception {
+		StringWriter output = new StringWriter();
+		XMLWriter writer = new XMLWriter(output);
+		writer.startTag("root");
+		writer.comment("page\fbreak \uD83D\uDCDA -\u0001- \uFFFE");
+		writer.endTag("root");
+
+		assertThat(parse(output.toString()).getDocumentElement().getFirstChild().getNodeValue())
+				.contains("page break \uD83D\uDCDA");
 	}
 
 	private static Document parse(String xml) throws Exception {
