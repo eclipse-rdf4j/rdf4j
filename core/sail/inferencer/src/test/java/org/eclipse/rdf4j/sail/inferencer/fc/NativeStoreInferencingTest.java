@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.NotifyingSail;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.nativerdf.NativeStore;
 import org.eclipse.rdf4j.testsuite.sail.InferencingTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -68,6 +69,16 @@ public class NativeStoreInferencingTest extends InferencingTest {
 		return sailStack;
 	}
 
+	@Test
+	public void testRemovedExplicitStatementStaysInferred() {
+		MemInferencingTest.assertRemovedExplicitStatementStaysInferred(createSail());
+	}
+
+	@Test
+	public void testInferredThenAddedStatementIsExplicitOnce() {
+		MemInferencingTest.assertInferredThenAddedStatementIsExplicitOnce(createSail());
+	}
+
 	/** Updates that assert ":rex a :Animal", which the ontology implies already. */
 	static Stream<Arguments> assertionsOfAnInferredStatement() {
 		String retype = "DELETE { :rex a :Dog } INSERT { :rex a :Animal } WHERE { }";
@@ -104,6 +115,9 @@ public class NativeStoreInferencingTest extends InferencingTest {
 		repository = stack.open(dataDir);
 		try {
 			assertTypes(repository, 1, 1, "after reopening the store");
+			update(repository, null, "DELETE DATA { :rex a :Animal }");
+			boolean implied = !update.startsWith("DELETE");
+			assertTypes(repository, 0, implied ? 1 : 0, "after removing the assertion");
 		} finally {
 			repository.shutDown();
 		}

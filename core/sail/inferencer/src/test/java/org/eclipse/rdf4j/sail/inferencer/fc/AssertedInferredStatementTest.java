@@ -92,6 +92,23 @@ class AssertedInferredStatementTest {
 		});
 	}
 
+	@ParameterizedTest(name = "{0}, data in {1}, inferred to default graph: {2}")
+	@MethodSource("setups")
+	void removedAssertionsStayInferredAndCanBeAssertedAgain(Store store, Resource graph,
+			boolean inferToDefaultGraph) {
+		run(store, inferToDefaultGraph, connection -> {
+			transaction(connection, () -> {
+				connection.add(premises(), graph);
+				connection.add(types(), graph);
+			});
+			transaction(connection, () -> connection.remove((Resource) null, RDF.TYPE, null, graph));
+			assertTypes(connection, 0, TYPES, graph, inferToDefaultGraph);
+
+			transaction(connection, () -> connection.add(types(), graph));
+			assertTypes(connection, TYPES, TYPES, graph, inferToDefaultGraph);
+		});
+	}
+
 	private void run(Store store, boolean inferToDefaultGraph, Consumer<RepositoryConnection> scenario) {
 		NotifyingSail sail = store == Store.NATIVE ? new NativeStore(dataDir) : new MemoryStore();
 		SchemaCachingRDFSInferencer inferencer = new SchemaCachingRDFSInferencer(sail);
