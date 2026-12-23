@@ -1826,7 +1826,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (start != null && !distinct) {
 				lexical = start.offer(row);
 			}
-			if (start != null && (lexical == null || lexical.preferDirect())) {
+			if (start != null && (lexical == null || lexical.useDirect(row))) {
 				lexical = null;
 				var input = openDirectScalarFilterAttempt(row, () -> openLexicalStart(row, start));
 				if (input != null) {
@@ -2319,6 +2319,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					directTag = LmdbNativeLexicalCandidates.Offer.TAG;
 					directReason = "LEXICAL_CANDIDATES with at most " + lexical.ids()
 							+ " candidate IDs priced below bound subject probes and filtering, subject to coverage and memory at execution";
+				} else if (lexical != null && lexical.degreeThreshold() > 0) {
+					LmdbNativeStrategyPreview.runtime("lexical access",
+							List.of(LmdbNativeLexicalCandidates.Offer.TAG, "ordinary row offers"),
+							"Selected subject degrees must be checked at execution against at most " + lexical.ids()
+									+ " candidate IDs");
 				} else if (lexical != null) {
 					LmdbNativeStrategyPreview.runtime("lexical access", List.of(LmdbNativeLexicalCandidates.Offer.TAG),
 							"LEXICAL_CANDIDATES with at most " + lexical.ids()

@@ -263,10 +263,18 @@ class LmdbNativeValueRunAggregateTest {
 			for (int i = 0; i < 262144; i++) {
 				var subject = i < 32768 ? hub : vf.createIRI("urn:i" + i);
 				String prefix = i == 0 || i == 32768 ? "Helmet " : "other ";
+				if (i % 128 == 1) {
+					prefix += "Window ";
+				}
 				connection.add(subject, label, vf.createLiteral(prefix + i, "en"));
 			}
 			connection.add(hub, type, vf.createIRI("urn:large"));
 			connection.add(small, type, vf.createIRI("urn:small"));
+			for (int i = 0; i < 128; i++) {
+				var subject = vf.createIRI("urn:i" + (32768 + i));
+				connection.add(subject, type, vf.createIRI("urn:ordinary"));
+				connection.add(i == 1 ? hub : subject, type, vf.createIRI("urn:skewed"));
+			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String query = "SELECT ?item ?label WHERE { ?item <urn:type> <%s> . ?item <urn:label> ?label "
@@ -287,6 +295,32 @@ class LmdbNativeValueRunAggregateTest {
 					assertThat(plan).contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=2");
 				} else {
 					assertThat(plan).containsPattern("rowsScannedActual: 2\\b").doesNotContain("LEXICAL_CANDIDATES");
+				}
+			}
+			for (boolean skewed : List.of(false, true)) {
+				var select = connection.prepareTupleQuery(query.replace("helmet", "window")
+						.formatted(skewed ? "urn:skewed" : "urn:ordinary"));
+				assertThat(select.explain(Explanation.Level.Optimized).toString())
+						.contains(
+								"Selected subject degrees must be checked at execution against at most 2048 candidate IDs");
+				try (var rows = select.evaluate()) {
+					var results = rows.stream().toList();
+					assertThat(results).hasSize(skewed ? 256 : 1);
+					var expected = new HashSet<String>();
+					for (int i = 1; i < (skewed ? 32768 : 2); i += 128) {
+						expected.add("other Window " + (skewed ? i : 32768 + i));
+					}
+					var item = skewed ? hub : vf.createIRI("urn:i32769");
+					assertThat(results).allMatch(row -> row.getValue("item").equals(item));
+					assertThat(results).extracting(row -> row.getValue("label").stringValue())
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+				var telemetry = select.explain(Explanation.Level.Telemetry);
+				if (skewed) {
+					assertThat(telemetry.toString()).contains("LEXICAL_CANDIDATES");
+					assertThat(telemetry.toJson()).containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*2048\\b");
+				} else {
+					assertThat(telemetry.toString()).doesNotContain("LEXICAL_CANDIDATES");
 				}
 			}
 		} finally {

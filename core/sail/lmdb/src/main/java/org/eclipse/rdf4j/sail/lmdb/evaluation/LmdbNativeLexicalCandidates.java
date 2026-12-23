@@ -151,8 +151,15 @@ final class LmdbNativeLexicalCandidates {
 		EXISTS
 	}
 
-	record Offer(Start start, LmdbNativeCostQuote quote, long ids, boolean preferDirect) {
+	record Offer(Start start, LmdbNativeCostQuote quote, long ids, boolean preferDirect,
+			double degreeThreshold) {
 		static final String TAG = "nestedLoop(lexical)";
+
+		boolean useDirect(RowState row) throws IOException {
+			return preferDirect || degreeThreshold > 0
+					&& start.selectedLabelRows(row, start.check.population.objectDegree(),
+							degreeThreshold) >= degreeThreshold;
+		}
 	}
 
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
@@ -208,25 +215,33 @@ final class LmdbNativeLexicalCandidates {
 			if (cost >= startup) {
 				return false;
 			}
+			double threshold = (startup - cost) / filterCost;
+			return selectedLabelRows(row, checks, threshold) < threshold;
+		}
+
+		// Stop at the break-even point. Missing information must favor neither
+		// shortcut, so both comparisons with the unknown result are false.
+		private double selectedLabelRows(RowState row, long checks, double threshold) throws IOException {
+			double rows = 0;
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
 					var selected = lookup.adjacency(check.p.constant, false)) {
 				if (selected == null) {
-					return false;
+					return Double.NaN;
 				}
 				long handle = selected.find(check.o.constant);
 				if (handle <= 0 || selected.size(handle) != checks) {
-					return false;
+					return Double.NaN;
 				}
-				for (int i = 0; i < checks; i++) {
+				for (int i = 0; i < checks && rows < threshold; i++) {
 					row.cancellation.poll(i);
 					long subject = selected.neighborInContextSpan(handle, i);
 					long degree = row.source.exactDegree(labels.p.constant, subject, true).orElse(-1L);
-					cost += degree * filterCost;
-					if (degree < 0 || cost >= startup) {
-						return false;
+					if (degree < 0) {
+						return Double.NaN;
 					}
+					rows += degree;
 				}
-				return true;
+				return rows;
 			}
 		}
 
@@ -300,19 +315,22 @@ final class LmdbNativeLexicalCandidates {
 					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
 					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
 					.add(Feature.SCANNED_ROW, 0, rows, high);
-			double boundCost = 0;
+			double probes = 0;
+			double filterCost = 0;
+			long subjects = 0;
+			long checks = 0;
 			if (probe == Probe.JOIN) {
-				long subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
+				subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
 				if (subjects <= 0 || subjects > statements) {
 					return null;
 				}
-				long checks = check.population.objectDegree();
+				checks = check.population.objectDegree();
 				// Use the same mean fanout as startup, but compare the full posting
 				// price against only the bound probes and their filter evaluations.
 				var prior = LmdbNativeStaticPrior.DEFAULT;
-				boundCost = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE)
-						+ checks * ((double) statements / subjects) * (prior.coefficient(Feature.INTERPRETED_ROW)
-								+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
+				probes = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE);
+				filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
+						+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 				// Budget the optional early rejection and the mandatory join independently.
 				// The latter can multiply a label when the fixed object occurs in multiple graphs.
 				if (checks < subjects) {
@@ -325,9 +343,22 @@ final class LmdbNativeLexicalCandidates {
 			work.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
 			var quote = new LmdbNativeCostQuote(setup.build(), work.build(), rows, false, false);
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			boolean direct = boundCost > 0
-					&& prior.expected(quote.startup()) + prior.expected(quote.streaming()) < boundCost;
-			return new Offer(this, quote, ids, direct);
+			if (probe != Probe.JOIN) {
+				return new Offer(this, quote, ids, false, 0);
+			}
+			double price = prior.expected(quote.startup()) + prior.expected(quote.streaming());
+			boolean direct = price < probes + checks * ((double) statements / subjects) * filterCost;
+			double threshold = 0;
+			// Limit extra probes to one candidate batch. A single heavy subject can
+			// outweigh the posting list even when the mean predicts a cheap join.
+			if (!direct && checks <= LIMIT && statements > subjects && filterCost > 0) {
+				long ceiling = LmdbNativeAdjacencyOverlap.subjectDegreeCeiling(row, labels.p.constant, statements,
+						subjects);
+				if (ceiling * filterCost > price) {
+					threshold = price / filterCost;
+				}
+			}
+			return new Offer(this, quote, ids, direct, threshold);
 		}
 
 		// Only immutable metadata is available to Optimized explain. Never bind a subject
