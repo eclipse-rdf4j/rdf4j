@@ -78,6 +78,51 @@ class LmdbAdjacencyBlockOverlayTest {
 	}
 
 	@Test
+	void repeatedFoldsShareCorrectionsWhenNewReservationsAreRefused() {
+		for (int size : new int[] { 2, 1024, 4096 }) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+			var initial = incomingRange(1, 1, size);
+			var subset = incomingRange(2, size, 1);
+			var novel = incomingRange(3, size + 1, 1);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			try (var latest = LmdbPageSummaries.create(1, account)) {
+				assertThat(latest.install(plane, 1, 0, header, 0)).isTrue();
+				var target = latest.plane(plane);
+				try (var old = LmdbPageSummaries.create(2, account)) {
+					assertThat(old.install(plane, 1, 0, header, 0)).isTrue();
+					assertThat(old.install(plane + 4, 1, 0, header, 0)).isTrue();
+					var source = old.plane(plane);
+					var kind = LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH;
+					source.characters = LmdbCharacterSummary.create(account, kind);
+					source.characters.enableTrigrams(account);
+					source.characters.add(ValueIds.createId(ValueIds.T_LITERAL, 1), "helmet".toCharArray(), 6, 6, 1);
+					var previous = old.plane(plane + 4);
+					previous.changes = LmdbLexicalChanges.fold(source, initial, 130, account);
+					assertThat(previous.changes).isNotNull();
+					long held = account.totalChargedBytes();
+					account.refuseKindForTest(kind);
+					target.changes = LmdbLexicalChanges.fold(previous, subset, 130, account);
+					assertThat(target.changes).as("corrections %s", size).isNotNull().isSameAs(previous.changes);
+					assertThat(account.totalChargedBytes()).isEqualTo(held);
+					assertThat(LmdbLexicalChanges.fold(previous, novel, 130, account)).isNull();
+				}
+				var stream = LmdbLexicalChanges.batches(target, subset, 130, "helmet", true, null);
+				long[] ids = new long[4096];
+				assertThat(stream.applyAsInt(ids)).isEqualTo(size);
+				assertThat(ids[size - 1]).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, size));
+				assertThat(stream.applyAsInt(ids)).isZero();
+			} finally {
+				initial.release();
+				subset.release();
+				novel.release();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void repeatedEditsConsumeOnlyDistinctCorrectionSlots() {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);

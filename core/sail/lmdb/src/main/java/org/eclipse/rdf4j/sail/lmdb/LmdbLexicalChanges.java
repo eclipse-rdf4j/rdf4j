@@ -51,12 +51,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (total > DIRECTORY_LIMIT) {
 			return -1;
 		}
-		if (total <= SINGLE_PASS - previous) {
-			return previous + total;
-		}
-		if (previous == 0 || total <= BATCH_SIZE - previous) {
+		if (previous == 0) {
+			if (total <= SINGLE_PASS) {
+				return total;
+			}
 			int incoming = rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, checkpoint);
-			return incoming == 0 || incoming > BATCH_SIZE - previous ? -1 : previous + incoming;
+			return incoming == 0 || incoming > BATCH_SIZE ? -1 : incoming;
 		}
 		int distinctBound = appendIncoming(source, rows, predicate, null, checkpoint);
 		return distinctBound > BATCH_SIZE ? -1 : distinctBound;
@@ -133,6 +133,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (capacity < 0) {
 			return null;
 		}
+		// Corrections are IDs to verify against the current snapshot, never cached values or weights.
+		if (source.changes != null && capacity == source.changes.keys.length) {
+			return source.changes.retain();
+		}
 		// Include the temporary array as well as the sorted, deduplicated result.
 		var charge = account.tryChargeSearch(192L + 2L * capacity * Long.BYTES);
 		if (charge == null) {
@@ -165,12 +169,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	// Count before reserving, then fill from the same immutable latest-row directory. It has one row per
-	// (plane, predicate, key). Only look for overlap when the unfiltered upper bound could exceed one batch.
+	// (plane, predicate, key). Count only new keys so an unchanged set can be borrowed without copying.
 	private static int appendIncoming(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, long[] output,
 			Runnable checkpoint) {
 		int previous = source.changes == null ? 0 : source.changes.keys.length;
 		int total = rows.latestRowCount();
-		boolean checkOverlap = previous != 0 && total > BATCH_SIZE - previous;
 		boolean poll = checkpoint != null && (output == null || total > SINGLE_PASS);
 		int[] counts = { previous, 0 };
 		rows.forEachLatestRow((generation, generationIndex, row) -> {
@@ -181,7 +184,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					&& generation.rowPredicateAt(row) == predicate) {
 				counts[1]++;
 				long key = generation.rowKeyAt(row);
-				if (!checkOverlap || Arrays.binarySearch(source.changes.keys, key) < 0) {
+				if (previous == 0 || Arrays.binarySearch(source.changes.keys, key) < 0) {
 					if (output != null) {
 						output[counts[0]] = key;
 					}
@@ -190,11 +193,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 		});
 		// A large unrelated overlay still declines. A fully overlapping one retains the old correction set.
-		return output == null && counts[1] == 0 ? -1 : counts[0];
+		return output == null && counts[1] == 0 && total > SINGLE_PASS - previous ? -1 : counts[0];
 	}
 
 	private static long[] collect(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int capacity,
 			Runnable checkpoint) {
+		if (source.changes != null && capacity == source.changes.keys.length) {
+			return source.changes.keys;
+		}
 		long[] changed = new long[capacity];
 		if (source.changes != null) {
 			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.keys.length);
