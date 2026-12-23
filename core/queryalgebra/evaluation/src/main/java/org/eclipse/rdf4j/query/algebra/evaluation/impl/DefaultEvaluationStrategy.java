@@ -788,7 +788,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	private QueryEvaluationStep precompileWithNewContext(TupleExpr expr, boolean admitInvocationInputs) {
 		return precompileWithInitialContext(expr, admitInvocationInputs ? this::precompile
-				: (prepared, context) -> precompileTupleEntry(prepared, context, false, false));
+				: (prepared, context) -> precompileTupleEntry(prepared, context, false, false, null));
 	}
 
 	/** Backend preparation before the common trusted initial-context pipeline. */
@@ -879,7 +879,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	@Override
 	public QueryEvaluationStep precompile(TupleExpr expr, QueryEvaluationContext context) {
-		return precompileTupleEntry(expr, context, false, true);
+		return precompileTupleEntry(expr, context, false, true, null);
 	}
 
 	/** Compiles an internal operand receiving admitted bindings. A null context selects normal default preparation. */
@@ -888,7 +888,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			QueryEvaluationContext context) {
 		if (strategy instanceof DefaultEvaluationStrategy builtin && builtin.usesAdmittedBlankNodeInputs()) {
 			return context == null ? builtin.precompileWithNewContext(expr, false)
-					: builtin.precompileTupleEntry(expr, context, false, false);
+					: builtin.precompileTupleEntry(expr, context, false, false, null);
 		}
 		return context == null ? strategy.precompile(expr) : strategy.precompile(expr, context);
 	}
@@ -896,7 +896,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	/** Enters the complete trusted setup while selecting the ordinary compiler for this operand only. */
 	@InternalUseOnly
 	protected final QueryEvaluationStep precompileGenericTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
-		return precompileTupleEntry(expr, context, true, false);
+		return precompileTupleEntry(expr, context, true, false, null);
 	}
 
 	/**
@@ -1057,11 +1057,6 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				runtimeFeedbackCompilation.set(previous);
 			}
 		}
-	}
-
-	private QueryEvaluationStep precompileTupleEntry(TupleExpr expr, QueryEvaluationContext context, boolean generic,
-			boolean admitInvocationInputs) {
-		return precompileTupleEntry(expr, context, generic, admitInvocationInputs, null);
 	}
 
 	private QueryEvaluationStep precompileTupleEntry(TupleExpr expr, QueryEvaluationContext context, boolean generic,
@@ -1255,6 +1250,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		if (prepared == null) {
 			prepared = precompileStandard(expr, context, compilation);
 		}
+		return attachOriginalPath(expr, prepared, context);
+	}
+
+	private QueryEvaluationStep attachOriginalPath(TupleExpr expr, QueryEvaluationStep prepared,
+			QueryEvaluationContext context) {
 		if (RestrictionCompiler.enabled(this, context) && context.getActiveGraph() != null
 				&& usesStandardPreparation()) {
 			OriginalPathDescriptor path = OriginalPathDescriptor.forRegion(expr);
@@ -1834,12 +1834,91 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				restrictionProvider == null ? null : getCollectionFactory());
 	}
 
+	/**
+	 * Prepares n alternatives in one loop. The parser nests them as n - 1 UNION operators, each the right operand of
+	 * the one before it, and a recursion through {@link #precompile(TupleExpr, QueryEvaluationContext)} for each of
+	 * them overflows the stack for a few hundred alternatives. The alternatives and the UNION operators are prepared in
+	 * the order of that recursion.
+	 */
 	protected QueryEvaluationStep prepare(Union node, QueryEvaluationContext context) throws QueryEvaluationException {
-		QueryEvaluationStep leftQes = precompile(node.getLeftArg(), context);
-		AdaptiveFilterEvaluationStep.recordPrepared(context, node.getLeftArg(), leftQes);
-		QueryEvaluationStep rightQes = precompile(node.getRightArg(), context);
-		AdaptiveFilterEvaluationStep.recordPrepared(context, node.getRightArg(), rightQes);
+		List<Union> unions = new ArrayList<>();
+		List<QueryEvaluationStep> alternatives = new ArrayList<>();
+		QueryEvaluationStep step = null;
+		TupleExpr operand = node;
+		while (step == null) {
+			Union union = (Union) operand;
+			unions.add(union);
+			QueryEvaluationStep left = precompile(union.getLeftArg(), context);
+			AdaptiveFilterEvaluationStep.recordPrepared(context, union.getLeftArg(), left);
+			alternatives.add(left);
+			operand = union.getRightArg();
+			if (!isNextInUnionChain(operand, context)) {
+				step = precompile(operand, context);
+			} else {
+				step = precompileOwnStep(operand, context);
+				if (step != null) {
+					step = trackOperand(operand, step, context);
+				}
+			}
+		}
+		for (int i = unions.size() - 1; i >= 0; i--) {
+			Union union = unions.get(i);
+			AdaptiveFilterEvaluationStep.recordPrepared(context, union.getRightArg(), step);
+			step = prepareUnion(union, alternatives.get(i), step, context);
+			if (i > 0) {
+				AdaptiveFilterEvaluationStep.recordPrepared(context, union, step);
+				step = trackOperand(union, attachOriginalPath(union, step, context), context);
+			}
+		}
+		return step;
+	}
 
+	/**
+	 * Whether the entry of {@link #precompile(TupleExpr, QueryEvaluationContext)} would only repeat for this right
+	 * operand of a UNION what it did for the UNION: same compilation, same prepared tree and no filter region of its
+	 * own.
+	 */
+	private boolean isNextInUnionChain(TupleExpr operand, QueryEvaluationContext context) {
+		if (operand.getClass() != Union.class || !preparesUnionChains()
+				|| !AdaptiveFilterEvaluationStep.isPlanningContext(context)
+				|| AdaptiveFilterEvaluationStep.startsRegion(operand, context)
+				|| runtimeFeedbackCompilation.get() == null) {
+			return false;
+		}
+		Compilation compilation = COMPILATION.get().of(this);
+		return compilation != null && compilation.depth > 0 && compilation.scalar == null
+				&& withPreparedTupleExpr(operand, Function.identity()) == operand;
+	}
+
+	private QueryEvaluationStep trackOperand(TupleExpr operand, QueryEvaluationStep prepared,
+			QueryEvaluationContext context) {
+		QueryEvaluationStep tracked = trackPreparedStep(operand, prepared);
+		AdaptiveFilterEvaluationStep.recordPrepared(context, operand, tracked);
+		return tracked;
+	}
+
+	/**
+	 * Whether the alternatives of nested UNION operators may be prepared in one loop. Then
+	 * {@link #precompile(TupleExpr, QueryEvaluationContext)} is not called for a UNION that is the right operand of
+	 * another one, and {@link #precompileOwnStep(TupleExpr, QueryEvaluationContext)} is asked instead. A subclass that
+	 * intercepts the preparation of operands keeps the recursion unless it opts in.
+	 */
+	@InternalUseOnly
+	protected boolean preparesUnionChains() {
+		return usesStandardPreparation();
+	}
+
+	/**
+	 * The step of a backend that evaluates the expression itself, before the caller adds instrumentation. Null if
+	 * {@link #precompileTupleExpr(TupleExpr, QueryEvaluationContext)} would leave it to the ordinary operator.
+	 */
+	@InternalUseOnly
+	protected QueryEvaluationStep precompileOwnStep(TupleExpr expr, QueryEvaluationContext context) {
+		return null;
+	}
+
+	private QueryEvaluationStep prepareUnion(Union node, QueryEvaluationStep leftQes, QueryEvaluationStep rightQes,
+			QueryEvaluationContext context) {
 		boolean restrictionEnabled = RestrictionCompiler.enabled(this, context);
 		BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> prepareUnion = (left, right) -> {
 			QueryEvaluationStep union = RebindableQueryEvaluationStep.union(node, left, right);

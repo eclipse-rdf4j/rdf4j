@@ -213,6 +213,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				: prepared;
 	}
 
+	/** Whether {@link #prepare} may prepare the expression as the root of a region of movable filters. */
+	public static boolean startsRegion(TupleExpr expression, QueryEvaluationContext context) {
+		return context instanceof PlanningContext planning && planning.regions.containsKey(expression);
+	}
+
 	/** Records the actual return after an extension's preparation or precompile interception. */
 	public static void recordPrepared(QueryEvaluationContext context, TupleExpr expression,
 			QueryEvaluationStep actual) {

@@ -750,15 +750,20 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	 */
 	private QueryEvaluationStep withScopeRestrictionBoundaries(TupleExpr expr, QueryEvaluationContext context,
 			java.util.function.Supplier<QueryEvaluationStep> compile) {
+		if (startsScopeRestrictions(context)) {
+			var boundaries = ScopeRestrictionBoundaries.collect(expr, this);
+			return ScopedValue.where(scopeRestrictionBoundaries, boundaries).call(compile::get);
+		}
+		return compile.get();
+	}
+
+	private boolean startsScopeRestrictions(QueryEvaluationContext context) {
 		if (nativeEnabled && nativeSource != null && !forceRootGeneric && !scopeRestrictionBoundaries.isBound()
 				&& AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context)) {
 			GraphJoinOptimization mode = getQueryExecutionPolicy().graphJoinOptimization();
-			if (mode == GraphJoinOptimization.AUTO || mode == GraphJoinOptimization.REQUIRE_RESTRICTED) {
-				var boundaries = ScopeRestrictionBoundaries.collect(expr, this);
-				return ScopedValue.where(scopeRestrictionBoundaries, boundaries).call(compile::get);
-			}
+			return mode == GraphJoinOptimization.AUTO || mode == GraphJoinOptimization.REQUIRE_RESTRICTED;
 		}
-		return compile.get();
+		return false;
 	}
 
 	@Override
@@ -772,14 +777,10 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	}
 
 	private QueryEvaluationStep precompileWithScopeRestrictions(TupleExpr expr, QueryEvaluationContext context) {
-		if (nativeEnabled && nativeSource != null && !forceRootGeneric && !scopeRestrictionBoundaries.isBound()
-				&& AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context)) {
-			GraphJoinOptimization mode = getQueryExecutionPolicy().graphJoinOptimization();
-			if (mode == GraphJoinOptimization.AUTO || mode == GraphJoinOptimization.REQUIRE_RESTRICTED) {
-				var boundaries = ScopeRestrictionBoundaries.collect(expr, this);
-				return ScopedValue.where(scopeRestrictionBoundaries, boundaries)
-						.call(() -> precompileAtValuePositions(expr, context));
-			}
+		if (startsScopeRestrictions(context)) {
+			var boundaries = ScopeRestrictionBoundaries.collect(expr, this);
+			return ScopedValue.where(scopeRestrictionBoundaries, boundaries)
+					.call(() -> precompileAtValuePositions(expr, context));
 		}
 		return precompileAtValuePositions(expr, context);
 	}
@@ -811,13 +812,13 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		return withValuePositions(positions, () -> {
 			NativeUniformValuesJoin.Hint hint = scopedUniformValues.get();
 			if (hint == null || hint.original() != expr) {
-				return precompileWithPreparedValues(expr, context);
+				return precompileWithPreparedValues(expr, context, false);
 			}
 			// The hint is valid only for this exact child preparation. Suppress it while compiling either
 			// alternative, so a nested or standalone precompile never inherits its parent's sibling facts.
 			scopedUniformValues.remove();
 			try {
-				QueryEvaluationStep ordinary = precompileWithPreparedValues(expr, context);
+				QueryEvaluationStep ordinary = precompileWithPreparedValues(expr, context, false);
 				QueryEvaluationStep restricted = withValuePositions(hint.positions(),
 						() -> LmdbNativeAggregateCompiler.tryCompile(hint.restricted(), context, this, nativeSource));
 				return restricted == null ? ordinary : NativeUniformValuesJoin.guard(hint, ordinary, restricted);
@@ -855,11 +856,30 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 		}
 	}
 
-	private QueryEvaluationStep precompileWithPreparedValues(TupleExpr expr, QueryEvaluationContext context) {
-		return precompileWithPreparedValues(expr, context, false);
+	private QueryEvaluationStep precompileWithPreparedValues(TupleExpr expr, QueryEvaluationContext context,
+			boolean finalTupleResult) {
+		QueryEvaluationStep step = precompileNative(expr, context, finalTupleResult);
+		return step != null ? step : super.precompileTupleExpr(expr, context);
 	}
 
-	private QueryEvaluationStep precompileWithPreparedValues(TupleExpr expr, QueryEvaluationContext context,
+	@Override
+	protected boolean preparesUnionChains() {
+		return true;
+	}
+
+	@Override
+	protected QueryEvaluationStep precompileOwnStep(TupleExpr expr, QueryEvaluationContext context) {
+		if (startsScopeRestrictions(context) || scopedValuePositions.get() == null) {
+			// These scopes have to stay in place while the operands of this expression are prepared.
+			return precompileTupleExpr(expr, context);
+		}
+		// Replaces the positions of the caller's scope if they do not cover this expression.
+		selectValuePositions(expr);
+		return precompileNative(expr, context, false);
+	}
+
+	/** Prepares an expression that the native engine runs or hosts; null if the ordinary operator evaluates it. */
+	private QueryEvaluationStep precompileNative(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
 		if (requireExactOrigins) {
 			NativeExactOriginStep.Admission admission = nativeEnabled && nativeSource != null
@@ -880,12 +900,11 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			return nativeEnabled && hostingSource != null && expr instanceof QueryRoot
 					&& NativeTupleFacts.containsQueryScopedState(expr)
 							? hostGenericRoot(expr, context, this, "exact-origin")
-							: super.precompileTupleExpr(expr, context);
+							: null;
 		}
 		if (nativeEnabled && nativeSource != null) {
 			if (keepsScopeRestrictionBoundary(expr)) {
-				return expr instanceof QueryRoot ? compileHostedPlan(expr, context, finalTupleResult)
-						: super.precompileTupleExpr(expr, context);
+				return expr instanceof QueryRoot ? compileHostedPlan(expr, context, finalTupleResult) : null;
 			}
 			if (keepsGraphRestrictionBoundary(expr, context)) {
 				if (canCompileSelectedPath(expr, context) && nativeSource.hasStatementsInSource()) {
@@ -895,7 +914,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 						return path;
 					}
 				}
-				return super.precompileTupleExpr(expr, context);
+				return null;
 			}
 			if (expr instanceof QueryRoot) {
 				return compileHostedPlan(expr, context, finalTupleResult);
@@ -912,7 +931,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			// A custom factory requires generic operators, but a retained root still needs a fresh NOW per execution.
 			return hostGenericRoot(expr, context, this, "custom-value-factory");
 		}
-		return super.precompileTupleExpr(expr, context);
+		return null;
 	}
 
 	/** Generic hosts also observe the exact authority of independently admitted, projection-less native children. */
