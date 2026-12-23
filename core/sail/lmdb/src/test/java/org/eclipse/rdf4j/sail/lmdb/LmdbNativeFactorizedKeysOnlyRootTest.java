@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -143,6 +144,41 @@ public class LmdbNativeFactorizedKeysOnlyRootTest {
 		assertThat(rows(query)).containsExactlyElementsOf(genericRows(query));
 	}
 
+	/** The keys of the root carry no predicate, so a predicate variable that a filter fixes must be written too. */
+	@Test
+	public void rootReturnsThePredicateThatAFilterFixes() {
+		for (String filter : List.of("?p = ex:pred2", "sameTerm(?p, ex:pred2)", "?p IN (ex:pred2)")) {
+			String query = "PREFIX ex: <" + EX + ">\n"
+					+ "SELECT DISTINCT ?b ?p WHERE { ?a ?p ?c . ?a ex:pred1 ?b . FILTER(" + filter + ") }";
+			assertThat(findMetric(explain(query), "nativeExecutionPath")).startsWith("factorizedRows(")
+					.contains("prefix=keysOnlyRoot");
+			assertThat(rows(query)).allMatch(row -> row.contains(EX + "pred2"))
+					.containsExactlyElementsOf(genericRows(query));
+		}
+	}
+
+	/** The keys of a predicate belong to all of its statements, so they cannot stand for one fixed endpoint. */
+	@Test
+	public void rootKeepsTheObjectThatAFilterFixes() {
+		for (String filter : List.of("?c = ex:c3_1", "sameTerm(?c, ex:c3_1)", "?c IN (ex:c3_1)")) {
+			String query = "PREFIX ex: <" + EX + ">\n"
+					+ "SELECT DISTINCT ?a WHERE { ?a ex:pred1 ?b . ?a ex:pred2 ?c . FILTER(" + filter + ") }";
+			assertThat(rows(query)).containsExactly("[a=" + EX + "car3]");
+		}
+	}
+
+	@Test
+	public void rootKeepsTheSubjectThatAFilterFixes() {
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT DISTINCT ?b WHERE { ?c ex:pred1 ?b . ?a ex:pred1 ?b . FILTER(?c = ex:car3) }";
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			SailTupleQuery forced = (SailTupleQuery) conn.prepareTupleQuery(query);
+			forced.setForcedLmdbExecutionStrategy("factorizedRows");
+			assertThat(QueryResults.asList(forced.evaluate())).hasSize(PRED1_FANOUT)
+					.allMatch(row -> row.getValue("b").stringValue().startsWith(EX + "b3_"));
+		}
+	}
+
 	@Test
 	public void killSwitchFallsBackToTheOrdinaryPrefixWithIdenticalResults() {
 		String query = rootFanoutQuery();
@@ -183,7 +219,12 @@ public class LmdbNativeFactorizedKeysOnlyRootTest {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			return QueryResults.asList(conn.prepareTupleQuery(query).evaluate())
 					.stream()
-					.map(Object::toString)
+					.map(row -> row.getBindingNames()
+							.stream()
+							.sorted()
+							.map(name -> name + "=" + row.getValue(name))
+							.toList()
+							.toString())
 					.sorted()
 					.toList();
 		}

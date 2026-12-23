@@ -448,7 +448,8 @@ final class LmdbNativeFactorizedRows {
 				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
-		if (!root.s.hasSlot() || !root.o.hasSlot()) {
+		// A slot fixed to a constant still filters the edges, which a key enumeration never reads.
+		if (!root.s.hasSlot() || !root.o.hasSlot() || root.s.isConstant() || root.o.isConstant()) {
 			return null;
 		}
 		long fresh = split.fresh[0];
@@ -513,6 +514,9 @@ final class LmdbNativeFactorizedRows {
 		 * key-enumerable view that guarantees non-empty runs — the caller then falls back to the ordinary prefix.
 		 */
 		RowCursor open(RowState row) throws IOException {
+			if (!Term.boundConstantsAgree(pattern, row)) {
+				return EmptyCursor.INSTANCE;
+			}
 			long predicate = pattern.p.lookup(row.slots);
 			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			boolean transferred = false;
@@ -531,7 +535,7 @@ final class LmdbNativeFactorizedRows {
 					return null;
 				}
 				transferred = true;
-				return new KeysOnlyRootCursor(row, liveSlot, depth0Filters, probe, view, keys);
+				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, depth0Filters, probe, view, keys);
 			} finally {
 				if (!transferred) {
 					probe.close();
@@ -546,6 +550,9 @@ final class LmdbNativeFactorizedRows {
 
 		private final RowState row;
 		private final int liveSlot;
+		/** The slot a filter-fixed predicate binds, or -1. A key carries no predicate, so the cursor writes it. */
+		private final int predicateSlot;
+		private final long previousPredicate;
 		private final NativeBooleanFilter[] filters;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.NativeAdjacency view;
@@ -555,7 +562,7 @@ final class LmdbNativeFactorizedRows {
 		private int index;
 		private boolean closed;
 
-		KeysOnlyRootCursor(RowState row, int liveSlot, NativeBooleanFilter[] filters,
+		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeBooleanFilter[] filters,
 				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view,
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys) {
 			this.row = row;
@@ -564,6 +571,11 @@ final class LmdbNativeFactorizedRows {
 			this.probe = probe;
 			this.view = view;
 			this.keys = keys;
+			this.predicateSlot = predicate.slot;
+			this.previousPredicate = predicateSlot < 0 ? UNKNOWN : row.slots[predicateSlot];
+			if (predicateSlot >= 0 && previousPredicate == UNKNOWN) {
+				row.slots[predicateSlot] = predicate.constant;
+			}
 		}
 
 		@Override
@@ -597,6 +609,9 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			closed = true;
+			if (predicateSlot >= 0) {
+				row.slots[predicateSlot] = previousPredicate;
+			}
 			try {
 				keys.close();
 			} catch (Exception ignored) {
