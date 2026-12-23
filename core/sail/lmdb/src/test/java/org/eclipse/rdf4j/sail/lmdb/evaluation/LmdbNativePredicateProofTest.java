@@ -37,6 +37,106 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbNativePredicateProofTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void weighsDisjointBandsAgainstMandatorySibling(@TempDir File dir) {
+		checkBandDriver(dir);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void weighsDisjointBandsWithGenerationEnabled(@TempDir File dir) {
+		checkBandDriver(dir);
+	}
+
+	private static void checkBandDriver(File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var score = vf.createIRI("urn:score");
+			var tag = vf.createIRI("urn:tag");
+			for (var con : List.of(actual, expected)) {
+				con.begin();
+				for (int i = 0; i < 8192; i++) {
+					var subject = vf.createIRI("urn:s" + i);
+					con.add(subject, score, vf.createLiteral(i));
+					if (i >= 1024 && i < 5120) {
+						con.add(subject, score, vf.createLiteral(0));
+					}
+					if (i % 8 == 0) {
+						con.add(subject, tag, vf.createLiteral(i));
+					}
+				}
+				con.add(vf.createIRI("urn:s8000"), vf.createIRI("urn:rare"), vf.createLiteral(1));
+				con.add(vf.createIRI("urn:s8000"), score, vf.createLiteral(8000), vf.createIRI("urn:g"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (int low : new int[] { 0, 100, 7900 }) {
+				for (String name : List.of("rare", "tag")) {
+					String scores = "?s <urn:score> ?o";
+					String tags = "?s <urn:" + name + "> ?t";
+					for (String order : List.of(tags + " . " + scores, scores + " . " + tags)) {
+						String query = "SELECT ?s ?o ?t WHERE { " + order + " FILTER ((?o >= " + low
+								+ " && ?o < " + (low + 16) + ") || (?o >= 8000 && ?o < 8017)) }";
+						var tuple = actual.prepareTupleQuery(query);
+						assertThat(rows(tuple))
+								.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(query)));
+						var plan = tuple.explain(Explanation.Level.Telemetry).toString();
+						if (low != 0 && name.equals("tag")) {
+							// Two POSC reads, each stopping at the first key past its upper bound.
+							assertThat(plan).contains("integerJoinBandRowsActual=34", "range=posc[",
+									"rowsScannedActual: 36\n", "rowsMatchedActual: 34\n");
+						} else {
+							assertThat(plan).contains("0: Pattern(s=?s#0,", "o=?t#1")
+									.doesNotContain("integerJoinBandRowsActual=");
+						}
+					}
+				}
+			}
+			// Add only weight to an existing score. The same 33 keys now cost more than the tag scan.
+			String query = "SELECT ?s ?o ?t WHERE { ?s <urn:tag> ?t . ?s <urn:score> ?o "
+					+ "FILTER ((?o >= 100 && ?o < 116) || (?o >= 8000 && ?o < 8017)) }";
+			var fresh = actual.prepareTupleQuery(query);
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var old = pinned.prepareTupleQuery(query);
+				var before = rows(old);
+				assertThat(before).hasSize(6);
+				for (var con : List.of(actual, expected)) {
+					con.begin();
+					for (int i = 1024; i < 2048; i++) {
+						con.add(vf.createIRI("urn:s" + i), score, vf.createLiteral(100));
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				var after = rows(expected.prepareTupleQuery(query));
+				assertThat(rows(fresh)).hasSize(134).containsExactlyInAnyOrderElementsOf(after);
+				assertThat(fresh.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("integerJoinBandRowsActual=");
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertThat(rows(old)).containsExactlyInAnyOrderElementsOf(before);
+				assertThat(old.explain(Explanation.Level.Telemetry).toString())
+						.contains("integerJoinBandRowsActual=34");
+				assertThat(rows(fresh)).containsExactlyInAnyOrderElementsOf(after);
+				assertThat(fresh.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("integerJoinBandRowsActual=");
+				pinned.commit();
+			}
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	void streamsDisjointBandsBeyondPointBudget(@TempDir File dir) {
 		checkDisjointBands(dir);
 	}

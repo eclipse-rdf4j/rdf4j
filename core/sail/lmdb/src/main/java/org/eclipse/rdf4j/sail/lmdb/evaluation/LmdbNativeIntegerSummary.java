@@ -573,7 +573,9 @@ final class LmdbNativeIntegerSummary {
 				// Disjoint integer preimages have additive quad ranks. Check the whole point budget
 				// before enumerating any keys, then reuse the ranks for probing or pricing the fused scan.
 				ObjectRangeCounts[] ranks = null;
-				if (!decimal && exceptions.length == 0 && ranges.size() > 1 && input instanceof FilterPlan single) {
+				if (!decimal && exceptions.length == 0 && ranges.size() > 1
+						&& (input instanceof FilterPlan
+								|| input instanceof MultiJoinPlan join && join.children.length == 2)) {
 					ranks = new ObjectRangeCounts[ranges.size()];
 					long roots = 0;
 					long quads = 0;
@@ -590,6 +592,10 @@ final class LmdbNativeIntegerSummary {
 					if (roots > keys.length) {
 						long total = view.integerSummaryCount(false);
 						if (quads > 0 && quads < total) {
+							if (input instanceof MultiJoinPlan join) {
+								return bandJoin(join, row, pattern, ranges, ranks, quads);
+							}
+							var single = (FilterPlan) input;
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerRangeBandsActual",
 									ranks.length);
 							return new FilterPlan(pattern, filter, mask, single.termKindFilter, (double) quads / total);
@@ -623,6 +629,44 @@ final class LmdbNativeIntegerSummary {
 				return probePlan(input, row, pattern, view, keys, count, incumbent, decimal);
 			}
 		}
+	}
+
+	/** Compare a stream of disjoint physical ranges with the existing mandatory join order. */
+	private static SlotPlan bandJoin(MultiJoinPlan join, RowState row, PatternPlan pattern,
+			List<LmdbKeyRange> ranges, ObjectRangeCounts[] ranks, long quads) {
+		var sibling = (PatternPlan) join.children[join.children[0] == pattern ? 1 : 0];
+		if (!sibling.plainPredicate() || !sibling.s.hasSlot() || !sibling.o.hasSlot()
+				|| (sibling.producedMask & pattern.producedMask) == 0
+				|| quads >= sibling.population.predicateRows()) {
+			return join;
+		}
+		var facts = LmdbNativeAccessFacts.forRow(pattern, row);
+		double setup = facts == null ? LmdbNativeWork.SEEK : facts.setupWork(pattern.physicalMask(0L));
+		double lookup = LmdbNativeWork.expectedWork(sibling, row, pattern.producedMask);
+		double revised = setup * ranks.length + quads * (1D + lookup);
+		double original = LmdbNativeWork.expectedWork(join, row, 0L);
+		if (!Double.isFinite(original) || !(revised < original)) {
+			return join;
+		}
+		// The count proof covers the adjacency view. Verify the backing index separately because
+		// each half-open range carries raw POSC bytes and the cursor can fall back to LMDB.
+		var domain = row.source.orderedIntegerDomain(UNKNOWN, pattern.p.constant, UNKNOWN, UNKNOWN,
+				TripleIndex.OBJ_IDX);
+		if (domain == null || !"posc".equals(domain.indexFieldSeq())) {
+			return join;
+		}
+		SlotPlan driver = null;
+		for (int i = 0; i < ranks.length; i++) {
+			if (ranks[i].quads() == 0) {
+				continue;
+			}
+			var band = new PatternPlan(pattern.s, pattern.p, pattern.o, pattern.c, pattern.contexts, false,
+					null, domain.indexFieldSeq(), ranges.get(i), ranks[i].quads(), pattern.accessProfile,
+					pattern.population);
+			driver = driver == null ? band : new UnionPlan(driver, band);
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinBandRowsActual", quads);
+		return new MultiJoinPlan(new SlotPlan[] { driver, sibling }, new MaskedFilter[0]);
 	}
 
 	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys,
