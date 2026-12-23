@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -94,6 +95,9 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 					|| !analysis.guaranteedAfter(facts).containsAll(assignment.getBindingNames())) {
 				return;
 			}
+			if (onlyFilterRequiresValue(filter.getArg(), assignment)) {
+				return;
+			}
 
 			if (scansBoundSubject(filter.getArg(), assignment, input)) {
 				return;
@@ -115,6 +119,16 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 			invalidateAncestorMergeJoins(filter);
 			filter.replaceWith(new Join(assignment, filter.getArg().clone()));
 			analysis.invalidate();
+		}
+
+		/**
+		 * A filter such as BOUND proves that a variable of an OPTIONAL has a value, but the OPTIONAL itself still
+		 * returns rows without one. With the anchor's value as input, such a row would pass the BOUND.
+		 */
+		private static boolean onlyFilterRequiresValue(TupleExpr arg, BindingSetAssignment assignment) {
+			Set<String> optionalNames = new HashSet<>(assignment.getBindingNames());
+			optionalNames.retainAll(arg.getBindingNames());
+			return !arg.getAssuredBindingNames().containsAll(optionalNames);
 		}
 
 		/**
