@@ -385,6 +385,12 @@ final class LmdbNativeFactorizedRows {
 			branches[d - flatCount] = new TailBranch(pattern, role, keySlots, freshSlots, freshQuadPos, valueSlots,
 					valueQuadPos, branchFilters.toArray(new NativeBooleanFilter[0]),
 					pattern != null && pattern.rejectsNullContextAtBind());
+			if (n == 2 && flatCount == 1 && minimumFlatCount == 0 && seedMask == 0 && filters.length == 1
+					&& branchFilters.size() == 1 && order[0] instanceof PatternPlan driver
+					&& driver.o.isConstant() && driver.p.isConstant() && driver.s.hasSlot()
+					&& pattern != null && pattern.s.slot == driver.s.slot) {
+				branches[0].driverRows = driver.population.objectDegree();
+			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
 				branches[d - flatCount].lexicalMemory = KernelRuntime.AggregateMemory.forLedger(
@@ -1300,6 +1306,7 @@ final class LmdbNativeFactorizedRows {
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
+		private long driverRows = -1;
 		private int probesBeforeFilter;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		private LmdbNativeStructuralFilter.MaskTree membership;
@@ -1343,6 +1350,9 @@ final class LmdbNativeFactorizedRows {
 			if (checkedMembership) {
 				if (probesBeforeFilter > 0 && --probesBeforeFilter == 0) {
 					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
+					if (postingFilter != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+					}
 				}
 				return;
 			}
@@ -1353,8 +1363,10 @@ final class LmdbNativeFactorizedRows {
 			}
 			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);
 			if (membership == null) {
-				// Do not scan a posting for short joins or for keys served from the memo.
-				probesBeforeFilter = 256;
+				// A known small prefix can be nearly exhausted by the time a posting opens.
+				// For larger drivers still require real probes, since the memo may serve repeated keys.
+				// Unknown or partitioned inputs retain the conservative delay.
+				probesBeforeFilter = driverRows < 0 ? 256 : driverRows >= 512 ? 64 : 0;
 			} else {
 				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 				if (membershipMemory != null) {

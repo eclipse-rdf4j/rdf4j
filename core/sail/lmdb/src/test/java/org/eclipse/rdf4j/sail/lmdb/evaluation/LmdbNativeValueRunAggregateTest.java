@@ -223,6 +223,13 @@ class LmdbNativeValueRunAggregateTest {
 					prefix = "other ";
 				}
 				if (i >= 64 && i < 2112) {
+					if (repeatedGraphs && i < 320) {
+						var small = vf.createIRI("urn:small");
+						connection.add(subject, small, company);
+						if (i == 128) {
+							connection.add(subject, small, company, graph);
+						}
+					}
 					var member = vf.createIRI("urn:member");
 					connection.add(subject, member, company);
 					if (repeatedGraphs && i == 128) {
@@ -286,8 +293,19 @@ class LmdbNativeValueRunAggregateTest {
 			String work = frequent.explain(Explanation.Level.Telemetry).toString();
 			assertThat(work).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
 			if (repeatedGraphs) {
-				assertThat(work).contains("strategy: factorizedRows", "lexicalPostingRejectsActual=")
-						.containsPattern("nativeRowTermDomainEvaluationsActual=[1-9][0-9]{1,2}\\b");
+				assertThat(work)
+						.contains("strategy: factorizedRows", "lexicalPostingRejectsActual=",
+								"lexicalPostingFiltersActual=1")
+						.containsPattern("nativeRowTermDomainEvaluationsActual=[1-7][0-9]{2}\\b");
+				// One duplicate carries this driver just beyond the old warmup. Opening a full posting
+				// at the final probe cannot repay its setup.
+				var small = connection.prepareTupleQuery(query.replace("urn:type", "urn:small").formatted("helmet"));
+				try (var rows = small.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(66);
+				}
+				assertThat(small.explain(Explanation.Level.Telemetry).toString())
+						.contains("strategy: factorizedRows")
+						.doesNotContain("lexicalPostingRejectsActual=", "lexicalPostingFiltersActual=");
 			}
 			LmdbNativeHashJoin.queryMemoryOverride = refused;
 			try {
