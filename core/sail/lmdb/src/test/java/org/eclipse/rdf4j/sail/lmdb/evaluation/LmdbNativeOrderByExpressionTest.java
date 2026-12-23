@@ -15,17 +15,25 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -105,6 +113,76 @@ public class LmdbNativeOrderByExpressionTest {
 		assertThat(LmdbNativeAggregateCompiler.COMPILED.get() - compiledBefore)
 				.as("ORDER BY (expr) must compile natively")
 				.isGreaterThanOrEqualTo(1);
+	}
+
+	/** Promotion to float or double would make these numbers equal in pairs, which is no order for all three. */
+	@Test
+	public void exactAndFloatingNumbersHaveOneOrderForEveryInputOrder() {
+		ValueFactory vf = repository.getValueFactory();
+		assertSortedForEveryInputOrder(List.of(vf.createLiteral(16777216f), vf.createLiteral(16777216.5),
+				vf.createLiteral(16777217), vf.createLiteral(9007199254740992d),
+				vf.createLiteral(new BigDecimal("9007199254740992.5")), vf.createLiteral(9007199254740993L)));
+	}
+
+	/** XML Schema ignores the whitespace around a number, so these literals are not ill-typed. */
+	@Test
+	public void numbersWithWhitespaceAreSortedByValue() {
+		ValueFactory vf = repository.getValueFactory();
+		assertSortedForEveryInputOrder(List.of(vf.createLiteral(1), vf.createLiteral(" 2 ", XSD.INTEGER),
+				vf.createLiteral("\t2.5\n", XSD.DECIMAL), vf.createLiteral(3), vf.createLiteral(" 3.5 ", XSD.DOUBLE),
+				vf.createLiteral(10)));
+	}
+
+	/** Only numbers that promotion makes equal need the slower comparison of the decoded literals. */
+	@Test
+	public void mixedNumbersAreComparedNativelyUnlessPromotionMakesThemEqual() {
+		DecodedValue two = DecodedValue.decimal(BigDecimal.TWO, CoreDatatype.XSD.INTEGER);
+		DecodedValue large = DecodedValue.decimal(new BigDecimal("9007199254740993"), CoreDatatype.XSD.INTEGER);
+		for (CoreDatatype.XSD floating : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
+			DecodedValue rounded = DecodedValue.floating(9007199254740992d, floating);
+			assertThat(LmdbNativeExpressionOps.compareDecoded(two, rounded)).isNegative();
+			assertThat(LmdbNativeExpressionOps.compareDecoded(rounded, two)).isPositive();
+			assertThat(LmdbNativeExpressionOps.compareDecoded(large, rounded)).isNull();
+			assertThat(LmdbNativeExpressionOps.compareDecoded(rounded, large)).isNull();
+		}
+	}
+
+	private void assertSortedForEveryInputOrder(List<Literal> sorted) {
+		ValueFactory vf = repository.getValueFactory();
+		for (int rotation = 0; rotation < sorted.size(); rotation++) {
+			for (boolean reversed : new boolean[] { false, true }) {
+				List<Literal> input = new ArrayList<>(sorted);
+				Collections.rotate(input, rotation);
+				if (reversed) {
+					Collections.reverse(input);
+				}
+				IRI graph = vf.createIRI(EX, "mixed-" + rotation + reversed);
+				try (SailRepositoryConnection conn = repository.getConnection()) {
+					for (int i = 0; i < input.size(); i++) {
+						conn.add(vf.createIRI(EX, "n" + i), vf.createIRI(EX, "mixed"), input.get(i), graph);
+					}
+				}
+				String pattern = "FROM <" + graph + "> WHERE { ?s <" + EX + "mixed> ?v }";
+				assertThat(values("SELECT ?v " + pattern + " ORDER BY ?v")).isEqualTo(sorted);
+				assertThat(values("SELECT ?v " + pattern + " ORDER BY DESC(?v)"))
+						.isEqualTo(sorted.reversed());
+				assertThat(values("SELECT ?v " + pattern + " ORDER BY ?v LIMIT 2")).isEqualTo(sorted.subList(0, 2));
+				assertThat(values("SELECT (MIN(?v) AS ?min) (MAX(?v) AS ?max) " + pattern))
+						.isEqualTo(List.of(sorted.getFirst(), sorted.getLast()));
+			}
+		}
+	}
+
+	private List<Value> values(String query) {
+		List<Value> values = new ArrayList<>();
+		try (SailRepositoryConnection conn = repository.getConnection();
+				var result = conn.prepareTupleQuery(query).evaluate()) {
+			while (result.hasNext()) {
+				var row = result.next();
+				result.getBindingNames().forEach(name -> values.add(row.getValue(name)));
+			}
+		}
+		return values;
 	}
 
 	/** STR keys with a tie under LIMIT: both "1"-keyed rows fill the first two positions, in either order. */
