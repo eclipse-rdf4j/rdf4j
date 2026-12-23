@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -842,6 +843,41 @@ class LmdbLexicalAccumulatorTest {
 				assertArrayEquals(new long[] { 9, 265 }, collectCandidates(copy, "helmet"));
 				assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
 			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void interruptedDriverVisitDoesNotConsumeTheCandidateStream() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helmet".toCharArray();
+			var expected = new HashSet<Long>();
+			for (long i = 1; i <= 8195; i++) {
+				long id = (i & 1) == 0 ? i : Long.MIN_VALUE + i;
+				index.add(id, text, text.length, 1);
+				expected.add(id);
+			}
+			int[] polls = { 0 };
+			var stream = (LexicalPostingBatches) index.candidateBatches("helmet", true, () -> {
+				if (++polls[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			var seen = new HashSet<Long>();
+			assertThrows(CancellationException.class, () -> stream.visitDriver(seen::add));
+			assertEquals(4096, seen.size());
+			seen.clear();
+			assertTrue(stream.visitDriver(seen::add));
+			assertEquals(expected, seen);
+			long[] batch = new long[4096];
+			for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					assertTrue(seen.remove(batch[i]));
+				}
+			}
+			assertTrue(seen.isEmpty());
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -560,6 +561,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			this.count = count;
 			this.checkpoint = checkpoint;
 			next = lists[0].sealed;
+		}
+
+		@Override
+		public boolean visitDriver(LongConsumer visitor) {
+			Posting driver = lists[0];
+			for (var block = driver.sealed; block != null; block = block.previous) {
+				if (checkpoint != null) {
+					checkpoint.run();
+				}
+				for (int i = 0; i < POSTING_LIMIT; i++) {
+					visitor.accept(block.id(i));
+				}
+			}
+			if (checkpoint != null) {
+				checkpoint.run();
+			}
+			for (int i = 0; i < driver.size; i++) {
+				visitor.accept(driver.ids[i]);
+			}
+			return true;
 		}
 
 		@Override

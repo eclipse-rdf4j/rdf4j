@@ -1300,6 +1300,8 @@ final class LmdbNativeFactorizedRows {
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
+		private int probesBeforeFilter;
+		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
 		private LmdbQueryMemoryManager.Reservation membershipMemory;
@@ -1339,6 +1341,9 @@ final class LmdbNativeFactorizedRows {
 				probeCursor = new PatternCursor();
 			}
 			if (checkedMembership) {
+				if (probesBeforeFilter > 0 && --probesBeforeFilter == 0) {
+					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
+				}
 				return;
 			}
 			checkedMembership = true;
@@ -1347,7 +1352,10 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);
-			if (membership != null) {
+			if (membership == null) {
+				// Do not scan a posting for short joins or for keys served from the memo.
+				probesBeforeFilter = 256;
+			} else {
 				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 				if (membershipMemory != null) {
 					incoming = probe.adjacency(pattern.p.constant, false);
@@ -1716,6 +1724,11 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
+				if (ok && postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
+					filters[0].recordPageOutcome(false, 1);
+					return false;
+				}
 				if (ok && incoming != null) {
 					int decision = membership.probe(incoming, row.slots[pattern.o.slot]);
 					if (decision != 0) {
@@ -1763,6 +1776,8 @@ final class LmdbNativeFactorizedRows {
 				}
 			}
 			incoming = null;
+			failure = KernelRuntime.closeResource(postingFilter, failure);
+			postingFilter = null;
 			failure = KernelRuntime.closeResource(membershipMemory, failure);
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;

@@ -41,6 +41,84 @@ final class LmdbNativeLexicalCandidates {
 	// Three posting/intersection buffers and one run handle per candidate, with headers.
 	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L;
 
+	/** One necessary gram for repeated bound probes. Collisions and stale positives require the original filter. */
+	static final class PostingFilter implements AutoCloseable {
+		private static final int WORDS = 4096;
+		private static final int MASK = WORDS * Long.SIZE - 1;
+		private final long[] bits = new long[WORDS];
+		private final Reservation memory;
+
+		private PostingFilter(Reservation memory) {
+			this.memory = memory;
+		}
+
+		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row) throws IOException {
+			if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !filter.capabilities().replaySafe()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
+					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
+				return null;
+			}
+			var search = recipe(filter, pattern.o.slot);
+			var metadata = row.source.accessMetadata();
+			if (search == null || metadata == null || metadata.scope() == null) {
+				return null;
+			}
+			boolean lower = search.mode() == CaseMode.LOWER;
+			long predicate = pattern.p.constant;
+			var profile = metadata.lexicalPostings(predicate, search.needle(), lower);
+			if (profile == null || profile.minimumReads() == 0 || profile.maximumIds() > WORDS * 16L) {
+				return null;
+			}
+			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
+			if (memory == null) {
+				return null;
+			}
+			boolean retained = false;
+			try {
+				var result = new PostingFilter(memory);
+				// The caller's outgoing probe can still have an open iterator. Borrow an independent view.
+				try (var lookup = row.source.newProbe(row.cursorCancellation());
+						var view = lookup.adjacency(predicate, false)) {
+					if (view == null || !(view.lexicalCandidateBatches(search.needle(), lower,
+							row.cursorCancellation()::checkpointNow) instanceof NativeAdjacency.LexicalPostingBatches list)
+							|| !list.visitDriver(result::add)) {
+						return null;
+					}
+				}
+				retained = true;
+				return result;
+			} finally {
+				if (!retained) {
+					memory.close();
+				}
+			}
+		}
+
+		private static long hash(long id) {
+			return (id ^ (id >>> 32)) * 0x9e3779b97f4a7c15L;
+		}
+
+		private void add(long id) {
+			long hash = hash(id);
+			int first = (int) (hash >>> 46);
+			int second = (int) (hash >>> 28) & MASK;
+			bits[first >>> 6] |= 1L << first;
+			bits[second >>> 6] |= 1L << second;
+		}
+
+		boolean rejects(long id) {
+			long hash = hash(id);
+			int first = (int) (hash >>> 46);
+			int second = (int) (hash >>> 28) & MASK;
+			return (bits[first >>> 6] & (1L << first)) == 0 || (bits[second >>> 6] & (1L << second)) == 0;
+		}
+
+		@Override
+		public void close() {
+			memory.close();
+		}
+	}
+
 	/** Complete query-local candidate set for a single fixed incoming scan. Never an acceptance proof. */
 	static final class PageCandidates {
 		private static final int CAPACITY = 4 * LIMIT;

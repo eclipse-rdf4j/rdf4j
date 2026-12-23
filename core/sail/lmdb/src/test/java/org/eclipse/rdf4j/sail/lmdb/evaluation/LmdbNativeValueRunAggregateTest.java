@@ -214,6 +214,12 @@ class LmdbNativeValueRunAggregateTest {
 				String prefix = i == 0 ? "Helmet rare "
 						: i % 2048 == 128 ? "Helmet narrow "
 								: i % 8 == 0 ? "Helmet " : "other ";
+				// Move one posting into the join with all four trigrams but no contiguous match.
+				if (i == 2041) {
+					prefix = "hel elm lme met ";
+				} else if (i == 262136) {
+					prefix = "other ";
+				}
 				if (i >= 64 && i < 2112) {
 					var member = vf.createIRI("urn:member");
 					connection.add(subject, member, company);
@@ -267,10 +273,27 @@ class LmdbNativeValueRunAggregateTest {
 					.contains("nestedLoop(lexical)", "at most 32768 candidate")
 					.doesNotContain("Would select now: nestedLoop(lexical)", "nestedLoop (direct)");
 			try (var rows = frequent.evaluate()) {
-				assertThat(rows.stream().count()).isEqualTo(repeatedGraphs ? 514 : 256);
+				var matches = rows.stream().map(r -> r.getValue("label").stringValue()).toList();
+				assertThat(matches).hasSize(repeatedGraphs ? 514 : 256)
+						.allMatch(labelText -> labelText.startsWith("Helmet "));
 			}
-			assertThat(frequent.explain(Explanation.Level.Telemetry).toString())
-					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+			String work = frequent.explain(Explanation.Level.Telemetry).toString();
+			assertThat(work).doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+			if (repeatedGraphs) {
+				assertThat(work).contains("strategy: factorizedRows", "lexicalPostingRejectsActual=")
+						.containsPattern("nativeRowTermDomainEvaluationsActual=[1-9][0-9]{1,2}\\b");
+			}
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			try {
+				try (var rows = frequent.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(repeatedGraphs ? 514 : 256);
+				}
+				assertThat(frequent.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalPostingRejectsActual=");
+				assertThat(refused.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
 			var selective = connection.prepareTupleQuery(joined.formatted("narrow"));
 			assertThat(selective.explain(Explanation.Level.Optimized).toString())
 					.contains("Would select now: nestedLoop(lexical) (direct)", "at most 128 candidate",
@@ -321,6 +344,25 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(common.explain(Explanation.Level.Telemetry).toString())
 					.containsPattern("rowsScannedActual: " + (repeatedGraphs ? 144 : 128) + "\\b")
 					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+			if (repeatedGraphs) {
+				try (var pinned = repository.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					var previousQuery = pinned.prepareTupleQuery(joined.formatted("helmet"));
+					try (var rows = previousQuery.evaluate()) {
+						assertThat(rows.stream().count()).isEqualTo(514);
+					}
+					connection.add(vf.createIRI("urn:i2041"), label, vf.createLiteral("Helmet new", "en"));
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					try (var rows = frequent.evaluate()) {
+						var labelsNow = rows.stream().map(r -> r.getValue("label").stringValue()).toList();
+						assertThat(labelsNow).hasSize(515).containsOnlyOnce("Helmet new");
+					}
+					try (var rows = previousQuery.evaluate()) {
+						assertThat(rows.stream().count()).isEqualTo(514);
+					}
+					pinned.rollback();
+				}
+			}
 		} finally {
 			repository.shutDown();
 		}

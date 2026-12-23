@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
@@ -1548,6 +1549,15 @@ public interface NativeLmdbQuerySource {
 		@InternalUseOnly
 		interface LexicalPostingBatches extends ToIntFunction<long[]> {
 			long minimumPostingReads();
+
+			/**
+			 * Visit one complete necessary posting list without sorting or deduplication. A true result permits
+			 * rejecting absent IDs only. On refusal or failure discard all callbacks. Does not advance the stream.
+			 */
+			@InternalUseOnly
+			default boolean visitDriver(LongConsumer visitor) {
+				return false;
+			}
 		}
 
 		/**
