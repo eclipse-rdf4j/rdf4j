@@ -542,6 +542,18 @@ public class EvaluationStrategyWithTripleTermsTest {
 
 	@ParameterizedTest(name = "nativeSupport={0}")
 	@ValueSource(booleans = { false, true })
+	void valueThatCannotTakeThePositionMatchesNothing(boolean nativeSupport) {
+		QueryEvaluationStep step = new StrictEvaluationStrategy(createSource(nativeSupport), null)
+				.precompile(tripleRefNode);
+
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getSubjectVar(), vf.createLiteral(1)))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getPredicateVar(), vf.createLiteral(1)))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getPredicateVar(), vf.createBNode("x")))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), vf.createLiteral(1)))).isEmpty();
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
 	void repeatedVariableNeedsEqualComponents(boolean nativeSupport) {
 		IRI x = vf.createIRI("urn:x");
 		IRI y = vf.createIRI("urn:y");

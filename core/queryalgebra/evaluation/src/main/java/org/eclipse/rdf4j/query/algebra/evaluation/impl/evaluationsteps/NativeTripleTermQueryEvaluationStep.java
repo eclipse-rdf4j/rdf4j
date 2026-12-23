@@ -91,6 +91,11 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 			return EMPTY_ITERATION;
 		}
 
+		// Another pattern can bind a value, such as a literal, that no triple term has as subject or predicate.
+		if (subjValue != null && !(subjValue instanceof Resource) || predValue != null && !(predValue instanceof IRI)) {
+			return EMPTY_ITERATION;
+		}
+
 		// in case the
 		CloseableIteration<? extends TripleTerm> sourceIter = tripleSource
 				.getTripleTerms((Resource) subjValue, (IRI) predValue, objValue);

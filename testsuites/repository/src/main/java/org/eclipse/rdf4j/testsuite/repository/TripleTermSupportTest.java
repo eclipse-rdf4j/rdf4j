@@ -173,6 +173,17 @@ public abstract class TripleTermSupportTest {
 		assertThat(result.getFirst().getValue("s")).isEqualTo(vf.createIRI(ns, "c1"));
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"VALUES ?s { \"text\" } ?r rdf:reifies <<( ?s ?p ?o )>>",
+			"VALUES ?p { \"text\" } ?r rdf:reifies <<( ?s ?p ?o )>>" })
+	void literalInSubjectOrPredicateOfTripleTermMatchesNothing(String pattern) {
+		testCon.add(vf.createBNode(), REIFIES, vf.createTripleTerm(bob, FOAF.NAME, nameBob));
+
+		assertThat(QueryResults.asList(testCon.prepareTupleQuery("PREFIX rdf: <" + RDF.NAMESPACE + ">\n"
+				+ "SELECT * WHERE { " + pattern + " }").evaluate())).isEmpty();
+	}
+
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("tripleTermSetups")
 	public void testSparqlUpdateWithTripleTermVariants(String testName, Runnable setup) {

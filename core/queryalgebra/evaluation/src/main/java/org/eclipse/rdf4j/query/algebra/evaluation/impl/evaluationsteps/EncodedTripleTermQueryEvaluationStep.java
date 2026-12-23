@@ -53,6 +53,9 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
 		final Value extValue = StrictEvaluationStrategy.getVarValue(extVar, bindings);
+		if (extValue != null && !(extValue instanceof Resource)) {
+			return EMPTY_ITERATION;
+		}
 		// standard reification iteration
 		// 1. walk over resources used as subjects of (x rdf:type rdf:PROPOSITION_FORM)
 		final CloseableIteration<? extends Resource> iter = new ConvertingIteration<Statement, Resource>(
