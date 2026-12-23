@@ -72,6 +72,32 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.inputs = inputs;
 	}
 
+	private LmdbNativeStringMatcher.Recipe candidateRecipe;
+	private KernelRuntime.MemoryAccount candidateMemory;
+	private LmdbNativeLexicalCandidates.PageCandidates candidates;
+
+	void candidates(LmdbNativeStringMatcher.Recipe recipe, KernelRuntime.MemoryAccount memory) {
+		candidateRecipe = recipe;
+		candidateMemory = memory;
+	}
+
+	@Override
+	public long[] candidateRows(AdjacencyPageCursor page, int count) {
+		// Defer opening until the first ambiguous, non-reducing page. Page-wide proofs
+		// and exact learned masks retain priority, including under a short LIMIT.
+		if (candidateRecipe != null) {
+			var recipe = candidateRecipe;
+			candidateRecipe = null;
+			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, recipe, row, candidateMemory);
+		}
+		if (candidates == null) {
+			return null;
+		}
+		// A pruned page cannot train a complete dictionary summary from its survivors.
+		learning = null;
+		return candidates.select(page, count);
+	}
+
 	private long membershipAccepted;
 	private long membershipRejected;
 
@@ -558,6 +584,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public void close() {
 		learning = null;
 		iriPage = null;
+		if (candidates != null) {
+			candidates = null;
+			candidateMemory.release(LmdbNativeLexicalCandidates.PageCandidates.BYTES);
+		}
 		row.pageProgram = null;
 		var target = row.telemetryTarget;
 		if (generatedWords > 0) {

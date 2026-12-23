@@ -62,6 +62,11 @@ public interface KernelHooks {
 			return null;
 		}
 
+		/** Optional necessary condition only. Every set bit still requires the original root test. */
+		default long[] candidateRows(AdjacencyPageCursor page, int rows) {
+			return null;
+		}
+
 		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
 		default long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 			return -1;

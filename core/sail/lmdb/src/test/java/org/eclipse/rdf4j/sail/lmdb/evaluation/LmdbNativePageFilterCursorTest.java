@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -25,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.util.Values;
@@ -40,6 +42,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,6 +50,65 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "memory", "overflow", "interrupted", "cancelled", "absent", "empty", "fit" })
+	void irCandidatePruningRequiresACompleteStream(String path) {
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		long bytes = LmdbNativeLexicalCandidates.PageCandidates.BYTES;
+		when(memory.tryReserve(bytes)).thenReturn(!path.equals("memory"));
+		var batches = new AtomicInteger();
+		if (!path.equals("absent")) {
+			when(view.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenReturn(ids -> {
+				int n = batches.incrementAndGet();
+				if (path.equals("overflow")) {
+					return n <= 5 ? ids.length : 0;
+				}
+				if (n == 1 && !path.equals("empty")) {
+					ids[0] = Long.MIN_VALUE;
+					ids[1] = 2;
+					return 2;
+				}
+				if (path.equals("cancelled")) {
+					throw new CancellationException();
+				}
+				return path.equals("interrupted") ? -1 : 0;
+			});
+		}
+		when(page.rowAt(0)).thenReturn(2L);
+		when(page.rowAt(63)).thenReturn(Long.MIN_VALUE);
+		when(page.rowAt(64)).thenReturn(2L);
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.candidates(recipe, memory);
+			if (path.equals("cancelled")) {
+				assertThatThrownBy(() -> program.candidateRows(page, 65)).isInstanceOf(CancellationException.class);
+			} else if (path.equals("fit") || path.equals("empty")) {
+				long[] selected = program.candidateRows(page, 65);
+				assertThat(selected[0]).isEqualTo(path.equals("fit") ? Long.MIN_VALUE | 1L : 0L);
+				assertThat(selected[1]).isEqualTo(path.equals("fit") ? 1L : 0L);
+				assertThat(program.matchingRows(0, 65)).isNull();
+				assertThat(program.candidateRows(page, 1)[0]).isEqualTo(path.equals("fit") ? 1L : 0L);
+				verify(memory, never()).release(anyLong());
+			} else {
+				assertThat(program.candidateRows(page, 65)).isNull();
+				assertThat(program.candidateRows(page, 65)).isNull();
+			}
+		}
+		if (path.equals("memory")) {
+			assertThat(batches.get()).isZero();
+			verify(memory, never()).release(anyLong());
+		} else {
+			verify(memory).release(bytes);
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "uncovered", "hub", "interrupted", "fit" })
 	void preflightJoinedBatchesBeforeReadingValues(String path) {

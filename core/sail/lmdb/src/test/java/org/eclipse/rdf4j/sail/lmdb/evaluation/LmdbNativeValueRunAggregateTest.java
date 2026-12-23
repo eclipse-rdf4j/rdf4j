@@ -47,6 +47,51 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
 	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	void irPrunesCandidatesBeforeTestingResidualLabels(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var item = vf.createIRI("urn:item");
+			var match = vf.createLiteral("HeLmEt", "en");
+			connection.begin();
+			// Separate the windows. Membership in both lists cannot prove a substring match.
+			for (int i = 0; i < 262144; i++) {
+				String prefix = i < 8192 ? "helmer elmet " : i < 100000 ? "hel elm lme met " : "other ";
+				connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral(prefix + i, "en"));
+			}
+			connection.add(item, label, match);
+			connection.add(item, label, match, vf.createIRI("urn:graph"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String select = "SELECT ?item ?label WHERE { ?item <urn:label> ?label "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("label")).toList()).containsExactly(match, match);
+				}
+				String json = query.explain(Explanation.Level.Telemetry).toJson();
+				assertThat(json).as(strategy)
+						.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*8193\\b")
+						.containsPattern("\"nativeIrRootsVisitedActual\"\\s*:\\s*8193\\b");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 	void commonSubstringCountsCompanyLabelsInDictionaryOrder(@TempDir File dir) {

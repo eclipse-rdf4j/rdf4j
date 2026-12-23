@@ -83,6 +83,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	private int pageRow = -1;
 	private long[] matchingRows;
+	private boolean exactRows;
 	private int pageRows;
 	private int pageRootBatchFrom = -1;
 	private int pageRootBatchSize;
@@ -595,6 +596,10 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					matchingRows = pageDecision == 0 && !reducePage && pageProgram != null
 							? pageProgram.matchingRows(pageOrdinal - 1, pageRows)
 							: null;
+					exactRows = matchingRows != null;
+					if (!exactRows && pageDecision == 0 && !reducePage && pageProgram != null) {
+						matchingRows = pageProgram.candidateRows(pages, pageRows);
+					}
 					if (!selectPageRow(0)) {
 						matchingRows = null;
 						continue;
@@ -927,7 +932,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	/** The current root passed the first pure filter, even if other rows in its page did not. */
 	public boolean rootFilterMatches() {
-		return pageDecision > 0 || matchingRows != null;
+		return pageDecision > 0 || exactRows;
 	}
 
 	boolean pageRejected() {
@@ -1207,6 +1212,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		ensureOpen();
 		this.cancellation = cancellation;
 		matchingRows = null;
+		exactRows = false;
 		pageRow = -1;
 		pageRows = 0;
 		pageRootBatchFrom = -1;
