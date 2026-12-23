@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
@@ -370,6 +371,156 @@ final class LmdbNativeLexicalCandidates {
 		this.handles = handles;
 	}
 
+	/** One predicate at a time, with duplicate VALUES entries delivered as a factor on each result. */
+	static final class PredicateValues implements FactorizedRowCursor {
+		private final RowState row;
+		private final ValuesRow[] entries;
+		private final FilterPlan search;
+		private final long postings;
+		private long pending;
+		private RowCursor current;
+		private int copies;
+
+		private PredicateValues(RowState row, ValuesRow[] entries, FilterPlan search, long postings) {
+			this.row = row;
+			this.entries = entries;
+			this.search = search;
+			this.postings = postings;
+			pending = -1L >>> (Long.SIZE - entries.length);
+		}
+
+		static PredicateValues match(SlotPlan input, RowState row) {
+			ValuesPlan values;
+			FilterPlan search;
+			if (input instanceof MultiJoinPlan join && join.children.length == 2 && join.filters.length == 1
+					&& join.children[0] instanceof ValuesPlan list && join.children[1] instanceof PatternPlan pattern) {
+				values = list;
+				search = new FilterPlan(pattern, join.filters[0].filter, join.filters[0].mask);
+			} else if (input instanceof JoinPlan join && join.left instanceof ValuesPlan list
+					&& join.right instanceof FilterPlan filtered) {
+				// UNDEF is a wildcard, so the compiler keeps the join boundary.
+				values = list;
+				search = filtered;
+			} else {
+				return null;
+			}
+			if (!(search.arg instanceof PatternPlan pattern) || !pattern.p.hasSlot()
+					|| values.exactFilterRewrite || values.producedMask != (1L << pattern.p.slot)
+					|| values.rows.length == 0 || values.rows.length > Long.SIZE
+					|| search.filterMask != (1L << pattern.o.slot)
+					|| search.groupedReadMask() != search.filterMask
+					|| search.filter.capabilities().effects() != EffectClass.PURE
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return null;
+			}
+			var recipe = recipe(search.filter, pattern.o.slot);
+			var metadata = row.source.accessMetadata();
+			if (recipe == null || metadata == null) {
+				return null;
+			}
+			// Bound proposal work and duplicate tracking to one word. Larger lists keep the ordinary join.
+			long postings = 0;
+			for (long left = -1L >>> (Long.SIZE - values.rows.length); left != 0; left &= left - 1) {
+				int i = Long.numberOfTrailingZeros(left);
+				var entry = values.rows[i];
+				// The compiler may already have propagated a singleton VALUES into a named constant.
+				if (pattern.p.isConstant() && (entry.values.length != 1 || entry.values[0] != pattern.p.constant)) {
+					return null;
+				}
+				if (entry.slots.length == 0) {
+					continue;
+				}
+				long id = entry.values[0];
+				if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI) {
+					continue;
+				}
+				if (postings == 0 && !LmdbNativePageFilterCursor.eligible(fixed(pattern, id), search.filter,
+						search.filterMask, row)) {
+					return null;
+				}
+				if (Start.incoming(search.filter, recipe, row, row.remainingDemand().bounded(), metadata, id) != null) {
+					postings |= 1L << i;
+				}
+				left &= ~duplicates(values.rows, entry, left & (left - 1));
+			}
+			return postings == 0 ? null : new PredicateValues(row, values.rows, search, postings);
+		}
+
+		// Only identical physical bindings can share a scan. UNDEF is an empty row.
+		private static long duplicates(ValuesRow[] entries, ValuesRow entry, long rest) {
+			long result = 0;
+			for (; rest != 0; rest &= rest - 1) {
+				int other = Long.numberOfTrailingZeros(rest);
+				if (Arrays.equals(entry.values, entries[other].values)) {
+					result |= 1L << other;
+				}
+			}
+			return result;
+		}
+
+		private static PatternPlan fixed(PatternPlan pattern, long id) {
+			return new PatternPlan(pattern.s, Term.constantSlot(pattern.p.slot, id), pattern.o, pattern.c,
+					pattern.contexts, pattern.namedContextScope, pattern.statementOrder, pattern.indexName,
+					pattern.range, pattern.staticEstimate);
+		}
+
+		@Override
+		public boolean next() throws IOException {
+			while (current == null || !current.next()) {
+				closeCurrent();
+				if (pending == 0) {
+					return false;
+				}
+				row.cursorCancellation().checkpointNow();
+				int i = Long.numberOfTrailingZeros(pending);
+				pending &= pending - 1;
+				long same = duplicates(entries, entries[i], pending);
+				pending &= ~same;
+				copies = 1 + Long.bitCount(same);
+				if ((postings & (1L << i)) != 0) {
+					var bound = fixed((PatternPlan) search.arg, entries[i].values[0]);
+					current = LmdbNativePageFilterCursor.tryOpen(bound, search.filter, search.filterMask, row);
+				} else if (entries[i].slots.length == 0 && NativeBatch.enabled()) {
+					var scan = LmdbNativeFilteredScan.wildcardArm(search, row);
+					if (scan != null) {
+						int capacity = NativeBatch.rowsForDemand(row);
+						var batch = LmdbWildcardPredicateBatch.tryOpenFiltered(scan, row, capacity);
+						if (batch != null) {
+							current = LmdbWildcardPredicateBatch.asRows(batch, row, capacity, row.remainingDemand());
+						}
+					}
+				}
+				if (current == null) {
+					// Keep the original term authority for synthetic IDs, missing coverage and runtime refusal.
+					var left = new ValuesCursor(new ValuesRow[] { entries[i] }, row);
+					current = new JoinCursor(left, search, row, entries[i].slots.length == 0 ? 0
+							: 1L << entries[i].slots[0]);
+				}
+			}
+			return true;
+		}
+
+		@Override
+		public long multiplicity() {
+			return current instanceof FactorizedRowCursor weighted ? Math.multiplyExact(copies, weighted.multiplicity())
+					: copies;
+		}
+
+		private void closeCurrent() {
+			if (current != null) {
+				var cursor = current;
+				current = null;
+				cursor.close();
+			}
+		}
+
+		@Override
+		public void close() {
+			pending = 0;
+			closeCurrent();
+		}
+	}
+
 	enum Probe {
 		NONE,
 		JOIN,
@@ -659,7 +810,11 @@ final class LmdbNativeLexicalCandidates {
 			if (predicate.isEmpty()) {
 				return null;
 			}
-			long id = predicate.getAsLong();
+			return incoming(filter, search, row, batch, metadata, predicate.getAsLong());
+		}
+
+		private static PostingWork incoming(NativeBooleanFilter filter, Recipe search, RowState row, boolean batch,
+				NativeLmdbQuerySource.AccessMetadata metadata, long id) {
 			var profile = metadata.lexicalPostings(id, search.needle(), search.mode() == CaseMode.LOWER);
 			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY
 					|| batch && !smallPosting(profile)) {

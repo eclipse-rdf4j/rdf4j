@@ -29,6 +29,17 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 	}
 
 	static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches) {
+		return choose(plan, row, seenInputs, seenMatches, false);
+	}
+
+	/** A wildcard VALUES arm has no independent IR producer to choose postings for it. */
+	static LmdbNativeFilteredScan wildcardArm(FilterPlan plan, RowState row) {
+		var scan = choose(plan, row, 0, 0, true);
+		return scan != null && scan.posting != null ? scan : null;
+	}
+
+	private static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches,
+			boolean wildcardArm) {
 		boolean elided = plan instanceof PatternPlan standalone && standalone.p.isConstant();
 		if (row.source == null || row.encounterOrderRequired || row.directLmdbSweep
 				|| !(elided || plan instanceof FilterPlan
@@ -89,7 +100,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			return null;
 		}
 		var demand = row.remainingDemand();
-		if (demand.bounded() && !pattern.p.isConstant() && reverse.rootFilters == 1 && both.size() == 1
+		if ((wildcardArm || demand.bounded()) && !pattern.p.isConstant() && reverse.rootFilters == 1 && both.size() == 1
 				&& both.getFirst().mask == (1L << pattern.o.slot) && LmdbNativeStructuralPlan.cleanInput(row)) {
 			var posting = LmdbNativeLexicalCandidates.Start.incoming(both.getFirst().filter, pattern.o.slot, row, true);
 			if (posting != null) {

@@ -105,6 +105,47 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(only.getValue("o")).isEqualTo(match);
 				assertThat(result.hasNext()).isFalse();
 			}
+			var listed = connection.prepareTupleQuery(query.replace("WHERE {",
+					"WHERE { VALUES ?p { <urn:large> <urn:small> <urn:large> }"));
+			try (var result = listed.evaluate()) {
+				assertThat(result.stream()
+						.map(r -> r.getValue("s").stringValue() + " "
+								+ r.getValue("p").stringValue() + " " + r.getValue("o").stringValue())
+						.toList()).containsExactlyInAnyOrder("urn:i262143 urn:large Bergen",
+								"urn:i262144 urn:large Bergen", "urn:i0 urn:small Bergen",
+								"urn:i262143 urn:large Bergen", "urn:i262144 urn:large Bergen");
+			}
+			assertThat(listed.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=[1-3]\\b");
+			var unbound = connection.prepareTupleQuery(query.replace("WHERE {",
+					"WHERE { VALUES ?p { <urn:large> UNDEF }"));
+			try (var result = unbound.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("p").stringValue()).toList())
+						.containsExactlyInAnyOrder("urn:large", "urn:large", "urn:large", "urn:large", "urn:small");
+			}
+			var single = connection.prepareTupleQuery(query.replace("WHERE {", "WHERE { VALUES ?p { <urn:large> }"));
+			assertThat(single.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=1\\b");
+			assertThat(unbound.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=2\\b")
+					.containsPattern("nativeRowTermDomainEvaluationsActual=[1-4]\\b");
+			var repeated = connection.prepareTupleQuery(query.replace("WHERE {",
+					"WHERE { VALUES ?p { " + "<urn:large> ".repeat(Long.SIZE) + "}"));
+			try (var result = repeated.evaluate()) {
+				assertThat(result.stream().count()).isEqualTo(2L * Long.SIZE);
+			}
+			assertThat(repeated.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b");
+			var mixed = connection.prepareTupleQuery(query.replace("WHERE {",
+					"WHERE { VALUES ?p { <urn:missing> <urn:large> 'invalid' <urn:small> }"));
+			try (var result = mixed.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("p").stringValue()).toList())
+						.containsExactlyInAnyOrder("urn:large", "urn:large", "urn:small");
+			}
+			assertThat(mixed.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b");
 			var control = connection.prepareTupleQuery(query.replace("?s ?p ?o FILTER", "?s <urn:large> ?o FILTER"));
 			assertThat(control.explain(Explanation.Level.Telemetry).toString())
 					.containsPattern("lexicalCandidateIdsActual=1\\b");
@@ -231,6 +272,12 @@ class LmdbNativeValueRunAggregateTest {
 			connection.add(vf.createIRI("urn:new"), small, vf.createLiteral("Tromso"));
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(connection.prepareBooleanQuery(ask.replace("Bergen", "Tromso")).evaluate()).isTrue();
+			var changed = connection.prepareTupleQuery(query.replace("Bergen", "Tromso")
+					.replace("WHERE {", "WHERE { VALUES ?p { <urn:small> <urn:large> <urn:small> }"));
+			try (var result = changed.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList())
+						.containsExactly("urn:new", "urn:new");
+			}
 			var other = connection.prepareTupleQuery(query.replace("Bergen", "Tromso"));
 			try (var result = other.evaluate()) {
 				assertThat(result.stream().map(r -> r.getValue("s").stringValue()).toList()).containsExactly("urn:new");
