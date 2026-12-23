@@ -229,8 +229,8 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 			return QueryEvaluationStep.EMPTY_ITERATION;
 		}
 
-		// The ordinary binding route must not turn a same-named caller binding into a constraint on a
-		// positional DESCRIBE output. Keep the existing behavior for those ambiguous input rows.
+		// The ordinary binding route would turn a same-named caller binding into a constraint on a positional
+		// DESCRIBE output, so those input rows take the route below.
 		if (reuseStatementPreparation && (subject == null || object == null)
 				&& !parentBindings.hasBinding(VARNAME_SUBJECT) && !parentBindings.hasBinding(VARNAME_PREDICATE)
 				&& !parentBindings.hasBinding(VARNAME_OBJECT)) {
@@ -242,7 +242,13 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 		Var objVar = Var.of(VARNAME_OBJECT, object);
 
 		StatementPattern pattern = new StatementPattern(subjVar, predVar, objVar);
-		return strategy.evaluate(pattern, parentBindings);
+		// These names are the positions of the described statements. A caller's binding of the same name belongs to a
+		// variable of the query and must not limit which statements describe a node.
+		QueryBindingSet input = new QueryBindingSet(parentBindings);
+		input.removeBinding(VARNAME_SUBJECT);
+		input.removeBinding(VARNAME_PREDICATE);
+		input.removeBinding(VARNAME_OBJECT);
+		return strategy.evaluate(pattern, input);
 	}
 
 	private CloseableIteration<BindingSet> evaluateExpansion(Value subject, Value object) {
