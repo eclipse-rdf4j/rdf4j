@@ -213,6 +213,31 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
+		// Once the posting cursor is prepared, startup is sunk. Compare only unavoidable
+		// traversal with a conservative bound for a subject-driven join. Every other
+		// subject consumes at least one row, even when all excess labels belong to one hub.
+		boolean preferBoundTraversal(RowState row, NativeAdjacency.LexicalPostingBatches batches) {
+			if (probe != Probe.JOIN || row.remainingDemand().bounded()) {
+				return false;
+			}
+			long checks = check.population.objectDegree();
+			long rows = labels.population.predicateRows();
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double traversal = batches.minimumPostingReads() * prior.coefficient(Feature.SCANNED_ROW);
+			double probes = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE);
+			if (checks <= 0 || rows <= 0 || probes >= traversal) {
+				return false;
+			}
+			long subjects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true).orElse(0);
+			if (subjects <= 0 || subjects > rows) {
+				return false;
+			}
+			double evaluations = (double) checks * (rows - subjects + 1);
+			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return probes + evaluations * filterCost < traversal;
+		}
+
 		static Start match(SlotPlan input) {
 			if (input instanceof FilterPlan filter && filter.arg instanceof PatternPlan pattern) {
 				// The existential label is local. Each matching subject probes the original
@@ -331,6 +356,11 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows) {
+		return resolve(view, recipe, row, joinMemory, checkRows, null);
+	}
+
+	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
+			Reservation joinMemory, long checkRows, Start start) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -339,6 +369,10 @@ final class LmdbNativeLexicalCandidates {
 			var batches = view.lexicalCandidateBatches(recipe.needle(), recipe.mode() == CaseMode.LOWER,
 					row.cursorCancellation()::checkpointNow);
 			if (batches == null) {
+				return null;
+			}
+			if (start != null && batches instanceof NativeAdjacency.LexicalPostingBatches postings
+					&& start.preferBoundTraversal(row, postings)) {
 				return null;
 			}
 			if (joinMemory == null) {

@@ -1544,6 +1544,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Optional traversal price for a full drain. Counts posting reads, never distinct IDs or matches. */
+		@InternalUseOnly
+		interface LexicalPostingBatches extends ToIntFunction<long[]> {
+			long minimumPostingReads();
+		}
+
 		/**
 		 * Optional continuation for a search too large for one array. Each call fills the start of a 4096-ID buffer and
 		 * returns its size, or zero at exhaustion. The complete stream contains each candidate once. Only views

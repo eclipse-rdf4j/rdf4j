@@ -50,6 +50,54 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void pricesPostingTraversalAgainstBoundSubjectProbes(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				String prefix = i == 0 ? "Helmet rare " : i % 8 == 0 ? "Helmet " : "other ";
+				connection.add(subject, label, vf.createLiteral(prefix + i, "en"));
+				if (i < 64) {
+					connection.add(subject, type, company);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), '%s')) }";
+			var rare = connection.prepareTupleQuery(query.formatted("rare"));
+			try (var rows = rare.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactly("Helmet rare 0");
+			}
+			assertThat(rare.explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
+			var common = connection.prepareTupleQuery(query.formatted("helmet"));
+			try (var rows = common.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactlyInAnyOrder("Helmet rare 0", "Helmet 8", "Helmet 16", "Helmet 24", "Helmet 32",
+								"Helmet 40", "Helmet 48", "Helmet 56");
+			}
+			assertThat(common.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("rowsScannedActual: 128\\b")
+					.doesNotContain("LEXICAL_CANDIDATES", "lexicalCandidateScansActual=");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void pricesLabelsOfSelectedSubjectsUnderSkew(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

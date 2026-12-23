@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 
 /**
  * Case-sensitive triples, single-dot patterns and folded counts with optional candidate lists. Blocks follow the
@@ -472,7 +473,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Every driver segment owns its IDs minus those in earlier segments. A worker merge or
 	// a remove/reinsert can place the same ID in nonadjacent segments in arbitrary order.
-	private static final class Batches implements ToIntFunction<long[]> {
+	private static final class Batches implements LexicalPostingBatches {
 		private final Posting[] lists;
 		private final int count;
 		private final Runnable checkpoint;
@@ -485,6 +486,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			this.count = count;
 			this.checkpoint = checkpoint;
 			next = lists[0].sealed;
+		}
+
+		@Override
+		public long minimumPostingReads() {
+			// Each sealed batch also checks the tail and all newer batches for duplicates.
+			// Later intersection probes may short-circuit, so leave them out of this floor.
+			Posting driver = lists[0];
+			long blocks = driver.sealed.count;
+			return (blocks + 1) * driver.size + blocks * (blocks + 1) / 2 * POSTING_LIMIT;
 		}
 
 		@Override
