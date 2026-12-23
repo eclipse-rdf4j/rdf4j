@@ -1575,7 +1575,7 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 					// bound in this expression
 					res = new InsertBindingsIteration(res, group.getBoundFilters());
 				}
-				return res;
+				return group.getFilterExpr() == null ? res : new FilteringIteration(group.getFilterExpr(), res, this);
 			}
 			return new EmptyIteration<>();
 		}
