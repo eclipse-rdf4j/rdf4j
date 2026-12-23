@@ -103,16 +103,30 @@ public final class FrontierStatisticsBuilder {
 					"Frontier statistics pass workspace exceeds the global heap governor");
 		}
 
+		try (buildLease) {
+			return buildAdmitted(directory, generationId, previousGenerationId, snapshot, config, fileOps, executor,
+					observer, nanoTime, currentTimeMillis, partitions);
+		} catch (ArithmeticException overflow) {
+			throw new FrontierStatisticsException(FrontierFallbackReason.MEMORY_PRESSURE,
+					"Frontier statistics build dimensions overflowed 64-bit accounting", overflow);
+		}
+	}
+
+	private static FrontierStatisticsManifest buildAdmitted(Path directory, long generationId,
+			long previousGenerationId, FrontierSnapshotSource snapshot, FrontierStatisticsBuildConfig config,
+			FrontierFileOps fileOps, DerivedStateBuildExecutor executor, FrontierStatisticsBuildObserver observer,
+			LongSupplier nanoTime, LongSupplier currentTimeMillis, BuildPartitions partitions) throws IOException {
 		Path normalized = directory.toAbsolutePath().normalize();
 		fileOps.createDirectories(normalized);
 		long snapshotEpoch = snapshot.snapshotEpoch();
 		long sharedTemporaryBytes = Math.addExact(
 				FrontierOmniBuilder.temporaryBudgetBytes(config), config.joinSampleBudgetBytes());
 		FrontierTemporaryDiskReservation temporaryDisk = new FrontierTemporaryDiskReservation(sharedTemporaryBytes);
-		try (buildLease;
-				FrontierOmniBuilder omni = new FrontierOmniBuilder(
-						normalized, generationId, snapshotEpoch, config, fileOps, partitions.omniPartitions(),
-						partitions.sortMemoryPerCollector(), temporaryDisk)) {
+		FrontierOmniBuilder omni = new FrontierOmniBuilder(
+				normalized, generationId, snapshotEpoch, config, fileOps, partitions.omniPartitions(),
+				partitions.sortMemoryPerCollector(), temporaryDisk);
+		Throwable buildFailure = null;
+		try {
 			long snapshotSequence = snapshot.coveredSequence();
 			long[] expectedRows = { snapshot.rowCount(true), snapshot.rowCount(false) };
 			long datasetRows = saturatingAdd(expectedRows[0], expectedRows[1]);
@@ -166,9 +180,11 @@ public final class FrontierStatisticsBuilder {
 			notifyObserver(observer, new FrontierStatisticsBuildObserver.Progress(
 					FrontierStatisticsBuildPhase.PASS_TWO, datasetRows, datasetRows, expectedVisits,
 					0.0d, 0.0d, -1L));
-			try (FrontierCenterBuilder centers = new FrontierCenterBuilder(
+			FrontierCenterBuilder centers = new FrontierCenterBuilder(
 					normalized, generationId, snapshotEpoch, expectedRows, projectedDistinct, config, fileOps,
-					partitions.centerPartitions(), partitions.sortMemoryPerCollector(), temporaryDisk)) {
+					partitions.centerPartitions(), partitions.sortMemoryPerCollector(), temporaryDisk);
+			Throwable passFailure = null;
+			try {
 				for (int plane = 0; plane < 2; plane++) {
 					int currentPlane = plane;
 					long visitBase = saturatingAdd(datasetRows, plane == 0 ? 0L : expectedRows[0]);
@@ -226,11 +242,42 @@ public final class FrontierStatisticsBuilder {
 						finalSample));
 				return new FrontierStatisticsManifest(generationId, previousGenerationId, snapshotEpoch, snapshotEpoch,
 						snapshotSequence, currentTimeMillis.getAsLong(), maximumTermId[0], descriptors);
+			} catch (IOException | RuntimeException | Error failure) {
+				passFailure = failure;
+				throw failure;
+			} finally {
+				closeAfter(passFailure, centers::close);
 			}
-		} catch (ArithmeticException overflow) {
-			throw new FrontierStatisticsException(FrontierFallbackReason.MEMORY_PRESSURE,
-					"Frontier statistics build dimensions overflowed 64-bit accounting", overflow);
+		} catch (IOException | RuntimeException | Error failure) {
+			buildFailure = failure;
+			throw failure;
+		} finally {
+			closeAfter(buildFailure, omni::close);
 		}
+	}
+
+	/**
+	 * Closes a resource without losing the failure that ended the build. A try-with-resources statement cannot do this:
+	 * without heap for a stack trace the JVM throws one preallocated OutOfMemoryError again and again, and suppressing
+	 * a throwable by itself raises an IllegalArgumentException in place of both.
+	 */
+	private static void closeAfter(Throwable buildFailure, BuildResource resource) throws IOException {
+		try {
+			resource.close();
+		} catch (IOException | RuntimeException | Error cleanupFailure) {
+			if (buildFailure == null) {
+				throw cleanupFailure;
+			}
+			if (cleanupFailure != buildFailure) {
+				buildFailure.addSuppressed(cleanupFailure);
+			}
+		}
+	}
+
+	@FunctionalInterface
+	private interface BuildResource {
+
+		void close() throws IOException;
 	}
 
 	private static void writeTotals(Path directory, long generationId, long epoch, long maximumTermId,

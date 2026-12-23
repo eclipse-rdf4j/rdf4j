@@ -183,6 +183,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageReque
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierProcessBuildBudget;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildObserver;
@@ -9274,7 +9275,11 @@ class LmdbSailStore implements SailStore {
 						}
 					}
 				}
-				try (FrontierReaders readers = admitFrontierReaders(2, true)) {
+				// The caller asked for this build and waits for it: it counts for the background builds of other
+				// stores, but it does not queue behind them.
+				try (FrontierProcessBuildBudget.Reservation heap = FrontierProcessBuildBudget
+						.reserve(statisticsBuildConfig);
+						FrontierReaders readers = admitFrontierReaders(2, true)) {
 					requireNoFrontierWriter();
 					if (!closing) {
 						rebuildFrontierStatisticsV2(readers);
@@ -12232,7 +12237,7 @@ class LmdbSailStore implements SailStore {
 					this::runScheduledFrontierRebuild,
 					estimatorPersistDelayMillis,
 					TimeUnit.MILLISECONDS);
-		} catch (RuntimeException failure) {
+		} catch (RuntimeException | Error failure) {
 			frontierRebuildScheduled.set(false);
 			throw failure;
 		}
@@ -12276,6 +12281,11 @@ class LmdbSailStore implements SailStore {
 		} catch (RuntimeException failure) {
 			retry = true;
 			logger.warn("Background Frontier Statistics V2 rebuild failed", failure);
+		} catch (Error failure) {
+			// In practice an exhausted heap. The statistics are still due and no further commit may ever ask for them.
+			retry = true;
+			logger.warn("Background Frontier Statistics V2 rebuild failed; it will be repeated", failure);
+			throw failure;
 		} finally {
 			frontierRebuildScheduled.set(false);
 			if (frontierRebuildRequestedNanos != requestAtStart) {
@@ -12536,8 +12546,21 @@ class LmdbSailStore implements SailStore {
 		try {
 			lockForFrontierAdmission(frontierRebuildLock);
 			locked = true;
-			try (FrontierReaders readers = admitFrontierReaders(2, false)) {
-				return !closing && rebuildFrontierStatisticsV2(readers);
+			FrontierStatisticsBuildConfig buildConfig = statisticsBuildConfig;
+			FrontierStatisticsHeapGovernor governor = statisticsHeapGovernor;
+			if (closing || buildConfig == null || governor == null) {
+				return false;
+			}
+			// Decided before any reader is admitted, so that a waiting store pins no snapshot.
+			try (FrontierProcessBuildBudget.Reservation heap = FrontierProcessBuildBudget
+					.tryReserve(buildConfig, governor)) {
+				if (heap == null) {
+					logger.debug("Frontier Statistics V2 rebuild waits for the builds of other stores in this process");
+					return false;
+				}
+				try (FrontierReaders readers = admitFrontierReaders(2, false)) {
+					return !closing && rebuildFrontierStatisticsV2(readers);
+				}
 			}
 		} catch (IOException failure) {
 			if (!closing) {
@@ -12632,6 +12655,10 @@ class LmdbSailStore implements SailStore {
 			logger.warn("Failed Frontier Statistics V2 rebuild after {} ms; rebuild remains requested",
 					Math.max(0L, System.nanoTime() - started) / 1_000_000L, failure);
 			return false;
+		} catch (Error failure) {
+			service.recordBuildProgress(FrontierStatisticsBuildPhase.FAILED, 0.0d, -1L,
+					0.0d, Double.NaN, Double.NaN);
+			throw failure;
 		}
 	}
 

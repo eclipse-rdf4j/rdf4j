@@ -780,15 +780,17 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					progress = processor.idle();
 				}
 				backoffMillis = progress ? 10 : Math.min(1000, backoffMillis * 2);
-			} catch (IOException | RuntimeException failure) {
+			} catch (IOException | RuntimeException | Error failure) {
+				// An Error, in practice an exhausted heap, must not end the thread: nothing starts another one, and
+				// once the queued streams hold every admission slot the store would refuse all writers.
+				backoffMillis = Math.min(1000, backoffMillis * 2);
 				lock.lock();
 				try {
 					failedBatches++;
 				} finally {
 					lock.unlock();
 				}
-				logger.warn("Async LMDB value cleanup retained its batch for retry", failure);
-				backoffMillis = Math.min(1000, backoffMillis * 2);
+				logRetainedBatch(failure);
 			} finally {
 				lock.lock();
 				try {
@@ -823,6 +825,14 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					lock.unlock();
 				}
 			}
+		}
+	}
+
+	private static void logRetainedBatch(Throwable failure) {
+		try {
+			logger.warn("Async LMDB value cleanup retained its batch for retry", failure);
+		} catch (OutOfMemoryError exhausted) {
+			// There is no heap to format the message with. The failure is counted and the batch is still queued.
 		}
 	}
 
