@@ -656,7 +656,12 @@ final class LmdbNativePackedFtree {
 		Runtime runtime = null;
 		try {
 			runtime = Runtime.open(plan, row);
-			return runtime == null ? null : new GroupedRowCursor(plan, row, runtime);
+			if (runtime == null) {
+				return null;
+			}
+			GroupedRowCursor cursor = new GroupedRowCursor(plan, row, runtime);
+			cursor.lendRootRun(input.producedMask() & row.boundMask());
+			return cursor;
 		} catch (PackedDecline unsupported) {
 			if (runtime != null)
 				runtime.close();
@@ -7592,6 +7597,10 @@ final class LmdbNativePackedFtree {
 		final int mark;
 		Chunk chunk;
 		PackedProjectionCursor prefix;
+		/** The whole root run as one relation, with its own source lease; null when the root is read as scalar rows. */
+		private BorrowedFactorBatch rootRun;
+		private long rootDependencies;
+		private boolean rootRunServed;
 		boolean closed;
 		int tick;
 
@@ -7635,6 +7644,9 @@ final class LmdbNativePackedFtree {
 					}
 					factors.clear();
 					row.rollback(mark);
+					if (rootRun != null) {
+						return nextRootRun();
+					}
 					if (chunk == null) {
 						chunk = runtime.nextChunk();
 						if (chunk == null) {
@@ -7674,6 +7686,55 @@ final class LmdbNativePackedFtree {
 			}
 		}
 
+		/**
+		 * Lends the run of a one-variable region that the entry row reached with a bound key, instead of copying its
+		 * values into scalar root lanes. The run is the same resolved handle that the root producer holds and has not
+		 * read from yet. A region that depends on no entry binding stays scalar: its rows drive the enclosing plan. So
+		 * does a run of one value, where there is no product to keep apart.
+		 */
+		private void lendRootRun(long entryBindings) {
+			NodePlan root = plan.root;
+			if (entryBindings == 0L || !runtime.borrowEnabled || runtime.exhausted || plan.nodes.length != 1
+					|| !(runtime.roots instanceof RunRootProducer run) || run.contextSensitive || run.size < 2L
+					|| run.offset != 0L || run.limit != run.size || root.unary.length != 1
+					|| root.unary[0].pattern != run.pattern || root.filters.length != 0
+					|| root.witnesses.length != 0) {
+				return;
+			}
+			BorrowedFactorBatch.Source source = run.adjacency.openFactorSource();
+			if (source == null) {
+				return;
+			}
+			try {
+				BorrowedFactorBatch batch = new BorrowedFactorBatch(source, 1);
+				batch.reset(1);
+				if (run.adjacency.borrowRun(run.handle, batch, 0)) {
+					rootRun = batch;
+					rootDependencies = entryBindings;
+					return;
+				}
+			} catch (RuntimeException | Error failure) {
+				LmdbNativeFactorAlgebra.closeSuppressing(source, failure);
+				throw failure;
+			}
+			// The adjacency cannot lend this run. The root producer is untouched and serves it as scalar rows.
+			source.close();
+		}
+
+		/** One scalar prefix, the entry row, carries the whole run. */
+		private boolean nextRootRun() {
+			if (rootRunServed) {
+				close();
+				return false;
+			}
+			rootRunServed = true;
+			for (int i = 0; i < plan.fixedSlots.length; i++) {
+				row.bind(plan.fixedSlots[i], plan.fixedValues[i]);
+			}
+			factors.bind(plan.root.slot, rootRun, 0, rootDependencies);
+			return true;
+		}
+
 		@Override
 		public boolean borrowedSourcesExternallyRetained() {
 			return sourcesExternallyRetained;
@@ -7681,7 +7742,7 @@ final class LmdbNativePackedFtree {
 
 		@Override
 		public long multiplicity() {
-			return prefix.weight();
+			return rootRun != null ? runtime.constantMultiplicity : prefix.weight();
 		}
 
 		@Override
@@ -7696,10 +7757,16 @@ final class LmdbNativePackedFtree {
 			closed = true;
 			factors.clear();
 			try {
-				if (ownsRuntime)
-					runtime.close();
+				if (rootRun != null) {
+					rootRun.source().close();
+				}
 			} finally {
-				row.rollback(mark);
+				try {
+					if (ownsRuntime)
+						runtime.close();
+				} finally {
+					row.rollback(mark);
+				}
 			}
 		}
 	}
