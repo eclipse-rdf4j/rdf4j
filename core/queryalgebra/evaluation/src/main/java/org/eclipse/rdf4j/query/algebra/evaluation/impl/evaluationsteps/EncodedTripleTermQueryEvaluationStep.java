@@ -110,8 +110,10 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 			}
 
 			//
-			private boolean matchValue(Resource theNode, Value value, Var var, MutableBindingSet result,
+			private boolean matchValue(Resource theNode, Value boundValue, Var var, MutableBindingSet result,
 					IRI predicate) {
+				// The variable may have got its value from an earlier component of this triple term.
+				Value value = boundValue == null ? result.getValue(var.getName()) : boundValue;
 				try (CloseableIteration<? extends Statement> valueIter = tripleSource
 						.getStatements(theNode, predicate, null)) {
 
