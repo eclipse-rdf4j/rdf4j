@@ -2153,11 +2153,13 @@ class LmdbNativeValueRunAggregateTest {
 				case 0 -> "ЭРЖЖЖЖ";
 				case 1 -> "東亰";
 				case 2 -> "𐐀🌍";
+				case 4 -> "東京198";
 				default -> "GRO";
 				};
-				connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + i));
+				connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + "-long inventory value " + i));
 				if (i % 4 == 3) {
-					connection.add(vf.createIRI("urn:other" + i), p, vf.createLiteral(prefix + i));
+					connection.add(vf.createIRI("urn:other" + i), p,
+							vf.createLiteral(prefix + "-long inventory value " + i));
 				}
 			}
 			connection.commit();
@@ -2169,12 +2171,15 @@ class LmdbNativeValueRunAggregateTest {
 				select.setIncludeInferred(false);
 				select.setLmdbResultCacheRequested(false);
 				select.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as("first %s", needle)
+						.contains("lexicalScanPagesActual=")
+						.doesNotContain("lexicalMembershipPagesActual=", "nativeIrValueFilterEvaluationsActual=");
 				for (int pass = 0; pass < 2; pass++) {
 					try (var rows = select.evaluate()) {
 						List<String> subjects = rows.stream().map(row -> row.getValue("s").stringValue()).toList();
 						assertThat(subjects).as("%s pass %s", needle, pass).isEqualTo(switch (needle) {
 						case "эрж" -> List.of("urn:s0");
-						case "東京" -> List.of();
+						case "東京" -> List.of("urn:s4");
 						case "東亰" -> List.of("urn:s1");
 						default -> List.of("urn:s2");
 						});
@@ -2183,6 +2188,19 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
 						.contains("lexicalMembershipPagesActual=")
 						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+			}
+			// Mixed scripts need more bits than the exact cache key allows. Still scan resident runs.
+			for (String needle : List.of("東京198", "東京199")) {
+				String mixed = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '"
+						+ needle + "')) }";
+				checkIdentifierCount(connection, strategy, mixed, needle.endsWith("8") ? 1 : 0);
+				var select = (SailTupleQuery) connection.prepareTupleQuery(mixed);
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+						.contains("lexicalScanPagesActual=")
+						.doesNotContain("lexicalMembershipPagesActual=", "nativeIrValueFilterEvaluationsActual=");
 			}
 			// The sixth scalar has only seven suffix bits. U+0436 and U+0636 share them.
 			String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "

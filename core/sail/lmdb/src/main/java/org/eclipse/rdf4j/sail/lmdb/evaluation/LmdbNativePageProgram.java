@@ -83,8 +83,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		candidateMemory = memory;
 	}
 
-	@Override
-	public long[] candidateRows(AdjacencyPageCursor page, int count) {
+	private void openCandidates() {
 		// Defer opening until the first ambiguous, non-reducing page. Page-wide proofs
 		// and exact learned masks retain priority, including under a short LIMIT.
 		if (candidateRecipe != null) {
@@ -93,6 +92,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(view, candidatePredicate, recipe, row,
 					candidateMemory);
 		}
+	}
+
+	@Override
+	public long[] candidateRows(AdjacencyPageCursor page, int count) {
+		openCandidates();
 		if (candidates == null) {
 			return null;
 		}
@@ -100,6 +104,47 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		captureRows = 0;
 		learning = null;
 		return candidates.select(page, count);
+	}
+
+	private static final long FOLDED_SCAN_BYTES = 6144;
+	private LmdbNativeStringMatcher.Recipe foldedRecipe;
+	private NativeLexicalOps.PageReducer foldedScan;
+
+	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe) {
+		rowMembership(LmdbNativeLexicalCandidates.foldedRowKey(recipe), scratch);
+		if (!row.remainingDemand().bounded()) {
+			foldedRecipe = recipe;
+		}
+	}
+
+	private boolean scanFoldedRows(long pageOrdinal, int count) {
+		if (foldedRecipe == null) {
+			return false;
+		}
+		if (foldedScan == null) {
+			openCandidates();
+			if (candidates != null || !candidateMemory.tryReserve(FOLDED_SCAN_BYTES)) {
+				foldedRecipe = null;
+				return false;
+			}
+			try {
+				foldedScan = NativeLexicalOps.foldedContainsReducer(foldedRecipe.needle());
+			} finally {
+				if (foldedScan == null) {
+					candidateMemory.release(FOLDED_SCAN_BYTES);
+				}
+			}
+		}
+		Arrays.fill(mask, 0, (count + 63) >>> 6, 0L);
+		if (foldedScan.reducePage(view, pageOrdinal, mask, count) < 0) {
+			return false;
+		}
+		learning = null;
+		scannedPages++;
+		if (trigram != 0) {
+			view.publishTrigramMatches(pageOrdinal, trigram, mask, count);
+		}
+		return true;
 	}
 
 	private boolean rowOnly;
@@ -126,7 +171,19 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long[] matchingRows(long pageOrdinal, int count) {
-		return loadMatches(pageOrdinal, count, true) >= 0 ? mask : null;
+		// An unencodable needle can still evaluate the complete run but cannot share a mask.
+		if (rowOnly && trigram == 0) {
+			return mask != null && count > 0 && count <= mask.length * Long.SIZE
+					&& scanFoldedRows(pageOrdinal, count) ? mask : null;
+		}
+		if (loadMatches(pageOrdinal, count, true) >= 0) {
+			return mask;
+		}
+		if (captureRows == count && count > 0 && scanFoldedRows(pageOrdinal, count)) {
+			captureRows = 0;
+			return mask;
+		}
+		return null;
 	}
 
 	// Return the exact number of accepted roots, or -1 on a miss. Only row enumeration
@@ -596,6 +653,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public void close() {
 		learning = null;
 		iriPage = null;
+		if (foldedScan != null) {
+			foldedScan = null;
+			candidateMemory.release(FOLDED_SCAN_BYTES);
+		}
 		if (candidates != null) {
 			long rejected = candidates.rejected();
 			candidates = null;

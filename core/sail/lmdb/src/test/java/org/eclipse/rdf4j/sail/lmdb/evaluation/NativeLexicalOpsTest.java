@@ -54,6 +54,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
@@ -408,6 +409,41 @@ final class NativeLexicalOpsTest {
 			assertEquals(needle.isEmpty() ? 1 : 0, reducer.applyAsLong(new byte[] { 0 }), needle);
 			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
 		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void foldedRunsCompareCompleteLabelsAndDeclineLongRecords() {
+		var page = new ByteArrayOutputStream();
+		var labels = List.of("abc🌲Z", "abc🌳Z", "ABCΟΣ", "ABCΟΣΑ", "i", "İ", "HELmEt", "Kelvin", "");
+		byte[] previous = new byte[0];
+		for (int i = 0; i < labels.size(); i++) {
+			byte[] current = labels.get(i).getBytes(StandardCharsets.UTF_8);
+			int prefix = Math.max(0, Arrays.mismatch(previous, current));
+			writeUnsigned(page, (current.length - prefix) << 2 | (prefix == 0 ? 1 : 3));
+			if (prefix > 0) {
+				page.write(prefix);
+			}
+			writeUnsigned(page, 257 + i);
+			page.write(current, prefix, current.length - prefix);
+			previous = current;
+		}
+		for (String needle : List.of("🌳z", "ος", "οσ", "i\u0307", "helmet", "HELMET", "kelvin", "absent")) {
+			long expected = 0;
+			for (int i = 0; i < labels.size(); i++) {
+				if (labels.get(i).toLowerCase(Locale.ROOT).contains(needle)) {
+					expected += 257 + i;
+				}
+			}
+			var reducer = NativeLexicalOps.foldedContainsReducer(needle);
+			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
+			assertEquals(0, reducer.applyAsLong(new byte[] { 0 }), needle);
+		}
+		var oversized = new ByteArrayOutputStream();
+		int length = LmdbNativeStringMatcher.CHUNK_BYTES + 1;
+		writeUnsigned(oversized, length << 2);
+		oversized.writeBytes("A".repeat(length).getBytes(StandardCharsets.UTF_8));
+		assertEquals(-1, NativeLexicalOps.foldedContainsReducer("aa").applyAsLong(oversized.toByteArray()));
 	}
 
 	@Test

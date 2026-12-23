@@ -319,21 +319,27 @@ final class NativeLexicalOps {
 			return null;
 		}
 		if (kind == Kind.STARTS) {
-			return new PageReducer(startsBytes, -1);
+			return new PageReducer(startsBytes, -1, null);
 		}
 		byte[] bytes = new String(needle, 0, needle.length).getBytes(StandardCharsets.UTF_8);
 		int dot = kind == Kind.DOT ? new String(needle, 0, 1).getBytes(StandardCharsets.UTF_8).length : -1;
-		return new PageReducer(bytes, dot);
+		return new PageReducer(bytes, dot, null);
+	}
+
+	static PageReducer foldedContainsReducer(String text) {
+		return contains(text).new PageReducer(text.getBytes(StandardCharsets.UTF_8), -1, text);
 	}
 
 	final class PageReducer implements ToLongFunction<byte[]> {
 		private final byte[] bytes;
 		private final int dot;
+		private final String foldedNeedle;
 		private final byte[] label = new byte[kind == Kind.ENDS ? 255 : 4096];
 		private long[] output;
 		private int maskRows;
 
-		private PageReducer(byte[] bytes, int dot) {
+		private PageReducer(byte[] bytes, int dot, String foldedNeedle) {
+			this.foldedNeedle = foldedNeedle;
 			this.bytes = bytes;
 			this.dot = dot;
 		}
@@ -355,7 +361,7 @@ final class NativeLexicalOps {
 
 		@Override
 		public long applyAsLong(byte[] data) {
-			return reduce(data, bytes, dot, output, label, maskRows);
+			return reduce(data, bytes, dot, output, label, maskRows, foldedNeedle);
 		}
 	}
 
@@ -368,7 +374,8 @@ final class NativeLexicalOps {
 		}
 	}
 
-	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label, int maskRows) {
+	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label, int maskRows,
+			String foldedNeedle) {
 		int row = 0;
 		long sum = 0;
 		int untilCheck = 0;
@@ -449,7 +456,12 @@ final class NativeLexicalOps {
 			// Bound cancellation by expanded work even for repeated labels and empty strings.
 			untilCheck -= size + 1;
 			int end = start + size;
-			int match = first(text, start, end, bytes, dot);
+			if (foldedNeedle != null && size > LmdbNativeStringMatcher.CHUNK_BYTES) {
+				// Let the streaming matcher poll within a long, uncompressed label.
+				return -1;
+			}
+			int match = foldedNeedle == null ? first(text, start, end, bytes, dot)
+					: foldedMatch(text, start, end, bytes, foldedNeedle);
 			int contribution = match < 0 ? 0 : switch (kind) {
 			case BEFORE -> points(text, start, match);
 			case AFTER -> points(text, match + bytes.length, end);
@@ -463,6 +475,35 @@ final class NativeLexicalOps {
 			sum += weighted;
 		}
 		return maskRows == 0 || row == maskRows ? sum : -1;
+	}
+
+	// English and root lowercase map each ASCII byte independently. For other scalars
+	// preserve the evaluator's whole-string mapping, including expansions and final sigma.
+	private static int foldedMatch(byte[] data, int start, int end, byte[] bytes, String needle) {
+		int matched = -1;
+		for (int i = start; i < end; i++) {
+			int c = data[i];
+			if (c < 0) {
+				return new String(data, start, end - start, StandardCharsets.UTF_8).toLowerCase().contains(needle)
+						? start
+						: -1;
+			}
+			if (matched >= 0 || asciiLower(c) != bytes[0] || end - i < bytes.length) {
+				continue;
+			}
+			int j = 1;
+			while (j < bytes.length && asciiLower(data[i + j]) == bytes[j]) {
+				j++;
+			}
+			if (j == bytes.length) {
+				matched = i;
+			}
+		}
+		return matched;
+	}
+
+	private static int asciiLower(int c) {
+		return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 	}
 
 	private static int first(byte[] data, int at, int end, byte[] bytes, int dot) {

@@ -1028,7 +1028,7 @@ final class LmdbNativeLexicalCandidates {
 
 	// A candidate recipe can come from just one conjunct. Only the complete
 	// CONTAINS(LCASE(STR(?o)), constant) expression can share exact results.
-	private static boolean directFoldedStr(NativeBooleanFilter filter, Recipe recipe) {
+	static boolean directFoldedStr(NativeBooleanFilter filter, Recipe recipe) {
 		if (recipe.mode() != CaseMode.LOWER) {
 			return false;
 		}
@@ -1042,9 +1042,9 @@ final class LmdbNativeLexicalCandidates {
 				&& lower.getArgs().getFirst() instanceof Str;
 	}
 
-	static long foldedRowKey(NativeBooleanFilter filter, Recipe recipe) {
+	static long foldedRowKey(Recipe recipe) {
 		String needle = recipe.needle();
-		if (needle.length() > 8 || !directFoldedStr(filter, recipe)) {
+		if (needle.length() > 8) {
 			return 0;
 		}
 		// NativeLexicalOps uses tag 6 with at most 57 payload bits for plain text.
