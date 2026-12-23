@@ -100,6 +100,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int n = ASCII_LETTERS + extra.length;
 		int f = 26 + extra.length;
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
+		// On large multilingual predicates supplemental windows saturate the shared
+		// directory. Allow at most 128 input keys per bucket on average at build time.
+		return allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
+	}
+
+	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
+	// Start with unrestricted anchors so merge can retain the original coverage and payload directly.
+	LmdbTrigramIndex emptyForFold(LmdbAdjacencyMemoryAccount account) {
+		return compatible ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters) : null;
+	}
+
+	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
+			int coverage, boolean outsideLetters) {
 		var charge = reserve(account, 768L + size * 10L);
 		if (charge == null) {
 			return null;
@@ -107,9 +120,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		try {
 			var index = new LmdbTrigramIndex(account, charge, extra, size);
 			index.anchors.restrict(coverage);
-			// On large multilingual predicates supplemental windows saturate the shared
-			// directory. Allow at most 128 input keys per bucket on average at build time.
-			index.outsideLetters = keys <= 128L * MIXED_BUCKETS;
+			index.outsideLetters = outsideLetters;
 			// The same pressure estimate must govern the much larger folded posting lists.
 			// Always allow the short list. Additional batches compete with page publication.
 			index.batchLimit = Math.max(1, coverage * MAX_BATCHES / LmdbLexicalAnchors.ALL);

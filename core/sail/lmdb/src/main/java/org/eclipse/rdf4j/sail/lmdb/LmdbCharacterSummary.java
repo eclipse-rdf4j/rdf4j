@@ -120,7 +120,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		var copy = create(account, MemoryKind.JAVA_METADATA);
 		if (copy != null) {
 			if (trigrams != null) {
-				copy.enableTrigrams(account);
+				copy.trigrams = trigrams.emptyForFold(account);
 			}
 			copy.merge(this);
 		}

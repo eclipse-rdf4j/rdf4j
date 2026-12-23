@@ -1328,6 +1328,50 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "012")
+	void foldRetainsPublishedAlphabetAfterConfigurationChanges() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) '0' << 42 | (long) '1' << 21 | '2') + 1;
+		try (var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			original.enableTrigrams(account);
+			original.add(7, "012".toCharArray(), 3, 3, 2);
+			original.finishPublication();
+			assertEquals(2, original.trigram(key));
+			System.setProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "345");
+			// Leave room for the character counters alone. Refusal must leave the published index intact.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - 8192);
+					var limited = original.copyForFold(account)) {
+				assertNotNull(pressure);
+				assertNotNull(limited);
+				assertFalse(limited.hasTrigrams());
+				assertNull(limited.candidates("012", false));
+				assertArrayEquals(new long[] { 7 }, original.candidates("012", false));
+			}
+			try (var copy = original.copyForFold(account);
+					var fresh = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				fresh.enableTrigrams(account);
+				fresh.add(8, "345".toCharArray(), 3, 3, 1);
+				fresh.finishPublication();
+				copy.reweight("012".toCharArray(), 3, 3, 1);
+				assertEquals(3, copy.trigram(key));
+				assertEquals(2, original.trigram(key));
+				assertArrayEquals(new long[] { 7 }, copy.candidates("012", false));
+				assertNull(copy.candidates("345", false));
+				assertArrayEquals(new long[] { 8 }, fresh.candidates("345", false));
+				assertNull(fresh.candidates("012", false));
+				copy.merge(fresh);
+				assertNull(copy.candidates("012", false));
+				assertNull(copy.candidates("345", false));
+				try (var next = copy.copyForFold(account)) {
+					assertFalse(next.hasTrigrams());
+				}
+				assertArrayEquals(new long[] { 7 }, original.candidates("012", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void outsideLettersShareCandidateBucketsAcrossFolds() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var base = LmdbTrigramIndex.create(account);
