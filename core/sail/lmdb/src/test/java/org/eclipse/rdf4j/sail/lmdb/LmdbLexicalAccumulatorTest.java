@@ -44,6 +44,40 @@ import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
 	@Test
+	void repeatedWindowsSharePostingWork() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			String repeated = "ab".repeat(64);
+			for (String value : List.of(repeated, "aBaBA", "aba")) {
+				index.add(value.length(), value.toCharArray(), value.length(), 1);
+			}
+			var shortProbe = index.profile("abab", false);
+			assertEquals(5, shortProbe.smallListEntries());
+			assertEquals(shortProbe, index.profile(repeated, false));
+			assertEquals(shortProbe, index.profile("aBaB".repeat(32), true));
+			// A posting intersection cannot prove the repetition count or the exact case.
+			assertArrayEquals(new long[] { 5, 128 }, index.candidates(repeated, false));
+			assertArrayEquals(new long[] { 5, 128 }, index.candidates("aBaB".repeat(32), true));
+			assertArrayEquals(new long[0], index.candidates(repeated + "z", false));
+			assertEquals(0, index.profile(repeated + "z", false).maximumIds());
+		}
+	}
+
+	@Test
+	void longNeedlesReplayEveryConstraintAfterWindowEviction() {
+		try (var index = LmdbTrigramIndex.create(new LmdbAdjacencyMemoryAccount(16L << 20))) {
+			String prefix = "abcdefghijklmnopqrstuvwxyzzyxwvutsrqponmlkjihgfedcba";
+			String needle = prefix + "🙂" + prefix + "zzz";
+			index.add(1, prefix.toCharArray(), prefix.length(), 1);
+			index.add(2, needle.toCharArray(), needle.length(), 1);
+			assertArrayEquals(new long[] { 2 }, index.candidates(needle, false));
+			assertEquals(1, index.profile(needle, false).maximumIds());
+			assertArrayEquals(new long[0], index.candidates(needle + "q", false));
+			assertEquals(0, index.profile(needle + "q", false).maximumIds());
+		}
+	}
+
+	@Test
 	void smallCandidateListsAvoidFullBatchScratch() {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);
@@ -1270,6 +1304,8 @@ class LmdbLexicalAccumulatorTest {
 			base.add(1, "ЭРЖ".toCharArray(), 3, 1);
 			assertArrayEquals(new long[0], base.candidates("йоы", false));
 			assertEquals(0, base.profile("йоы", true).maximumIds());
+			// Deduplicating bucket 6928 must not suppress the second window's absent suffix.
+			assertArrayEquals(new long[0], base.candidates("эрж йоы", true));
 			// The first mixed block overlaps wildcard slots. Bucket 4 uses the sign bit.
 			base.add(2, "бяк".toCharArray(), 3, 1);
 			for (int i = 0; i < 65536; i++) {

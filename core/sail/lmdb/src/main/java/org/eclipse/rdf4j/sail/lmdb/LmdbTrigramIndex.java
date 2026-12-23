@@ -367,19 +367,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private int copyFolded(int a, int b, int c, long[] output) {
+		int position = foldedPosition(a, b, c);
+		return position < 0 ? -1 : copyList(position, output);
+	}
+
+	private int foldedPosition(int a, int b, int c) {
 		if (!compatible || a == BEFORE_START) {
 			return -1;
 		}
 		if ((a | b | c) >= 0) {
-			return copyList(foldedBase + (a * foldedWidth + b) * foldedWidth + c, output);
+			return foldedBase + (a * foldedWidth + b) * foldedWidth + c;
 		}
 		if ((a | b) >= 0) {
-			return copyList(pair(0, a, b), output);
+			return pair(0, a, b);
 		}
 		if ((a | c) >= 0) {
-			return copyList(pair(1, a, c), output);
+			return pair(1, a, c);
 		}
-		return (b | c) >= 0 ? copyList(pair(2, b, c), output) : -1;
+		return (b | c) >= 0 ? pair(2, b, c) : -1;
 	}
 
 	private int copyList(int position, long[] output) {
@@ -426,24 +431,73 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		};
 	}
 
-	private int windowSize(int a, int b, int last, int previous, long[] output) {
-		int n = copyFolded(a, b, last, output);
-		if (n < 0 && compatible) {
-			int hash = fingerprint(a, b, last, previous);
-			if (hash >= 0) {
-				int position = mixedBase + (hash & (MIXED_BUCKETS - 1));
-				int page = position >>> SHIFT;
-				if (missing[page]) {
-					return -1;
-				}
-				Block block = blocks[page];
-				if (block == null || (block.stampsOrMasks[position & (WIDTH - 1)] & suffixBit(hash)) == 0) {
-					return 0;
-				}
-				return copyList(position, output);
-			}
+	// Reuse only physical list positions from this immutable index. Check every window's
+	// suffix before deduplicating: two hashes can select one bucket but require different bits.
+	private final class SmallWindows {
+		private static final int CAPACITY = 32;
+		private final String needle;
+		private int[] positions;
+		private int used;
+		private int offset;
+		private int a = BEFORE_START;
+		private int b = BEFORE_START;
+		private int previous = -1;
+		private int size;
+
+		SmallWindows(String needle) {
+			this.needle = needle;
 		}
-		return n;
+
+		int next() {
+			while (offset < needle.length()) {
+				int c = needle.codePointAt(offset);
+				offset += Character.charCount(c);
+				int last = folded(c);
+				int position = foldedPosition(a, b, last);
+				size = position < 0 ? -1 : copyList(position, null);
+				if (size < 0 && compatible) {
+					int hash = fingerprint(a, b, last, previous);
+					if (hash >= 0) {
+						position = mixedBase + (hash & (MIXED_BUCKETS - 1));
+						int page = position >>> SHIFT;
+						if (!missing[page]) {
+							Block block = blocks[page];
+							size = block == null || (block.stampsOrMasks[position & (WIDTH - 1)]
+									& suffixBit(hash)) == 0 ? 0 : copyList(position, null);
+						}
+					}
+				}
+				previous = c;
+				a = b;
+				b = last;
+				if (size == 0 || size > 0 && remember(position)) {
+					return position;
+				}
+			}
+			return -1;
+		}
+
+		private boolean remember(int position) {
+			if (positions == null) {
+				positions = new int[Math.min(CAPACITY, needle.length())];
+			}
+			for (int i = 0; i < Math.min(used, CAPACITY); i++) {
+				if (positions[i] == position) {
+					return false;
+				}
+			}
+			positions[used++ % CAPACITY] = position;
+			return true;
+		}
+
+		// A longer sequence replays the same bounded sliding window. Eviction merely
+		// repeats an intersection and never drops a necessary condition.
+		void rewind() {
+			offset = 0;
+			used = 0;
+			a = b = BEFORE_START;
+			previous = -1;
+		}
 	}
 
 	long[] candidates(String needle, boolean lower) {
@@ -452,7 +506,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Read only the immutable directory before touching IDs. Even a late empty window
 		// proves absence. Incomplete lists still impose no constraint on the candidates.
-		var lists = smallLists(needle);
+		var windows = new SmallWindows(needle);
+		var lists = smallLists(windows);
 		if (lists == null) {
 			return null;
 		}
@@ -461,17 +516,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		long[] result = new long[lists.first];
 		long[] next = lists.scratch == 0 ? null : new long[lists.scratch];
-		int size = -1, a = BEFORE_START, b = BEFORE_START, previous = -1;
-		for (int i = 0; i < needle.length();) {
-			int c = needle.codePointAt(i);
-			i += Character.charCount(c);
-			int last = folded(c);
-			int n = windowSize(a, b, last, previous, size < 0 ? result : next);
-			previous = c;
-			a = b;
-			b = last;
+		int size = -1;
+		int count = windows.used;
+		boolean replay = count > SmallWindows.CAPACITY;
+		if (replay) {
+			windows.rewind();
+		}
+		for (int i = 0; i < count; i++) {
+			int position = replay ? windows.next() : windows.positions[i];
+			int n = copyList(position, size < 0 ? result : next);
 			if (n < 0) {
-				continue;
+				return null;
 			}
 			if (size < 0) {
 				size = n;
@@ -539,31 +594,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Only complete, unsealed lists can be copied. Their raw sizes bound the sorted,
 	// deduplicated output. Reuse one scratch array across all subsequent windows.
-	private SmallLists smallLists(String needle) {
+	private SmallLists smallLists(SmallWindows windows) {
 		int first = 0, scratch = 0;
 		long entries = 0, sorting = 0;
-		int bound = Integer.MAX_VALUE, a = BEFORE_START, b = BEFORE_START, previous = -1;
-		for (int i = 0; i < needle.length();) {
-			int c = needle.codePointAt(i);
-			i += Character.charCount(c);
-			int last = folded(c);
-			int n = windowSize(a, b, last, previous, null);
+		int bound = Integer.MAX_VALUE;
+		while (windows.next() >= 0) {
+			int n = windows.size;
 			if (n == 0) {
 				return SmallLists.EMPTY;
 			}
-			if (n > 0) {
-				if (first == 0) {
-					first = n;
-				} else {
-					scratch = Math.max(scratch, n);
-				}
-				entries += n;
-				sorting += sortUnits(n);
-				bound = Math.min(bound, n);
+			if (first == 0) {
+				first = n;
+			} else {
+				scratch = Math.max(scratch, n);
 			}
-			previous = c;
-			a = b;
-			b = last;
+			entries += n;
+			sorting += sortUnits(n);
+			bound = Math.min(bound, n);
 		}
 		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
 	}
@@ -572,7 +619,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!compatible || !supported(needle, lower)) {
 			return null;
 		}
-		var lists = smallLists(needle);
+		var lists = smallLists(new SmallWindows(needle));
 		if (lists != null) {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
 		}
