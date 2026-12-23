@@ -201,6 +201,116 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 		}
 	}
 
+	@Test
+	void factorCostCountsTheValuesOfEachVariableOfAFiniteSurface(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			IRI predicate = VF.createIRI("urn:test:surface-counts:predicate");
+			IRI first = VF.createIRI("urn:test:surface-counts:first");
+			IRI second = VF.createIRI("urn:test:surface-counts:second");
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.begin();
+				connection.add(first, predicate, VF.createLiteral("shared"));
+				connection.add(first, predicate, VF.createLiteral("own"));
+				connection.add(second, predicate, VF.createLiteral("shared"));
+				connection.commit();
+			}
+			BindingSetAssignment subjects = bindingAssignment("subject", first, second);
+			StatementPattern pattern = new StatementPattern(Var.of("subject"), Var.of("predicate", predicate),
+					Var.of("object"));
+			PlanningGraphDomains.capture(subjects, PlanningGraphDomain.defaultGraph());
+			PlanningGraphDomains.capture(pattern, PlanningGraphDomain.defaultGraph());
+
+			JoinFactorCostModel.FactorCostEstimate cost = inOwnedRead(store, (runtime, model) -> {
+				try (var ignored = runtime.beginScope()) {
+					return runtime.factorCost(pattern, JoinFactorCostModel.CostContext
+							.forOptimization(Set.of("subject"), 2.0d, Double.NaN, true, true, Map.of(),
+									List.of(subjects))
+							.withPrefixFactorsDescribeCurrentRows(true)).orElseThrow();
+				}
+			});
+
+			assertEquals("lmdb-finite-derived-surface",
+					cost.getStringMetrics().get(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE));
+			assertEquals(3.0d, cost.getOutputRows());
+			BagEstimate bag = cost.getBagEstimate().orElseThrow();
+			assertEquals(2.0d, bag.variable("subject").distinctRows());
+			assertEquals(3.0d, bag.variable("subject").boundRows());
+			assertEquals(2.0d, bag.variable("object").distinctRows());
+			assertEquals(3.0d, bag.variable("object").boundRows());
+			assertEquals(0.0d, bag.variable("object").nullableRows());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * Two patterns joined on ?middle, priced in both orders within one planning scope. The second price reuses the
+	 * joined rows of the first and counts which rows of its own prefix they extend.
+	 */
+	@Test
+	void factorCostJoinsAPrefixPatternInEitherOrder(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			String namespace = "urn:test:surface-prefix:";
+			IRI left = VF.createIRI(namespace, "left");
+			IRI right = VF.createIRI(namespace, "right");
+			IRI shared = VF.createIRI(namespace, "shared");
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				connection.begin();
+				connection.add(VF.createIRI(namespace, "s1"), left, shared);
+				connection.add(VF.createIRI(namespace, "s2"), left, shared);
+				connection.add(VF.createIRI(namespace, "s2"), left, VF.createIRI(namespace, "leftOnly"));
+				connection.add(shared, right, VF.createLiteral("x"));
+				connection.add(shared, right, VF.createLiteral("y"));
+				connection.add(VF.createIRI(namespace, "rightOnly1"), right, VF.createLiteral("x"));
+				connection.add(VF.createIRI(namespace, "rightOnly2"), right, VF.createLiteral("x"));
+				connection.commit();
+			}
+			StatementPattern leftPattern = new StatementPattern(Var.of("subject"), Var.of("leftPredicate", left),
+					Var.of("middle"));
+			StatementPattern rightPattern = new StatementPattern(Var.of("middle"), Var.of("rightPredicate", right),
+					Var.of("object"));
+			PlanningGraphDomains.capture(leftPattern, PlanningGraphDomain.defaultGraph());
+			PlanningGraphDomains.capture(rightPattern, PlanningGraphDomain.defaultGraph());
+
+			List<JoinFactorCostModel.FactorCostEstimate> costs = inOwnedRead(store, (runtime, model) -> {
+				try (var ignored = runtime.beginScope()) {
+					return List.of(
+							runtime.factorCost(rightPattern, afterPrefix(leftPattern, 3.0d)).orElseThrow(),
+							runtime.factorCost(leftPattern, afterPrefix(rightPattern, 4.0d)).orElseThrow());
+				}
+			});
+
+			assertSurface(costs.get(0), 3.0d);
+			assertSurface(costs.get(1), 4.0d);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static JoinFactorCostModel.CostContext afterPrefix(StatementPattern prefix, double rows) {
+		return JoinFactorCostModel.CostContext
+				.forOptimization(prefix.getBindingNames(), rows, Double.NaN, true, true, Map.of(), List.of(prefix))
+				.withPrefixFactorsDescribeCurrentRows(true);
+	}
+
+	private static void assertSurface(JoinFactorCostModel.FactorCostEstimate cost, double prefixRows) {
+		assertEquals("lmdb-finite-derived-surface",
+				cost.getStringMetrics().get(TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE));
+		assertEquals(1.0d, cost.getDoubleMetrics().get("plannedSurfaceExact"));
+		assertEquals(prefixRows, cost.getDoubleMetrics().get("plannedPrefixSurfaceRows"));
+		assertEquals(4.0d, cost.getOutputRows());
+		BagEstimate bag = cost.getBagEstimate().orElseThrow();
+		assertEquals(2.0d, bag.variable("subject").distinctRows());
+		assertEquals(1.0d, bag.variable("middle").distinctRows());
+		assertEquals(2.0d, bag.variable("object").distinctRows());
+	}
+
 	@FunctionalInterface
 	private interface OwnedReadBody<T> {
 		T run(LmdbEstimatorRuntime runtime, LmdbPackedCostModel model) throws Exception;

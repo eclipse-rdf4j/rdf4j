@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -24,6 +26,7 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
@@ -48,6 +51,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -72,7 +76,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 	private static final int WHOLE_SET_MAX_SCANNED_ROWS = 2 * MAX_SCANNED_ROWS;
 	private static final int MAX_ALTERNATIVE_BRANCHES = 8;
 	private static final int MAX_ALTERNATIVE_FACTOR_OCCURRENCES = 32;
-	private static final long UNBOUND_ID = Long.MIN_VALUE;
+	private static final long UNBOUND_ID = LmdbFiniteSurfaceRelation.UNBOUND_ID;
 
 	private final ValueStore valueStore;
 	private final TripleStore tripleStore;
@@ -147,7 +151,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 				output.addAll(expansion.rows());
 			}
 			return Optional.of(new SurfaceEstimate(outputRows, 1.0d, outputRows == 0L ? 0.0d : 1.0d, scannedRows,
-					alternatives.branches().size(), finiteRelation(slots, output), true, 0));
+					alternatives.branches().size(), true, 0, surfaceRelation(slots, output)));
 		} catch (IOException | RuntimeException e) {
 			return Optional.empty();
 		}
@@ -182,7 +186,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 			}
 			double rows = expansion.rows().size();
 			return Optional.of(new SurfaceEstimate(rows, 1.0d, rows == 0.0d ? 0.0d : 1.0d,
-					expansion.scannedRows(), 1, finiteRelation(slots, expansion.rows()), true, 0));
+					expansion.scannedRows(), 1, true, 0, surfaceRelation(slots, expansion.rows())));
 		} catch (IOException | RuntimeException e) {
 			return Optional.empty();
 		}
@@ -202,7 +206,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		return estimate(correlatedRelation, accessKernel, scanBudget, null);
 	}
 
-	boolean supportsCompletedRelationReuse(FiniteRelationEstimate prefixRelation, TupleExpr accessKernel) {
+	boolean supportsCompletedRelationReuse(LmdbFiniteSurfaceRelation prefixRelation, TupleExpr accessKernel) {
 		ExactAccess access = exactAccess(accessKernel);
 		if (prefixRelation == null || access == null
 				|| !Double.isFinite(prefixRelation.rows())
@@ -213,26 +217,78 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		if (prefixRelation.rows() == 0.0d) {
 			return true;
 		}
-		List<String> variables = prefixRelation.variables();
+		Map<String, VariableEstimate> variables = prefixRelation.variableEstimates();
 		for (Var variable : access.pattern().getVarList()) {
 			if (variable == null || variable.hasValue()) {
 				continue;
 			}
-			int slot = variables.indexOf(variable.getName());
-			if (slot < 0) {
-				continue;
-			}
-			for (List<Value> tuple : prefixRelation.frequencies().keySet()) {
-				if (tuple.get(slot) != null) {
-					return true;
-				}
+			VariableEstimate estimate = variables.get(variable.getName());
+			if (estimate != null && estimate.boundRows() > 0.0d) {
+				return true;
 			}
 		}
 		return false;
 	}
 
+	/**
+	 * Joins an exact prefix with one more access. While the prefix has its stored IDs, the join uses them and reads no
+	 * value of the prefix.
+	 */
+	Optional<SurfaceEstimate> estimate(LmdbFiniteSurfaceRelation prefix, TupleExpr accessKernel,
+			ScanBudget scanBudget, LmdbFiniteSurfaceRelation completedRelation) {
+		List<long[]> idRows = idRows(prefix);
+		if (idRows == null) {
+			return estimate(prefix.relation(), accessKernel, scanBudget, completedRelation);
+		}
+		ExactAccess access = exactAccess(accessKernel);
+		if (access == null || tripleStore == null || idRows.size() > MAX_ROWS) {
+			return Optional.empty();
+		}
+		VarSlots slots = new VarSlots();
+		prefix.variables().forEach(slots::add);
+		addPatternVariables(slots, access.pattern());
+		List<long[]> rows = new ArrayList<>(idRows.size());
+		for (long[] idRow : idRows) {
+			long[] row = emptyRow(slots.size());
+			System.arraycopy(idRow, 0, row, 0, idRow.length);
+			rows.add(row);
+		}
+		List<WeightedRow> distinctRows = distinctRows(rows);
+		SurfaceCardinality weighted = SurfaceCardinality.unavailable();
+		if (access.conditions().isEmpty()) {
+			weighted = weightedCardinality(distinctRows, slots, access.pattern(), scanBudget);
+			if (!weighted.available()) {
+				return Optional.empty();
+			}
+			if (weighted.rows() > Math.min(MAX_ROWS, MAX_SCANNED_ROWS)) {
+				return Optional.of(new SurfaceEstimate(weighted.rows(), rows.size(), weighted.matchedInputRows(), 0L,
+						distinctRows.size(), null, false, weighted.probes()));
+			}
+		}
+		try (Txn txn = tripleStore.planningReadTxn()) {
+			if (rows.isEmpty()) {
+				return Optional.of(new SurfaceEstimate(0.0d, 0.0d, 0.0d, 0L, 0, true, weighted.probes(),
+						completedRelation(slots, rows, completedRelation)));
+			}
+			int probes = weighted.probes();
+			return joinedSurface(txn, rows, slots, false, access, 0L, scanBudget, completedRelation)
+					.map(surface -> surface.withCardinalityProbes(probes));
+		} catch (IOException | RuntimeException e) {
+			return Optional.empty();
+		}
+	}
+
+	private static List<WeightedRow> distinctRows(List<long[]> rows) {
+		Map<LongBuffer, WeightedRow> distinct = new LinkedHashMap<>();
+		for (long[] row : rows) {
+			distinct.merge(LongBuffer.wrap(row), new WeightedRow(row, 1.0d),
+					(known, repeated) -> new WeightedRow(known.ids(), known.frequency() + repeated.frequency()));
+		}
+		return List.copyOf(distinct.values());
+	}
+
 	Optional<SurfaceEstimate> estimate(FiniteRelationEstimate correlatedRelation, TupleExpr accessKernel,
-			ScanBudget scanBudget, FiniteRelationEstimate completedRelation) {
+			ScanBudget scanBudget, LmdbFiniteSurfaceRelation completedRelation) {
 		ExactAccess access = exactAccess(accessKernel);
 		if (correlatedRelation == null || access == null
 				|| !Double.isFinite(correlatedRelation.rows())
@@ -273,15 +329,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 					weighted.probes()));
 		}
 		return estimate(List.of(assignment), accessKernel, Map.of(), scanBudget, completedRelation)
-				.map(surface -> new SurfaceEstimate(
-						surface.surfaceRows(),
-						surface.prefixRows(),
-						surface.matchedPrefixRows(),
-						surface.scannedRows(),
-						surface.branchCount(),
-						surface.relation(),
-						surface.exact(),
-						weighted.available() ? weighted.probes() : 0));
+				.map(surface -> surface.withCardinalityProbes(weighted.available() ? weighted.probes() : 0));
 	}
 
 	private SurfaceCardinality correlatedSurfaceCardinality(FiniteRelationEstimate relation,
@@ -291,9 +339,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 			slots.add(variable);
 		}
 		addPatternVariables(slots, pattern);
-		double rows = 0.0d;
-		double matchedInputRows = 0.0d;
-		int probes = 0;
+		List<WeightedRow> rows = new ArrayList<>(relation.frequencies().size());
 		try {
 			for (Map.Entry<List<Value>, Double> entry : relation.frequencies().entrySet()) {
 				long[] row = emptyRow(slots.size());
@@ -310,11 +356,25 @@ final class LmdbFiniteJoinSurfaceEstimator {
 					}
 					row[slots.index(relation.variables().get(column))] = id;
 				}
-				if (unknownBoundValue) {
-					continue;
+				if (!unknownBoundValue) {
+					rows.add(new WeightedRow(row, entry.getValue()));
 				}
-				PatternIds ids = patternIds(pattern, row, slots);
-				if (ids == null || requiresUnboundRepeatedVariable(pattern, row, slots)) {
+			}
+		} catch (IOException | RuntimeException failure) {
+			return SurfaceCardinality.unavailable();
+		}
+		return weightedCardinality(rows, slots, pattern, scanBudget);
+	}
+
+	private SurfaceCardinality weightedCardinality(List<WeightedRow> input, VarSlots slots, StatementPattern pattern,
+			ScanBudget scanBudget) {
+		double rows = 0.0d;
+		double matchedInputRows = 0.0d;
+		int probes = 0;
+		try {
+			for (WeightedRow weighted : input) {
+				PatternIds ids = patternIds(pattern, weighted.ids(), slots);
+				if (ids == null || requiresUnboundRepeatedVariable(pattern, weighted.ids(), slots)) {
 					return SurfaceCardinality.unavailable();
 				}
 				if (ids.zeroRows()) {
@@ -324,10 +384,9 @@ final class LmdbFiniteJoinSurfaceEstimator {
 				if (!Double.isFinite(estimate) || estimate < 0.0d) {
 					return SurfaceCardinality.unavailable();
 				}
-				double frequency = entry.getValue();
-				rows = saturatingAdd(rows, estimate * frequency);
+				rows = saturatingAdd(rows, estimate * weighted.frequency());
 				if (estimate > 0.0d) {
-					matchedInputRows = saturatingAdd(matchedInputRows, frequency);
+					matchedInputRows = saturatingAdd(matchedInputRows, weighted.frequency());
 				}
 				probes++;
 			}
@@ -344,7 +403,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 
 	Optional<SurfaceEstimate> estimate(List<TupleExpr> prefixFactors, TupleExpr factor,
 			Map<String, Set<Value>> finiteBindingValues, ScanBudget scanBudget,
-			FiniteRelationEstimate completedRelation) {
+			LmdbFiniteSurfaceRelation completedRelation) {
 		List<TupleExpr> effectivePrefix = prefixFactors == null ? List.of() : prefixFactors;
 		if (valueStore == null || tripleStore == null || factor == null
 				|| effectivePrefix.size() + 1 > MAX_FACTORS) {
@@ -400,9 +459,8 @@ final class LmdbFiniteJoinSurfaceEstimator {
 				return Optional.empty();
 			}
 			if (rows.isEmpty()) {
-				return Optional.of(new SurfaceEstimate(0.0d, 0.0d, 0.0d, scannedRows, 0,
-						completedRelation(slots, rows, completedRelation),
-						true, 0));
+				return Optional.of(new SurfaceEstimate(0.0d, 0.0d, 0.0d, scannedRows, 0, true, 0,
+						completedRelation(slots, rows, completedRelation)));
 			}
 
 			while (!remainingAccesses.isEmpty()) {
@@ -418,38 +476,45 @@ final class LmdbFiniteJoinSurfaceEstimator {
 				rows = expansion.rows();
 				scannedRows = expansion.scannedRows();
 				if (rows.isEmpty()) {
-					return Optional.of(new SurfaceEstimate(0.0d, 0.0d, 0.0d, scannedRows, 0,
-							completedRelation(slots, rows, completedRelation), true, 0));
+					return Optional.of(new SurfaceEstimate(0.0d, 0.0d, 0.0d, scannedRows, 0, true, 0,
+							completedRelation(slots, rows, completedRelation)));
 				}
 			}
-			double prefixRows = rows.size();
-			if (!unboundSeed && !connectsToBoundRow(surfaceAccess.pattern(), rows, slots)) {
-				return Optional.empty();
-			}
-			SurfaceCardinality cardinality = surfaceAccess.conditions().isEmpty()
-					? surfaceCardinality(rows, slots, surfaceAccess.pattern(), scanBudget)
-					: SurfaceCardinality.unavailable();
-			if (cardinality.available()
-					&& cardinality.rows() > Math.min(MAX_ROWS, MAX_SCANNED_ROWS)) {
-				return Optional.of(new SurfaceEstimate(cardinality.rows(), prefixRows,
-						cardinality.matchedInputRows(), scannedRows,
-						rows.size(), null, false, cardinality.probes()));
-			}
-			Expansion surface = expand(txn, rows, slots, surfaceAccess, scannedRows, scanBudget);
-			if (surface == null) {
-				return cardinality.available() && cardinality.rows() > 0.0d
-						? Optional.of(new SurfaceEstimate(cardinality.rows(), prefixRows,
-								cardinality.matchedInputRows(), scannedRows,
-								rows.size(), null, false, cardinality.probes()))
-						: Optional.empty();
-			}
-			return Optional.of(new SurfaceEstimate(surface.rows().size(), prefixRows,
-					surface.matchedInputRows(), surface.scannedRows(), rows.size(),
-					completedRelation(slots, surface.rows(), completedRelation), true,
-					cardinality.probes()));
+			return joinedSurface(txn, rows, slots, unboundSeed, surfaceAccess, scannedRows, scanBudget,
+					completedRelation);
 		} catch (IOException | RuntimeException e) {
 			return Optional.empty();
 		}
+	}
+
+	/** Joins the rows of the prefix with the access whose surface is asked for. */
+	private Optional<SurfaceEstimate> joinedSurface(Txn txn, List<long[]> rows, VarSlots slots, boolean unboundSeed,
+			ExactAccess surfaceAccess, long scannedRows, ScanBudget scanBudget,
+			LmdbFiniteSurfaceRelation completedRelation) throws IOException {
+		double prefixRows = rows.size();
+		if (!unboundSeed && !connectsToBoundRow(surfaceAccess.pattern(), rows, slots)) {
+			return Optional.empty();
+		}
+		SurfaceCardinality cardinality = surfaceAccess.conditions().isEmpty()
+				? surfaceCardinality(rows, slots, surfaceAccess.pattern(), scanBudget)
+				: SurfaceCardinality.unavailable();
+		if (cardinality.available()
+				&& cardinality.rows() > Math.min(MAX_ROWS, MAX_SCANNED_ROWS)) {
+			return Optional.of(new SurfaceEstimate(cardinality.rows(), prefixRows,
+					cardinality.matchedInputRows(), scannedRows,
+					rows.size(), null, false, cardinality.probes()));
+		}
+		Expansion surface = expand(txn, rows, slots, surfaceAccess, scannedRows, scanBudget);
+		if (surface == null) {
+			return cardinality.available() && cardinality.rows() > 0.0d
+					? Optional.of(new SurfaceEstimate(cardinality.rows(), prefixRows,
+							cardinality.matchedInputRows(), scannedRows,
+							rows.size(), null, false, cardinality.probes()))
+					: Optional.empty();
+		}
+		return Optional.of(new SurfaceEstimate(surface.rows().size(), prefixRows,
+				surface.matchedInputRows(), surface.scannedRows(), rows.size(), true, cardinality.probes(),
+				completedRelation(slots, surface.rows(), completedRelation)));
 	}
 
 	private Expansion expandConnectedBranch(Txn txn, AlternativeBranch branch, VarSlots slots,
@@ -687,7 +752,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		List<long[]> finiteRows = new ArrayList<>(finite.getValue().size());
 		int slot = slots.index(finite.getKey());
 		for (Value value : finite.getValue()) {
-			long id = storedId(value);
+			long id = suppliedId(value);
 			if (id == UNBOUND_ID) {
 				continue;
 			}
@@ -806,7 +871,7 @@ final class LmdbFiniteJoinSurfaceEstimator {
 			if (value == null) {
 				continue;
 			}
-			long id = storedId(value);
+			long id = suppliedId(value);
 			if (id == UNBOUND_ID) {
 				return null;
 			}
@@ -858,6 +923,45 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		return id == LmdbValue.UNKNOWN_ID ? UNBOUND_ID : id;
 	}
 
+	/**
+	 * The stored ID of a value of the finite input. The rows built from that input name the ID again, so the decoder of
+	 * the query keeps the value instead of reading it back from the dictionary.
+	 */
+	private long suppliedId(Value value) throws IOException {
+		long id = storedId(value);
+		if (id != UNBOUND_ID && !ValueIds.isInlined(id) && queryValueDecoder != null && spelledAsStored(value)) {
+			queryValueDecoder.retain(id, value);
+		}
+		return id;
+	}
+
+	/**
+	 * Whether a stored term that has the ID of {@code value} is also written like it. A language tag is found in any
+	 * case, so the stored literal can carry a different spelling, which the relation must show.
+	 */
+	private static boolean spelledAsStored(Value value) {
+		return value.isIRI() || value instanceof Literal literal && literal.getLanguage().isEmpty();
+	}
+
+	/**
+	 * The rows of an exact surface. Within a query the values are read on demand, as long as the dictionary view that
+	 * resolves their IDs is pinned. Without such a view they are read now.
+	 */
+	private LmdbFiniteSurfaceRelation surfaceRelation(VarSlots slots, List<long[]> idRows) throws IOException {
+		ValueStore.ReadSnapshot dictionary = queryValueDecoder == null ? null : valueStore.borrowedPlanningSnapshot();
+		if (dictionary == null) {
+			return new LmdbFiniteSurfaceRelation(finiteRelation(slots, idRows));
+		}
+		return new LmdbFiniteSurfaceRelation(slots.names(), idRows,
+				dictionary,
+				() -> valueStore.borrowedPlanningSnapshot() == dictionary ? finiteRelation(slots, idRows) : null);
+	}
+
+	/** The rows of the relation as IDs that this query can still use, or {@code null}. */
+	List<long[]> idRows(LmdbFiniteSurfaceRelation relation) {
+		return valueStore == null ? null : relation.idRows(valueStore.borrowedPlanningSnapshot());
+	}
+
 	private FiniteRelationEstimate finiteRelation(VarSlots slots, List<long[]> idRows) throws IOException {
 		List<List<Value>> rows = new ArrayList<>(idRows.size());
 		for (long[] idRow : idRows) {
@@ -870,10 +974,10 @@ final class LmdbFiniteJoinSurfaceEstimator {
 		return FiniteRelationEstimate.fromRows(slots.names(), rows, "lmdb-finite-derived-surface");
 	}
 
-	private FiniteRelationEstimate completedRelation(VarSlots slots, List<long[]> idRows,
-			FiniteRelationEstimate retained) throws IOException {
+	private LmdbFiniteSurfaceRelation completedRelation(VarSlots slots, List<long[]> idRows,
+			LmdbFiniteSurfaceRelation retained) throws IOException {
 		if (retained == null) {
-			return finiteRelation(slots, idRows);
+			return surfaceRelation(slots, idRows);
 		}
 		if (Double.compare(retained.rows(), idRows.size()) != 0
 				|| retained.variables().size() != slots.size()) {
@@ -1064,8 +1168,27 @@ final class LmdbFiniteJoinSurfaceEstimator {
 	}
 
 	record SurfaceEstimate(double surfaceRows, double prefixRows, double matchedPrefixRows, long scannedRows,
-			int branchCount,
-			FiniteRelationEstimate relation, boolean exact, int cardinalityProbes) {
+			int branchCount, boolean exact, int cardinalityProbes, LmdbFiniteSurfaceRelation surfaceRelation) {
+
+		SurfaceEstimate(double surfaceRows, double prefixRows, double matchedPrefixRows, long scannedRows,
+				int branchCount, FiniteRelationEstimate relation, boolean exact, int cardinalityProbes) {
+			this(surfaceRows, prefixRows, matchedPrefixRows, scannedRows, branchCount, exact, cardinalityProbes,
+					relation == null ? null : new LmdbFiniteSurfaceRelation(relation));
+		}
+
+		SurfaceEstimate withCardinalityProbes(int probes) {
+			return new SurfaceEstimate(surfaceRows, prefixRows, matchedPrefixRows, scannedRows, branchCount, exact,
+					probes, surfaceRelation);
+		}
+
+		/** The surface with its values, which can read them from the dictionary, or {@code null}. */
+		FiniteRelationEstimate relation() {
+			return surfaceRelation == null ? null : surfaceRelation.relation();
+		}
+	}
+
+	/** A row of stored IDs and the number of times it occurs. */
+	private record WeightedRow(long[] ids, double frequency) {
 	}
 
 	private record SurfaceCardinality(boolean available, double rows, double matchedInputRows, int probes) {
@@ -1164,12 +1287,24 @@ final class LmdbFiniteJoinSurfaceEstimator {
 				return cached;
 			}
 			Value value = valueStore.getValue(id);
-			if (value == null) {
-				return null;
+			if (value != null) {
+				put(slot, id, value);
 			}
+			return value;
+		}
+
+		private void retain(long id, Value value) {
+			int slot = findSlot(id);
+			if (values[slot] == null) {
+				put(slot, id, value);
+			}
+		}
+
+		private void put(int freeSlot, long id, Value value) {
+			int slot = freeSlot;
 			if (size == ids.length >>> 1) {
 				if (size >= MAX_ENTRIES) {
-					return value;
+					return;
 				}
 				grow();
 				slot = findSlot(id);
@@ -1177,7 +1312,6 @@ final class LmdbFiniteJoinSurfaceEstimator {
 			ids[slot] = id;
 			values[slot] = value;
 			size++;
-			return value;
 		}
 
 		private int findSlot(long id) {

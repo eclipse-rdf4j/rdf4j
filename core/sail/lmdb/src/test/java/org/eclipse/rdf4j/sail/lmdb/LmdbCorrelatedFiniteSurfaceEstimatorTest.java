@@ -13,22 +13,31 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -37,9 +46,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -434,6 +446,132 @@ class LmdbCorrelatedFiniteSurfaceEstimatorTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/**
+	 * The finite input already holds the value of a joined ID. Only the values the pattern adds are read from the
+	 * dictionary, and a literal with a language tag, whose stored spelling can differ from the supplied one.
+	 */
+	@Test
+	void completedSurfaceReadsOnlyValuesTheFiniteInputDoesNotSupply() throws Exception {
+		assertSurfaceReads(VF.createLiteral("supplied"), VF.createLiteral("supplied"), 0);
+		assertSurfaceReads(VF.createIRI("urn:test:finite:supplied"), VF.createIRI("urn:test:finite:supplied"), 0);
+		assertSurfaceReads(VF.createLiteral("supplied", "EN"), VF.createLiteral("supplied", "en"), 1);
+	}
+
+	private static void assertSurfaceReads(Value supplied, Value stored, int expectedReads) throws Exception {
+		OneRowSurface fixture = oneRowSurface(supplied, stored);
+
+		var surface = fixture.estimate();
+
+		assertEquals(fixture.expectedRows(), surface.relation().frequencies());
+		verify(fixture.valueStore(), times(1)).getValue(fixture.subjectId());
+		verify(fixture.valueStore(), times(expectedReads)).getValue(fixture.objectId());
+	}
+
+	/** A price needs only the number of rows, so the dictionary is read when somebody asks for the relation. */
+	@Test
+	void surfaceOfAPinnedQueryReadsItsValuesOnlyOnDemand() throws Exception {
+		OneRowSurface fixture = oneRowSurface(VF.createLiteral("value", "EN"), VF.createLiteral("value", "en"));
+		ValueStore.ReadSnapshot pinned = mock(ValueStore.ReadSnapshot.class);
+		when(fixture.valueStore().borrowedPlanningSnapshot()).thenReturn(pinned);
+
+		var surface = fixture.estimate();
+
+		verify(fixture.valueStore(), never()).getValue(anyLong());
+		assertEquals(fixture.expectedRows(), surface.relation().frequencies());
+		assertSame(surface.relation(), surface.relation());
+		verify(fixture.valueStore(), times(1)).getValue(fixture.subjectId());
+		verify(fixture.valueStore(), times(1)).getValue(fixture.objectId());
+	}
+
+	/** A price of a further factor joins the prefix by its IDs, or finds that the factor is no pattern. */
+	@Test
+	void pricingAfterAPinnedPrefixReadsNoValue() throws Exception {
+		OneRowSurface fixture = oneRowSurface(VF.createLiteral("value"), VF.createLiteral("value"));
+		when(fixture.valueStore().borrowedPlanningSnapshot()).thenReturn(mock(ValueStore.ReadSnapshot.class));
+		var cache = new LmdbFiniteSurfaceCache(
+				new LmdbFiniteJoinSurfaceEstimator(fixture.valueStore(), fixture.tripleStore()).queryScoped());
+		Map<String, Set<Value>> finiteObject = Map.of("object", Set.of(fixture.supplied()));
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("subject"));
+		values.setBindingSets(List.of(EmptyBindingSet.getInstance()));
+		RecordIterator joined = mock(RecordIterator.class);
+		long predicateId = fixture.valueStore().getId(fixture.pattern().getPredicateVar().getValue());
+		when(joined.next()).thenReturn(new long[] { fixture.subjectId(), predicateId, fixture.objectId(), 0L })
+				.thenReturn(null);
+		when(fixture.tripleStore()
+				.getTriples(any(TxnManager.Txn.class), eq(fixture.subjectId()), eq(predicateId),
+						eq(fixture.objectId()), eq(LmdbValue.UNKNOWN_ID), eq(true)))
+								.thenReturn(joined);
+
+		assertEquals(1.0d, cache.estimateDerived(List.of(), fixture.pattern(), finiteObject)
+				.orElseThrow()
+				.surfaceRows());
+		assertTrue(cache.estimateDerived(List.of(fixture.pattern()), values, finiteObject).isEmpty());
+		verify(fixture.valueStore(), never()).getValue(anyLong());
+		assertEquals(1.0d, cache.estimateDerived(List.of(fixture.pattern()), fixture.pattern(), finiteObject)
+				.orElseThrow()
+				.surfaceRows());
+		verify(fixture.valueStore(), never()).getValue(anyLong());
+	}
+
+	/** Another dictionary view can give the IDs to other terms. */
+	@Test
+	void surfaceDoesNotReadItsValuesFromAnotherDictionaryView() throws Exception {
+		OneRowSurface fixture = oneRowSurface(VF.createLiteral("value"), VF.createLiteral("value"));
+		ValueStore.ReadSnapshot pinned = mock(ValueStore.ReadSnapshot.class);
+		when(fixture.valueStore().borrowedPlanningSnapshot()).thenReturn(pinned);
+		var surface = fixture.estimate();
+
+		when(fixture.valueStore().borrowedPlanningSnapshot()).thenReturn(null);
+
+		assertNull(surface.relation());
+		verify(fixture.valueStore(), never()).getValue(anyLong());
+	}
+
+	private record OneRowSurface(ValueStore valueStore, TripleStore tripleStore, StatementPattern pattern,
+			Value supplied, long subjectId, long objectId, Map<List<Value>, Double> expectedRows) {
+
+		private LmdbFiniteJoinSurfaceEstimator.SurfaceEstimate estimate() {
+			var surface = new LmdbFiniteJoinSurfaceEstimator(valueStore, tripleStore).queryScoped()
+					.estimate(List.of(), pattern, Map.of("object", Set.of(supplied)))
+					.orElseThrow();
+			assertTrue(surface.exact());
+			assertEquals(1.0d, surface.surfaceRows());
+			return surface;
+		}
+	}
+
+	/** One statement whose object is found by the supplied value and is stored as {@code stored}. */
+	private static OneRowSurface oneRowSurface(Value supplied, Value stored) throws Exception {
+		IRI predicate = VF.createIRI("urn:test:finite:predicate");
+		IRI subject = VF.createIRI("urn:test:finite:subject");
+		long predicateId = ValueIds.createId(ValueIds.T_URI, 1);
+		long subjectId = ValueIds.createId(ValueIds.T_URI, 2);
+		long objectId = ValueIds.createId(stored.isIRI() ? ValueIds.T_URI : ValueIds.T_LITERAL, 3);
+		ValueStore valueStore = mock(ValueStore.class);
+		when(valueStore.getId(predicate)).thenReturn(predicateId);
+		when(valueStore.getId(supplied)).thenReturn(objectId);
+		when(valueStore.getValue(subjectId)).thenReturn(new LmdbIRI(null, subject.stringValue(), subjectId));
+		when(valueStore.getValue(objectId)).thenReturn(stored instanceof Literal literal
+				? literal.getLanguage()
+						.map(language -> new LmdbLiteral(null, literal.getLabel(), language, objectId))
+						.orElseGet(() -> new LmdbLiteral(null, literal.getLabel(), objectId))
+				: new LmdbIRI(null, stored.stringValue(), objectId));
+		TripleStore tripleStore = mock(TripleStore.class);
+		when(tripleStore.planningReadTxn()).thenReturn(mock(TxnManager.Txn.class));
+		Iterator<long[]> quads = List.of(new long[] { subjectId, predicateId, objectId, 0L }).iterator();
+		RecordIterator records = mock(RecordIterator.class);
+		when(records.next()).thenAnswer(invocation -> quads.hasNext() ? quads.next() : null);
+		when(tripleStore.getTriples(any(TxnManager.Txn.class), eq(LmdbValue.UNKNOWN_ID), eq(predicateId),
+				eq(objectId), eq(LmdbValue.UNKNOWN_ID), eq(true))).thenReturn(records);
+		StatementPattern pattern = new StatementPattern(
+				Var.of("subject"), Var.of("predicate", predicate), Var.of("object"));
+		PlanningGraphDomains.capture(pattern, PlanningGraphDomain.defaultGraph());
+		return new OneRowSurface(valueStore, tripleStore, pattern, supplied, subjectId, objectId,
+				FiniteRelationEstimate.fromRows(List.of("object", "subject"), List.of(List.of(stored, subject)),
+						"expected").frequencies());
 	}
 
 	private static double number(Object target, String accessor) throws Exception {

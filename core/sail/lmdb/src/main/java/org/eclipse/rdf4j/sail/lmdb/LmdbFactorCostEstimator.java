@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.FactorCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.ProviderView;
 
@@ -164,8 +165,15 @@ final class LmdbFactorCostEstimator {
 		metrics.put(TelemetryMetricNames.PLANNED_COST_WORK_ROWS, workRows);
 		BagEstimate surfaceBag = semantic.withRowsPreservingEvidence(outputRows, workRows,
 				surfaceEstimate.exact() ? 1.0d : semantic.confidence(),
-				"lmdb-finite-derived-surface", Map.copyOf(metrics), false)
-				.withFiniteRelation(surfaceEstimate.relation());
+				"lmdb-finite-derived-surface", Map.copyOf(metrics), false);
+		if (surfaceEstimate.surfaceRelation() != null) {
+			// The price of a factor uses the counts of the surface, not its values.
+			for (Map.Entry<String, VariableEstimate> variable : surfaceEstimate.surfaceRelation()
+					.variableEstimates()
+					.entrySet()) {
+				surfaceBag = surfaceBag.withVariable(variable.getKey(), variable.getValue());
+			}
+		}
 		return Optional.of(new FactorCostEstimate(workRows, outputRows, Map.copyOf(strings), Map.copyOf(metrics),
 				base.hasPhysicalAccessPath(), base.isDirectLookup(), base.getLookupComponentMask(),
 				base.getMissingLookupComponentMask(), accessRows, true, surfaceEstimate.exact()).withBag(surfaceBag));
