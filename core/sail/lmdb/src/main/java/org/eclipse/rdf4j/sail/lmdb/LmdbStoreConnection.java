@@ -91,6 +91,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeForceableStrategies;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbPhysicalExecutionReceipt;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
@@ -1959,6 +1960,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 				if (failure instanceof SailException sailFailure) {
 					throw sailFailure;
+				}
+				if (failure instanceof KernelQueryCancelledException stopped) {
+					throw cancelledQuery(stopped);
 				}
 				if (failure instanceof RuntimeException runtimeFailure) {
 					throw runtimeFailure;
@@ -4513,8 +4517,19 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		return false;
 	}
 
+	/**
+	 * The native engine unwinds a cancelled query with a signal of its own. Most native results end at that signal, but
+	 * a sort or a DISTINCT above them passes it on, because an end of its input would look like a complete result. The
+	 * signal is internal: a caller of this connection gets the exception of a cancelled query, by which a time limit
+	 * also recognizes that it stopped the query.
+	 */
+	private static QueryInterruptedException cancelledQuery(KernelQueryCancelledException stopped) {
+		return new QueryInterruptedException("Query evaluation was cancelled", stopped);
+	}
+
 	private static boolean mustStopBufferedRead(RuntimeException failure) {
-		if (QueryExecutionContext.isReplaySafepointFailure(failure)) {
+		if (failure instanceof KernelQueryCancelledException
+				|| QueryExecutionContext.isReplaySafepointFailure(failure)) {
 			return true;
 		}
 		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
@@ -4873,6 +4888,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					return RepositoryValueIteration.PULL_ENDED;
 				}
 				return row;
+			} catch (KernelQueryCancelledException stopped) {
+				QueryInterruptedException cancelled = cancelledQuery(stopped);
+				closeResources(cancelled, this::close);
+				throw cancelled;
 			} catch (QueryInterruptedException cancelled) {
 				closeResources(cancelled, this::close);
 				throw cancelled;
@@ -5155,6 +5174,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			try {
 				return continuedRead == null ? executeTrackedRead(operation, this, retainOnAvailable)
 						: continuedRead.execute(operation, null);
+			} catch (KernelQueryCancelledException stopped) {
+				QueryInterruptedException cancelled = cancelledQuery(stopped);
+				if (!cancelledAtEntry) {
+					closeResources(cancelled, this::close);
+				}
+				throw cancelled;
 			} catch (QueryInterruptedException cancelled) {
 				// A stopped pull leaves an untouched delegate with its owner. An interrupted active pull must unwind
 				// it.
