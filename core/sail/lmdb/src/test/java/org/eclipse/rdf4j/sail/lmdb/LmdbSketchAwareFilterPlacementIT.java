@@ -255,6 +255,8 @@ class LmdbSketchAwareFilterPlacementIT {
 
 					try {
 						loadLibraryData(repository);
+						// The store opens its statistics in the background and drops an observation made before that.
+						LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 						Filter observed = new Filter(
 								new StatementPattern(Var.of("branch"), Var.of("namePredicate", NAME),
