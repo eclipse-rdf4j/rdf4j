@@ -165,7 +165,7 @@ final class NativeLexicalOps {
 			long bytes = 1;
 			for (int point : needle) {
 				if (point >= 128 && (point < 0x2000 || point > 0x207f)) {
-					return 0;
+					return sharedPrefixKey(str);
 				}
 				bytes = (bytes << 8) | (point < 128 ? point : point - 0x2000 + 128);
 			}
@@ -186,6 +186,22 @@ final class NativeLexicalOps {
 			digits = digits * (Character.MAX_CODE_POINT + 2L) + point + 1;
 		}
 		return (digits << 2) | tag | (str ? Long.MIN_VALUE : 0L);
+	}
+
+	// For 4–7 code points, tag 5 leaves 60 bits. Keep two length bits and the full first
+	// code point (21 bits). The others must share its high bits so that the remaining
+	// 37 bits encode their suffixes losslessly, including zeroes and supplementary text.
+	private long sharedPrefixKey(boolean str) {
+		int width = 37 / (needle.length - 1);
+		int mask = (1 << width) - 1;
+		long packed = needle[0];
+		for (int i = 1; i < needle.length; i++) {
+			if (((needle[0] ^ needle[i]) & ~mask) != 0) {
+				return 0;
+			}
+			packed = (packed << width) | (needle[i] & mask);
+		}
+		return 0x5000_0000_0000_0000L | (packed << 2) | (needle.length - 4) | (str ? Long.MIN_VALUE : 0L);
 	}
 
 	CharacterMeasure characterMeasure() {

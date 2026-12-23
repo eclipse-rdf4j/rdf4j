@@ -2035,6 +2035,14 @@ class LmdbNativeValueRunAggregateTest {
 			for (String needle : List.of("8020", "08020", "3RJ00", "3rj00", "0123456789")) {
 				assertThat(keys.add(NativeLexicalOps.contains(needle).rowMembershipKey(str))).as(needle).isTrue();
 			}
+			for (String needle : List.of("ЭРЖЖ", "ЭРЖЮ", "ЭРЖЖЖ", "ЭРЖЖЖЖ", "ЭРЖЖЖЖЖ", "🐾".repeat(4),
+					"🐾".repeat(7), max.repeat(7), "\0ЭРЖ", "ЭРЖ\0", "ЭРЖ\u0fff")) {
+				long key = NativeLexicalOps.contains(needle).rowMembershipKey(str);
+				assertThat(key).as(needle).isNotZero();
+				assertThat(keys.add(key)).as(needle).isTrue();
+			}
+			assertThat(NativeLexicalOps.contains("ЭРЖ\u1000").rowMembershipKey(str)).isZero();
+			assertThat(NativeLexicalOps.contains("Э".repeat(8)).rowMembershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains("01234567890").rowMembershipKey(str)).isZero();
 			for (String needle : List.of(" / / / ", " – – ", " – –", " – – \0", "\0 – – ", "\u207f".repeat(7))) {
 				long key = NativeLexicalOps.contains(needle).membershipKey(str);
@@ -2047,11 +2055,11 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@CsvSource({ "irKernel,false", "irKernelInterpreted,false", "irKernel,true", "irKernelInterpreted,true" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void reusesAlphanumericFilterPositionsAfterCompleteScans(String strategy, @TempDir File dir) {
+	void reusesFilterPositionsAfterCompleteScans(String strategy, boolean unicode, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -2062,7 +2070,7 @@ class LmdbNativeValueRunAggregateTest {
 			var p = vf.createIRI("urn:catalogue");
 			connection.begin();
 			for (int i = 0; i < 4097; i++) {
-				var label = vf.createLiteral("inventory " + i + (i % 5 == 0 ? " 08020 3RJ00" : " 8020"));
+				var label = vf.createLiteral("inventory " + i + (i % 5 == 0 ? " 08020 3RJ00 ЭРЖЮ" : " 8020"));
 				connection.add(vf.createIRI("urn:s" + i), p, label);
 				if (i % 4 == 0) {
 					connection.add(vf.createIRI("urn:other" + i), p, label);
@@ -2070,10 +2078,15 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String needle : List.of("08020", "8020", "3RJ00", "3rj00")) {
+			var needles = unicode ? List.of("ЭРЖЖ", "ЭРЖЮ") : List.of("08020", "8020", "3RJ00", "3rj00");
+			for (String needle : needles) {
 				String query = "SELECT ?s ?o WHERE { ?s <urn:catalogue> ?o FILTER(CONTAINS(STR(?o),'" + needle
 						+ "')) }";
-				int expected = needle.equals("8020") ? 4097 + 1025 : needle.equals("3rj00") ? 0 : 820 + 205;
+				int expected = switch (needle) {
+				case "8020" -> 4097 + 1025;
+				case "3rj00", "ЭРЖЖ" -> 0;
+				default -> 820 + 205;
+				};
 				for (String suffix : List.of(" LIMIT 1", "")) {
 					var select = (SailTupleQuery) connection.prepareTupleQuery(query + suffix);
 					select.setIncludeInferred(false);
