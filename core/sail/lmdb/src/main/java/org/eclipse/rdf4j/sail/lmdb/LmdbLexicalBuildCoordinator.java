@@ -1116,15 +1116,6 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					domain.languages = languageWorkers.combine(slot, quads);
 					domain.characters = languageWorkers.combineCharacters(slot, quads);
 					if (domain.characters != null) {
-						if (domain.characters.hasTrigrams()) {
-							trigramIndexes++;
-							missingBlocks += domain.characters.missingBlocks();
-							incompleteBuckets += domain.characters.incompleteBuckets();
-							anchorBytes += domain.characters.anchorBytes();
-							if (logger.isInfoEnabled()) {
-								domain.characters.recordAnchorLayout(layout);
-							}
-						}
 						domain.bytes += domain.characters.bytes();
 						table.bytes += domain.characters.bytes();
 					}
@@ -1144,6 +1135,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					if (domain.changes != null) {
 						domain.bytes += domain.changes.bytes();
 						table.bytes += domain.changes.bytes();
+					}
+				}
+				// Mixed domains retain postings for candidate verification only. Count their
+				// physical layout without publishing the partial character totals as exact.
+				var postings = domain == null ? null : LmdbLexicalChanges.postings(domain);
+				if (postings != null && postings.hasTrigrams()) {
+					trigramIndexes++;
+					missingBlocks += postings.missingBlocks();
+					incompleteBuckets += postings.incompleteBuckets();
+					anchorBytes += postings.anchorBytes();
+					if (logger.isInfoEnabled()) {
+						postings.recordAnchorLayout(layout);
 					}
 				}
 				if (!LmdbAdjacencyPlane.isOutgoing(plane) && complete && domain != null

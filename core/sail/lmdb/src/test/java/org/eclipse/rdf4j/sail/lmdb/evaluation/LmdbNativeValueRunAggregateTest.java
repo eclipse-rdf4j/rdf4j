@@ -46,6 +46,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeValueRunAggregateTest {
@@ -70,10 +76,27 @@ class LmdbNativeValueRunAggregateTest {
 			for (int i = 0; i < 262144; i++) {
 				var subject = vf.createIRI("urn:i" + i);
 				connection.add(subject, inventory,
-						vf.createLiteral((i == 0 || i == 196608 ? "GRO0824." : "code-") + i));
+						vf.createLiteral((i == 0 || i == 196608 ? "GRO0824." : "codes-") + i));
 			}
 			connection.commit();
-			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var logger = (Logger) LoggerFactory
+					.getLogger(LmdbStore.class.getPackageName() + ".LmdbLexicalBuildCoordinator");
+			var previous = logger.getLevel();
+			var events = new ListAppender<ILoggingEvent>();
+			events.start();
+			logger.addAppender(events);
+			logger.setLevel(Level.INFO);
+			try {
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage))
+						.anyMatch(line -> line.startsWith("Adjacency lexical:") && line.contains(" trigramIndexes=1 ")
+								&& line.matches(".* anchorBytes=[1-9][0-9]* .*")
+								&& line.matches(".* anchorEvents=[1-9][0-9]* .*"));
+			} finally {
+				logger.setLevel(previous);
+				logger.detachAppender(events);
+				events.stop();
+			}
 			String query = "SELECT ?item ?id WHERE { ?item <urn:inventory> ?id "
 					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')) }";
 			pinned.begin(IsolationLevels.SNAPSHOT);

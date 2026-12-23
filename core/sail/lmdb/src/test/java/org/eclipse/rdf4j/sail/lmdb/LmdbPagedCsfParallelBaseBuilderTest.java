@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -439,6 +440,80 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			logger.setLevel(previous);
 			logger.detachAppender(events);
 			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "4095", "4096", "4097" })
+	void mixedPageCorrectionsRespectBatchAndReaderLimits(int distinct) {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long covered = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		// Five uncovered pages. The last root of page one continues on page two.
+		when(domain.keyCount()).thenReturn(distinct + 1L);
+		when(domain.quadsBeforeKey(distinct + 1L)).thenReturn(1024L + distinct + 1);
+		long[] expected = new long[distinct];
+		for (int i = 0; i < distinct; i++) {
+			expected[i] = ValueIds.createId(ValueIds.T_URI, i + 2);
+		}
+		try (var pinned = LmdbPageSummaries.create(1, account)) {
+			long[] literal = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			literal[1] = 1;
+			assertThat(pinned.install(slot, 1, 0, literal, 0)).isTrue();
+			try (var workers = new LmdbLanguageHistogram.Worker(account, 4, null, i -> true);
+					var table = LmdbPageSummaries.create(1, account)) {
+				workers.characters(slot).add(covered, "helmet".toCharArray(), 6, 6, 1024);
+				assertThat(table.install(slot, 6, 0, literal, 0)).isTrue();
+				long[] skipped = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+				skipped[5] = -1;
+				for (int page = 1; page <= 5; page++) {
+					assertThat(table.install(slot, 6, page, skipped, 0)).isTrue();
+					int start = page == 1 ? 0 : (page - 1) * 900 - 1;
+					int roots = page == 5 ? distinct - start : 900;
+					var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+					when(domain.pageCursor(page, page + 1L)).thenReturn(cursor);
+					when(cursor.advance()).thenReturn(true);
+					when(cursor.quads()).thenReturn((long) roots);
+					when(cursor.roots()).thenReturn(roots);
+					when(cursor.rootAt(anyInt()))
+							.thenAnswer(call -> expected[start + (int) call.getArgument(0)]);
+				}
+				var plane = table.plane(slot);
+				long before = account.totalChargedBytes();
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				assertThat(LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account)).isNull();
+				account.clearRefusalForTest();
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				Thread.currentThread().interrupt();
+				try {
+					assertThatThrownBy(() -> LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account))
+							.isInstanceOf(CancellationException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				plane.changes = LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account);
+				if (distinct > 4096) {
+					assertThat(plane.changes).isNull();
+					assertThat(account.totalChargedBytes()).isEqualTo(before);
+				} else {
+					assertThat(plane.changes).isNotNull();
+					pinned.plane(slot).changes = plane.changes.retain();
+				}
+			}
+			var stream = LmdbLexicalChanges.batches(pinned.plane(slot), null, PREDICATE, "helmet", true, null);
+			if (distinct > 4096) {
+				assertThat(stream).isNull();
+			} else {
+				var ids = new long[4096];
+				assertThat(stream.applyAsInt(ids)).isEqualTo(distinct);
+				assertThat(ids).startsWith(expected);
+				assertThat(stream.applyAsInt(ids)).isOne();
+				assertThat(ids[0]).isEqualTo(covered);
+				assertThat(stream.applyAsInt(ids)).isZero();
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

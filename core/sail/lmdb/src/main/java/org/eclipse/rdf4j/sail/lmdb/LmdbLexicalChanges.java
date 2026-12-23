@@ -40,7 +40,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		this.keys = keys;
 	}
 
-	private static LmdbCharacterSummary postings(Plane source) {
+	// Borrowed for candidate traversal and physical accounting. Counts may exclude corrected keys.
+	static LmdbCharacterSummary postings(Plane source) {
 		return source.changes == null ? source.characters : source.changes.original;
 	}
 
