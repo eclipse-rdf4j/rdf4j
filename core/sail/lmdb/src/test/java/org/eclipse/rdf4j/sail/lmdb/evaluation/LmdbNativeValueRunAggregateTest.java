@@ -322,15 +322,16 @@ class LmdbNativeValueRunAggregateTest {
 		return aggregate.explain(Explanation.Level.Telemetry).toString();
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(ints = { 256, 1024 })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
-	void correctsMixedInventoryPagesAcrossFolds(@TempDir File dir) {
+	void correctsMixedInventoryPagesAcrossFolds(int adjacencyMiB, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(256L << 20));
+				.setDirectAdjacencyMaxBytes((long) adjacencyMiB << 20));
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection(); var pinned = repository.getConnection()) {
 			var vf = connection.getValueFactory();

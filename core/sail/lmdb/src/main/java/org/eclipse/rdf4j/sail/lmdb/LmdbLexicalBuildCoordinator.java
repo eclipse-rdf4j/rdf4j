@@ -630,6 +630,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private ImmutablePagedQuadCsfIndex sealed;
 	private int anchorCoverage;
 
+	// Use the whole predicate rather than each worker fragment. Compressed runs can speed up
+	// scans but cannot select individual IDs. A larger runs allowance must not remove that
+	// access path. The coverage forecast and live search reservations still bound allocations.
+	private static boolean eligibleForPostings(long keys) {
+		return keys >= 262144;
+	}
+
 	// Forecast 64 bytes per key at full five-letter coverage. Plan against half the remaining
 	// space because phrase anchors, short postings and page summaries compete even at low
 	// sampling rates. This only selects the sample. All features draw on the same live budget.
@@ -641,7 +648,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		for (int p = 0; p < index.predicateCount(); p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
 				long count = index.keyDomain(p, plane).keyCount();
-				if (runsBudget.prefersCounts(count)) {
+				if (eligibleForPostings(count)) {
 					keys += count;
 				}
 			}
@@ -671,7 +678,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return 0;
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
-		return runsBudget.prefersCounts(keys) ? keys : 0;
+		return eligibleForPostings(keys) ? keys : 0;
 	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
