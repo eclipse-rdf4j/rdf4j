@@ -600,6 +600,43 @@ final class LmdbNativeHashJoin {
 		if (!safeContextKeys(left, right, keyMask)) {
 			return null;
 		}
+		if (row.kernelPricing != null && row.boundMask() == 0L && multiJoin.children.length == 2
+				&& multiJoin.children[0] == left && multiJoin.children[1] == right) {
+			return row.kernelPricing.choose(multiJoin, left, right, row, keyMask, schedule);
+		}
+		return chooseKernel(multiJoin, left, right, row, keyMask, schedule);
+	}
+
+	/**
+	 * Generated and interpreted peers compare the same orientations against the same chain. Keep only the last
+	 * comparison, including a decline. The surrounding admission round pins the source and restores this scope before
+	 * the opener can bind any access. The serial gate also depends on the remaining query budget.
+	 */
+	static final class KernelPricing {
+		private MultiJoinPlan join;
+		private KernelSchedule schedule;
+		private boolean ordered;
+		private long remaining;
+		private KernelHashPlan decision;
+
+		private KernelHashPlan choose(MultiJoinPlan input, PatternPlan left, PatternPlan right, RowState row,
+				long keyMask, KernelSchedule requested) {
+			long bytes = requested.workers() == 1 ? row.memoryScope.regularRemainingBytes() : 0L;
+			if (join != input || !requested.equals(schedule) || ordered != row.encounterOrderRequired
+					|| remaining != bytes) {
+				var chosen = chooseKernel(input, left, right, row, keyMask, requested);
+				join = input;
+				schedule = requested;
+				ordered = row.encounterOrderRequired;
+				remaining = bytes;
+				decision = chosen;
+			}
+			return decision;
+		}
+	}
+
+	private static KernelHashPlan chooseKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right,
+			RowState row, long keyMask, KernelSchedule schedule) {
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
 		if (!(Math.max(leftRows, rightRows) >= row.properties().hashJoinMinRows())) {
