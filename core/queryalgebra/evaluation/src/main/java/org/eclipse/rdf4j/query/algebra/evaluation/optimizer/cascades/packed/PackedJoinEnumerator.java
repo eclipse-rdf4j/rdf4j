@@ -143,6 +143,8 @@ final class PackedJoinEnumerator {
 		private final int fullSet;
 		/** Factors that may stand before the fixed first factor of an anchored region. */
 		private int leadingFactors;
+		/** Factors with a key from outside the surrounding GRAPH; see {@link PackedOuterKeys}. */
+		private int outerKeyedFactors;
 		private final int[] subsetHeads;
 		private final int[] bestStateIds;
 		private final int[] singletonStateIds;
@@ -420,7 +422,8 @@ final class PackedJoinEnumerator {
 
 		/** As above for a candidate that is not stored yet; 0 when the content of the two is the same. */
 		private int compareEqualCost(int leftParentStateId, double leftRows, long leftDigest, int rightStateId) {
-			int comparison = compareSpineRows(parentStateIds, rows, leftParentStateId, leftRows, rightStateId);
+			int comparison = compareSpineRows(parentStateIds, appendedFactorBits, outerKeyedFactors, rows,
+					leftParentStateId, leftRows, rightStateId);
 			return comparison != 0 ? comparison : Long.compareUnsigned(leftDigest, digests[rightStateId]);
 		}
 
@@ -1173,6 +1176,8 @@ final class PackedJoinEnumerator {
 		private byte[] paretoActiveStates;
 		private int size;
 		private boolean available;
+		/** Factors with a key from outside the surrounding GRAPH; see {@link PackedOuterKeys}. */
+		private int outerKeyedFactors;
 		/**
 		 * Transitions that published no state because their price is unavailable (unknown work, or a contextual factor
 		 * winner that does not exist for the prefix). A target that stays unreachable after such a drop is an unpriced
@@ -1268,6 +1273,7 @@ final class PackedJoinEnumerator {
 			copyCandidates(source, source.size + 1);
 			size = source.size;
 			unpricedTransitions = source.unpricedTransitions;
+			outerKeyedFactors = source.outerKeyedFactors;
 		}
 
 		private int key(int subset, int appliedFilterSet) {
@@ -1327,7 +1333,8 @@ final class PackedJoinEnumerator {
 
 		/** As above for a candidate that is not stored yet; 0 when the content of the two is the same. */
 		private int compareEqualCost(int leftParentStateId, double leftRows, long leftDigest, int rightStateId) {
-			int comparison = compareSpineRows(parentStates, rows, leftParentStateId, leftRows, rightStateId);
+			int comparison = compareSpineRows(parentStates, appendedFactorBits, outerKeyedFactors, rows,
+					leftParentStateId, leftRows, rightStateId);
 			return comparison != 0 ? comparison : Long.compareUnsigned(leftDigest, digests[rightStateId]);
 		}
 
@@ -4449,16 +4456,24 @@ final class PackedJoinEnumerator {
 	/**
 	 * Orders two join orders of equal cost. The one with the longer left spine comes first: a shorter spine has a join
 	 * as the right input of a join, and the rows inside that join do not show on the spine, so the two could not be
-	 * compared position by position. Of two spines of one length, the one with fewer rows at the earliest position
-	 * where they differ comes first. The left order is given by its last row count and the state below it, so a
-	 * candidate can be compared before it is stored.
+	 * compared position by position. Of two spines of one length, the one that starts at an outer-keyed factor comes
+	 * first, then the one with fewer rows at the earliest position where they differ. The left order is given by its
+	 * last row count and the state below it, so a candidate can be compared before it is stored.
 	 */
-	private static int compareSpineRows(int[] parentStateIds, double[] rows, int leftParentStateId, double leftRows,
-			int rightStateId) {
+	private static int compareSpineRows(int[] parentStateIds, int[] appendedFactorBits, int outerKeyedFactors,
+			double[] rows, int leftParentStateId, double leftRows, int rightStateId) {
 		int comparison = Integer.compare(spineLength(parentStateIds, rightStateId),
 				1 + spineLength(parentStateIds, leftParentStateId));
 		if (comparison != 0) {
 			return comparison;
+		}
+		if (outerKeyedFactors != 0 && leftParentStateId != 0) {
+			comparison = Boolean.compare(
+					(firstFactorBit(parentStateIds, appendedFactorBits, rightStateId) & outerKeyedFactors) != 0,
+					(firstFactorBit(parentStateIds, appendedFactorBits, leftParentStateId) & outerKeyedFactors) != 0);
+			if (comparison != 0) {
+				return comparison;
+			}
 		}
 		int left = leftParentStateId;
 		double currentLeftRows = leftRows;
@@ -4476,6 +4491,14 @@ final class PackedJoinEnumerator {
 			left = parentStateIds[left];
 		}
 		return comparison;
+	}
+
+	private static int firstFactorBit(int[] parentStateIds, int[] appendedFactorBits, int stateId) {
+		int first = stateId;
+		while (parentStateIds[first] != 0) {
+			first = parentStateIds[first];
+		}
+		return appendedFactorBits[first];
 	}
 
 	private static int spineLength(int[] parentStateIds, int stateId) {
@@ -4841,6 +4864,7 @@ final class PackedJoinEnumerator {
 	}
 
 	private boolean initializeDenseCorrelatedSingletons(DenseCorrelatedStates states, int[] factors) {
+		states.outerKeyedFactors = outerKeyedFactors(factors);
 		int anyPropertyId = memo.anyPropertyId();
 		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
 			int factorBit = 1 << ordinal;
@@ -6023,6 +6047,7 @@ final class PackedJoinEnumerator {
 		}
 		int requiredFirstBit = fixedFirstOrdinal < 0 ? 0 : 1 << fixedFirstOrdinal;
 		states.leadingFactors = fixedFirstOrdinal < 0 ? 0 : finiteFactors(factors) & ~requiredFirstBit;
+		states.outerKeyedFactors = outerKeyedFactors(factors);
 		int[] prefixRelations = costSession == null ? null : new int[factorCount];
 		double[] prefixContributionRows = costSession == null ? null : new double[factorCount];
 		int anyPropertyId = memo.anyPropertyId();
@@ -6198,6 +6223,16 @@ final class PackedJoinEnumerator {
 			}
 		}
 		return finite;
+	}
+
+	private int outerKeyedFactors(int[] factors) {
+		int outerKeyed = 0;
+		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
+			if (memo.isOuterKeyed(factors[ordinal])) {
+				outerKeyed |= 1 << ordinal;
+			}
+		}
+		return outerKeyed;
 	}
 
 	private boolean hasLegalFiniteLookup(int[] factors, int fixedFirst, int[] legalExtensions) {

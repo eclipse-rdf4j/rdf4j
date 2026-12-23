@@ -64,6 +64,8 @@ final class PackedWinnerTable {
 	private int additionalResizeThreshold;
 	private int additionalSize;
 	private int size;
+	/** See {@link PackedOuterKeys#groups}; {@code null} when no group is one. */
+	private boolean[] outerKeyedGroups;
 
 	PackedWinnerTable(int expectedGroups, int expectedAdditionalGoals, int expectedChildLinks, int defaultPropertyId) {
 		this(expectedGroups, expectedAdditionalGoals, expectedChildLinks, defaultPropertyId,
@@ -770,8 +772,9 @@ final class PackedWinnerTable {
 	 * Orders two plans of one group that are equal in price by the output rows along their left inputs. A plan without
 	 * a left spine, that is, one that is not binary, comes first. Of two binary plans the one with the longer spine
 	 * comes first: a shorter one has a join as its right input, whose rows do not show on the spine. Of two spines of
-	 * one length, the one with the smaller count at the earliest position where they differ comes first, counted from
-	 * the first input on. 0 when they agree; the physical expression then decides.
+	 * one length, the one that starts at a relation with a key from outside the surrounding GRAPH comes first, then the
+	 * one with the smaller count at the earliest position where they differ, counted from the first input on. 0 when
+	 * they agree; the physical expression then decides.
 	 *
 	 * <p>
 	 * Each step compares a value that belongs to one plan alone, so the order is a strict weak order also in a group
@@ -787,6 +790,12 @@ final class PackedWinnerTable {
 		if (comparison != 0) {
 			return comparison;
 		}
+		if (outerKeyedGroups != null) {
+			comparison = Boolean.compare(startsOuterKeyed(retained), startsOuterKeyed(candidate));
+			if (comparison != 0) {
+				return comparison;
+			}
+		}
 		for (; candidate != retained; candidate = leftInput(candidate), retained = leftInput(retained)) {
 			// The rows that the group publishes for the plan; see PackedMemo.winnerOutputRows.
 			int positionComparison = Double.compare(startupCosts[candidate], startupCosts[retained]);
@@ -796,6 +805,19 @@ final class PackedWinnerTable {
 			}
 		}
 		return comparison;
+	}
+
+	/** Tells the table which groups have a key from outside their GRAPH; see {@link PackedOuterKeys#groups}. */
+	void setOuterKeyedGroups(boolean[] outerKeyedGroups) {
+		this.outerKeyedGroups = outerKeyedGroups;
+	}
+
+	private boolean startsOuterKeyed(int winnerId) {
+		int first = winnerId;
+		for (int left = leftInput(first); left != 0; left = leftInput(first)) {
+			first = left;
+		}
+		return outerKeyedGroups[groupIds[first]];
 	}
 
 	private int spineLength(int winnerId) {

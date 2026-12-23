@@ -142,10 +142,15 @@ class LmdbNativePackedMorselsTest {
 				connection.add(s, RDF.TYPE, vf.createIRI(EX, "Root"));
 				connection.add(s, vf.createIRI(EX, "u"), vf.createIRI(EX, "u" + i));
 				connection.add(s, vf.createIRI(EX, "v"), vf.createIRI(EX, "v" + i));
-				for (int p = 1; p <= 3 + i % 3; p++)
+				for (int p = 1; p <= 3 + i % 3; p++) {
 					connection.add(s, vf.createIRI(EX, "p"), vf.createLiteral(p));
-				for (int q = 11; q <= 13; q++)
+					connection.add(s, vf.createIRI(EX, "wide"), vf.createLiteral(p == 5 ? 1_000_000 : p));
+				}
+				for (int q = 11; q <= 13; q++) {
 					connection.add(s, vf.createIRI(EX, "q"), vf.createLiteral(q));
+					connection.add(s, vf.createIRI(EX, "broad"),
+							vf.createLiteral(q == 11 ? 0 : q == 13 ? 1_000_000 : q));
+				}
 				if (i % 4 == 0)
 					connection.add(s, vf.createIRI(EX, "r"), vf.createLiteral(i % 7));
 				String label = "REPEATED LONG GENERATED GROUP VALUE " + i % 7;
@@ -441,8 +446,12 @@ class LmdbNativePackedMorselsTest {
 
 	@Test
 	void weightedUnionArmsKeepTheirOwnCompactRoots() {
-		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
+		// Each arm has one value so large that the planner cannot list the integers above 1, and one that is not above
+		// 1. With a list an arm is driven by its values, and without a condition it has no range: either is another
+		// plan than the two ranged patterns that this test is about.
+		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:wide ?value } UNION { ?s ex:broad ?value } "
 				+ "FILTER(?value > 1) BIND(?value + 1 AS ?adjusted) }";
+		assertRangePlanIsPresent(query);
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();
 		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);

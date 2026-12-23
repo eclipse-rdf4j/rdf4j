@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -160,6 +161,30 @@ class PackedEqualCostOrderTest {
 					pattern("s", "urn:q", "o"))));
 
 			assertEquals(List.of(names[0], names[1]), leadingValues(plan), plan::toString);
+		}
+	}
+
+	/**
+	 * The body of a GRAPH is priced on its own, where two patterns without a common variable cost the same in either
+	 * order. It is evaluated once for each row the GRAPH is joined with, so the pattern that finds its key in that row
+	 * is a lookup, also when it has more rows than the other one.
+	 */
+	@Test
+	void aGraphBodyStartsAtThePatternWithAKeyFromOutside() {
+		for (List<String> names : List.of(List.of("item", "doc"), List.of("doc", "item"), List.of("a", "z"),
+				List.of("z", "a"))) {
+			String keyed = names.get(0);
+			String other = names.get(1);
+			TupleExpr many = pattern(keyed, "urn:many", "manyType");
+			TupleExpr few = pattern(other, "urn:few", "fewType");
+			for (List<TupleExpr> written : List.of(List.of(few, many), List.of(many, few))) {
+				TupleExpr graph = new Graph(Var.of("g"), join(written));
+
+				assertEquals(List.of("urn:many", "urn:few"), patterns(tiedPlan(join(List.of(rows(keyed, 3), graph)))));
+				assertEquals(List.of("urn:many", "urn:few"), patterns(tiedPlan(join(List.of(graph, rows(keyed, 3))))));
+				assertEquals(List.of("urn:few", "urn:many"), patterns(tiedPlan(join(List.of(rows("g", 3), graph)))));
+				assertEquals(List.of("urn:few", "urn:many"), patterns(tiedPlan(graph.clone())));
+			}
 		}
 	}
 
@@ -316,6 +341,23 @@ class PackedEqualCostOrderTest {
 
 	private static TupleExpr plan(TupleExpr query) {
 		return PackedCascadesPlanner.optimize(query, OptimizationGoal.root(), lookupCosts()).selectedPlan();
+	}
+
+	/** Plans with a model in which every access costs the same, so that only the rows tell two orders apart. */
+	private static TupleExpr tiedPlan(TupleExpr query) {
+		return PackedCascadesPlanner.optimize(query, OptimizationGoal.root(), new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView view, int relationId) {
+				if (!view.isStatementPattern(relationId)) {
+					return Double.NaN;
+				}
+				return "urn:few".equals(view.statementPatternValue(relationId, 1).stringValue()) ? 600.0d : 84_600.0d;
+			}
+		}).selectedPlan();
+	}
+
+	private static List<String> patterns(TupleExpr plan) {
+		return order(plan).stream().filter(factor -> factor.startsWith("urn:")).toList();
 	}
 
 	private static List<TupleExpr> finiteFilterFactors() {

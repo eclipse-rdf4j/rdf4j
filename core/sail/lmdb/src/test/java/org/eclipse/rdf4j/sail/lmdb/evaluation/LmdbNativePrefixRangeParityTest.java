@@ -57,6 +57,12 @@ class LmdbNativePrefixRangeParityTest {
 	private static final String NS = "urn:prefix-range:";
 	private static final int ROWS = 64;
 	private static final int FIRST = ROWS / 2;
+	/*
+	 * The planner replaces a range of at most 64 stored integers by a list of them, once the store has published the
+	 * stored range of the predicate. This score leaves too many integers for that, so the FILTER stays a range whether
+	 * or not the publication has happened when a test plans its query.
+	 */
+	private static final int LAST = 1_000_000;
 	private static final String PREFIX = LmdbNativeAttemptMetrics.PATH_PREFIX_RUN;
 	private static final String FALLBACK = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
 	private static final String ROUTE = PREFIX + "," + FALLBACK;
@@ -103,7 +109,7 @@ class LmdbNativePrefixRangeParityTest {
 				for (int i = 0; i < ROWS; i++) {
 					IRI subject = vf.createIRI(NS + "s" + i);
 					connection.add(subject, score, vf.createLiteral(0));
-					connection.add(subject, score, vf.createLiteral(ROWS - 1));
+					connection.add(subject, score, vf.createLiteral(LAST));
 				}
 				connection.commit();
 			}

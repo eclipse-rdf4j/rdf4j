@@ -173,6 +173,7 @@ final class PackedMemo implements AutoCloseable {
 	private final PackedIntSequenceInterner sequences;
 	private final PackedPhysicalPropertyInterner properties;
 	private final PackedWinnerTable winners;
+	private final boolean[] outerKeyedGroups;
 	private final PackedPhysicalMetadataArena physicalMetadata;
 	private final PackedDecisionTraceArena decisionTrace;
 	private final PackedSearchBudget budget;
@@ -272,6 +273,8 @@ final class PackedMemo implements AutoCloseable {
 		properties = new PackedPhysicalPropertyInterner(masks, sequences, expectedProperties);
 		winners = new PackedWinnerTable(baseLogicalExpressionCount, expectedWinners, expectedChildLinks,
 				properties.anyId(), budget);
+		outerKeyedGroups = PackedOuterKeys.groups(query);
+		winners.setOuterKeyedGroups(outerKeyedGroups);
 		physicalMetadata = recyclePhysicalMetadata
 				? PackedPhysicalMetadataArena.borrow(expectedWinners, budget)
 				: new PackedPhysicalMetadataArena(expectedWinners, budget);
@@ -330,6 +333,11 @@ final class PackedMemo implements AutoCloseable {
 			return query.relGroup(logicalExpressionId);
 		}
 		return logicalOverlay.groupId(logicalExpressionId - baseLogicalExpressionCount);
+	}
+
+	/** Whether the relation is inside a GRAPH and shares a variable with the rows the GRAPH is joined with. */
+	boolean isOuterKeyed(int logicalExpressionId) {
+		return outerKeyedGroups != null && outerKeyedGroups[logicalGroupId(logicalExpressionId)];
 	}
 
 	int logicalExpressionCount() {

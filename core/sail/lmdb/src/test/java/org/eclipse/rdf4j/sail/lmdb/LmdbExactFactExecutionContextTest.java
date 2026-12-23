@@ -86,6 +86,14 @@ class LmdbExactFactExecutionContextTest {
 	private static final String NESTED_OPTIONAL = PREFIX + "SELECT * WHERE { ?loan ex:borrowedBy ?member . "
 			+ "OPTIONAL { ?member ex:name ?memberName . OPTIONAL { ?member ex:age ?age } } }";
 	/*
+	 * The same OPTIONAL side behind five loans of which the FILTER keeps one: the side is opened once, with ?member
+	 * bound. With a single loan in the store the planner knows that one ?member arrives and plans the side for it, so
+	 * its name leaf carries no key of the standalone pattern and there is nothing to publish.
+	 */
+	private static final String NESTED_OPTIONAL_OF_ONE_LOAN = PREFIX + "SELECT * WHERE { ?loan ex:borrowedBy ?member . "
+			+ "FILTER(STRENDS(STR(?loan), \"/0\")) "
+			+ "OPTIONAL { ?member ex:name ?memberName . OPTIONAL { ?member ex:age ?age } } }";
+	/*
 	 * The FILTER group inside the OPTIONAL side is priced as an unbound region: its typed contract carries the
 	 * unconditioned key of the standalone filtered pattern and admits physical and lifecycle learning. The outer
 	 * OPTIONAL reopens the side, and with it the FILTER, once per loan with that loan's ?member bound.
@@ -117,13 +125,13 @@ class LmdbExactFactExecutionContextTest {
 
 	private static void assertSingleBoundOpenKeepsContextFreeTruth(Path directory, RuntimeTelemetryMode telemetry)
 			throws Exception {
-		withStore(directory, 1, (store, connection) -> {
+		withStore(directory, 5, (store, connection) -> {
 			PlannedLeaf reader = plannedNameLeaf(store, connection, READER);
 			assertTrue(reader.exactEligible(),
 					"COVERAGE_PREREQUISITE: the standalone pattern must be an exact-fact key");
 			assertEquals(NAMES, reader.estimate(), 0.0d, "the planner knows the true standalone count");
 
-			Execution writer = execute(store, connection, NESTED_OPTIONAL, telemetry);
+			Execution writer = execute(store, connection, NESTED_OPTIONAL_OF_ONE_LOAN, telemetry);
 			assertTrue(writer.nameLeaf().exactEligible() && writer.nameLeaf().sameKey(reader),
 					"COVERAGE_PREREQUISITE: the planner stamps the standalone exact-fact key on the OPTIONAL side");
 			assertEquals(1L, writer.rows(), "COVERAGE_PREREQUISITE: exactly one left row, so the side opens once");
