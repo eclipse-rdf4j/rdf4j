@@ -44,6 +44,11 @@ final class LeftJoinPlan implements SlotPlan {
 	final boolean lexicalHashKeys;
 	/** Optional variables removed from a non-well-designed OPTIONAL's dynamic entry frame. */
 	final int[] lexicalProblemSlots;
+	/**
+	 * Problem slots that an expression of the right operand can read before the operand binds them. Such an expression
+	 * must see them unbound, so not even the first right probe may restore their entry values.
+	 */
+	final long lexicalObservedMask;
 
 	LeftJoinPlan(SlotPlan left, SlotPlan right) {
 		this(left, right, null, false, null);
@@ -59,12 +64,24 @@ final class LeftJoinPlan implements SlotPlan {
 
 	LeftJoinPlan(SlotPlan left, SlotPlan right, int[] lexicalSharedSlots, boolean lexicalHashKeys,
 			int[] lexicalProblemSlots) {
+		this(left, right, lexicalSharedSlots, lexicalHashKeys, lexicalProblemSlots, 0L);
+	}
+
+	LeftJoinPlan(SlotPlan left, SlotPlan right, int[] lexicalSharedSlots, boolean lexicalHashKeys,
+			int[] lexicalProblemSlots, long lexicalObservedMask) {
 		this.left = left;
 		this.right = right;
 		this.producedMask = left.producedMask() | right.producedMask();
 		this.lexicalSharedSlots = lexicalSharedSlots;
 		this.lexicalHashKeys = lexicalHashKeys;
 		this.lexicalProblemSlots = lexicalProblemSlots;
+		this.lexicalObservedMask = lexicalObservedMask;
+	}
+
+	/** The same operator, with its lexical scope, over other arms. */
+	LeftJoinPlan withArms(SlotPlan left, SlotPlan right) {
+		return new LeftJoinPlan(left, right, lexicalSharedSlots, lexicalHashKeys, lexicalProblemSlots,
+				lexicalObservedMask);
 	}
 
 	/** Dynamic problem bindings are hidden from the left arm, except explicit correlated scope inputs. */
@@ -72,9 +89,9 @@ final class LeftJoinPlan implements SlotPlan {
 		return boundMask & ~problemMask(lexicalProblemSlots, row, boundMask);
 	}
 
-	/** The first right probe restores the operator-entry problem values alongside the left result. */
+	/** The first right probe restores the operator-entry problem values that no expression of the arm can observe. */
 	long rightBoundMask(long boundMask) {
-		return boundMask | left.producedMask();
+		return boundMask & ~lexicalObservedMask | left.producedMask();
 	}
 
 	/** A failed first probe clears only the hidden problem bindings, retaining the other left outputs. */
@@ -83,7 +100,7 @@ final class LeftJoinPlan implements SlotPlan {
 	}
 
 	boolean hasIndependentRetry(RowState row, long boundMask) {
-		return problemMask(lexicalProblemSlots, row, boundMask) != 0L;
+		return (problemMask(lexicalProblemSlots, row, boundMask) & ~lexicalObservedMask) != 0L;
 	}
 
 	/** A cardinality-based miss expectation; the separate retry bound still admits a miss on every left row. */
@@ -169,7 +186,7 @@ final class LeftJoinPlan implements SlotPlan {
 		if (grouped != null)
 			return LmdbNativeFactorRows.asRows(grouped, row);
 		if (lexicalProblemSlots != null) {
-			return new LexicalFrameLeftJoinCursor(left, right, lexicalProblemSlots, row);
+			return new LexicalFrameLeftJoinCursor(left, right, lexicalProblemSlots, lexicalObservedMask, row);
 		}
 		if (lexicalSharedSlots != null) {
 			return new LexicalLeftJoinCursor(left, right, lexicalSharedSlots, row);
@@ -239,56 +256,79 @@ final class LeftJoinPlan implements SlotPlan {
  * Semantic native equivalent of RDF4J's badly-designed OPTIONAL iterator. Optional variables already bound by the
  * physical entry row are hidden from both arms. Compatible right rows are produced with those values restored; if the
  * correlated probe has no match, an independent existence probe distinguishes a genuinely empty right side (emit the
- * left fallback) from right rows that exist but are all incompatible (suppress the fallback).
+ * left fallback) from right rows that exist but are all incompatible (suppress the fallback). Values that an expression
+ * of the right arm could observe stay hidden while it runs and are compared with each of its rows instead. The entry
+ * row stays as it is until the first row is asked for, because a cursor around this one can save it after opening this
+ * one.
  */
 @Experimental
 final class LexicalFrameLeftJoinCursor implements RowCursor {
+	private final SlotPlan leftPlan;
 	private final SlotPlan rightPlan;
 	private final RowState row;
+	private final long observedMask;
 	private final int[] problemSlots;
 	private final long[] problemValues;
-	private final int problemCount;
-	private final RowCursor left;
-	private final RowCursor plain;
+	private int problemCount;
+	/** The first problems stay hidden from the right arm; the others narrow its first probe. */
+	private int observedCount;
+	private boolean opened;
+	private RowCursor left;
+	private RowCursor plain;
 	private RowCursor right;
+	/** Observed problems whose value this cursor, not the right arm, wrote into the current row. */
+	private long completedMask;
 	private boolean rightMatched;
 	private boolean fallbackEmitted;
 	private boolean closed;
 	private int pollTick;
 
-	LexicalFrameLeftJoinCursor(SlotPlan leftPlan, SlotPlan rightPlan, int[] candidateProblemSlots, RowState row)
-			throws IOException {
+	LexicalFrameLeftJoinCursor(SlotPlan leftPlan, SlotPlan rightPlan, int[] candidateProblemSlots, RowState row) {
+		this(leftPlan, rightPlan, candidateProblemSlots, 0L, row);
+	}
+
+	LexicalFrameLeftJoinCursor(SlotPlan leftPlan, SlotPlan rightPlan, int[] candidateProblemSlots, long observedMask,
+			RowState row) {
+		this.leftPlan = leftPlan;
 		this.rightPlan = rightPlan;
 		this.row = row;
-		this.problemSlots = new int[candidateProblemSlots.length];
+		this.observedMask = observedMask;
+		this.problemSlots = candidateProblemSlots.clone();
 		this.problemValues = new long[candidateProblemSlots.length];
-		int count = 0;
-		long problemMask = LeftJoinPlan.problemMask(candidateProblemSlots, row, row.boundMask());
-		for (int slot : candidateProblemSlots) {
+	}
+
+	private void open() throws IOException {
+		opened = true;
+		long problemMask = LeftJoinPlan.problemMask(problemSlots, row, row.boundMask());
+		for (int i = 0; i < problemSlots.length; i++) {
+			int slot = problemSlots[i];
 			long value = row.slots[slot];
-			if ((problemMask & 1L << slot) == 0L) {
+			if ((problemMask & 1L << slot) == 0L || value == UNKNOWN) {
 				// Correlated scope inputs are part of this OPTIONAL's semantic entry mapping. Hiding them would
 				// turn OPTIONAL inside EXISTS/LATERAL into an independent badly-designed OPTIONAL.
 				continue;
 			}
-			if (value != UNKNOWN) {
-				problemSlots[count] = slot;
-				problemValues[count] = value;
-				row.replaceSlot(slot, UNKNOWN);
-				count++;
+			row.replaceSlot(slot, UNKNOWN);
+			problemSlots[problemCount] = slot;
+			problemValues[problemCount] = value;
+			if ((observedMask & 1L << slot) != 0L) {
+				problemSlots[problemCount] = problemSlots[observedCount];
+				problemValues[problemCount] = problemValues[observedCount];
+				problemSlots[observedCount] = slot;
+				problemValues[observedCount] = value;
+				observedCount++;
 			}
+			problemCount++;
 		}
-		this.problemCount = count;
 		try {
-			if (count == 0) {
-				this.left = null;
-				this.plain = new LeftJoinCursor(leftPlan.open(row), rightPlan, row, leftPlan.producedMask(),
+			if (problemCount == 0) {
+				plain = new LeftJoinCursor(leftPlan.open(row), rightPlan, row, leftPlan.producedMask(),
 						Double.NaN, Double.NaN, Double.NaN);
 			} else {
-				this.left = leftPlan.open(row);
-				this.plain = null;
+				left = leftPlan.open(row);
 			}
 		} catch (IOException | RuntimeException | Error problem) {
+			closed = true;
 			restoreProblemValues();
 			throw problem;
 		}
@@ -299,6 +339,9 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 		if (closed || row.cancellation.isCancellationRequested()) {
 			return false;
 		}
+		if (!opened) {
+			open();
+		}
 		if (plain != null) {
 			return plain.next();
 		}
@@ -308,15 +351,19 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 		}
 		while (true) {
 			if (right != null) {
+				hideCompletedValues();
 				if (right.next()) {
 					LmdbNativeProbeDeadline.poll(++pollTick);
 					rightMatched = true;
-					return true;
+					if (completeObservedValues()) {
+						return true;
+					}
+					continue;
 				}
 				right.close();
 				right = null;
 				clearProblemValues();
-				if (!rightMatched) {
+				if (!rightMatched && observedCount < problemCount) {
 					try (RowCursor independent = rightPlan.open(row)) {
 						if (!independent.next()) {
 							restoreProblemValues();
@@ -324,6 +371,10 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 							return true;
 						}
 					}
+				} else if (!rightMatched) {
+					restoreProblemValues();
+					fallbackEmitted = true;
+					return true;
 				}
 				rightMatched = false;
 			}
@@ -331,8 +382,34 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 				close();
 				return false;
 			}
-			restoreProblemValues();
+			for (int i = observedCount; i < problemCount; i++) {
+				row.replaceSlot(problemSlots[i], problemValues[i]);
+			}
 			right = rightPlan.open(row);
+		}
+	}
+
+	/** Joins a right row with the hidden entry values; false when it holds another value for one of them. */
+	private boolean completeObservedValues() {
+		for (int i = 0; i < observedCount; i++) {
+			long value = row.slots[problemSlots[i]];
+			// The arm may hold an evaluation-scoped id for the same term.
+			if (value != UNKNOWN && !row.bindOrCheckTerm(problemSlots[i], problemValues[i])) {
+				return false;
+			}
+		}
+		for (int i = 0; i < observedCount; i++) {
+			if (row.slots[problemSlots[i]] == UNKNOWN) {
+				row.replaceSlot(problemSlots[i], problemValues[i]);
+				completedMask |= 1L << i;
+			}
+		}
+		return true;
+	}
+
+	private void hideCompletedValues() {
+		for (; completedMask != 0L; completedMask &= completedMask - 1L) {
+			row.replaceSlot(problemSlots[Long.numberOfTrailingZeros(completedMask)], UNKNOWN);
 		}
 	}
 

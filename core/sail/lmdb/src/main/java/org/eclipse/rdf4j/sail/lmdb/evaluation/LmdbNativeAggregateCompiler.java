@@ -267,13 +267,24 @@ final class LmdbNativeAggregateCompiler {
 	static QueryEvaluationStep tryCompileSemanticSubquery(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
 			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+		return tryCompileSemanticSubquery(expr, context, strategy, source, inheritedFrameInputNames,
+				inheritedLateralFrameInputNames, Set.of());
+	}
+
+	/**
+	 * Additionally carries the names that the row around an EXISTS or LATERAL supplies to the patterns of this scope.
+	 */
+	static QueryEvaluationStep tryCompileSemanticSubquery(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			Set<String> inheritedRowNames) {
 		Set<TupleExpr> compileStack = SEMANTIC_SUBQUERY_COMPILE_STACK.get();
 		if (!compileStack.add(expr)) {
 			return null;
 		}
 		try {
 			CompileResult result = compile(expr, context, strategy, source, false, inheritedFrameInputNames,
-					inheritedLateralFrameInputNames);
+					inheritedLateralFrameInputNames, inheritedRowNames);
 			NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
 			if (assignments.internallyOccupied()) {
 				return null;
@@ -398,15 +409,17 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation) {
-		return compile(expr, context, strategy, source, rootEvaluation, Set.of(), Set.of());
+		return compile(expr, context, strategy, source, rootEvaluation, Set.of(), Set.of(), Set.of());
 	}
 
 	private static CompileResult compile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			Set<String> inheritedRowNames) {
 		return withPreparedFunctions(expr, context, strategy, UNSUPPORTED,
 				bound -> compileBound(bound, context, strategy, source,
-						rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames));
+						rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames,
+						inheritedRowNames));
 	}
 
 	private static final CompileResult UNSUPPORTED = new CompileResult(null, null, false, false);
@@ -440,19 +453,20 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compileBound(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			Set<String> inheritedRowNames) {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return new CompileResult(null, null, false, false);
 		}
 		NativeGraphFusion.Prepared physical = NativeGraphFusion.prepare(expr, context, strategy);
 		CompileResult result = strategy.withValuePositions(physical.positions(),
 				() -> compilePhysical(physical.expression(), expr, context, strategy, source, rootEvaluation,
-						inheritedFrameInputNames, inheritedLateralFrameInputNames));
+						inheritedFrameInputNames, inheritedLateralFrameInputNames, inheritedRowNames));
 		if (result.step != null && !physical.guardedSelectors().isEmpty()) {
 			strategy.recordGuardedSelector();
 			QueryEvaluationStep guarded = new NativeGraphAliasGuardStep(result.step, physical.guardedSelectors(),
 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
-							inheritedLateralFrameInputNames).step);
+							inheritedLateralFrameInputNames, inheritedRowNames).step);
 			return new CompileResult(guarded, result.kind, result.capacityExceeded, result.sawIsland,
 					result.assignments);
 		}
@@ -461,7 +475,8 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compilePhysical(TupleExpr expr, TupleExpr prepared, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			Set<String> inheritedRowNames) {
 		LmdbNativeAggregatePlanner compiler = new LmdbNativeAggregatePlanner(context, strategy, source);
 		// Root-host compiles (one evaluate() = one query evaluation) may prepare generic bridges per evaluation;
 		// interior compiles must not — their steps evaluate once per outer input mapping (M-A1a).
@@ -469,6 +484,7 @@ final class LmdbNativeAggregateCompiler {
 		compiler.terminalResultGroup = rootEvaluation ? terminalResultGroup(expr) : null;
 		compiler.inheritedFrameInputNames = inheritedFrameInputNames;
 		compiler.inheritedLateralFrameInputNames = inheritedLateralFrameInputNames;
+		compiler.inheritedRowNames = inheritedRowNames;
 		Set<ExtensionElem> semanticAssignments = Set.of();
 		QueryEvaluationStep step = null;
 		String kind = LmdbNativeExplain.KIND_ROW;

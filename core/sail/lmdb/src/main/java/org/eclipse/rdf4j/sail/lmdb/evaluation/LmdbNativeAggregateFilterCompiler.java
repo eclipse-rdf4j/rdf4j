@@ -163,11 +163,12 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		if (leftJoin.hasCondition() && (forcedIslandLeftJoins.contains(leftJoin)
+				|| !isNativeRepeatable(leftJoin.getCondition()))) {
 			return null;
 		}
 		Set<String> rightOnly = rightOnlyBindingNames(leftJoin);
-		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), rightOnly)) {
+		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightOnly))) {
 			return null;
 		}
 		TupleExpr leftArg = leftJoin.getLeftArg();
@@ -435,7 +436,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
 		if (rightNames.isEmpty() || !Collections.disjoint(rightNames, requiredAggregateNames)
-				|| !nullRejects(filter.getCondition(), rightNames)) {
+				|| !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightNames))) {
 			return null;
 		}
 		SlotPlan left = compileTuple(leftJoin.getLeftArg(), true);

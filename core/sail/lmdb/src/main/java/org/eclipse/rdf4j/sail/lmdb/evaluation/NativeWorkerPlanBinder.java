@@ -53,6 +53,9 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		if (input instanceof EntryBindingCompatibilityPlan entry) {
 			return canBind(entry.arg);
 		}
+		if (input instanceof JoinedOperandPlan joined) {
+			return canBind(joined.arg);
+		}
 		if (input instanceof ExtensionPlan extension) {
 			for (CopyBinding binding : extension.copies) {
 				if (!binding.encounterOrderReplaySafe || binding.semanticValue != null) {
@@ -155,6 +158,9 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		if (input instanceof EntryBindingCompatibilityPlan entry) {
 			return new EntryBindingCompatibilityPlan(bind(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
+		if (input instanceof JoinedOperandPlan joined) {
+			return new JoinedOperandPlan(bind(joined.arg), joined.hiddenSlots);
+		}
 		if (input instanceof NativeAliasJoinPlan alias) {
 			return alias.clonePlan(bind(alias.original.left), bind(alias.original.right));
 		}
@@ -165,8 +171,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			return new JoinPlan(bind(join.left), bind(join.right));
 		}
 		if (input instanceof LeftJoinPlan optional) {
-			return new LeftJoinPlan(bind(optional.left), bind(optional.right), optional.lexicalSharedSlots,
-					optional.lexicalHashKeys, optional.lexicalProblemSlots);
+			return optional.withArms(bind(optional.left), bind(optional.right));
 		}
 		if (input instanceof UnionPlan union) {
 			return new UnionPlan(bind(union.left), bind(union.right));
