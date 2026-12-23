@@ -52,6 +52,16 @@ class CompactCsfPageReader {
 	/** Allocated only after repeated deep neighbor-tail skips have demonstrated a break-even benefit. */
 	private AdaptiveNeighborState adaptiveNeighbor;
 
+	/*
+	 * The fiber the last ordinal lookup ended in, and the ordinal of its first quad. Reading a row element by element
+	 * continues from here; starting over at the row's first fiber would make that quadratic in the row length.
+	 */
+	private int soughtRow = -1;
+	private int soughtFiber;
+	private int soughtOrdinal;
+	/** Contexts stored on the page before the sought row, or -1 until a lookup needs them. */
+	private int soughtRowContextStart;
+
 	private static final int[] VECTOR_OFFSET_FIELDS = {
 			CompactCsfPageFormat.ROW_IDS_OFFSET_AT,
 			CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT,
@@ -112,6 +122,7 @@ class CompactCsfPageReader {
 			}
 			adaptive.resetForPage();
 		}
+		this.soughtRow = -1;
 		this.address = address;
 		this.flags = UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT);
 		this.usedBytes = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.USED_AT);
@@ -634,16 +645,17 @@ class CompactCsfPageReader {
 		long context = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
 				? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 				: PackedLongVector.nativeGet(firstContextsAddress(), fiberOrdinal);
-		if (localContext == 0) {
-			return context;
-		}
-		int tail = contextStart(fiberOrdinal) - fiberOrdinal;
+		return localContext == 0 ? context
+				: context + contextTailSum(contextStart(fiberOrdinal) - fiberOrdinal, localContext);
+	}
+
+	private long contextTailSum(int tail, int localContext) {
 		long prefix = contextTailPrefixAddress();
 		int shift = contextTailPrefixShift();
-		return context + (prefix == 0
+		return prefix == 0
 				? PackedLongVector.nativeRangeSum(contextTailsAddress(), quadCount - fiberCount, tail, localContext)
 				: PackedLongVector.nativeRangeSum(contextTailsAddress(), quadCount - fiberCount, tail, localContext,
-						prefix, shift));
+						prefix, shift);
 	}
 
 	long neighborAtOrdinal(int rowIndex, int ordinal) {
@@ -828,17 +840,34 @@ class CompactCsfPageReader {
 		int neighborTailStart = start - rowIndex;
 		// Locate the fiber before decoding its neighbor; skipped fibers only need their context counts.
 		int ordinal = 0;
-		for (int localFiber = 0; localFiber < fibers; localFiber++) {
+		int firstFiber = 0;
+		if (rowIndex != soughtRow) {
+			soughtRow = rowIndex;
+			soughtRowContextStart = -1;
+		} else if (targetOrdinal >= soughtOrdinal) {
+			ordinal = soughtOrdinal;
+			firstFiber = soughtFiber;
+		}
+		for (int localFiber = firstFiber; localFiber < fibers; localFiber++) {
 			int fiber = start + localFiber;
 			int contexts = flag(CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE) ? 1
 					: Math.toIntExact(PackedLongVector.nativeGet(contextCountsAddress(), fiber));
 			if (targetOrdinal < ordinal + contexts) {
+				soughtFiber = localFiber;
+				soughtOrdinal = ordinal;
 				if (!contextValue) {
 					long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 					return localFiber == 0 ? firstNeighbor
 							: firstNeighbor + neighborRangeSum(neighborTailStart, localFiber);
 				}
-				return contextAt(fiber, targetOrdinal - ordinal);
+				if (targetOrdinal == ordinal) {
+					return contextAt(fiber, 0);
+				}
+				if (soughtRowContextStart < 0) {
+					soughtRowContextStart = contextStart(start);
+				}
+				return contextAt(fiber, 0)
+						+ contextTailSum(soughtRowContextStart + ordinal - fiber, targetOrdinal - ordinal);
 			}
 			ordinal += contexts;
 		}
