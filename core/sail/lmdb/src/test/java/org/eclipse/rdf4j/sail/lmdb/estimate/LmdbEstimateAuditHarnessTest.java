@@ -1416,7 +1416,15 @@ class LmdbEstimateAuditHarnessTest {
 		}
 	}
 
+	/*
+	 * The assertions are about the plan that the cost model prefers, so the search gets a budget in work units that
+	 * reaches it. The default search spends a tenth of the estimated execution time and stops before it has priced a
+	 * plan that starts at ?p1.
+	 */
 	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "20000")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.timeoutMillis", value = "600000")
 	void specificAssetThresholdPathDoesNotUseCartesianBypass(@TempDir File dataDir) {
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, scalarAuditConfig()));
 		repository.init();

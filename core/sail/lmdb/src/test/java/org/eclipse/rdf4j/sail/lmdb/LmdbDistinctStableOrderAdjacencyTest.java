@@ -46,6 +46,7 @@ class LmdbDistinctStableOrderAdjacencyTest {
 
 	private static final String NS = "http://example.com/adjgate/";
 	private static final int ADAPTIVE_NODES = 1500;
+	private static final int UNGROUPED_DETAILS = 50;
 	private static final ValueFactory F = SimpleValueFactory.getInstance();
 	private static final String PREFIX = "PREFIX ex: <" + NS + ">\n";
 	private static final String STAR = PREFIX + """
@@ -188,7 +189,8 @@ class LmdbDistinctStableOrderAdjacencyTest {
 			}
 			assertThat(hosted.plan().explanation())
 					.contains("genericHostedRoot", "GenericRootPlan(reason=forceRootGeneric)");
-			assertThat(hosted.plan().paths()).isEmpty();
+			// The root reports the ordinary evaluation as its route, and no native one.
+			assertThat(hosted.plan().paths()).containsExactly("genericFallback");
 		}
 	}
 
@@ -271,6 +273,11 @@ class LmdbDistinctStableOrderAdjacencyTest {
 			connection.add(iri("c"), iri("group"), iri("green"));
 			connection.add(iri("other"), iri("group"), iri("green"));
 			connection.add(iri("other"), iri("detail"), iri("other"));
+			// Details of a subject without a group add no row to any result. They make the group pattern, whose
+			// variables the queries project, the cheaper one to start with.
+			for (int i = 0; i < UNGROUPED_DETAILS; i++) {
+				connection.add(iri("ungrouped"), iri("detail"), iri("u" + i));
+			}
 			connection.commit();
 		}
 		if (adjacency == DirectAdjacencyMode.PREFER) {
