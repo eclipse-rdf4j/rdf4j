@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -40,6 +41,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleTripleTerm;
@@ -616,6 +618,51 @@ class RepositoryValueIterationTest {
 					assertSame(injected, assertThrows(Throwable.class, result::next));
 				}
 				assertTrue(store.readers.stream().allMatch(reader -> reader.isIdle() || reader.isClosed()));
+			}
+		}
+	}
+
+	/** An iteration below the result answers an interrupt with "no more rows"; that is not the end of the result. */
+	@Test
+	void anInterruptThatEndsTheSourceIsNotTheEndOfTheResult(@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(directory);
+				ValueResolutionScope creator = store.openValueResolutionScope()) {
+			List<Value> values = seed(store, creator, 3);
+			var rows = new LookAheadIteration<Value>() {
+				private final Iterator<Value> remaining = values.iterator();
+
+				@Override
+				protected Value getNextElement() {
+					return remaining.hasNext() ? remaining.next() : null;
+				}
+
+				@Override
+				protected void handleClose() {
+				}
+			};
+			var source = new LookAheadIteration<Value>() {
+				private boolean delivered;
+
+				@Override
+				protected Value getNextElement() {
+					if (delivered) {
+						Thread.currentThread().interrupt();
+					}
+					delivered = true;
+					return rows.hasNext() ? rows.next() : null;
+				}
+
+				@Override
+				protected void handleClose() {
+					rows.close();
+				}
+			};
+			try (var result = expose(store, source, null)) {
+				assertSame(values.get(0), result.next());
+				assertThrows(QueryInterruptedException.class, result::hasNext);
+				assertTrue(Thread.currentThread().isInterrupted(), "the interrupt is left for the caller");
+			} finally {
+				Thread.interrupted();
 			}
 		}
 	}

@@ -223,6 +223,10 @@ final class RepositoryValueIteration<T>
 			}
 		}
 		if (!available) {
+			// An iteration below answers an interrupt with "no more rows"; the rows so far are not the whole result.
+			if (cancellationRequested || Thread.currentThread().isInterrupted()) {
+				throw new QueryInterruptedException("Query evaluation was interrupted before its last row");
+			}
 			sourceEnded = true;
 			close();
 			return false;

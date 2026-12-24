@@ -12,17 +12,21 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -76,6 +80,50 @@ class LmdbTimeLimitInterruptOutcomeTest {
 					.evaluate());
 			assertThat(usable).hasSize(1);
 		} finally {
+			repository.shutDown();
+			if (previous == null) {
+				System.clearProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
+			} else {
+				System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previous);
+			}
+		}
+	}
+
+	/** The thread is interrupted while a row is evaluated: the rows found so far are not the result. */
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void anInterruptedEvaluationIsNotAnEmptyResult(boolean nativeEngine, @TempDir File dataDir) {
+		String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", Boolean.toString(nativeEngine));
+		Function interrupting = new Function() {
+			@Override
+			public String getURI() {
+				return EX + "interruptsItsThread";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory valueFactory, Value... arguments) {
+				Thread.currentThread().interrupt();
+				return valueFactory.createLiteral(false);
+			}
+		};
+		FunctionRegistry.getInstance().add(interrupting);
+		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 10; i++) {
+				connection.add(vf.createIRI(EX, "s" + i), vf.createIRI(EX, "p"), vf.createIRI(EX, "o"));
+			}
+			connection.commit();
+			TupleQuery query = connection.prepareTupleQuery("SELECT * WHERE { ?s <" + EX + "p> ?o . FILTER(<" + EX
+					+ "interruptsItsThread>(?s)) }");
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
+					.isInstanceOf(QueryInterruptedException.class);
+		} finally {
+			Thread.interrupted();
+			FunctionRegistry.getInstance().remove(interrupting);
 			repository.shutDown();
 			if (previous == null) {
 				System.clearProperty("rdf4j.lmdb.nativeQueryEngine.enabled");

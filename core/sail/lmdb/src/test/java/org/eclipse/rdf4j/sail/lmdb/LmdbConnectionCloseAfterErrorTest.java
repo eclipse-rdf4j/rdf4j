@@ -84,6 +84,7 @@ class LmdbConnectionCloseAfterErrorTest {
 	private static final String NS = "urn:close-after-error:";
 	private static final int STATEMENTS = 6;
 	private static final long WAIT_SECONDS = 5L;
+	private static final int SAMPLES_PER_SECOND = 10;
 	private static final int MAXIMUM_FINDINGS = 12;
 	private static final int FINISHED_RUNS = 3;
 	private static final List<String> COUNTS = List.of("activeReadOperations", "activeReadCreations",
@@ -275,22 +276,19 @@ class LmdbConnectionCloseAfterErrorTest {
 				attempt.connection.rollback();
 			}
 		},
+		/**
+		 * The open result is not registered with AbstractSailConnection: for such a result, close() asks for up to ten
+		 * garbage collections before it comes to the statements that this test is about.
+		 */
 		CLOSE("closeRepositoryValueIterations", "finishReadAttempt") {
 			@Override
 			void run(Attempt attempt) {
 				attempt.connection.begin(IsolationLevels.SNAPSHOT);
 				CloseableIteration<?> result = attempt
-						.track(attempt.connection.getStatements(null, null, null, false));
+						.track(attempt.connection.getStatementsInternal(null, null, null, false));
 				assertTrue(result.hasNext());
 				attempt.arm();
 				attempt.connection.close();
-			}
-
-			/** A connection reports that a result was still open once it has closed. */
-			@Override
-			boolean failsByDesign(Throwable outcome) {
-				return outcome instanceof SailException
-						&& "Connection closed before all iterations were closed.".equals(outcome.getMessage());
 			}
 		};
 
@@ -309,11 +307,6 @@ class LmdbConnectionCloseAfterErrorTest {
 
 		/** Whether code between the connection and its caller may report the Error as the cause of an exception. */
 		boolean mayWrapTheError() {
-			return false;
-		}
-
-		/** Whether the scenario ends with this failure when no allocation fails. */
-		boolean failsByDesign(Throwable outcome) {
 			return false;
 		}
 	}
@@ -470,12 +463,8 @@ class LmdbConnectionCloseAfterErrorTest {
 
 	/** What went wrong in an attempt, or null. */
 	private static String finding(Attempt attempt) throws InterruptedException {
-		FutureTask<Void> task = start(attempt);
 		try {
-			task.get(WAIT_SECONDS, TimeUnit.SECONDS);
-			return null;
-		} catch (TimeoutException hanging) {
-			return attempt.phase + " did not return; " + attempt.describeCounts();
+			return start(attempt).returns() ? null : attempt.phase + " did not return; " + attempt.describeCounts();
 		} catch (ExecutionException failed) {
 			return attempt.phase + ": " + failed.getCause();
 		}
@@ -483,24 +472,43 @@ class LmdbConnectionCloseAfterErrorTest {
 
 	private static String outcome(Runnable action) throws InterruptedException {
 		try {
-			start(() -> {
+			return start(() -> {
 				action.run();
 				return null;
-			}).get(WAIT_SECONDS, TimeUnit.SECONDS);
-			return "returned";
-		} catch (TimeoutException hanging) {
-			return "did not return within " + WAIT_SECONDS + " s";
+			}).returns() ? "returned" : "did not return";
 		} catch (ExecutionException failed) {
 			return "failed with " + failed.getCause();
 		}
 	}
 
-	private static FutureTask<Void> start(Callable<Void> action) {
+	private static Action start(Callable<Void> action) {
 		FutureTask<Void> task = new FutureTask<>(action);
 		Thread thread = new Thread(task, "close-after-error");
 		thread.setDaemon(true);
 		thread.start();
-		return task;
+		return new Action(task, thread);
+	}
+
+	private record Action(FutureTask<Void> task, Thread thread) {
+
+		/**
+		 * Waits for the end of the action. Returns false once its thread has done nothing but wait for five seconds on
+		 * end. A thread that runs is not stuck, however long it takes on a busy machine.
+		 */
+		private boolean returns() throws InterruptedException, ExecutionException {
+			for (int waiting = 0; waiting < WAIT_SECONDS * SAMPLES_PER_SECOND;) {
+				try {
+					task.get(1000L / SAMPLES_PER_SECOND, TimeUnit.MILLISECONDS);
+					return true;
+				} catch (TimeoutException unfinished) {
+					waiting = switch (thread.getState()) {
+					case BLOCKED, WAITING, TIMED_WAITING -> waiting + 1;
+					default -> 0;
+					};
+				}
+			}
+			return false;
+		}
 	}
 
 	private static final class Attempt implements Callable<Void> {
@@ -663,7 +671,7 @@ class LmdbConnectionCloseAfterErrorTest {
 						pull = start(() -> {
 							unread.hasNext();
 							return null;
-						});
+						}).task();
 						awaitWaitingPull();
 					} catch (ReflectiveOperationException | InterruptedException failure) {
 						throw new AssertionError(failure);
@@ -744,7 +752,7 @@ class LmdbConnectionCloseAfterErrorTest {
 					&& !contains(outcome, LmdbConnectionAllocationFaults.error())) {
 				throw new AssertionError("after the failure: " + outcome, outcome);
 			}
-			if (!failed && outcome != null && delegates.isEmpty() && !scenario.failsByDesign(outcome)) {
+			if (!failed && outcome != null && delegates.isEmpty()) {
 				throw new AssertionError("COVERAGE_PREREQUISITE: the scenario works without a failure", outcome);
 			}
 			phase = "closing the results";
