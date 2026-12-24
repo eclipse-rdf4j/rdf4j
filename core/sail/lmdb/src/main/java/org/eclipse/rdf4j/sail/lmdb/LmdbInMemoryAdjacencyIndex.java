@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
 
 /**
  * One immutable published base of the strictly in-memory direct adjacency index (plan 27).
@@ -735,15 +736,19 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	// Cost hint only. Missing pages contribute no savings. Never turn the sample into a cardinality bound.
 	double estimatedTrigramRejection(long ordinal, long key) {
+		return estimatedTrigramWork(ordinal, key).rejected();
+	}
+
+	TrigramWork estimatedTrigramWork(long ordinal, long key) {
 		var current = summaries;
 		if (current == null) {
-			return 0;
+			return TrigramWork.UNKNOWN;
 		}
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		var domain = keyDomain(ordinal, plane);
 		long keys = domain == null ? 0 : domain.keyCount();
 		if (keys == 0) {
-			return 0;
+			return TrigramWork.UNKNOWN;
 		}
 		int slot = iriPrefixSlot(ordinal, plane);
 		long pages = domain.pageCount();
@@ -751,14 +756,14 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		// A continuation contributes zero heads, so this density proves no page is a continuation.
 		// Price whole membership blocks under the same lock budget as individual page samples.
 		if (pages >= LEXICAL_GROUP_PAGES && keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS) {
-			return denseTrigramRejection(current, slot, key, pages, keys, limit);
+			return denseTrigramWork(current, slot, key, pages, keys, limit);
 		}
-		double rejected = 0;
+		var sample = new LmdbLexicalMembership.Sample();
 		if (pages <= limit) {
 			for (int page = 0; page < pages; page++) {
 				int heads = domain.pageUniqueRows(page);
 				if (heads != 0) {
-					rejected += heads * current.trigramRejection(slot, page, key);
+					current.sampleTrigram(slot, page, key, heads, sample);
 				}
 			}
 		} else {
@@ -768,32 +773,37 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			for (int i = 1; i <= samples; i++) {
 				long end = (keys / samples) * i + (keys % samples) * i / samples;
 				long page = domain.pageAtKeyOrdinal(start + (end - start) / 2);
-				rejected += (end - start) * current.trigramRejection(slot, page, key);
+				current.sampleTrigram(slot, page, key, end - start, sample);
 				start = end;
 			}
 		}
-		return rejected / keys;
+		return estimate(sample, keys);
 	}
 
-	private static double denseTrigramRejection(LmdbPageSummaries summaries, int slot, long key, long pages,
+	private static TrigramWork estimate(LmdbLexicalMembership.Sample sample, long keys) {
+		return sample.covered == 0 ? TrigramWork.UNKNOWN
+				: new TrigramWork(sample.rejected / keys, (double) sample.covered / keys);
+	}
+
+	private static TrigramWork denseTrigramWork(LmdbPageSummaries summaries, int slot, long key, long pages,
 			long keys, int limit) {
 		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
-		long rejected = 0;
+		var sample = new LmdbLexicalMembership.Sample();
 		if (groups <= limit) {
 			for (long page = 0; page < pages; page += LEXICAL_GROUP_PAGES) {
-				rejected += summaries.trigramGroupRejections(slot, page, key);
+				summaries.sampleTrigram(slot, page, key, 0, sample);
 			}
-			return rejected / (double) keys;
+			return estimate(sample, keys);
 		}
 		// Sample a whole block around each midpoint. Count unused slots as unknown.
 		long slots = 0;
 		for (int i = 0; i < limit; i++) {
 			long page = (2 * i + 1) * pages / (2 * limit);
 			long first = page - page % LEXICAL_GROUP_PAGES;
-			rejected += summaries.trigramGroupRejections(slot, first, key);
+			summaries.sampleTrigram(slot, first, key, 0, sample);
 			slots += Math.min(LEXICAL_GROUP_PAGES, pages - first) * LmdbLexicalMembership.MAX_ROWS;
 		}
-		return rejected / (double) slots;
+		return estimate(sample, slots);
 	}
 
 	int trigramDecision(long ordinal, int plane, long page, long key, int row) {

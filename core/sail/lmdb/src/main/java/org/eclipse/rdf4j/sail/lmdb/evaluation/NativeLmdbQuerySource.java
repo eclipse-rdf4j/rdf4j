@@ -3361,7 +3361,18 @@ public interface NativeLmdbQuerySource {
 	/** Sampling hint for incoming FILTER work only. Zero also covers unknown membership. */
 	@InternalUseOnly
 	default double estimatedTrigramRejection(long predicate, long key) {
-		return 0;
+		return estimatedTrigramWork(predicate, key).rejected();
+	}
+
+	/** Estimated fractions of incoming keys. Covered keys include both known matches and known misses. */
+	@InternalUseOnly
+	record TrigramWork(double rejected, double covered) {
+		public static final TrigramWork UNKNOWN = new TrigramWork(0, 0);
+	}
+
+	@InternalUseOnly
+	default TrigramWork estimatedTrigramWork(long predicate, long key) {
+		return TrigramWork.UNKNOWN;
 	}
 
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */

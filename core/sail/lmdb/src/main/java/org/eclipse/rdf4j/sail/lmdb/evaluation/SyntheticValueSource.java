@@ -980,8 +980,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
-	public double estimatedTrigramRejection(long predicate, long key) {
-		return synthetic(predicate) ? 0 : delegate.estimatedTrigramRejection(predicate, key);
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
+		return synthetic(predicate) ? TrigramWork.UNKNOWN : delegate.estimatedTrigramWork(predicate, key);
 	}
 
 	@Override

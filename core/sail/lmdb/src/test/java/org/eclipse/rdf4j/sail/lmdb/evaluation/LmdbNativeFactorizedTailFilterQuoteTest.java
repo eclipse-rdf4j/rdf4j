@@ -145,6 +145,14 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 				assertThat(first.expectedFeatures()[dispatch]).as("cold scalar work")
 						.isEqualTo((double) objects / LmdbNativeValueCodec.DictionaryBatch.WIDTH * unitsPerBatch);
 				assertThat(learned.expectedFeatures()[dispatch] / unitsPerBatch).as("residual batches").isEqualTo(4D);
+				int decoded = Feature.DECODED_ROW.ordinal();
+				// STR contributes a separate scalar decode per dispatch in both quotes.
+				double scalarDelta = (first.expectedFeatures()[dispatch] - learned.expectedFeatures()[dispatch])
+						/ unitsPerBatch;
+				assertThat(first.expectedFeatures()[decoded] - learned.expectedFeatures()[decoded] - scalarDelta)
+						.as("all object checks covered, including the 111 matching IDs")
+						.isEqualTo((double) objects);
+				assertThat(learned.highFeatures()[decoded]).isEqualTo(first.highFeatures()[decoded]);
 			}
 		} finally {
 			repo.shutDown();

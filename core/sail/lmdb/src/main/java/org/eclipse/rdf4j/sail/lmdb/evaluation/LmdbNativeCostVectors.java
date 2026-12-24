@@ -1211,8 +1211,13 @@ final class LmdbNativeCostVectors {
 							&& order[0] instanceof PatternPlan root && row.pricedLexicalPattern != root) {
 						var recipe = LmdbNativePageFilterCursor.foldedDriverRecipe(root, filters[f], row);
 						long key = recipe == null ? 0 : LmdbNativeLexicalCandidates.foldedRowKey(recipe);
-						double rejected = key == 0 ? 0 : row.source.estimatedTrigramRejection(root.p.constant, key);
-						if (rejected > 0 && rejected <= 1) {
+						var learned = key == 0 ? NativeLmdbQuerySource.TrigramWork.UNKNOWN
+								: row.source.estimatedTrigramWork(root.p.constant, key);
+						double rejected = learned.rejected();
+						double unverified = candidates;
+						if (learned.covered() > 0 && learned.covered() <= 1
+								&& rejected >= 0 && rejected <= learned.covered()) {
+							unverified *= 1 - learned.covered();
 							evaluations *= 1 - rejected;
 							filterWork = filterWork.plus(boundedRows(Feature.SCANNED_ROW,
 									Math.ceil(candidates / Long.SIZE),
@@ -1221,12 +1226,13 @@ final class LmdbNativeCostVectors {
 						if (recipe != null && evaluations > 1) {
 							double fraction = row.source.estimatedLiteralPageFraction(root.p.constant);
 							if (fraction > 0 && fraction <= 1) {
-								// Summarized literal pages can decode a batch per dispatch. Still charge
-								// each residual identifier and keep scalar work on uncovered pages.
+								// Matching keys still dispatch downstream. Only unknown keys require dictionary
+								// verification. Discount overlap with batched literals conservatively.
 								double batched = evaluations * fraction;
 								double visits = Math.ceil(batched / LmdbNativeValueCodec.DictionaryBatch.WIDTH);
 								evaluations -= Math.max(0D, batched - visits);
-								filterWork = filterWork.plus(boundedRows(Feature.DECODED_ROW, batched,
+								double residual = Math.min(batched, unverified);
+								filterWork = filterWork.plus(boundedRows(Feature.DECODED_ROW, residual,
 										new LmdbNativeWork.RowBounds(0, prefixBounds.high())));
 							}
 						}

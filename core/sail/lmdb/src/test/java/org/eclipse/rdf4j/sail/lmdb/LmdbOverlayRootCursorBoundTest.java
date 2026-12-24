@@ -90,6 +90,8 @@ class LmdbOverlayRootCursorBoundTest {
 			// Two groups fit the census. With nine groups the eight midpoint blocks cover the full pages.
 			double expected = fullPages == 64 ? (fullPages * 256.0 + 1) / roots.length : 0.25;
 			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(expected);
+			double covered = fullPages == 64 ? (fullPages * 512.0 + 1) / roots.length : 0.5;
+			assertThat(base.estimatedTrigramWork(ordinal, 1).covered()).isEqualTo(covered);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -112,6 +114,9 @@ class LmdbOverlayRootCursorBoundTest {
 			base.publishTrigramMatches(ordinal, PLANE, 1, 2, new long[1], 1);
 			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(1024.0 / 1025);
 			assertThat(base.estimatedTrigramRejection(ordinal, 2)).isEqualTo(1.0 / 1025);
+			base.publishTrigramMatches(ordinal, PLANE, 1, 3, new long[] { 1L }, 1);
+			assertThat(base.estimatedTrigramWork(ordinal, 3).covered()).isEqualTo(1.0 / 1025);
+			assertThat(base.estimatedTrigramWork(ordinal, 4).covered()).isZero();
 			assertThat(base.estimatedTrigramRejection(ordinal, 3)).isZero();
 		}
 		assertThat(account.totalChargedBytes()).isZero();

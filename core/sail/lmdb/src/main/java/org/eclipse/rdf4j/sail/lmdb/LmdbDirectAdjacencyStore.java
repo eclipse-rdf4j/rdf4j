@@ -66,6 +66,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancel
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.slf4j.Logger;
@@ -4332,9 +4333,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return ordinal >= 0 && view.state().base().hasTrigramMembership(ordinal, key);
 	}
 
-	double estimatedTrigramRejection(LmdbAdjacencyReadView view, long predicate, long key) {
+	TrigramWork estimatedTrigramWork(LmdbAdjacencyReadView view, long predicate, long key) {
 		long ordinal = lexicalCostOrdinal(view, predicate);
-		return ordinal < 0 ? 0 : view.state().base().estimatedTrigramRejection(ordinal, key);
+		return ordinal < 0 ? TrigramWork.UNKNOWN : view.state().base().estimatedTrigramWork(ordinal, key);
 	}
 
 	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,

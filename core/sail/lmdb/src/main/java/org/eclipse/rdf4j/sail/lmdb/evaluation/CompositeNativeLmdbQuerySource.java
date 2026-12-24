@@ -753,9 +753,9 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
-	public double estimatedTrigramRejection(long predicate, long key) {
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
 		var active = onlyActiveSource();
-		return active == null ? 0 : active.estimatedTrigramRejection(predicate, key);
+		return active == null ? TrigramWork.UNKNOWN : active.estimatedTrigramWork(predicate, key);
 	}
 
 	@Override
@@ -1764,8 +1764,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
-		public double estimatedTrigramRejection(long predicate, long key) {
-			return delegate.estimatedTrigramRejection(predicate, key);
+		public TrigramWork estimatedTrigramWork(long predicate, long key) {
+			return delegate.estimatedTrigramWork(predicate, key);
 		}
 
 		@Override

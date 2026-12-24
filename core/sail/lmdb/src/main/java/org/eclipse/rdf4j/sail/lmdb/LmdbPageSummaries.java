@@ -85,13 +85,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return LmdbLexicalMembership.feature(membership, key) != null;
 		}
 
-		synchronized int rejectedRows(long key) {
-			return LmdbLexicalMembership.rejectedRows(membership, key);
-		}
-
-		synchronized double rejectedFraction(long page, long key) {
-			var positions = LmdbLexicalMembership.find(membership, page, key, false);
-			return positions == null ? 0 : positions.rejectedFraction();
+		synchronized void sample(long page, long key, long weight, LmdbLexicalMembership.Sample sample) {
+			if (weight == 0) {
+				sample.group(LmdbLexicalMembership.feature(membership, key));
+			} else {
+				sample.page(LmdbLexicalMembership.find(membership, page, key, false), weight);
+			}
 		}
 
 		synchronized int decision(long page, long key, int row) {
@@ -367,14 +366,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return block != null && block.hasMembership(key);
 	}
 
-	int trigramGroupRejections(int slot, long page, long key) {
+	// A zero weight requests the whole block. Individual pages represent positive key strata.
+	void sampleTrigram(int slot, long page, long key, long weight, LmdbLexicalMembership.Sample sample) {
 		var block = membershipBlock(slot, page);
-		return block == null ? 0 : block.rejectedRows(key);
-	}
-
-	double trigramRejection(int slot, long page, long key) {
-		var block = membershipBlock(slot, page);
-		return block == null ? 0 : block.rejectedFraction(page, key);
+		if (block != null) {
+			block.sample(page, key, weight, sample);
+		}
 	}
 
 	int trigramDecision(int slot, long page, long key, int row) {

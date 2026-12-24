@@ -16283,12 +16283,12 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
-		public double estimatedTrigramRejection(long predicate, long key) {
+		public TrigramWork estimatedTrigramWork(long predicate, long key) {
 			checkOpen();
 			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
-				return 0;
+				return TrigramWork.UNKNOWN;
 			}
-			return directAdjacency.estimatedTrigramRejection(exactAdjacencyView(false), predicate, key);
+			return directAdjacency.estimatedTrigramWork(exactAdjacencyView(false), predicate, key);
 		}
 
 		@Override
@@ -18425,10 +18425,10 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
-		public double estimatedTrigramRejection(long predicate, long key) {
+		public TrigramWork estimatedTrigramWork(long predicate, long key) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					? directAdjacency.estimatedTrigramRejection(adjacencyView, predicate, key)
-					: 0D);
+					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key)
+					: TrigramWork.UNKNOWN);
 		}
 
 		@Override

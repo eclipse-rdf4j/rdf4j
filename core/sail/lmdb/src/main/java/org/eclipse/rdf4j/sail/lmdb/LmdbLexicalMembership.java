@@ -34,6 +34,7 @@ final class LmdbLexicalMembership {
 	private long lastUse;
 	// One contribution per successful page publication. Eviction retires the count with its positions.
 	private int rejectedRows;
+	private int coveredRows;
 
 	// Only the head tracks the block clock and a single pending key. No per-miss allocation.
 	private long clock;
@@ -57,9 +58,24 @@ final class LmdbLexicalMembership {
 		return null;
 	}
 
-	static int rejectedRows(LmdbLexicalMembership head, long key) {
-		var entry = feature(head, key);
-		return entry == null ? 0 : entry.rejectedRows;
+	// Query-local totals. Read both counters under the same block lock, including across eviction.
+	static final class Sample {
+		double rejected;
+		long covered;
+
+		void group(LmdbLexicalMembership entry) {
+			if (entry != null) {
+				rejected += entry.rejectedRows;
+				covered += entry.coveredRows;
+			}
+		}
+
+		void page(Positions positions, long weight) {
+			if (positions != null) {
+				rejected += weight * positions.rejectedFraction();
+				covered += weight;
+			}
+		}
 	}
 
 	static Positions find(LmdbLexicalMembership head, long page, long key, boolean consume) {
@@ -166,6 +182,7 @@ final class LmdbLexicalMembership {
 			}
 			entry.pages[index] = new Positions(data, packed, rows, hits > rows / 2, sparse ? exceptions : -1);
 			entry.rejectedRows += rows - hits;
+			entry.coveredRows += rows;
 		} catch (RuntimeException | Error failure) {
 			if (previous == 0) {
 				charge.close();
