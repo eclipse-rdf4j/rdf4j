@@ -42,7 +42,19 @@ final class LmdbPlanningWallClockCuts {
 		LmdbPlanningReadLog.markIncomplete("wall-clock-cut");
 	}
 
-	/** Monotonic count of cuts on this thread; compare two readings to learn whether a cut happened in between. */
+	/**
+	 * Records that a planning on this thread went on with an answer it had received before, while the learned state no
+	 * longer gives that answer. The planning is not reproducible from the learned state, exactly as after a cut.
+	 */
+	static void recordSupersededAnswer() {
+		STATE.get()[0]++;
+		LmdbPlanningReadLog.markIncomplete("superseded-filter-answer");
+	}
+
+	/**
+	 * Monotonic count of cuts and superseded answers on this thread; compare two readings to learn whether one happened
+	 * in between.
+	 */
 	static long count() {
 		return STATE.get()[0];
 	}

@@ -1419,17 +1419,15 @@ class LmdbEstimateAuditHarnessTest {
 	/*
 	 * The assertions are about the plan that the cost model prefers, so the search gets a budget in work units that
 	 * reaches it. The default search spends a tenth of the estimated execution time and stops before it has priced a
-	 * plan that starts at ?p1. For the same reason the time limit of a filter sample is out of reach. Where the first
-	 * samples of a search run into the default 2 ms, as in a JVM that has just started, and the pass ratio arrives
-	 * later, the search compares alternatives that it priced with different pass ratios.
+	 * plan that starts at ?p1. The time limit of a filter sample is the default: in a JVM that has just started the
+	 * sample is refused, and the search prices every alternative with the ratio of an unsampled filter.
 	 */
 	@Test
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "budgeted")
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.budget", value = "20000")
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.timeoutMillis", value = "600000")
 	void specificAssetThresholdPathDoesNotUseCartesianBypass(@TempDir File dataDir) {
-		SailRepository repository = new SailRepository(
-				new LmdbStore(dataDir, scalarAuditConfig().setOptimizerSamplingMaxMillis(2_000L)));
+		SailRepository repository = new SailRepository(new LmdbStore(dataDir, scalarAuditConfig()));
 		repository.init();
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {

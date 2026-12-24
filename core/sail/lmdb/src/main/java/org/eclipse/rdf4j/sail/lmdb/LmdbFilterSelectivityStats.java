@@ -140,6 +140,8 @@ class LmdbFilterSelectivityStats
 	private boolean stampRegressionWarned;
 	private long backgroundSamplingSequence;
 	private long planningRevision;
+	/** Counts the changes of {@link #sampledByFilter}. */
+	private long samplePublications;
 	private long runtimeTargetGeneration;
 	/**
 	 * Set when a reset exits abruptly and cleared by the next reset that completes. While set, learned counts, sampled
@@ -337,6 +339,7 @@ class LmdbFilterSelectivityStats
 		learnedByPattern.clear();
 		learnedBySurface.clear();
 		sampledByFilter.clear();
+		samplePublications++;
 		backgroundSamplingRequests.clear();
 		expectedRuntimeRowsByPattern.clear();
 		if (hasPersistedStats) {
@@ -829,9 +832,52 @@ class LmdbFilterSelectivityStats
 			PatternFilterSampleEstimate estimate = isUsableSampledPassRatio(cached)
 					? new PatternFilterSampleEstimate(cached.passRatio, cached.reportedSampleSize(), cached.census)
 					: new PatternFilterSampleEstimate(-1.0d, -1L);
+			LmdbKeptFilterAnswers kept = available ? keptAnswers() : null;
+			if (kept != null) {
+				estimate = kept.answer(key.filterKey(), filter.getCondition(), pattern).readCached(estimate);
+			}
 			LmdbPlanningReadLog.cachedSample(this, key.patternKey(), key.filterKey(), estimate, !available);
 			return estimate;
 		}
+	}
+
+	/**
+	 * The answers that the planning on this thread keeps, or null when there is no planning, or when a recheck asks
+	 * what the learned state gives now.
+	 */
+	private LmdbKeptFilterAnswers keptAnswers() {
+		return LmdbPlanningReadLog.foregroundSamplingSuppressed() ? null
+				: LmdbPlanningMemo.filterAnswers(this, samplePublications());
+	}
+
+	/**
+	 * The planning on this thread used the cached answer without asking for a sample, because other evidence was good
+	 * enough. When the planning has sampled the filter for another reader since that answer was kept, the learned state
+	 * now holds the sample, and this use is not reproducible from it.
+	 */
+	void cachedAnswerUsedAlone(Filter filter, StatementPattern pattern) {
+		LmdbKeptFilterAnswers kept = LmdbPlanningReadLog.foregroundSamplingSuppressed() ? null
+				: LmdbPlanningMemo.knownFilterAnswers(this);
+		if (kept == null || !adaptiveEvidenceAllowed()) {
+			return;
+		}
+		PatternFilterKey key = samplingKey(filter, pattern);
+		if (key == null || !supportsSampling(filter, pattern)) {
+			return;
+		}
+		if (kept.answer(key.filterKey(), filter.getCondition(), pattern).sampledAfterAbsence()) {
+			LmdbPlanningWallClockCuts.recordSupersededAnswer();
+		}
+	}
+
+	/** Whether another planning may get other answers now than those the planning on this thread keeps. */
+	boolean keptAnswersDifferFromLearnedState() {
+		LmdbKeptFilterAnswers kept = LmdbPlanningMemo.knownFilterAnswers(this);
+		return kept != null && kept.differFromLearnedState(samplePublications());
+	}
+
+	private synchronized long samplePublications() {
+		return samplePublications;
 	}
 
 	/** The cached-sample read of a sampling key, without side effects or recording; none when nothing usable. */
@@ -869,8 +915,26 @@ class LmdbFilterSelectivityStats
 			}
 			return new PatternFilterSampleEstimate(-1.0d, -1L);
 		}
+		LmdbKeptFilterAnswers kept = keptAnswers();
+		LmdbKeptFilterAnswers.Answer answer = kept == null ? null
+				: kept.answer(key.filterKey(), filter.getCondition(), pattern);
+		if (answer != null && answer.cachedRatioInUse()) {
+			return new PatternFilterSampleEstimate(-1.0d, -1L);
+		}
+		if (answer != null && answer.live() != null) {
+			if (answer.cut()) {
+				LmdbPlanningReadLog.markIncomplete("wall-clock-cut");
+			}
+			LmdbPlanningReadLog.liveSample(this, key.patternKey(), key.filterKey(), answer.live(), false,
+					answer.randomDraw());
+			return answer.live();
+		}
 		boolean[] randomDraw = new boolean[1];
-		PatternFilterSampleEstimate estimate = sampleLive(filter, pattern, key, randomDraw);
+		long cuts = LmdbPlanningWallClockCuts.count();
+		PatternFilterSampleEstimate estimate = sampleLive(filter, pattern, key, randomDraw, kept);
+		if (answer != null) {
+			kept.keepLive(answer, estimate, randomDraw[0], LmdbPlanningWallClockCuts.count() != cuts);
+		}
 		// Recorded as the sampling key's value whatever its source: the next planning reads it from the cache.
 		LmdbPlanningReadLog.liveSample(this, key.patternKey(), key.filterKey(), estimate, false, randomDraw[0]);
 		return estimate;
@@ -878,7 +942,7 @@ class LmdbFilterSelectivityStats
 
 	/** {@code randomDraw[0]} is set when the sample subsampled its rows at random. */
 	private PatternFilterSampleEstimate sampleLive(Filter filter, StatementPattern pattern, PatternFilterKey key,
-			boolean[] randomDraw) {
+			boolean[] randomDraw, LmdbKeptFilterAnswers kept) {
 		SamplingCandidate candidate = samplingCandidate(filter, pattern, key);
 		voteBackgroundSamplingRequest(candidate, true);
 
@@ -893,7 +957,9 @@ class LmdbFilterSelectivityStats
 			return new PatternFilterSampleEstimate(-1.0d, -1L);
 		}
 
-		cacheSampleIfCurrent(key, sampled, revision);
+		if (cacheSampleIfCurrent(key, sampled, revision) && kept != null) {
+			kept.ownPublication();
+		}
 		return new PatternFilterSampleEstimate(sampled.passRatio, sampled.reportedSampleSize(), sampled.census);
 	}
 
@@ -901,15 +967,19 @@ class LmdbFilterSelectivityStats
 		return statisticsRevision;
 	}
 
-	private synchronized void cacheSampleIfCurrent(PatternFilterKey key, SampledPassRatio sampled, long revision) {
+	/** Returns whether the cache holds another sample than before. */
+	private synchronized boolean cacheSampleIfCurrent(PatternFilterKey key, SampledPassRatio sampled, long revision) {
 		if (!learnedStateUnavailable && sampled.cacheableSnapshot && statisticsRevision == revision) {
 			SampledPassRatio previous = sampledByFilter.put(key, sampled);
 			dirty = true;
 			if (!sampled.equals(previous)) {
 				planningRevision++;
+				samplePublications++;
 				LmdbPlanningReadLog.ownFilterRevisionMove();
+				return true;
 			}
 		}
+		return false;
 	}
 
 	/**
@@ -1442,6 +1512,7 @@ class LmdbFilterSelectivityStats
 			learnedBySurface.putAll(loadedSurfaces);
 			sampledByFilter.clear();
 			sampledByFilter.putAll(loadedSampled);
+			samplePublications++;
 			dirty = false;
 		}
 	}

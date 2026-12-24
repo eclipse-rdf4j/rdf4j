@@ -241,6 +241,11 @@ final class LmdbEvaluationFilterServices {
 	}
 
 	private EvaluationStatistics.FilterPassEstimate heuristicFilterPass(Filter filter) {
+		LmdbFilterSelectivityStats samples = filterStatistics();
+		if (samples != null && samples.keptAnswersDifferFromLearnedState()) {
+			// The cache is shared between plannings, and this one goes on with answers that others do not get.
+			return computeHeuristicFilterPass(filter);
+		}
 		LmdbHeuristicFilterPassCache cache = runtime.frontierSettings().heuristicFilterPassCache();
 		LmdbHeuristicFilterPassCache.Revision revision = heuristicFilterPassRevision();
 		return cache.getOrCompute(filter, revision, this::heuristicFilterPassRevision,

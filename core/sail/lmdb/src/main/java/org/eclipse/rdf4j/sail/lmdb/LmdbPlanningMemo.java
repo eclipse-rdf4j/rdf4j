@@ -12,22 +12,26 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 
 /**
- * What one planning remembers about the Frontier statistics it has already asked for. It lives from the start of a
- * planning (the request-bound rewrites that estimate cardinalities, then the packed search that costs candidates) to
- * its end on the planning thread, and is shared by every estimator scope opened inside it. Nothing is kept for another
- * planning.
+ * What one planning remembers about the statistics it has already asked for. It lives from the start of a planning (the
+ * request-bound rewrites that estimate cardinalities, then the packed search that costs candidates) to its end on the
+ * planning thread, and is shared by every estimator scope opened inside it. Nothing is kept for another planning.
  *
  * <p>
  * The projected-distinct estimate is the dearest single statistics call of a planning and the evidence engine and the
  * packed cost model ask for the same probes. It is a pure function of the immutable generation a view reads and of the
  * probe, so a repeat is answered by the stored value; the key names the generation, its base and its covered epoch
  * besides the probe and the component, so a view of another generation or epoch never shares an entry.
+ *
+ * <p>
+ * A sampled filter answer is remembered for another reason: samples are bounded by the clock and published by other
+ * threads, so a repeat may be answered differently, and a search that compares alternatives must price them alike.
  */
 final class LmdbPlanningMemo implements AutoCloseable {
 
@@ -43,6 +47,7 @@ final class LmdbPlanningMemo implements AutoCloseable {
 	private final Object owner;
 	private final LmdbPlanningMemo enclosing;
 	private final Map<ProjectedDistinctKey, Double> projectedDistinct = new HashMap<>();
+	private final Map<LmdbFilterSelectivityStats, LmdbKeptFilterAnswers> filterAnswers = new IdentityHashMap<>();
 	private final Thread thread = Thread.currentThread();
 	private int references = 1;
 
@@ -76,6 +81,24 @@ final class LmdbPlanningMemo implements AutoCloseable {
 			}
 		}
 		projectedDistinct.clear();
+		filterAnswers.clear();
+	}
+
+	/**
+	 * The filter answers that the current planning on this thread keeps from {@code statistics}, which has changed its
+	 * sample cache {@code samplePublications} times; null outside a planning.
+	 */
+	static LmdbKeptFilterAnswers filterAnswers(LmdbFilterSelectivityStats statistics, long samplePublications) {
+		LmdbPlanningMemo memo = CURRENT.get();
+		return memo == null ? null
+				: memo.filterAnswers.computeIfAbsent(statistics,
+						asked -> new LmdbKeptFilterAnswers(samplePublications));
+	}
+
+	/** As {@link #filterAnswers}, but null as well when the planning has not asked {@code statistics} yet. */
+	static LmdbKeptFilterAnswers knownFilterAnswers(LmdbFilterSelectivityStats statistics) {
+		LmdbPlanningMemo memo = CURRENT.get();
+		return memo == null ? null : memo.filterAnswers.get(statistics);
 	}
 
 	/**

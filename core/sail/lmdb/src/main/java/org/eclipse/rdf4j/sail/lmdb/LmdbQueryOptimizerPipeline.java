@@ -182,6 +182,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			lmdbStatistics.bindOptimizerDataset(tripleSource, dataset);
 		}
 		try (TripleStore.PlanningReadPin ignored = pinCustomPlanningReads();
+				LmdbPlanningMemo memo = runtime == null ? null : LmdbPlanningMemo.open(runtime);
 				var population = runtime == null
 						? (org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope) () -> {
 						}
@@ -500,6 +501,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			BiFunction<TupleExpr, LmdbCascadesOptimizer, T> planner) {
 		prepareQueryEntry(completeQuery);
 		try (TripleStore.PlanningReadPin ignored = pinPlanningReads();
+				LmdbPlanningMemo memo = runtime == null ? null : LmdbPlanningMemo.open(runtime);
 				var population = runtime == null
 						? (org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope) () -> {
 						}
@@ -547,7 +549,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			return null;
 		}
 		LmdbPlanningWallClockCuts.beginPlanning();
-		try {
+		try (LmdbPlanningMemo ignored = runtime == null ? null : LmdbPlanningMemo.open(runtime)) {
 			for (QueryOptimizer optimizer : getOptimizers()) {
 				optimizer.optimize(tupleExpr, dataset, getOptimizerInputBindings(optimizer, bindings));
 				PlanningGraphDomains.refresh(tupleExpr, PlanningGraphDomain.defaultGraph());
