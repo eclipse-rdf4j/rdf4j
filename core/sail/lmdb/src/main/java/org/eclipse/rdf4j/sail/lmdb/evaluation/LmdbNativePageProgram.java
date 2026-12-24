@@ -249,6 +249,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private long batchRoots;
+	private long packedRoots;
 
 	void dictionary(LmdbNativeKernelHooks owner, NativeLexicalOps operation) {
 		dictionaryOwner = owner;
@@ -274,7 +275,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		long weight = dictionary.reduce(page, row, matches);
 		if (weight >= 0) {
-			batchRoots += page.rowCount();
+			packedRoots += dictionary.packedRoots();
+			batchRoots += page.rowCount() - dictionary.packedRoots();
 		}
 		return weight;
 	}
@@ -698,6 +700,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (scannedPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalScanPagesActual", scannedPages);
+		}
+		if (packedRoots > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalPackedRootsActual", packedRoots);
 		}
 		if (batchRoots > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "dictionaryBatchRootsActual", batchRoots);

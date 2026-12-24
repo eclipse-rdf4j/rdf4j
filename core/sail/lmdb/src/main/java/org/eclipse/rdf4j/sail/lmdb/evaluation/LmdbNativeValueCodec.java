@@ -784,6 +784,8 @@ final class LmdbNativeValueCodec {
 		private final long[] weights = new long[32];
 		private final LiteralReader literal = new LiteralReader();
 		private final ValueStore store;
+		private final byte[] positions;
+		private int packedRoots;
 		private int next;
 		private long sum;
 
@@ -796,6 +798,11 @@ final class LmdbNativeValueCodec {
 			literal.operation = operation;
 			literal.folded = folded;
 			literal.strAccess = folded != null;
+			positions = folded != null && store.inlinesLiterals() ? new byte[ids.length] : null;
+		}
+
+		int packedRoots() {
+			return packedRoots;
 		}
 
 		private boolean[] accepted;
@@ -837,6 +844,7 @@ final class LmdbNativeValueCodec {
 
 		private long reducePage(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row) {
 			sum = 0;
+			packedRoots = 0;
 			int rows = page.rowCount();
 			for (int start = 0; start < rows;) {
 				NativeExpressionDomain.checkReader(row);
@@ -845,13 +853,34 @@ final class LmdbNativeValueCodec {
 					return -1;
 				}
 				offset = start;
-				if (!visit(count) || next != count) {
+				int references = positions == null ? count : collectReferences(count);
+				if (references < 0 || references > 0 && (!visit(references) || next != references)) {
 					return -1;
 				}
 				start += count;
 			}
 			NativeExpressionDomain.checkReader(row);
 			return sum;
+		}
+
+		// Compact dictionary references in place, keeping acceptance bits in original page order.
+		private int collectReferences(int count) {
+			int references = 0;
+			for (int i = 0; i < count; i++) {
+				long id = ids[i];
+				if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING) {
+					int value = literal.folded.foldedPacked(ValueIds.getValue(id));
+					if (value < 0 || weights[i] <= 0 || !record(i, value, weights[i])) {
+						return -1;
+					}
+					packedRoots++;
+				} else {
+					ids[references] = id;
+					weights[references] = weights[i];
+					positions[references++] = (byte) i;
+				}
+			}
+			return references;
 		}
 
 		private boolean visit(int count) {
@@ -882,12 +911,15 @@ final class LmdbNativeValueCodec {
 				accepted[offset + next++] = literal.result != 0;
 				return true;
 			}
-			int value = literal.result;
+			int lane = next++;
+			return record(positions == null ? lane : positions[lane], literal.result, weights[lane]);
+		}
+
+		private boolean record(int position, int value, long weight) {
 			if (matches != null && value != 0) {
-				int index = offset + next;
+				int index = offset + position;
 				matches[index >>> 6] |= 1L << index;
 			}
-			long weight = weights[next++];
 			if (value > 0 && weight > (Long.MAX_VALUE - sum) / value) {
 				return false;
 			}

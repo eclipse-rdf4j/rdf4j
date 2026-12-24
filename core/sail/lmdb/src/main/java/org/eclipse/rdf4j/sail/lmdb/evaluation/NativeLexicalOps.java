@@ -344,6 +344,17 @@ final class NativeLexicalOps {
 			this.dot = dot;
 		}
 
+		int foldedPacked(long payload) {
+			if (KernelRuntime.packedStringLength(payload) < 0) {
+				return -1;
+			}
+			int size = (int) payload & 255;
+			for (int i = 0; i < size; i++) {
+				label[i] = (byte) (payload >>> ((size - i) * 8));
+			}
+			return foldedMatch(label, 0, size, foldedNeedle) >= 0 ? 1 : 0;
+		}
+
 		// Unlike a sealed run, the dictionary bytes still need validation, including the suffix
 		// after an early hit. Reuse the bounded reconstruction buffer for this single label.
 		int foldedLiteral(long address, int size) {

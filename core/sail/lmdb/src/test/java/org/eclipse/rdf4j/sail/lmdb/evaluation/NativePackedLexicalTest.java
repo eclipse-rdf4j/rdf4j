@@ -150,6 +150,7 @@ final class NativePackedLexicalTest {
 			when(raw.idSpace()).thenReturn(store);
 			long invalid = ValueIds.createId(ValueIds.T_SHORTSTRING, 0x804101L);
 			assertEquals(-1, LmdbNativeValueCodec.lexical(raw, invalid, false, NativeLexicalOps.LENGTH));
+			assertEquals(-1, NativeLexicalOps.foldedContainsReducer("a").foldedPacked(ValueIds.getValue(invalid)));
 		} finally {
 			store.close();
 		}
@@ -172,6 +173,8 @@ final class NativePackedLexicalTest {
 				assertEquals(before, NativeLexicalOps.before(needle).packed(payload));
 				assertEquals(after, NativeLexicalOps.after(needle).packed(payload));
 				assertEquals(first >= 0 ? 1 : 0, NativeLexicalOps.contains(needle).packed(payload));
+				assertEquals(label.toLowerCase().contains(needle) ? 1 : 0,
+						NativeLexicalOps.foldedContainsReducer(needle).foldedPacked(payload));
 				assertEquals(label.startsWith(needle) ? 1 : 0, NativeLexicalOps.starts(needle).packed(payload));
 				assertEquals(label.endsWith(needle) ? 1 : 0, NativeLexicalOps.ends(needle).packed(payload));
 			}
@@ -207,6 +210,7 @@ final class NativePackedLexicalTest {
 		for (long bad : new long[] { 0xe09f8003L, 0xeda08003L, 0xf08f808004L, 0xf490808004L,
 				0xf580808004L, 0x80c24103L, 0x41f09f988004L }) {
 			assertEquals(-1, NativeLexicalOps.contains("a").packed(bad));
+			assertEquals(-1, NativeLexicalOps.foldedContainsReducer("a").foldedPacked(bad));
 		}
 	}
 

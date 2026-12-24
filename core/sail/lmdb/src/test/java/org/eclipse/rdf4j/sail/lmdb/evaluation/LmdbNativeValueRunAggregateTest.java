@@ -2073,6 +2073,56 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void foldsInlineIdentifierPagesWithoutDictionaryReads(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral("Gr" + i);
+				connection.add(vf.createIRI("urn:s" + i), p, label);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), p, label);
+				}
+			}
+			for (String value : List.of("ΟΣ", "İ", "東京", "Ab")) {
+				connection.add(p, p, vf.createLiteral(value));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("gr41", "ος", "i̇", "東京", "gro0824")) {
+				var select = (SailTupleQuery) connection
+						.prepareTupleQuery("SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
+								+ "FILTER(CONTAINS(LCASE(STR(?id)), '" + needle + "')) }");
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+						.contains("direction=object-to-subject")
+						.contains("lexicalPackedRootsActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=", "dictionaryBatchRootsActual=");
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().count()).as(needle)
+							.isEqualTo(needle.equals("gr41") ? 13 : needle.equals("gro0824") ? 0 : 1);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void batchesFoldedIdentifierSpills(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
