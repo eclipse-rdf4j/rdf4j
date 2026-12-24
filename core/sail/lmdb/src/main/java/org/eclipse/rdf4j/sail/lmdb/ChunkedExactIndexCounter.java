@@ -42,10 +42,10 @@ import org.lwjgl.util.lmdb.MDBVal;
  * Exact row counts over a key range of a chunked statement index, with one cursor step per chunk.
  * <p>
  * Every LMDB entry of a chunked index is a chunk: its key is the last tuple and its value holds the preceding tuples
- * and a footer with their count. Rows are sorted, so the rows of a chunk are exactly the stored rows above its
+ * and a header with their count. Rows are sorted, so the rows of a chunk are exactly the stored rows above its
  * predecessor's key and up to its own key. A chunk whose predecessor's key is at or above the lower bound and whose own
  * key is below the upper bound therefore lies entirely in the range, and if both keys share the group prefix, entirely
- * in one group. Such chunks are counted from their footer alone; only chunks that cross a range bound or a group
+ * in one group. Such chunks are counted from their header alone; only chunks that cross a range bound or a group
  * boundary are decoded. The walk starts at the first chunk whose key is at or above the lower bound, which is decoded
  * because its predecessor is not read, and stops once a chunk's predecessor key reaches the upper bound.
  * </p>

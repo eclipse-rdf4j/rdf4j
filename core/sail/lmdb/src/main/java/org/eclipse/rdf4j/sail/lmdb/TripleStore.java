@@ -3418,7 +3418,7 @@ class TripleStore implements Closeable {
 		byte[] lower = exactBoundPrefix(index, subj, pred, obj, context);
 		byte[] upper = lower == null ? null : LmdbExactPrefixRunCursor.successor(lower);
 		if (isChunked(index)) {
-			// Page headers count chunks, not rows: count one footer per chunk on the pinned snapshot instead.
+			// Page headers count chunks, not rows: count one chunk header per chunk on the pinned snapshot instead.
 			long stamp = pinExactSnapshot(txn);
 			try {
 				LmdbPageCardinalityEstimator.ExactCount count = ChunkedExactIndexCounter.count(txn.get(), index,
@@ -5157,9 +5157,9 @@ class TripleStore implements Closeable {
 	 * count instead of ranges of equal key space. On a predicate-leading index the first key of a predicate marks the
 	 * boundary between two predicates' runs, so the difference of two approximate key ranks is the approximate size of
 	 * the run between them, in entries; entries are chunks, so the sizes are scaled to statements by the plane's exact
-	 * statement count, except for runs of a few chunks, whose footers are counted exactly. Ranks come from a B-tree
-	 * descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs
-	 * one page read per tree level per predicate rather than one per statement.
+	 * statement count, except for runs of a few chunks, whose chunk headers are counted exactly. Ranks come from a
+	 * B-tree descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which
+	 * costs one page read per tree level per predicate rather than one per statement.
 	 * <p>
 	 * {@code txnRef} supplies the transaction id and the short-run counts, so the estimate describes exactly the
 	 * snapshot the caller is scanning. {@code null} is returned — meaning "carry on without weights" — when the page
@@ -5207,7 +5207,7 @@ class TripleStore implements Closeable {
 			long[] ranks = estimator.estimateEntryRanks(txnId, dbName, predicateStartKeys);
 			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements. A short run's
 			// partly filled chunks are far from the plane's average fill: a predicate with six statements in one chunk
-			// must not be weighted like a full chunk. Count the few footers of short runs exactly, and scale the
+			// must not be weighted like a full chunk. Count the few chunk headers of short runs exactly, and scale the
 			// remaining runs by the statements per entry that the exact counts leave over.
 			boolean chunked = isChunked(predicateLeading);
 			long[] counts = new long[sortedPredicates.length];

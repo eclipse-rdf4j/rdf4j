@@ -54,7 +54,7 @@ public final class ChunkInput {
 	 */
 	private static final int BLOCK_SIZE = Chunks.MAX_CHUNK_SIZE;
 
-	// Mode flags matching ChunkOutput's footer encoding
+	// Mode flags matching the header encoding of ChunkOutput
 	private static final int MODE_VARINT = 0;
 	private static final int MODE_PACKED = 1;
 	private static final int MODE_CONSTANT = 2;
@@ -239,12 +239,9 @@ public final class ChunkInput {
 		}
 		final int[] st = colState;
 
+		// header: the value tuple count, then the section length and flag byte of each column
 		final int startPos = buf.position();
-		final int footerEnd = startPos + buf.remaining() - 1;
-		final int footerLength = buf.get(footerEnd) & 0xFF;
-		final int footerStart = footerEnd - footerLength;
-		buf.position(footerStart);
-
+		valueTuplesCount = (int) Varint.readUnsigned(buf);
 		for (int i = 0; i < valueElements; i++) {
 			final int s = i << STATE_SHIFT;
 			final int sectionLength = (int) Varint.readUnsigned(buf);
@@ -270,12 +267,12 @@ public final class ChunkInput {
 			}
 		}
 
-		valueTuplesCount = (int) Varint.readUnsigned(buf);
+		final int dataStart = buf.position();
 		final int signBytes = (valueTuplesCount + 7) >>> 3;
 		int sectionPosition = 0;
 		for (int i = 0; i < valueElements; i++) {
 			final int s = i << STATE_SHIFT;
-			final int base = startPos + sectionPosition;
+			final int base = dataStart + sectionPosition;
 			final int len = st[s + F_LEN];
 			st[s + F_POS] = base;
 			if (st[s + F_SIGN] >= 0) {
@@ -457,7 +454,7 @@ public final class ChunkInput {
 
 	/**
 	 * Counts the tuples of the chunk and those matching {@code pattern} without materialising any tuple. The tuple
-	 * count comes from the value footer; only the value columns that {@code pattern} binds are decoded, a constant
+	 * count comes from the value header; only the value columns that {@code pattern} binds are decoded, a constant
 	 * column is compared once, and a chunk whose shared prefix does not match decodes no column at all. Afterwards the
 	 * chunk is consumed: {@link #next()} returns {@code null} until the next
 	 * {@link #reset(ByteBuffer, ByteBuffer, int, int)}.

@@ -53,30 +53,20 @@ public class Chunks {
 
 	static final MpmcRingBuffer<ChunkOutput> chunkPool = new MpmcRingBuffer<>(16);
 
-	/** Counts the key tuple and the footer-declared value tuples without decompressing the chunk. */
+	/** Counts the key tuple and the header-declared value tuples without decompressing the chunk. */
 	static int tupleCount(ByteBuffer value, int elements, int splitPoint) throws IOException {
 		if (!value.hasRemaining()) {
 			return 1;
 		}
-		ByteBuffer footer = value.duplicate();
-		int footerEnd = footer.limit() - 1;
-		int footerStart = footerEnd - (footer.get(footerEnd) & 0xFF);
-		if (footerStart < footer.position() || footerStart >= footerEnd) {
-			throw new IOException("Invalid statement chunk footer length");
-		}
-		footer.limit(footerEnd).position(footerStart);
 		try {
-			for (int field = splitPoint; field < elements; field++) {
-				Varint.readUnsigned(footer);
-				footer.get();
-			}
-			long suffixTuples = Varint.readUnsigned(footer);
-			if (suffixTuples <= 0L || suffixTuples >= MAX_CHUNK_SIZE || footer.hasRemaining()) {
+			// the value section starts with its value tuple count
+			long suffixTuples = Varint.readUnsigned(value.duplicate());
+			if (suffixTuples <= 0L || suffixTuples >= MAX_CHUNK_SIZE) {
 				throw new IOException("Invalid statement chunk tuple count");
 			}
 			return (int) suffixTuples + 1;
 		} catch (BufferUnderflowException e) {
-			throw new IOException("Truncated statement chunk footer", e);
+			throw new IOException("Truncated statement chunk header", e);
 		}
 	}
 

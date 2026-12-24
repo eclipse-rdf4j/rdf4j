@@ -257,7 +257,7 @@ class LmdbNativeIndexedAggregateTest {
 	void scalarPrefixCountDoesNotPullEveryMatchingQuad(String indexes) throws Exception {
 		Map<String, Long> small = sourceWork("small", indexes, 8, false);
 		Map<String, Long> large = sourceWork("large", indexes, 1024, false);
-		// Chunked indexes store up to Chunks.MAX_CHUNK_SIZE rows per entry and count a range with one footer read
+		// Chunked indexes store up to Chunks.MAX_CHUNK_SIZE rows per entry and count a range with one header read
 		// per chunk: native reads grow with the chunks of the prefix, never with its rows.
 		long chunks = chunksOf(1024);
 		assertThat(large.getOrDefault("mdb_cursor_get", 0L))
@@ -275,7 +275,7 @@ class LmdbNativeIndexedAggregateTest {
 	void groupedPrefixCountsReadGroupBoundariesRatherThanEveryQuad(String indexes) throws Exception {
 		Map<String, Long> small = sourceWork("small", indexes, 8, true);
 		Map<String, Long> large = sourceWork("large", indexes, 1024, true);
-		// Two groups of 1024 rows: one footer read per chunk, decoding only chunks at group boundaries.
+		// Two groups of 1024 rows: one header read per chunk, decoding only chunks at group boundaries.
 		long chunks = chunksOf(2 * 1024);
 		assertThat(large.getOrDefault("mdb_cursor_get", 0L))
 				.as("grouped counts read one native entry per chunk, not per quad; small=%s, large=%s", small, large)

@@ -26,7 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
  * <p>
  * The last tuple is written in full to the key buffer. The other tuples share the prefix before the split point and are
  * written, in ascending order, to the value buffer as delta-encoded suffix elements, whose chain starts at the key
- * tuple, plus a footer describing the encoding used for each element.
+ * tuple, after a header describing the encoding used for each element.
  * </p>
  */
 final class ReferenceChunkOutput {
@@ -39,7 +39,7 @@ final class ReferenceChunkOutput {
 	// widest delta the accumulator packing loop handles: at most 7 pending bits plus the delta fit in 63 bits
 	private static final int MAX_ACCUMULATOR_BIT_WIDTH = 56;
 
-	// Mode flags for the per-element footer byte
+	// Mode flags for the per-element header byte
 	private static final int MODE_VARINT = 0; // varint-encoded deltas, signs present
 	private static final int MODE_PACKED = 1; // bit-packed deltas, signs present
 	private static final int MODE_CONSTANT = 2; // all deltas are zero, no signs, no data
@@ -79,11 +79,11 @@ final class ReferenceChunkOutput {
 		this.deltaScratch = new long[capacity * 4];
 		this.signWordsPerElement = (capacity + 63) >>> 6;
 		this.signWords = new long[MAX_ELEMENTS * signWordsPerElement];
-		// Per column: data (at most one varint per tuple) plus sign bytes; footer: length varint and flag byte per
-		// column, the tuple count varint and the footer length byte. This also covers the key tuple.
+		// Per column: data (at most one varint per tuple) plus sign bytes; header: length varint and flag byte per
+		// column and the tuple count varint. This also covers the key tuple.
 		int perColumn = capacity * MAX_VARINT_LENGTH + ((capacity + 7) >>> 3);
-		int footer = MAX_ELEMENTS * (MAX_VARINT_LENGTH + 1) + MAX_VARINT_LENGTH + 1;
-		this.scratch = new byte[MAX_ELEMENTS * perColumn + footer];
+		int header = MAX_ELEMENTS * (MAX_VARINT_LENGTH + 1) + MAX_VARINT_LENGTH;
+		this.scratch = new byte[MAX_ELEMENTS * perColumn + header];
 	}
 
 	/**
@@ -137,7 +137,7 @@ final class ReferenceChunkOutput {
 	 * </p>
 	 *
 	 * @param keyBuffer   buffer that receives the last tuple
-	 * @param valueBuffer buffer that receives the delta-encoded suffix tuples and footer
+	 * @param valueBuffer buffer that receives the header and the delta-encoded suffix tuples
 	 */
 	public void write(ByteBuffer keyBuffer, ByteBuffer valueBuffer) {
 		final byte[] buf = scratch;
@@ -225,8 +225,27 @@ final class ReferenceChunkOutput {
 			}
 		}
 
+		// Header: the value tuple count, then the section length and flag byte of each column. It comes first, so
+		// a reader learns the layout from the first bytes it touches.
+		pos = writeVarint(buf, 0, valueCount);
+		for (int element = 0; element < valueElements; element++) {
+			pos = writeVarint(buf, pos, lengths[element]);
+			int mode = modes[element];
+			int flagByte;
+			if (mode == MODE_CONSTANT) {
+				flagByte = 0x00;
+			} else {
+				int signFlag = allPositive[element] ? 0x00 : 0x40;
+				if (mode == MODE_PACKED) {
+					flagByte = 0x80 | signFlag | bitWidths[element];
+				} else {
+					flagByte = signFlag; // MODE_VARINT, no packed-bit flag
+				}
+			}
+			buf[pos++] = (byte) flagByte;
+		}
+
 		// Emit pass: column data followed by the column's sign bytes (if any).
-		pos = 0;
 		for (int element = 0; element < valueElements; element++) {
 			int mode = modes[element];
 			if (mode == MODE_CONSTANT) {
@@ -292,28 +311,6 @@ final class ReferenceChunkOutput {
 				}
 			}
 		}
-
-		// Write footer
-		int footerStart = pos;
-		for (int element = 0; element < valueElements; element++) {
-			pos = writeVarint(buf, pos, lengths[element]);
-			int mode = modes[element];
-			int flagByte;
-			if (mode == MODE_CONSTANT) {
-				flagByte = 0x00;
-			} else {
-				int signFlag = allPositive[element] ? 0x00 : 0x40;
-				if (mode == MODE_PACKED) {
-					flagByte = 0x80 | signFlag | bitWidths[element];
-				} else {
-					flagByte = signFlag; // MODE_VARINT, no packed-bit flag
-				}
-			}
-			buf[pos++] = (byte) flagByte;
-		}
-		pos = writeVarint(buf, pos, valueCount);
-		int footerLength = pos - footerStart;
-		buf[pos++] = (byte) footerLength;
 
 		valueBuffer.put(buf, 0, pos);
 	}

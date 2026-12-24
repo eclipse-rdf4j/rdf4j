@@ -51,7 +51,7 @@ class ChunkedExactIndexCounterTest {
 				long chunks = explicit ? store.explicitIndexChunkCounts().get("posc") : keys.size();
 				ExactCount all = count(txn, index, explicit, null, null);
 				assertEquals(keys.size(), all.entries());
-				assertTrue(all.work().leafHeadersRead() <= chunks, "one footer read per chunk: " + all.work());
+				assertTrue(all.work().leafHeadersRead() <= chunks, "one header read per chunk: " + all.work());
 				// Predicate 0 and PREDICATES + 1 are absent: empty ranges before and after all data.
 				for (long predicate = 0; predicate <= PREDICATES + 1; predicate++) {
 					byte[] lower = LmdbExactPrefixRunCursor.encodePrefix(new long[] { predicate });
@@ -60,7 +60,7 @@ class ChunkedExactIndexCounterTest {
 					assertEquals(bruteForce(keys, lower, upper), count.entries(), "predicate " + predicate);
 					// At most every chunk plus the predecessor of the lower bound.
 					assertTrue(count.work().leafHeadersRead() <= chunks + 1,
-							"one footer read per chunk: " + count.work());
+							"one header read per chunk: " + count.work());
 				}
 				for (int sample = 0; sample < 50; sample++) {
 					byte[] key = keys.get(sample * keys.size() / 50);

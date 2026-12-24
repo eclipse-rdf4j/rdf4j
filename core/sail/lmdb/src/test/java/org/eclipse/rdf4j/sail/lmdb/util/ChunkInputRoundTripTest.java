@@ -133,6 +133,110 @@ class ChunkInputRoundTripTest {
 		}
 	}
 
+	/**
+	 * Interleaves seeks, single steps and rewinds on one decoder over chunks whose columns repeat few distinct values,
+	 * so that seeks have to compare every suffix column to find their tuple, and checks each step against a model of
+	 * the decoder's position.
+	 */
+	@Test
+	void interleavesSeeksStepsAndRewindsOnClusteredChunks() {
+		SplittableRandom random = new SplittableRandom(2314);
+		for (int round = 0; round < 600; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generateClustered(random, 1 + random.nextInt(MAX_UNCACHED_TUPLES), splitPoint);
+				ByteOrder order = ORDERS[random.nextInt(ORDERS.length)];
+				ByteBuffer[] encoded = encode(tuples, splitPoint, order, random.nextBoolean());
+				ChunkInput input = new ChunkInput(encoded[0].duplicate().order(order),
+						encoded[1].duplicate().order(order), ELEMENTS, splitPoint);
+				int position = 0; // index of the tuple the next call to next() returns
+				for (int op = 0; op < 16; op++) {
+					int kind = random.nextInt(8);
+					if (kind < 3) {
+						long[] next = input.next();
+						if (position == tuples.length) {
+							assertNull(next);
+						} else {
+							assertArrayEquals(tuples[position++], Arrays.copyOf(next, ELEMENTS));
+						}
+					} else if (kind < 7) {
+						long[] target = clusteredTarget(random, tuples);
+						int expected = position;
+						while (expected < tuples.length
+								&& Chunks.compareTuples(tuples[expected], target, ELEMENTS) < 0) {
+							expected++;
+						}
+						int skippedFrom = position;
+						long[][] skipped = new long[tuples.length][];
+						int[] skippedCount = { 0 };
+						boolean withConsumer = kind == 6;
+						int cmp = withConsumer
+								? input.seek(target, t -> skipped[skippedCount[0]++] = Arrays.copyOf(t, ELEMENTS))
+								: input.seek(target);
+						if (expected == tuples.length) {
+							assertEquals(-1, cmp);
+						} else {
+							assertEquals(Integer.signum(Chunks.compareTuples(tuples[expected], target, ELEMENTS)),
+									Integer.signum(cmp));
+							assertArrayEquals(tuples[expected], Arrays.copyOf(input.current(), ELEMENTS));
+						}
+						if (withConsumer) {
+							assertEquals(expected - skippedFrom, skippedCount[0]);
+							for (int i = 0; i < skippedCount[0]; i++) {
+								assertArrayEquals(tuples[skippedFrom + i], skipped[i]);
+							}
+						}
+						position = expected;
+					} else {
+						input.rewind();
+						position = 0;
+					}
+				}
+				for (int i = position; i < tuples.length; i++) {
+					assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+				}
+				assertNull(input.next());
+				input.rewind();
+				verifyIteration(input, tuples);
+			}
+		}
+	}
+
+	/** Tuples whose suffix columns mostly take one of a few small values, with rare large outliers. */
+	private static long[][] generateClustered(SplittableRandom random, int size, int splitPoint) {
+		long[] prefix = new long[splitPoint];
+		for (int i = 0; i < splitPoint; i++) {
+			prefix[i] = randomValue(random);
+		}
+		long[][] tuples = new long[size][];
+		for (int t = 0; t < size; t++) {
+			long[] tuple = new long[ELEMENTS];
+			System.arraycopy(prefix, 0, tuple, 0, splitPoint);
+			for (int e = splitPoint; e < ELEMENTS; e++) {
+				tuple[e] = random.nextInt(16) == 0 ? randomValue(random) : random.nextInt(3);
+			}
+			tuples[t] = tuple;
+		}
+		Arrays.sort(tuples, Chunks::compareTuples);
+		int distinct = 1;
+		for (int t = 1; t < size; t++) {
+			if (Chunks.compareTuples(tuples[t], tuples[distinct - 1]) != 0) {
+				tuples[distinct++] = tuples[t];
+			}
+		}
+		return Arrays.copyOf(tuples, distinct);
+	}
+
+	/** A stored tuple, or one with some trailing elements replaced by small values or by zero. */
+	private static long[] clusteredTarget(SplittableRandom random, long[][] tuples) {
+		long[] target = tuples[random.nextInt(tuples.length)].clone();
+		int from = random.nextInt(ELEMENTS + 1);
+		boolean zeros = random.nextBoolean();
+		for (int e = from; e < ELEMENTS; e++) {
+			target[e] = zeros ? 0 : random.nextInt(4);
+		}
+		return target;
+	}
+
 	/** A stored tuple, a neighbour of one that differs in its last element, or a tuple below or above all of them. */
 	private static long[] randomTarget(SplittableRandom random, long[][] tuples) {
 		long[] base = tuples[random.nextInt(tuples.length)].clone();
