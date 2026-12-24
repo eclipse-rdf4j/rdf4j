@@ -461,7 +461,7 @@ final class NativeLexicalOps {
 				return -1;
 			}
 			int match = foldedNeedle == null ? first(text, start, end, bytes, dot)
-					: foldedMatch(text, start, end, bytes, foldedNeedle);
+					: foldedMatch(text, start, end, foldedNeedle);
 			int contribution = match < 0 ? 0 : switch (kind) {
 			case BEFORE -> points(text, start, match);
 			case AFTER -> points(text, match + bytes.length, end);
@@ -477,29 +477,37 @@ final class NativeLexicalOps {
 		return maskRows == 0 || row == maskRows ? sum : -1;
 	}
 
-	// English and root lowercase map each ASCII byte independently. For other scalars
-	// preserve the evaluator's whole-string mapping, including expansions and final sigma.
-	private static int foldedMatch(byte[] data, int start, int end, byte[] bytes, String needle) {
-		int matched = -1;
-		for (int i = start; i < end; i++) {
-			int c = data[i];
-			if (c < 0) {
-				return new String(data, start, end - start, StandardCharsets.UTF_8).toLowerCase().contains(needle)
-						? start
-						: -1;
+	// Only CONTAINS consumes this result, so no byte offset into the transformed label is needed.
+	private int foldedMatch(byte[] data, int start, int end, String text) {
+		if (needle.length == 0) {
+			return start;
+		}
+		int matched = 0;
+		for (int i = start; i < end;) {
+			int point = data[i++];
+			if (point >= 0) {
+				point = asciiLower(point);
+			} else {
+				// The run has already passed UTF-8 validation, including scalars split across prefixes.
+				int width = point < -32 ? 2 : point < -16 ? 3 : 4;
+				point &= 127 >>> width;
+				for (int j = 1; j < width; j++) {
+					point = (point << 6) | (data[i++] & 63);
+				}
+				// English and ROOT need context for final sigma and expand dotted capital I.
+				if (point == 0x03a3 || point == 0x0130) {
+					return new String(data, start, end - start, StandardCharsets.UTF_8).toLowerCase().contains(text)
+							? start
+							: -1;
+				}
+				point = Character.toLowerCase(point);
 			}
-			if (matched >= 0 || asciiLower(c) != bytes[0] || end - i < bytes.length) {
-				continue;
-			}
-			int j = 1;
-			while (j < bytes.length && asciiLower(data[i + j]) == bytes[j]) {
-				j++;
-			}
-			if (j == bytes.length) {
-				matched = i;
+			matched = advance(matched, point);
+			if (matched == needle.length) {
+				return start;
 			}
 		}
-		return matched;
+		return -1;
 	}
 
 	private static int asciiLower(int c) {

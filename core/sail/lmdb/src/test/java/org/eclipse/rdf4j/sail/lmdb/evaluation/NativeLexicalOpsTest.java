@@ -412,10 +412,43 @@ final class NativeLexicalOpsTest {
 	}
 
 	@Test
+	void simpleUnicodeRunsAvoidPerLabelAllocation(@TempDir File directory) throws Exception {
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.FOLDED_RUN, directory);
+	}
+
+	static void assertFoldedRunAllocation() {
+		Locale.setDefault(Locale.ROOT);
+		var bean = ManagementFactory.getThreadMXBean();
+		assumeTrue(bean instanceof ThreadMXBean);
+		var allocations = (ThreadMXBean) bean;
+		assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+		var page = new ByteArrayOutputStream();
+		for (int i = 0; i < 1024; i++) {
+			byte[] bytes = ("Å東京ЭРЖ" + i).getBytes(StandardCharsets.UTF_8);
+			writeUnsigned(page, bytes.length << 2);
+			page.writeBytes(bytes);
+		}
+		byte[] data = page.toByteArray();
+		var reducer = NativeLexicalOps.foldedContainsReducer("京эрж1");
+		for (int i = 0; i < 32; i++) {
+			assertEquals(135, reducer.applyAsLong(data));
+		}
+		long before = allocations.getCurrentThreadAllocatedBytes();
+		long matches = 0;
+		for (int i = 0; i < 32; i++) {
+			matches += reducer.applyAsLong(data);
+		}
+		long allocated = (allocations.getCurrentThreadAllocatedBytes() - before) / 32;
+		assertEquals(32 * 135, matches);
+		assertTrue(allocated < 1024, "Bytes allocated per folded page: " + allocated);
+	}
+
+	@Test
 	@DefaultLocale("en")
 	void foldedRunsCompareCompleteLabelsAndDeclineLongRecords() {
 		var page = new ByteArrayOutputStream();
-		var labels = List.of("abc🌲Z", "abc🌳Z", "ABCΟΣ", "ABCΟΣΑ", "i", "İ", "HELmEt", "Kelvin", "");
+		var labels = List.of("abc🌲Z", "abc🌳Z", "ABCΟΣ", "ABCΟΣΑ", "i", "İ", "HELmEt", "Kelvin", "AAAAÅ東京ЭРЖ",
+				"𐐀𐐀𐐀𐐁", "AΣ.İ", "AAABÅ", "");
 		byte[] previous = new byte[0];
 		for (int i = 0; i < labels.size(); i++) {
 			byte[] current = labels.get(i).getBytes(StandardCharsets.UTF_8);
@@ -428,7 +461,8 @@ final class NativeLexicalOpsTest {
 			page.write(current, prefix, current.length - prefix);
 			previous = current;
 		}
-		for (String needle : List.of("🌳z", "ος", "οσ", "i\u0307", "helmet", "HELMET", "kelvin", "absent")) {
+		for (String needle : List.of("🌳z", "ος", "οσ", "i\u0307", "helmet", "HELMET", "kelvin", "aaå東", "京эрж",
+				"𐐨𐐨𐐩", "aabå", "aς.i", "absent")) {
 			long expected = 0;
 			for (int i = 0; i < labels.size(); i++) {
 				if (labels.get(i).toLowerCase(Locale.ROOT).contains(needle)) {
