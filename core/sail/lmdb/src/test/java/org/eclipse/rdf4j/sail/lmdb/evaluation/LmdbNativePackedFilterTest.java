@@ -1246,6 +1246,7 @@ class LmdbNativePackedFilterTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	void inlineStringsFuseAcrossRowsAndCounts(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
@@ -1337,10 +1338,10 @@ class LmdbNativePackedFilterTest {
 			try (var rows = pruned.evaluate()) {
 				assertThat(QueryResults.asList(rows)).hasSize(2 * (labels.size() - 1));
 			}
+			// One mixed page must still evaluate each root, including multibyte strings.
 			assertThat(pruned.explain(Explanation.Level.Telemetry).toString())
-					.contains("packedFusedFiltersActual=1", "lexicalPagesAcceptedActual=2",
-							"lexicalPagesRejectedActual=1")
-					.doesNotContain("packedFusedValuesActual=");
+					.contains("packedFusedFiltersActual=1", "lexicalPagesAmbiguousActual=1",
+							"packedFusedValuesActual=" + labels.size());
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			var exception = VF.createLiteral("a longer label");
 			for (boolean insert : List.of(true, false)) {
@@ -1368,6 +1369,47 @@ class LmdbNativePackedFilterTest {
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void prunesWholeInlineStringPages(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var graph = VF.createIRI("urn:g");
+		var subject = VF.createIRI("urn:s");
+		var predicate = VF.createIRI("urn:text");
+		try (var actual = repo.getConnection()) {
+			// Fill two complete pages before the six-byte label in packed ID order.
+			// A tiny fixture otherwise depends on CPU-specific parallel build cuts.
+			actual.begin();
+			for (int i = 0; i <= 2048; i++) {
+				var label = VF.createLiteral(i == 2048 ? "abcdef" : "a" + i);
+				actual.add(subject, predicate, label);
+				actual.add(subject, predicate, label, graph);
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var pruned = (SailTupleQuery) actual
+					.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:text> ?o FILTER (STRLEN(?o) < 6) }");
+			pruned.setForcedLmdbExecutionStrategy("irKernel");
+			try (var rows = pruned.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(4096)
+						.allMatch(row -> row.getValue("o").stringValue().length() < 6);
+			}
+			assertThat(pruned.explain(Explanation.Level.Telemetry).toString())
+					.contains("packedFusedFiltersActual=1", "lexicalPagesAcceptedActual=2",
+							"lexicalPagesRejectedActual=1")
+					.doesNotContain("packedFusedValuesActual=");
+		} finally {
+			repo.shutDown();
 		}
 	}
 
