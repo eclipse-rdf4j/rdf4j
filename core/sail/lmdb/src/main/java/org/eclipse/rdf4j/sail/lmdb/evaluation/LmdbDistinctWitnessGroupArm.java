@@ -62,6 +62,7 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 			return null;
 		}
 		var compiler = new LmdbNativeAggregatePlanner(context, strategy, source);
+		compiler.compiledForPrice = true;
 		if (!(compiler.compileGroup(group, null, group) instanceof NativeGroupStep step)
 				|| compiler.slotBudgetExceeded) {
 			return null;

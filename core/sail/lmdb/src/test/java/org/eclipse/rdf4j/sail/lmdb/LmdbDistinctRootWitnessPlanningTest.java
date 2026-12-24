@@ -36,8 +36,13 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 class LmdbDistinctRootWitnessPlanningTest {
 	private static final String WITNESS = "irAggregateDistinctWitness";
 	private static final String EXCLUDED_NAMES = "?patient <urn:name> ?name . FILTER(CONTAINS(LCASE(STR(?name)), \"test\"))";
@@ -69,16 +74,20 @@ class LmdbDistinctRootWitnessPlanningTest {
 			}
 			""";
 
-	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
-	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
-	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
-	void pricesAndBindsFirstWitnessUnderDistinctCount(@TempDir Path directory) throws Exception {
+	/**
+	 * LMDB takes the page size from the operating system: 4 KiB on common Linux machines, 16 KiB on Apple silicon. The
+	 * number of leaf pages decides which of two indexes is the cheaper one for a pattern, and the GROUP has to find its
+	 * witness whichever of them the input reads.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 4096, 16_384 })
+	void pricesAndBindsFirstWitnessUnderDistinctCount(int pageSize, @TempDir Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc,psoc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
 		config.setExperimentalQueryOptimizations(true);
+		LmdbPageSizeTestSupport.createEmptyStore(directory.toFile(), config, pageSize);
 		var store = new LmdbStore(directory.toFile(), config);
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -173,9 +182,6 @@ class LmdbDistinctRootWitnessPlanningTest {
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
-	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
-	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void q9RetainsMaterializedMinusAfterDistinctWitnessAdmission(@TempDir Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc,psoc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

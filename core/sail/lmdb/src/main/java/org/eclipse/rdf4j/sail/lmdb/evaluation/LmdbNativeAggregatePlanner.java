@@ -537,6 +537,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		next.substitutedEntry = substitutedEntry;
 		next.sawIsland = sawIsland;
 		next.slotBudgetExceeded = slotBudgetExceeded;
+		next.compiledForPrice = compiledForPrice;
 		return next;
 	}
 

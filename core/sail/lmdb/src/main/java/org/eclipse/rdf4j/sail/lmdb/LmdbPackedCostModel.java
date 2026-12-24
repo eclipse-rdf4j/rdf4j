@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -164,6 +165,9 @@ final class LmdbPackedCostModel
 	/** Exact finite-domain counts read, and the time they took, since the JVM started (diagnosis and tests). */
 	static final AtomicLong FINITE_DOMAIN_EXACT_PROBES = new AtomicLong();
 	static final AtomicLong FINITE_DOMAIN_EXACT_NANOS = new AtomicLong();
+	/** Test seam: sees every input for which a planning prepares the native program of a distinct witness. */
+	private static volatile Consumer<Object> distinctWitnessPreparationForTest = input -> {
+	};
 	private static final int MAX_MAPPED_PROPERTY_PATH_DEPTH = 8;
 	/**
 	 * Work (statement patterns of the programs) the endpoint-factor path programs may draw per statement pattern of the
@@ -204,6 +208,7 @@ final class LmdbPackedCostModel
 	private final LmdbStatementIndexSelection statementIndexes;
 	private LmdbStoredInputShapes storedInputShapes;
 	private byte[] distinctWitnessAdmission;
+	private Map<DistinctWitnessInput, Optional<LmdbDistinctWitnessGroupArm>> distinctWitnessArms;
 	/** Lazily read store context count ({@link #contextMultiplicity()}); negative until read. */
 	private volatile double contextMultiplicity = -1.0d;
 
@@ -4049,7 +4054,9 @@ final class LmdbPackedCostModel
 	/**
 	 * Rebuild only the input operators on which the native witness may run. The packed frame is in physical preorder.
 	 * Its logical source supplies every FILTER expression, alias and finite-domain row. A plain MINUS deliberately
-	 * stays opaque: it can own a materialized compatibility table in the selected physical recipe.
+	 * stays opaque: it can own a materialized compatibility table in the selected physical recipe. A statement source
+	 * that was chosen for a complete index lookup stays on its pattern. The witness reads its own adjacency runs, so
+	 * that choice does not decide whether it may run.
 	 */
 	private LmdbDistinctWitnessGroupArm distinctWitnessGroupArm(PackedQueryView query, int relationId, Group group,
 			PackedPhysicalInput input) {
@@ -4076,8 +4083,7 @@ final class LmdbPackedCostModel
 				}
 				continue;
 			}
-			if ((input.isStatementPattern(i) && !hasStatementAccessObligation(query, id)
-					&& input.selectedStatementSource(i) == null)
+			if ((input.isStatementPattern(i) && !hasStatementAccessObligation(query, id))
 					|| query.isExtension(id) || query.isFilter(id)
 							&& (!(query.isSemiJoin(id) || query.isAntiJoin(id))
 									|| query.semiAntiAlgorithm(id) == PackedQueryView.SEMI_ANTI_STREAMING)) {
@@ -4085,10 +4091,16 @@ final class LmdbPackedCostModel
 			}
 			return null;
 		}
+		var key = new DistinctWitnessInput(relationId, input);
+		var known = distinctWitnessArms == null ? null : distinctWitnessArms.get(key);
+		if (known != null) {
+			return known.orElse(null);
+		}
 		if (!LmdbTermDomainGroupArm.reserveLowering(group, statementIndexes::reserveOptional,
 				statementIndexes::reserveRowRequest)) {
 			return null;
 		}
+		distinctWitnessPreparationForTest.accept(key);
 		TupleExpr[] stack = new TupleExpr[input.size()];
 		int pending = 0;
 		for (int i = input.size() - 1; i >= 0; i--) {
@@ -4106,11 +4118,36 @@ final class LmdbPackedCostModel
 				selected.setStringMetricPlanned("optimizer.joinAlgorithmHint", "hash");
 			} else if (selected instanceof StatementPattern pattern && input.selectedIndex(i) != null) {
 				pattern.setSelectedStatementIndex(input.selectedIndex(i), input.lookupMask(i));
+				if (input.selectedStatementSource(i) != null) {
+					pattern.setQueryModelMetadata(PackedPhysicalStrategy.class, input.selectedStatementSource(i));
+				}
 			}
 			stack[pending++] = selected;
 		}
 		Group selected = (Group) query.materializeSelectedOperator(relationId, stack[0], null);
-		return nativeStrategy.distinctWitnessArm(selected, frontierStatementSource);
+		var arm = nativeStrategy.distinctWitnessArm(selected, frontierStatementSource);
+		if (statementIndexes.reserveRetainedBytes(2048L + 64L * input.size())) {
+			if (distinctWitnessArms == null) {
+				distinctWitnessArms = new HashMap<>();
+			}
+			distinctWitnessArms.put(key, Optional.ofNullable(arm));
+		}
+		return arm;
+	}
+
+	/**
+	 * What the native program of a distinct witness depends on. The equality of a physical input covers its operators,
+	 * their join forms, scopes, indexes and statement sources, and leaves out its prices, which the program does not
+	 * read. The query, dataset, reader and evaluation strategy do not change within one planning.
+	 */
+	private record DistinctWitnessInput(int relationId, PackedPhysicalInput input) {
+	}
+
+	/** Test seam: installs the observer of prepared witness programs; returns the previous one. */
+	static Consumer<Object> setDistinctWitnessPreparationForTest(Consumer<Object> observer) {
+		var previous = distinctWitnessPreparationForTest;
+		distinctWitnessPreparationForTest = observer;
+		return previous;
 	}
 
 	private void refineGroupingConsumer(PackedQueryView query, int relationId, Group group,

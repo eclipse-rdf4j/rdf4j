@@ -346,6 +346,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	private int nextAdaptiveFilterId;
+	/** The compiled program is only priced and then dropped: its filters never run, so nothing records outcomes. */
+	boolean compiledForPrice;
 
 	LmdbNativeAggregatePlannerBase(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source) {
@@ -456,7 +458,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 		requiresExecutionContext = true;
 		return new RecordingNativeBooleanFilter(delegate, surface, strategy.evaluationStatistics(),
 				AdaptiveFilterMetadata.forFilter(nextAdaptiveFilterId++, surface),
-				strategy.prepareFilterOutcomeFeedback(surface, origin), logicalInputPopulation);
+				compiledForPrice ? null : strategy.prepareFilterOutcomeFeedback(surface, origin),
+				logicalInputPopulation);
 	}
 
 	/** A diagnostic surface only: the folded recorder separately withholds logical completion. */
