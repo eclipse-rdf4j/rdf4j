@@ -12563,6 +12563,22 @@ class TripleStore implements Closeable {
 				readFrontierJournalSequence(stack, txn) });
 	}
 
+	/** The coordinates of one snapshot together with the number of statements it holds in each plane. */
+	OpeningSnapshot openingSnapshot(Txn reader) throws IOException {
+		return txnManager.doWithFreshReader(reader, (stack, txn) -> {
+			TripleIndex mainIndex = generation(reader).indexes.getFirst();
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, mainIndex.getDB(true), stat));
+			long explicitRows = stat.ms_entries();
+			E(mdb_stat(txn, mainIndex.getDB(false), stat));
+			return new OpeningSnapshot(mdb_txn_id(txn), readFrontierJournalSequence(stack, txn), explicitRows,
+					stat.ms_entries());
+		});
+	}
+
+	record OpeningSnapshot(long epoch, long sequence, long explicitRows, long inferredRows) {
+	}
+
 	long[] trySnapshotCoordinates() throws IOException {
 		return txnManager.tryDoWithImmediate((stack, txn) -> new long[] { mdb_txn_id(txn),
 				readFrontierJournalSequence(stack, txn) });

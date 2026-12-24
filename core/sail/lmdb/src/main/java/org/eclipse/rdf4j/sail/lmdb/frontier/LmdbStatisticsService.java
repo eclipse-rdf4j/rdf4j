@@ -703,11 +703,16 @@ public final class LmdbStatisticsService implements AutoCloseable {
 	}
 
 	/**
-	 * Records the snapshot a store was opened with. Which earlier commits were metadata-only is not kept across a
-	 * restart, but every commit that changes a statement advances the journal sequence, so at the covered sequence the
-	 * opened snapshot holds the statements the generation describes. The exception is a store filled by a build whose
-	 * initial import did not advance the sequence: its statistics may be those of the empty store. The row counts of
-	 * the two statement planes tell those apart, because the generation counts them exactly.
+	 * Compares the published generation with the snapshot a store was opened with; the owner calls this before exposing
+	 * the service. Every commit that changes a statement advances the journal sequence, so there are three outcomes:
+	 * <ul>
+	 * <li>A snapshot at the covered sequence with the counted rows holds the statements the generation describes. It is
+	 * recorded, because which earlier commits were metadata-only is not kept across a restart.</li>
+	 * <li>A snapshot at a later sequence is left to the journal, which says what the generation lacks.</li>
+	 * <li>Any other snapshot shows that the generation counted statements this store does not hold: the store lost
+	 * commits, its files or the statistics were replaced, or an older build imported statements without advancing the
+	 * sequence. The statistics are removed, so that no later session can take them for its own either.</li>
+	 * </ul>
 	 *
 	 * @return {@code true} when the generation describes the opened snapshot
 	 */
@@ -715,24 +720,58 @@ public final class LmdbStatisticsService implements AutoCloseable {
 	public synchronized boolean recordOpeningSnapshot(long epoch, long sequence, long explicitRows,
 			long inferredRows) {
 		try (FrontierStatisticsLease lease = acquireCurrent()) {
-			if (!lease.ready() || sequence != lease.coveredSequence() || epoch < lease.coveredEpoch()
-					|| !countsExactly(lease, FrontierLeafProbe.EXPLICIT, explicitRows)
-					|| !countsExactly(lease, FrontierLeafProbe.INFERRED, inferredRows)) {
+			if (!lease.ready() || sequence > lease.coveredSequence()) {
 				return false;
 			}
-			metadataOnlyCommits = new MetadataOnlyCommits(lease.coveredEpoch(), sequence, epoch);
-			return true;
+			if (sequence == lease.coveredSequence() && epoch >= lease.coveredEpoch()) {
+				FrontierLeafEstimate explicit = planeTotal(lease, FrontierLeafProbe.EXPLICIT);
+				FrontierLeafEstimate inferred = planeTotal(lease, FrontierLeafProbe.INFERRED);
+				if (explicit.guarantee() != FrontierLeafEstimate.Guarantee.EXACT
+						|| inferred.guarantee() != FrontierLeafEstimate.Guarantee.EXACT) {
+					return false;
+				}
+				if (explicit.pointRows() == explicitRows && inferred.pointRows() == inferredRows) {
+					metadataOnlyCommits = new MetadataOnlyCommits(lease.coveredEpoch(), sequence, epoch);
+					return true;
+				}
+			}
 		}
+		discardPublishedState("Discarded Frontier statistics that count statements the opened store does not hold");
+		return false;
 	}
 
-	private boolean countsExactly(FrontierStatisticsLease lease, int plane, long rows) {
-		FrontierLeafEstimate total;
+	/**
+	 * Removes the published statistics when they cover commits that the opened store does not have. A store that does
+	 * not sync every commit can lose its last ones in a power failure, while the statistics that counted them were
+	 * synced. The owner calls this before the store takes its first write: new commits reuse the lost epochs and
+	 * sequences, and afterwards the statistics could not be told from those of the store.
+	 *
+	 * @return {@code true} when statistics were removed
+	 */
+	@InternalUseOnly
+	public static boolean discardStatisticsOfLostCommits(Path directory, long epoch, long sequence)
+			throws IOException {
+		FrontierStatisticsManifestStore manifests = new FrontierStatisticsManifestStore(directory,
+				NioFrontierFileOps.INSTANCE);
+		FrontierStatisticsManifest published;
 		try {
-			total = lease.estimateLeaf(new FrontierLeafProbe(plane, 0, 0L, 0L, 0L, 0L));
-		} catch (IOException | RuntimeException failure) {
-			total = failedLeafEstimate(failure);
+			published = manifests.loadCurrent();
+		} catch (IOException | RuntimeException unreadable) {
+			// Opening the service replaces statistics that cannot be read.
+			return false;
 		}
-		return total.guarantee() == FrontierLeafEstimate.Guarantee.EXACT && total.pointRows() == rows;
+		if (published == null || published.coveredEpoch() <= epoch && published.coveredSequence() <= sequence) {
+			return false;
+		}
+		return manifests.resetOwnedArtifacts();
+	}
+
+	private FrontierLeafEstimate planeTotal(FrontierStatisticsLease lease, int plane) {
+		try {
+			return lease.estimateLeaf(new FrontierLeafProbe(plane, 0, 0L, 0L, 0L, 0L));
+		} catch (IOException | RuntimeException failure) {
+			return failedLeafEstimate(failure);
+		}
 	}
 
 	private long metadataOnlyThroughEpoch(FrontierStatisticsManifest manifest) {
@@ -1057,18 +1096,23 @@ public final class LmdbStatisticsService implements AutoCloseable {
 	}
 
 	private void discardUnreadablePublishedState(Throwable failure) {
+		discardPublishedState("Discarded unreadable Frontier statistics derived state: " + failureMessage(failure));
+	}
+
+	private void discardPublishedState(String diagnosis) {
 		rebuildRequired = true;
-		try {
-			manifestStore.resetOwnedArtifacts();
-		} catch (IOException cleanupFailure) {
-			failure.addSuppressed(cleanupFailure);
-		}
 		FrontierStatisticsGeneration observed = current;
 		current = null;
 		if (observed != null) {
 			observed.release();
 		}
-		lastFailure = "Discarded unreadable Frontier statistics derived state: " + failureMessage(failure);
+		lastFailure = diagnosis;
+		try {
+			manifestStore.resetOwnedArtifacts();
+		} catch (IOException cleanupFailure) {
+			lastFailure = appendDiagnosis(diagnosis,
+					"Could not completely remove them: " + failureMessage(cleanupFailure));
+		}
 	}
 
 	private static String optionalFailureSummary(FrontierStatisticsGeneration generation) {

@@ -8014,6 +8014,8 @@ class LmdbSailStore implements SailStore {
 			} finally {
 				properties.deferRdfTermDomainInitialization = previouslyDeferred;
 			}
+			// Also with the estimator off: its commits advance the sequence that a later session compares.
+			discardStatisticsOfLostCommits();
 			// Repair must reconstruct the original owner graph before normal startup can migrate its aliases.
 			if (!offlineReferenceCountMaintenance) {
 				// Statistics services need to see the merged statements when they open.
@@ -8115,6 +8117,19 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 			throw failure;
+		}
+	}
+
+	private void discardStatisticsOfLostCommits() throws IOException {
+		long[] opened = tripleStore.snapshotCoordinates();
+		try {
+			if (LmdbStatisticsService.discardStatisticsOfLostCommits(frontierStatisticsDirectory, opened[0],
+					opened[1])) {
+				logger.warn("Discarded Frontier statistics of commits that the LMDB store no longer holds");
+			}
+		} catch (IOException failure) {
+			logger.warn("Could not discard Frontier statistics of commits that the LMDB store no longer holds",
+					failure);
 		}
 	}
 
@@ -9038,10 +9053,9 @@ class LmdbSailStore implements SailStore {
 			long latestSequence = journalState.latestSequence();
 			StoreSnapshotCoordinates snapshot = currentStoreSnapshotCoordinates(reader);
 			opened.recordStoreCommit(snapshot.physicalSnapshotEpoch(), latestSequence, System.currentTimeMillis());
-			// The epoch and the sequence are read from one snapshot. A commit before the counts can only refuse it.
-			opened.recordOpeningSnapshot(snapshot.physicalSnapshotEpoch(), snapshot.statementMutationStamp(),
-					tripleStore.countTriples(reader, -1L, -1L, -1L, -1L, true),
-					tripleStore.countTriples(reader, -1L, -1L, -1L, -1L, false));
+			TripleStore.OpeningSnapshot opening = tripleStore.openingSnapshot(reader);
+			opened.recordOpeningSnapshot(opening.epoch(), opening.sequence(), opening.explicitRows(),
+					opening.inferredRows());
 			FrontierStatisticsStatus status = opened.status();
 			if (!storeTxnStarted.get() && status.availability() == FrontierStatisticsAvailability.READY
 					&& !journalState.requiresBaseRebuildAfter(status.coveredSequence())) {

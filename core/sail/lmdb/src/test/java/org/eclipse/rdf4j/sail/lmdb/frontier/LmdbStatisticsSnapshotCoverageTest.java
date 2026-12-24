@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 
 import org.junit.jupiter.api.AfterEach;
@@ -212,19 +213,17 @@ class LmdbStatisticsSnapshotCoverageTest {
 	}
 
 	// A restart forgets the recorded commits. The unchanged sequence then speaks for the statements, and the row counts
-	// tell the statistics of a store that was still empty when an older build imported into it.
+	// tell the statistics of other statements, such as those of a store that an older build had not filled yet.
 	@Test
-	void theOpeningSnapshotIsDescribedOnlyAtTheCoveredSequenceWithTheCountedRows() throws Exception {
+	void theOpeningSnapshotIsDescribedAtTheCoveredSequenceWithTheCountedRows() throws Exception {
 		service = openService();
 		assertFalse(service.recordOpeningSnapshot(0L, 0L, 0L, 0L), "nothing is published");
 		service.publish(generation(1L, 5L));
 
-		assertFalse(service.recordOpeningSnapshot(9L, 6L, 0L, 0L), "a later sequence holds other statements");
-		assertFalse(service.recordOpeningSnapshot(9L, 4L, 0L, 0L), "an earlier sequence holds other statements");
-		assertFalse(service.recordOpeningSnapshot(4L, 5L, 0L, 0L), "an older snapshot is not described");
-		assertFalse(service.recordOpeningSnapshot(9L, 5L, 3L, 0L), "explicit rows the generation never counted");
-		assertFalse(service.recordOpeningSnapshot(9L, 5L, 0L, 3L), "inferred rows the generation never counted");
+		assertFalse(service.recordOpeningSnapshot(9L, 6L, 3L, 0L), "a later sequence holds other statements");
 		assertFalse(service.describesSnapshot(9L, 5L), "a refused snapshot is not described");
+		assertEquals(FrontierStatisticsAvailability.READY, service.status().availability(),
+				"the journal leads from the generation to the later sequence");
 
 		assertTrue(service.recordOpeningSnapshot(9L, 5L, 0L, 0L));
 		assertTrue(service.describesSnapshot(9L, 5L));
@@ -232,6 +231,64 @@ class LmdbStatisticsSnapshotCoverageTest {
 		service.recordStoreCommit(9L, 5L, System.currentTimeMillis());
 		assertTrue(service.recordMetadataOnlyCommit(10L, 5L));
 		assertTrue(service.describesSnapshot(10L, 5L), "the opening acknowledgement extends the opened snapshot");
+	}
+
+	@Test
+	void anOpeningSnapshotThatContradictsTheGenerationRemovesIt() throws Exception {
+		service = openService();
+		long[][] contradictions = {
+				{ 9L, 4L, 0L, 0L }, // the store lost statement commits
+				{ 4L, 5L, 0L, 0L }, // the store lost commits
+				{ 5L, 5L, 3L, 0L }, // explicit rows the generation never counted, at its own epoch
+				{ 9L, 5L, 0L, 3L }, // inferred rows the generation never counted
+		};
+		for (long[] opening : contradictions) {
+			String snapshot = Arrays.toString(opening);
+			service.publish(generation(1L, 5L));
+			assertTrue(service.describesSnapshot(5L, 5L));
+
+			assertFalse(service.recordOpeningSnapshot(opening[0], opening[1], opening[2], opening[3]), snapshot);
+			assertFalse(service.describesSnapshot(5L, 5L), snapshot);
+			assertFalse(service.acquireCurrent().ready(), snapshot);
+			assertEquals(FrontierFallbackReason.NO_GENERATION,
+					service.estimateLeafCurrent(predicateProbe()).fallbackReason(), snapshot);
+			assertTrue(service.rebuildRequired(), snapshot);
+
+			// The next session may open at a later sequence, where nothing would contradict the statistics any more.
+			service.close();
+			service = openService();
+			assertEquals(FrontierStatisticsAvailability.NO_GENERATION, service.status().availability(), snapshot);
+		}
+	}
+
+	@Test
+	void theOpeningSnapshotIsDescribedByABaseWithItsDelta() throws Exception {
+		service = openService();
+		service.publish(generation(1L, 5L));
+		service.publishDelta(List.of(
+				new FrontierMutation(6L, 6L, true, true, 106L, PREDICATE, 206L, 0L),
+				new FrontierMutation(7L, 7L, true, false, 107L, PREDICATE, 207L, 0L)), buildConfig());
+
+		assertTrue(service.recordOpeningSnapshot(9L, 7L, 1L, 1L), () -> service.status().toString());
+		assertTrue(service.describesSnapshot(9L, 7L));
+	}
+
+	@Test
+	void statisticsOfCommitsTheStoreDoesNotHaveAreRemovedBeforeItsFirstWrite() throws Exception {
+		assertFalse(LmdbStatisticsService.discardStatisticsOfLostCommits(directory, 0L, 0L), "nothing is published");
+		for (long[] lost : new long[][] { { 4L, 5L }, { 9L, 4L } }) {
+			service = openService();
+			service.publish(generation(1L, 5L));
+			service.close();
+			assertFalse(LmdbStatisticsService.discardStatisticsOfLostCommits(directory, 5L, 5L));
+			assertFalse(LmdbStatisticsService.discardStatisticsOfLostCommits(directory, 9L, 6L));
+
+			assertTrue(LmdbStatisticsService.discardStatisticsOfLostCommits(directory, lost[0], lost[1]));
+			service = openService();
+			assertEquals(FrontierStatisticsAvailability.NO_GENERATION, service.status().availability(),
+					Arrays.toString(lost));
+			service.close();
+		}
 	}
 
 	private LmdbStatisticsService openService() throws IOException {
@@ -251,12 +308,14 @@ class LmdbStatisticsSnapshotCoverageTest {
 
 	private FrontierStatisticsManifest generation(long generationId, long previousGenerationId, long epoch)
 			throws IOException {
-		FrontierStatisticsBuildConfig config = FrontierStatisticsBuildConfig.testing(
-				32L * 1024L * 1024L, 64, 32, 256, 2L * 1024L * 1024L);
 		FrontierStatisticsHeapGovernor governor = new FrontierStatisticsHeapGovernor(
 				64L * 1024L * 1024L, 8L * 1024L * 1024L, 16L * 1024L * 1024L, 8L * 1024L * 1024L);
 		return FrontierStatisticsBuilder.build(directory, generationId, previousGenerationId, emptySnapshot(epoch),
-				governor, config);
+				governor, buildConfig());
+	}
+
+	private static FrontierStatisticsBuildConfig buildConfig() {
+		return FrontierStatisticsBuildConfig.testing(32L * 1024L * 1024L, 64, 32, 256, 2L * 1024L * 1024L);
 	}
 
 	private static FrontierLeafProbe predicateProbe() {
