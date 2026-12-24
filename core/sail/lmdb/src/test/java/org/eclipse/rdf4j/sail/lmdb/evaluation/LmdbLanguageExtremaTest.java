@@ -15,8 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -73,6 +75,89 @@ class LmdbLanguageExtremaTest {
 				assertThat(result.next().getValue("lo")).isEqualTo(vf.createLiteral("Earlier", "aa"));
 			}
 			connection.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void largeLanguageDomainNeedsNoPageWinnerDecodes(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:description");
+			var subject = vf.createIRI("urn:subject");
+			var low = vf.createLiteral("Zebra", "aa");
+			var high = vf.createLiteral("Ant", "zu");
+			connection.begin();
+			connection.add(subject, predicate, high);
+			for (int i = 0; i < 65536; i++) {
+				String tag = switch (i % 4) {
+				case 0 -> "aa";
+				case 1 -> "zu";
+				default -> "fr";
+				};
+				connection.add(subject, predicate, vf.createLiteral((tag.equals("aa") ? "Zzz" : "A") + i, tag));
+			}
+			connection.add(subject, predicate, low);
+			connection.add(vf.createIRI("urn:second"), predicate, low);
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:description> ?o }";
+			String sparql = "SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi)" + body;
+			var query = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+			query.setLmdbResultCacheRequested(false);
+			query.setIncludeInferred(false);
+			var telemetry = query.explain(Explanation.Level.Telemetry).toString();
+			try (var rows = query.evaluate()) {
+				var result = rows.next();
+				assertThat(result.getValue("lo")).isEqualTo(low);
+				assertThat(result.getValue("hi")).isEqualTo(high);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(telemetry).contains("adjacencyLanguageExtremaHitsActual=1")
+					.doesNotContain("adjacencyLanguageExtremaPagesActual=");
+			try (var rows = connection.prepareTupleQuery("SELECT (MIN(STR(?o)) AS ?label)" + body).evaluate()) {
+				assertThat(rows.next().getValue("label")).isEqualTo(vf.createLiteral("A1"));
+			}
+			connection.begin();
+			connection.remove(subject, predicate, high);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.next().getValue("hi")).isEqualTo(vf.createLiteral("A9997", "zu"));
+			}
+			connection.rollback();
+			try (var rows = query.evaluate()) {
+				assertThat(rows.next().getValue("hi")).isEqualTo(high);
+			}
+			try (var reader = repository.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				var pinned = (SailTupleQuery) reader.prepareTupleQuery(sparql);
+				pinned.setLmdbResultCacheRequested(false);
+				pinned.setIncludeInferred(false);
+				try (var rows = pinned.evaluate()) {
+					assertThat(rows.next().getValue("hi")).isEqualTo(high);
+				}
+				var replacement = vf.createLiteral("New", "zu");
+				connection.begin();
+				connection.remove(subject, predicate, high);
+				connection.add(subject, predicate, replacement);
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				for (boolean fold : new boolean[] { false, true }) {
+					if (fold) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					}
+					try (var current = query.evaluate(); var previous = pinned.evaluate()) {
+						assertThat(current.next().getValue("hi")).isEqualTo(replacement);
+						assertThat(previous.next().getValue("hi")).isEqualTo(high);
+					}
+				}
+				reader.rollback();
+			}
 		} finally {
 			repository.shutDown();
 		}

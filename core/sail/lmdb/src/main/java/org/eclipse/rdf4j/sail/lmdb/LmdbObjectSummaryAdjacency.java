@@ -257,6 +257,12 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public boolean readLanguageExtrema(long[] result) {
+		var counts = languages();
+		return counts != null && counts.extrema(result);
+	}
+
+	@Override
 	public long languageCount(String tag) {
 		var counts = languages();
 		return counts == null ? -1 : counts.count(tag);

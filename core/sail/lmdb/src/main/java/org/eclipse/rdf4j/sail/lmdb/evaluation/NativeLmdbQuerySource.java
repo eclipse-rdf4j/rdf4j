@@ -1793,6 +1793,12 @@ public interface NativeLmdbQuerySource {
 			return distinct ? keyCount() : quadCount();
 		}
 
+		/** Whole-domain RDF term winners for undirected language literals only. Never valid for STR. */
+		@InternalUseOnly
+		default boolean readLanguageExtrema(long[] result) {
+			return false;
+		}
+
 		/** Exact visible quad count for a case-sensitive LANG result, or -1 without complete coverage. */
 		@InternalUseOnly
 		default long languageCount(String tag) {

@@ -360,6 +360,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return Arrays.compare(current, common, units, winner, common, length);
 	}
 
+	void collectPageWinners() {
+		if (languages != null) {
+			languages.page(languageMin, lowTag, lowSize, minimum, minUnits,
+					languageMax, highTag, highSize, maximum, maxUnits);
+		}
+	}
+
 	void write(long[] target, int offset) {
 		target[offset] = minId;
 		target[offset + 1] = maxId;

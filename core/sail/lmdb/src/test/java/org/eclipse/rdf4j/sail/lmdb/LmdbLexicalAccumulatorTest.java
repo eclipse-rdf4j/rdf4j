@@ -2302,6 +2302,70 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void languageWinnersRequireAllPagesAndSurviveWorkerRelease() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 0L, 0, i -> true);
+		var last = new LmdbLanguageHistogram.Worker(account, 4, first, i -> 0L, 0, i -> true);
+		LmdbLanguageHistogram result;
+		try (last) {
+			byte[] tag = { 'e', 'n' };
+			char[] label = "abc".toCharArray();
+			var left = first.plane(1);
+			left.add(tag, 2, 1);
+			left.page(1, tag, 2, label, 3, 1, tag, 2, label, 3);
+			tag[0] = 'f';
+			label[0] = 'a';
+			var right = last.plane(1);
+			right.add(tag, 2, 2);
+			right.page(2, tag, 2, label, 1, 3, tag, 2, label, 2);
+			// The page buffers are overwritten before combining the workers.
+			tag[0] = 'e';
+			label[0] = 'z';
+			left.add(tag, 2, 1);
+			left.page(4, tag, 2, label, 1, 4, tag, 2, label, 1);
+			Arrays.fill(label, 'a');
+			try (var partial = last.combine(1, 4, 4)) {
+				assertFalse(partial.extrema(new long[2]));
+				assertEquals(2, partial.count("en"));
+			}
+			result = last.combine(1, 4, 3);
+		}
+		try (result; var copy = result.copyForFold(account)) {
+			assertEquals(0, account.chargedBytes(MemoryKind.BUILD_COUNTERS));
+			long[] ids = new long[2];
+			assertTrue(result.extrema(ids));
+			assertArrayEquals(new long[] { 1, 3 }, ids);
+			assertTrue(copy.adjust(new byte[] { 'e', 'n' }, 2, 2));
+			assertTrue(copy.extrema(ids));
+			assertArrayEquals(new long[] { 1, 3 }, ids);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedLanguageWinnerCannotCertifyAnOlderMaximum() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 0L, 0, i -> true)) {
+			byte[] tag = { 'e', 'n' };
+			var labels = worker.plane(1);
+			char[] text = { 'a' };
+			labels.add(tag, 2, 1);
+			labels.page(1, tag, 2, text, 1, 1, tag, 2, text, 1);
+			account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+			text[0] = 'z';
+			labels.add(tag, 2, 1);
+			labels.page(2, tag, 2, text, 1, 2, tag, 2, text, 1);
+			account.clearRefusalForTest();
+			assertEquals(1, account.refusedCount());
+			try (var result = worker.combine(1, 2, 2)) {
+				assertFalse(result.extrema(new long[2]));
+				assertEquals(2, result.count("en"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void languageHistogramRequiresEveryWeightAndRefundsBothOwners() {
 		var account = new LmdbAdjacencyMemoryAccount(8192);
 		var first = new LmdbLanguageHistogram.Worker(account, 4, null);

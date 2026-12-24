@@ -29,6 +29,72 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 	private long[] counts = new long[4];
 	private int size;
 	private long total;
+	private long minimum, maximum;
+	// Only workers hold comparison data. A published histogram retains just the IDs.
+	private Winner low, high;
+	private long pages;
+
+	private record Winner(long id, byte[] tag, char[] label, Charge scratch) {
+		private int compare(byte[] otherTag, int bytes, char[] otherLabel, int units) {
+			int order = Arrays.compare(tag, 0, tag.length, otherTag, 0, bytes);
+			return order != 0 ? order : Arrays.compare(label, 0, label.length, otherLabel, 0, units);
+		}
+
+		private int compare(Winner other) {
+			return compare(other.tag, other.tag.length, other.label, other.label.length);
+		}
+	}
+
+	private Winner update(Winner previous, boolean min, long id, byte[] tag, int bytes, char[] label, int units) {
+		if (previous != null) {
+			int order = previous.compare(tag, bytes, label, units);
+			if (min ? order <= 0 : order >= 0) {
+				return previous;
+			}
+		}
+		// Both the incumbent and the replacement are live during the copy.
+		var scratch = charge.trySibling(MemoryKind.BUILD_COUNTERS, 192L + bytes + 2L * units);
+		if (scratch == null) {
+			pages = -1;
+			return previous;
+		}
+		Winner replacement;
+		try {
+			replacement = new Winner(id, Arrays.copyOf(tag, bytes), Arrays.copyOf(label, units), scratch);
+		} catch (RuntimeException | Error failure) {
+			scratch.close();
+			throw failure;
+		}
+		if (previous != null) {
+			previous.scratch.close();
+		}
+		return replacement;
+	}
+
+	void page(long minId, byte[] minTag, int minBytes, char[] minLabel, int minUnits,
+			long maxId, byte[] maxTag, int maxBytes, char[] maxLabel, int maxUnits) {
+		if (pages < 0 || total < 0) {
+			return;
+		}
+		if (minId == 0 || maxId == 0) {
+			pages = -1;
+			return;
+		}
+		pages++;
+		low = update(low, true, minId, minTag, minBytes, minLabel, minUnits);
+		if (pages > 0) {
+			high = update(high, false, maxId, maxTag, maxBytes, maxLabel, maxUnits);
+		}
+	}
+
+	boolean extrema(long[] result) {
+		if (minimum == 0 || maximum == 0 || result.length < 2) {
+			return false;
+		}
+		result[0] = minimum;
+		result[1] = maximum;
+		return true;
+	}
 
 	private LmdbLanguageHistogram(Charge charge) {
 		this.charge = charge;
@@ -162,6 +228,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			copy.counts = counts.clone();
 			copy.size = size;
 			copy.total = total;
+			// This copy is retained only after proving identical object identities.
+			copy.minimum = minimum;
+			copy.maximum = maximum;
 			return copy;
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
@@ -193,7 +262,14 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 	@Override
 	public void close() {
-		owners.close();
+		if (owners.releaseLast()) {
+			if (low != null) {
+				low.scratch.close();
+			}
+			if (high != null) {
+				high.scratch.close();
+			}
+		}
 	}
 
 	static final class Worker implements AutoCloseable {
@@ -203,6 +279,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final LmdbCharacterSummary[] characters;
 		private final Worker next;
 		private final IntToLongFunction trigramKeys;
+		private final IntPredicate collectWinners;
 		private final int coverage;
 		private final Alphabet alphabet;
 
@@ -216,6 +293,12 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
 				int coverage) {
+			this(account, length, next, trigramKeys, coverage, slot -> false);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
+				int coverage, IntPredicate collectWinners) {
+			this.collectWinners = collectWinners;
 			this.coverage = coverage;
 			this.account = account;
 			this.next = next;
@@ -243,6 +326,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			}
 			if (slots[slot] == null) {
 				slots[slot] = create(account, MemoryKind.BUILD_COUNTERS);
+				if (slots[slot] != null && !collectWinners.test(slot)) {
+					slots[slot].pages = -1;
+				}
 			}
 			return slots[slot];
 		}
@@ -306,6 +392,12 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		}
 
 		LmdbLanguageHistogram combine(int slot, long quads) {
+			return combine(slot, quads, 0);
+		}
+
+		LmdbLanguageHistogram combine(int slot, long quads, long expectedPages) {
+			long pages = 0;
+			Winner low = null, high = null;
 			var result = create(account, MemoryKind.JAVA_METADATA);
 			if (result == null) {
 				return null;
@@ -320,6 +412,17 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 					if (part.total < 0) {
 						return null;
 					}
+					if (part.pages <= 0) {
+						expectedPages = 0;
+					} else {
+						pages += part.pages;
+						if (low == null || low.compare(part.low) > 0) {
+							low = part.low;
+						}
+						if (high == null || high.compare(part.high) < 0) {
+							high = part.high;
+						}
+					}
 					for (int i = 0; i < part.keys.length; i++) {
 						var key = part.keys[i];
 						if (key != null) {
@@ -329,6 +432,10 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				}
 				// A refused worker or skipped page can never justify a negative answer.
 				retain = result.total == quads && quads > 0;
+				if (retain && expectedPages > 0 && pages == expectedPages) {
+					result.minimum = low.id;
+					result.maximum = high.id;
+				}
 				return retain ? result : null;
 			} finally {
 				if (!retain) {

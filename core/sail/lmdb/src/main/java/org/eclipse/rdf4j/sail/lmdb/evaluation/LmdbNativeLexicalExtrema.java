@@ -126,6 +126,11 @@ record LmdbNativeLexicalExtrema(LmdbNativeValueRunExtrema domain, RowState row, 
 				// Without this proof only IRI order is safe for STR, never numeric or temporal order.
 				if (!view.readLexicalBounds(WHOLE_DOMAIN, ids)) {
 					if (rootSlot < 0) {
+						if (view.readLanguageExtrema(ids)) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+									"adjacencyLanguageExtremaHitsActual", 1L);
+							return ids;
+						}
 						long[] languages = languageWinners(view);
 						if (languages != null) {
 							return languages;
