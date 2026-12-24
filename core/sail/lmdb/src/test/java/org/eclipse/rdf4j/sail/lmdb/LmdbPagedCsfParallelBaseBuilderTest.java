@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -44,6 +45,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
@@ -117,6 +120,52 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(order).containsExactlyElementsOf(expected);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void parallelFanoutReservesPrivateWorkerCounters() throws IOException {
+		String property = LmdbPagedCsfBaseBuilder.EDGE_FANOUT_PROPERTY;
+		String previous = System.getProperty(property);
+		try {
+			assertThat(fragmentScratch(1, true)).isEqualTo(fragmentScratch(1, false));
+			long extra = fragmentScratch(4, true) - fragmentScratch(4, false);
+			// Worker zero can use the final output. Three others need private
+			// contributions for one predicate on every plane, plus array headers.
+			assertThat(extra).isGreaterThanOrEqualTo(3L * (16 + Long.BYTES * LmdbAdjacencyPlane.PLANE_COUNT));
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	private static long fragmentScratch(int workers, boolean fanout) throws IOException {
+		System.setProperty(LmdbPagedCsfBaseBuilder.EDGE_FANOUT_PROPERTY, Boolean.toString(fanout));
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		var metrics = mock(LmdbAdjacencyMetrics.class);
+		var initial = new AtomicLong();
+		doAnswer(call -> {
+			initial.compareAndSet(0, call.getArgument(0));
+			return null;
+		}).when(metrics).recordBuildScratchHighWater(anyLong());
+		try (var family = new FragmentedFamily();
+				var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account, 1L << 20,
+						1L << 16, workers, metrics)) {
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				var estimate = index.planeStatistics().estimatedEdgeFanout(PREDICATE, plane, 5);
+				if (fanout) {
+					assertThat(estimate).hasValue(11D / 5);
+				} else {
+					assertThat(estimate).isEmpty();
+				}
+			}
+			assertThat(initial.get()).isPositive();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		return initial.get();
 	}
 
 	@Test

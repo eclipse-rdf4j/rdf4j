@@ -168,15 +168,21 @@ final class LmdbPagedCsfBaseBuilder {
 				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
 						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
 		boolean trackFanout = Boolean.parseBoolean(System.getProperty(EDGE_FANOUT_PROPERTY, "true"));
+		long extraWorkerBytes = 0;
 		if (trackFanout) {
-			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(partitionCountLong, Long.BYTES));
+			long columnBytes = arrayBytes(partitionCountLong, Long.BYTES);
+			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, columnBytes);
+			// Worker zero uses the final column. Allow one outer reference and its header
+			// per extra column so even a two-worker build reserves the entire directory.
+			extraWorkerBytes = Math.addExact(columnBytes, arrayBytes(1, REFERENCE_BYTES));
 		}
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
 		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
-				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes);
+				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes,
+				extraWorkerBytes);
 		scanPlan = coalesceRanges(scanPlan, workspace.workerCount);
 		workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
-				scanPlan, workspace.workerCount, fixedOutputBytes);
+				scanPlan, workspace.workerCount, fixedOutputBytes, extraWorkerBytes);
 		int effectiveBuildThreads = workspace.workerCount;
 		if (metrics != null) {
 			metrics.beginParallelBuild(requestedBuildThreads, effectiveBuildThreads, scanPlan.ranges.length);
@@ -341,6 +347,9 @@ final class LmdbPagedCsfBaseBuilder {
 		ScanRange[] ranges = scanPlan.ranges;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
+		// A worker can claim multiple ranges in any plane. Its column lives for the
+		// whole pass, independent of range order and the number of fragments.
+		long[][] privateSquares = squares != null && workerCount > 1 ? new long[workerCount - 1][squares.length] : null;
 		try {
 			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges, lexical,
 					(range, scanner, cancelled, worker) -> {
@@ -351,8 +360,10 @@ final class LmdbPagedCsfBaseBuilder {
 								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
 										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
 										streamingRange(ranges, range, predicateOrdinals))) {
+							long[] column = worker == 0 || privateSquares == null ? squares
+									: privateSquares[worker - 1];
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled, squares, integers);
+									range.sourceRange, predicateOrdinals, builder, cancelled, column, integers);
 							fragments[range.ordinal] = builder.finishIndex();
 							ScanTotals totals = rangeTotals[range.ordinal];
 							lexical.completed(range.ordinal, range.plane, fragments[range.ordinal], worker,
@@ -360,6 +371,20 @@ final class LmdbPagedCsfBaseBuilder {
 									totals.firstPredicate, totals.lastPredicate);
 						}
 					});
+			// All writers have joined. Only complete interior rows have contributed so
+			// far. ScanTotals.merge still joins boundary degrees before squaring them.
+			if (privateSquares != null) {
+				for (long[] column : privateSquares) {
+					for (int i = 0; i < column.length; i++) {
+						if ((i & 0xffff) == 0 && Thread.currentThread().isInterrupted()) {
+							throw new CancellationException("parallel paged CSF build cancelled");
+						}
+						if (column[i] != 0) {
+							squares[i] = LmdbAdjacencyPlaneStatistics.combine(squares[i], column[i]);
+						}
+					}
+				}
+			}
 			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals, squares), execution);
 		} catch (IOException | RuntimeException | Error failure) {
 			closeFragments(fragments);
@@ -711,8 +736,13 @@ final class LmdbPagedCsfBaseBuilder {
 				source, left.estimatedPairs + right.estimatedPairs);
 	}
 
+	private static long fittingWorkers(long available, long firstWorkerBytes, long extraWorkerBytes) {
+		return available < firstWorkerBytes ? 0
+				: 1 + (available - firstWorkerBytes) / (firstWorkerBytes + extraWorkerBytes);
+	}
+
 	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account, int predicateCount,
-			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes) {
+			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes, long extraWorkerBytes) {
 		long rootFloor = Math.multiplyExact(1L + scanPlan.ranges.length,
 				ImmutablePagedQuadCsfIndex.modeledStreamingRootFloorBytes(predicateCount));
 		long available = Math.max(0, account.availableBytes() - Math.addExact(fixedOutputBytes, rootFloor));
@@ -730,14 +760,15 @@ final class LmdbPagedCsfBaseBuilder {
 		long workerScratch = MODELED_WORKER_SCRATCH_BYTES + minimumStage
 				+ ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, activePredicates);
 		long temporaryAllowance = available / 10;
-		long budgetWorkers = Math.max(0, temporaryAllowance - sharedScratch) / workerScratch;
-		long hardLimitWorkers = Math.max(0, available - sharedScratch) / (workerScratch + minimumSeal);
+		long budgetWorkers = fittingWorkers(temporaryAllowance - sharedScratch, workerScratch, extraWorkerBytes);
+		long hardLimitWorkers = fittingWorkers(available - sharedScratch, workerScratch + minimumSeal,
+				extraWorkerBytes);
 		workerCount = (int) Math.min(workerCount, Math.min(Math.max(1, budgetWorkers), hardLimitWorkers));
 		if (workerCount == 0) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
-		long scratchBytes = sharedScratch + workerCount * workerScratch;
+		long scratchBytes = sharedScratch + workerCount * workerScratch + (workerCount - 1L) * extraWorkerBytes;
 		return new StreamingWorkspace(workerCount, sharedScratch, scratchBytes,
 				Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
@@ -1029,7 +1060,7 @@ final class LmdbPagedCsfBaseBuilder {
 		private final long[] pairs = new long[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
 
 		// Defer the last row and any leading continuation to the ordered merge. Interior rows are
-		// complete, so each worker can accumulate locally and publish once per predicate.
+		// complete, so each worker can accumulate them in its private column.
 		private long continuation;
 		private int lastPartition = -1;
 		private long lastDegree;
@@ -1053,9 +1084,7 @@ final class LmdbPagedCsfBaseBuilder {
 
 		void flush(long[] squares) {
 			if (subtotal != 0) {
-				synchronized (squares) {
-					squares[lastPartition] = LmdbAdjacencyPlaneStatistics.combine(squares[lastPartition], subtotal);
-				}
+				squares[lastPartition] = LmdbAdjacencyPlaneStatistics.combine(squares[lastPartition], subtotal);
 				subtotal = 0;
 			}
 		}
