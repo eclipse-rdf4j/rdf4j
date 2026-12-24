@@ -1417,6 +1417,8 @@ final class LmdbNativeLexicalCandidates {
 				throws IOException {
 			long[] block = borrowed == null ? new long[DOMAIN_BLOCK] : borrowed.values();
 			int kept = 0;
+			int copied = 0;
+			int skipped = 0;
 			int next = 0;
 			for (int from = 0; from < length && next < subjects.length;) {
 				row.cursorCancellation().checkpointNow();
@@ -1427,9 +1429,12 @@ final class LmdbNativeLexicalCandidates {
 					throw new IOException("Invalid domain block length " + n + " for " + batch);
 				}
 				from += n;
+				copied += n;
 				if (borrowed == null && n == DOMAIN_BLOCK && length - from > DOMAIN_BLOCK
 						&& (block[n - 1] ^ Long.MIN_VALUE) < subjects[next]) {
-					from = skipEmptyBlocks(source, run, from, length, subjects[next]);
+					int resume = skipEmptyBlocks(source, run, from, length, subjects[next]);
+					skipped += resume - from;
+					from = resume;
 					continue;
 				}
 				n += offset;
@@ -1448,6 +1453,7 @@ final class LmdbNativeLexicalCandidates {
 					}
 					while (low < n && (block[low] ^ Long.MIN_VALUE) == key) {
 						if (kept == reduced.length) {
+							recordDomainWork(copied, skipped, borrowed);
 							return -1;
 						}
 						reduced[kept++] = block[low++];
@@ -1460,6 +1466,7 @@ final class LmdbNativeLexicalCandidates {
 					} while (next < subjects.length && subjects[next] == key);
 				}
 			}
+			recordDomainWork(copied, skipped, borrowed);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativeIrLexicalDomainBufferRowsActual",
 					DOMAIN_BLOCK);
 			if (borrowed != null) {
@@ -1467,6 +1474,12 @@ final class LmdbNativeLexicalCandidates {
 						length);
 			}
 			return kept;
+		}
+
+		private void recordDomainWork(int copied, int skipped, NativeAdjacency.NeighborSlice borrowed) {
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "nativeIrLexicalDomainCopiedRowsActual",
+					borrowed == null ? copied : 0);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "nativeIrLexicalDomainSkippedRowsActual", skipped);
 		}
 
 		// Gallop over full blocks after a miss. A fence equal to the target can contain

@@ -981,6 +981,9 @@ class LmdbNativeValueRunAggregateTest {
 				String prefix = i % 2560 == 0 ? "HeLMeT "
 						: i % 32 == 1 ? "helmer elmet "
 								: i % 2 == 0 ? "hel elm lme met " : "other ";
+				if (i == 262143) {
+					prefix = "quartz ";
+				}
 				var value = vf.createLiteral(prefix + i, "en");
 				// Put two other types on every candidate, including non-companies. The label
 				// posting stays the same and membership must still reject the same subjects.
@@ -1006,6 +1009,17 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String select = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+			// The only matching subject is the last of 87,382 company rows. The first block
+			// establishes the gap, nine whole blocks can be skipped, and the tail is copied.
+			var sparse = (SailTupleQuery) connection.prepareTupleQuery(select.replace("helmet", "quartz"));
+			sparse.setForcedLmdbExecutionStrategy(multipleTypes ? "irKernel" : "irKernelInterpreted");
+			assertThat(sparse.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b")
+					.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*1\\b")
+					.containsPattern("\"outputRowsActual\"\\s*:\\s*1\\b")
+					.doesNotContain("nativeIrLexicalDomainBorrowedRowsActual")
+					.containsPattern("\"nativeIrLexicalDomainSkippedRowsActual\"\\s*:\\s*73728\\b")
+					.containsPattern("\"nativeIrLexicalDomainCopiedRowsActual\"\\s*:\\s*13654\\b");
 			var automatic = connection.prepareTupleQuery(select);
 			List<BindingSet> complete;
 			try (var rows = automatic.evaluate()) {
@@ -1112,6 +1126,22 @@ class LmdbNativeValueRunAggregateTest {
 						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
 						.containsPattern("\"nativeIrLexicalDomainBufferRowsActual\"\\s*:\\s*8192\\b")
 						.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*3347\\b");
+			}
+			AdjacencyEngagementTestAccess.awaitAdaptiveAcceleration(store);
+			// After promotion, both backends borrow the domain without a copy or storage seek.
+			for (var strategy : List.of("irKernel", "irKernelInterpreted")) {
+				var late = (SailTupleQuery) connection.prepareTupleQuery(select.replace("helmet", "quartz"));
+				late.setForcedLmdbExecutionStrategy(strategy);
+				try (var rows = late.evaluate()) {
+					assertThat(rows.stream().toList()).singleElement().satisfies(binding -> {
+						assertThat(binding.getValue("item")).isEqualTo(vf.createIRI("urn:i262143"));
+						assertThat(binding.getValue("label")).isEqualTo(vf.createLiteral("quartz 262143", "en"));
+					});
+				}
+				assertThat(late.explain(Explanation.Level.Telemetry).toJson()).as(strategy)
+						.containsPattern("\"nativeIrLexicalDomainBorrowedRowsActual\"\\s*:\\s*87382\\b")
+						.containsPattern("\"nativeIrLexicalDomainSkippedRowsActual\"\\s*:\\s*0\\b")
+						.containsPattern("\"nativeIrLexicalDomainCopiedRowsActual\"\\s*:\\s*0\\b");
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			try (var pinned = repository.getConnection()) {
