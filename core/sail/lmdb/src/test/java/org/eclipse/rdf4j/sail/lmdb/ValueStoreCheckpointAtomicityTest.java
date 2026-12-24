@@ -835,7 +835,8 @@ class ValueStoreCheckpointAtomicityTest {
 	@Test
 	@Timeout(60)
 	void clearReinitializesRefCountIntegrityBeforeSubsequentGc() throws Exception {
-		LmdbStoreConfig config = valueStoreConfig(16L * 1024 * 1024);
+		// The collection has to reach the dictionary records in this store, not only its forward mappings.
+		LmdbStoreConfig config = valueStoreConfig(16L * 1024 * 1024).setAsyncValueCleanup(false);
 		File valuesDir = dataDir.resolve("clear-reinitialize").toFile();
 		SimpleValueFactory factory = SimpleValueFactory.getInstance();
 		IRI datatype = factory.createIRI("urn:rdf4j:r6:clear:datatype");
@@ -843,6 +844,7 @@ class ValueStoreCheckpointAtomicityTest {
 		Literal second = factory.createLiteral("second-" + VALUE_SUFFIX, datatype);
 		long datatypeId;
 		long firstId;
+		long secondId;
 		ValueStore store = new ValueStore(valuesDir, config);
 		try {
 			store.clear();
@@ -850,7 +852,7 @@ class ValueStoreCheckpointAtomicityTest {
 			store.startTransaction(true);
 			datatypeId = store.storeValue(ownedDatatype);
 			firstId = store.storeValue(store.createLiteral(first.getLabel(), ownedDatatype));
-			store.storeValue(store.createLiteral(second.getLabel(), ownedDatatype));
+			secondId = store.storeValue(store.createLiteral(second.getLabel(), ownedDatatype));
 			store.commit();
 			assertEquals(datatypeId, store.getId(datatype, false),
 					"clear must reinitialize the shared datatype data -> ID forward mapping");
@@ -858,6 +860,8 @@ class ValueStoreCheckpointAtomicityTest {
 			collectValueAndDependencies(store, firstId);
 			store.commit();
 			evictValues(store);
+			assertNull(store.getValue(firstId), "clear must leave a store that really collects a value");
+			assertEquals(second, store.getValue(secondId), "the other literal must survive the collection");
 			assertEquals(datatype, store.getValue(datatypeId),
 					"clear must leave the reinitialized shared datatype live");
 		} finally {
@@ -870,6 +874,8 @@ class ValueStoreCheckpointAtomicityTest {
 					"the clear-created datatype data -> ID forward mapping must survive reopen");
 			assertEquals(datatype, reopened.getValue(datatypeId),
 					"the clear-created datatype must survive reopen and GC");
+			assertNull(reopened.getValue(firstId), "the collected literal must stay absent after reopen");
+			assertEquals(second, reopened.getValue(secondId), "the other literal must survive reopen and GC");
 		} finally {
 			reopened.close();
 		}

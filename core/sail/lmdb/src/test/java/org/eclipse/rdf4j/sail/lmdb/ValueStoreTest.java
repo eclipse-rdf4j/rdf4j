@@ -982,7 +982,7 @@ public class ValueStoreTest {
 		final Random random = new Random(1337);
 		final LmdbValue[] values = new LmdbValue[1000];
 		ValueStore disabledGcValueStore = new ValueStore(new File(dataDir, "values"),
-				new LmdbStoreConfig().setValueEvictionInterval(-1));
+				new LmdbStoreConfig().setValueEvictionInterval(-1).setAsyncValueCleanup(false));
 		try {
 			disabledGcValueStore.startTransaction(true);
 			for (int i = 0; i < values.length; i++) {
@@ -996,6 +996,7 @@ public class ValueStoreTest {
 			for (int i = 0; i < 30; i++) {
 				ids.add(values[i].getInternalID());
 			}
+			Set<Long> collectedIds = Set.copyOf(ids);
 			disabledGcValueStore.gcIds(ids, new HashSet<>());
 			disabledGcValueStore.commit();
 			final ValueStoreRevision revAfter = disabledGcValueStore.getRevision();
@@ -1013,7 +1014,7 @@ public class ValueStoreTest {
 				ids.remove(value.getInternalID());
 			}
 			disabledGcValueStore.commit();
-			assertNotEquals("IDs should NOT have been reused since GC is disabled", Collections.emptySet(), ids);
+			assertEquals("No ID may have been reused since GC is disabled", collectedIds, ids);
 		} finally {
 			disabledGcValueStore.close();
 			valueStore = createValueStore();

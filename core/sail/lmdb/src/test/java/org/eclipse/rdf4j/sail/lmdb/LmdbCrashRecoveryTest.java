@@ -150,8 +150,8 @@ class LmdbCrashRecoveryTest {
 			String[] parts = result.substring("CURRENT_COHORT:".length()).split(":");
 			assertTrue(current.waitFor(10, TimeUnit.SECONDS));
 			assertEquals(0, current.exitValue());
-			assertTrue(Long.parseLong(parts[0]) >= 5000L,
-					"a current-process cohort cannot physically drain a pre-open historical revision prefix");
+			assertEquals(pinned ? 5001L : 5000L, Long.parseLong(parts[0]),
+					"the writer must drain its own cohort unless it is pinned, and no historical revision");
 			assertTrue(Long.parseLong(parts[1]) <= 1000L,
 					"one normal writer cannot scan the complete historical unused backlog: " + parts[1]);
 			assertEquals("true", parts[2], "a current-process pinned value must remain resolvable");
@@ -1249,7 +1249,9 @@ class LmdbCrashRecoveryTest {
 
 	public static final class UnusedCohortChildMain {
 		public static void main(String[] args) throws Exception {
+			// Only this mode reclaims in the writer. With asynchronous cleanup the forced eviction does nothing.
 			LmdbStoreConfig config = new LmdbStoreConfig().setForceSync(true)
+					.setAsyncValueCleanup(false)
 					.setValueDBSize(64L * 1024 * 1024)
 					.setValueEvictionInterval(60_000L);
 			ValueStore values = new ValueStore(Path.of(args[0]).toFile(), config);
@@ -1282,7 +1284,7 @@ class LmdbCrashRecoveryTest {
 				reads = counter.total();
 			}
 			long remaining = values.getLmdbStats().get("unused_ids").entries();
-			boolean retained = pinned == null || pinned.stringValue().equals("current-process-unused-owner");
+			boolean retained = pinned == null || "current-process-unused-owner".equals(pinned.stringValue());
 			values.close();
 			System.out.println("CRASHLAB:CURRENT_COHORT:" + remaining + ":" + reads + ":" + retained);
 			System.out.flush();
