@@ -31,6 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -547,7 +548,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 					secondResult.get(10, TimeUnit.SECONDS);
 				} catch (ExecutionException failure) {
 					assertTrue(failure.getCause() instanceof SailException);
-				} catch (java.util.concurrent.TimeoutException timeout) {
+				} catch (TimeoutException timeout) {
 					ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(second.threadId(), 50);
 					throw new AssertionError("An interrupted Frontier waiter did not leave coordination:\n" + info,
 							timeout);
@@ -590,6 +591,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			for (TxnManager.Txn filler : manager.createReadTxnPinnedFamily(TxnManager.POOL_SIZE - 1, () -> 0L)) {
 				fillers.add(filler);
 			}
+			assertEquals(0, manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0));
 			CountDownLatch rebuildBlocked = new CountDownLatch(1);
 			CompletableFuture<FrontierStatisticsStatus> rebuilt = new CompletableFuture<>();
 			Thread worker = Thread.ofPlatform().unstarted(() -> {
@@ -616,20 +618,22 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 					closed.completeExceptionally(failure);
 				}
 			});
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-			while (!closed.isDone() && System.nanoTime() < deadline) {
-				ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(closer.threadId(), 50);
-				if (info != null && info.getLockOwnerId() == worker.threadId()) {
-					throw new AssertionError("Store close waits for a rebuild waiting for reader capacity:\n" + info);
-				}
-				Thread.onSpinWait();
-			}
-			closed.get(10, TimeUnit.SECONDS);
+			// The close may wait for the woken rebuild to leave its lock. No reader is released before the close ends
+			// and the admission itself gives up only after 30 seconds, so only the close can wake the rebuild here.
 			try {
-				rebuilt.get(10, TimeUnit.SECONDS);
-			} catch (ExecutionException failure) {
-				assertTrue(failure.getCause() instanceof SailException);
+				closed.get(20, TimeUnit.SECONDS);
+			} catch (TimeoutException timeout) {
+				ThreadInfo[] threads = ManagementFactory.getThreadMXBean()
+						.getThreadInfo(new long[] { closer.threadId(), worker.threadId() }, 50);
+				throw new AssertionError("Store close waits for a rebuild waiting for reader capacity:\n"
+						+ Arrays.toString(threads), timeout);
 			}
+			ExecutionException failure = assertThrows(ExecutionException.class,
+					() -> rebuilt.get(10, TimeUnit.SECONDS));
+			assertTrue(failure.getCause() instanceof SailException, () -> String.valueOf(failure.getCause()));
+			Throwable admission = failure.getCause().getCause();
+			assertTrue(admission instanceof IOException && admission.getCause() instanceof InterruptedException,
+					() -> "The close must interrupt the wait for reader capacity: " + admission);
 		} finally {
 			for (TxnManager.Txn filler : fillers) {
 				filler.close();
