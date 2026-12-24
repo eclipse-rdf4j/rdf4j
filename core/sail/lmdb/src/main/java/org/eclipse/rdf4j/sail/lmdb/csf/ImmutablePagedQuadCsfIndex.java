@@ -2737,6 +2737,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final PageSink sink;
 		private final BuildPlan materializationPlan;
 		private final LiteralDatatypeLookup literalDatatypeLookup;
+		private PageEncoding encoding;
 		private PartitionAccumulator currentAccumulator;
 		private boolean rowOpen;
 		private int currentPartition;
@@ -2908,6 +2909,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					: ((MaterializingSink) sink).finish(partitions);
 			if (sink instanceof StreamingSink) {
 				Arrays.fill(partitions, null);
+				// The reusable views still point at the last partition's pending arrays.
+				encoding = null;
 			}
 			outputTransferred = true;
 			return index;
@@ -2933,7 +2936,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private PartitionAccumulator partition(int index) {
 			PartitionAccumulator accumulator = partitions[index];
 			if (accumulator == null) {
-				accumulator = new PartitionAccumulator(index, sink, literalDatatypeLookup);
+				if (encoding == null) {
+					encoding = new PageEncoding(literalDatatypeLookup);
+				}
+				accumulator = new PartitionAccumulator(index, sink, encoding);
 				partitions[index] = accumulator;
 			}
 			return accumulator;
@@ -8105,15 +8111,39 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return reservation;
 	}
 
-	private static final class PartitionAccumulator {
-		private final int partition;
-		private final PageSink sink;
+	// A builder encodes one page at a time. Each sink consumes its layout synchronously,
+	// including the last successful trial when a page needs splitting.
+	private static final class PageEncoding {
 		private final CompactCsfPageEncoder encoder;
 		private CompactCsfPageEncoder.Layout layout = new CompactCsfPageEncoder.Layout();
 		private CompactCsfPageEncoder.Layout trial;
-		private final CsfPageData pending = new CsfPageData();
 		private final CsfPageData.View pageView = new CsfPageData.View();
 		private final CsfPageData.View candidateView = new CsfPageData.View();
+
+		private PageEncoding(LiteralDatatypeLookup literalDatatypeLookup) {
+			encoder = new CompactCsfPageEncoder(literalDatatypeLookup);
+		}
+
+		// A failed probe must leave the largest fitting prefix ready for emission.
+		private boolean measureCandidate(boolean continuation) {
+			if (trial == null) {
+				trial = new CompactCsfPageEncoder.Layout();
+			}
+			if (!encoder.tryMeasure(candidateView, continuation, 0, trial)) {
+				return false;
+			}
+			CompactCsfPageEncoder.Layout previous = layout;
+			layout = trial;
+			trial = previous;
+			return true;
+		}
+	}
+
+	private static final class PartitionAccumulator {
+		private final int partition;
+		private final PageSink sink;
+		private final PageEncoding encoding;
+		private final CsfPageData pending = new CsfPageData();
 		private int targetRows = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
 		private long pendingFirstRowOrdinal;
 		private long acceptedRows;
@@ -8122,10 +8152,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private boolean hasRow;
 		private boolean extentOpen;
 
-		private PartitionAccumulator(int partition, PageSink sink, LiteralDatatypeLookup literalDatatypeLookup) {
+		private PartitionAccumulator(int partition, PageSink sink, PageEncoding encoding) {
 			this.partition = partition;
 			this.sink = sink;
-			this.encoder = new CompactCsfPageEncoder(literalDatatypeLookup);
+			this.encoding = encoding;
 		}
 
 		void validateNextRow(long row) {
@@ -8218,9 +8248,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private void emitRows(CsfPageData data, int fromRow, int toRow, long firstOrdinal) {
 			while (fromRow < toRow) {
-				pageView.rows(data, fromRow, toRow);
-				if (encoder.tryMeasure(pageView, false, 0, layout)) {
-					sink.emitMeasured(partition, encoder, pageView, layout, firstOrdinal, toRow - fromRow);
+				encoding.pageView.rows(data, fromRow, toRow);
+				if (encoding.encoder.tryMeasure(encoding.pageView, false, 0, encoding.layout)) {
+					sink.emitMeasured(partition, encoding.encoder, encoding.pageView, encoding.layout, firstOrdinal,
+							toRow - fromRow);
 					return;
 				}
 				if (toRow - fromRow == 1) {
@@ -8232,8 +8263,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (prefixRows <= 0 || prefixRows >= toRow - fromRow) {
 					throw new IllegalStateException("unable to split an oversized CSF page by row");
 				}
-				pageView.rows(data, fromRow, fromRow + prefixRows);
-				sink.emitMeasured(partition, encoder, pageView, layout, firstOrdinal, prefixRows);
+				encoding.pageView.rows(data, fromRow, fromRow + prefixRows);
+				sink.emitMeasured(partition, encoding.encoder, encoding.pageView, encoding.layout, firstOrdinal,
+						prefixRows);
 				fromRow += prefixRows;
 				firstOrdinal += prefixRows;
 			}
@@ -8243,9 +8275,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (rowIndex < 0 || rowIndex >= data.rowCount) {
 				throw new IllegalArgumentException("extent row is out of range");
 			}
-			pageView.rows(data, rowIndex, rowIndex + 1);
-			if (encoder.tryMeasure(pageView, extentOpen, 0, layout)) {
-				emitExtentPage(pageView, rowOrdinal);
+			encoding.pageView.rows(data, rowIndex, rowIndex + 1);
+			if (encoding.encoder.tryMeasure(encoding.pageView, extentOpen, 0, encoding.layout)) {
+				emitExtentPage(encoding.pageView, rowOrdinal);
 				return;
 			}
 			int rowFibers = data.rowFiberCounts[rowIndex];
@@ -8259,9 +8291,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						continue;
 					}
 					int fiberBase = data.rowFiberStarts[rowIndex];
-					pageView.rowFibers(data, rowIndex, fromFiber, toFiber, 0,
+					encoding.pageView.rowFibers(data, rowIndex, fromFiber, toFiber, 0,
 							data.fiberContextCounts[fiberBase + toFiber - 1]);
-					emitExtentPage(pageView, rowOrdinal);
+					emitExtentPage(encoding.pageView, rowOrdinal);
 					fromFiber = toFiber;
 				}
 				return;
@@ -8279,8 +8311,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				int best = -1;
 				while (low <= high) {
 					int mid = (low + high) >>> 1;
-					candidateView.rowFibers(data, rowIndex, rowFiber, rowFiber + 1, from, mid);
-					if (measureCandidate(extentOpen)) {
+					encoding.candidateView.rowFibers(data, rowIndex, rowFiber, rowFiber + 1, from, mid);
+					if (encoding.measureCandidate(extentOpen)) {
 						best = mid;
 						low = mid + 1;
 					} else {
@@ -8290,8 +8322,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (best <= from) {
 					throw new IllegalStateException("one context coordinate cannot fit in a 64-KiB CSF page");
 				}
-				pageView.rowFibers(data, rowIndex, rowFiber, rowFiber + 1, from, best);
-				emitExtentPage(pageView, rowOrdinal);
+				encoding.pageView.rowFibers(data, rowIndex, rowFiber, rowFiber + 1, from, best);
+				emitExtentPage(encoding.pageView, rowOrdinal);
 				from = best;
 			}
 		}
@@ -8302,8 +8334,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int best = 0;
 			while (low <= high) {
 				int mid = (low + high) >>> 1;
-				candidateView.rows(data, fromRow, fromRow + mid);
-				if (measureCandidate(false)) {
+				encoding.candidateView.rows(data, fromRow, fromRow + mid);
+				if (encoding.measureCandidate(false)) {
 					best = mid;
 					low = mid + 1;
 				} else {
@@ -8321,9 +8353,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			while (low <= high) {
 				int mid = (low + high) >>> 1;
 				int fiberBase = data.rowFiberStarts[rowIndex];
-				candidateView.rowFibers(data, rowIndex, fromFiber, mid, 0,
+				encoding.candidateView.rowFibers(data, rowIndex, fromFiber, mid, 0,
 						data.fiberContextCounts[fiberBase + mid - 1]);
-				if (measureCandidate(extentOpen)) {
+				if (encoding.measureCandidate(extentOpen)) {
 					best = mid;
 					low = mid + 1;
 				} else {
@@ -8334,22 +8366,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void emitExtentPage(CsfPageData.View data, long rowOrdinal) {
-			sink.emitMeasured(partition, encoder, data, layout, rowOrdinal, extentOpen ? 0 : 1);
+			sink.emitMeasured(partition, encoding.encoder, data, encoding.layout, rowOrdinal, extentOpen ? 0 : 1);
 			extentOpen = true;
-		}
-
-		// A failed probe must leave the largest fitting prefix ready for emission.
-		private boolean measureCandidate(boolean continuation) {
-			if (trial == null) {
-				trial = new CompactCsfPageEncoder.Layout();
-			}
-			if (!encoder.tryMeasure(candidateView, continuation, 0, trial)) {
-				return false;
-			}
-			CompactCsfPageEncoder.Layout previous = layout;
-			layout = trial;
-			trial = previous;
-			return true;
 		}
 	}
 }

@@ -13,17 +13,50 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
+import com.sun.management.ThreadMXBean;
+
 class ImmutablePagedQuadCsfStreamingTest {
 	private static final int STAGING_BYTES = 64 << 10;
 	private static final int PAIRS = 40_000;
 	private static final long ROW = 2;
+
+	@Test
+	void interleavedPredicatesShareEncodingScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		int predicates = 1024;
+		for (int pass = 0; pass < 2; pass++) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				feedInterleavedRows(builder, predicates, 2);
+				long bytes = bean.getCurrentThreadAllocatedBytes() - before;
+				if (pass == 1) {
+					// Pending rows need 1,352 payload bytes per input. Another 2 KiB vector block
+					// per predicate would exceed this even before headers, views and layout.
+					assertThat(bytes / predicates).as("bytes per open predicate before encoding").isLessThan(3072);
+				}
+				try (var index = builder.finishIndex()) {
+					assertInterleavedRows(index, predicates, 2);
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
 
 	@Test
 	void seeksLateHubPairsWithoutOpeningIntermediatePages() {
