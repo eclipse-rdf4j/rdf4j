@@ -1,6 +1,7 @@
 # RDF4J extension
 
-See [search under memory pressure](native-df269441.md) for the latest results,
+See [lexical search and reader reuse](native-a3fa0917.md) for the latest results,
+[search under memory pressure](native-df269441.md),
 [repeated catalogue searches](native-326c890b.md)
 and [native postings and identifiers](native-c786ac98.md) for all 141 queries,
 including first-use and repeat times. See the [16 GiB heap results](coverage-ce537c67.md) and the
