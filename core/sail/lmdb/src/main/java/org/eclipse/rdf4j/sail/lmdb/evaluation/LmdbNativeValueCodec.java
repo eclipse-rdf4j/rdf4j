@@ -926,10 +926,9 @@ final class LmdbNativeValueCodec {
 				|| owned.kind(id) != NativeIdKind.STORE) {
 			return Decision.DECLINE;
 		}
-		if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING && valueStore.inlinesLiterals()
-				&& recipe.packed() != null) {
+		if (ValueIds.getIdType(id) == ValueIds.T_SHORTSTRING && valueStore.inlinesLiterals()) {
 			NativeCancellationToken.checkpoint();
-			return switch (recipe.packed().evaluate(ValueIds.getValue(id))) {
+			return switch (recipe.matchPacked(ValueIds.getValue(id))) {
 			case 1 -> Decision.TRUE;
 			case 0 -> Decision.FALSE;
 			default -> Decision.DECLINE;

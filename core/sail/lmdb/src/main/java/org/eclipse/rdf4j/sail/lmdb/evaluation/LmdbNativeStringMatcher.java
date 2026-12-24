@@ -98,11 +98,23 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode, NativePackedLexical packed) {
 		Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
-			this(needle, utf8Length, kind, mode, mode == CaseMode.NONE ? NativePackedLexical.compile(switch (kind) {
+			this(needle, utf8Length, kind, mode, NativePackedLexical.compile(switch (kind) {
 			case STARTS_WITH -> NativeLexicalOps.Kind.STARTS;
 			case ENDS_WITH -> NativeLexicalOps.Kind.ENDS;
 			case CONTAINS -> NativeLexicalOps.Kind.CONTAINS;
-			}, needle) : null);
+			}, needle));
+		}
+
+		int matchPacked(long payload) {
+			if (mode != CaseMode.NONE) {
+				// Only transform the label bytes. The constant and the low length byte stay unchanged.
+				long bytes = payload >>> 8;
+				if ((bytes & HIGH_BITS) != 0 || !supportsDefaultLocale()) {
+					return -1;
+				}
+				payload = (foldAsciiWord(bytes, mode) << 8) | (payload & 0xff);
+			}
+			return packed.evaluate(payload);
 		}
 
 		boolean supportsDefaultLocale() {
@@ -234,7 +246,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 							found);
 				}
 				if (!found) {
-					word = foldAsciiWord(word);
+					word = foldAsciiWord(word, mode);
 					found = containsInWord(word, previousWord, mask, lastByte, precedingBytes - base - i);
 					previousWord = word;
 				}
@@ -275,7 +287,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return false;
 	}
 
-	private long foldAsciiWord(long word) {
+	private static long foldAsciiWord(long word, CaseMode mode) {
 		return switch (mode) {
 		case NONE -> word;
 		case LOWER -> word | asciiCaseBits(word, 'A', 'Z');
