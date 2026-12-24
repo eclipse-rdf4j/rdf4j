@@ -57,6 +57,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
@@ -151,6 +152,97 @@ final class LmdbNativePageFilterCursorTest {
 			verify(labels).close();
 			verify(probe).close();
 			assertThat(row.boundMask()).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "repeated", "unordered", "mixed", "continued", "join", "first" })
+	void lexicalExistsSkipsOnlyProvenDuplicateContexts(String path) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var labels = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11, false)).thenReturn(labels);
+		boolean first = path.equals("first");
+		boolean join = path.equals("join");
+		boolean twoLabels = path.equals("mixed") || path.equals("continued") || first;
+		when(labels.lexicalCandidates("helmet", true))
+				.thenReturn(twoLabels ? new long[] { 31, 32 } : new long[] { 31 });
+		when(labels.find(anyLong())).thenAnswer(call -> call.getArgument(0));
+		when(labels.runsNeighborOrdered()).thenReturn(!path.equals("unordered"));
+		long[] repeated = new long[4097];
+		Arrays.fill(repeated, 101L);
+		long[] left = switch (path) {
+		case "unordered" -> new long[] { 101, 102, 101 };
+		case "mixed" -> new long[] { 101, 101, 102, 103, 103 };
+		default -> repeated;
+		};
+		long[] right = { 101, 103, 104, 104 };
+		when(labels.size(31)).thenReturn((long) left.length);
+		when(labels.size(32)).thenReturn((long) right.length);
+		var reads = new AtomicInteger();
+		Answer<Long> neighbor = call -> {
+			reads.incrementAndGet();
+			long handle = call.getArgument(0);
+			long offset = call.getArgument(1);
+			return (handle == 31 ? left : right)[Math.toIntExact(offset)];
+		};
+		when(labels.neighborAt(anyLong(), anyLong())).thenAnswer(neighbor);
+		when(labels.neighborInContextSpan(anyLong(), anyLong())).thenAnswer(neighbor);
+
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		if (first) {
+			row.demand = NativeRowDemand.FIRST;
+		}
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		var other = new PatternPlan(Term.slot(0), Term.constant(22L), Term.constant(202L), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("helmet")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var verified = new ArrayList<Long>();
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			verified.add(input.id(1));
+			return LmdbNativeTruth.TRUE;
+		}, scalar);
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, other,
+				join ? LmdbNativeLexicalCandidates.Probe.JOIN : LmdbNativeLexicalCandidates.Probe.EXISTS);
+		var out = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			while (cursor.next()) {
+				out.add(row.id(0));
+				assertThat(row.boundMask()).isEqualTo(join ? 3L : 1L);
+				if (first) {
+					break;
+				}
+			}
+		}
+		assertThat(row.boundMask()).isZero();
+		verify(labels).close();
+		verify(probe).close();
+		assertThat(verified).isEqualTo(twoLabels && !first ? List.of(31L, 32L) : List.of(31L));
+		switch (path) {
+		case "join" -> assertThat(out).hasSize(repeated.length).containsOnly(101L);
+		case "mixed" -> assertThat(out).containsExactly(101L, 102L, 103L, 104L);
+		case "continued" -> assertThat(out).containsExactly(101L, 103L, 104L);
+		case "unordered" -> assertThat(out).containsExactly(101L, 102L);
+		default -> {
+			assertThat(out).containsExactly(101L);
+			assertThat(reads.get()).isEqualTo(first ? 1 : 2);
+			// The direct sequential accessor may materialize the whole run for a single read.
+			verify(labels, never()).neighborAt(anyLong(), anyLong());
+			verify(labels).neighborInContextSpan(31, 0);
+			if (!first) {
+				verify(labels).neighborInContextSpan(31, repeated.length - 1);
+			}
+		}
 		}
 	}
 

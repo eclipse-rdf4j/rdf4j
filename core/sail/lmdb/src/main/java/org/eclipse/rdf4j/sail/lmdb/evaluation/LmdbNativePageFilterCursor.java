@@ -220,7 +220,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			row.cursorCancellation().checkpointNow();
 		}
 		if (candidates != null) {
-			do {
+			while (true) {
 				if (remaining == 0) {
 					if (!candidates.advance(view, row, pattern.o.slot, filter, subjectCheck, requiredObject)) {
 						return false;
@@ -228,13 +228,28 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 					root = candidates.id();
 					remaining = candidates.weight();
 				}
-				neighbor = view.neighborAt(candidates.handle(), candidates.weight() - remaining);
-				remaining--;
+				long handle = candidates.handle();
+				long offset = candidates.weight() - remaining;
 				if (subjects == null) {
+					neighbor = view.neighborAt(handle, offset);
+					remaining--;
 					break;
 				}
+				// EXISTS needs one witness per subject. Avoid materializing a whole run for the first
+				// result. Only on resumption can equal ordered endpoints rule out every other subject.
+				if (offset == 1 && remaining > 1 && view.runsNeighborOrdered()
+						&& view.neighborInContextSpan(handle, candidates.weight() - 1) == neighbor) {
+					remaining = 0;
+					continue;
+				}
+				neighbor = offset == 0 && remaining > 1 ? view.neighborInContextSpan(handle, 0)
+						: view.neighborAt(handle, offset);
+				remaining--;
 				subjectKey[0] = neighbor;
-			} while (!subjects.add(subjectKey, neighbor));
+				if (subjects.add(subjectKey, neighbor)) {
+					break;
+				}
+			}
 		} else {
 			while (remaining == 0) {
 				if (nextFiber == fibers && !advanceObject()) {
