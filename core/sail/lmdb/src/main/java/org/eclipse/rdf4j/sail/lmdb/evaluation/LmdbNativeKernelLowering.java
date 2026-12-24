@@ -3955,11 +3955,13 @@ final class LmdbNativeKernelLowering {
 			if (subject == null && object == null && physicalPattern.s.hasSlot() && physicalPattern.o.hasSlot()) {
 				// Both endpoints fresh: enumerate the predicate's key domain. Valid at any depth — nested loops
 				// make a cartesian with earlier producers exact (e.g. a single-row VALUES seed before this).
-				int adj = adjacency(selected, physicalPattern.p.constant, true, true);
+				boolean forward = selected == null || selected.bySubject();
+				int adj = adjacency(selected, physicalPattern.p.constant, forward, true);
 				int keyColumn = newColumn(physicalPattern.s.slot);
 				int valueColumn = newColumn(physicalPattern.o.slot);
-				currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
-						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude));
+				var keys = new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
+						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude);
+				currentDepthNodes().add(forward ? keys : keys.reversed());
 				witnessCtxLowering(ctxActive);
 				return appendPhysicalBindings(physical, true);
 			}

@@ -96,7 +96,13 @@ record AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin,
 			if (!(order[i] instanceof PatternPlan pattern)) {
 				return EMPTY;
 			}
-			var selected = PhysicalAccessPlanner.select(new AccessRequest(i, pattern, row, mask, mask), denied);
+			var request = new AccessRequest(i, pattern, row, mask, mask);
+			var selected = input instanceof MultiJoinPlan join
+					? PhysicalAccessPlanner.filteredDriver(request, join, denied)
+					: null;
+			if (selected == null) {
+				selected = PhysicalAccessPlanner.select(request, denied);
+			}
 			if (selected != null) {
 				plans.add(selected);
 			}
@@ -113,7 +119,8 @@ record AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin,
 		if (enumeration || PhysicalAccessPlanner.domain(pattern, mask) || pattern.keyedProbe(mask, assuredMask)) {
 			boolean forward = enumeration || (pattern.physicalMask(mask) & LmdbNativeAccessFacts.SUBJECT) != 0;
 			for (PhysicalAccessPlan plan : plans) {
-				if (plan.pattern() == pattern && plan.bySubject() == forward) {
+				if (plan.pattern() == pattern && (plan.bySubject() == forward
+						|| enumeration && plan.kind() == PhysicalAccessPlan.Kind.ADJACENCY_ENUMERATION)) {
 					return plan;
 				}
 			}

@@ -26,6 +26,7 @@ import java.util.Locale;
 import java.util.function.IntPredicate;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
@@ -2064,6 +2066,86 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(NativeLexicalOps.contains(" / / / / ").membershipKey(str)).isZero();
 			assertThat(NativeLexicalOps.contains(" / 🐾 ").membershipKey(str)).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "irKernel,true", "irKernelInterpreted,true", "irKernel,false", "irKernelInterpreted,false" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void foldedIdentifierJoinsRespectSubjectMultiplicity(String strategy, boolean covered, @TempDir File dir) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		if (!covered) {
+			config.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED)
+					.setDirectAdjacencyPredicates(List.of(Values.iri("urn:rare"), Values.iri("urn:tag")));
+		}
+		var store = new LmdbStore(dir, config);
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var inventory = vf.createIRI("urn:inventory");
+			var tag = vf.createIRI("urn:tag");
+			var rare = vf.createIRI("urn:rare");
+			var expected = new ArrayList<String>();
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				var label = vf.createLiteral((i % 5 == 0 ? "GrO0824-" : "Gro0825-") + (i / 10));
+				connection.add(subject, inventory, label);
+				for (int k = 0; k < 2 + i % 2; k++) {
+					connection.add(subject, tag, vf.createIRI("urn:t" + k));
+					if (i % 5 == 0) {
+						expected.add(subject.stringValue());
+					}
+				}
+				if (i < 2) {
+					connection.add(subject, rare, tag);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String pattern = "?s <urn:inventory> ?id . FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')) ";
+			for (String peer : List.of("rare", "tag")) {
+				boolean broad = peer.equals("tag");
+				String body = " WHERE { " + pattern + "?s <urn:" + peer + "> ?t }";
+				var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s" + body);
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				var bag = broad ? expected : List.of("urn:s0");
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("s").stringValue()).toList())
+							.containsExactlyInAnyOrderElementsOf(bag);
+				}
+				var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+				count.setIncludeInferred(false);
+				count.setLmdbResultCacheRequested(false);
+				count.setForcedLmdbExecutionStrategy(strategy.replace("Kernel", "Aggregate"));
+				try (var rows = count.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(bag.size()));
+					assertThat(rows.hasNext()).isFalse();
+				}
+				if (broad) {
+					for (var query : List.of(select, count)) {
+						var telemetry = query.explain(Explanation.Level.Telemetry).toString();
+						if (!covered) {
+							assertThat(telemetry).doesNotContain("lexicalMembershipPagesActual=")
+									.contains("nativeIrValueFilterEvaluationsActual=");
+							continue;
+						}
+						assertThat(telemetry)
+								.contains("lexicalMembershipPagesActual=")
+								.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
 		}
 	}
 
