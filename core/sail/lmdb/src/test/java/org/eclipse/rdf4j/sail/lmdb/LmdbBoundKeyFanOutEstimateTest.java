@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -57,28 +58,50 @@ class LmdbBoundKeyFanOutEstimateTest {
 			"a small predicate, node, 100, 5, 0, 0" })
 	void aBoundKeyBringsAllItsRows(String shape, String bound, int smallKeys, int smallRows, int largeKeys,
 			int largeRows, @TempDir File directory) throws Exception {
-		ValueStore values = mock(ValueStore.class);
-		when(values.getId(WEIGHT)).thenReturn(WEIGHT_ID);
 		List<Long> rows = new ArrayList<>();
 		for (int key = 0; key < smallKeys + largeKeys; key++) {
 			rows.addAll(Collections.nCopies(key < smallKeys ? smallRows : largeRows, FIRST_KEY + key));
 		}
 		// The order of the other component says nothing about the key.
 		Collections.shuffle(rows, new Random(7L));
+		List<long[]> nodesAndWeights = new ArrayList<>();
+		for (int row = 0; row < rows.size(); row++) {
+			long other = FIRST_VALUE + row;
+			nodesAndWeights.add(bound.equals("node") ? new long[] { rows.get(row), other }
+					: new long[] { other, rows.get(row) });
+		}
+		assertBoundKeysBringTheirRows(shape, bound, smallKeys + largeKeys, rows.size(), nodesAndWeights, directory);
+	}
+
+	/** A container lists every part, next to the part's own owner: the index alternates between the two. */
+	@Test
+	void aKeyInEverySecondRowIsNotTakenForTheOnlyKey(@TempDir File directory) throws Exception {
+		int parts = 1_500;
+		List<long[]> rows = new ArrayList<>();
+		for (int part = 0; part < parts; part++) {
+			rows.add(new long[] { FIRST_KEY, FIRST_VALUE + part });
+			rows.add(new long[] { FIRST_KEY + 1 + part, FIRST_VALUE + part });
+		}
+		// Parts without an owner, at the end of the index: the container holds more than half of the rows.
+		for (int part = parts; part < parts + 300; part++) {
+			rows.add(new long[] { FIRST_KEY, FIRST_VALUE + part });
+		}
+		int boundKeys = 100;
+		assertBoundKeysBringTheirRows("a container and its parts' owners", "node", boundKeys,
+				(double) boundKeys * rows.size() / (parts + 1), rows, directory);
+	}
+
+	private static void assertBoundKeysBringTheirRows(String shape, String bound, double keys, double rowsOfKeys,
+			List<long[]> rows, File directory) throws Exception {
+		ValueStore values = mock(ValueStore.class);
+		when(values.getId(WEIGHT)).thenReturn(WEIGHT_ID);
 		TripleStore triples = new TripleStore(directory, new LmdbStoreConfig("spoc,posc"), null);
 		try {
 			triples.startTransaction();
-			for (int row = 0; row < rows.size(); row++) {
-				long key = rows.get(row);
-				long other = FIRST_VALUE + row;
-				if (bound.equals("node")) {
-					triples.storeTriple(key, WEIGHT_ID, other, 0L, true);
-				} else {
-					triples.storeTriple(other, WEIGHT_ID, key, 0L, true);
-				}
+			for (long[] row : rows) {
+				triples.storeTriple(row[0], WEIGHT_ID, row[1], 0L, true);
 			}
 			triples.commit();
-			double keys = smallKeys + largeKeys;
 			LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(values, triples, null, null,
 					new LmdbStatementPatternCardinalitySource(values, triples), null);
 			StatementPattern weights = new StatementPattern(Var.of("node"), Var.of("p", WEIGHT), Var.of("weight"));
@@ -90,8 +113,8 @@ class LmdbBoundKeyFanOutEstimateTest {
 					new JoinFactorCostModel.CostContext(Set.of(bound), keys, keys, true));
 
 			assertEquals(rows.size(), all, 0.1d * rows.size(), shape);
-			assertTrue(joined >= rows.size() / 2.0d && joined <= rows.size() * 2.0d,
-					() -> shape + ": " + keys + " bound keys have " + rows.size() + " rows, estimated " + joined);
+			assertTrue(joined >= rowsOfKeys / 2.0d && joined <= rowsOfKeys * 2.0d,
+					() -> shape + ": " + keys + " bound keys have " + rowsOfKeys + " rows, estimated " + joined);
 		} finally {
 			triples.close();
 		}

@@ -43,6 +43,8 @@ final class LmdbStatementPatternCardinalitySource {
 
 	private static final int KEY_SAMPLE_MAX_ROWS = 1_024;
 	private static final int KEY_SAMPLE_LOOKUPS = 32;
+	/** Odd, so that the lookups, one in each stride of a power of two rows, are all at different offsets. */
+	private static final int KEY_SAMPLE_OFFSET_STEP = 11;
 	private static final int KEY_SAMPLE_MIN_KEYS = 8;
 	/** Marks a sampled count in the key of the distinct cache, beside the component bits of the exact ones. */
 	private static final int KEY_SAMPLE_MASK = 1 << 8;
@@ -427,7 +429,8 @@ final class LmdbStatementPatternCardinalitySource {
 		Map<Long, Double> rowsByKey = new HashMap<>();
 		double keysPerRow = 0.0d;
 		for (int sample = 0; sample < KEY_SAMPLE_LOOKUPS; sample++) {
-			long value = keys[sample * stride];
+			// At equal distances the rows of an index that alternates between two keys would all name the same key.
+			long value = keys[sample * stride + sample * KEY_SAMPLE_OFFSET_STEP % stride];
 			Double rowsOfKey = rowsByKey.get(value);
 			if (rowsOfKey == null) {
 				long[] probe = prefix.clone();

@@ -78,7 +78,8 @@ class LmdbNativeTermDomainPlanningTest {
 	}
 
 	@Test
-	void finiteDuplicateInputPricesBothWaysAndLeavesVolatileExpressionsUnshared(@TempDir Path directory) {
+	void finiteDuplicateInputPricesBothWaysAndLeavesVolatileExpressionsUnshared(@TempDir Path directory)
+			throws Exception {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true));
 		store.setExperimentalQueryOptimizations(true);
@@ -86,6 +87,8 @@ class LmdbNativeTermDomainPlanningTest {
 		try (var connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			connection.add(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createLiteral("a"));
+			// Only a read that is current prices the native arms, and maintenance that publishes meanwhile outdates it.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
 			var query = connection.prepareTupleQuery("SELECT (SUM(?n) AS ?total) WHERE {"
 					+ " VALUES ?x { \"a\" \"bbb\" \"a\" } BIND(STRLEN(?x) AS ?n) }");
 			assertThat(scalar(query)).isEqualTo(5);
