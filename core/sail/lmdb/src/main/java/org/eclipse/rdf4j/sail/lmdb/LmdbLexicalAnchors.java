@@ -1517,6 +1517,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 					initialized = true;
 				}
+				// Without successor tags transpose already deduplicated each bucket by position.
+				if (keys.length == 1 && block.successors == null) {
+					while (at[0] < ends[0] && used < ids.length) {
+						int position = block.read(at[0]++);
+						if ((++work & 511) == 0 && !proceed()) {
+							return -1;
+						}
+						ids[used++] = block.bases[position >>> SHIFT] | ((long) (position & MASK) << 8);
+					}
+					if (at[0] == ends[0]) {
+						block = block.next;
+						initialized = false;
+					}
+					continue;
+				}
 				int target = 0;
 				for (int i = 0; i < keys.length;) {
 					int pos = seek(at[i], ends[i], target);

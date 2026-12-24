@@ -1995,6 +1995,49 @@ class LmdbLexicalAccumulatorTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void singleUntaggedPostingChecksCancellationWithin512Positions() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] pair = "東京".toCharArray();
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] filler = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(base | ((long) i << 8), i % 16 == 0 ? pair : filler, 2);
+				}
+				reader.add(base, pair, 2);
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			assertEquals(1024 * 96, reader.packedProfile("東京").maximumIds());
+			int[] checks = { 0 };
+			var cancellable = reader.candidates("東京", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertEquals(511, cancellable.applyAsInt(new long[511]));
+			assertThrows(CancellationException.class, () -> cancellable.applyAsInt(new long[1]));
+
+			var stream = reader.candidates("東京", null);
+			long[] ids = new long[127];
+			int total = 0;
+			int count;
+			while ((count = stream.applyAsInt(ids)) > 0) {
+				for (int i = 0; i < count; i++, total++) {
+					long base = ((long) (total / 96) << 22) | 9;
+					assertEquals(base | ((long) (total % 96) << 12), ids[i]);
+				}
+			}
+			assertEquals(0, count);
+			assertEquals(1024 * 96, total);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
 	void singlePackedRunStreamsWithoutGroupBitmaps() {
 		var platform = ManagementFactory.getThreadMXBean();
