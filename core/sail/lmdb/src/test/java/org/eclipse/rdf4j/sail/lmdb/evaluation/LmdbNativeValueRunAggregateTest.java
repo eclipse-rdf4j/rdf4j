@@ -620,15 +620,20 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(dense.explain(Explanation.Level.Telemetry).toString())
 					.doesNotContain("lexicalCandidateScansActual=", "LEXICAL_CANDIDATES");
-			var sparse = connection.prepareTupleQuery(query.formatted("alpine"));
-			assertThat(sparse.explain(Explanation.Level.Optimized).toString())
-					.contains("Would select now: nestedLoop(lexical)", "at most 5000 candidate");
-			try (var rows = sparse.evaluate()) {
-				assertThat(rows.stream().map(row -> row.getValue("item")).distinct().count()).isEqualTo(5000);
+			// "hel" has the same fanout as "helmet" but needs only one sealed list.
+			for (String needle : List.of("alpine", "alp", "hel")) {
+				int expected = needle.equals("hel") ? 65536 : 5000;
+				var posting = connection.prepareTupleQuery(query.formatted(needle));
+				assertThat(posting.explain(Explanation.Level.Optimized).toString())
+						.contains("Would select now: nestedLoop(lexical)", "at most " + expected + " candidate");
+				try (var rows = posting.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("item")).distinct().count()).isEqualTo(expected);
+				}
+				var telemetry = posting.explain(Explanation.Level.Telemetry);
+				assertThat(telemetry.toString()).contains("LEXICAL_CANDIDATES");
+				assertThat(telemetry.toJson())
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*" + expected + "\\b");
 			}
-			var telemetry = sparse.explain(Explanation.Level.Telemetry);
-			assertThat(telemetry.toString()).contains("LEXICAL_CANDIDATES");
-			assertThat(telemetry.toJson()).containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*5000\\b");
 			var empty = connection.prepareTupleQuery(query.formatted("zzzz"));
 			assertThat(empty.explain(Explanation.Level.Optimized).toString())
 					.contains("Would select now: nestedLoop(lexical)", "at most 0 candidate");

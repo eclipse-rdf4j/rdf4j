@@ -666,13 +666,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
 		int anchors = sealedAnchors(needle, large);
-		if (anchors < 2) {
+		if (anchors == 0) {
 			return this.anchors.packedProfile(needle);
 		}
 		Posting driver = large[0];
 		long blocks = driver.sealed.count;
 		long ids = driver.entries();
-		var packed = this.anchors.cheaperPacked(needle, ids, null);
+		var packed = anchors > 1 ? this.anchors.cheaperPacked(needle, ids, null) : null;
 		if (packed != null) {
 			return packed.profile;
 		}
@@ -685,8 +685,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		long duplicates = driver.minimumReads() - ids;
 		long searches = (duplicates + blocks * probes) * searchDepth(POSTING_LIMIT)
 				+ probes * searchDepth(driver.size);
-		return new LexicalPostingProfile(ids, driver.minimumReads(), 0,
+		var profile = new LexicalPostingProfile(ids, driver.minimumReads(), 0,
 				blocks * sortUnits(POSTING_LIMIT) + sortUnits(driver.size), searches);
+		return anchors == 1 ? this.anchors.packedProfile(needle, profile) : profile;
 	}
 
 	private static int searchDepth(int size) {

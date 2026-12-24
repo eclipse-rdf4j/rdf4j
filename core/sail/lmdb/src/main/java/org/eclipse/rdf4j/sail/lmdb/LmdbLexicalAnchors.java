@@ -946,8 +946,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (runs == null || runs.next != null || !groups.isEmpty()) {
 			return null;
 		}
+		return packedProfile(needle, null);
+	}
+
+	// A present but unpriced longer window still wins at open. Only absence of
+	// usable keys permits falling back to the sealed trigram driver's cost.
+	LexicalPostingProfile packedProfile(String needle, LexicalPostingProfile fallback) {
 		int[] keys = selectKeys(needle, null);
-		var packed = keys == null ? null : packedChoice(keys, Long.MAX_VALUE);
+		if (keys == null) {
+			return fallback;
+		}
+		var packed = packedChoice(keys, Long.MAX_VALUE);
 		return packed == null ? null : packed.profile;
 	}
 

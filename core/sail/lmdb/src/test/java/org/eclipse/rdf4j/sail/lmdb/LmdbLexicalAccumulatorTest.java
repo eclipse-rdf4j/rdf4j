@@ -1267,6 +1267,52 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void singleSealedTrigramPricesOnlyItsActualStream() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "aaa".toCharArray();
+			for (int i = 1; i <= 5000; i++) {
+				index.add(((long) i << 8) | 9, text, text.length, 1);
+			}
+			index.add(9, "aaaaa".toCharArray(), 5, 1);
+			// The first four IDs are deduplicated on insertion. The fifth repeats
+			// across the sealed block and the tail until enumeration.
+			index.add(265, text, text.length, 1);
+			index.add((5L << 8) | 9, text, text.length, 1);
+			index.sealWorker();
+			index.finishPublication();
+			// A complete longer window has priority, but this small index has no packed directory.
+			assertArrayEquals(new long[] { 9 }, collectCandidates(index, "aaaaa"));
+			assertNull(index.profile("aaaaa", true));
+			for (String needle : List.of("aaa", "aaaa")) {
+				assertNull(index.candidates(needle, true));
+				var stream = (LexicalPostingBatches) index.candidateBatches(needle, true, null);
+				assertNotNull(stream);
+				var remaining = new HashSet<Long>();
+				for (int i = 0; i <= 5000; i++) {
+					remaining.add(((long) i << 8) | 9);
+				}
+				long[] ids = new long[4096];
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					assertTrue(n > 0);
+					for (int j = 0; j < n; j++) {
+						assertTrue(remaining.remove(ids[j]));
+					}
+				}
+				assertTrue(remaining.isEmpty());
+				var profile = index.profile(needle, true);
+				assertNotNull(profile, needle);
+				assertEquals(5002, profile.maximumIds());
+				assertEquals(stream.minimumPostingReads(), profile.minimumReads());
+				assertTrue(profile.independentDriver());
+				assertTrue(profile.searchSteps() > 0);
+				assertTrue(profile.sortUnits() > 0);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	void packedWindowsPriceTheExistingLongerStream() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
