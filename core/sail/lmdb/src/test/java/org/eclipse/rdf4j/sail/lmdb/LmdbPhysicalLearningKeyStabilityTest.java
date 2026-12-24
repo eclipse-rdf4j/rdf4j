@@ -27,6 +27,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -34,6 +35,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -62,10 +65,18 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * Parser-generated variable names are random per parse. Learning identities must use the canonical ordinals the plan
  * identity already trusts, so two preparations of one query text read and write the same physical and event cells.
+ * <p>
+ * The keys describe the plan, and the default search mode stops on the clock: a warm planning gets further than a cold
+ * one and can return another plan, whose operators have other keys. These tests are about one plan, so they count the
+ * planning allowance as work ({@link Search}) and the clock decides nothing.
  */
 class LmdbPhysicalLearningKeyStabilityTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+	private static final String AUTO = "rdf4j.optimizer.lmdb.cascades.auto.";
+	/** Every unit of work counts as one millisecond, so this is also the number of units. */
+	private static final String MINIMUM_PLANNING = "minPlanningMillis";
+	private static final String UNITS_OF_ANY_SEARCH = "600000";
 	private static final String P = "urn:keystab:p";
 	private static final String Q = "urn:keystab:q";
 	private static final String HAVING = "SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s <" + P + "> ?o } GROUP BY ?s "
@@ -112,8 +123,13 @@ class LmdbPhysicalLearningKeyStabilityTest {
 			+ "346c7d18269feb59896e5b2e540f33cd";
 	private static final String PLAIN_PHYSICAL_GOLDEN = "edc09acdffa871afe1be29cc1e33902d"
 			+ "907746eebf5c763091bae073eb46e493";
-	private static final String PLAIN_EVENT_GOLDEN = "a4e76ba9f7a96585e52085d195c1f1e2"
-			+ "edf1d45fe0295c03d8100b1663d9939b";
+	/**
+	 * An event key is stored with the size that the search had reserved for its working tables, as a bound for the
+	 * reader. The size grows with the search and is not a part of the key, so each search has its own digest.
+	 */
+	private static final Map<Search, String> PLAIN_EVENT_GOLDEN = Map.of(
+			Search.FIRST_PLAN, "a4e76ba9f7a96585e52085d195c1f1e2edf1d45fe0295c03d8100b1663d9939b",
+			Search.COMPLETE, "1efab5726d5189b00d8630a2c8e1231b95ff00bd764e54dcd7d44bbd826d435b");
 	/** SHA-256 of nothing: the shape produces no physical event identity. */
 	private static final String NO_EVENTS = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 	/** Join, OPTIONAL and GROUP BY shapes with user names only: captured on the unchanged code base. */
@@ -257,46 +273,55 @@ class LmdbPhysicalLearningKeyStabilityTest {
 
 	@Test
 	void parserNamesDoNotDecideTheJoinBasisTieOrder(@TempDir Path directory) {
-		withStore(directory, false, (store, connection) -> {
+		withStore(directory, false, Search.COMPLETE, (store, connection) -> {
 			// Equal-topology factors joined through internal names: the raw names sort one way, then the other.
 			// Alpha-equivalent renamings whose encoded names sort in opposite orders (x1 < y1).
-			Keys ascending = keys(
-					explain(connection, parse(CHAIN, Map.of("a", "_anon_path_x1", "b", "_anon_path_y1"))));
-			Keys descending = keys(
-					explain(connection, parse(CHAIN, Map.of("a", "_anon_path_y1", "b", "_anon_path_x1"))));
-			report("join-basis", ascending, descending);
-			assertFalse(ascending.logical().isEmpty(), "COVERAGE_PREREQUISITE: the plan carries logical keys");
-			assertEquals(ascending.logical(), descending.logical(),
+			assertSameKeysWhereverTheSearchStops(connection, "join-basis",
+					() -> parse(CHAIN, Map.of("a", "_anon_path_x1", "b", "_anon_path_y1")),
+					() -> parse(CHAIN, Map.of("a", "_anon_path_y1", "b", "_anon_path_x1")),
 					"the logical join identity must not depend on how parser names happen to sort");
-			assertEquals(ascending.physical(), descending.physical());
-			assertEquals(ascending.event(), descending.event());
 		});
 	}
 
 	/** Inside one factor, bindings with equal roles must not be ordered by how parser names happen to sort. */
 	@Test
 	void parserNamesDoNotDecideTheBindingOrderInsideAFactor(@TempDir Path directory) {
-		withStore(directory, false, (store, connection) -> {
+		withStore(directory, false, Search.COMPLETE, (store, connection) -> {
 			// Both name orders, constructed rather than left to the parser's counter: x1 < y1 raw and encoded.
-			Keys ascending = keys(explain(connection, internal(parse(PATH_ALTERNATIVE), "_anon_path_x1",
-					"_anon_path_y1")));
-			Keys descending = keys(explain(connection, internal(parse(PATH_ALTERNATIVE), "_anon_path_y1",
-					"_anon_path_x1")));
-			report("alternative-in-sequence", ascending, descending);
-			assertFalse(ascending.logical().isEmpty(), "COVERAGE_PREREQUISITE: the plan carries logical keys");
-			assertEquals(ascending.logical(), descending.logical(),
+			assertSameKeysWhereverTheSearchStops(connection, "alternative-in-sequence",
+					() -> internal(parse(PATH_ALTERNATIVE), "_anon_path_x1", "_anon_path_y1"),
+					() -> internal(parse(PATH_ALTERNATIVE), "_anon_path_y1", "_anon_path_x1"),
 					"the order of equal-role bindings must not depend on how parser names happen to sort");
-			assertEquals(ascending.physical(), descending.physical());
-
-			Keys unionAscending = keys(
-					explain(connection, parse(SYMMETRIC_UNION, Map.of("a", "_anon_path_x1", "b", "_anon_path_y1"))));
-			Keys unionDescending = keys(
-					explain(connection, parse(SYMMETRIC_UNION, Map.of("a", "_anon_path_y1", "b", "_anon_path_x1"))));
-			report("symmetric-union", unionAscending, unionDescending);
-			assertEquals(unionAscending.logical(), unionDescending.logical(),
+			assertSameKeysWhereverTheSearchStops(connection, "symmetric-union",
+					() -> parse(SYMMETRIC_UNION, Map.of("a", "_anon_path_x1", "b", "_anon_path_y1")),
+					() -> parse(SYMMETRIC_UNION, Map.of("a", "_anon_path_y1", "b", "_anon_path_x1")),
 					"a symmetric factor's binding order must not depend on how parser names happen to sort");
-			assertEquals(unionAscending.physical(), unionDescending.physical());
 		});
+	}
+
+	/**
+	 * Plans both spellings with every amount of work after which the search can stop, from the first plan to the
+	 * complete search. The plan may change on the way, but it must do so for both spellings at the same point.
+	 */
+	private static void assertSameKeysWhereverTheSearchStops(SailRepositoryConnection connection, String label,
+			Supplier<TupleExpr> first, Supplier<TupleExpr> second, String message) {
+		long units = 0L;
+		while (units >= 0L) {
+			stopAfter(units);
+			Keys ascending = keys(explain(connection, first.get()));
+			Keys descending = keys(explain(connection, second.get()));
+			String at = label + "-after-" + units;
+			if (!ascending.logical().equals(descending.logical())
+					|| !ascending.physical().equals(descending.physical())) {
+				report(at, ascending, descending);
+			}
+			assertFalse(ascending.logical().isEmpty(), "COVERAGE_PREREQUISITE: the plan carries logical keys");
+			assertEquals(ascending.logical(), descending.logical(), message + " (" + at + ")");
+			assertEquals(ascending.physical(), descending.physical(), at);
+			assertEquals(ascending.event(), descending.event(), at);
+			assertEquals(ascending.stoppedAfter(), descending.stoppedAfter(), "the work of both searches, " + at);
+			units = ascending.stoppedAfter() < 0L ? -1L : ascending.stoppedAfter() + 1L;
+		}
 	}
 
 	@Test
@@ -360,22 +385,27 @@ class LmdbPhysicalLearningKeyStabilityTest {
 
 	@Test
 	void identitiesWithoutInternalNamesStayByteIdentical(@TempDir Path directory) {
-		withStore(directory, false, (store, connection) -> {
-			Keys keys = keys(explain(connection, parse(PLAIN)));
-			assertTrue(keys.anonymousNames().isEmpty(), "COVERAGE_PREREQUISITE: no internal variable names");
-			assertFalse(keys.physical().isEmpty() || keys.event().isEmpty(),
-					"COVERAGE_PREREQUISITE: the plan carries physical and event identities");
-			String logical = digest(keys.logicalBytes());
-			String physical = digest(keys.physicalBytes());
-			String event = digest(keys.eventBytes());
-			System.out.println("KEYSTAB golden logical=" + logical + " physical=" + physical + " event=" + event);
-			keys.logical().forEach(line -> System.out.println("KEYSTAB golden-logical " + line));
-			keys.physicalBytes().forEach(bytes -> System.out.println("KEYSTAB golden-physical " + bytes));
-			keys.eventBytes().forEach(bytes -> System.out.println("KEYSTAB golden-event " + bytes));
-			assertEquals(PLAIN_LOGICAL_GOLDEN, logical, "persisted logical identities are byte-identical");
-			assertEquals(PLAIN_PHYSICAL_GOLDEN, physical, "persisted physical residual keys are byte-identical");
-			assertEquals(PLAIN_EVENT_GOLDEN, event, "persisted physical event keys are byte-identical");
-		});
+		Set<Set<PhysicalEventKey>> eventKeys = new LinkedHashSet<>();
+		for (Search search : Search.values()) {
+			withStore(directory.resolve(search.name()), false, search, (store, connection) -> {
+				Keys keys = keys(explain(connection, parse(PLAIN)));
+				assertTrue(keys.anonymousNames().isEmpty(), "COVERAGE_PREREQUISITE: no internal variable names");
+				assertFalse(keys.physical().isEmpty() || keys.event().isEmpty(),
+						"COVERAGE_PREREQUISITE: the plan carries physical and event identities");
+				String logical = digest(keys.logicalBytes());
+				String physical = digest(keys.physicalBytes());
+				String event = digest(keys.eventBytes());
+				System.out.println("KEYSTAB golden logical=" + logical + " physical=" + physical + " event=" + event);
+				keys.logical().forEach(line -> System.out.println("KEYSTAB golden-logical " + line));
+				keys.physicalBytes().forEach(bytes -> System.out.println("KEYSTAB golden-physical " + bytes));
+				keys.eventBytes().forEach(bytes -> System.out.println("KEYSTAB golden-event " + bytes));
+				assertEquals(PLAIN_LOGICAL_GOLDEN, logical, "persisted logical identities are byte-identical");
+				assertEquals(PLAIN_PHYSICAL_GOLDEN, physical, "persisted physical residual keys are byte-identical");
+				assertEquals(PLAIN_EVENT_GOLDEN.get(search), event, "persisted physical event keys are byte-identical");
+				eventKeys.add(keys.event().stream().map(EventIdentity::eventKey).collect(Collectors.toSet()));
+			});
+		}
+		assertEquals(1, eventKeys.size(), "the reserved size is not a part of an event key");
 	}
 
 	@Test
@@ -423,11 +453,54 @@ class LmdbPhysicalLearningKeyStabilityTest {
 		return persisted.stream().map(entry -> entry.substring(0, entry.indexOf(':'))).toList();
 	}
 
+	/** Lets the search stop after the given units of work, at the first plan at the earliest. */
+	private static void stopAfter(long units) {
+		System.setProperty(AUTO + MINIMUM_PLANNING, Long.toString(units));
+	}
+
+	/** Where the default search mode stops. */
+	private enum Search {
+		FIRST_PLAN("0"),
+		COMPLETE(UNITS_OF_ANY_SEARCH);
+
+		private final String units;
+
+		Search(String units) {
+			this.units = units;
+		}
+	}
+
 	private interface StoreAction {
 		void run(LmdbStore store, SailRepositoryConnection connection);
 	}
 
+	/** Runs the action once with the first plan of every search and once with the plan of the complete search. */
 	private static void withStore(Path directory, boolean planCaches, StoreAction action) {
+		for (Search search : Search.values()) {
+			withStore(directory.resolve(search.name()), planCaches, search, action);
+		}
+	}
+
+	private static void withStore(Path directory, boolean planCaches, Search search, StoreAction action) {
+		Map<String, String> settings = Map.of(MINIMUM_PLANNING, search.units, "maxPlanningMillis", UNITS_OF_ANY_SEARCH,
+				"cheapExecutionMillis", UNITS_OF_ANY_SEARCH, "planningNanosPerWorkUnit", "1000000");
+		Map<String, String> previous = new HashMap<>();
+		settings.forEach((name, value) -> previous.put(name, System.getProperty(AUTO + name)));
+		try {
+			settings.forEach((name, value) -> System.setProperty(AUTO + name, value));
+			runWithStore(directory, planCaches, action);
+		} finally {
+			previous.forEach((name, value) -> {
+				if (value == null) {
+					System.clearProperty(AUTO + name);
+				} else {
+					System.setProperty(AUTO + name, value);
+				}
+			});
+		}
+	}
+
+	private static void runWithStore(Path directory, boolean planCaches, StoreAction action) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
 		if (!planCaches) {
 			// Budget 0 disables the pipeline and packed plan caches: every preparation is planned from its own parse.
@@ -448,9 +521,10 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	private record EventIdentity(PhysicalEventKey eventKey, String physicalKey, String applicability) {
 	}
 
+	/** {@code stoppedAfter}: the units of work after which the search stopped, or -1 when it was complete. */
 	private record Keys(Set<String> logical, Set<String> physical, Set<EventIdentity> event,
 			Set<String> anonymousNames, Map<String, String> rootMetrics, List<String> logicalBytes,
-			List<String> physicalBytes, List<String> eventBytes, List<Object[]> descriptors) {
+			List<String> physicalBytes, List<String> eventBytes, List<Object[]> descriptors, long stoppedAfter) {
 	}
 
 	private static Keys keys(List<QueryModelNode> nodes) {
@@ -463,7 +537,12 @@ class LmdbPhysicalLearningKeyStabilityTest {
 		TreeSet<String> eventBytes = new TreeSet<>();
 		List<Object[]> descriptors = new ArrayList<>();
 		Map<String, String> rootMetrics = new TreeMap<>();
+		long stoppedAfter = -1L;
 		for (QueryModelNode node : nodes) {
+			if (node.getStringMetricPlanned("optimizer.cascadesAutoStop") != null) {
+				double nanos = node.getDoubleMetricPlanned("optimizer.cascadesAutoElapsedNanos");
+				stoppedAfter = Math.round(nanos / 1_000_000d);
+			}
 			if (node instanceof Var var && var.getName() != null && !var.hasValue()
 					&& (var.isAnonymous() || var.getName().startsWith("_anon_"))) {
 				anonymous.add(var.getName());
@@ -503,7 +582,7 @@ class LmdbPhysicalLearningKeyStabilityTest {
 			}
 		}
 		return new Keys(logical, physical, event, anonymous, rootMetrics, List.copyOf(logicalBytes),
-				List.copyOf(physicalBytes), List.copyOf(eventBytes), descriptors);
+				List.copyOf(physicalBytes), List.copyOf(eventBytes), descriptors, stoppedAfter);
 	}
 
 	/** Operator, logical digest and decoded layout field of every physical residual key, as a sorted multiset. */
