@@ -597,6 +597,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				return longer;
 			}
 		}
+		if (anchors >= 2) {
+			var packed = this.anchors.cheaperPacked(needle, large[0].entries(), checkpoint);
+			if (packed != null) {
+				return packed.open(checkpoint);
+			}
+		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
 		return new Batches(large, anchors, checkpoint);
@@ -665,7 +671,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		Posting driver = large[0];
 		long blocks = driver.sealed.count;
-		long ids = blocks * POSTING_LIMIT + driver.size;
+		long ids = driver.entries();
+		var packed = this.anchors.cheaperPacked(needle, ids, null);
+		if (packed != null) {
+			return packed.profile;
+		}
 		long probes = 0;
 		for (int i = 1; i < anchors; i++) {
 			probes += (long) large[i].sealed.count * POSTING_LIMIT + large[i].size;
@@ -998,6 +1008,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			this.charge = new LmdbAdjacencySharedCharge(reservation);
 			this.ids = new long[capacity];
 			this.owner = owner;
+		}
+
+		long entries() {
+			return (long) sealed.count * POSTING_LIMIT + size;
 		}
 
 		long minimumReads() {

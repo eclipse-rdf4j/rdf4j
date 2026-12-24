@@ -1204,6 +1204,59 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void packedWindowsBeatRedundantSealedTrigrams() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] separated = "hel elm lme met".toCharArray();
+			for (int i = 1; i <= 5000; i++) {
+				index.add(((long) i << 8) | 9, separated, separated.length, 1);
+			}
+			char[] filler = "abcdefghijklmno".toCharArray();
+			for (int i = 5001; i <= 450000; i++) {
+				index.add(((long) i << 8) | 9, filler, filler.length, 1);
+			}
+			index.add(9, "helmet".toCharArray(), 6, 1);
+			// "aksju" collides with "helme" in the 18-bit five-letter directory.
+			index.add(Long.MIN_VALUE + 9, "aksju".toCharArray(), 5, 1);
+			index.sealWorker();
+			index.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			index.recordAnchorLayout(layout);
+			assertEquals(0, layout.packedSegments);
+			assertNull(index.candidates("helmet", true));
+			var profile = index.profile("helmet", true);
+			assertEquals(1, profile.maximumIds());
+			var stream = (LexicalPostingBatches) index.candidateBatches("helmet", true, null);
+			assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+			var driver = new HashSet<Long>();
+			assertThrows(CancellationException.class, () -> stream.visitDriver(id -> {
+				throw new CancellationException();
+			}));
+			assertTrue(stream.visitDriver(driver::add));
+			assertEquals(Set.of(9L), driver);
+			long[] ids = new long[4096];
+			assertEquals(1, stream.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(0, stream.applyAsInt(ids));
+			assertEquals(5001, index.profile("helme", true).maximumIds());
+			var shortProbe = index.candidateBatches("helme", true, null);
+			var remaining = new HashSet<Long>();
+			for (int i = 0; i <= 5000; i++) {
+				remaining.add(((long) i << 8) | 9);
+			}
+			for (int n; (n = shortProbe.applyAsInt(ids)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					assertTrue(remaining.remove(ids[i]));
+				}
+			}
+			assertTrue(remaining.isEmpty());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void interruptedDriverVisitDoesNotConsumeTheCandidateStream() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {

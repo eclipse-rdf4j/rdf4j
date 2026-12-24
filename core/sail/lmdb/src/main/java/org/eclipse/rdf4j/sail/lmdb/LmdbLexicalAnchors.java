@@ -21,9 +21,12 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 
 /**
  * Retain sampled five-letter windows, phrases, long runs and Han pairs. One threshold applies to all IDs in the
@@ -618,6 +621,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private record Block(Block next, LmdbAdjacencySharedCharge charge, long[] bases, int[] ends, byte[] offsets,
 			Successors successors, Slab nativeOffsets) {
+		int start(int bucket) {
+			return bucket == 0 ? 0 : ends[bucket - 1];
+		}
+
 		long bytes() {
 			return charge.bytes() + (nativeOffsets == null ? 0 : nativeOffsets.charge.bytes());
 		}
@@ -925,6 +932,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidates(String needle, Runnable checkpoint) {
+		int[] keys = selectKeys(needle, checkpoint);
+		return keys == null ? null : matches(keys, checkpoint);
+	}
+
+	private int[] selectKeys(String needle, Runnable checkpoint) {
 		if (missing || coverage == 0) {
 			return null;
 		}
@@ -959,11 +971,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				int required = reader.sampled && i < needle.length() ? Successors.code(needle.codePointAt(i)) : 0;
 				keys[at] = key | required;
 				if (count == keys.length && frequency(keys[count - 1]) == 0) {
-					return matches(keys, checkpoint);
+					return keys;
 				}
 			}
 		}
-		return count == 0 ? null : matches(Arrays.copyOf(keys, count), checkpoint);
+		return count == 0 ? null : Arrays.copyOf(keys, count);
 	}
 
 	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint) {
@@ -973,6 +985,104 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return new PackedMatches(runs.first, keys, checkpoint);
 		}
 		return new Matches(groups.entrySet().iterator(), keys, checkpoint);
+	}
+
+	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
+	// samples can rank windows but cannot bound them. Read the exact directory instead.
+	PackedChoice cheaperPacked(String needle, long driverEntries, Runnable checkpoint) {
+		if (runs == null || runs.next != null || !groups.isEmpty()) {
+			return null;
+		}
+		int[] keys = selectKeys(needle, checkpoint);
+		// A lone fingerprint can admit collisions that the existing intersection
+		// rejects. Prefer the packed route only for intersecting distinct windows.
+		if (keys == null || keys.length < 2) {
+			return null;
+		}
+		long candidates = 0;
+		long entries = 0;
+		int active = 0;
+		int blocks = 0;
+		for (var block = runs.first; block != null; block = block.next) {
+			// Cap planning work independently of predicate size.
+			if (++blocks > 64) {
+				return null;
+			}
+			int shortest = Integer.MAX_VALUE;
+			int total = 0;
+			for (int key : keys) {
+				int bucket = key >>> SHIFT;
+				int length = block.ends[bucket] - block.start(bucket);
+				shortest = Math.min(shortest, length);
+				total += length;
+			}
+			if (shortest != 0) {
+				active++;
+				candidates += shortest;
+				entries += total;
+				if (entries >= driverEntries) {
+					return null;
+				}
+			}
+		}
+		// Each nonempty intersection attempt must read at least one position. Seek
+		// work depends on overlap, while the shortest list bounds possible outputs.
+		return new PackedChoice(keys, new LexicalPostingProfile(candidates, active, 0, 0, entries));
+	}
+
+	final class PackedChoice {
+		private final int[] keys;
+		final LexicalPostingProfile profile;
+
+		private PackedChoice(int[] keys, LexicalPostingProfile profile) {
+			this.keys = keys;
+			this.profile = profile;
+		}
+
+		LexicalPostingBatches open(Runnable checkpoint) {
+			var cursor = new PackedMatches(runs.first, keys, checkpoint);
+			return new LexicalPostingBatches() {
+				@Override
+				public int applyAsInt(long[] batch) {
+					return cursor.applyAsInt(batch);
+				}
+
+				@Override
+				public long minimumPostingReads() {
+					return profile.minimumReads();
+				}
+
+				@Override
+				public boolean visitDriver(LongConsumer visitor) {
+					retain();
+					try {
+						for (var block = runs.first; block != null; block = block.next) {
+							if (checkpoint != null) {
+								checkpoint.run();
+							}
+							int driver = keys[0] >>> SHIFT;
+							for (int key : keys) {
+								int bucket = key >>> SHIFT;
+								if (block.ends[bucket] - block.start(bucket) < block.ends[driver]
+										- block.start(driver)) {
+									driver = bucket;
+								}
+							}
+							for (int i = block.start(driver); i < block.ends[driver]; i++) {
+								if ((i & 1023) == 0 && checkpoint != null) {
+									checkpoint.run();
+								}
+								int position = block.read(i);
+								visitor.accept(block.bases[position >>> SHIFT] | ((long) (position & MASK) << 8));
+							}
+						}
+						return true;
+					} finally {
+						close();
+					}
+				}
+			};
+		}
 	}
 
 	private int frequency(int key) {
@@ -1338,7 +1448,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private boolean openBlock() {
 			for (int i = 0; i < keys.length; i++) {
 				int bucket = keys[i] >>> SHIFT;
-				at[i] = bucket == 0 ? 0 : block.ends[bucket - 1];
+				at[i] = block.start(bucket);
 				ends[i] = block.ends[bucket];
 				if (at[i] == ends[i]) {
 					return false;
