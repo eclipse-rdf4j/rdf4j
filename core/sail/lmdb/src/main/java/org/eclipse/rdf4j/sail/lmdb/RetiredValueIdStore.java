@@ -175,7 +175,7 @@ final class RetiredValueIdStore {
 			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, seek, range.core, range.family), 0);
 		} else if (!range.core && range.family == ValueIds.T_LITERAL
 				&& range.first <= ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
-			long start = range.first << Byte.SIZE;
+			long start = range.first << ValueIds.CORE_LITERAL_ORDINAL_SHIFT;
 			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, start, true, range.family), 0);
 		} else {
 			E(mdb_del(txn, metaDbi, rangeKey(stack, range), null));

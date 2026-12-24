@@ -97,7 +97,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	 */
 	static final int VERSION = LmdbStoreFormat.CURRENT_VERSION;
 	static final String CORE_LITERAL_REFERENCE_MARKER_FILE = "lmdbrdf.ver";
-	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-byte-v1\n";
+	static final String CORE_LITERAL_REFERENCE_MARKER = "rdf4j-lmdb-core-literal-reference-v1\n";
 
 	/**
 	 * Active index orders and sizes for one environment. File bytes are the logical length of data.mdb, allocated bytes

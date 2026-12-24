@@ -1235,7 +1235,8 @@ final class PackedLongVector {
 		// then coincide with raw unsigned extrema, including ranges crossing Long.MAX_VALUE.
 		int type = compoundType(first);
 		boolean typed = type >= 0 && (varying & 0x7fL) == 0;
-		int shift = (varying & 0xffL) == 0 && ValueIds.isCoreLiteralReference(first) ? 8 : 7;
+		int shift = (varying & (1L << ValueIds.CORE_LITERAL_ORDINAL_SHIFT) - 1) == 0
+				&& ValueIds.isCoreLiteralReference(first) ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 7;
 		if (typed) {
 			considerPlan(scratch, MODE_FOR_TYPED_PAYLOAD, type,
 					unsignedWidth((last >>> shift) - (base >>> shift)), count, typedBase(base, shift), count);
@@ -1351,15 +1352,15 @@ final class PackedLongVector {
 		return (int) (value >>> 1 & 0x3f);
 	}
 
-	// A typed base needs at most 57 bits. For homogeneous stored literals, bit 63 marks
-	// an eight-bit tag and bit 62 holds its top bit. Adding an ordinal residual or delta
-	// cannot carry into either flag. Mixed tags retain the seven-bit representation.
+	// A typed base needs at most 57 bits. For stored literals of one core datatype, bit 63 marks a base that holds
+	// the ordinal alone and bits 57-62 hold the datatype tag. Adding an ordinal residual or delta cannot carry into
+	// them. Mixed datatypes retain the seven-bit representation.
 	private static long typedBase(long value, int shift) {
-		return shift == 8 ? Long.MIN_VALUE | ((value & 0x80L) << 55) | (value >>> 8) : value >>> 7;
+		return shift == 7 ? value >>> 7 : Long.MIN_VALUE | (value >>> 7 & 0x3fL) << 57 | value >>> shift;
 	}
 
 	private static int typedShift(long base) {
-		return base < 0 ? 8 : 7;
+		return base < 0 ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 7;
 	}
 
 	private static long payloadBase(long base) {
@@ -1368,7 +1369,8 @@ final class PackedLongVector {
 
 	private static long restoreTypedId(long payload, int type) {
 		long tag = (long) type << 1;
-		return payload < 0 ? (payload << 8) | ((payload >>> 55) & 0x80L) | tag : (payload << 7) | tag;
+		return payload < 0 ? payload << ValueIds.CORE_LITERAL_ORDINAL_SHIFT | (payload >>> 57 & 0x3fL) << 7 | tag
+				: payload << 7 | tag;
 	}
 
 	private static long typedTargetResidual(long target, long base, int type) {

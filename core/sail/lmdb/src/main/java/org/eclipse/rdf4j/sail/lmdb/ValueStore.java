@@ -5099,14 +5099,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					PointerBuffer handle = stack.mallocPointer(1);
 					E(mdb_cursor_open(txn, dbi, handle));
 					cursor = handle.get(0);
-					long lowerBound = ordinal << 8;
+					long lowerBound = ordinal << ValueIds.CORE_LITERAL_ORDINAL_SHIFT;
 					MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(ValueStoreRecordCodec.idKey(lowerBound)));
 					MDBVal data = MDBVal.calloc(stack);
 					int rc = mdb_cursor_get(cursor, key, data, MDB_SET_RANGE);
-					// Ordinary references for ordinals 2n and 2n+1 can interleave the typed codes for n.
+					// Ordinary references for ordinals 64n through 64n+63 can interleave the datatype tags for n.
 					while (rc == MDB_SUCCESS && isIdKey(key.mv_data())) {
 						long id = data2id(key.mv_data());
-						if ((id >>> 8) != ordinal) {
+						if ((id >>> ValueIds.CORE_LITERAL_ORDINAL_SHIFT) != ordinal) {
 							break;
 						}
 						if (ValueIds.isCoreLiteralReference(id)) {
@@ -14201,9 +14201,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				int visited = 0;
 				while (rc == MDB_SUCCESS && isIdKey(key.mv_data())) {
 					long id = data2id(key.mv_data().duplicate());
-					// Bound the scan in physical key order, even across interleaved IDs. Ordinary
-					// references have seven discriminator bits and packed literals use a full byte.
-					long ordinal = range.core() ? id >>> Byte.SIZE : ValueIds.getValue(id);
+					// Bound the scan in physical key order, even across interleaved IDs. Core literal IDs
+					// carry six datatype bits below their ordinal.
+					long ordinal = range.core() ? id >>> ValueIds.CORE_LITERAL_ORDINAL_SHIFT : ValueIds.getValue(id);
 					if (ordinal >= range.limit()) {
 						break;
 					}

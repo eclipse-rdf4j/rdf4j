@@ -60,19 +60,19 @@ class PackedLongVectorTest {
 	}
 
 	@Test
-	void storedCoreReferencesPackOnlyOrdinalsForUniformDatatypeBytes() {
+	void storedCoreReferencesPackOnlyOrdinalsForUniformDatatypes() {
 		long[] ordinals = new long[PackedLongVector.BLOCK_SIZE + 1];
 		long[] ids = new long[ordinals.length];
 		for (int i = 0; i < ordinals.length; i++) {
-			ordinals[i] = (1L << 54) + i;
+			ordinals[i] = (1L << 49) + i;
 		}
 		for (var hint : new PackedLongVector.Hint[] { PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS,
 				PackedLongVector.Hint.SORTED_SEQUENTIAL_IDS }) {
 			int ordinalBytes = PackedLongVector.encode(ordinals, 0, ordinals.length, hint).length;
-			// Stored datatype tags 1 and 2 differ only in bit 7. The mixed block must retain that bit per ID.
-			for (int tag : new int[] { 0x0c, 0x8c, -1 }) {
+			// Datatype tags 40 and 41 differ only in bit 7 of the ID. The mixed block must retain that bit per ID.
+			for (int tag : new int[] { 40, 41, -1 }) {
 				for (int i = 0; i < ids.length; i++) {
-					ids[i] = (ordinals[i] << 8) | (tag < 0 ? 0x0c | ((i & 1) << 7) : tag);
+					ids[i] = (ordinals[i] << 13) | ((tag < 0 ? 40 + (i & 1) : tag) << 7) | 10;
 				}
 				byte[] encoded = PackedLongVector.encode(ids, 0, ids.length, hint);
 				assertRoundTrip(ids, hint);

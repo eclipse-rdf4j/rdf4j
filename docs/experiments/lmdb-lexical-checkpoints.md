@@ -28,7 +28,7 @@ failure can therefore still cause a full statement replay in this candidate.
 ## Cleanup and crash boundary
 
 With value eviction enabled, an early lexical commit records each nonempty
-allocation range in the dictionary environment's `gc_meta` database. Format 9
+allocation range in the dictionary environment's `gc_meta` database. Format 10
 tracks separate ranges for namespaces, IRIs, literals and blank nodes. The key
 starts with byte `0x04`, followed by the first allocated ordinal and a one-byte
 family code. Format 2 uses one counter and omits the family code. The payload
@@ -45,8 +45,8 @@ the worker starts only after a checkpoint leaves work. Ordinary commits do
 not enqueue these candidates or drain the range inline.
 
 Each batch visits at most the worker's candidate limit of reverse keys. A
-second pass over the literal range covers packed core literals. Their low byte
-encodes the datatype, so the same ordinal has a different physical key range.
+second pass over the literal range covers packed core literals. Six datatype bits
+below their ordinal give the same ordinal a different physical key range.
 Only the indicated family and ordinal interval qualify. The
 worker checks current statements, active mappings and reference counts,
 including dependencies such as namespaces and datatypes. Uncertain IDs

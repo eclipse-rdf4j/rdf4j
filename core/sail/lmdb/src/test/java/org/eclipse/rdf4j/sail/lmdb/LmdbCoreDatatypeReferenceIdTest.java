@@ -44,8 +44,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbCoreDatatypeReferenceIdTest {
 
 	private static final String ENCODING_KEY = "literal-reference-encoding";
-	private static final String CORE_V1 = "core-byte-v1";
-	private static final long FIRST_UNENCODABLE_ORDINAL = 1L << 55;
+	private static final String CORE_V1 = "core-v1";
+	private static final long FIRST_UNENCODABLE_ORDINAL = 1L << 50;
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -182,11 +182,11 @@ class LmdbCoreDatatypeReferenceIdTest {
 
 		File marker = new File(directory, "lmdbrdf.ver");
 		assertThat(marker).isFile();
-		assertThat(Files.readString(marker.toPath())).isEqualTo("rdf4j-lmdb-core-literal-reference-byte-v1\n");
+		assertThat(Files.readString(marker.toPath())).isEqualTo("rdf4j-lmdb-core-literal-reference-v1\n");
 
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("9");
+		assertThat(properties.getVersion()).isEqualTo("10");
 		Properties raw = new Properties();
 		try (var input = Files.newInputStream(new File(directory, StoreProperties.FILE_NAME).toPath())) {
 			raw.load(input);

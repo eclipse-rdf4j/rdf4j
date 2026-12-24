@@ -35,8 +35,8 @@ class ValueIdClassificationTest {
 
 	@Test
 	void nonReferencesCannotAliasDictionaryOrdinals() {
-		for (long id : new long[] { LmdbValue.UNKNOWN_ID, 0L, 2L, 4L, 0xecL, 0x123401L, 0x123420L, 0x12340aL, 0x1234feL,
-				Long.MIN_VALUE | 0x182L, Long.MIN_VALUE | 0x1ecL }) {
+		for (long id : new long[] { LmdbValue.UNKNOWN_ID, 0L, 2L, 4L, 0xecL, 0x123401L, 0x123420L, 0x140aL, 0x200aL,
+				0x3b0aL, 0x1234feL, Long.MIN_VALUE | 0x182L, Long.MIN_VALUE | 0x1ecL, Long.MIN_VALUE | 0x340aL }) {
 			assertThat(ValueIds.isReference(id)).as("ID %x", id).isFalse();
 			assertThat(ValueIds.isLiteralReference(id)).isFalse();
 			assertThat(ValueIds.isCoreLiteralReference(id)).isFalse();
@@ -47,8 +47,8 @@ class ValueIdClassificationTest {
 
 	@Test
 	void malformedDictionaryAddressesDoNotProvideTermProofs() {
-		for (long id : new long[] { 2L, 4L, 6L, 8L, 22L, 100L, 0xecL, Long.MIN_VALUE | 0x182L,
-				Long.MIN_VALUE | 0x1ecL }) {
+		for (long id : new long[] { 2L, 4L, 6L, 8L, 22L, 100L, 0xecL, 0x140aL, 0x200aL, 0x3b0aL,
+				Long.MIN_VALUE | 0x182L, Long.MIN_VALUE | 0x1ecL, Long.MIN_VALUE | 0x340aL }) {
 			assertThat(ValueIds.termKind(id)).as("ID %x", id).isEqualTo(ValueIds.TERM_KIND_UNKNOWN);
 			assertThat(ValueIds.encodedCoreDatatypeTag(id)).isZero();
 		}
@@ -106,37 +106,30 @@ class ValueIdClassificationTest {
 	}
 
 	@Test
-	void storedDatatypeBytesAreStableAndDisjoint() {
-		int[] tags = new int[256];
+	void storedDatatypeTagsAreStable() {
 		for (int tag = 1; tag <= 53; tag++) {
-			int pair = (tag - 1) / 2;
-			int code = 2 * (pair < 10 ? pair + 6 : pair + 35) + (tag % 2 == 0 ? 128 : 0);
-			tags[code] = tag;
 			CoreDatatype datatype = ValueIds.coreDatatypeForTag(tag);
 			assertThat(datatype).isSameAs(GOLDEN_DATATYPES[tag - 1]);
-			for (long ordinal : new long[] { 1, 2, 123456, 1L << 50, (1L << 55) - 1 }) {
+			for (long ordinal : new long[] { 1, 2, 123456, 1L << 49, (1L << 50) - 1 }) {
 				long id = ValueIds.createCoreLiteralReferenceId(ordinal, datatype);
-				assertThat(id).isEqualTo((ordinal << 8) | code);
+				assertThat(id).isEqualTo((ordinal << 13) | (tag << 7) | 10);
 				assertThat(ValueIds.getIdType(id)).isEqualTo(ValueIds.T_CORE_LITERAL);
 				assertThat(ValueIds.referenceOrdinal(id)).isEqualTo(ordinal);
 				assertThat(ValueIds.createId(ValueIds.physicalType(id), ValueIds.getValue(id))).isEqualTo(id);
 				assertThat(ValueIds.coreDatatypeOfCoreLiteral(id)).isSameAs(datatype);
 				assertThat(ValueIds.encodedCoreDatatypeTag(id)).isEqualTo(tag);
+				assertThat(ValueIds.termKind(id)).isEqualTo(ValueIds.TERM_KIND_LITERAL);
 				assertThat(ValueIds.isReference(id)).isTrue();
 				assertThat(ValueIds.isInlined(id)).isFalse();
 			}
-			assertThat(ValueIds.createCoreLiteralReferenceId(1L << 55, datatype)).isZero();
+			assertThat(ValueIds.createCoreLiteralReferenceId(1L << 50, datatype)).isZero();
 		}
-		for (int code : new int[] { 0x0A, 0x7C, 0x7E, 0x8A, 0xFA, 0xFC, 0xFE }) {
-			assertThat(tags[code]).isZero();
-			assertThat(ValueIds.termKind(256L | code)).isEqualTo(ValueIds.TERM_KIND_UNKNOWN);
-			assertThat(ValueIds.isReference(256L | code)).isFalse();
+		assertThat(ValueIds.createCoreLiteralReferenceId(1_000_000, XSD.STRING)).isEqualTo(8_192_005_130L);
+		for (int tag : new int[] { 0, 54, 63 }) {
+			long id = (1L << 13) | (tag << 7) | 10;
+			assertThat(ValueIds.termKind(id)).as("tag %s", tag).isEqualTo(ValueIds.TERM_KIND_UNKNOWN);
+			assertThat(ValueIds.isReference(id)).as("tag %s", tag).isFalse();
 		}
-		assertThat(Varint.calcLengthUnsigned(8_192_005_130L)).isEqualTo(6);
-		assertThat(Varint.calcLengthUnsigned(ValueIds.createId(ValueIds.T_URI, 123456))).isEqualTo(4);
-		assertThat(Varint.calcLengthUnsigned((123456L << 8) | 2)).isEqualTo(5);
-		assertThat(Varint.calcLengthUnsigned(ValueIds.createCoreLiteralReferenceId(1_000_000, CoreDatatype.XSD.STRING)))
-				.isEqualTo(5);
 	}
 
 	@Test
