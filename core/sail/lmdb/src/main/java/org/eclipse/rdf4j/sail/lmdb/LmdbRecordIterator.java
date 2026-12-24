@@ -278,7 +278,12 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	private void releaseCursor() {
 		state.chunkReusable = false;
 		if (state.cursor != 0) {
-			txnRef.returnCursor(state.dbi, state.cursor);
+			if (state.txnRefVersion == txnRef.version()) {
+				txnRef.returnCursor(state.dbi, state.cursor);
+			} else {
+				// The reader moved to another snapshot under this cursor, which still points to pages of the old one.
+				mdb_cursor_close(state.cursor);
+			}
 			state.cursor = 0;
 		}
 	}
