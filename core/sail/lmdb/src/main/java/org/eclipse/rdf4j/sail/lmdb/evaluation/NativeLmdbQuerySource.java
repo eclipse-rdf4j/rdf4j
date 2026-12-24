@@ -3479,6 +3479,12 @@ public interface NativeLmdbQuerySource {
 			return OptionalLong.empty();
 		}
 
+		/** Exact number of (predicate, object ID) pairs in this snapshot's incoming plane, if cached. */
+		@InternalUseOnly
+		default OptionalLong incomingPairCount() {
+			return OptionalLong.empty();
+		}
+
 		/** Advisory predicate with most object keys in the cached full catalog. Never a coverage proof. */
 		default OptionalLong largestIncomingPredicate() {
 			return OptionalLong.empty();

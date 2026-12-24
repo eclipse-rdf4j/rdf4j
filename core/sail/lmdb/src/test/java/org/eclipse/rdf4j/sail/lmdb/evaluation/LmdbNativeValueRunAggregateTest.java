@@ -307,9 +307,11 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@CsvSource({ "0,Bergen,1", "128,Bergen,129", "128,code-0,1" })
 	@DefaultLocale("en")
-	void wildcardPricesSelectivePostingsBeyondLargestPredicate(@TempDir File dir) {
+	void wildcardPricesSelectivePostingsBeyondLargestPredicate(int extra, String repeated, int matches,
+			@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -328,19 +330,29 @@ class LmdbNativeValueRunAggregateTest {
 			connection.add(subject, common, vf.createLiteral("bergen"));
 			connection.add(subject, common, vf.createLiteral("bergen-extra"));
 			connection.add(subject, selective, vf.createLiteral("Bergen"));
+			// Repeating a matching or rejected object changes no candidate keys. Only matches add output rows.
+			for (int i = 0; i < extra; i++) {
+				connection.add(vf.createIRI("urn:extra:" + i), selective, vf.createLiteral(repeated));
+			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			// The largest plane contains the folded substring everywhere. Only the second
 			// plane can skip objects, and the case-sensitive residual must still run.
-			String text = "SELECT ?p WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) } LIMIT 2";
+			String text = "SELECT ?p WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) } LIMIT " + (matches + 1);
 			var query = (SailTupleQuery) connection.prepareTupleQuery(text);
 			query.setForcedLmdbExecutionStrategy("batch");
 			try (var result = query.evaluate()) {
-				assertThat(result.stream().map(r -> r.getValue("p")).toList()).containsExactly(selective);
+				assertThat(result.stream().map(r -> r.getValue("p")).toList()).hasSize(matches).containsOnly(selective);
 			}
 			assertThat(query.explain(Explanation.Level.Telemetry).toJson())
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b")
 					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*262147\\b");
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("lexicalCandidatePairsUpper=262147", "upper=full-scan");
+			if (extra > 0) {
+				// At most 262147 roots for the 262275 possible residual statements.
+				assertThat(plan).contains("meanRun=" + (262147D + extra) / 262147D);
+			}
 		} finally {
 			repository.shutDown();
 		}

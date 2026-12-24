@@ -4476,6 +4476,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return view.state().planeStatistics().predicateDomain().nodeProfile(plane(bySubject, explicit));
 	}
 
+	OptionalLong incomingPairCount(LmdbAdjacencyReadView view, boolean explicit) {
+		return plannerStatsEnabled() && exactFullSnapshot(view)
+				&& view.snapshotRevision() == view.state().appliedRevision()
+						? view.state().planeStatistics().incomingPairCount(explicit)
+						: OptionalLong.empty();
+	}
+
 	OptionalLong largestIncomingPredicate(LmdbAdjacencyReadView view, boolean explicit, int rank) {
 		return plannerStatsEnabled() && exactFullSnapshot(view)
 				? view.state().planeStatistics().largestIncomingPredicate(explicit, rank)

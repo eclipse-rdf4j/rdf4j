@@ -606,6 +606,15 @@ final class LmdbAdjacencyPlaneStatistics {
 		return largestIncomingPredicate(explicit, 0);
 	}
 
+	OptionalLong incomingPairCount(boolean explicit) {
+		PredicateDomain domain = predicateDomain;
+		if (domain == null) {
+			return OptionalLong.empty();
+		}
+		long count = explicit ? domain.explicitPairs : domain.inferredPairs;
+		return count < 0 ? OptionalLong.empty() : OptionalLong.of(count);
+	}
+
 	OptionalLong largestIncomingPredicate(boolean explicit, int rank) {
 		PredicateDomain domain = predicateDomain;
 		if (domain == null || rank < 0 || rank >= PredicateDomain.RANKS) {
@@ -624,6 +633,14 @@ final class LmdbAdjacencyPlaneStatistics {
 		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
 		private static final int RANKS = 8;
 		private final int[] incoming = new int[2 * RANKS];
+		private final long explicitPairs, inferredPairs;
+
+		private static long addPairs(long total, long keys, long quads) {
+			if (total < 0 || keys > quads || keys == 0 && quads != 0 || keys > Long.MAX_VALUE - total) {
+				return -1;
+			}
+			return total + keys;
+		}
 
 		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
@@ -631,6 +648,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			double[] quads = new double[PLANE_COUNT];
 			double[] pairs = new double[PLANE_COUNT];
 			double[] largest = new double[PLANE_COUNT];
+			long explicit = 0, inferred = 0;
 			Arrays.fill(incoming, -1);
 			for (int i = 0; i < quadCounts.length; i++) {
 				if (quadCounts[i] < 0 || keyCounts[i] < 0) {
@@ -639,6 +657,11 @@ final class LmdbAdjacencyPlaneStatistics {
 				int plane = i % PLANE_COUNT;
 				quads[plane] += quadCounts[i];
 				pairs[plane] += keyCounts[i];
+				if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					explicit = addPairs(explicit, keyCounts[i], quadCounts[i]);
+				} else if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED) {
+					inferred = addPairs(inferred, keyCounts[i], quadCounts[i]);
+				}
 				if (keyCounts[i] > largest[plane]) {
 					largest[plane] = keyCounts[i];
 				}
@@ -660,6 +683,8 @@ final class LmdbAdjacencyPlaneStatistics {
 					}
 				}
 			}
+			explicitPairs = explicit;
+			inferredPairs = inferred;
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				if (quads[plane] == 0D) {
 					profiles[plane] = new NodeProfile(0D, 0D);

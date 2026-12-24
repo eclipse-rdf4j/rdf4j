@@ -1043,6 +1043,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public OptionalLong incomingPairCount() {
+		return backingAccessMetadata().incomingPairCount();
+	}
+
+	@Override
 	public OptionalLong largestIncomingPredicate(int rank) {
 		return backingAccessMetadata().largestIncomingPredicate(rank);
 	}

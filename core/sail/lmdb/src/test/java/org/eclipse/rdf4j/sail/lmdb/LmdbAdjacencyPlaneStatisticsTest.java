@@ -65,6 +65,27 @@ class LmdbAdjacencyPlaneStatisticsTest {
 	}
 
 	@Test
+	void pairCountsRequireConsistentKeysAndExactArithmetic() {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long[] ids = { uri(1), uri(2) };
+		long[] keys = new long[8];
+		keys[plane] = 1L << 53;
+		keys[4 + plane] = 1;
+		assertThat(LmdbAdjacencyPlaneStatistics.base(ids, keys, keys).incomingPairCount(true))
+				.hasValue((1L << 53) + 1);
+		keys[plane] = Long.MAX_VALUE;
+		var overflow = LmdbAdjacencyPlaneStatistics.base(ids, keys, keys);
+		assertThat(overflow.incomingPairCount(true)).isEmpty();
+		assertThat(overflow.incomingPairCount(false)).hasValue(0);
+		long[] quads = keys.clone();
+		quads[plane] = 2;
+		for (long count : new long[] { 0, 3 }) {
+			keys[plane] = count;
+			assertThat(LmdbAdjacencyPlaneStatistics.base(ids, quads, keys).incomingPairCount(true)).isEmpty();
+		}
+	}
+
+	@Test
 	void incomingRanksStayBoundedAndSnapshotLocal() {
 		int explicit = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		int inferred = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
@@ -80,13 +101,18 @@ class LmdbAdjacencyPlaneStatisticsTest {
 			assertThat(base.largestIncomingPredicate(true, rank)).hasValue(ids[9 - rank]);
 			assertThat(base.largestIncomingPredicate(false, rank)).hasValue(ids[rank]);
 		}
+		assertThat(base.incomingPairCount(true)).hasValue(56);
+		assertThat(base.incomingPairCount(false)).hasValue(45);
 		assertThat(base.largestIncomingPredicate(true, 8)).isEmpty();
 		assertThat(base.largestIncomingPredicate(false, -1)).isEmpty();
 		var delta = new LmdbAdjacencyPlaneStatistics.UpdateBuilder();
 		delta.add(ids[9], explicit, -10, -10);
 		var fresh = base.with(delta.build());
 		assertThat(fresh.largestIncomingPredicate(true, 1)).isEmpty();
+		assertThat(fresh.incomingPairCount(true)).isEmpty();
 		fresh.predicateDomain();
+		assertThat(fresh.incomingPairCount(true)).hasValue(46);
+		assertThat(base.incomingPairCount(true)).hasValue(56);
 		assertThat(fresh.largestIncomingPredicate(true, 7)).hasValue(ids[0]);
 		assertThat(fresh.largestIncomingPredicate(true, 0)).hasValue(ids[8]);
 		assertThat(base.largestIncomingPredicate(true, 0)).hasValue(ids[9]);

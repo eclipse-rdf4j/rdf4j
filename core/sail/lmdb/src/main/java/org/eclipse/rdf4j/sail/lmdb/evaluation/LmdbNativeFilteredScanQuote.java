@@ -252,17 +252,28 @@ final class LmdbNativeFilteredScanQuote {
 			var streaming = scaled(original.streaming());
 			double inspected = candidates;
 			double residualPass = pass;
+			double meanRun = fused ? direction.run() : 1D;
 			if (fused && direction.posting() != null) {
 				startup = startup.plus(direction.posting().setup());
 				// Only the batch seek skips whole runs. Preserve the common expected output population
 				// when scaling its input work, including the cost of packing and returning every match.
 				inspected = Math.min(candidates, Math.max(1D, candidates - direction.posting().savedRoots()));
 				residualPass = Math.min(1D, pass * candidates / inspected);
+				// A surviving ID may have many more subjects than a skipped ID. Bound only
+				// the expected object checks for this posting route, never its output or fallback.
+				long pairs = row.source.accessMetadata().incomingPairCount().orElse(-1);
+				if (pairs >= direction.posting().savedRoots()) {
+					long upper = pairs - direction.posting().savedRoots();
+					meanRun = Math.max(meanRun, inspected / Math.max(1L, upper));
+					if (row.runtimePlan != null) {
+						row.runtimePlan.lexicalCandidatePairsUpper(upper);
+					}
+				}
 				streaming = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), streaming,
 						inspected / candidates);
 			}
 			proposal.withCostQuote(quote(startup, streaming, inspected, residualPass,
-					fused ? 1 : width, fused ? first : 1, fused ? direction.run() : 1D, batch, fused,
+					fused ? 1 : width, fused ? first : 1, meanRun, batch, fused,
 					same ? prefix : null, first, Feature.GENERATED_ROW,
 					LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero()));
 		}
