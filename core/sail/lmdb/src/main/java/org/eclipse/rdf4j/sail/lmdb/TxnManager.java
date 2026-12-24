@@ -1316,6 +1316,8 @@ final class TxnManager {
 
 		// Main database, contexts, and explicit/inferred databases for 24 full and two partial indexes.
 		private static final int MAX_DBI = 54;
+		/** Enough for the indexes and subjects a star join alternates between. */
+		private static final int MAX_PARKED_STATES = 4;
 
 		private final boolean poolCursors = true;
 		private final long[][] cursorPool;
@@ -1622,7 +1624,64 @@ final class TxnManager {
 			}
 		}
 
+		/**
+		 * States of finished record iterators whose cursor is still on a decoded chunk, the least recently used first.
+		 * A join looks up the same few neighbouring entries again and again, so many lookups find their rows there
+		 * without calling LMDB. A parked cursor lives exactly as long as those in {@link #cursorPool}.
+		 */
+		private final LmdbRecordIterator.State[] parkedStates = new LmdbRecordIterator.State[MAX_PARKED_STATES];
+		private int parkedStateCount;
+
+		/**
+		 * Returns a state for a record iterator over {@code dbi} that starts at {@code target}: a parked one whose
+		 * chunk covers the target if there is one, otherwise one that needs a cursor. Caller holds this reader's
+		 * monitor.
+		 */
+		LmdbRecordIterator.State takeState(int dbi, long[] target) {
+			for (int i = parkedStateCount - 1; i >= 0; i--) {
+				if (parkedStates[i].covers(dbi, version, target)) {
+					return removeParkedState(i);
+				}
+			}
+			if (parkedStateCount == MAX_PARKED_STATES) {
+				LmdbRecordIterator.State state = removeParkedState(0);
+				returnCursor(state.dbi(), state.takeCursor());
+				return state;
+			}
+			return valuePool.getState();
+		}
+
+		/**
+		 * Keeps the state of a finished record iterator, including its cursor, for {@link #takeState}. Caller holds
+		 * this reader's monitor.
+		 *
+		 * @return {@code false} if the state is of no use to later lookups; it then still belongs to the caller
+		 */
+		boolean parkState(LmdbRecordIterator.State state) {
+			if (!owned || closed || idle || !active || parkedStateCount == MAX_PARKED_STATES
+					|| !state.isParkable(version)) {
+				return false;
+			}
+			parkedStates[parkedStateCount++] = state;
+			return true;
+		}
+
+		private LmdbRecordIterator.State removeParkedState(int index) {
+			LmdbRecordIterator.State state = parkedStates[index];
+			parkedStateCount--;
+			for (int i = index; i < parkedStateCount; i++) {
+				parkedStates[i] = parkedStates[i + 1];
+			}
+			parkedStates[parkedStateCount] = null;
+			return state;
+		}
+
 		void closeCursors() {
+			while (parkedStateCount > 0) {
+				LmdbRecordIterator.State state = removeParkedState(parkedStateCount - 1);
+				mdb_cursor_close(state.takeCursor());
+				valuePool.free(state);
+			}
 			for (int i = 0; i < cursorPool.length; i++) {
 				synchronized (cursorPool[i]) {
 					while (cursorPoolIndex[i] > 0) {

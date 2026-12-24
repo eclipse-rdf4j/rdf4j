@@ -179,6 +179,10 @@ class ChunkInputRoundTripTest {
 									Integer.signum(cmp));
 							assertArrayEquals(tuples[expected], Arrays.copyOf(input.current(), ELEMENTS));
 						}
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[0], target, ELEMENTS)),
+								Integer.signum(input.compareFirstTo(target)));
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[tuples.length - 1], target, ELEMENTS)),
+								Integer.signum(input.compareKeyTo(target)));
 						if (withConsumer) {
 							assertEquals(expected - skippedFrom, skippedCount[0]);
 							for (int i = 0; i < skippedCount[0]; i++) {
@@ -212,7 +216,11 @@ class ChunkInputRoundTripTest {
 			long[] tuple = new long[ELEMENTS];
 			System.arraycopy(prefix, 0, tuple, 0, splitPoint);
 			for (int e = splitPoint; e < ELEMENTS; e++) {
-				tuple[e] = random.nextInt(16) == 0 ? randomValue(random) : random.nextInt(3);
+				tuple[e] = switch (random.nextInt(32)) {
+				case 0 -> randomValue(random);
+				case 1 -> Long.MAX_VALUE;
+				default -> random.nextInt(3);
+				};
 			}
 			tuples[t] = tuple;
 		}
@@ -226,13 +234,13 @@ class ChunkInputRoundTripTest {
 		return Arrays.copyOf(tuples, distinct);
 	}
 
-	/** A stored tuple, or one with some trailing elements replaced by small values or by zero. */
+	/** A stored tuple, or one with some trailing elements replaced by zeros, small values or the greatest value. */
 	private static long[] clusteredTarget(SplittableRandom random, long[][] tuples) {
 		long[] target = tuples[random.nextInt(tuples.length)].clone();
 		int from = random.nextInt(ELEMENTS + 1);
 		boolean zeros = random.nextBoolean();
 		for (int e = from; e < ELEMENTS; e++) {
-			target[e] = zeros ? 0 : random.nextInt(4);
+			target[e] = zeros ? 0 : random.nextInt(8) == 0 ? Long.MAX_VALUE : random.nextInt(4);
 		}
 		return target;
 	}

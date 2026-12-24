@@ -34,10 +34,10 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
  * </p>
  * <p>
  * Every element of a column has the same bit width, so any tuple can be read directly from its index. {@link #seek}
- * uses that for a binary search that reads only the elements it compares. A run of {@link #next()} calls reads its
- * first {@link #DIRECT_ROWS} tuples directly, which is all a point lookup needs, and then unpacks the remaining tuples
- * column by column into a scratch array. That array stays valid until the next {@link #reset}, so {@link #rewind()}
- * replays it.
+ * uses that to binary-search one column after the other, reading only the elements it compares. A run of
+ * {@link #next()} calls reads its first {@link #DIRECT_ROWS} tuples directly, which is all a point lookup needs, and
+ * then unpacks the remaining tuples column by column into a scratch array. That array stays valid until the next
+ * {@link #reset}, so {@link #rewind()} replays it.
  * </p>
  * <p>
  * All reads use absolute positions, so decoding never moves the position of either buffer.
@@ -233,6 +233,9 @@ public final class ChunkInput {
 	/** Reads element {@code e} of value tuple {@code index}; packed bits are little-endian in any buffer. */
 	private long read(int e, int index) {
 		final int width = bitWidths[e];
+		if (width == 0) {
+			return minimums[e];
+		}
 		final int bit = index * width;
 		final int pos = columnPositions[e] + (bit >>> 3);
 		// Near the end of the section, load its last 8 bytes instead and shift out the bytes before the element.
@@ -389,19 +392,11 @@ public final class ChunkInput {
 			return -1;
 		}
 
-		int low = from;
+		final int low;
 		if (compareKeyTo(targetTuple) < 0) {
 			low = valueCount + 1;
 		} else {
-			int high = valueCount;
-			while (low < high) {
-				final int middle = (low + high) >>> 1;
-				if (isBelow(middle, targetTuple)) {
-					low = middle + 1;
-				} else {
-					high = middle;
-				}
-			}
+			low = lowerBound(from, targetTuple);
 		}
 
 		if (output != null) {
@@ -434,20 +429,104 @@ public final class ChunkInput {
 		return compareTuples(keyTuple, targetTuple, elements);
 	}
 
-	/** Whether value tuple {@code index} is smaller than the target. */
-	private boolean isBelow(int index, long[] target) {
-		final int sp = splitPoint;
-		for (int e = 0; e < sp; e++) {
+	/**
+	 * Compares the first, smallest tuple of the current chunk with {@code targetTuple}. The counterpart of
+	 * {@link #compareKeyTo(long[])}: it has the same precondition and is public for the same callers.
+	 *
+	 * @param targetTuple tuple to compare with
+	 * @return a negative number, zero or a positive number as the first tuple is less than, equal to or greater than
+	 *         {@code targetTuple}
+	 */
+	@InternalUseOnly
+	public int compareFirstTo(long[] targetTuple) {
+		if (valueCount == 0) {
+			return compareKeyTo(targetTuple);
+		}
+		for (int e = 0, n = elements; e < n; e++) {
+			final int comparison = Long.compare(e < splitPoint ? keyTuple[e] : read(e, 0), targetTuple[e]);
+			if (comparison != 0) {
+				return comparison;
+			}
+		}
+		return 0;
+	}
+
+	/**
+	 * Returns the index of the first value tuple from {@code from} on that is not smaller than the target, or
+	 * {@link #valueCount} if there is none.
+	 */
+	private int lowerBound(int from, long[] target) {
+		// Elements are never negative, so trailing zeros of the target, which stand for the unbound fields of a lookup,
+		// make no tuple smaller than it: only the columns before them need to be searched.
+		int columns = elements;
+		while (columns > 0 && target[columns - 1] == 0) {
+			columns--;
+		}
+		for (int e = 0; e < splitPoint; e++) {
 			if (keyTuple[e] != target[e]) {
-				return keyTuple[e] < target[e];
+				return keyTuple[e] < target[e] ? valueCount : from;
 			}
 		}
-		for (int e = sp, n = elements; e < n; e++) {
-			final long value = read(e, index);
-			if (value != target[e]) {
-				return value < target[e];
+		// Invariant: the tuples from low to high - 1 equal the target in the columns searched so far, so the next
+		// column
+		// ascends among them. Tuples before low are smaller than the target, tuples from high on are greater.
+		int low = from;
+		int high = valueCount;
+		for (int e = splitPoint; e < columns && low < high; e++) {
+			low = lowerBound(e, target[e], low, high);
+			if (e + 1 < columns && target[e] != Long.MAX_VALUE) {
+				high = lowerBound(e, target[e] + 1, low, high);
 			}
 		}
-		return false;
+		return low;
+	}
+
+	/**
+	 * Returns the first index from {@code low} to {@code high - 1} at which column {@code e} is not smaller than
+	 * {@code value}, or {@code high} if there is none. The column must ascend in that range.
+	 */
+	private int lowerBound(int e, long value, int low, int high) {
+		final long distance = value - minimums[e];
+		if (distance <= 0) {
+			return low;
+		}
+		// Compare packed offsets: the smallest one that is not below value is its distance, rounded up to a multiple of
+		// 1 << shift. The sum may exceed 63 bits, which the unsigned shift takes into account.
+		final int shift = shifts[e];
+		final long bound = (distance + ((1L << shift) - 1)) >>> shift;
+		final long mask = masks[e];
+		if (bound > mask) {
+			return high; // no offset of this width reaches it; always the case for a constant column
+		}
+		final int width = bitWidths[e];
+		if (width > MAX_SINGLE_LOAD_BIT_WIDTH || bigEndian) {
+			while (low < high) {
+				final int middle = (low + high) >>> 1;
+				if (read(e, middle) < value) {
+					low = middle + 1;
+				} else {
+					high = middle;
+				}
+			}
+			return low;
+		}
+		final ByteBuffer vb = valueBuffer;
+		final int start = columnPositions[e];
+		final int lastLoad = lastLoadPosition;
+		// Halve the range without branching on the comparison, whose outcome is unpredictable: the number of rounds
+		// then
+		// depends only on the size of the range.
+		int remaining = high - low;
+		while (remaining > 0) {
+			final int half = (remaining + 1) >>> 1;
+			final int bit = (low + half - 1) * width;
+			final int pos = start + (bit >>> 3);
+			final int loadPos = Math.min(pos, lastLoad); // see read()
+			final long offset = (vb.getLong(loadPos) >>> ((bit & 7) + ((pos - loadPos) << 3))) & mask;
+			// all ones if offset < bound; neither exceeds 63 bits, so the difference cannot overflow
+			low += half & (int) ((offset - bound) >> 63);
+			remaining -= half;
+		}
+		return low;
 	}
 }
