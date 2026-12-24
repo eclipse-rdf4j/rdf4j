@@ -834,6 +834,46 @@ final class LmdbNativeValueCodec {
 
 		private long[] matches;
 
+		// One bit per selected input lane, independent of the physical slot index. Never touch
+		// the selection until all dictionary callbacks have completed. -1 cannot be a 32-bit mask.
+		long foldedSelection(NativeLmdbQuerySource source, NativeBatch batch, int slot, int start, int count,
+				long[] mask) {
+			assert count > 0 && count <= WIDTH && literal.folded != null && accepted == null;
+			int base = slot * batch.capacity;
+			for (int i = 0; i < count; i++) {
+				ids[i] = batch.slots[base + batch.selection[start + i]];
+				weights[i] = 1;
+			}
+			while (source instanceof SyntheticValueSource scope) {
+				if (scope.executionContext() != null && scope.executionContext().isClosed()) {
+					return -1;
+				}
+				for (int i = 0; i < count; i++) {
+					if (scope.synthetic(ids[i])) {
+						return -1;
+					}
+				}
+				source = scope.delegate;
+			}
+			if (source.idSpace() != store) {
+				return -1;
+			}
+			mask[0] = 0;
+			sum = 0;
+			offset = 0;
+			packedRoots = 0;
+			matches = mask;
+			try {
+				int references = positions == null ? count : collectReferences(count);
+				if (references < 0 || references > 0 && (!visit(references) || next != references)) {
+					return -1;
+				}
+				return mask[0];
+			} finally {
+				matches = null;
+			}
+		}
+
 		long reduce(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page, RowState row, long[] mask) {
 			matches = mask;
 			try {

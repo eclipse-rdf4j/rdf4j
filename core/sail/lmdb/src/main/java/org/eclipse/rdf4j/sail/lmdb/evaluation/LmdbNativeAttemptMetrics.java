@@ -199,6 +199,7 @@ public final class LmdbNativeAttemptMetrics {
 	private long nativeTopKCandidates;
 	private long nativeTopKReplacements;
 	private long chunkEngaged;
+	private long partitionBatchRows;
 	private long chunkRunReplays;
 	private long chunkMemoReplays;
 	private long chunkCsrBackedProbes;
@@ -597,6 +598,14 @@ public final class LmdbNativeAttemptMetrics {
 		}
 	}
 
+	void recordPartitionBatchRows(int rows) {
+		if (committed) {
+			parent.recordPartitionBatchRows(rows);
+		} else if (!direct) {
+			partitionBatchRows += rows;
+		}
+	}
+
 	void recordChunkEngaged() {
 		if (committed) {
 			parent.recordChunkEngaged();
@@ -808,6 +817,7 @@ public final class LmdbNativeAttemptMetrics {
 		nativeTopKCandidates += child.nativeTopKCandidates;
 		nativeTopKReplacements += child.nativeTopKReplacements;
 		chunkEngaged += child.chunkEngaged;
+		partitionBatchRows += child.partitionBatchRows;
 		chunkRunReplays += child.chunkRunReplays;
 		chunkMemoReplays += child.chunkMemoReplays;
 		chunkCsrBackedProbes += child.chunkCsrBackedProbes;
@@ -895,6 +905,7 @@ public final class LmdbNativeAttemptMetrics {
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeTopKCandidatesActual", completed.nativeTopKCandidates);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeTopKReplacementsActual", completed.nativeTopKReplacements);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeChunkEngagedActual", completed.chunkEngaged);
+		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPartitionBatchRowsActual", completed.partitionBatchRows);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeChunkRunReplaysActual", completed.chunkRunReplays);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeChunkMemoReplaysActual", completed.chunkMemoReplays);
 		LmdbNativeExplain.addRuntimeMetric(target, "nativeChunkCsrBackedProbesActual", completed.chunkCsrBackedProbes);

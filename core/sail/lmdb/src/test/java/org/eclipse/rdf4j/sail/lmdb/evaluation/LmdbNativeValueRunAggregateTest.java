@@ -2150,6 +2150,78 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = LmdbNativeChunkPipeline.EXTERNAL_ROOT_CANDIDATE_PROPERTY, value = "true")
+	@DefaultLocale("en")
+	void parallelIdentifierJoinBatchesSelectedLanes(boolean mixed, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(true)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var inventory = vf.createIRI("urn:inventory");
+			var tag = vf.createIRI("urn:tag");
+			var expected = new ArrayList<String>();
+			connection.begin();
+			for (int i = 0; i < 8195; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				String text = (i % 5 == 0 ? "GrO" : "grx") + i;
+				boolean iri = mixed && i % 509 == 0;
+				connection.add(subject, inventory, iri ? vf.createIRI("urn:" + text)
+						: vf.createLiteral(i % 2 == 0 ? text : "Ærlig-" + text));
+				for (int k = 0; k < 2 + i % 3; k++) {
+					connection.add(subject, tag, vf.createIRI("urn:t" + k));
+					if (i % 5 == 0) {
+						expected.add(subject.stringValue() + " " + k);
+					}
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:inventory> ?id . ?s <urn:tag> ?t . "
+					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'gro')) }";
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy("parallelAggregation");
+			try (var rows = query.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(expected.size()));
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("nativeChunkEngagedActual=", "nativeExecutionPath=parallelAggregation");
+			assertThat(plan).contains("lexicalPartitionBatchRowsActual=");
+			if (mixed) {
+				assertThat(plan).containsPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			} else {
+				assertThat(plan).doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			}
+			var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?t" + body);
+			select.setIncludeInferred(false);
+			select.setLmdbResultCacheRequested(false);
+			select.setForcedLmdbExecutionStrategy("parallelPipelines");
+			try (var rows = select.evaluate()) {
+				assertThat(rows.stream()
+						.map(binding -> binding.getValue("s").stringValue() + " "
+								+ binding.getValue("t").stringValue().substring("urn:t".length()))
+						.toList())
+								.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.contains("nativeExecutionPath=parallelPipelines", "lexicalPartitionBatchRowsActual=");
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@CsvSource({ "true,false", "false,false", "true,true" })
 	@DefaultLocale("en")
 	void factorizedIdentifierJoinsFilterObjectRuns(boolean covered, boolean spill, @TempDir File dir) {
