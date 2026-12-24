@@ -47,6 +47,7 @@ class LmdbEstimatorArchitectureTest {
 			"LmdbMappedFilterEvidence.java",
 			"LmdbMissingIriFilterEvidence.java",
 			"LmdbPackedPlanningRows.java",
+			"LmdbPatternFilterEvidence.java",
 			"LmdbPlanningRevisionCapture.java",
 			"LmdbPropertyPathEstimator.java",
 			"LmdbProviderViews.java",

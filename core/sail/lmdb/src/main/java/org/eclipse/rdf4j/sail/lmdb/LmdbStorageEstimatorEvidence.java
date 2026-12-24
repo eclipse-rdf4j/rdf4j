@@ -51,7 +51,6 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** Collects storage and Frontier evidence without embedding selection policy. */
 final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource {
-	private static final int MAX_EXACT_FILTER_ZERO_SCANNED_ROWS = 4_096;
 	private static final int MAX_EXACT_FILTER_DISTINCT_TERMS = 4_096;
 
 	private final LmdbLearnedFilterSelectivity learned;
@@ -59,6 +58,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	private final LmdbMissingIriFilterEvidence missingIriFilterEvidence;
 	private final LmdbStatementPatternCardinalitySource cardinalities;
 	private final LmdbFilterSelectivityStats filters;
+	private final LmdbPatternFilterEvidence patternFilters;
 	private final LmdbOperatorFeedbackStats feedback;
 	private final LmdbPropertyPathEstimator propertyPaths;
 	private final LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator;
@@ -123,6 +123,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		this.missingIriFilterEvidence = new LmdbMissingIriFilterEvidence(valueStore);
 		this.cardinalities = cardinalities;
 		this.filters = filters;
+		this.patternFilters = filters == null ? null : new LmdbPatternFilterEvidence(filters);
 		this.feedback = feedback;
 		this.finiteJoinSurfaceEstimator = finiteJoinSurfaceEstimator;
 		this.exactFiniteSurfaceProvider = exactFiniteSurfaceProvider;
@@ -470,40 +471,50 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			return mappedFilters.estimate(pattern, condition, context.readPopulation(), context.frontierPlaneMask(),
 					context.frontierSnapshotEpoch());
 		}
-		if (filters != null) {
-			Optional<FilterEvidence> evidence = filterEvidence(pattern, condition, context);
-			if (evidence.isPresent()) {
-				return evidence;
-			}
-			if (exactFilterZeroProbePermitted(context) && !exactSurfaceExceedsZeroProbeBound(inputEstimate)) {
-				Optional<FilterEvidence> boundedZero = exactBoundedFilterZero(pattern, condition);
-				if (boundedZero.isPresent()) {
-					return boundedZero;
-				}
+		Optional<FilterEvidence> sampled = filters == null ? Optional.empty()
+				: patternFilters.sampled(pattern, condition, context);
+		if (sampled.isEmpty() && filters != null && exactFilterZeroProbePermitted(context)
+				&& !exactSurfaceExceedsZeroProbeBound(inputEstimate)) {
+			Optional<FilterEvidence> exactZero = patternFilters.exactZero(pattern, condition);
+			if (exactZero.isPresent()) {
+				return exactZero;
 			}
 		}
-		if (learned != null && context.evidencePolicy() != EstimateContext.EvidencePolicy.SNAPSHOT_ONLY) {
-			Filter synthetic = new Filter((TupleExpr) LmdbValueIdFilter.semanticClone(input), condition.clone());
-			// Retain the proved domains of every tuple input, including scalar subqueries.
-			PlanningGraphDomains.compose(synthetic);
-			LmdbFilterReadContext readContext = context.filterReadContext();
-			EvaluationStatistics.FilterPassEstimate estimate = readContext != null
-					&& readContext.family().ownerToken() == learned.outcomeOwnerToken()
-					&& readContext.allows(synthetic, context)
-							? learned.estimateQualified(valueStore, readContext.read().dataEpoch(), synthetic,
-									readContext.read())
-							: null;
-			if (estimate == null) {
-				// Keep the original legacy namespace separate; a source-less key cannot address new read keys.
-				estimate = learned.estimateQualified(valueStore, context.snapshotVersion(), synthetic);
-			}
-			if (estimate != null && validPassRatio(estimate.getPassRatio())) {
-				return Optional.of(new FilterEvidence(estimate.getPassRatio(), estimate.getLower95PassRatio(),
-						estimate.getUpper95PassRatio(), estimate.getConfidenceScore(), false,
-						estimate.getSource().name().toLowerCase()));
-			}
+		// Of a sample and what executions have taught, the more reliable one is used, as in LmdbFilterPassSelection.
+		Optional<FilterEvidence> taught = learnedFilterEvidence(pattern, condition, context);
+		if (taught.isPresent()
+				&& (sampled.isEmpty() || taught.get().confidence() > sampled.get().confidence())) {
+			return taught;
+		}
+		if (sampled.isPresent()) {
+			return sampled;
 		}
 		return finiteConstantFilterEvidence(pattern, condition, inputEstimate);
+	}
+
+	private Optional<FilterEvidence> learnedFilterEvidence(StatementPattern pattern, ValueExpr condition,
+			EstimateContext context) {
+		if (learned == null || context.evidencePolicy() == EstimateContext.EvidencePolicy.SNAPSHOT_ONLY) {
+			return Optional.empty();
+		}
+		Filter synthetic = new Filter((TupleExpr) LmdbValueIdFilter.semanticClone(pattern), condition.clone());
+		// Retain the proved domains of every tuple input, including scalar subqueries.
+		PlanningGraphDomains.compose(synthetic);
+		LmdbFilterReadContext readContext = context.filterReadContext();
+		EvaluationStatistics.FilterPassEstimate estimate = readContext != null
+				&& readContext.family().ownerToken() == learned.outcomeOwnerToken()
+				&& readContext.allows(synthetic, context)
+						? learned.estimateQualified(valueStore, readContext.read().dataEpoch(), synthetic,
+								readContext.read())
+						: null;
+		if (estimate == null) {
+			// Keep the original legacy namespace separate; a source-less key cannot address new read keys.
+			estimate = learned.estimateQualified(valueStore, context.snapshotVersion(), synthetic);
+		}
+		return estimate == null || !validPassRatio(estimate.getPassRatio()) ? Optional.empty()
+				: Optional.of(new FilterEvidence(estimate.getPassRatio(), estimate.getLower95PassRatio(),
+						estimate.getUpper95PassRatio(), estimate.getConfidenceScore(), false,
+						estimate.getSource().name().toLowerCase()));
 	}
 
 	private static boolean exactFilterZeroProbePermitted(EstimateContext context) {
@@ -514,7 +525,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 
 	private static boolean exactSurfaceExceedsZeroProbeBound(BagEstimate inputEstimate) {
 		return LmdbEstimateClassification.databaseExact(inputEstimate)
-				&& inputEstimate.rows() > MAX_EXACT_FILTER_ZERO_SCANNED_ROWS;
+				&& inputEstimate.rows() > LmdbPatternFilterEvidence.MAX_EXACT_ZERO_SCANNED_ROWS;
 	}
 
 	private Optional<FilterEvidence> exactMandatoryPatternFilterZero(TupleExpr input, ValueExpr condition,
@@ -529,43 +540,12 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			if (!pattern.getAssuredBindingNames().containsAll(conditionVariables)) {
 				continue;
 			}
-			FilterEvidence evidence = filterEvidence(pattern, condition, context).orElse(null);
-			if (evidence != null && evidence.complete() && evidence.passRatio() == 0.0d) {
-				return Optional.of(evidence);
-			}
-			Optional<FilterEvidence> boundedZero = exactBoundedFilterZero(pattern, condition);
+			Optional<FilterEvidence> boundedZero = patternFilters.exactZero(pattern, condition);
 			if (boundedZero.isPresent()) {
 				return boundedZero;
 			}
 		}
 		return Optional.empty();
-	}
-
-	private Optional<FilterEvidence> exactBoundedFilterZero(StatementPattern pattern, ValueExpr condition) {
-		Filter synthetic = new Filter(pattern.clone(), condition.clone());
-		if (!filters.isExactBoundedFilterZero(synthetic, pattern, MAX_EXACT_FILTER_ZERO_SCANNED_ROWS)) {
-			return Optional.empty();
-		}
-		return Optional.of(new FilterEvidence(0.0d, 0.0d, 0.0d, 1.0d, true,
-				"lmdb-exact-leaf-filter-surface"));
-	}
-
-	private Optional<FilterEvidence> filterEvidence(StatementPattern pattern, ValueExpr condition,
-			EstimateContext context) {
-		if (context.evidencePolicy() == EstimateContext.EvidencePolicy.SNAPSHOT_ONLY) {
-			return Optional.empty();
-		}
-		Filter synthetic = new Filter(pattern.clone(), condition.clone());
-		EvaluationStatistics.FilterPassEstimate estimate = LmdbFilterPassSelection
-				.sampledFilterPass(filters.estimateCachedFilterPass(synthetic, pattern));
-		if (estimate == null) {
-			estimate = LmdbFilterPassSelection.sampledFilterPass(filters.estimateLiveFilterPass(synthetic, pattern));
-		}
-		if (estimate == null) {
-			return Optional.empty();
-		}
-		return Optional.of(new FilterEvidence(estimate.getPassRatio(), estimate.getLower95PassRatio(),
-				estimate.getUpper95PassRatio(), estimate.getConfidenceScore(), false, "sampled"));
 	}
 
 	private Optional<FilterEvidence> finiteConstantFilterEvidence(StatementPattern pattern, ValueExpr condition,

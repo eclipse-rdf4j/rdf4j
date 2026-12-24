@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
@@ -43,8 +44,10 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -55,6 +58,7 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.AASGenerator;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.estimation.QuadSnapshotIdentity;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -65,7 +69,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 /**
  * Within one planning a filter has one sampled answer: the first one, a ratio or the refusal of the sample. The
  * alternatives that a search compares are then priced with the same ratio, whatever a retry or the background sampler
- * publishes in the meantime. The next planning asks again.
+ * publishes in the meantime, and with the ratio that the estimates of the filtered patterns rest on. The next planning
+ * asks again.
  */
 class LmdbFilterAnswerPerPlanningTest {
 
@@ -73,11 +78,16 @@ class LmdbFilterAnswerPerPlanningTest {
 	private static final String NS = "urn:answer:";
 	private static final IRI NAME = VF.createIRI(NS, "name");
 	private static final IRI GROUP = VF.createIRI(NS, "group");
+	private static final IRI AGE = VF.createIRI(NS, "age");
 	private static final int PEOPLE = 400;
 	private static final long SAMPLE_LIMIT_MILLIS = 500L;
 	private static final String PREFIX = "PREFIX ex: <" + NS + "> ";
 	private static final String FILTERED_NAME = PREFIX
 			+ "SELECT * WHERE { ?s ex:name ?x FILTER(CONTAINS(STR(?x), \"3\")) }";
+	private static final String NOBODY_THAT_OLD = PREFIX + "SELECT * WHERE { ?s ex:age ?age FILTER(?age > 1000) }";
+	private static final String NOBODY_THAT_OLD_NAMED = PREFIX
+			+ "SELECT * WHERE { ?s ex:age ?age ; ex:name ?x . FILTER(?age > 1000) }";
+	private static final int ROWS_ABOVE_THE_PROBE_LIMIT = 4_200;
 	private static final PatternFilterSampleEstimate NONE = new PatternFilterSampleEstimate(-1.0d, -1L);
 	private static final String AAS_QUERY = """
 			PREFIX aas: <https://admin-shell.io/aas/3/>
@@ -362,6 +372,88 @@ class LmdbFilterAnswerPerPlanningTest {
 		}
 	}
 
+	// ------------------------------------------------------------------------------- the evidence reader of the engine
+
+	/** The estimate of a filtered pattern rests on the sample that the search gets for the same filter. */
+	@Test
+	void theEvidenceOfAFilteredPatternIsTheKeptSample(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, config(true, false), false)) {
+			Filter filter = filter(FILTERED_NAME);
+			long attempts = fixture.stats.foregroundSampleAttempts();
+			PatternFilterSampleEstimate kept;
+			FilterEvidence evidence;
+			try (LmdbPlanningMemo ignored = LmdbPlanningMemo.open(fixture)) {
+				evidence = fixture.evidence(filter, false).orElseThrow();
+				kept = fixture.estimate(filter);
+			}
+
+			assertAll(
+					() -> assertEquals("sampled", evidence.source()),
+					() -> assertEquals(kept.passRatio(), evidence.passRatio()),
+					() -> assertEquals(attempts + 1L, fixture.stats.foregroundSampleAttempts()));
+		}
+	}
+
+	/** Forty rows, none of which passes: a sample cannot tell that from bad luck, the probe can. */
+	@Test
+	void theEvidenceReaderProvesThatNoRowPasses(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, config(true, false), false)) {
+			fixture.addAges(40);
+			Filter filter = filter(NOBODY_THAT_OLD);
+			FilterEvidence evidence;
+			try (LmdbPlanningMemo ignored = LmdbPlanningMemo.open(fixture)) {
+				evidence = fixture.evidence(filter, true).orElseThrow();
+			}
+
+			assertAll(
+					() -> assertEquals("lmdb-exact-leaf-filter-surface", evidence.source()),
+					() -> assertTrue(evidence.complete()),
+					() -> assertEquals(0.0d, evidence.passRatio()));
+		}
+	}
+
+	/** More rows than the probe may scan: it gives up at its limit, and does so once in a planning. */
+	@Test
+	void aProbeThatGivesUpIsNotRepeatedInTheSamePlanning(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, config(false, false), false)) {
+			fixture.addAges(ROWS_ABOVE_THE_PROBE_LIMIT);
+			Filter filter = filter(NOBODY_THAT_OLD);
+			int before = fixture.admissions;
+			int inPlanning;
+			try (LmdbPlanningMemo ignored = LmdbPlanningMemo.open(fixture)) {
+				for (int estimate = 0; estimate < 3; estimate++) {
+					fixture.evidence(filter, true);
+				}
+				inPlanning = fixture.admissions - before;
+			}
+			try (LmdbPlanningMemo ignored = LmdbPlanningMemo.open(fixture)) {
+				fixture.evidence(filter, true);
+			}
+
+			int probes = inPlanning;
+			assertAll(
+					() -> assertEquals(1, probes, "one probe for three estimates"),
+					() -> assertEquals(before + 2, fixture.admissions, "the next planning probes again"));
+		}
+	}
+
+	/** A cache slice reads again what the planning estimated before it opened, which must not cost the plan its log. */
+	@Test
+	void aPlanOverAFilterWithoutAnyPassingRowIsServedFromTheCache(@TempDir Path directory) throws Exception {
+		LmdbStoreConfig config = config(true, false).setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+		try (Fixture fixture = new Fixture(directory, config, false)) {
+			fixture.addAges(40);
+			Planning first = fixture.plan(NOBODY_THAT_OLD_NAMED);
+			Planning second = fixture.plan(NOBODY_THAT_OLD_NAMED);
+
+			assertAll(
+					() -> assertFalse(first.answers().isEmpty(), "COVERAGE_PREREQUISITE: the planning samples"),
+					() -> first.answers().values().forEach(ratios -> assertEquals(Set.of(-1.0d), ratios)),
+					() -> assertFalse(first.fromCache()),
+					() -> assertTrue(second.fromCache(), "the plan is served"));
+		}
+	}
+
 	private static LmdbStoreConfig config(boolean foreground, boolean background) {
 		return new LmdbStoreConfig("spoc,posc")
 				.setOptimizerSamplingEnabled(foreground)
@@ -385,7 +477,7 @@ class LmdbFilterAnswerPerPlanningTest {
 	}
 
 	/**
-	 * @param answers    the ratios that the pricings of each filter that can be sampled used; -1 stands for a refusal
+	 * @param answers    the ratios that all readers priced each filter with; -1 stands for a refusal
 	 * @param trace      the reads of the samples, for the message of a failure
 	 * @param replayable whether the read log may answer for a later planning
 	 */
@@ -401,10 +493,9 @@ class LmdbFilterAnswerPerPlanningTest {
 	private static final class RecordingStatistics extends LmdbFilterSelectivityStats {
 
 		private final Map<String, Set<Double>> answers = new HashMap<>();
-		/** The answers to filters whose graph domain is unknown, which are never sampled. */
-		private final Map<String, Set<Double>> answersWithoutGraphDomain = new HashMap<>();
 		/** The reads behind {@link #answers}, for the message of a failure. */
 		private final Set<String> trace = Collections.synchronizedSet(new LinkedHashSet<>());
+		private final ValueStore values;
 		private Thread planner;
 		/** The cached ratio that the pricing in progress has read. */
 		private PatternFilterSampleEstimate cachedInPricing;
@@ -413,6 +504,7 @@ class LmdbFilterAnswerPerPlanningTest {
 			super(estimatorPath, triples, values, config.getOptimizerSamplingEnabled(),
 					config.getOptimizerSamplingMaxMillis(), config.getOptimizerSamplingMaxRows(),
 					config.getBackgroundRawSamplingEnabled());
+			this.values = values;
 		}
 
 		@Override
@@ -453,9 +545,7 @@ class LmdbFilterAnswerPerPlanningTest {
 		}
 
 		private void record(Filter filter, StatementPattern pattern, PatternFilterSampleEstimate answer) {
-			(LmdbPlanningGraphEvidence.allows(filter) ? answers : answersWithoutGraphDomain)
-					.computeIfAbsent(question(filter, pattern), question -> new TreeSet<>())
-					.add(answer.passRatio());
+			answers.computeIfAbsent(question(filter, pattern), question -> new TreeSet<>()).add(answer.passRatio());
 		}
 
 		/** The sampled pattern with its constants and scope, and the condition. */
@@ -494,6 +584,8 @@ class LmdbFilterAnswerPerPlanningTest {
 		private final SailRepositoryConnection connection;
 		private final RecordingStatistics stats;
 		private int refusals;
+		/** The samples and probes that have read stored rows. */
+		private int admissions;
 		private long samplesSeen;
 
 		Fixture(Path directory, LmdbStoreConfig config, boolean assetShells) throws Exception {
@@ -526,6 +618,7 @@ class LmdbFilterAnswerPerPlanningTest {
 		}
 
 		private LmdbSailStore.DatasetAdmission admit() {
+			admissions++;
 			long samples = stats.foregroundSampleAttempts();
 			boolean sample = samples != samplesSeen;
 			samplesSeen = samples;
@@ -549,6 +642,26 @@ class LmdbFilterAnswerPerPlanningTest {
 			return stats.estimateFilterPass(filter, (StatementPattern) filter.getArg());
 		}
 
+		/** Gives this many persons an age between 20 and 89. */
+		void addAges(int persons) throws Exception {
+			connection.begin();
+			for (int index = 0; index < persons; index++) {
+				connection.add(VF.createIRI(NS, "person" + index), AGE, VF.createLiteral(20 + index % 70));
+			}
+			connection.commit();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
+		}
+
+		/** What the estimation engine learns about a filtered pattern when no mapped statistics answer for it. */
+		Optional<FilterEvidence> evidence(Filter filter, boolean exactProbes) {
+			EstimateContext context = EstimateContext.root(filter, new QuadSnapshotIdentity(1L, 1L, 1L), 1L)
+					.withEstimationTier(exactProbes ? EstimationTier.DECISION_EXACT : EstimationTier.STANDARD)
+					.withExactProbePermission(exactProbes);
+			return new LmdbStorageEstimatorEvidence(stats.values, null, stats, null, null)
+					.filterEvidence(filter.getArg(), filter.getCondition(), BagEstimate.heuristic(40.0d, "input"),
+							context);
+		}
+
 		/** What the learned state holds for the filter now. */
 		PatternFilterSampleEstimate published(Filter filter) {
 			return stats.peekCachedSample(FilterSelectivityKeys.patternKeyFor((StatementPattern) filter.getArg()),
@@ -561,7 +674,6 @@ class LmdbFilterAnswerPerPlanningTest {
 			long attempts = stats.foregroundSampleAttempts();
 			Explanation plan;
 			stats.answers.clear();
-			stats.answersWithoutGraphDomain.clear();
 			stats.planner = owner;
 			stats.trace.clear();
 			Consumer<LmdbPlanningReadLog.Log> previous = LmdbPlanningReadLog.setCompletedPlanningObserver(log -> {
@@ -574,10 +686,6 @@ class LmdbFilterAnswerPerPlanningTest {
 			} finally {
 				LmdbPlanningReadLog.setCompletedPlanningObserver(previous);
 			}
-			// The evidence reader of the estimator asks with a filter that has no graph domain. It gets no sample in
-			// any planning, so its pricings agree with each other, but not with those that use the sample.
-			stats.answersWithoutGraphDomain.forEach((question, ratios) -> assertEquals(Set.of(-1.0d), ratios,
-					"a filter without a graph domain is never sampled: " + question));
 			// A request that is served from the cache opens no planning.
 			boolean replayable = logs.size() == 1 && logs.get(0).complete();
 			return new Planning((TupleExpr) plan.tupleExpr(), plan.toString(), new HashMap<>(stats.answers),

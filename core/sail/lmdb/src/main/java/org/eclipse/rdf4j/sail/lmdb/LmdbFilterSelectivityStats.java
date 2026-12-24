@@ -896,6 +896,14 @@ class LmdbFilterSelectivityStats
 			return new PatternFilterSampleEstimate(-1.0d, -1L);
 		}
 		if (LmdbPlanningReadLog.foregroundSamplingSuppressed()) {
+			LmdbKeptFilterAnswers known = LmdbPlanningMemo.knownFilterAnswers(this);
+			if (known != null && known.answer(key.filterKey(), filter.getCondition(), pattern)
+					.certainlyWithoutRatio()) {
+				// The sample that this planning took gives nothing, and would again: the recorded absence is the read.
+				PatternFilterSampleEstimate none = new PatternFilterSampleEstimate(-1.0d, -1L);
+				LmdbPlanningReadLog.liveSample(this, key.patternKey(), key.filterKey(), none, false);
+				return none;
+			}
 			// A recheck re-reads and never samples (no vote, sample, cache write, revision move or wall-clock cut).
 			// Where a sample would run, the recomputation would not be a function of the learned state.
 			if (optimizerSamplingEnabled && optimizerSamplingMaxMillis > 0L && optimizerSamplingMaxRows > 0) {
@@ -981,12 +989,26 @@ class LmdbFilterSelectivityStats
 	 * <p>
 	 * Planning-lease contract: the walk examines at most {@code maxScannedRows + 1} rows while the query holds its
 	 * dataset lease, and an inconclusive (capped or failed) walk is never cached, so a later call can only be answered
-	 * from a walk that completed under its own bound.
+	 * from a walk that completed under its own bound. Within one planning every outcome is kept, also an inconclusive
+	 * one.
 	 */
 	boolean isExactBoundedFilterZero(Filter filter, StatementPattern pattern, int maxScannedRows) {
 		if (maxScannedRows <= 0 || !supportsExactFilterProbe(filter, pattern) || samplingViewSupplier == null) {
 			return false;
 		}
+		LmdbKeptFilterAnswers kept = LmdbPlanningMemo.filterAnswers(this, samplePublications());
+		if (kept == null) {
+			return probeExactBoundedFilterZero(filter, pattern, maxScannedRows);
+		}
+		LmdbKeptFilterAnswers.Answer answer = kept.answer(FilterSelectivityKeys.filterKeyFor(filter.getCondition()),
+				filter.getCondition(), pattern);
+		if (!answer.zeroProbed(maxScannedRows)) {
+			answer.keepZeroProbe(maxScannedRows, probeExactBoundedFilterZero(filter, pattern, maxScannedRows));
+		}
+		return answer.exactZero();
+	}
+
+	private boolean probeExactBoundedFilterZero(Filter filter, StatementPattern pattern, int maxScannedRows) {
 		Filter probeFilter = new Filter(pattern.clone(), filter.getCondition().clone());
 		PlanningGraphDomains.copy(filter, probeFilter);
 		FilterSurfaceKey surface = exactSurfaceKey(probeFilter);

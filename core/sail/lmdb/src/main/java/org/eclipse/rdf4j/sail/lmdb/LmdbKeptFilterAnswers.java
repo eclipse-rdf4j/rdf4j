@@ -60,6 +60,9 @@ final class LmdbKeptFilterAnswers {
 		private int cachedReads;
 		private boolean randomDraw;
 		private boolean cut;
+		/** The outcome of the probe for passing rows, valid for {@link #zeroProbeRows}. */
+		private boolean exactZero;
+		private int zeroProbeRows;
 
 		private Answer() {
 		}
@@ -102,6 +105,29 @@ final class LmdbKeptFilterAnswers {
 
 		private static boolean isRatio(PatternFilterSampleEstimate estimate) {
 			return LmdbFilterPassSelection.isValidPassRatio(estimate.passRatio());
+		}
+
+		/**
+		 * Whether a sample found no ratio and no other sample would: neither its time limit nor the choice of its rows
+		 * decided that.
+		 */
+		boolean certainlyWithoutRatio() {
+			return live != null && !isRatio(live) && !cut && !randomDraw;
+		}
+
+		/** Whether the probe for passing rows has run with this limit of scanned rows. */
+		boolean zeroProbed(int maxScannedRows) {
+			return zeroProbeRows == maxScannedRows;
+		}
+
+		/** Whether that probe has proved that no row passes. */
+		boolean exactZero() {
+			return exactZero;
+		}
+
+		void keepZeroProbe(int maxScannedRows, boolean proved) {
+			zeroProbeRows = maxScannedRows;
+			exactZero = proved;
 		}
 
 		/** The answer of this planning's sample, or null before the first one was asked for. */
