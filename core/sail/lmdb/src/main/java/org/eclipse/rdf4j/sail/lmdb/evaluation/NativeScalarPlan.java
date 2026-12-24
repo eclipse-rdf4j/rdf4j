@@ -443,6 +443,26 @@ final class NativeScalarPlan {
 			Long key = fieldCut(constant, field, op);
 			return key == null ? null : LmdbNativePredicateProof.fieldProof(field, op, key, false);
 		}
+		if (depth > 0 && value instanceof Compare compare && (compare.getLeftArg() instanceof MathExpr
+				|| compare.getRightArg() instanceof MathExpr)) {
+			boolean reverse = compare.getRightArg() instanceof MathExpr;
+			var math = (MathExpr) (reverse ? compare.getRightArg() : compare.getLeftArg());
+			boolean constantFirst = readsSlot(math.getRightArg(), slot);
+			if (!constantFirst && !readsSlot(math.getLeftArg(), slot)) {
+				return null;
+			}
+			var offset = LmdbNativeScalarExpressionCompiler.constantOperand(
+					constantFirst ? math.getLeftArg() : math.getRightArg());
+			var threshold = LmdbNativeScalarExpressionCompiler.constantOperand(
+					reverse ? compare.getLeftArg() : compare.getRightArg());
+			if (offset == null || threshold == null) {
+				return null;
+			}
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			return LmdbNativePredicateProof.numericShift(math.getOperator(), constantFirst, op,
+					LmdbNativeValueCodec.fromValue(offset), LmdbNativeValueCodec.fromValue(threshold));
+		}
 		var comparison = constantComparison(value, slot);
 		return comparison == null ? null
 				: LmdbNativePredicateProof.comparisonProof(

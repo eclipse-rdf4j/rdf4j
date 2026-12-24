@@ -1044,7 +1044,9 @@ class LmdbNativePackedFilterTest {
 			// The two adjacent decimal values coincide after float promotion but remain distinct as doubles.
 			String single = "?o = '16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
 			String binary64 = "?o = 16777216E0";
-			for (String filter : List.of(single, binary64, "1.2E0 = ?o", "?o >= 1.20001E0", "1.2E0 > ?o",
+			for (String filter : List.of("?o + 0.05 = 1.25", "1.25 = 0.05 + ?o", "1.3 - ?o <= 0.1",
+					"0.09999 < ?o - 1.1", "?o - 0.01 != 1.19", "0.1 >= 1.3 - ?o",
+					single, binary64, "1.2E0 = ?o", "?o >= 1.20001E0", "1.2E0 > ?o",
 					"?o != 'NaN'^^<http://www.w3.org/2001/XMLSchema#float>", "0E0 <= ?o", "?o > -0E0",
 					"?o >= 1.20", "1.2 = ?o", "?o != 1.20000", "-0.01001 < ?o",
 					"?o <= -1.23451", "?o < -1.2345", "?o > 0", "?o = 1.20001", "?o != -0.00001",
@@ -1077,7 +1079,7 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
-			for (String filter : List.of(single, binary64, "1.2E0 = ?o")) {
+			for (String filter : List.of(single, binary64, "1.2E0 = ?o", "?o + 0.05 = 1.25", "1.3 - ?o <= 0.1")) {
 				String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (" + filter
 						+ ") } GROUP BY ?s";
 				for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
@@ -1099,6 +1101,7 @@ class LmdbNativePackedFilterTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (String filter : List.of("?o >= 1.20001", "?o >= 1.20001E0", "ABS(?o) >= 1.20001",
+						"?o + 0.05 >= 1.20001",
 						"ROUND(?o) = 1e0")) {
 					String text = "SELECT ?o WHERE { ?s <urn:price> ?o FILTER (" + filter + ") }";
 					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
@@ -1170,6 +1173,7 @@ class LmdbNativePackedFilterTest {
 		var repo = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
 		var p = VF.createIRI("urn:integer");
+		var binary = VF.createIRI("urn:binary");
 		var s = VF.createIRI("urn:s");
 		var g = VF.createIRI("urn:g");
 		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
@@ -1177,6 +1181,7 @@ class LmdbNativePackedFilterTest {
 				con.begin();
 				for (int i = -80; i <= 80; i++) {
 					con.add(s, p, VF.createLiteral(i));
+					con.add(s, binary, VF.createLiteral((double) i));
 				}
 				if (derived) {
 					con.add(s, p, VF.createLiteral((byte) 7));
@@ -1193,11 +1198,25 @@ class LmdbNativePackedFilterTest {
 					}
 					con.add(s, p, VF.createLiteral(boundary + 1), g);
 				}
+				con.add(s, binary, VF.createLiteral(0x1p53 - 1));
+				con.add(s, binary, VF.createLiteral(0x1p53));
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String rounded = "'16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
-			for (var filter : List.of("?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
+			// At 2^53, rounding can occur in the addition or during the final comparison.
+			// In either case subtracting one from the threshold would lose a valid result.
+			for (String route : List.of("irKernel", "irKernelInterpreted")) {
+				for (String filter : List.of("?o + 1E0 = 9007199254740992", "?o + 1 = 9007199254740992E0")) {
+					checkPair(actual, generic, "SELECT ?s ?o WHERE { ?s <urn:integer> ?o FILTER (" + filter + ") }",
+							route, false);
+				}
+				String doubles = "SELECT ?s ?o WHERE { ?s <urn:binary> ?o FILTER (";
+				checkPair(actual, generic, doubles + "?o > 0) }", route, true);
+				checkPair(actual, generic, doubles + "?o + 1 = 9007199254740992) }", route, false);
+			}
+			for (var filter : List.of("?o + 2 < 10", "2 - ?o >= -3", "1.25 < ?o - 0.50", "2 + ?o = 9",
+					"10 > 2 + ?o", "?o - 3 != 4", "?o >= " + rounded, rounded + " < ?o", "?o = " + rounded,
 					"?o != 9007199254740992e0", "-9007199254740992e0 >= ?o", "?o < -1.25", "?o > 0.125", "?o = 7",
 					"0 != ?o", "?o < -4 || (?o >= 7 && ?o < 34)", "!(?o < -4 || (?o >= 7 && ?o < 34))",
 					"!(?o = " + rounded + ")", "ABS(?o) = 7", "ABS(?o) > 7.2", "FLOOR(?o) >= -1", "CEIL(?o) != 2",

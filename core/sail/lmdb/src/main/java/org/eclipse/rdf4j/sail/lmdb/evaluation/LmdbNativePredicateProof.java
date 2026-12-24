@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -112,8 +113,12 @@ final class LmdbNativePredicateProof {
 	// Even the most negative coefficient times 10^4 has magnitude below 2^61.
 	private static final long OUTSIDE = 1L << 61;
 
+	private static boolean boundedDecimal(BigDecimal value) {
+		return value != null && value.scale() >= -64 && value.scale() <= 64 && value.precision() <= 64;
+	}
+
 	static Long fixedCut(int scale, CompareOp op, BigDecimal value) {
-		if (value == null || value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+		if (!boundedDecimal(value)) {
 			return null;
 		}
 		var position = value.scaleByPowerOfTen(scale);
@@ -294,9 +299,36 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	static InputProof numericShift(MathOp arithmetic, boolean constantFirst, CompareOp op,
+			LmdbNativeValueCodec.DecodedValue offset, LmdbNativeValueCodec.DecodedValue threshold) {
+		var a = offset.decimalValue();
+		var b = threshold.decimalValue();
+		if (offset.error() || threshold.error() || !boundedDecimal(a) || !boundedDecimal(b)) {
+			return null;
+		}
+		BigDecimal cut;
+		if (arithmetic == MathOp.PLUS) {
+			cut = b.subtract(a);
+		} else if (arithmetic == MathOp.MINUS) {
+			// a - x reverses the comparison when isolating x.
+			if (constantFirst) {
+				op = LmdbNativeAggregatePatternCompiler.reverseRangeOperator(op);
+			}
+			cut = constantFirst ? a.subtract(b) : b.add(a);
+		} else {
+			return null;
+		}
+		if (!boundedDecimal(cut)) {
+			return null;
+		}
+		// Even with exact constants a floating producer could round the arithmetic before comparison.
+		var proof = decimalCut(op, cut);
+		return new InputProof(null, null, null, null, new ExactNumeric(proof, proof), null);
+	}
+
 	static InputProof numericFunction(String uri, CompareOp op, LmdbNativeValueCodec.DecodedValue constant) {
 		var value = constant.decimalValue();
-		if (constant.error() || value == null || value.scale() < -64 || value.scale() > 64 || value.precision() > 64) {
+		if (constant.error() || !boundedDecimal(value)) {
 			return null;
 		}
 		var integers = comparisonProof(constant, op);
