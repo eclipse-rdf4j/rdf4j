@@ -164,7 +164,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				}
 			}
 			if (start != null && start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN) {
-				cursor.openSubjectCheck(start.check());
+				cursor.openSubjectCheck(start);
 				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "lexicalSubjectChecksOpenedActual",
 						cursor.subjectCheck == null ? 0 : 1);
 			}
@@ -200,18 +200,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		}
 	}
 
-	private void openSubjectCheck(PatternPlan check) throws IOException {
-		if (row.remainingDemand().bounded() || check.p.constant <= 0 || check.o.constant <= 0 || check.o.hasSlot()) {
+	private void openSubjectCheck(LmdbNativeLexicalCandidates.Start start) throws IOException {
+		var check = start.check();
+		if (check.p.constant <= 0 || check.o.constant <= 0 || check.o.hasSlot()
+				|| !start.preferSubjectCheck(row, candidates)) {
 			return;
-		}
-		// Counts do not prove overlap. When the fixed object occurs at least as often as there
-		// are label subjects, leave all probes to the join. Otherwise sample the actual misses.
-		long degree = check.population.objectDegree();
-		if (degree >= 0) {
-			var subjects = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, true);
-			if (subjects.isPresent() && degree >= subjects.getAsLong()) {
-				return;
-			}
 		}
 		subjectCheck = probe.adjacency(check.p.constant, true);
 		requiredObject = check.o.constant;

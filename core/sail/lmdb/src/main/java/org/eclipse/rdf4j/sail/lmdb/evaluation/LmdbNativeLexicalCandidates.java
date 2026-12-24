@@ -722,6 +722,43 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
+		// Price the extra subject view only after the posting path wins. Streaming postings may
+		// lack a planning profile. Budget at most one batch without pulling it ahead of demand.
+		boolean preferSubjectCheck(RowState row, LmdbNativeLexicalCandidates candidates) {
+			var demand = row.remainingDemand();
+			if (demand.bounded() && demand.rows() <= 1) {
+				return false;
+			}
+			long checks = check.population.objectDegree();
+			if (checks < 0) {
+				return !demand.bounded();
+			}
+			var domain = row.source.adjacencyKeyDomainCardinality(labels.p.constant, true);
+			if (!demand.bounded()) {
+				// Preserve adaptive sampling for full drains unless the fixed object already
+				// occurs at least as often as there are label subjects.
+				return domain.isEmpty() || checks < domain.getAsLong();
+			}
+			long subjects = domain.orElse(0);
+			long statements = labels.population.predicateRows();
+			if (checks <= 0 || checks >= subjects || statements < subjects) {
+				return false;
+			}
+			long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
+			if (objects <= 0 || objects > statements) {
+				return false;
+			}
+			// Assume every residual passes. Mean fanout and subject overlap are estimates only.
+			double share = (double) checks / subjects;
+			double prefix = Math.min(candidates.ids.length, demand.rows() / (share * ((double) statements / objects)));
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			double saved = prefix * (1D - share) * filterCost;
+			double extra = prior.coefficient(Feature.OPEN) + prefix * prior.coefficient(Feature.ADJACENCY_PROBE);
+			return Double.isFinite(saved) && saved > extra;
+		}
+
 		// Once the posting cursor is prepared, startup is sunk. Compare only unavoidable
 		// traversal with a conservative bound for a subject-driven join. Every other
 		// subject consumes at least one row, even when all excess labels belong to one hub.

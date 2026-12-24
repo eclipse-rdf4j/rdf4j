@@ -62,7 +62,8 @@ final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
 	@DefaultLocale("en")
 	@ValueSource(strings = { "noRow", "anotherObject", "unknown", "twoObjects", "shared", "unordered",
-			"sameSubject", "limited", "optional", "noView", "dense", "larger", "selective", "unknownSubjects" })
+			"sameSubject", "limited", "tinyPosting", "optional", "noView", "dense", "larger", "selective",
+			"unknownSubjects" })
 	void prechecksOnlyProvenMandatorySubjectMisses(String path, @TempDir File dir) throws Exception {
 		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(dir, false);
 				var reader = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
@@ -98,15 +99,19 @@ final class LmdbNativePageFilterCursorTest {
 			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 			if (path.equals("limited")) {
 				row.demand = NativeRowDemand.FIRST;
+			} else if (path.equals("tinyPosting")) {
+				row.demand = new NativeRowDemand(100);
 			}
 			var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
-					ContextConstraint.UNRESTRICTED, false, 5000D);
+					ContextConstraint.UNRESTRICTED, false, null, "", null, 5000D, null,
+					new PatternPlan.Population(5000L, -1L, -1L));
 			long degree = switch (path) {
 			case "dense", "unknownSubjects" -> 5000L;
 			case "larger" -> 5001L;
-			case "selective" -> 1000L;
+			case "selective", "tinyPosting" -> 1000L;
 			default -> -1L;
 			};
+			when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(5000));
 			when(source.adjacencyKeyDomainCardinality(11, true))
 					.thenReturn(path.equals("unknownSubjects") ? OptionalLong.empty() : OptionalLong.of(5000));
 			var other = new PatternPlan(Term.slot(0), Term.constant(22L), Term.constant(202L), Term.unbound(),
@@ -138,7 +143,7 @@ final class LmdbNativePageFilterCursorTest {
 			default -> List.of(101L);
 			});
 			assertThat(reads.get()).isEqualTo(out.isEmpty() ? 0 : 1);
-			if (List.of("limited", "optional", "dense", "larger").contains(path)) {
+			if (List.of("limited", "tinyPosting", "optional", "dense", "larger").contains(path)) {
 				verify(probe, never()).adjacency(22, true);
 			} else if (!path.equals("noView")) {
 				verify(check).close();

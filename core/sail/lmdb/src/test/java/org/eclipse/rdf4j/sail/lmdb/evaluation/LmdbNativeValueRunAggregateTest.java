@@ -867,22 +867,62 @@ class LmdbNativeValueRunAggregateTest {
 			String select = "SELECT ?item ?label WHERE { ?item <urn:type> <urn:company> . ?item <urn:label> ?label "
 					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 			var automatic = connection.prepareTupleQuery(select);
+			List<BindingSet> complete;
 			try (var rows = automatic.evaluate()) {
-				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+				complete = rows.stream().toList();
+				assertThat(complete).hasSize(70)
+						.extracting(row -> row.getValue("label").stringValue())
 						.containsExactlyInAnyOrderElementsOf(expected);
 			}
 			assertThat(automatic.explain(Explanation.Level.Telemetry).toJson())
 					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*1\\b")
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
 					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*2766\\b");
-			var universal = connection.prepareTupleQuery(select.replace("<urn:type>", "<urn:every>"));
-			try (var rows = universal.evaluate()) {
-				assertThat(rows.stream().count()).isEqualTo(206);
+
+			// The first posting matches. A single requested row should not pay for an extra subject view.
+			var first = connection.prepareTupleQuery(select + " LIMIT 1");
+			try (var rows = first.evaluate()) {
+				assertThat(rows.stream().toList()).singleElement().isIn(complete);
 			}
-			assertThat(universal.explain(Explanation.Level.Telemetry).toJson())
-					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
-					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*8295\\b")
-					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b");
+			assertThat(first.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*1\\b");
+
+			// The first label occurs twice. Even beyond FIRST, a short prefix cannot repay the open.
+			var pair = connection.prepareTupleQuery(select + " LIMIT 2");
+			try (var rows = pair.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+						.containsExactly("HeLMeT 0", "HeLMeT 0");
+			}
+			assertThat(pair.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*1\\b");
+
+			// Every subject qualifies here, so the extra probe cannot save a dictionary read.
+			for (var suffix : List.of("", " LIMIT 300")) {
+				var universal = connection.prepareTupleQuery(select.replace("<urn:type>", "<urn:every>") + suffix);
+				try (var rows = universal.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(206);
+				}
+				assertThat(universal.explain(Explanation.Level.Telemetry).toJson())
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+						.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*8295\\b")
+						.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b");
+			}
+
+			// Like the helmet-company queries, LIMIT 100 still drains the complete projected bag.
+			var labelsFirst = select.replace("?item <urn:type> <urn:company> . ?item <urn:label> ?label",
+					"?item <urn:label> ?label . ?item <urn:type> <urn:company>");
+			for (var text : List.of(select, labelsFirst)) {
+				var limited = connection.prepareTupleQuery(text + " LIMIT 100");
+				try (var rows = limited.evaluate()) {
+					assertThat(rows.stream().toList()).containsExactlyInAnyOrderElementsOf(complete);
+				}
+				assertThat(limited.explain(Explanation.Level.Telemetry).toJson())
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
+						.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*2766\\b")
+						.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*1\\b");
+			}
 			// The rare side binds one subject with two graph occurrences of the same label.
 			String rareQuery = select.replace("<urn:type>", "<urn:rare>");
 			String reversed = rareQuery.replace("?item <urn:rare> <urn:company> . ?item <urn:label> ?label",
@@ -935,6 +975,11 @@ class LmdbNativeValueRunAggregateTest {
 					for (var reader : List.of(pinned, connection)) {
 						try (var rows = reader.prepareTupleQuery(rareQuery).evaluate()) {
 							assertThat(rows.stream().count()).isEqualTo(reader == pinned ? 2 : 0);
+						}
+						try (var rows = reader.prepareTupleQuery(select + " LIMIT 100").evaluate()) {
+							assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
+									.as("bounded folded=%s pinned=%s", folded, reader == pinned)
+									.containsExactlyInAnyOrderElementsOf(reader == pinned ? expected : updated);
 						}
 						for (var strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
 							var query = (SailTupleQuery) reader.prepareTupleQuery(select);
