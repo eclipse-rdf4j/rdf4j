@@ -1053,6 +1053,46 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void foldedNamedContextMetadataIsChargedOnlyOnce() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+
+		long defaultGraphOverhead = 0;
+		for (long graph : new long[] { 0, G1 }) {
+			commitAdd(S1, P1, graph == 0 ? O_KEEP : uri(1002), graph, true);
+			store.pauseApplierForTest(false);
+			var before = store.publishedStateForTest();
+			assertThat(before.overlays().generationCount()).isOne();
+			long summaryReservation = before.planeStatistics().summaryBytes();
+			store.consolidateNowForTest();
+			var folded = store.publishedStateForTest();
+			assertThat(folded.overlays()).isNull();
+			var base = folded.base();
+			assertThat(base.predicateCatalog().size()).isOne();
+			assertThat(base.planeStatistics().summaryBytes()).isLessThanOrEqualTo(summaryReservation);
+			var contexts = base.contextCatalog();
+			assertThat(contexts.ordinalForRaw(graph)).isEqualTo(graph == 0 ? 0L : 1L);
+			long nativeContexts = graph == 0 ? 0 : base.arenaCatalog().arena(1).capacityBytes();
+			assertThat(contexts.ownedBytes()).isEqualTo(graph == 0 ? 0 : nativeContexts + contexts.modeledJavaBytes());
+
+			// These folds share the dictionary, predicate and partition layout. Remove each varying structure
+			// once, including the catalog whose metadata moves from the base to the extension on the second fold.
+			var primary = base.csfBase();
+			var projection = base.nodePredicateIndex();
+			long overhead = base.retainedBytes() - primary.nativeBytes() - primary.modeledJavaBytes()
+					- projection.nativeBytes() - projection.modeledJavaBytes() - base.planeStatistics().summaryBytes()
+					- nativeContexts - contexts.modeledJavaBytes();
+			if (graph == 0) {
+				defaultGraphOverhead = overhead;
+			} else {
+				assertThat(overhead).as("fixed base overhead after accounting for the context catalog once")
+						.isEqualTo(defaultGraphOverhead);
+			}
+		}
+	}
+
+	@Test
 	void copiedContextCatalogStaysLiveForSuffixAfterThePreviousBaseIsReleased() throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
