@@ -287,6 +287,142 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "COMPLETE", "MIXED", "CANCELLED" })
+	void sharedLiteralPagesRequireAlignedContinuationWeights(ContinuationCase scenario, @TempDir File directory)
+			throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try {
+			long[] labels = new long[1024];
+			store.startTransaction(true);
+			for (int i = 0; i < labels.length; i++) {
+				labels[i] = store.storeValue(scenario == ContinuationCase.MIXED && i == labels.length - 1
+						? store.createLiteral(123456)
+						: store.createLiteral("v" + (1000 + i)));
+			}
+			store.commit();
+			try (var first = literalFragment(labels, false);
+					var second = literalFragment(labels, true);
+					var index = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(
+							new ImmutablePagedQuadCsfIndex[] { first, second },
+							LmdbAdjacencyCsfMemoryBudget.incremental(account));
+					var snapshot = store.tryLexicalBuildSnapshot();
+					var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 3, System.nanoTime())) {
+				var base = mock(LmdbInMemoryAdjacencyIndex.class);
+				when(base.csfBase()).thenReturn(index);
+				for (int p = 0; p < 3; p++) {
+					for (int plane = 0; plane < 4; plane++) {
+						when(base.keyDomain(p, plane)).thenReturn(index.keyDomain(p, plane));
+					}
+					assertThat(index.keyDomain(p, 1).keyCount()).isEqualTo(labels.length);
+					assertThat(index.quadCount(p, 1)).isEqualTo(labels.length + 2);
+				}
+				coordinator.completed(0, 1, first, 0, System.nanoTime(), 0, 1540, 1540, 1540, 0, 2);
+				coordinator.completed(1, 1, second, 0, System.nanoTime(), 0, 1538, 1538, 1538, 0, 2);
+				coordinator.transferTo(base);
+				if (scenario == ContinuationCase.CANCELLED) {
+					var entered = new CountDownLatch(1);
+					var release = new CountDownLatch(1);
+					store.beforeLexicalWorkerForTest = () -> {
+						entered.countDown();
+						try {
+							if (!release.await(20, TimeUnit.SECONDS)) {
+								throw new IllegalStateException("worker did not receive cancellation");
+							}
+						} catch (InterruptedException expected) {
+							Thread.currentThread().interrupt();
+						}
+					};
+					coordinator.start(base);
+					try {
+						assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+						coordinator.cancel(base);
+					} finally {
+						release.countDown();
+					}
+					verify(base, never()).attachSummaries(any());
+				} else {
+					coordinator.start(base);
+					coordinator.awaitForTest();
+					checkContinuationSummaries(base, scenario);
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private enum ContinuationCase {
+		COMPLETE,
+		MIXED,
+		CANCELLED
+	}
+
+	private static void checkContinuationSummaries(LmdbInMemoryAdjacencyIndex base, ContinuationCase scenario) {
+		var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
+		verify(base).attachSummaries(attached.capture());
+		try (var table = attached.getValue()) {
+			if (scenario == ContinuationCase.MIXED) {
+				// The last page also contains a numeric literal. A partial representative cannot prove its peer.
+				assertThat(table.plane(1).literals).isEqualTo(2);
+				assertThat(table.plane(5)).isNull();
+				assertThat(table.sharedPages).isZero();
+				return;
+			}
+			assertThat(table.plane(1)).isNotNull().isSameAs(table.plane(5)).isNotSameAs(table.plane(9));
+			assertThat(table.sharedPages).isEqualTo(3);
+			assertThat(table.plane(1).lexicalRuns(0)).isNotNull().isSameAs(table.plane(5).lexicalRuns(0));
+			for (int p = 0; p < 3; p++) {
+				var plane = table.plane(p * 4 + 1);
+				assertThat(plane.known).isEqualTo(3);
+				assertThat(plane.sum).isEqualTo(1026 * 5);
+				// CSF isolates the continued row on its own page before the final 511 objects.
+				int[] weights = p == 2 ? new int[] { 514, 1, 511 } : new int[] { 513, 2, 511 };
+				for (int page = 0; page < weights.length; page++) {
+					var block = plane.block(page);
+					assertThat(block.data[block.offset(page) + 5]).isEqualTo(weights[page] * 5);
+				}
+			}
+		}
+	}
+
+	private static ImmutablePagedQuadCsfIndex literalFragment(long[] labels, boolean tail) {
+		ImmutablePagedQuadCsfIndex.BuildPlan plan;
+		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
+			appendLiteralFragment(builder, labels, tail);
+			plan = builder.finishPlan();
+		}
+		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+			appendLiteralFragment(builder, labels, tail);
+			return builder.finishIndex();
+		}
+	}
+
+	private static void appendLiteralFragment(ImmutablePagedQuadCsfIndex.Builder builder, long[] labels, boolean tail) {
+		// Split the same three-subject object 1+2, 1+2 and 2+1 across independently sealed fragments.
+		int boundary = labels.length / 2;
+		for (int p = 0; p < 3; p++) {
+			int cut = p == 2 ? 2 : 1;
+			for (int i = tail ? boundary : 0; i < (tail ? labels.length : boundary + 1); i++) {
+				if (tail && i == boundary) {
+					builder.beginContinuationRow(p, 1, labels[i]);
+				} else {
+					builder.beginRow(p, 1, labels[i]);
+				}
+				int from = i == boundary && tail ? cut : 0;
+				int end = i == boundary ? (tail ? 3 : cut) : 1;
+				for (int j = from; j < end; j++) {
+					builder.pair(ValueIds.createId(ValueIds.T_URI, 1 + p * 3 + j), 0);
+				}
+				builder.endRow();
+			}
+		}
+	}
+
 	@Test
 	void projectionAndBaseReclaimProvisionalReservations() {
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
