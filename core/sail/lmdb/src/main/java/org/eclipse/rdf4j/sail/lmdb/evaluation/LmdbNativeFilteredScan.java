@@ -158,14 +158,22 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
 					pattern.o.slot);
 			long key = filter == null ? 0 : filter.singleKey();
-			if (key != 0) {
-				double skipped = row.source.estimatedTrigramRejection(pattern.p.constant, key);
-				if (skipped > 0 && skipped <= 1) {
-					// Charge a scanned word per 64 roots and retain ordinary costs for all estimated survivors.
-					// This changes direction only. Execution must still prove every page at the reader's revision.
-					double words = Math.ceil(rows / reverse.run / Long.SIZE);
-					objectCost = words * LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.SCANNED_ROW)
-							+ (1 - skipped) * objectCost;
+			if (key != 0 && LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter,
+					both.getFirst().mask, row)) {
+				var learned = row.source.estimatedTrigramWork(pattern.p.constant, key);
+				double covered = learned.covered();
+				double rejected = learned.rejected();
+				if (covered > 0 && covered <= 1 && rejected >= 0 && rejected <= covered) {
+					// A learned match still visits the root and expands its payload. Only uncovered roots
+					// require scalar verification. Sampling changes direction, never coverage or output bounds.
+					var prior = LmdbNativeStaticPrior.DEFAULT;
+					double roots = Math.ceil(rows / reverse.run);
+					double words = Math.ceil(roots / Long.SIZE);
+					double verification = prior.coefficient(Feature.INTERPRETED_ROW)
+							+ prior.expected(NativeScalarCosts.additionalFilter(both.getFirst().filter));
+					objectCost = (words + (1 - rejected) * roots) * prior.coefficient(Feature.SCANNED_ROW)
+							+ requested * prior.coefficient(Feature.DECODED_ROW)
+							+ (1 - covered) * roots * verification;
 				}
 			}
 		}

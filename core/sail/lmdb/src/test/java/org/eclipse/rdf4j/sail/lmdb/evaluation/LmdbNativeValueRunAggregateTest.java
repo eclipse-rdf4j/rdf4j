@@ -1438,7 +1438,7 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "ask", "join" })
+	@ValueSource(strings = { "ask", "join", "batch" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
@@ -1468,7 +1468,26 @@ class LmdbNativeValueRunAggregateTest {
 				seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
 				boolean found = !needle.equals("zzz");
 				assertPositionCount(seed, needle.equals("all") ? 8192 : found ? 32 : 0);
-				if (shape.equals("ask")) {
+				if (shape.equals("batch")) {
+					var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s WHERE { " + body + " }");
+					for (boolean forced : List.of(false, true)) {
+						if (forced) {
+							select.setForcedLmdbExecutionStrategy("batch");
+						}
+						var expected = new ArrayList<String>();
+						int copies = needle.equals("all") ? 256 : found ? 1 : 0;
+						for (int subject = 0; subject < 32; subject++) {
+							expected.addAll(Collections.nCopies(copies, "urn:s" + subject));
+						}
+						try (var rows = select.evaluate()) {
+							assertThat(rows.stream().map(r -> r.getValue("s").stringValue()).toList())
+									.containsExactlyInAnyOrderElementsOf(expected);
+						}
+					}
+					assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+							.contains("lexicalMembershipPagesActual=")
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				} else if (shape.equals("ask")) {
 					var ask = connection.prepareBooleanQuery("ASK WHERE { " + body + " }");
 					assertThat(ask.evaluate()).isEqualTo(found);
 					assertThat(ask.explain(Explanation.Level.Telemetry).toString())
