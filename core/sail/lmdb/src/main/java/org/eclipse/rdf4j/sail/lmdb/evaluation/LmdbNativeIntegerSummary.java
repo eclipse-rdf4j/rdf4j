@@ -575,7 +575,8 @@ final class LmdbNativeIntegerSummary {
 				ObjectRangeCounts[] ranks = null;
 				if (!decimal && exceptions.length == 0 && ranges.size() > 1
 						&& (input instanceof FilterPlan
-								|| input instanceof MultiJoinPlan join && join.children.length == 2)) {
+								|| input instanceof MultiJoinPlan join
+										&& (join.children.length == 2 || join.children.length == 3))) {
 					ranks = new ObjectRangeCounts[ranges.size()];
 					long roots = 0;
 					long quads = 0;
@@ -642,7 +643,33 @@ final class LmdbNativeIntegerSummary {
 		}
 		var facts = LmdbNativeAccessFacts.forRow(pattern, row);
 		double setup = facts == null ? LmdbNativeWork.SEEK : facts.setupWork(pattern.physicalMask(0L));
-		double lookup = LmdbNativeWork.expectedWork(sibling, row, pattern.producedMask);
+		PatternPlan third = null;
+		double lookup;
+		if (join.children.length == 2) {
+			lookup = LmdbNativeWork.expectedWork(sibling, row, pattern.producedMask);
+		} else {
+			// Only reorder a subject star with independent object slots. Keep both occurrences
+			// when the same predicate supplies two distinct bindings.
+			third = (PatternPlan) join.children[join.children[2] == pattern ? 1 : 2];
+			long bound = pattern.producedMask | sibling.producedMask;
+			if (sibling.s.slot != pattern.s.slot || third.s.slot != pattern.s.slot
+					|| !sibling.keyedProbe(pattern.producedMask, pattern.producedMask)
+					|| !third.keyedProbe(bound, bound) || quads >= third.population.predicateRows()) {
+				return join;
+			}
+			// Price both suffixes per matching quad, including the first probe's fan-out.
+			// Binding the subject excludes unrestricted whole-plane products.
+			lookup = LmdbNativeWork.chain(new SlotPlan[] { sibling, third }, 2, row, pattern.producedMask)
+					.estimatedWork();
+			double other = LmdbNativeWork.chain(new SlotPlan[] { third, sibling }, 2, row, pattern.producedMask)
+					.estimatedWork();
+			if (other < lookup) {
+				var swap = sibling;
+				sibling = third;
+				third = swap;
+				lookup = other;
+			}
+		}
 		double revised = setup * ranks.length + quads * (1D + lookup);
 		double original = LmdbNativeWork.expectedWork(join, row, 0L);
 		if (!Double.isFinite(original) || !(revised < original)) {
@@ -666,7 +693,9 @@ final class LmdbNativeIntegerSummary {
 			driver = driver == null ? band : new UnionPlan(driver, band);
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "integerJoinBandRowsActual", quads);
-		return new MultiJoinPlan(new SlotPlan[] { driver, sibling }, new MaskedFilter[0]);
+		SlotPlan[] children = third == null ? new SlotPlan[] { driver, sibling }
+				: new SlotPlan[] { driver, sibling, third };
+		return new MultiJoinPlan(children, new MaskedFilter[0]);
 	}
 
 	private static int collectKeys(RowState row, NativeAdjacency view, List<LmdbKeyRange> ranges, long[] keys,

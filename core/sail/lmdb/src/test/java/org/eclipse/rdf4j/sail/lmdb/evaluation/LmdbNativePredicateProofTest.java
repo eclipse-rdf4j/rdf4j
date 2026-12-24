@@ -38,17 +38,17 @@ class LmdbNativePredicateProofTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
 	void weighsDisjointBandsAgainstMandatorySibling(@TempDir File dir) {
-		checkBandDriver(dir);
+		checkBandDriver(dir, "irKernelInterpreted");
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void weighsDisjointBandsWithGenerationEnabled(@TempDir File dir) {
-		checkBandDriver(dir);
+		checkBandDriver(dir, "irKernel");
 	}
 
-	private static void checkBandDriver(File dir) {
+	private static void checkBandDriver(File dir, String route) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -99,6 +99,33 @@ class LmdbNativePredicateProofTest {
 					}
 				}
 			}
+			String star = "SELECT ?s ?o ?t ?t2 WHERE { ?s <urn:tag> ?t . ?s <urn:score> ?o . ?s <urn:tag> ?t2 "
+					+ "FILTER ((?o >= 100 && ?o < 116) || (?o >= 8000 && ?o < 8017)) }";
+			for (var order : List.of(star, star.replace("?s <urn:tag> ?t . ?s <urn:score> ?o",
+					"?s <urn:score> ?o . ?s <urn:tag> ?t"))) {
+				var three = actual.prepareTupleQuery(order);
+				assertThat(rows(three)).hasSize(6)
+						.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(order)));
+				assertThat(three.explain(Explanation.Level.Telemetry).toString())
+						.contains("integerJoinBandRowsActual=34", "range=posc[", "rowsScannedActual: 36\n",
+								"rowsMatchedActual: 34\n", "strategy: " + route + "\n",
+								"route: " + route + "\n", "generatedOrder:\n        0: Union(",
+								"1: Pattern(", "2: Pattern(");
+			}
+			// A second score occurrence must still expand all its values, including the two
+			// contexts at 8000 on each side of the join.
+			String repeated = star.replace("<urn:tag> ?t2", "<urn:score> ?t2");
+			var expanded = actual.prepareTupleQuery(repeated);
+			assertThat(rows(expanded)).hasSize(8)
+					.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(repeated)));
+			assertThat(expanded.explain(Explanation.Level.Telemetry).toString())
+					.contains("integerJoinBandRowsActual=34", "rowsScannedActual: 36\n");
+			String tiny = star.replace("<urn:tag> ?t2", "<urn:rare> ?t2");
+			var selective = actual.prepareTupleQuery(tiny);
+			assertThat(rows(selective)).hasSize(2)
+					.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(tiny)));
+			assertThat(selective.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("integerJoinBandRowsActual=");
 			// Add only weight to an existing score. The same 33 keys now cost more than the tag scan.
 			String query = "SELECT ?s ?o ?t WHERE { ?s <urn:tag> ?t . ?s <urn:score> ?o "
 					+ "FILTER ((?o >= 100 && ?o < 116) || (?o >= 8000 && ?o < 8017)) }";
@@ -126,6 +153,15 @@ class LmdbNativePredicateProofTest {
 						.contains("integerJoinBandRowsActual=34");
 				assertThat(rows(fresh)).containsExactlyInAnyOrderElementsOf(after);
 				assertThat(fresh.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("integerJoinBandRowsActual=");
+				var oldStar = pinned.prepareTupleQuery(star);
+				assertThat(rows(oldStar)).hasSize(6);
+				assertThat(oldStar.explain(Explanation.Level.Telemetry).toString())
+						.contains("integerJoinBandRowsActual=34");
+				var newStar = actual.prepareTupleQuery(star);
+				assertThat(rows(newStar)).hasSize(134)
+						.containsExactlyInAnyOrderElementsOf(rows(expected.prepareTupleQuery(star)));
+				assertThat(newStar.explain(Explanation.Level.Telemetry).toString())
 						.doesNotContain("integerJoinBandRowsActual=");
 				pinned.commit();
 			}
