@@ -719,14 +719,33 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		var domain = keyDomain(ordinal, plane);
-		long pages = domain == null ? 0 : domain.pageCount();
-		int samples = (int) Math.min(8, pages);
-		double rejected = 0;
-		for (int i = 0; i < samples; i++) {
-			long page = samples == 1 ? 0 : i * (pages - 1) / (samples - 1);
-			rejected += current.trigramRejection(iriPrefixSlot(ordinal, plane), page, key);
+		long keys = domain == null ? 0 : domain.keyCount();
+		if (keys == 0) {
+			return 0;
 		}
-		return samples == 0 ? 0 : rejected / samples;
+		int slot = iriPrefixSlot(ordinal, plane);
+		long pages = domain.pageCount();
+		final int limit = 8;
+		double rejected = 0;
+		if (pages <= limit) {
+			for (int page = 0; page < pages; page++) {
+				int heads = domain.pageUniqueRows(page);
+				if (heads != 0) {
+					rejected += heads * current.trigramRejection(slot, page, key);
+				}
+			}
+		} else {
+			// Estimate each equal-key stratum by its midpoint page. Unknown pages contribute no discount.
+			int samples = (int) Math.min(limit, keys);
+			long start = 0;
+			for (int i = 1; i <= samples; i++) {
+				long end = (keys / samples) * i + (keys % samples) * i / samples;
+				long page = domain.pageAtKeyOrdinal(start + (end - start) / 2);
+				rejected += (end - start) * current.trigramRejection(slot, page, key);
+				start = end;
+			}
+		}
+		return rejected / keys;
 	}
 
 	int trigramDecision(long ordinal, int plane, long page, long key, int row) {

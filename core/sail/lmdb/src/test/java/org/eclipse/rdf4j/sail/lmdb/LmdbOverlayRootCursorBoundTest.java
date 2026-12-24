@@ -40,6 +40,49 @@ class LmdbOverlayRootCursorBoundTest {
 	private static final long GRAPH = uri(75);
 	private static final int PLANE = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
+	@Test
+	void learnedRejectionWeightsDistinctKeys() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[1025];
+		Arrays.setAll(roots, i -> ValueIds.createId(ValueIds.T_LITERAL, 1000 + i));
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, PLANE).pageCount()).isEqualTo(2);
+			base.beginSummaries(account);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(base.installIriPage(PREDICATE, PLANE, 0, header, 0)).isTrue();
+			assertThat(base.installIriPage(PREDICATE, PLANE, 1, header, 0)).isTrue();
+			base.publishTrigramMatches(ordinal, PLANE, 0, 1, new long[16], 1024);
+			base.publishTrigramMatches(ordinal, PLANE, 1, 2, new long[1], 1);
+			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(1024.0 / 1025);
+			assertThat(base.estimatedTrigramRejection(ordinal, 2)).isEqualTo(1.0 / 1025);
+			assertThat(base.estimatedTrigramRejection(ordinal, 3)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void learnedRejectionSamplesLogicalStrataInsteadOfOverweightingTheTail() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[8193];
+		Arrays.setAll(roots, i -> ValueIds.createId(ValueIds.T_LITERAL, 1000 + i));
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, PLANE).pageCount()).isEqualTo(9);
+			base.beginSummaries(account);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(base.installIriPage(PREDICATE, PLANE, 7, header, 0)).isTrue();
+			base.publishTrigramMatches(ordinal, PLANE, 7, 1, new long[16], 1024);
+			// The last stratum covers 1025 keys. Its midpoint falls on page 7, not the singleton page 8.
+			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(1025.0 / 8193);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void keyBoundsMatchUnsignedModelAcrossMembershipChanges(boolean emptyBase) throws Exception {

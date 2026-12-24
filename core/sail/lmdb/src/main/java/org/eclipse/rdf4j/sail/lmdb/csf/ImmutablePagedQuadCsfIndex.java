@@ -5842,6 +5842,25 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return ((long) page << 32) | unpackLocalRow(reference);
 		}
 
+		/** Partition-local head page for a distinct key ordinal, without opening the payload. */
+		@InternalUseOnly
+		public long pageAtKeyOrdinal(long ordinal) {
+			owner.ensureOpen();
+			long reference = owner.localReferenceAtOrdinal(partition, ordinal, null);
+			return unpackPageId(reference) - pageStart(owner.partitionStart(partition));
+		}
+
+		/** Distinct keys starting on a partition-local page. Continuation-only pages contribute zero. */
+		@InternalUseOnly
+		public int pageUniqueRows(long page) {
+			if (page < 0 || page >= pageCount()) {
+				throw new IllegalArgumentException("page outside partition: " + page);
+			}
+			int global = pageStart(owner.partitionStart(partition)) + (int) page;
+			int shard = owner.shardForPage(global);
+			return owner.shardAt(shard).pageUniqueRows(global - owner.firstPage(shard));
+		}
+
 		/** Translate a partition-local page to the start of its physical shard without opening the payload. */
 		@InternalUseOnly
 		public long shardStartPage(long page) {
