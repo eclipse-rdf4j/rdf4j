@@ -65,7 +65,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private static final int PAGE_HINT_SIZE = 1 << PAGE_HINT_SHIFT;
 	private static final int PAGE_HINT_MASK = PAGE_HINT_SIZE - 1;
 
-	private static final long PENDING_PAGE_ROUGH_BYTES = 128L << 10;
 	// Keep short rows in their partition. A longer row can grow to a full chunk before emission.
 	private static final int LOCAL_ROW_PAIRS = 1024;
 	private static final long ROW_CHUNK_ROUGH_BYTES = 256L << 10;
@@ -8247,7 +8246,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				pendingFirstRowOrdinal = ordinal;
 			}
 			if (pending.rowCount >= targetRows
-					|| pending.roughBytes() >= PENDING_PAGE_ROUGH_BYTES) {
+					|| pending.roughBytes() >= CsfPageData.PENDING_PAGE_ROUGH_BYTES) {
 				flushPending();
 			} else if (pending != local) {
 				// The next row may belong to a different predicate.
