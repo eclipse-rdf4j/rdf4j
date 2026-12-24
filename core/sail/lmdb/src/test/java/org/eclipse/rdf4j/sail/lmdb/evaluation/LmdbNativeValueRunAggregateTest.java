@@ -2397,6 +2397,26 @@ class LmdbNativeValueRunAggregateTest {
 						.contains("lexicalMembershipPagesActual=")
 						.doesNotContain("dictionaryBatchRootsActual=", "nativeIrValueFilterEvaluationsActual=");
 			}
+			// Neither mixed-script needle has a lossless membership key. Reuse the batch
+			// evaluator on every visit without retaining a partial or colliding result.
+			for (String needle : List.of("yyyyyЭРЖ", "yyyyyЭРЖЖ")) {
+				var select = (SailTupleQuery) connection
+						.prepareTupleQuery("SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
+								+ "FILTER(CONTAINS(STR(?id), '" + needle + "')) }");
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				for (int visit = 0; visit < 2; visit++) {
+					assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+							.contains("dictionaryBatchRootsActual=")
+							.doesNotContain("nativeIrValueFilterEvaluationsActual=", "lexicalMembershipPagesActual=");
+					try (var rows = select.evaluate()) {
+						assertThat(rows.stream().map(row -> row.getValue("id").stringValue()).toList())
+								.hasSize(needle.equals("yyyyyЭРЖ") ? 1025 : 0)
+								.allMatch(value -> value.endsWith(needle));
+					}
+				}
+			}
 		} finally {
 			repo.shutDown();
 		}

@@ -212,14 +212,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public long[] matchingRows(long pageOrdinal, int count) {
 		// An unencodable needle can still evaluate the complete run but cannot share a mask.
 		if (rowOnly && trigram == 0) {
-			return mask != null && count > 0 && count <= mask.length * Long.SIZE
-					&& scanFoldedRows(pageOrdinal, count, true) >= 0 ? mask : null;
-		}
-		if (loadMatches(pageOrdinal, count, true) >= 0) {
-			return mask;
-		}
-		if (captureRows != count || count <= 0) {
-			return null;
+			if (mask == null || count <= 0 || count > mask.length * Long.SIZE) {
+				return null;
+			}
+		} else {
+			if (loadMatches(pageOrdinal, count, true) >= 0) {
+				return mask;
+			}
+			if (captureRows != count || count <= 0) {
+				return null;
+			}
 		}
 		long weight;
 		if (foldedRecipe != null) {
