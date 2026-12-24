@@ -856,9 +856,9 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			return cuts.get(filter).get(selected).get(site);
 		}
 
-		void close() {
+		void close(FilterCondition.Evidence evidence) {
 			for (FilterCondition condition : outcomes) {
-				condition.close();
+				condition.close(evidence);
 			}
 		}
 	}
@@ -876,7 +876,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			execution.predicateEvaluations++;
 			FilterPlan plan = execution.candidates.filters[filter];
 			return execution.candidates.outcomes[filter].evaluate(plan.condition, plan.strategy, retain, row,
-					execution.controller.atOriginalPlacement());
+					execution.controller.observesOriginalPopulation());
 		}
 	}
 
@@ -981,10 +981,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		private final RegionIteration execution;
+		private boolean drained;
 
 		CohortBoundaryIteration(CloseableIteration<BindingSet> source, RegionIteration execution) {
 			this.source = source;
 			this.execution = execution;
+			execution.undrainedInputs++;
 		}
 
 		@Override
@@ -993,7 +995,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				return false;
 			}
 			execution.completeCohort();
-			return source.hasNext();
+			boolean present = source.hasNext();
+			if (!present && !drained) {
+				drained = true;
+				execution.undrainedInputs--;
+			}
+			return present;
 		}
 
 		@Override
@@ -1045,6 +1052,9 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private boolean cohortOpen;
 		/** Whether the open cohort's active time is being accumulated; decided when the cohort begins. */
 		private boolean cohortTimed;
+		/** Cohort inputs that were opened and have not reported their end. */
+		private int undrainedInputs;
+		private boolean bodyExhausted;
 
 		@Override
 		protected boolean forwardCancellation() {
@@ -1158,7 +1168,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				segmentStarted = System.nanoTime();
 			}
 			try {
-				return body.hasNext() ? body.next() : null;
+				if (body.hasNext()) {
+					return body.next();
+				}
+				bodyExhausted = true;
+				return null;
 			} catch (RuntimeException | Error failure) {
 				controller.abort();
 				try {
@@ -1173,6 +1187,17 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			}
 		}
 
+		/** What this evaluation learned about its filters at their original sites. */
+		private FilterCondition.Evidence evidence() {
+			if (controller.decided()) {
+				return FilterCondition.Evidence.SAMPLE;
+			}
+			if (!bodyExhausted || undrainedInputs != 0) {
+				return FilterCondition.Evidence.NONE;
+			}
+			return controller.movedCohort() ? FilterCondition.Evidence.SAMPLE : FilterCondition.Evidence.WHOLE_INPUT;
+		}
+
 		@Override
 		protected void handleClose() {
 			controller.close();
@@ -1183,7 +1208,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 					remaining.close();
 				}
 			} finally {
-				candidates.close();
+				candidates.close(evidence());
 			}
 			if (root.isRuntimeTelemetryEnabled()) {
 				addMetric("adaptiveFilterCohortsActual", controller.completedCohorts());

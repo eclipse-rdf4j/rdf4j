@@ -455,7 +455,9 @@ class LmdbFilterSelectivityStats
 	}
 
 	/**
-	 * @param completeExact whether the filter ran to exhaustion over its whole input
+	 * @param completeExact whether the plan and the data determine the counts: the filter ran to exhaustion over its
+	 *                      whole input, or it was adaptively placed and these are the outcomes of the fixed first part
+	 *                      of the input that is observed before measured times choose a placement
 	 * @param dataRevision  the data revision of the observation, see
 	 *                      {@link #recordPreparedFilterOutcome(PreparedFilterOutcome, long, long, boolean, long)}
 	 */

@@ -91,6 +91,8 @@ final class AdaptiveFilterPlacementController {
 	private boolean cohortOpen;
 	private boolean closed;
 	private boolean originalPlacement = true;
+	private boolean movedCohort;
+	private boolean decided;
 
 	AdaptiveFilterPlacementController(Candidates candidates, int filters, LearningBudget budget) {
 		this.candidates = candidates;
@@ -103,6 +105,28 @@ final class AdaptiveFilterPlacementController {
 			throw new IllegalStateException("Adaptive input cohort is already open or closed");
 		}
 		cohortOpen = true;
+		movedCohort |= !originalPlacement;
+	}
+
+	/**
+	 * Whether the filter outcomes of the cohort that is now open belong to the evidence about the original placement.
+	 * The cohorts of a trial do not: their filters see another population. The cohorts after the first comparison of
+	 * measured times do not either: from there on the clock chooses the placement, so which rows still reach the
+	 * original one would differ between two executions over the same data. The cohorts before it are counted off, 64
+	 * before the trial and 64 after it.
+	 */
+	boolean observesOriginalPopulation() {
+		return originalPlacement && !decided;
+	}
+
+	/** Whether measured times have been compared, which completes the evidence about the original placement. */
+	boolean decided() {
+		return decided;
+	}
+
+	/** Whether any cohort ran with a filter away from its original site. */
+	boolean movedCohort() {
+		return movedCohort;
 	}
 
 	/**
@@ -176,6 +200,7 @@ final class AdaptiveFilterPlacementController {
 	}
 
 	private void finishTrial() {
+		decided = true;
 		// Real executions at the candidate must beat both surrounding control windows. No pass-rate transfer or
 		// synthetic expression weights participate in the decision; all synchronous open/pull work is timed.
 		if (trialNanos < beforeNanos && trialNanos < window.mean()) {
