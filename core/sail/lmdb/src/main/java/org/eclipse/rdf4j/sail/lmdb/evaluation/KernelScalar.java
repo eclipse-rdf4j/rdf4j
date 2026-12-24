@@ -74,7 +74,7 @@ final class KernelScalar {
 
 	// Keep logical structure in the cache key. Only constant slots belong to the shared kernel.
 	sealed interface PackedInstruction {
-		boolean test(long first, long second, long[] constants);
+		boolean test(long first, long second, long third, long[] constants);
 
 		String javaExpression();
 
@@ -94,14 +94,28 @@ final class KernelScalar {
 		}
 
 		@Override
-		default boolean test(long first, long second, long[] constants) {
+		default boolean test(long first, long second, long third, long[] constants) {
 			return test(first, constants);
 		}
 	}
 
+	// Hook arguments are dense and in ascending slot order even when the query slots are sparse.
+	static long argument(int index, long first, long second, long third) {
+		return switch (index) {
+		case 0 -> first;
+		case 1 -> second;
+		case 2 -> third;
+		default -> throw new IllegalArgumentException("Invalid filter argument " + index);
+		};
+	}
+
 	/** Both encodings and the operator follow ascending hook slot order. Scales cover both decimal inputs. */
-	record OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones)
-			implements PackedInstruction {
+	record OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones,
+			int firstArg, int secondArg) implements PackedInstruction {
+		OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones) {
+			this(op, firstType, secondType, scales, normalizeZones, 0, 1);
+		}
+
 		OrderedPair(CompareOp op, int firstType, int secondType, int scales) {
 			this(op, firstType, secondType, scales, false);
 		}
@@ -150,14 +164,14 @@ final class KernelScalar {
 		}
 
 		@Override
-		public boolean test(long first, long second, long[] constants) {
-			return matches(first, second);
+		public boolean test(long first, long second, long third, long[] constants) {
+			return matches(argument(firstArg, first, second, third), argument(secondArg, first, second, third));
 		}
 
 		@Override
 		public String javaExpression() {
-			return "(" + operand(firstType, "a0") + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " "
-					+ operand(secondType, "a1") + ")";
+			return "(" + operand(firstType, "a" + firstArg) + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " "
+					+ operand(secondType, "a" + secondArg) + ")";
 		}
 
 		private String operand(int type, String id) {
@@ -179,6 +193,7 @@ final class KernelScalar {
 
 		@Override
 		public void key(StringBuilder key) {
+			key.append(firstArg).append(':').append(secondArg).append(':');
 			key.append(normalizeZones ? "instantPair(" : "orderedPair(")
 					.append(op.name())
 					.append(',')
@@ -196,20 +211,20 @@ final class KernelScalar {
 		}
 	}
 
-	record SecondOperand(PackedExpression test) implements PackedInstruction {
+	record IndexedOperand(int index, PackedExpression test) implements PackedInstruction {
 		@Override
-		public boolean test(long first, long second, long[] constants) {
-			return test.test(second, constants);
+		public boolean test(long first, long second, long third, long[] constants) {
+			return test.test(argument(index, first, second, third), constants);
 		}
 
 		@Override
 		public String javaExpression() {
-			return test.javaExpression("a1");
+			return test.javaExpression("a" + index);
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			test.key(key.append("second("));
+			test.key(key.append("arg").append(index).append('('));
 			key.append(')');
 		}
 
@@ -221,9 +236,9 @@ final class KernelScalar {
 
 	record PairJunction(boolean and, PackedInstruction left, PackedInstruction right) implements PackedInstruction {
 		@Override
-		public boolean test(long first, long second, long[] constants) {
-			boolean result = left.test(first, second, constants);
-			return result == and ? right.test(first, second, constants) : result;
+		public boolean test(long first, long second, long third, long[] constants) {
+			boolean result = left.test(first, second, third, constants);
+			return result == and ? right.test(first, second, third, constants) : result;
 		}
 
 		@Override

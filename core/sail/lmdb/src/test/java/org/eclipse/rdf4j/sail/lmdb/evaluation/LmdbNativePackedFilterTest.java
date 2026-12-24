@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -22,6 +23,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.DTF;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -44,6 +46,118 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.factorMarginals", value = "false")
+	void threeSlotComparisons(@TempDir File directory) {
+		checkThreeSlots(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.factorMarginals", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.enabled", value = "true")
+	void threeSlotFactorizedAggregate(@TempDir File directory) {
+		checkThreeSlots(directory, true);
+	}
+
+	private static void checkThreeSlots(File directory, boolean factorized) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var last = VF.createIRI("urn:last");
+		var right = VF.createIRI("urn:right");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = -128; i < 128; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					con.add(subject, left, VF.createLiteral(i));
+					con.add(subject, left, VF.createLiteral((long) i));
+					con.add(subject, last, VF.createLiteral(i + 1 + i % 2));
+					con.add(subject, right, VF.createLiteral((short) (i + i % 3)));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String prefix = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:last> ?z FILTER (";
+			if (factorized) {
+				for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+					String text = "SELECT (COUNT(*) AS ?n)" + prefix + "?x < ?z && ?z <= ?y) }";
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					query.setForcedLmdbExecutionStrategy(route);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).hasSize(1).containsExactlyElementsOf(QueryResults.asList(b));
+					}
+					assertThat(query.explain(Explanation.Level.Telemetry).toString())
+							.contains("nativeExecutionPath=" + route + ",", "agg:shared-factor-projections",
+									"packedFusedValuesActual=")
+							.doesNotContain("packedDirectComparisonsActual=");
+				}
+				return;
+			}
+			// Hash and merge batch cursors require exactly two patterns.
+			checkPair(actual, generic,
+					"SELECT ?s ?x ?y WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (?x < ?y) }",
+					"batch", true);
+			checkPair(actual, generic,
+					"SELECT ?s ?y ?z WHERE { ?s <urn:right> ?y . ?s <urn:last> ?z FILTER (?y < ?z) }",
+					"batch", true);
+			var batch = (SailTupleQuery) actual
+					.prepareTupleQuery("SELECT ?s ?x ?y ?z" + prefix + "?x < ?y && ?y < ?z) }");
+			batch.setForcedLmdbExecutionStrategy("batch");
+			assertThatThrownBy(() -> {
+				try (var rows = batch.evaluate()) {
+					rows.hasNext();
+				}
+			}).isInstanceOf(QueryEvaluationException.class).hasMessageContaining("cursor-unavailable");
+			for (String expression : List.of("?x < ?y && ?y < ?z", "?x < ?z && ?z <= ?y",
+					"?z > ?y || ?x >= ?z", "(?x < ?y || ?y = ?z) && ?z > 8")) {
+				String body = prefix + expression + ") }";
+				for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop",
+						"irKernelParallel", "irKernelParallelInterpreted")) {
+					checkPair(actual, generic, "SELECT ?s ?x ?y ?z" + body, route, true);
+				}
+				for (String route : List.of("irAggregateInterpreted", "irAggregate", "irAggregateParallel",
+						"irAggregateParallelInterpreted")) {
+					checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+					checkPair(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", route, true);
+				}
+			}
+			var exception = VF.createLiteral("invalid");
+			for (boolean add : List.of(true, false)) {
+				for (var con : List.of(actual, generic)) {
+					if (add) {
+						con.add(VF.createIRI("urn:s1"), last, exception);
+					} else {
+						con.remove(VF.createIRI("urn:s1"), last, exception);
+					}
+				}
+				AdjacencyEngagementTestAccess.foldHead(store);
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					checkPair(actual, generic, "SELECT ?s ?x ?y ?z" + prefix + "?x < ?y || ?y < ?z) }", route, !add);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")

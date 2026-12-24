@@ -4558,7 +4558,7 @@ final class LmdbNativeKernelLowering {
 					&& packed.slot() == argSlots[0] && binding != null
 					&& binding.operation() == KernelScalar.Operation.PACKED) {
 				instruction = packed.proof().lower(this::constantIndex);
-			} else if (bits == 2 && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
+			} else if ((bits == 2 || bits == 3) && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
 					&& pair.batchReadMask() == mask && binding != null
 					&& binding.operation() == KernelScalar.Operation.PACKED) {
 				instruction = pair.proof().lower(this::constantIndex);

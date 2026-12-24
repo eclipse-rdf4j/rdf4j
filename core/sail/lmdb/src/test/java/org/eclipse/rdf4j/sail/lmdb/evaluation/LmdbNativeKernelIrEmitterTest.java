@@ -919,6 +919,40 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void packedComparisonTreeKeysArgumentPositions() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		int type = ValueIds.T_ORD_INTEGER;
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { ValueIds.createId(type, bias - 1), ValueIds.createId(type, bias),
+				ValueIds.createId(type, bias + 1) };
+		var keys = new LinkedHashSet<String>();
+		for (int pivot : List.of(0, 1)) {
+			var test = new KernelScalar.PairJunction(true, new KernelScalar.OrderedPair(CompareOp.LT),
+					new KernelScalar.OrderedPair(CompareOp.LT, type, type, 0, false, pivot, 2));
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1), Operand.col(2) },
+					true, null, binding, test);
+			var ir = new Kernel(3, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1),
+					new EnumerateDomain(2, 2), filter), emit(0, 1, 2));
+			assertTrue(keys.add(ir.shapeKey()));
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("(a" + pivot + " >> 7) < (a2 >> 7)"));
+			var expected = new ArrayList<long[]>();
+			for (long x : ids) {
+				for (long y : ids) {
+					for (long z : ids) {
+						if (x < y && (pivot == 0 ? x : y) < z) {
+							expected.add(new long[] { x, y, z });
+						}
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(ids, ids, ids).hooks(null)), rows, "generated " + pivot);
+			assertRows(runInterpreted(ir, context().domains(ids, ids, ids).hooks(null), 1), rows,
+					"interpreted " + pivot);
+		}
+	}
+
+	@Test
 	void orderedIntegerPairUsesBothPayloadsAndKeysTheOperator() throws Exception {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		long bias = ValueIds.ORDERED_BIAS;

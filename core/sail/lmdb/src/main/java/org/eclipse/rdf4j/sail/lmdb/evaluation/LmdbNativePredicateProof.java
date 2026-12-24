@@ -698,6 +698,26 @@ final class LmdbNativePredicateProof {
 	}
 
 	static SlotPlan specialize(SlotPlan input, RowState row, boolean forced) throws IOException {
+		if (input instanceof MultiJoinPlan join && join.filters.length > 1) {
+			if (!LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return input;
+			}
+			// Conjuncts can be placed at different join depths. Keep each sibling,
+			// its statistics and its binding requirements at the original position.
+			MaskedFilter[] replacements = null;
+			for (int i = 0; i < join.filters.length; i++) {
+				var prior = join.filters[i];
+				var fused = provePair(join, row, prior.filter, prior.mask);
+				if (fused != null) {
+					if (replacements == null) {
+						replacements = join.filters.clone();
+					}
+					replacements[i] = new MaskedFilter(observeFusion(prior.filter, fused, row, false), prior.mask,
+							prior.adaptive, prior.plannedDepth);
+				}
+			}
+			return replacements == null ? input : new MultiJoinPlan(join.children, replacements);
+		}
 		NativeBooleanFilter filter;
 		long mask;
 		SlotPlan producers;
@@ -712,9 +732,13 @@ final class LmdbNativePredicateProof {
 		} else {
 			return input;
 		}
-		if (Long.bitCount(mask) == 2 && producers instanceof MultiJoinPlan join
+		if ((Long.bitCount(mask) == 2 || Long.bitCount(mask) == 3) && producers instanceof MultiJoinPlan join
 				&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row)) {
-			return specializePair(input, join, row, filter, mask);
+			if (input != join && join.filters.length != 0) {
+				return input;
+			}
+			var fused = provePair(join, row, filter, mask);
+			return fused == null ? input : replaceFilter(input, filter, fused, mask, row, false);
 		}
 		if (Long.bitCount(mask) != 1 || !LmdbAdjacencyAggregatePlan.enabled()
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -998,17 +1022,17 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	/** Pure, total tests on two certified producers, in the original Boolean evaluation order. */
+	/** Pure, total tests on two or three certified slots, in the original Boolean evaluation order. */
 	sealed interface PairCondition {
-		boolean matches(long first, long second);
+		boolean matches(long first, long second, long third);
 
 		KernelScalar.PackedInstruction lower(LongToIntFunction constants);
 	}
 
 	private record PairComparison(KernelScalar.OrderedPair instruction) implements PairCondition {
 		@Override
-		public boolean matches(long first, long second) {
-			return instruction.matches(first, second);
+		public boolean matches(long first, long second, long third) {
+			return instruction.test(first, second, third, null);
 		}
 
 		@Override
@@ -1017,24 +1041,24 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
-	private record PairOperand(boolean secondSlot, PackedCondition condition) implements PairCondition {
+	private record PairOperand(int index, PackedCondition condition) implements PairCondition {
 		@Override
-		public boolean matches(long first, long second) {
-			return condition.matches(secondSlot ? second : first);
+		public boolean matches(long first, long second, long third) {
+			return condition.matches(KernelScalar.argument(index, first, second, third));
 		}
 
 		@Override
 		public KernelScalar.PackedInstruction lower(LongToIntFunction constants) {
 			var test = condition.lower(constants);
-			return secondSlot ? new KernelScalar.SecondOperand(test) : test;
+			return index == 0 ? test : new KernelScalar.IndexedOperand(index, test);
 		}
 	}
 
 	private record PairBranch(boolean and, PairCondition left, PairCondition right) implements PairCondition {
 		@Override
-		public boolean matches(long first, long second) {
-			boolean result = left.matches(first, second);
-			return result == and ? right.matches(first, second) : result;
+		public boolean matches(long first, long second, long third) {
+			boolean result = left.matches(first, second, third);
+			return result == and ? right.matches(first, second, third) : result;
 		}
 
 		@Override
@@ -1052,7 +1076,7 @@ final class LmdbNativePredicateProof {
 		if (node.capabilities().effects() != EffectClass.PURE || reads <= 0 || (reads & ~mask) != 0) {
 			return false;
 		}
-		if (reads != mask) {
+		if (Long.bitCount(reads) == 1) {
 			if (reads != (1L << slot)) {
 				return true;
 			}
@@ -1069,32 +1093,47 @@ final class LmdbNativePredicateProof {
 				&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
 	}
 
-	private static PairCondition pairCondition(NativeBooleanFilter filter, int first, PairDomain left, PairDomain right,
+	private static int argumentIndex(long mask, int slot) {
+		return Long.bitCount(mask & ((1L << slot) - 1));
+	}
+
+	private static PairCondition pairCondition(NativeBooleanFilter filter, long mask, PairDomain[] domains,
 			IdentityHashMap<NativeBooleanFilter, PackedCondition> operands) {
 		var node = LmdbNativeStructuralPlan.inspect(filter);
 		var unary = operands == null ? null : operands.get(node);
 		if (unary != null) {
-			return new PairOperand(node.batchReadMask() != (1L << first), unary);
+			return new PairOperand(argumentIndex(mask, Long.numberOfTrailingZeros(node.batchReadMask())), unary);
 		}
 		if (node instanceof BooleanCombinationFilter branch) {
-			return new PairBranch(branch.conjunction, pairCondition(branch.left, first, left, right, operands),
-					pairCondition(branch.right, first, left, right, operands));
+			var left = pairCondition(branch.left, mask, domains, operands);
+			var right = pairCondition(branch.right, mask, domains, operands);
+			return left == null || right == null ? null : new PairBranch(branch.conjunction, left, right);
 		}
-		var pair = (OrderedSlotCompareFilter) node;
-		var op = first == pair.leftSlot ? pair.op : LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
+		if (!(node instanceof OrderedSlotCompareFilter pair)) {
+			return null;
+		}
+		int first = argumentIndex(mask, Math.min(pair.leftSlot, pair.rightSlot));
+		int second = argumentIndex(mask, Math.max(pair.leftSlot, pair.rightSlot));
+		var left = domains[first];
+		var right = domains[second];
+		if (!left.comparable(right)) {
+			return null;
+		}
+		var op = pair.leftSlot < pair.rightSlot ? pair.op
+				: LmdbNativeAggregatePatternCompiler.reverseRangeOperator(pair.op);
 		return new PairComparison(new KernelScalar.OrderedPair(op, left.type, right.type, left.scales | right.scales,
-				left.normalizeZones(right)));
+				left.normalizeZones(right), first, second));
 	}
 
-	private static SlotPlan specializePair(SlotPlan input, MultiJoinPlan join, RowState row,
+	private static OrderedPairFilter provePair(MultiJoinPlan join, RowState row,
 			NativeBooleanFilter original, long mask) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
 		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter)
 				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
-			return input;
+			return null;
 		}
-		if (mask < 0 || input != join && join.filters.length != 0 || (join.producedMask & mask) != mask) {
-			return input;
+		if (mask < 0 || (Long.bitCount(mask) != 2 && Long.bitCount(mask) != 3) || (join.producedMask & mask) != mask) {
+			return null;
 		}
 		// Every possible first binder must supply the certified encoding, even if another pattern
 		// would eventually eliminate its exceptional values. Join order is chosen independently.
@@ -1104,7 +1143,7 @@ final class LmdbNativePredicateProof {
 			if (!(child instanceof PatternPlan pattern) || bound != 0
 					&& (!LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
 							|| bound != (1L << pattern.o.slot))) {
-				return input;
+				return null;
 			}
 		}
 		int first = Long.numberOfTrailingZeros(mask);
@@ -1112,10 +1151,10 @@ final class LmdbNativePredicateProof {
 		var operands = root instanceof BooleanCombinationFilter
 				? new IdentityHashMap<NativeBooleanFilter, PackedCondition>(1 << MAX_LOGIC_DEPTH)
 				: null;
-		var domains = new PairDomain[2];
+		var domains = new PairDomain[Long.bitCount(mask)];
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
 			if (memory == null) {
-				return input;
+				return null;
 			}
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation())) {
@@ -1125,27 +1164,30 @@ final class LmdbNativePredicateProof {
 					}
 					row.cancellation.check();
 					var pattern = (PatternPlan) child;
-					int index = pattern.o.slot == first ? 0 : 1;
+					int index = argumentIndex(mask, pattern.o.slot);
 					try (var view = probe.adjacency(pattern.p.constant, false)) {
 						var domain = view == null ? null : PairDomain.from(view);
 						domains[index] = domains[index] == null ? domain : domains[index].combine(domain);
 						if (domains[index] == null || operands != null
 								&& !certifyOperands(root, mask, pattern.o.slot, view, operands, MAX_LOGIC_DEPTH)) {
-							return input;
+							return null;
 						}
 					}
 				}
 			}
 		}
-		var left = domains[0];
-		var right = domains[1];
-		if (left == null || right == null || !left.comparable(right)) {
-			return input;
+		for (var domain : domains) {
+			if (domain == null) {
+				return null;
+			}
 		}
-		var proof = pairCondition(root, first, left, right, operands);
-		var fused = new OrderedPairFilter(first, second, proof,
+		var proof = pairCondition(root, mask, domains, operands);
+		if (proof == null) {
+			return null;
+		}
+		int third = domains.length == 3 ? 63 - Long.numberOfLeadingZeros(mask) : -1;
+		return new OrderedPairFilter(first, second, third, proof,
 				LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget) ? row.telemetryTarget : null);
-		return replaceFilter(input, original, fused, mask, row, false);
 	}
 
 	private static SlotPlan fuse(SlotPlan input,
@@ -1159,13 +1201,19 @@ final class LmdbNativePredicateProof {
 		return replaceFilter(input, original, fused, mask, row, proof.calendar());
 	}
 
-	private static SlotPlan replaceFilter(SlotPlan input, NativeBooleanFilter original, NativeBooleanFilter fused,
-			long mask, RowState row, boolean calendar) {
+	private static NativeBooleanFilter observeFusion(NativeBooleanFilter original, NativeBooleanFilter fused,
+			RowState row, boolean calendar) {
 		if (original instanceof RecordingNativeBooleanFilter recording) {
 			fused = new RecordingNativeBooleanFilter(fused, recording.filter, recording.statistics, recording.adaptive);
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
 				calendar ? "calendarFusedFiltersActual" : "packedFusedFiltersActual", 1);
+		return fused;
+	}
+
+	private static SlotPlan replaceFilter(SlotPlan input, NativeBooleanFilter original, NativeBooleanFilter fused,
+			long mask, RowState row, boolean calendar) {
+		fused = observeFusion(original, fused, row, calendar);
 		if (input instanceof MultiJoinPlan join) {
 			var prior = join.filters[0];
 			return new MultiJoinPlan(join.children, new MaskedFilter[] {
@@ -1174,28 +1222,29 @@ final class LmdbNativePredicateProof {
 		return new FilterPlan(((FilterPlan) input).arg, fused, mask);
 	}
 
-	record OrderedPairFilter(int first, int second, PairCondition proof, TupleExpr telemetry)
+	record OrderedPairFilter(int first, int second, int third, PairCondition proof, TupleExpr telemetry)
 			implements NativeBooleanFilter {
-		private boolean matches(long a, long b) {
+		private boolean matches(long a, long b, long c) {
 			if (telemetry != null) {
 				LmdbNativeExplain.addRuntimeMetric(telemetry, "packedFusedValuesActual", 1);
 			}
-			return proof.matches(a, b);
+			return proof.matches(a, b, c);
 		}
 
 		@Override
 		public boolean accept(RowState row) {
-			return matches(row.slots[first], row.slots[second]);
+			return matches(row.slots[first], row.slots[second], third < 0 ? -1L : row.slots[third]);
 		}
 
 		@Override
 		public int selectBatch(NativeBatch batch, int[] selection, int count, RowState scratch) {
 			int a = first * batch.capacity;
 			int b = second * batch.capacity;
+			int c = third * batch.capacity;
 			int accepted = 0;
 			for (int i = 0; i < count; i++) {
 				int index = selection[i];
-				if (matches(batch.slots[a + index], batch.slots[b + index])) {
+				if (matches(batch.slots[a + index], batch.slots[b + index], third < 0 ? -1L : batch.slots[c + index])) {
 					selection[accepted++] = index;
 				}
 			}
@@ -1205,7 +1254,8 @@ final class LmdbNativePredicateProof {
 		@Override
 		public KernelScalar.Binding scalarBinding() {
 			return new KernelScalar.Binding(KernelScalar.Operation.PACKED,
-					input -> matches(input.id(first), input.id(second)), null, telemetry == null ? null : accepted -> {
+					input -> matches(input.id(first), input.id(second), third < 0 ? -1L : input.id(third)), null,
+					telemetry == null ? null : accepted -> {
 						LmdbNativeExplain.addRuntimeMetric(telemetry, "packedFusedValuesActual", 1);
 						LmdbNativeExplain.addRuntimeMetric(telemetry, "packedDirectComparisonsActual", 1);
 					});
@@ -1223,7 +1273,7 @@ final class LmdbNativePredicateProof {
 
 		@Override
 		public long batchReadMask() {
-			return 1L << first | 1L << second;
+			return 1L << first | 1L << second | (third < 0 ? 0L : 1L << third);
 		}
 
 		@Override

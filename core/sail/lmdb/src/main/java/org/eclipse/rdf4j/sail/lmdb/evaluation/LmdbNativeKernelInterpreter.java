@@ -5925,7 +5925,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				return hooks.testFilter(filter.filterId, a0, a1, a2);
 			}
 			boolean accepted = filter.packed == null ? filter.direct.test(a0, a1, a2)
-					: filter.packed.test(a0, a1, context.constants);
+					: filter.packed.test(a0, a1, a2, context.constants);
 			return filter.observed ? hooks.recordScalarOutcome(filter.filterId, accepted) : accepted;
 		}
 		return filter.scalar == null ? hooks.testFilter(filter.filterId, a0, a1, a2)
