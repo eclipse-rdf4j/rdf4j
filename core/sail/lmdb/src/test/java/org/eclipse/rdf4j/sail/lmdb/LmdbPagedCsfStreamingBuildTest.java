@@ -229,7 +229,9 @@ class LmdbPagedCsfStreamingBuildTest {
 	void orderedRangesShareTheWorkerBudgetWithInterleavedRanges() throws IOException {
 		// One unconstrained, interleaved range needs at least 104 MiB for 512 pending pages.
 		// The 140 MiB soft allowance fits one of those and three ordered ranges.
-		assertRangeWorkers(2, 1400L << 20, 1);
+		assertRangeWorkers(4, 1400L << 20, 1);
+		assertRangeWorkers(2, 1100L << 20, 1);
+		assertRangeWorkers(2, 1400L << 20, 3);
 		assertRangeWorkers(1, 1400L << 20, 4);
 		assertRangeWorkers(0, 320L << 20, 4);
 		assertRangeWorkers(0, 32L << 20, 1);
@@ -238,11 +240,24 @@ class LmdbPagedCsfStreamingBuildTest {
 				.hasMessageContaining("build-workspace");
 	}
 
+	@Test
+	void additionalWorkersOnlyClaimPredicateFirstRanges() throws IOException {
+		assertRangeWorkers(2, 1400L << 20, 3, true);
+	}
+
 	private static void assertRangeWorkers(int interleavedPlanes, long maxBytes, int workers) throws IOException {
+		assertRangeWorkers(interleavedPlanes, maxBytes, workers, false);
+	}
+
+	private static void assertRangeWorkers(int interleavedPlanes, long maxBytes, int workers, boolean requireOverlap)
+			throws IOException {
+		CountDownLatch started = new CountDownLatch(workers);
+		AtomicIntegerArray visits = new AtomicIntegerArray(4);
 		var account = new LmdbAdjacencyMemoryAccount(maxBytes);
 		var metrics = new LmdbAdjacencyMetrics();
 		CountingScanner[] scanners = new CountingScanner[4];
 		for (int i = 0; i < scanners.length; i++) {
+			int worker = i;
 			scanners[i] = new CountingScanner(new AtomicIntegerArray(8), () -> {
 			}) {
 				@Override
@@ -263,6 +278,19 @@ class LmdbPagedCsfStreamingBuildTest {
 				@Override
 				public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range,
 						GroupConsumer consumer) {
+					assertThat(visits.incrementAndGet(plane)).isOne();
+					if (requireOverlap) {
+						if (plane < interleavedPlanes) {
+							assertThat(worker).as("only one fully reserved worker").isZero();
+						}
+						started.countDown();
+						try {
+							assertThat(started.await(10, TimeUnit.SECONDS)).as("concurrent scans").isTrue();
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(e);
+						}
+					}
 					for (int p = 1; p <= 512; p++) {
 						consumer.begin(id(1000 + p), id(p), plane);
 						consumer.pair(id(1000 + p), 0);
@@ -277,6 +305,14 @@ class LmdbPagedCsfStreamingBuildTest {
 			assertThat(index.statementCount()).isEqualTo(1024);
 			var snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 			assertThat(snapshot.lastBuildThreads).isEqualTo(workers);
+			assertThat(snapshot.completedBuildRanges).isEqualTo(4);
+			if (requireOverlap) {
+				assertThat(snapshot.maximumBuildConcurrency).isEqualTo(workers);
+			}
+			for (int plane = 0; plane < 4; plane++) {
+				assertThat(visits.get(plane)).isOne();
+				assertRun(index, plane, id(1512), id(512), new long[] { id(1512) }, new long[] { 0 });
+			}
 			if (interleavedPlanes > 0) {
 				assertThat(snapshot.buildScratchHighWaterBytes).isGreaterThan(104L << 20);
 			}

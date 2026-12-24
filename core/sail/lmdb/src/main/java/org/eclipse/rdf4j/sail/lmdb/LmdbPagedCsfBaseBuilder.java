@@ -229,7 +229,7 @@ final class LmdbPagedCsfBaseBuilder {
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
-							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup, lexical, squares,
+							csfBudget, stages, literalDatatypeLookup, lexical, squares,
 							integers);
 					emittedTotals = streaming.totals;
 					fragments = streaming.fragments;
@@ -344,18 +344,19 @@ final class LmdbPagedCsfBaseBuilder {
 	}
 
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
-			PredicateOrdinalMap predicateOrdinals, int predicateCount, int workerCount,
+			PredicateOrdinalMap predicateOrdinals, int predicateCount,
 			ImmutablePagedQuadCsfIndex.MemoryBudget budget, StagingPool stages,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup, LmdbLexicalBuildCoordinator lexical,
 			long[] squares, LmdbIntegerSums.Base integers) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
+		int workerCount = stages.workspace.workerCount;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
 		// A worker can claim multiple ranges in any plane. Its column lives for the
 		// whole pass, independent of range order and the number of fragments.
 		long[][] privateSquares = squares != null && workerCount > 1 ? new long[workerCount - 1][squares.length] : null;
 		try {
-			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges, lexical,
+			RangeExecution execution = runRangeTasks(sourceFamily, stages.workspace, ranges, lexical,
 					(range, scanner, cancelled, worker) -> {
 						long start = System.nanoTime();
 						long cpu = lexical.cpuTime();
@@ -752,8 +753,15 @@ final class LmdbPagedCsfBaseBuilder {
 		// Workers claim distinct ranges. The largest k reservations cover every possible
 		// set of k active scans, including work stealing and lexical scheduling order.
 		long[] costs = new long[scanPlan.ranges.length];
+		int orderedRanges = 0;
+		long orderedCost = 0;
 		for (ScanRange range : scanPlan.ranges) {
-			costs[range.ordinal] = range.scratchBytes(predicateCount);
+			long cost = range.scratchBytes(predicateCount);
+			costs[range.ordinal] = cost;
+			if (range.predicateFirst()) {
+				orderedRanges++;
+				orderedCost = Math.max(orderedCost, cost);
+			}
 		}
 		Arrays.sort(costs);
 		long minimumStage = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
@@ -777,7 +785,17 @@ final class LmdbPagedCsfBaseBuilder {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
-		return new StreamingWorkspace(workerCount, sharedScratch, scratchBytes,
+		// Keep every general worker. Additional workers can only take predicate-first
+		// ranges, so reserve their maximum cost, including the private fanout column.
+		int generalWorkers = workerCount;
+		long orderedWorkerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + orderedCost + extraWorkerBytes;
+		while (workerCount < limit && workerCount - generalWorkers < orderedRanges
+				&& orderedWorkerBytes <= temporaryAllowance - scratchBytes
+				&& orderedWorkerBytes <= available - scratchBytes - (workerCount + 1L) * minimumSeal) {
+			scratchBytes += orderedWorkerBytes;
+			workerCount++;
+		}
+		return new StreamingWorkspace(workerCount, generalWorkers, sharedScratch, scratchBytes,
 				Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
 	}
@@ -866,8 +884,46 @@ final class LmdbPagedCsfBaseBuilder {
 				throws IOException;
 	}
 
-	private static RangeExecution runRangeTasks(AdjacencySourceFamily sourceFamily, int workerCount, ScanRange[] ranges,
-			LmdbLexicalBuildCoordinator lexical, RangeTask task) throws IOException {
+	// Two independent cursors over the same immutable priority order avoid a second
+	// queue allocation. Each range belongs to exactly one cursor. No scan holds the lock.
+	private static final class RangeClaims {
+		private final ScanRange[] order;
+		private final int generalWorkers;
+		private final boolean split;
+		private int nextGeneral;
+		private int nextOrdered;
+
+		RangeClaims(ScanRange[] order, StreamingWorkspace workspace) {
+			this.order = order;
+			generalWorkers = workspace.generalWorkers;
+			split = generalWorkers < workspace.workerCount;
+		}
+
+		synchronized ScanRange claim(int worker) {
+			if (!split) {
+				return nextGeneral < order.length ? order[nextGeneral++] : null;
+			}
+			if (worker < generalWorkers) {
+				while (nextGeneral < order.length) {
+					ScanRange range = order[nextGeneral++];
+					if (!range.predicateFirst()) {
+						return range;
+					}
+				}
+			}
+			while (nextOrdered < order.length) {
+				ScanRange range = order[nextOrdered++];
+				if (range.predicateFirst()) {
+					return range;
+				}
+			}
+			return null;
+		}
+	}
+
+	private static RangeExecution runRangeTasks(AdjacencySourceFamily sourceFamily, StreamingWorkspace workspace,
+			ScanRange[] ranges, LmdbLexicalBuildCoordinator lexical, RangeTask task) throws IOException {
+		int workerCount = workspace.workerCount;
 		// Keep scan boundaries, continuation tests and merge offsets in logical order.
 		ScanRange[] order = ranges;
 		if (lexical.enabled()) {
@@ -901,7 +957,7 @@ final class LmdbPagedCsfBaseBuilder {
 		});
 		ExecutorCompletionService<Void> completion = new ExecutorCompletionService<>(executor);
 		List<Future<Void>> futures = new ArrayList<>(workerCount);
-		AtomicInteger nextRange = new AtomicInteger();
+		RangeClaims claims = new RangeClaims(executionOrder, workspace);
 		boolean cancelSourceFamily = false;
 		boolean restoreInterrupt = false;
 		try {
@@ -909,10 +965,10 @@ final class LmdbPagedCsfBaseBuilder {
 				int workerOrdinal = worker;
 				futures.add(completion.submit(() -> {
 					AdjacencySourceScanner scanner = sourceFamily.workerScanner(workerOrdinal);
-					int ordinal;
-					while ((ordinal = nextRange.getAndIncrement()) < ranges.length) {
+					ScanRange range;
+					while ((range = claims.claim(workerOrdinal)) != null) {
 						checkCancelled(cancelled);
-						runRangeTask(task, executionOrder[ordinal], scanner, cancelled, activeWorkers,
+						runRangeTask(task, range, scanner, cancelled, activeWorkers,
 								maximumConcurrency, completedRanges, workerOrdinal);
 					}
 					return null;
@@ -1176,7 +1232,8 @@ final class LmdbPagedCsfBaseBuilder {
 	private record RangeExecution(int completedRanges, int maximumConcurrency) {
 	}
 
-	private record StreamingWorkspace(int workerCount, long sharedScratchBytes, long scratchBytes, long optionalBytes,
+	private record StreamingWorkspace(int workerCount, int generalWorkers, long sharedScratchBytes, long scratchBytes,
+			long optionalBytes,
 			long outputHeadroom) {
 	}
 
