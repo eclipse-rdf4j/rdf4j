@@ -838,6 +838,75 @@ class PackedPredicateRangePlanningTest {
 	}
 
 	@Test
+	void provenFilterLeavesNoOperatorInTheSelectedPlan() {
+		TupleExpr root = projection(new Filter(statementPattern(),
+				new Compare(new Var("o"), new ValueConstant(VF.createLiteral(10)), Compare.CompareOp.GT)), "s");
+
+		// Evaluating the comparison costs something, a constant does not: the plan without the comparison wins.
+		PackedCostModel comparisonCosts = new PackedCostModel() {
+
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return query.isStatementPattern(relationId) ? 10.0d : Double.NaN;
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isFilter(relationId)) {
+					double comparisons = ((Filter) query.materializeRelation(relationId))
+							.getCondition() instanceof Compare ? 10.0d : 0.0d;
+					output.setLocalPhysicalCost(comparisons, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				}
+			}
+		};
+
+		TupleExpr selected = PackedCascadesPlanner
+				.optimize(localQuery(root), OptimizationGoal.root(root, null), comparisonCosts,
+						INT_FIFTY_TO_NINETY_NINE_PROVIDER)
+				.selectedPlan();
+
+		assertFalse(containsNode(selected, Filter.class),
+				"a filter that is true for the whole stored range tests nothing: " + selected);
+	}
+
+	@Test
+	void removedConstantFilterHandsItsScopeToItsInput() {
+		Filter filter = new Filter(statementPattern(), new ValueConstant(VF.createLiteral(true)));
+		filter.setVariableScopeChange(true);
+		filter.setIndependentInputScope(true);
+
+		Projection selected = (Projection) optimize(projection(filter, "s"), null);
+
+		assertTrue(selected.getArg() instanceof StatementPattern, String.valueOf(selected));
+		assertTrue(((StatementPattern) selected.getArg()).isVariableScopeChange(), String.valueOf(selected));
+		assertTrue(selected.getArg().isIndependentInputScope(), String.valueOf(selected));
+	}
+
+	@Test
+	void constantFilterStaysAboveAnInputWithItsOwnScope() {
+		StatementPattern scoped = statementPattern();
+		scoped.setVariableScopeChange(true);
+
+		Projection selected = (Projection) optimize(
+				projection(new Filter(scoped, new ValueConstant(VF.createLiteral(true))), "s"), null);
+
+		assertTrue(selected.getArg() instanceof Filter, String.valueOf(selected));
+		assertFalse(((Filter) selected.getArg()).isVariableScopeChange(), String.valueOf(selected));
+		assertTrue(((StatementPattern) ((Filter) selected.getArg()).getArg()).isVariableScopeChange(),
+				"the parent of the filter reads an unscoped operator, its input keeps the boundary: " + selected);
+	}
+
+	@Test
+	void constantFalseFilterStays() {
+		TupleExpr selected = optimize(
+				projection(new Filter(statementPattern(), new ValueConstant(VF.createLiteral(false))), "s"), null);
+
+		assertTrue(containsNode(selected, Filter.class) || containsNode(selected, EmptySet.class),
+				"a condition that is false still removes every row: " + selected);
+	}
+
+	@Test
 	void disjointSingletonDatatypeSelectsEmptySet() {
 		TupleExpr root = projection(new Filter(statementPattern(),
 				new Compare(new Datatype(new Var("o")),

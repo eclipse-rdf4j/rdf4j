@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
@@ -2782,6 +2783,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		if (expr instanceof Filter) {
 			Filter filter = (Filter) expr;
+			if (filter.getCondition() instanceof ValueConstant constant
+					&& BooleanLiteral.TRUE.equals(constant.getValue())) {
+				// Every row passes. An operator for the condition would only keep workers from taking the input.
+				return compileTupleOrIsland(filter.getArg(), duplicateInsensitive);
+			}
 			if (filter.getCondition().getClass() == Not.class) {
 				ValueExpr operand = ((Not) filter.getCondition()).getArg();
 				if (operand.getClass() == Exists.class) {

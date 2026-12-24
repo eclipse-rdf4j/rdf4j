@@ -25,6 +25,7 @@ import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
@@ -124,6 +125,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.BuiltinFunctionErrors;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -207,6 +209,16 @@ final class PackedPlanMaterializer {
 			TupleExpr selectedLeft, TupleExpr selectedRight) {
 		int payloadId = relPayload(query, recipe, nodeId);
 		int sourceRelId = recipe == null ? nodeId : recipe.sourceLogicalExpressionId(nodeId);
+		if ((recipe != null || selectedLeft != null) && relOperator(query, recipe, nodeId) == PackedRelOp.FILTER
+				&& isConstantTrue(query, query.filterConditionFromPayload(payloadId))
+				&& (recipe == null || recipe.selectedStrategy(nodeId) == null)) {
+			selectedLeft = child(query, recipe, nodeId, 0, selectedLeft);
+			int scope = recipe == null ? query.relMetadataFlags(nodeId)
+					: recipe.continuationSeed().logicalSemanticScopeId(nodeId);
+			if (takesScopeOfRemovedFilter(selectedLeft, scope)) {
+				return selectedLeft;
+			}
+		}
 		TupleExpr result = switch (relOperator(query, recipe, nodeId)) {
 		case PackedRelOp.STATEMENT_PATTERN -> statementPattern(query, payloadId);
 		case PackedRelOp.JOIN -> new Join(child(query, recipe, nodeId, 0, selectedLeft),
@@ -536,6 +548,31 @@ final class PackedPlanMaterializer {
 				(String) query.objectValue(query.payloadPrimary(payloadId)));
 		element.setAnonymousTarget((query.payloadFlags(payloadId) & 1) != 0);
 		return element;
+	}
+
+	/** A rule that proves a condition true for every row of its input replaces the condition by this constant. */
+	private static boolean isConstantTrue(PackedQuery query, int scalarId) {
+		return query.scalarOperator(scalarId) == PackedScalarOp.VALUE_CONSTANT
+				&& BooleanLiteral.TRUE.equals(query.objectValue(query.scalarPayload(scalarId)));
+	}
+
+	/**
+	 * Hands the scope of a filter without a test to its input, so that the input can stand in its place. An input with
+	 * a variable scope of its own below an unscoped filter cannot: its parent would then read a scope boundary where
+	 * the filter had none, and give it other incoming bindings.
+	 */
+	private static boolean takesScopeOfRemovedFilter(TupleExpr input, int filterScope) {
+		boolean filterChangesScope = (filterScope & PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE) != 0;
+		if (filterChangesScope != TupleExprs.isVariableScopeChange(input)) {
+			if (!filterChangesScope || !(input instanceof VariableScopeChange scoped)) {
+				return false;
+			}
+			scoped.setVariableScopeChange(true);
+		}
+		if ((filterScope & PackedNodeMetadataArena.INDEPENDENT_INPUT_SCOPE) != 0) {
+			input.setIndependentInputScope(true);
+		}
+		return true;
 	}
 
 	private static Filter filter(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId,

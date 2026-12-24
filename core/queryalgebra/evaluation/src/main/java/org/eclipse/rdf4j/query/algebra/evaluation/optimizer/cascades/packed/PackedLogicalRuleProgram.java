@@ -2649,6 +2649,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	 * Drops a tautological filter by re-wrapping the input in a constant-true filter alternative. A structural copy of
 	 * the input cannot join the filter's group (one expression lives in exactly one group), so the alternative keeps
 	 * the FILTER operator with a constant {@code true} condition, which every cost model prices as a transparent pass.
+	 * {@link PackedPlanMaterializer} leaves that operator out of the selected plan.
 	 */
 	private void addFilterDropAlternative(int filterExpressionId, int inputGroupId) {
 		int scalarCountBefore = scalars.size();
