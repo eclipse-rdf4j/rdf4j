@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -146,6 +147,56 @@ final class LmdbNativePageFilterCursorTest {
 			verify(probe).close();
 			assertThat(row.boundMask()).isZero();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "yield", "cancel", "refuse", "exhaust", "early" })
+	void residualReaderNeverEscapesAdvance(String exit) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var active = new AtomicInteger();
+		when(source.openWorkerDictionaryReader()).thenAnswer(invocation -> {
+			if (exit.equals("refuse")) {
+				return null;
+			}
+			assertThat(active.incrementAndGet()).isOne();
+			return (SailClosable) () -> active.decrementAndGet();
+		});
+		var labels = mock(NativeAdjacency.class);
+		long[] ids = new long[128];
+		Arrays.setAll(ids, i -> i + 1L);
+		when(labels.lexicalCandidates("helmet", true)).thenReturn(ids);
+		when(labels.find(anyLong())).thenAnswer(call -> call.getArgument(0));
+		when(labels.size(anyLong())).thenReturn(1L);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row);
+		var exact = mock(NativeBooleanFilter.class);
+		var cancelled = new CancellationException();
+		when(exact.acceptRun(row, 1L)).thenAnswer(call -> {
+			if (exit.equals("early")) {
+				return true;
+			}
+			if (candidates.id() < 64) {
+				return false;
+			}
+			assertThat(active.get()).isEqualTo(exit.equals("refuse") ? 0 : 1);
+			if (exit.equals("cancel")) {
+				throw cancelled;
+			}
+			return !exit.equals("exhaust");
+		});
+		if (exit.equals("cancel")) {
+			assertThatThrownBy(() -> candidates.advance(labels, row, 0, exact)).isSameAs(cancelled);
+		} else {
+			assertThat(candidates.advance(labels, row, 0, exact)).isEqualTo(!exit.equals("exhaust"));
+		}
+		verify(source, times(exit.equals("early") ? 0 : 1)).openWorkerDictionaryReader();
+		assertThat(active.get()).isZero();
+		assertThat(row.boundMask()).isZero();
 	}
 
 	@ParameterizedTest

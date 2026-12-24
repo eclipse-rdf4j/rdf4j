@@ -76,6 +76,8 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.SetSystemProperty;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -688,6 +690,53 @@ class LmdbPairedReadViewAdmissionTest {
 			} finally {
 				restoreProperty(synchronous, previous);
 			}
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void selectivePostingsShareDictionaryAdmission(@TempDir File directory) {
+		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				// All trigrams occur in the prefix, but only one label contains the full needle.
+				String prefix = i == 2500 ? "AlpineAlpine " : i < 5000 ? "AlpineAlpin " : "other ";
+				connection.add(dictionarySubject(i), PREDICATE, VF.createLiteral(prefix + i));
+			}
+			connection.commit();
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
+			var query = connection.prepareTupleQuery("SELECT ?s WHERE { ?s <" + PREDICATE
+					+ "> ?v FILTER(CONTAINS(LCASE(STR(?v)), 'alpinealpine')) }");
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+			assertTrue(plan.contains("lexicalCandidateIdsActual=5.0K"), plan);
+			var dictionary = store.getBackingStore().valueStore().getTxnManager();
+			var admissions = new AtomicInteger();
+			Map<TxnManager.Txn, Long> admitted = new ConcurrentHashMap<>();
+			Thread caller = Thread.currentThread();
+			dictionary.setAdmissionObserverForTest(txn -> {
+				if (Thread.currentThread() == caller) {
+					admissions.incrementAndGet();
+					admitted.put(txn, txn.version());
+				}
+			});
+			try {
+				try (var rows = query.evaluate()) {
+					assertEquals(dictionarySubject(2500), rows.next().getValue("s"));
+					assertFalse(rows.hasNext());
+				}
+				assertDictionaryReadersReleased(dictionary, admitted, "selective postings");
+				System.out.println("Dictionary admissions for 5000 posting candidates: " + admissions.get());
+				assertTrue(admissions.get() > 0 && admissions.get() < 64,
+						"Dictionary admissions for 5000 posting candidates: " + admissions.get());
+			} finally {
+				dictionary.setAdmissionObserverForTest(null);
+			}
+		} finally {
+			repository.shutDown();
 		}
 	}
 

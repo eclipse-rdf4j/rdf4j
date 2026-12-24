@@ -1360,6 +1360,36 @@ final class LmdbNativeLexicalCandidates {
 
 	boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter,
 			NativeAdjacency subjectCheck, long requiredObject) {
+		// A precise posting or an early LIMIT often needs just one lookup. Only amortize a reader
+		// over sustained residual work, and never leave thread-local state installed across a yield.
+		for (int misses = 0; misses < 8; misses++) {
+			if (!nextVisible(view, row, subjectCheck, requiredObject)) {
+				return false;
+			}
+			if (accept(row, slot, filter)) {
+				return true;
+			}
+		}
+		try (var reader = row.source.openWorkerDictionaryReader()) {
+			while (nextVisible(view, row, subjectCheck, requiredObject)) {
+				if (accept(row, slot, filter)) {
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	private boolean accept(RowState row, int slot, NativeBooleanFilter filter) {
+		int mark = row.mark();
+		try {
+			return row.bind(slot, ids[index]) && filter.acceptRun(row, weight);
+		} finally {
+			row.rollback(mark);
+		}
+	}
+
+	private boolean nextVisible(NativeAdjacency view, RowState row, NativeAdjacency subjectCheck, long requiredObject) {
 		while (true) {
 			if (++index >= size) {
 				if (batches == null || (size = batches.applyAsInt(ids)) == 0) {
@@ -1382,14 +1412,7 @@ final class LmdbNativeLexicalCandidates {
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
 			}
-			int mark = row.mark();
-			try {
-				if (row.bind(slot, ids[index]) && filter.acceptRun(row, weight)) {
-					return true;
-				}
-			} finally {
-				row.rollback(mark);
-			}
+			return true;
 		}
 	}
 
