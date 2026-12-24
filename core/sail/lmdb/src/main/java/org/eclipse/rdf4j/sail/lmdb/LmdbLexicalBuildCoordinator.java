@@ -659,13 +659,24 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		Runtime vm = Runtime.getRuntime();
 		long available = searchHeadroom(account.availableBytes(),
 				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.chargedBytes(MemoryKind.BUILD_COUNTERS));
-		if (keys > available / 2 / 64) {
+		long sampleBytes = available / 2;
+		if (keys > sampleBytes / 64) {
+			// The run cache is shared. Even when every domain fits individually, their
+			// combined population can greatly exceed its capacity. If there is no priority
+			// domain, reserve the full unsampled forecast before sampling the remainder.
+			if (priorityKeys == 0 && keys <= available / 64) {
+				long forecast = keys * 64;
+				int partial = (int) ((double) (available - forecast) / forecast * LmdbLexicalAnchors.ALL);
+				if (partial > 0) {
+					return partial;
+				}
+			}
 			minimumPostingKeys = priorityMinimum;
 			keys = priorityKeys;
 		}
 		return keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
-						(double) (available / 2) / keys / 64 * LmdbLexicalAnchors.ALL);
+						(double) sampleBytes / keys / 64 * LmdbLexicalAnchors.ALL);
 	}
 
 	// A single failed growth can invalidate a fingerprint for the entire build. Forecast

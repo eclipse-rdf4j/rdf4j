@@ -726,6 +726,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	void competingPredicatesShareSamplingWhenNoneExceedsTheRunCache() throws Exception {
+		// Each domain fits separately. Together they need 224 MiB for unsampled features
+		// and another 224 MiB for full sampling. The remaining space can fund a partial sample.
+		int coverage = samplingCoverage(384L << 20, 0, 262144, 13);
+		assertThat(coverage).isPositive().isLessThanOrEqualTo(LmdbLexicalAnchors.ALL * 5 / 7);
+	}
+
+	@Test
 	void competingPredicatesPreserveLargeDomainSamplingUnderPressure() throws Exception {
 		// At 64 bytes per key, the large domain alone needs 512 MiB before sampling.
 		// Sixty-four more posting directories and their partially filled heads cannot fit too.
