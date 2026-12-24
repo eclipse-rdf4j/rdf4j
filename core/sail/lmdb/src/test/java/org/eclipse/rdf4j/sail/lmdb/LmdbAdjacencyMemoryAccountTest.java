@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -269,6 +270,90 @@ class LmdbAdjacencyMemoryAccountTest {
 
 		assertThat(arena.isClosed()).isTrue();
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void retiredDeltaConsumesChildAndRepositoryCapacityUntilNativeClose() throws Exception {
+		var repository = new LmdbAdjacencyMemoryAccount(8192);
+		var child = repository.childBudget(4096);
+		var sibling = repository.childBudget(8192);
+		var registry = new LmdbAdjacencySourceRegistry();
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		var arena = new LmdbAdjacencyArena(4096);
+		var slice = arena.slice(arena.allocateRef(16, 8), 16);
+		var owner = new LmdbAdjacencyDeltaArenaOwner(arena,
+				child.tryCharge(MemoryKind.RETAINED_SNAPSHOT, arena.capacityBytes()));
+		LmdbAdjacencyArenaReaper.holdForTest(true);
+		try {
+			// A poll already in progress when the hold began can only take this empty arena.
+			new LmdbAdjacencyArena(4096).close();
+			int source = registry.registerArena(arena, owner, new int[0]);
+			owner.close();
+			try {
+				assertThat(arena.isClosed()).isFalse();
+				assertThat(child.totalChargedBytes()).isEqualTo(4096);
+				assertThat(repository.totalChargedBytes()).isEqualTo(4096);
+			} finally {
+				registry.release(source);
+			}
+
+			assertThat(arena.isClosed()).isTrue();
+			assertThat(slice.scope().isAlive()).isTrue();
+			assertThat(child.totalChargedBytes()).isZero();
+			assertThat(repository.totalChargedBytes()).isZero();
+			try (var replacement = child.tryCharge(MemoryKind.DELTA, 1)) {
+				assertThat(replacement).as("child cannot reuse a pending native region").isNull();
+			}
+			assertThat(child.availableBytes()).isZero();
+			assertThat(repository.availableBytes()).isEqualTo(4096);
+			try (var excess = sibling.tryCharge(MemoryKind.DELTA, 4097)) {
+				assertThat(excess).as("parent cannot lend a pending native region").isNull();
+			}
+			try (var exact = sibling.tryCharge(MemoryKind.DELTA, 4096)) {
+				assertThat(exact).isNotNull();
+				assertThat(repository.availableBytes()).isZero();
+			}
+		} finally {
+			LmdbAdjacencyArenaReaper.holdForTest(false);
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+		assertThat(slice.scope().isAlive()).isFalse();
+		assertThat(child.availableBytes()).isEqualTo(4096);
+		assertThat(repository.availableBytes()).isEqualTo(8192);
+		try (var replacement = child.tryCharge(MemoryKind.DELTA, 4096);
+				var remaining = sibling.tryCharge(MemoryKind.DELTA, 4096)) {
+			assertThat(replacement).isNotNull();
+			assertThat(remaining).isNotNull();
+			assertThat(repository.availableBytes()).isZero();
+		}
+		assertThat(repository.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void extraArenaReferenceKeepsOnlyMaterializedCapacityPending() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		var arena = new LmdbAdjacencyArena(4096);
+		var slice = arena.slice(arena.allocateRef(16, 8), 16);
+		var owner = new LmdbAdjacencyDeltaArenaOwner(arena, account.tryCharge(MemoryKind.PREPARATION_OUTPUT, 8192));
+		arena.retainOwner();
+		try {
+			owner.close();
+			assertThat(arena.isClosed()).isFalse();
+			assertThat(slice.scope().isAlive()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.availableBytes()).isEqualTo(4096);
+			try (var excess = account.tryChargeKeepingHeadroom(MemoryKind.BASE, 1, 4096)) {
+				assertThat(excess).isNull();
+			}
+			try (var exact = account.tryChargeKeepingHeadroom(MemoryKind.BASE, 1, 4095)) {
+				assertThat(exact).isNotNull();
+			}
+		} finally {
+			arena.close();
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+		assertThat(slice.scope().isAlive()).isFalse();
+		assertThat(account.availableBytes()).isEqualTo(8192);
 	}
 
 	@Test

@@ -518,11 +518,12 @@ class LmdbOverlayRootCursorBoundTest {
 			for (int i = 1; i <= 1000; i++) {
 				encoder.accept(uri(i), 0);
 			}
+			long rootRef = encoder.finish().rootRef;
 			var generation = new LmdbAdjacencyDeltaGeneration(2L, delta, catalog,
 					account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
 					account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(1)),
 					new long[] { uri(1) }, new byte[] { PLANE }, new long[] { PREDICATE },
-					new long[] { encoder.finish().rootRef });
+					new long[] { rootRef });
 			base.contextCatalog().retain();
 			var overlays = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation },
 					base.contextCatalog(), new long[0]);

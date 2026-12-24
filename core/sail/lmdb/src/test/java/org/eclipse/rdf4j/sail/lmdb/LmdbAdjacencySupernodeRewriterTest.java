@@ -24,6 +24,7 @@ import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -345,6 +346,13 @@ class LmdbAdjacencySupernodeRewriterTest {
 					rewrite.plan(sizing);
 					sizing.seal();
 					if (pinReaders && i == (crossChunk ? 520 : 200)) {
+						// Fill all remaining capacity only after earlier unpinned sources have physically closed.
+						try {
+							assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(e);
+						}
 						long live = account.totalChargedBytes();
 						int sources = registry.activeSourceCount();
 						if (crossChunk) {

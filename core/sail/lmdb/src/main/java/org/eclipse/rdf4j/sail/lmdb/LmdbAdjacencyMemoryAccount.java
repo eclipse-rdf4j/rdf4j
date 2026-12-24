@@ -71,6 +71,8 @@ final class LmdbAdjacencyMemoryAccount {
 	private final long[] chargedByKind = new long[MemoryKind.values().length];
 
 	private long totalChargedBytes;
+	// Logical owners have gone, but these bytes still occupy native memory until physical close succeeds.
+	private long retiringDeltaBytes;
 
 	private long highWaterBytes;
 	private long unpublishedHighWaterBytes;
@@ -194,6 +196,18 @@ final class LmdbAdjacencyMemoryAccount {
 			Charge child = new Charge(account, kind, childBytes);
 			bytes -= childBytes;
 			return child;
+		}
+
+		/** Retire only materialized regions. A failed construction may have reserved more than it allocated. */
+		synchronized LmdbAdjacencyMemoryAccount retireDelta(long capacity) {
+			ensureOpen();
+			if (capacity < 0 || capacity > bytes) {
+				throw new IllegalStateException("invalid delta capacity " + capacity + " for charge " + bytes);
+			}
+			account.release(kind, bytes, capacity);
+			bytes = 0;
+			closed = true;
+			return account;
 		}
 
 		@Override
@@ -329,13 +343,13 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	synchronized long availableBytes() {
-		long local = maxBytes - totalChargedBytes;
+		long local = maxBytes - totalChargedBytes - retiringDeltaBytes;
 		return parent == null ? local : Math.min(local, parent.availableBytes());
 	}
 
 	private synchronized boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
 		requireKindAndNonNegative(kind, bytes);
-		if (headroom > 0 && maxBytes - totalChargedBytes - bytes < headroom) {
+		if (headroom > 0 && maxBytes - totalChargedBytes - retiringDeltaBytes - bytes < headroom) {
 			return false;
 		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
@@ -344,7 +358,7 @@ final class LmdbAdjacencyMemoryAccount {
 			return false;
 		}
 		long newTotal = Math.addExact(totalChargedBytes, bytes);
-		if (newTotal > maxBytes) {
+		if (newTotal > maxBytes - retiringDeltaBytes) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
 			return false;
@@ -364,7 +378,11 @@ final class LmdbAdjacencyMemoryAccount {
 		return true;
 	}
 
-	synchronized void release(MemoryKind kind, long bytes) {
+	void release(MemoryKind kind, long bytes) {
+		release(kind, bytes, 0);
+	}
+
+	private synchronized void release(MemoryKind kind, long bytes, long retiring) {
 		requireKindAndNonNegative(kind, bytes);
 		long charged = chargedByKind[kind.ordinal()];
 		if (bytes > charged) {
@@ -373,8 +391,19 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 		chargedByKind[kind.ordinal()] = charged - bytes;
 		totalChargedBytes -= bytes;
+		retiringDeltaBytes += retiring;
 		if (parent != null) {
-			parent.release(kind, bytes);
+			parent.release(kind, bytes, retiring);
+		}
+	}
+
+	synchronized void deltaFreed(long bytes) {
+		if (bytes < 0 || bytes > retiringDeltaBytes) {
+			throw new IllegalStateException("invalid delta refund " + bytes + " for pending " + retiringDeltaBytes);
+		}
+		retiringDeltaBytes -= bytes;
+		if (parent != null) {
+			parent.deltaFreed(bytes);
 		}
 	}
 
