@@ -44,7 +44,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLexicalRuns.Builder runs;
 	private long runWeight;
-	private long dictionaryReads, inlineReads, repeats;
+	private long dictionaryReads, inlineReads, repeats, sharedIriRows;
 	private boolean unavailable, missingRecord;
 	private long lastId;
 	private boolean iri;
@@ -142,13 +142,35 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
 			return false;
 		}
-		reduce(id, minId == 0);
+		reduce(id, minId == 0, this);
 		return true;
 	}
 
-	private boolean prepare(long id, boolean asIri) throws IOException {
+	// Equal heap heads can consume the decoded Java characters before the source advances.
+	// Keep our own current value and namespace cache intact, copying only winners.
+	boolean acceptSharedIri(long id, LmdbLexicalAccumulator source) throws IOException {
+		if (source.reader != reader || !source.iri || source.lastId != id || id <= 0
+				|| source.units > MAX_UNITS || source.unavailable) {
+			return acceptIri(id);
+		}
+		if (!beginRow()) {
+			return false;
+		}
+		if (source.units > current.length) {
+			grow();
+		}
+		sharedIriRows++;
+		reduce(id, minId == 0, source);
+		return true;
+	}
+
+	private boolean beginRow() {
 		missingRecord = false;
-		if (unavailable || ((dictionaryReads + inlineReads + repeats) & 127) == 0 && stopped()) {
+		return !unavailable && (((dictionaryReads + inlineReads + repeats + sharedIriRows) & 127) != 0 || !stopped());
+	}
+
+	private boolean prepare(long id, boolean asIri) throws IOException {
+		if (!beginRow()) {
 			return false;
 		}
 		if (id == 0) {
@@ -331,22 +353,22 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 			return true;
 		}
-		reduce(id, first);
+		reduce(id, first, this);
 		return true;
 	}
 
-	private void reduce(long id, boolean first) {
-		if (first || id != minId && compare(minPrefix, minimum, minUnits) < 0) {
+	private void reduce(long id, boolean first, LmdbLexicalAccumulator value) {
+		if (first || id != minId && value.compare(minPrefix, minimum, minUnits) < 0) {
 			minId = id;
-			minPrefix = prefix;
-			minUnits = units;
-			System.arraycopy(current, 0, minimum, 0, units);
+			minPrefix = value.prefix;
+			minUnits = value.units;
+			System.arraycopy(value.current, 0, minimum, 0, value.units);
 		}
-		if (first || id != maxId && compare(maxPrefix, maximum, maxUnits) > 0) {
+		if (first || id != maxId && value.compare(maxPrefix, maximum, maxUnits) > 0) {
 			maxId = id;
-			maxPrefix = prefix;
-			maxUnits = units;
-			System.arraycopy(current, 0, maximum, 0, units);
+			maxPrefix = value.prefix;
+			maxUnits = value.units;
+			System.arraycopy(value.current, 0, maximum, 0, value.units);
 		}
 	}
 
@@ -623,15 +645,19 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return scan(address, size, record, packed, 0);
 	}
 
+	private void grow() {
+		current = Arrays.copyOf(current, MAX_UNITS);
+		minimum = Arrays.copyOf(minimum, MAX_UNITS);
+		maximum = Arrays.copyOf(maximum, MAX_UNITS);
+	}
+
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed, int length) {
 		if (iri && size > (MAX_UNITS - length) * 3) {
 			return false;
 		}
 		// Each UTF-8 byte adds at most one UTF-16 unit. Preserve the cached IRI namespace and both page winners.
 		if (current.length < MAX_UNITS && size > current.length - length) {
-			current = Arrays.copyOf(current, MAX_UNITS);
-			minimum = Arrays.copyOf(minimum, MAX_UNITS);
-			maximum = Arrays.copyOf(maximum, MAX_UNITS);
+			grow();
 		}
 		int count = 0;
 		int point = 0;
@@ -738,6 +764,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	long repeats() {
 		return repeats;
+	}
+
+	long sharedIriRows() {
+		return sharedIriRows;
 	}
 
 	long recordReuses() {

@@ -3035,6 +3035,46 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void sharedIriWinnersRemainIndependentAfterAdvancing(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createIRI("urn:a:first"));
+			long mid = store.storeValue(store.createIRI("urn:m:" + "ø".repeat(300)));
+			long high = store.storeValue(store.createIRI("urn:z:😀"));
+			store.commit();
+			var cancelled = new AtomicBoolean();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(cancelled::get)) {
+				var left = owner.pageAccumulator();
+				var right = owner.pageAccumulator();
+				assertTrue(left.acceptIri(low));
+				assertTrue(owner.acceptIri(mid));
+				assertTrue(left.acceptSharedIri(mid, owner));
+				assertTrue(right.acceptSharedIri(mid, owner));
+				assertEquals(1, left.dictionaryReads());
+				assertEquals(0, right.dictionaryReads());
+				assertTrue(owner.acceptIri(low));
+				// A stale donor cannot supply a different ID.
+				assertTrue(right.acceptSharedIri(high, owner));
+				assertEquals(1, right.dictionaryReads());
+				long[] actual = new long[12];
+				left.writeIri(actual, 0);
+				assertEquals(low, actual[0]);
+				assertEquals(mid, actual[1]);
+				right.writeIri(actual, 0);
+				assertEquals(mid, actual[0]);
+				assertEquals(high, actual[1]);
+				var stopped = owner.pageAccumulator();
+				cancelled.set(true);
+				assertFalse(stopped.acceptSharedIri(low, owner));
+				assertTrue(stopped.unavailable());
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void overlappingLanesShareOnlyTheCurrentDictionaryRecord(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {

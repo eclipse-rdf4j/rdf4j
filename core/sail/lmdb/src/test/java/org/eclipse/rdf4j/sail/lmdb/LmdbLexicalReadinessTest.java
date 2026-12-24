@@ -338,6 +338,61 @@ class LmdbLexicalReadinessTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void overlappingIriPagesDecodeSharedSubjectsOnce(@TempDir File directory) throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			String low = "urn:a:" + "ø".repeat(300);
+			String high = "urn:z:😀";
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				var subject = vf.createIRI(i == 17 ? low : i == 35 ? high : "urn:m:" + i);
+				for (int j = 0; j < 4; j++) {
+					connection.add(subject, vf.createIRI("urn:shared:" + j), RDF.BAG);
+				}
+				for (int j = 0; j < 40; j++) {
+					connection.add(RDF.BAG, RDF.VALUE, vf.createIRI("urn:gap:" + i + ":" + j));
+				}
+			}
+			connection.commit();
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			var base = direct.applierStateForTest().base();
+			var values = backing.valueStore();
+			for (int i = 0; i < 4; i++) {
+				var predicate = vf.createIRI("urn:shared:" + i);
+				long ordinal = base.bindPredicate(values.getId(predicate));
+				assertThat(base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT).pageCount()).isOne();
+				long[] winners = new long[2];
+				assertThat(base.iriBounds(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 0, winners)).isTrue();
+				assertThat(winners).containsExactly(values.getId(vf.createIRI(low)), values.getId(vf.createIRI(high)));
+			}
+			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage).toList())
+					.anyMatch(line -> line.startsWith("Adjacency lexical: ") && line.contains(" sharedIriRows=192 "));
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void sparsePredicatePagesRetainTheirOwnWeightsAndWinners(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setValueOverlayEnabled(false)
 				.setInlineLiterals(false)

@@ -70,6 +70,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long inline;
 	private long repeated;
 	private long recordReuses;
+	private long sharedIriRows;
 	private long seeks;
 	private long advances;
 	private long firstWork;
@@ -454,9 +455,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			beforeInline = accumulator.inlineReads();
 		}
 
-		boolean advance() throws IOException {
+		boolean advance(LmdbLexicalAccumulator source) throws IOException {
 			var cursor = chunk.cursor;
-			boolean accepted = iri ? accumulator.acceptIri(key) : accumulator.accept(key, cursor.rootQuadCount(row));
+			boolean accepted = source != null ? accumulator.acceptSharedIri(key, source)
+					: iri ? accumulator.acceptIri(key) : accumulator.accept(key, cursor.rootQuadCount(row));
 			row++;
 			if (accepted && row < cursor.roots()) {
 				key = cursor.rootAt(row);
@@ -560,11 +562,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				heap[i] = lanes[i];
 			}
 			int count = size;
+			LmdbLexicalAccumulator source = null;
+			long previous = 0;
 			owner.beginWindow();
 			try {
 				while (count > 0 && !stop) {
 					var lane = heap[0];
-					if (!lane.advance()) {
+					long key = lane.key;
+					boolean share = lane.iri && source != null && key == previous;
+					boolean more = lane.advance(share ? source : null);
+					if (!share) {
+						source = lane.iri ? lane.accumulator : null;
+						previous = key;
+					}
+					if (!more) {
 						if (lane.accumulator.unavailable()) {
 							return false;
 						}
@@ -587,6 +598,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						dictionary += lane.accumulator.dictionaryReads();
 						inline += lane.accumulator.inlineReads();
 						repeated += lane.accumulator.repeats();
+						sharedIriRows += lane.accumulator.sharedIriRows();
 					}
 				}
 			}
@@ -1267,7 +1279,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ (generationStart == 0 ? 0 : millis(System.nanoTime() - generationStart))
 				+ ", lexicalRefusals=" + refusals;
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
-				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} recordReuses={} firstMillis={} lastMillis={} "
+				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} recordReuses={} sharedIriRows={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
@@ -1275,7 +1287,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
 				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
-				advances, recordReuses, firstWork == 0 ? 0 : millis(firstWork - start),
+				advances, recordReuses, sharedIriRows, firstWork == 0 ? 0 : millis(firstWork - start),
 				lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
