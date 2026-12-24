@@ -228,9 +228,7 @@ final class LmdbPagedCsfConsolidator {
 				if (catalog != null) {
 					catalog.close();
 				}
-				if (contextArena != null) {
-					contextArena.close();
-				}
+				LmdbAdjacencyContextCatalog.releaseArena(contextArena, contextCharge);
 				if (contexts != null) {
 					contexts.release();
 				}
@@ -242,9 +240,6 @@ final class LmdbPagedCsfConsolidator {
 				}
 				if (sharedDictionaryCharge != null) {
 					sharedDictionaryCharge.close();
-				}
-				if (contextCharge != null) {
-					contextCharge.close();
 				}
 			}
 		}

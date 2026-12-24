@@ -407,6 +407,31 @@ class LmdbAdjacencyMemoryAccountTest {
 	}
 
 	@Test
+	void failedGenerationRetiresMaterializedNativeRegion() throws InterruptedException {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyArenaReaper.holdForTest(true);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+			new LmdbAdjacencyArena(4096).close();
+			var slice = arena.slice(arena.allocateRef(16, 8), 16);
+			assertThat(account.tryReserve(MemoryKind.DELTA, 4096)).isTrue();
+			assertThatThrownBy(() -> new LmdbAdjacencyDeltaGeneration(7, arena, catalog, account, 4096,
+					new long[] { 2, 1 }, new byte[] { 0, 0 }, new long[] { 1, 1 }, new long[] { 0, 0 }))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("not strictly sorted");
+			assertThat(arena.isClosed()).isTrue();
+			assertThat(slice.scope().isAlive()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.availableBytes()).isEqualTo(4096);
+		} finally {
+			LmdbAdjacencyArenaReaper.holdForTest(false);
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+		assertThat(account.availableBytes()).isEqualTo(8192);
+	}
+
+	@Test
 	void chargeTracksGrowthShrinkReclassificationAndTransfer() {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1000);
 		Charge reservation = account.tryCharge(MemoryKind.BUILD_OUTPUT, 200);

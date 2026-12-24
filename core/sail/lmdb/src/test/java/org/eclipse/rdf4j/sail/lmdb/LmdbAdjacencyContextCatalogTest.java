@@ -33,6 +33,112 @@ class LmdbAdjacencyContextCatalogTest {
 	}
 
 	@Test
+	void namedExtensionRetiresOnlyNativeBytesUntilReaped() throws InterruptedException {
+		var repository = new LmdbAdjacencyMemoryAccount(4096);
+		var account = repository.childBudget(4096);
+		try (var base = LmdbAdjacencyContextCatalog.base(arena, new long[0])) {
+			withHeldReaper(() -> {
+				long nativeBytes;
+				try (var extension = base.extend(account, 4096, new long[] { 42 })) {
+					assertThat(extension.ordinalForRaw(42)).isOne();
+					nativeBytes = account.chargedBytes(MemoryKind.DELTA);
+					assertThat(nativeBytes).isEqualTo(16);
+					assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isPositive();
+				}
+				assertThat(base.ordinalForRaw(42)).isNegative();
+				assertThat(account.totalChargedBytes()).isZero();
+				assertPending(repository, nativeBytes);
+				assertPending(account, nativeBytes);
+			});
+		}
+		assertThat(repository.availableBytes()).isEqualTo(4096);
+		try (var replacement = account.tryCharge(MemoryKind.DELTA, 4096)) {
+			assertThat(replacement).isNotNull();
+		}
+	}
+
+	@Test
+	void failedParentRetainRetiresMaterializedContextSegment() throws InterruptedException {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		var base = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+		base.release();
+		withHeldReaper(() -> {
+			// An empty base has no native entries to read. Retaining it fails after writing the new segment.
+			assertThatIllegalStateException().isThrownBy(() -> base.extend(account, 4096, new long[] { 42 }))
+					.withMessageContaining("context catalog already released");
+			assertPending(account, 16);
+		});
+		assertThat(account.availableBytes()).isEqualTo(4096);
+	}
+
+	@Test
+	void ownedContextCopyRetiresAfterCallerDropsItsArenaReference() throws InterruptedException {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		var source = LmdbAdjacencyContextCatalog.base(arena, new long[0]).extend(arena, new long[] { 42 });
+		var plan = source.extensionCopyPlan(4096);
+		withHeldReaper(() -> {
+			try (var nativeCharge = account.tryCharge(MemoryKind.BASE, plan.capacityBytes());
+					var metadata = account.tryCharge(MemoryKind.JAVA_METADATA, source.modeledJavaBytes());
+					var target = new LmdbAdjacencyArena(plan)) {
+				try (var copied = source.copyExtensions(target, nativeCharge, metadata)) {
+					assertThat(copied.rawForOrdinal(1)).isEqualTo(42);
+				}
+				assertThat(target.isClosed()).isFalse();
+				assertPending(account, plan.capacityBytes());
+			}
+			assertPending(account, plan.capacityBytes());
+		});
+		assertThat(account.availableBytes()).isEqualTo(4096);
+	}
+
+	@Test
+	void callerRetiresPartiallyWrittenCopyAfterFailure() throws InterruptedException {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		var first = LmdbAdjacencyContextCatalog.base(arena, new long[0]).extend(arena, new long[] { 42 });
+		var second = first.extend(arena, new long[] { 43 });
+		var plan = first.extensionCopyPlan(4096);
+		withHeldReaper(() -> {
+			var target = new LmdbAdjacencyArena(plan);
+			var nativeCharge = account.tryCharge(MemoryKind.BASE, plan.capacityBytes());
+			try (var metadata = account.tryCharge(MemoryKind.JAVA_METADATA, second.modeledJavaBytes())) {
+				// Only the first segment fits. Failure must leave both charges and the arena with the caller.
+				assertThatIllegalStateException()
+						.isThrownBy(() -> second.copyExtensions(target, nativeCharge, metadata))
+						.withMessageContaining("exceeds the planned physical capacity");
+				assertThat(target.capacityBytes()).isEqualTo(plan.capacityBytes());
+				assertThat(target.ownerCount()).isOne();
+				assertThat(nativeCharge.bytes()).isEqualTo(plan.capacityBytes());
+				assertThat(metadata.bytes()).isEqualTo(second.modeledJavaBytes());
+			} finally {
+				LmdbAdjacencyContextCatalog.releaseArena(target, nativeCharge);
+			}
+			assertPending(account, plan.capacityBytes());
+		});
+		assertThat(account.availableBytes()).isEqualTo(4096);
+	}
+
+	private static void assertPending(LmdbAdjacencyMemoryAccount account, long bytes) {
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var replacement = account.tryCharge(MemoryKind.DELTA, account.maxBytes())) {
+			assertThat(replacement).as("live context regions still need physical capacity").isNull();
+		}
+		assertThat(account.availableBytes()).isEqualTo(account.maxBytes() - bytes);
+	}
+
+	private static void withHeldReaper(Runnable test) throws InterruptedException {
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyArenaReaper.holdForTest(true);
+		try {
+			// Absorb any queue poll that had already passed the hold check.
+			new LmdbAdjacencyArena(4096).close();
+			test.run();
+		} finally {
+			LmdbAdjacencyArenaReaper.holdForTest(false);
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+	}
+
+	@Test
 	void defaultGraphIsAlwaysOrdinalZero() {
 		LmdbAdjacencyContextCatalog catalog = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
 
