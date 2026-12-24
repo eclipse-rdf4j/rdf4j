@@ -111,7 +111,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeStringMatcher.Recipe foldedRecipe;
 	private NativeLexicalOps.PageReducer foldedScan;
 
-	private AdjacencyPageCursor foldedPage;
+	private AdjacencyPageCursor scanPage;
 
 	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe, LmdbNativeKernelHooks owner,
 			NativeBooleanFilter filter) {
@@ -165,12 +165,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				}
 			}
 		}
+		return scanMatches(pageOrdinal, count, foldedScan);
+	}
+
+	private long scanMatches(long pageOrdinal, int count, NativeLexicalOps.PageReducer reducer) {
 		Arrays.fill(mask, 0, (count + 63) >>> 6, 0L);
-		long weight = foldedScan.reducePage(view, pageOrdinal, mask, count);
+		long weight = reducer.reducePage(view, pageOrdinal, mask, count);
 		if (weight >= 0) {
 			scannedPages++;
 		} else {
-			if (foldedPage == null || foldedPage.rowCount() != count || (weight = batchWeight(foldedPage, mask)) < 0) {
+			if (scanPage == null || scanPage.rowCount() != count || (weight = batchWeight(scanPage, mask)) < 0) {
 				return -1;
 			}
 			row.cancellation.check();
@@ -214,7 +218,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (loadMatches(pageOrdinal, count, true) >= 0) {
 			return mask;
 		}
-		if (captureRows == count && count > 0 && scanFoldedRows(pageOrdinal, count, true) >= 0) {
+		if (captureRows != count || count <= 0) {
+			return null;
+		}
+		long weight;
+		if (foldedRecipe != null) {
+			weight = scanFoldedRows(pageOrdinal, count, true);
+		} else {
+			// A selective posting may avoid most of the dictionary reads. Only scan complete
+			// pages when no posting is available and the caller needs the full result.
+			if (scan == null || learning != null || row.remainingDemand().bounded()) {
+				return null;
+			}
+			openCandidates();
+			if (candidates != null) {
+				return null;
+			}
+			weight = scanMatches(pageOrdinal, count, scan);
+		}
+		if (weight >= 0) {
 			captureRows = 0;
 			return mask;
 		}
@@ -453,7 +475,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
-		foldedPage = foldedRecipe == null ? null : page;
+		scanPage = foldedRecipe == null && scan == null ? null : page;
 		learning = null;
 		iriPage = null;
 		onlyIris = false;
@@ -703,7 +725,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void close() {
-		foldedPage = null;
+		scanPage = null;
 		learning = null;
 		iriPage = null;
 		if (foldedScan != null) {

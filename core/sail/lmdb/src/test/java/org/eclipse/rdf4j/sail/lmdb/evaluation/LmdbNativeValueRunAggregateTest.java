@@ -2353,6 +2353,56 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void batchesUnindexedIdentifierSearches(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			String padding = "y".repeat(3000);
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral(i + padding + (i % 5 == 0 ? "ЭРЖ" : "эрж"), "ru");
+				connection.add(vf.createIRI("urn:s" + i), p, label);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), p, label);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("ЭРЖ", "ЭРЖЖ")) {
+				var select = (SailTupleQuery) connection
+						.prepareTupleQuery("SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
+								+ "FILTER(CONTAINS(STR(?id), '" + needle + "')) }");
+				select.setIncludeInferred(false);
+				select.setLmdbResultCacheRequested(false);
+				select.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(select.explain(Explanation.Level.Telemetry).toString()).as(needle)
+						.contains("dictionaryBatchRootsActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("id").stringValue()).toList())
+							.hasSize(needle.equals("ЭРЖ") ? 1025 : 0)
+							.allMatch(value -> value.endsWith(needle));
+				}
+				assertThat(select.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("dictionaryBatchRootsActual=", "nativeIrValueFilterEvaluationsActual=");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@CsvSource({ "irKernel,irAggregate", "irKernelInterpreted,irAggregateInterpreted",
 			"irKernel,irAggregateParallel", "irKernelInterpreted,irAggregateParallelInterpreted" })
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
