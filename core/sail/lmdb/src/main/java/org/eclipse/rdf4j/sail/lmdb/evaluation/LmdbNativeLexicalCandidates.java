@@ -1075,7 +1075,8 @@ final class LmdbNativeLexicalCandidates {
 			for (int offset = Character.charCount(first); offset < needle.length();) {
 				int point = needle.codePointAt(offset);
 				if (((first ^ point) & ~mask) != 0) {
-					return mixedFoldedRowKey(needle, count);
+					long mixed = mixedFoldedRowKey(needle, count);
+					return mixed != 0 ? mixed : identifierFoldedRowKey(needle, count);
 				}
 				packed = (packed << width) | (point & mask);
 				offset += Character.charCount(point);
@@ -1113,6 +1114,30 @@ final class LmdbNativeLexicalCandidates {
 		long packed = ((long) position << 21) | outlier;
 		packed = (packed << ((count - 1) * width)) | rest;
 		return 0xe800_0000_0000_0000L | (packed << 3) | (count == 4 ? 7 : 0);
+	}
+
+	// Tags 1 and 2 ordinarily use at most 42 payload bits. Set payload bit 55 to
+	// distinguish two BMP characters or three 11-bit characters followed by ASCII.
+	// A leading one preserves every zero and the suffix length (1 + 33 + 3 * 7 bits).
+	private static long identifierFoldedRowKey(String needle, int count) {
+		if (count < 4 || count != needle.length()) {
+			return 0;
+		}
+		int prefix = needle.charAt(2) > 127 ? 3 : 2;
+		if (count > prefix + 3) {
+			return 0;
+		}
+		int width = prefix == 3 ? 11 : 16;
+		long packed = 1;
+		for (int i = 0; i < count; i++) {
+			int bits = i < prefix ? width : 7;
+			char c = needle.charAt(i);
+			if (c >= (1 << bits) || Character.isSurrogate(c)) {
+				return 0;
+			}
+			packed = (packed << bits) | c;
+		}
+		return 0xec00_0000_0000_0000L | (packed << 3) | (prefix - 1);
 	}
 
 	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {

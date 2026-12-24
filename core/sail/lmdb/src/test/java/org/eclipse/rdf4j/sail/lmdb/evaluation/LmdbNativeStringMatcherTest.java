@@ -144,9 +144,27 @@ final class LmdbNativeStringMatcherTest {
 				}
 			}
 		}
-		assertEquals(0, foldedKey("東京198"));
+		assertTrue(keys.add(foldedKey("東京198")) && !keys.contains(0L));
 		assertEquals(0, foldedKey("øå漢汗"));
 		assertEquals(0, foldedKey("øåǥ漢x"));
+	}
+
+	@Test
+	void foldedKeysDistinguishMixedIdentifierSuffixes() {
+		var keys = new HashSet<Long>();
+		for (String prefix : List.of("東京", "東亰", "東\0", "эрж", "эрз", "эрض", "яяя")) {
+			for (String suffix : List.of("1", "01", "001", "198", "199", "\0", "\0\0", "\0\0\0", "x\0y")) {
+				String text = prefix + suffix;
+				long key = foldedKey(text);
+				assertTrue(key != 0 && keys.add(key), text);
+			}
+		}
+		for (String text : List.of("漢", "𐐨", "東京", "東京東", "abc", "abcd", "øåǥ漢", "a🦆bcd")) {
+			assertTrue(keys.add(foldedKey(text)), text);
+		}
+		assertEquals(0, foldedKey("東京1980"));
+		assertEquals(0, foldedKey("東京漢12"));
+		assertEquals(0, foldedKey("эр漢12"));
 	}
 
 	private static long foldedKey(String text) {

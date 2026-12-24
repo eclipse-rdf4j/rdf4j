@@ -2522,6 +2522,7 @@ class LmdbNativeValueRunAggregateTest {
 				case 5 -> "ØÅǤ漢";
 				case 6 -> "漢ØÅǤ";
 				case 8 -> "A🦆BCD";
+				case 10 -> "ЭРЗ16";
 				default -> "GRO";
 				};
 				connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + "-long inventory value " + i));
@@ -2532,7 +2533,8 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String needle : mixedScript ? List.of("øåǥ漢", "漢øåǥ", "a🦆bcd", "øåǥ汗")
+			for (String needle : mixedScript
+					? List.of("øåǥ漢", "漢øåǥ", "a🦆bcd", "øåǥ汗", "東京198", "東京199", "эрз16", "эрз17")
 					: List.of("эрж", "東京", "東亰", "𐐨🌍")) {
 				String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '"
 						+ needle + "')) }";
@@ -2550,7 +2552,9 @@ class LmdbNativeValueRunAggregateTest {
 						case "øåǥ漢" -> List.of("urn:s5");
 						case "漢øåǥ" -> List.of("urn:s6");
 						case "a🦆bcd" -> List.of("urn:s8");
-						case "øåǥ汗" -> List.of();
+						case "øåǥ汗", "東京199", "эрз17" -> List.of();
+						case "東京198" -> List.of("urn:s4");
+						case "эрз16" -> List.of("urn:s10");
 						case "эрж" -> List.of("urn:s0");
 						case "東京" -> List.of("urn:s4");
 						case "東亰" -> List.of("urn:s1");
@@ -2562,11 +2566,11 @@ class LmdbNativeValueRunAggregateTest {
 						.contains("lexicalMembershipPagesActual=")
 						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
 			}
-			// Mixed scripts need more bits than the exact cache key allows. Still scan resident runs.
-			for (String needle : List.of("東京198", "東京199")) {
+			// Four suffix characters exceed the exact key. Still scan resident runs.
+			for (String needle : List.of("東京198-", "東京199-")) {
 				String mixed = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '"
 						+ needle + "')) }";
-				checkIdentifierCount(connection, strategy, mixed, needle.endsWith("8") ? 1 : 0);
+				checkIdentifierCount(connection, strategy, mixed, needle.endsWith("8-") ? 1 : 0);
 				var select = (SailTupleQuery) connection.prepareTupleQuery(mixed);
 				select.setIncludeInferred(false);
 				select.setLmdbResultCacheRequested(false);
