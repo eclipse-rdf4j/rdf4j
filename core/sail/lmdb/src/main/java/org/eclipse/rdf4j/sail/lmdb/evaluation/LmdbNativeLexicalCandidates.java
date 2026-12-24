@@ -940,35 +940,53 @@ final class LmdbNativeLexicalCandidates {
 			if (search == null || metadata == null) {
 				return null;
 			}
-			var predicate = metadata.largestIncomingPredicate();
-			if (predicate.isEmpty()) {
-				return null;
+			// Price only disjoint predicate planes. Include setup even for a costly sibling
+			// that execution will visit anyway. Unexamined planes retain their scan price.
+			var setup = LmdbNativeCostVector.builder();
+			long saved = 0;
+			for (int rank = 0; rank < 8; rank++) {
+				var predicate = metadata.largestIncomingPredicate(rank);
+				if (predicate.isEmpty()) {
+					break;
+				}
+				long avoided = accumulate(search, row, batch, metadata, predicate.getAsLong(), setup);
+				saved += Math.min(Long.MAX_VALUE - saved, avoided);
 			}
-			return incoming(filter, search, row, batch, metadata, predicate.getAsLong());
+			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
 		}
 
 		private static PostingWork incoming(NativeBooleanFilter filter, Recipe search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id) {
+			var setup = LmdbNativeCostVector.builder();
+			long saved = accumulate(search, row, batch, metadata, id, setup);
+			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
+		}
+
+		private static long accumulate(Recipe search, RowState row, boolean batch,
+				NativeLmdbQuerySource.AccessMetadata metadata, long id, LmdbNativeCostVector.Builder work) {
 			var profile = metadata.lexicalPostings(id, search.needle(), search.mode() == CaseMode.LOWER);
 			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY
 					|| batch && !smallPosting(profile)) {
-				return null;
+				return 0;
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(id, false).orElse(0);
 			long saved = keys - profile.maximumIds();
 			if (saved <= 0) {
-				return null;
+				return 0;
 			}
-			var prior = LmdbNativeStaticPrior.DEFAULT;
-			var work = LmdbNativeCostVector.builder()
-					.add(Feature.OPEN, 1)
+			work.add(Feature.OPEN, 1)
 					.add(Feature.SCANNED_ROW, profile.minimumReads() + (double) profile.smallListEntries())
 					.add(Feature.SORT_N_LOG2_N, profile.sortUnits())
 					.add(Feature.MEMBERSHIP_TEST, profile.searchSteps());
 			if (batch) {
 				work.add(Feature.ADJACENCY_PROBE, profile.maximumIds());
 			}
-			var setup = work.build();
+			return saved;
+		}
+
+		private static PostingWork profitable(NativeBooleanFilter filter, Recipe search, long saved,
+				LmdbNativeCostVector setup) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double evaluation = prior.coefficient(Feature.GENERATED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
 			return prior.expected(setup) < saved * evaluation ? new PostingWork(search, saved, setup) : null;

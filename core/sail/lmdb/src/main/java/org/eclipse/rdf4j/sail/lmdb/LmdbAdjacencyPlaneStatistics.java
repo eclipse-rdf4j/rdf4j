@@ -603,11 +603,15 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	// Never flatten an overlay just to compare otherwise tied access paths.
 	OptionalLong largestIncomingPredicate(boolean explicit) {
+		return largestIncomingPredicate(explicit, 0);
+	}
+
+	OptionalLong largestIncomingPredicate(boolean explicit, int rank) {
 		PredicateDomain domain = predicateDomain;
-		if (domain == null) {
+		if (domain == null || rank < 0 || rank >= PredicateDomain.RANKS) {
 			return OptionalLong.empty();
 		}
-		int ordinal = explicit ? domain.explicitIncoming : domain.inferredIncoming;
+		int ordinal = domain.incoming[(explicit ? 0 : PredicateDomain.RANKS) + rank];
 		return ordinal < 0 ? OptionalLong.empty() : OptionalLong.of(domain.predicateAt(ordinal));
 	}
 
@@ -618,8 +622,8 @@ final class LmdbAdjacencyPlaneStatistics {
 	static final class PredicateDomain {
 		private final long[] predicates;
 		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
-		private final int explicitIncoming;
-		private final int inferredIncoming;
+		private static final int RANKS = 8;
+		private final int[] incoming = new int[2 * RANKS];
 
 		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
@@ -627,8 +631,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			double[] quads = new double[PLANE_COUNT];
 			double[] pairs = new double[PLANE_COUNT];
 			double[] largest = new double[PLANE_COUNT];
-			int explicit = -1;
-			int inferred = -1;
+			Arrays.fill(incoming, -1);
 			for (int i = 0; i < quadCounts.length; i++) {
 				if (quadCounts[i] < 0 || keyCounts[i] < 0) {
 					throw new IllegalArgumentException("negative base plane count at " + i);
@@ -638,15 +641,25 @@ final class LmdbAdjacencyPlaneStatistics {
 				pairs[plane] += keyCounts[i];
 				if (keyCounts[i] > largest[plane]) {
 					largest[plane] = keyCounts[i];
-					if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-						explicit = i / PLANE_COUNT;
-					} else if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED) {
-						inferred = i / PLANE_COUNT;
+				}
+				if (keyCounts[i] > 0 && (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						|| plane == LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED)) {
+					// Retain ordinals only. Equal populations keep unsigned catalog order.
+					int first = plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? 0 : RANKS;
+					int position = first + RANKS;
+					while (position > first) {
+						int previous = incoming[position - 1];
+						if (previous >= 0 && keyCounts[previous * PLANE_COUNT + plane] >= keyCounts[i]) {
+							break;
+						}
+						position--;
+					}
+					if (position < first + RANKS) {
+						System.arraycopy(incoming, position, incoming, position + 1, first + RANKS - position - 1);
+						incoming[position] = i / PLANE_COUNT;
 					}
 				}
 			}
-			explicitIncoming = explicit;
-			inferredIncoming = inferred;
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				if (quads[plane] == 0D) {
 					profiles[plane] = new NodeProfile(0D, 0D);

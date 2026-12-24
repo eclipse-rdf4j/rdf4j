@@ -15278,8 +15278,13 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public OptionalLong largestIncomingPredicate() {
+			return largestIncomingPredicate(0);
+		}
+
+		@Override
+		public OptionalLong largestIncomingPredicate(int rank) {
 			return scope() == null ? OptionalLong.empty()
-					: directAdjacency.largestIncomingPredicate(exactAdjacencyView(false), explicit);
+					: directAdjacency.largestIncomingPredicate(exactAdjacencyView(false), explicit, rank);
 		}
 
 		@Override
@@ -18339,8 +18344,13 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public OptionalLong largestIncomingPredicate() {
+			return largestIncomingPredicate(0);
+		}
+
+		@Override
+		public OptionalLong largestIncomingPredicate(int rank) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.largestIncomingPredicate(adjacencyView, explicit)
+					? directAdjacency.largestIncomingPredicate(adjacencyView, explicit, rank)
 					: OptionalLong.empty());
 		}
 

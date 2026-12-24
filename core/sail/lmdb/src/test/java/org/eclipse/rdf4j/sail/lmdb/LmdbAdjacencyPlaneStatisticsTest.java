@@ -65,6 +65,34 @@ class LmdbAdjacencyPlaneStatisticsTest {
 	}
 
 	@Test
+	void incomingRanksStayBoundedAndSnapshotLocal() {
+		int explicit = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		int inferred = LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
+		long[] ids = new long[10];
+		long[] counts = new long[40];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = uri(i + 1);
+			counts[i * 4 + explicit] = i < 2 ? 2 : i + 1;
+			counts[i * 4 + inferred] = 9 - i;
+		}
+		var base = LmdbAdjacencyPlaneStatistics.base(ids, counts, counts);
+		for (int rank = 0; rank < 8; rank++) {
+			assertThat(base.largestIncomingPredicate(true, rank)).hasValue(ids[9 - rank]);
+			assertThat(base.largestIncomingPredicate(false, rank)).hasValue(ids[rank]);
+		}
+		assertThat(base.largestIncomingPredicate(true, 8)).isEmpty();
+		assertThat(base.largestIncomingPredicate(false, -1)).isEmpty();
+		var delta = new LmdbAdjacencyPlaneStatistics.UpdateBuilder();
+		delta.add(ids[9], explicit, -10, -10);
+		var fresh = base.with(delta.build());
+		assertThat(fresh.largestIncomingPredicate(true, 1)).isEmpty();
+		fresh.predicateDomain();
+		assertThat(fresh.largestIncomingPredicate(true, 7)).hasValue(ids[0]);
+		assertThat(fresh.largestIncomingPredicate(true, 0)).hasValue(ids[8]);
+		assertThat(base.largestIncomingPredicate(true, 0)).hasValue(ids[9]);
+	}
+
+	@Test
 	void emptyPlaneAndInconsistentCountersRemainDistinct() {
 		var base = LmdbAdjacencyPlaneStatistics.base(new long[] { uri(1) }, new long[] { 1, 1, 0, 0 },
 				new long[] { 0, 1, 0, 0 });

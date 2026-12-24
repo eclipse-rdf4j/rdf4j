@@ -428,6 +428,41 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void pricesWildcardSetupAndSavingsAcrossDisjointPredicatePlanes() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.largestIncomingPredicate(0)).thenReturn(OptionalLong.of(11));
+		when(metadata.largestIncomingPredicate(1)).thenReturn(OptionalLong.of(22));
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(1000));
+		when(source.adjacencyKeyDomainCardinality(22, false)).thenReturn(OptionalLong.of(800));
+		when(metadata.lexicalPostings(22, "abcd", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal("abcd")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		var second = LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true);
+		assertThat(second.savedRoots()).isEqualTo(798);
+		when(metadata.lexicalPostings(11, "abcd", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+		var both = LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true);
+		assertThat(both.savedRoots()).isEqualTo(1797);
+		assertThat(both.setup().expected(LmdbNativeCostVector.Feature.OPEN)).isEqualTo(2);
+		assertThat(both.setup().expected(LmdbNativeCostVector.Feature.ADJACENCY_PROBE)).isEqualTo(3);
+		// A corrected stream is available only to the unbounded IR route.
+		when(metadata.lexicalPostings(11, "abcd", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(3, 2, 1, 0, 0, false));
+		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, true).savedRoots()).isEqualTo(798);
+		assertThat(LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, false).savedRoots()).isEqualTo(1795);
+		verify(source, never()).newProbe(any());
+	}
+
+	@Test
 	void correctedPostingsCannotSupplyAnIndependentDriver() throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);

@@ -3461,6 +3461,11 @@ public interface NativeLmdbQuerySource {
 			return OptionalLong.empty();
 		}
 
+		/** Zero-based rank within the same cached plane. Empty ends the bounded pricing sample. */
+		default OptionalLong largestIncomingPredicate(int rank) {
+			return rank == 0 ? largestIncomingPredicate() : OptionalLong.empty();
+		}
+
 		/** Incoming object postings without opening a cursor. Null when no complete driver can be priced. */
 		default LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 			return null;

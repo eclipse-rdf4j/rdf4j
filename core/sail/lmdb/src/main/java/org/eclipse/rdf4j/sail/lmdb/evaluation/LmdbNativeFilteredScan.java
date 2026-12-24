@@ -140,7 +140,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		double subjectCost = forward.price(Math.max(rows, seenInputs), forwardInputs, requested);
 		double objectCost = reverse.price(rows, inputs, requested);
 		// Unbounded wildcard IR can also consume corrected streams. Discount only the filter
-		// evaluations avoided on the largest incoming plane, never the work of other predicates.
+		// evaluations avoided on the priced incoming planes, leaving all other predicates untouched.
 		if (subjectCost <= objectCost && use == Use.STANDALONE && !demand.bounded() && !pattern.p.isConstant()
 				&& reverse.rootFilters == 1 && both.size() == 1 && both.getFirst().mask == 1L << pattern.o.slot
 				&& LmdbNativeStructuralPlan.cleanInput(row)) {

@@ -307,6 +307,45 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@DefaultLocale("en")
+	void wildcardPricesSelectivePostingsBeyondLargestPredicate(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var common = vf.createIRI("urn:common");
+			var selective = vf.createIRI("urn:selective");
+			var subject = vf.createIRI("urn:item");
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				connection.add(subject, common, vf.createLiteral("bergen-" + i));
+				connection.add(subject, selective, vf.createLiteral("code-" + i));
+			}
+			connection.add(subject, common, vf.createLiteral("bergen"));
+			connection.add(subject, common, vf.createLiteral("bergen-extra"));
+			connection.add(subject, selective, vf.createLiteral("Bergen"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// The largest plane contains the folded substring everywhere. Only the second
+			// plane can skip objects, and the case-sensitive residual must still run.
+			String text = "SELECT ?p WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) } LIMIT 2";
+			var query = (SailTupleQuery) connection.prepareTupleQuery(text);
+			query.setForcedLmdbExecutionStrategy("batch");
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("p")).toList()).containsExactly(selective);
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*262147\\b");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	private static String checkWildcardCount(SailRepositoryConnection connection, String query, String strategy,
 			boolean grouped, int largeMatches) {
 		String count = query.replace("SELECT ?s ?p ?o", grouped ? "SELECT ?p (COUNT(*) AS ?n)"
