@@ -21,6 +21,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,6 +50,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
@@ -372,6 +374,43 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 		verify(fragment).retain();
 		verify(fragment).close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0,false", "1,false", "4,true", "4,false" })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "4")
+	void deferredWorkerAdmissionRespectsReadersAndScratch(int readers, boolean refuseGrowth) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		when(snapshot.availableWorkers()).thenReturn(readers);
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		when(fragment.pageCount()).thenReturn(4);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 3, 1, 1, System.nanoTime())) {
+			coordinator.completed(0, 0, fragment, 0, System.nanoTime(), 0, 4, 4, 4, PREDICATE, PREDICATE);
+			coordinator.transferTo(base);
+			long reserved = account.totalChargedBytes();
+			if (refuseGrowth) {
+				account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+			}
+			var atOpen = new AtomicLong();
+			when(snapshot.openWorker(any())).thenAnswer(call -> {
+				atOpen.set(account.totalChargedBytes());
+				return null;
+			});
+			coordinator.start(base);
+			coordinator.awaitForTest();
+			int expected = Math.min(readers, Math.min(refuseGrowth ? 2 : 4, LmdbLexicalBuildCoordinator.workerLimit()));
+			verify(snapshot, times(expected)).openWorker(any());
+			if (expected > 0) {
+				assertThat(atOpen.get())
+						.isEqualTo(reserved + Math.max(0, expected - 2) * LmdbLexicalAccumulator.WORKER_BYTES);
+			}
+			verify(snapshot).close();
+			verify(fragment).close();
+			verify(base, never()).attachSummaries(any());
+		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 

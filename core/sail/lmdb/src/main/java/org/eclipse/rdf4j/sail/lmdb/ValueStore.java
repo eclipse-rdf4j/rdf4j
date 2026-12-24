@@ -12942,6 +12942,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			this.guard = guard;
 		}
 
+		// Advisory only. Each dictionary lease still has to acquire its own permit without blocking.
+		int availableWorkers() {
+			return txnManager.hasQueuedOrdinaryReaders() ? 0
+					: txnManager.availableReadTxnSlots(TxnManager.POOL_SIZE, 1);
+		}
+
 		LmdbLexicalAccumulator openWorker(BooleanSupplier cancelled) {
 			if (beforeLexicalWorkerForTest != null) {
 				beforeLexicalWorkerForTest.run();

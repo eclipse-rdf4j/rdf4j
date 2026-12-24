@@ -41,7 +41,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbLexicalReadinessTest {
-	private final CountDownLatch started = new CountDownLatch(1);
+	private CountDownLatch started = new CountDownLatch(1);
 	private final CountDownLatch release = new CountDownLatch(1);
 
 	private boolean fail;
@@ -504,6 +504,30 @@ class LmdbLexicalReadinessTest {
 				assertThat(base.lexicalLengthSum(ordinal, in, 1, -1)).isEqualTo(33L * (6 + predicate));
 			}
 		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "4")
+	void deferredWorkersCanOutnumberStructuralProducers(@TempDir File directory) throws Exception {
+		seed(directory);
+		int expected = Math.min(4,
+				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
+		started = new CountDownLatch(expected);
+		var store = gatedStore(directory);
+		var repository = new SailRepository(store);
+		try {
+			repository.init();
+			assertThat(store.awaitDirectAdjacencyReady(10, TimeUnit.SECONDS)).isTrue();
+			started.await(10, TimeUnit.SECONDS);
+			assertThat(expected - started.getCount()).as("concurrent deferred workers").isEqualTo(expected);
+			release.countDown();
+			var base = store.getBackingStore().directAdjacencyStore().applierStateForTest().base();
+			assertThat(ApplierStepping.awaitCondition(() -> base.summaries() != null, 10, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			release.countDown();
 			repository.shutDown();
 		}
 	}

@@ -43,7 +43,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final ValueStore.LexicalBuildSnapshot snapshot;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final int workers;
-	private final int limit;
+	private final int requestedWorkers;
+	private int limit;
 	private final long start;
 	private final long initialSearchHeapRefusals;
 	private final long initialSearchBudgetRefusals;
@@ -109,7 +110,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		runsBudget = new LmdbLexicalRuns.Budget(account);
 		this.workers = workers;
 		this.start = start;
-		limit = Math.min(workerLimit(), Math.max(1, workers - 1));
+		requestedWorkers = workerLimit();
+		limit = Math.min(requestedWorkers, Math.max(1, workers - 1));
 		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
 				+ limit * LmdbLexicalAccumulator.WORKER_BYTES;
 		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsHeap(scratch) ? null
@@ -212,17 +214,47 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	synchronized void workerFinished() {
 		idle++;
 		if (!discarded && !stop && launched < limit) {
-			if (pool == null) {
-				pool = Executors.newFixedThreadPool(limit, r -> {
-					Thread thread = new Thread(r, "lmdb-lexical-build");
-					thread.setDaemon(true);
-					return thread;
-				});
-			}
-			launched++;
-			pool.execute(this::run);
+			launchWorker();
 		}
 		notifyAll();
+	}
+
+	// All structural producers have joined before publication. Their workspace width no longer
+	// constrains the consumers. Grow the original reservation only once the base is serving.
+	private synchronized void launchDeferredWorkers() {
+		idle = workers;
+		if (stop || discarded) {
+			return;
+		}
+		int target = (int) Math.min(pages, Math.min(requestedWorkers, snapshot.availableWorkers()));
+		if (target == 0) {
+			refusals++;
+		}
+		while (target > limit) {
+			long extra = (target - limit) * LmdbLexicalAccumulator.WORKER_BYTES;
+			long total = overhead.bytes() + extra;
+			if (LmdbAdjacencyMemoryAccount.fitsHeap(total) && overhead.adjustTo(total, total)) {
+				scratch += extra;
+				break;
+			}
+			target--;
+		}
+		limit = target;
+		while (launched < limit) {
+			launchWorker();
+		}
+	}
+
+	private void launchWorker() {
+		if (pool == null) {
+			pool = Executors.newFixedThreadPool(limit, r -> {
+				Thread thread = new Thread(r, "lmdb-lexical-build");
+				thread.setDaemon(true);
+				return thread;
+			});
+		}
+		launched++;
+		pool.execute(this::run);
 	}
 
 	/** Grow cautiously, then hold or back off after a sustained throughput loss. */
@@ -644,7 +676,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private synchronized Chunk claim(Window window) throws InterruptedException {
 		while (!stop) {
-			int capacity = Math.min(limit, idle);
+			int capacity = transferred ? limit : Math.min(limit, idle);
 			if (active < (transferred ? capacity
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
 				Chunk next = window.collect(nextQueue());
@@ -1126,8 +1158,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (idle == 0 && !discarded && !mapIncomplete) {
 			prepareMerge();
 		}
-		while (idle < workers) {
-			workerFinished();
+		if (transferred) {
+			launchDeferredWorkers();
+		} else {
+			while (idle < workers) {
+				workerFinished();
+			}
 		}
 		synchronized (draining) {
 			// Projection speed must not decide which pages retain proofs. Once the range producers
