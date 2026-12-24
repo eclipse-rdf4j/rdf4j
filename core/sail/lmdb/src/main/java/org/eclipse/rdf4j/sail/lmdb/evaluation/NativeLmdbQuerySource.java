@@ -3423,7 +3423,14 @@ public interface NativeLmdbQuerySource {
 	 */
 	@InternalUseOnly
 	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
-			long searchSteps) {
+			long searchSteps, boolean independentDriver) {
+		// A base stream may expose an independently visitable necessary posting. Corrected
+		// streams must explicitly decline it even when the underlying base has one.
+		public LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+				long searchSteps) {
+			this(maximumIds, minimumReads, smallListEntries, sortUnits, searchSteps,
+					minimumReads > 0 && smallListEntries == 0);
+		}
 	}
 
 	@InternalUseOnly

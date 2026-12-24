@@ -731,6 +731,20 @@ class LmdbNativeValueRunAggregateTest {
 					}
 					pinned.rollback();
 				}
+			} else {
+				AdjacencyEngagementTestAccess.eagerFolding(store, false);
+				var movedLabel = vf.createLiteral("Helmet rare 0", "en");
+				connection.begin();
+				connection.remove(vf.createIRI("urn:i0"), label, movedLabel);
+				connection.add(vf.createIRI("urn:moved"), label, movedLabel);
+				connection.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				try (var rows = labels.evaluate()) {
+					assertThat(rows.stream().map(r -> r.getValue("item").stringValue()).toList())
+							.containsExactly("urn:moved");
+				}
+				assertThat(labels.explain(Explanation.Level.Optimized).toString())
+						.contains("LEXICAL_CANDIDATES", "at most 1 candidate ID");
 			}
 		} finally {
 			repository.shutDown();

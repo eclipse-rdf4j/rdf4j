@@ -204,6 +204,13 @@ class LmdbAdjacencyBlockOverlayTest {
 			var first = table.plane(plane + 4);
 			first.changes = LmdbLexicalChanges.fold(source, initial, 130, account);
 			assertThat(first.changes).isNotNull();
+			// Metadata does not scan for overlapping keys. It can price exactly one correction
+			// batch and leaves larger directories to the runtime stream below.
+			var profile = LmdbLexicalChanges.profile(first, 2047, "helmet", true);
+			assertThat(profile.maximumIds()).isEqualTo(4097);
+			assertThat(profile.minimumReads()).isEqualTo(2049);
+			assertThat(profile.independentDriver()).isFalse();
+			assertThat(LmdbLexicalChanges.profile(first, 2048, "helmet", true)).isNull();
 			var next = table.plane(plane + 8);
 			long before = account.totalChargedBytes();
 			next.changes = LmdbLexicalChanges.fold(first, overlapping, 130, account);

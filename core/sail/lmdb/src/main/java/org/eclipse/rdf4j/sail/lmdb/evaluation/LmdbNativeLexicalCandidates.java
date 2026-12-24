@@ -56,7 +56,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private static boolean bounded(NativeLmdbQuerySource.LexicalPostingProfile profile) {
 			// Keep at least four bits per possible driver ID. A zero read cost denotes a small list.
-			return profile != null && profile.minimumReads() > 0 && profile.maximumIds() > 0
+			return profile != null && profile.independentDriver() && profile.maximumIds() > 0
 					&& profile.maximumIds() <= WORDS * 16L;
 		}
 

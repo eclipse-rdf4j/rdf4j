@@ -4359,14 +4359,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (domain == null) {
 			return null;
 		}
-		boolean overlay = hasApplicableRows(view, incoming, predicate);
+		// Match the reader's baseWeightsVisible check. Moving a subject without changing
+		// its object's multiplicity needs no correction to the incoming posting.
+		var overlays = view.state().overlays();
+		boolean overlay = overlays != null
+				&& !overlays.preservesRowWeights(view.snapshotRevision(), incoming, predicate);
 		if (!overlay && domain.changes == null) {
 			return domain.characters == null ? null : domain.characters.profile(needle, lower);
 		}
 		if (!explicit || overlay && view.snapshotRevision() != view.state().appliedRevision()) {
 			return null;
 		}
-		return LmdbLexicalChanges.profile(domain, overlay ? view.state().overlays().latestRowCount() : 0,
+		return LmdbLexicalChanges.profile(domain, overlay ? overlays.latestRowCount() : 0,
 				needle, lower);
 	}
 

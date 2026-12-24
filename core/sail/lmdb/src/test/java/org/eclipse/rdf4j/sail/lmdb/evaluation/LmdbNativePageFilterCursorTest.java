@@ -428,6 +428,33 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void correctedPostingsCannotSupplyAnIndependentDriver() throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		// Two 3000-entry small lists plus one overlay batch do not fit alongside the rejection mask.
+		when(metadata.lexicalPostings(11, "abcd", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(3002, 1, 6000, 72000, 6000));
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 5000D);
+		var expr = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal("abcd")));
+		var scalar = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		assertThat(LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filter, row)).isNull();
+		verify(metadata).lexicalPostings(11, "abcd", false);
+		verify(source, never()).newProbe(any());
+	}
+
+	@Test
 	void sharedPostingIsSnapshotBoundWithPrivateMasksAndOneOwner() {
 		var layout = new NativeSlotLayout(Map.of("o", 0), null);
 		layout.freeze(List.of("o"));

@@ -65,7 +65,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return new LexicalPostingProfile(base.maximumIds() + corrections,
 				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
 				base.sortUnits() + (long) overlayRows * depth,
-				base.searchSteps() + base.maximumIds() * depth);
+				base.searchSteps() + base.maximumIds() * depth, false);
 	}
 
 	private static int capacity(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {
