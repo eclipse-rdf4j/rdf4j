@@ -1546,7 +1546,7 @@ final class LmdbNativeLexicalCandidates {
 
 	// Before reading a label, a mandatory constant-object pattern can reject its only subject.
 	// Across contexts the equal endpoints prove one subject only on an ordered run. More
-	// subjects, incomplete coverage and multi-valued checks stay with the ordinary join.
+	// subjects or incomplete coverage stay with the ordinary join.
 	private boolean excludedSubject(NativeAdjacency labels, NativeAdjacency check, long requiredObject) {
 		long first;
 		if (weight == 1) {
@@ -1562,8 +1562,33 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 		long run = check.find(first);
-		return run == NativeAdjacency.NOT_FOUND
-				|| run > 0 && check.size(run) == 1 && check.neighborAt(run, 0) != requiredObject;
+		if (run <= 0) {
+			return run == NativeAdjacency.NOT_FOUND;
+		}
+		long size = check.size(run);
+		if (size == 1) {
+			return check.neighborAt(run, 0) != requiredObject;
+		}
+		if (size <= 0 || !check.runsNeighborOrdered()) {
+			return false;
+		}
+		// A general lowerBound can materialize both columns of the entire run.
+		// Probe neighbors only. A hit still needs the join for context multiplicity.
+		long low = 0;
+		long high = size;
+		while (low < high) {
+			long mid = (low + high) >>> 1;
+			int order = Long.compareUnsigned(check.neighborInContextSpan(run, mid), requiredObject);
+			if (order == 0) {
+				return false;
+			}
+			if (order < 0) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return true;
 	}
 
 	boolean streamed() {

@@ -64,7 +64,7 @@ final class LmdbNativePageFilterCursorTest {
 	@DefaultLocale("en")
 	@ValueSource(strings = { "noRow", "anotherObject", "unknown", "twoObjects", "shared", "unordered",
 			"sameSubject", "limited", "tinyPosting", "optional", "noView", "dense", "larger", "selective",
-			"unknownSubjects" })
+			"unknownSubjects", "orderedHit", "orderedMiss" })
 	void prechecksOnlyProvenMandatorySubjectMisses(String path, @TempDir File dir) throws Exception {
 		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(dir, false);
 				var reader = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
@@ -88,10 +88,24 @@ final class LmdbNativePageFilterCursorTest {
 			when(labels.neighborAt(31, 2)).thenReturn(path.equals("shared") ? 102L : 101L);
 			when(check.find(101)).thenReturn(switch (path) {
 			case "unknown" -> NativeAdjacency.NOT_COVERED;
-			case "anotherObject", "twoObjects" -> 32L;
+			case "anotherObject", "twoObjects", "orderedHit", "orderedMiss" -> 32L;
 			default -> NativeAdjacency.NOT_FOUND;
 			});
-			when(check.size(32)).thenReturn(path.equals("twoObjects") ? 2L : 1L);
+			var probes = new AtomicInteger();
+			if (path.startsWith("ordered")) {
+				when(check.runsNeighborOrdered()).thenReturn(true);
+				when(check.size(32)).thenReturn(8193L);
+				when(check.neighborInContextSpan(eq(32L), anyLong())).thenAnswer(call -> {
+					probes.incrementAndGet();
+					long offset = call.getArgument(1);
+					// IDs are unsigned. Only the first two positions precede the high-bit values.
+					return offset >= 2 ? Long.MIN_VALUE + offset
+							: offset == 0 ? 201L
+									: path.equals("orderedHit") ? 202L : 203L;
+				});
+			} else {
+				when(check.size(32)).thenReturn(path.equals("twoObjects") ? 2L : 1L);
+			}
 			when(check.neighborAt(32, 0)).thenReturn(201L);
 			when(check.neighborAt(32, 1)).thenReturn(202L);
 			var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
@@ -138,12 +152,17 @@ final class LmdbNativePageFilterCursorTest {
 				}
 			}
 			assertThat(out).isEqualTo(switch (path) {
-			case "sameSubject", "anotherObject", "noRow", "selective", "unknownSubjects" -> List.of();
+			case "sameSubject", "anotherObject", "orderedMiss", "noRow", "selective", "unknownSubjects" -> List.of();
 			case "shared" -> List.of(101L, 102L, 102L);
 			case "unordered" -> List.of(101L, 102L, 101L);
 			default -> List.of(101L);
 			});
 			assertThat(reads.get()).isEqualTo(out.isEmpty() ? 0 : 1);
+			if (path.startsWith("ordered")) {
+				assertThat(probes.get()).isBetween(1, 14);
+				verify(check, never()).neighborAt(anyLong(), anyLong());
+				verify(check, never()).lowerBound(anyLong(), anyLong(), anyLong(), anyLong());
+			}
 			if (List.of("limited", "tinyPosting", "optional", "dense", "larger").contains(path)) {
 				verify(probe, never()).adjacency(22, true);
 			} else if (!path.equals("noView")) {

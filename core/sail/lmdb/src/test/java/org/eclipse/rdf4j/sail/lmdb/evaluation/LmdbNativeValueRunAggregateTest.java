@@ -954,13 +954,14 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
-	void irPrunesOutgoingLabelsAfterSubjectSelection(@TempDir File dir) throws IOException {
+	void irPrunesOutgoingLabelsAfterSubjectSelection(boolean multipleTypes, @TempDir File dir) throws IOException {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -981,6 +982,12 @@ class LmdbNativeValueRunAggregateTest {
 						: i % 32 == 1 ? "helmer elmet "
 								: i % 2 == 0 ? "hel elm lme met " : "other ";
 				var value = vf.createLiteral(prefix + i, "en");
+				// Put two other types on every candidate, including non-companies. The label
+				// posting stays the same and membership must still reject the same subjects.
+				if (multipleTypes && (i % 2560 == 0 || i % 32 == 1)) {
+					connection.add(subject, type, vf.createIRI("urn:otherType"));
+					connection.add(subject, type, vf.createIRI("urn:anotherType"), graph);
+				}
 				connection.add(subject, every, company);
 				connection.add(subject, label, value);
 				if (i % 5 == 0) {
