@@ -901,11 +901,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				int required = reader.sampled && i < needle.length() ? Successors.code(needle.codePointAt(i)) : 0;
 				keys[at] = key | required;
 				if (count == keys.length && frequency(keys[count - 1]) == 0) {
-					return new Matches(groups.entrySet().iterator(), keys, checkpoint);
+					return matches(keys, checkpoint);
 				}
 			}
 		}
-		return count == 0 ? null : new Matches(groups.entrySet().iterator(), Arrays.copyOf(keys, count), checkpoint);
+		return count == 0 ? null : matches(Arrays.copyOf(keys, count), checkpoint);
+	}
+
+	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint) {
+		// The ordinal in a packed position is local to its block. With several runs or
+		// residual groups we must union their witnesses for each key before intersecting.
+		if (runs != null && runs.next == null && groups.isEmpty()) {
+			return new PackedMatches(runs.first, keys, checkpoint);
+		}
+		return new Matches(groups.entrySet().iterator(), keys, checkpoint);
 	}
 
 	private int frequency(int key) {
@@ -1217,7 +1226,138 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private final class Matches implements ToIntFunction<long[]> {
+	private abstract class PinnedMatches implements ToIntFunction<long[]> {
+		@Override
+		public final int applyAsInt(long[] ids) {
+			// A checkpoint can close the owning view. Pin only while reading a batch so that
+			// abandoning the stream after LIMIT never requires an extra close.
+			retain();
+			try {
+				return readBatch(ids);
+			} finally {
+				close();
+			}
+		}
+
+		abstract int readBatch(long[] ids);
+	}
+
+	// Positions sort by group ordinal then ID offset. Seek all probes to the largest
+	// position seen so far, leaving the next matching position ready across batch cuts.
+	private final class PackedMatches extends PinnedMatches {
+		private final int[] keys;
+		private final int[] at;
+		private final int[] ends;
+		private final Runnable checkpoint;
+		private Block block;
+		private boolean initialized;
+		private int work;
+
+		PackedMatches(Block first, int[] keys, Runnable checkpoint) {
+			this.block = first;
+			this.keys = keys;
+			this.checkpoint = checkpoint;
+			at = new int[keys.length];
+			ends = new int[keys.length];
+		}
+
+		private boolean proceed() {
+			if (checkpoint == null) {
+				return !Thread.currentThread().isInterrupted();
+			}
+			checkpoint.run();
+			return true;
+		}
+
+		private boolean openBlock() {
+			for (int i = 0; i < keys.length; i++) {
+				int bucket = keys[i] >>> SHIFT;
+				at[i] = bucket == 0 ? 0 : block.ends[bucket - 1];
+				ends[i] = block.ends[bucket];
+				if (at[i] == ends[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Most steps are adjacent. Exponential search bounds work on skewed lists.
+		// A block has at most 2^24 entries, so doubling the stride cannot overflow.
+		private int seek(int pos, int end, int target) {
+			if (pos == end || block.read(pos) >= target) {
+				return pos;
+			}
+			int lo = pos + 1;
+			int hi = lo;
+			for (int step = 1; hi < end && block.read(hi) < target; step <<= 1) {
+				lo = hi + 1;
+				hi += step;
+			}
+			hi = Math.min(hi, end);
+			while (lo < hi) {
+				int mid = (lo + hi) >>> 1;
+				if (block.read(mid) < target) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			return lo;
+		}
+
+		@Override
+		int readBatch(long[] ids) {
+			int used = 0;
+			outer: while (block != null && used < ids.length) {
+				if (!initialized) {
+					if (!proceed()) {
+						return -1;
+					}
+					if (!openBlock()) {
+						block = block.next;
+						continue;
+					}
+					initialized = true;
+				}
+				int target = 0;
+				for (int i = 0; i < keys.length;) {
+					int pos = seek(at[i], ends[i], target);
+					int required = keys[i] & MASK;
+					while (pos < ends[i] && required != 0 && block.successors != null
+							&& !block.successors.allows(pos, required)) {
+						if ((++work & 1023) == 0 && !proceed()) {
+							return -1;
+						}
+						pos++;
+					}
+					at[i] = pos;
+					if (pos == ends[i]) {
+						block = block.next;
+						initialized = false;
+						continue outer;
+					}
+					int value = block.read(pos);
+					if (value > target) {
+						target = value;
+						i = 0;
+					} else {
+						i++;
+					}
+					if ((++work & 1023) == 0 && !proceed()) {
+						return -1;
+					}
+				}
+				ids[used++] = block.bases[target >>> SHIFT] | ((long) (target & MASK) << 8);
+				// One physical ID can carry several distinct successor tags (at most 32).
+				do {
+					at[0]++;
+				} while (at[0] < ends[0] && block.read(at[0]) == target);
+			}
+			return used;
+		}
+	}
+
+	private final class Matches extends PinnedMatches {
 		private final Iterator<Map.Entry<Long, Segment>> groups;
 		private final Probe[] probes;
 		private Map.Entry<Long, Segment> pending;
@@ -1242,18 +1382,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		@Override
-		public int applyAsInt(long[] ids) {
-			// A checkpoint can close the owning view. Pin only while reading a batch so that
-			// abandoning the stream after LIMIT never requires an extra close.
-			retain();
-			try {
-				return readBatch(ids);
-			} finally {
-				close();
-			}
-		}
-
-		private int readBatch(long[] ids) {
+		int readBatch(long[] ids) {
 			int used = 0;
 			while (used < ids.length) {
 				if (word == bits.length) {

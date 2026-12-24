@@ -1726,6 +1726,73 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void singlePackedRunStreamsWithoutGroupBitmaps() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] text = "東京都".toCharArray();
+			char[] first = "東京".toCharArray();
+			char[] second = "京都".toCharArray();
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(base | ((long) i << 8), other, 2);
+				}
+				reader.add(base, text, 3);
+				reader.add(base, text, 3);
+				// Alternate which probe must jump over a long gap, then converge at the last offset.
+				for (int offset = 1; offset <= 63; offset++) {
+					reader.add(base | ((long) offset << 8), (group & 1) == 0 ? first : second, 2);
+				}
+				reader.add(base | (16383L << 8), text, 3);
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			long[] ids = new long[1];
+			for (int pass = 0; pass < 2; pass++) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				int hits = 0;
+				for (int i = 0; i < 128; i++) {
+					hits += reader.candidates("東京都", null).applyAsInt(ids);
+				}
+				long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+				assertEquals(128, hits);
+				assertEquals(9, ids[0]);
+				if (pass == 1) {
+					assertTrue(bytes < 2048, () -> "First packed hit allocated " + bytes + " bytes");
+				}
+			}
+			var cursor = reader.candidates("東京都", null);
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				assertEquals(1, cursor.applyAsInt(ids));
+				assertEquals(base, ids[0]);
+				assertEquals(1, cursor.applyAsInt(ids));
+				assertEquals(base | (16383L << 8), ids[0]);
+			}
+			assertEquals(0, cursor.applyAsInt(ids));
+
+			int[] checks = { 0 };
+			var cancellable = reader.candidates("東京都", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertThrows(CancellationException.class, () -> cancellable.applyAsInt(new long[2048]));
+			assertEquals(2, checks[0]);
+			assertEquals(1, reader.candidates("東京都", null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
 	void selectiveFeatureSkipsUnrelatedPostingGroups() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
