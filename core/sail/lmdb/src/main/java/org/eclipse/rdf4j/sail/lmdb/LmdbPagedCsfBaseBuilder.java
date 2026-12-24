@@ -48,6 +48,10 @@ final class LmdbPagedCsfBaseBuilder {
 	private static final long REFERENCE_BYTES = 8;
 	private static final int RANGES_PER_WORKER = 4;
 	private static final long MODELED_WORKER_SCRATCH_BYTES = 1L << 20;
+	// Allow the retired accumulator, initial shard list and short backing array per predicate.
+	private static final long RETIRED_PREDICATE_BYTES = 256;
+	// Extra headroom for the shared large page, grow copies and encoder scratch before taking a discount.
+	private static final long ORDERED_WORKER_HEADROOM = 4L << 20;
 	private static final long MODELED_RANGE_METADATA_BYTES = 160;
 	private static final int MIN_STAGING_BYTES = 1 << 16;
 	static final String EDGE_FANOUT_PROPERTY = "rdf4j.lmdb.adjacency.edgeFanout";
@@ -394,8 +398,7 @@ final class LmdbPagedCsfBaseBuilder {
 
 	private static StreamingRange streamingRange(ScanRange[] ranges, ScanRange range,
 			PredicateOrdinalMap ordinals) {
-		boolean predicateFirst = range.sourceRange != null
-				&& range.sourceRange.keyRange().indexFieldSeq().startsWith("p");
+		boolean predicateFirst = range.predicateFirst();
 		int nextOrdinal = range.ordinal + 1;
 		if (nextOrdinal == ranges.length || ranges[nextOrdinal].plane != range.plane) {
 			return new StreamingRange(range.estimatedPairs, true, -1, 0, predicateFirst);
@@ -738,11 +741,6 @@ final class LmdbPagedCsfBaseBuilder {
 				source, left.estimatedPairs + right.estimatedPairs);
 	}
 
-	private static long fittingWorkers(long available, long firstWorkerBytes, long extraWorkerBytes) {
-		return available < firstWorkerBytes ? 0
-				: 1 + (available - firstWorkerBytes) / (firstWorkerBytes + extraWorkerBytes);
-	}
-
 	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account, int predicateCount,
 			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes, long extraWorkerBytes) {
 		long rootFloor = Math.multiplyExact(1L + scanPlan.ranges.length,
@@ -751,26 +749,34 @@ final class LmdbPagedCsfBaseBuilder {
 		long sharedScratch = Math.addExact(scanPlan.metadataBytes,
 				Math.addExact(PredicateOrdinalMap.modeledBytes(predicateCount),
 						3 * arrayBytes((long) predicateCount + contextCount, Long.BYTES)));
-		int activePredicates = 0;
+		// Workers claim distinct ranges. The largest k reservations cover every possible
+		// set of k active scans, including work stealing and lexical scheduling order.
+		long[] costs = new long[scanPlan.ranges.length];
 		for (ScanRange range : scanPlan.ranges) {
-			int rangePredicates = range.sourceRange != null && range.sourceRange.predicateConstrained() ? 1
-					: range.predicateTo - range.predicateFrom;
-			activePredicates = Math.max(activePredicates, rangePredicates);
+			costs[range.ordinal] = range.scratchBytes(predicateCount);
 		}
+		Arrays.sort(costs);
 		long minimumStage = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
 		long minimumSeal = ImmutablePagedQuadCsfIndex.modeledStreamingSealBytes(MIN_STAGING_BYTES);
-		long workerScratch = MODELED_WORKER_SCRATCH_BYTES + minimumStage
-				+ ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, activePredicates);
 		long temporaryAllowance = available / 10;
-		long budgetWorkers = fittingWorkers(temporaryAllowance - sharedScratch, workerScratch, extraWorkerBytes);
-		long hardLimitWorkers = fittingWorkers(available - sharedScratch, workerScratch + minimumSeal,
-				extraWorkerBytes);
-		workerCount = (int) Math.min(workerCount, Math.min(Math.max(1, budgetWorkers), hardLimitWorkers));
+		long scratchBytes = sharedScratch;
+		int limit = Math.min(workerCount, costs.length);
+		workerCount = 0;
+		while (workerCount < limit) {
+			long workerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + costs[costs.length - 1 - workerCount]
+					+ (workerCount == 0 ? 0 : extraWorkerBytes);
+			// The first worker may exceed the soft allowance, never the hard seal limit.
+			if (workerBytes > available - scratchBytes - (workerCount + 1L) * minimumSeal
+					|| workerCount > 0 && workerBytes > temporaryAllowance - scratchBytes) {
+				break;
+			}
+			scratchBytes += workerBytes;
+			workerCount++;
+		}
 		if (workerCount == 0) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
-		long scratchBytes = sharedScratch + workerCount * workerScratch + (workerCount - 1L) * extraWorkerBytes;
 		return new StreamingWorkspace(workerCount, sharedScratch, scratchBytes,
 				Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
@@ -1136,6 +1142,22 @@ final class LmdbPagedCsfBaseBuilder {
 					|| predicateTo < predicateFrom) {
 				throw new IllegalArgumentException("invalid adjacency scan range");
 			}
+		}
+
+		private boolean predicateFirst() {
+			return sourceRange != null && sourceRange.keyRange().indexFieldSeq().startsWith("p");
+		}
+
+		private long scratchBytes(int predicateCount) {
+			int predicates = sourceRange != null && sourceRange.predicateConstrained() ? 1
+					: predicateTo - predicateFrom;
+			long general = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, predicates);
+			if (!predicateFirst() || predicates <= 1) {
+				return general;
+			}
+			long ordered = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, 1)
+					+ ORDERED_WORKER_HEADROOM + (predicates - 1L) * RETIRED_PREDICATE_BYTES;
+			return Math.min(general, ordered);
 		}
 	}
 

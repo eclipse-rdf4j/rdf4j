@@ -226,6 +226,70 @@ class LmdbPagedCsfStreamingBuildTest {
 	}
 
 	@Test
+	void orderedRangesShareTheWorkerBudgetWithInterleavedRanges() throws IOException {
+		// One unconstrained, interleaved range needs at least 104 MiB for 512 pending pages.
+		// The 140 MiB soft allowance fits one of those and three ordered ranges.
+		assertRangeWorkers(2, 1400L << 20, 1);
+		assertRangeWorkers(1, 1400L << 20, 4);
+		assertRangeWorkers(0, 320L << 20, 4);
+		assertRangeWorkers(0, 32L << 20, 1);
+		assertThatThrownBy(() -> assertRangeWorkers(1, 32L << 20, 1))
+				.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+				.hasMessageContaining("build-workspace");
+	}
+
+	private static void assertRangeWorkers(int interleavedPlanes, long maxBytes, int workers) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(maxBytes);
+		var metrics = new LmdbAdjacencyMetrics();
+		CountingScanner[] scanners = new CountingScanner[4];
+		for (int i = 0; i < scanners.length; i++) {
+			scanners[i] = new CountingScanner(new AtomicIntegerArray(8), () -> {
+			}) {
+				@Override
+				public void scanPredicates(PredicateConsumer consumer) {
+					for (int p = 1; p <= 512; p++) {
+						consumer.predicate(id(p));
+					}
+				}
+
+				@Override
+				public ScanRange[] planRanges(int plane, LmdbAdjacencyCoverage coverage, long[] predicates, int count) {
+					boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+					String fields = plane < interleavedPlanes ? (outgoing ? "spoc" : "opsc")
+							: (outgoing ? "psoc" : "posc");
+					return new ScanRange[] { ScanRange.ordinary(new LmdbKeyRange(null, null, fields)) };
+				}
+
+				@Override
+				public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range,
+						GroupConsumer consumer) {
+					for (int p = 1; p <= 512; p++) {
+						consumer.begin(id(1000 + p), id(p), plane);
+						consumer.pair(id(1000 + p), 0);
+						consumer.end();
+					}
+				}
+			};
+		}
+		try (CountingFamily family = new CountingFamily(scanners);
+				var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account, 1L << 20,
+						1L << 16, 4, metrics, LmdbNodePredicateOptions.DISABLED)) {
+			assertThat(index.statementCount()).isEqualTo(1024);
+			var snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+			assertThat(snapshot.lastBuildThreads).isEqualTo(workers);
+			if (interleavedPlanes > 0) {
+				assertThat(snapshot.buildScratchHighWaterBytes).isGreaterThan(104L << 20);
+			}
+			if (workers > 1) {
+				assertThat(snapshot.buildScratchHighWaterBytes).isLessThanOrEqualTo(maxBytes / 10);
+			}
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(maxBytes);
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void concurrentLargeRangesShareTheTemporaryAllowance() throws IOException {
 		int rows = 256_000;
 		long maxBytes = 40L << 20;
