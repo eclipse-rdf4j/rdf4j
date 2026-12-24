@@ -72,7 +72,7 @@ class LmdbDomainQualificationSyncReadinessTest {
 				connection.add(PairedDomainQualificationTestSupport.initial());
 				connection.commit();
 			}
-			assertNotNull(store.getBackingStore().getTripleStore().completeRdfTermDomainVersion(),
+			assertNotNull(LmdbTestUtil.completeRdfTermDomainVersion(store),
 					"the domain must be qualified before exercising its close sync");
 			Exception failure = assertThrows(Exception.class, repository::shutDown);
 			Throwable cause = failure;

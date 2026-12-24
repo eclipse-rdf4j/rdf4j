@@ -44,6 +44,7 @@ import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -148,7 +149,7 @@ class LmdbRdfTermDomainStartupCapacityTest {
 					reopened.getBackingStore().getTripleStore().getNativeCommitGeneration());
 			assertCanonicalDomain(reopened, seed.predicateId());
 			assertAuthority(readProperties(directory),
-					reopened.getBackingStore().getTripleStore().completeRdfTermDomainVersion(),
+					LmdbTestUtil.completeRdfTermDomainVersion(reopened),
 					seed.fullRebuild() ? null : seed.qualification());
 			assertRowsAndIds(reopened, seed.predicateId(), seed.objectId());
 		} finally {
@@ -157,6 +158,107 @@ class LmdbRdfTermDomainStartupCapacityTest {
 		assertEquals(1, probe.closeCalls.get());
 		assertClosedQualification(directory);
 		assertColdReopen(directory, seed.predicateId(), seed.objectId());
+	}
+
+	/**
+	 * A started store that serves complete authority answers "none" for as long as its own value cleanup has a
+	 * dictionary transaction open. Nothing was withdrawn: the same authority is served again once that commit is
+	 * published, without another domain publication.
+	 */
+	@Test
+	void authorityUnreadableDuringTheStoresOwnDictionaryCommitIsServedAgainAfterIt(@TempDir Path directory)
+			throws Exception {
+		Seed seed = seed(directory, false);
+		AtomicBoolean holdNextCleanup = new AtomicBoolean();
+		CountDownLatch cleanupHeld = new CountDownLatch(1);
+		CountDownLatch releaseCleanup = new CountDownLatch(1);
+		AtomicReference<Throwable> observerFailure = new AtomicReference<>();
+		Thread observer = null;
+		LmdbStore store = new LmdbStore(directory.toFile(), config(SEED_MAP_BYTES)) {
+			@Override
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, config,
+						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
+								valueConfig),
+						TripleStore::new) {
+					@Override
+					void beforeAsyncValueCleanupCommitForTest() {
+						if (holdNextCleanup.getAndSet(false)) {
+							cleanupHeld.countDown();
+							try {
+								assertTrue(releaseCleanup.await(30, TimeUnit.SECONDS), "the cleanup must be released");
+							} catch (InterruptedException interrupted) {
+								Thread.currentThread().interrupt();
+								throw new IllegalStateException(interrupted);
+							}
+						}
+					}
+				};
+			}
+		};
+		store.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			assertCanonicalDomain(store, seed.predicateId());
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			String version = LmdbTestUtil.completeRdfTermDomainVersion(store);
+			IRI unrelated = VF.createIRI("urn:startup-domain:unrelated-predicate");
+			try (SailConnection connection = store.getConnection()) {
+				connection.begin(IsolationLevels.SNAPSHOT);
+				connection.addStatement(OTHER, unrelated, CANONICAL);
+				connection.commit();
+				holdNextCleanup.set(true);
+				connection.begin(IsolationLevels.SNAPSHOT);
+				connection.removeStatements(OTHER, unrelated, CANONICAL);
+				connection.commit();
+			}
+			assertTrue(cleanupHeld.await(15, TimeUnit.SECONDS), "the removed values must reach the cleanup");
+			assertNull(triples.completeRdfTermDomainVersion(),
+					"the identity cannot be checked while the cleanup's dictionary transaction is open");
+			long publishedGeneration = triples.getNativeCommitGeneration();
+
+			observer = new Thread(() -> {
+				try {
+					assertCanonicalDomain(store, seed.predicateId());
+				} catch (Throwable failure) {
+					observerFailure.set(failure);
+				}
+			}, "startup-domain-authority-observer");
+			observer.start();
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+			while (!awaitsDictionaryIdentity(observer)) {
+				assertTrue(observer.isAlive(),
+						() -> "the observer must wait for the cleanup: " + observerFailure.get());
+				assertTrue(System.nanoTime() < deadline, "the observer must reach the dictionary identity");
+				Thread.onSpinWait();
+			}
+			releaseCleanup.countDown();
+			observer.join(TimeUnit.SECONDS.toMillis(15));
+			assertFalse(observer.isAlive(), "the observer must finish after the cleanup's commit");
+			assertNull(observerFailure.get());
+			assertEquals(version, LmdbTestUtil.completeRdfTermDomainVersion(store));
+			assertEquals(publishedGeneration, triples.getNativeCommitGeneration(),
+					"the authority is served again without another domain publication");
+			assertRowsAndIds(store, seed.predicateId(), seed.objectId());
+		} finally {
+			releaseCleanup.countDown();
+			if (observer != null) {
+				observer.join(TimeUnit.SECONDS.toMillis(15));
+			}
+			store.shutDown();
+		}
+		assertClosedQualification(directory);
+	}
+
+	private static boolean awaitsDictionaryIdentity(Thread thread) {
+		for (StackTraceElement frame : thread.getStackTrace()) {
+			if (frame.getClassName().equals(ValueStore.class.getName())
+					&& frame.getMethodName().equals("awaitDomainIdentityReady")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	@ParameterizedTest
@@ -1126,19 +1228,7 @@ class LmdbRdfTermDomainStartupCapacityTest {
 			predicateId = values.getId(PREDICATE);
 			objectId = values.getId(CANONICAL);
 			TripleStore triples = store.getBackingStore().getTripleStore();
-			LmdbEstimatorRuntime runtime = assertInstanceOf(LmdbEvaluationStatistics.class,
-					store.getSailStore().getEvaluationStatistics()).estimatorRuntime();
-			try (LmdbSailStore.DatasetAdmission admission = store.getBackingStore()
-					.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
-				LmdbSailStore.ReadView view = admission.view();
-				view.requireDictionaryTermSnapshot();
-				try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(),
-						view.valueSnapshot())) {
-					assertFalse(triples.getKnownRdfTermDomain(predicateId)
-							.orElseThrow()
-							.has(RdfTermDomain.Fact.CANONICAL_INTEGER));
-				}
-			}
+			assertFalse(servedDomain(store, predicateId).known().has(RdfTermDomain.Fact.CANONICAL_INTEGER));
 			state = readCommittedState(triples.env, predicateId);
 			assertFalse(state.domain().canonical());
 		} finally {
@@ -1325,22 +1415,39 @@ class LmdbRdfTermDomainStartupCapacityTest {
 	}
 
 	private static void assertCanonicalDomain(LmdbStore store, long predicateId) throws IOException {
+		assertNotNull(LmdbTestUtil.completeRdfTermDomainVersion(store),
+				"successful startup must serve complete authority");
+		ServedDomain domain = servedDomain(store, predicateId);
+		assertTrue(domain.known().has(RdfTermDomain.Fact.CANONICAL_INTEGER));
+		assertEquals(domain.known(), domain.persisted());
+	}
+
+	private record ServedDomain(RdfTermDomain known, RdfTermDomain persisted) {
+	}
+
+	/** Reads one predicate's domain as a planner does, under a paired view; both forms come from the same view. */
+	private static ServedDomain servedDomain(LmdbStore store, long predicateId) throws IOException {
 		LmdbSailStore backing = store.getBackingStore();
 		TripleStore triples = backing.getTripleStore();
-		assertNotNull(triples.completeRdfTermDomainVersion(), "successful startup must serve complete authority");
 		LmdbEstimatorRuntime runtime = assertInstanceOf(LmdbEvaluationStatistics.class,
 				store.getSailStore().getEvaluationStatistics()).estimatorRuntime();
-		try (LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
-				null)) {
-			LmdbSailStore.ReadView view = admission.view();
-			view.requireDictionaryTermSnapshot();
-			try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(),
-					view.valueSnapshot())) {
-				RdfTermDomain domain = triples.getKnownRdfTermDomain(predicateId).orElseThrow();
-				assertTrue(domain.has(RdfTermDomain.Fact.CANONICAL_INTEGER));
-				assertEquals(domain, triples.getPersistedRdfTermDomain(predicateId).orElseThrow());
+		ServedDomain served = LmdbTestUtil.servedRdfTermDomainEvidence(store, () -> {
+			try (LmdbSailStore.DatasetAdmission admission = backing
+					.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
+				LmdbSailStore.ReadView view = admission.view();
+				view.requireDictionaryTermSnapshot();
+				try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(),
+						view.valueSnapshot())) {
+					Optional<RdfTermDomain> known = triples.getKnownRdfTermDomain(predicateId);
+					Optional<RdfTermDomain> persisted = triples.getPersistedRdfTermDomain(predicateId);
+					return known.isPresent() && persisted.isPresent()
+							? new ServedDomain(known.get(), persisted.get())
+							: null;
+				}
 			}
-		}
+		});
+		assertNotNull(served, "a complete authority must serve the domain of a stored predicate");
+		return served;
 	}
 
 	private static void assertRowsAndIds(LmdbStore store, long predicateId, long objectId) throws Exception {

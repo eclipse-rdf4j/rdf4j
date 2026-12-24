@@ -258,7 +258,7 @@ class LmdbPairedDomainQualificationLifecycleTest {
 				observations.setProperty("initial.term." + term + ".id",
 						Long.toString(observedValues.getId(originalTerms.get(term))));
 			}
-			assertNotNull(store.getBackingStore().getTripleStore().completeRdfTermDomainVersion(),
+			assertNotNull(LmdbTestUtil.completeRdfTermDomainVersion(store),
 					"the domain must be qualified before exercising its close failure");
 			Exception failure = assertThrows(Exception.class, () -> repository.shutDown());
 			assertTrue(contains(failure, injected, Collections.newSetFromMap(new IdentityHashMap<>())));

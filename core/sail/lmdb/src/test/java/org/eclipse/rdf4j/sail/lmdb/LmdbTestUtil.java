@@ -288,6 +288,43 @@ public final class LmdbTestUtil {
 		}
 	}
 
+	/** The version of the complete domain authority the store serves, or null when it has none to serve. */
+	static String completeRdfTermDomainVersion(LmdbStore store) throws IOException {
+		return servedRdfTermDomainEvidence(store,
+				store.getBackingStore().getTripleStore()::completeRdfTermDomainVersion);
+	}
+
+	/**
+	 * Reads evidence that depends on the published predicate domains; the read answers null when nothing is served.
+	 * While a dictionary writer or a journal writer is open, also one of the store's own maintenance, the native
+	 * identity is unreadable and a store with a published authority answers null as well. Such a null is read again
+	 * after that writer has finished. A null from a store that has published no authority, or whose native identity is
+	 * refused, is returned at once, and an authority that stays unreadable fails the read.
+	 */
+	static <T> T servedRdfTermDomainEvidence(LmdbStore store, EvidenceRead<T> read) throws IOException {
+		TripleStore triples = store.getBackingStore().getTripleStore();
+		ValueStore values = store.getBackingStore().valueStore();
+		long started = System.nanoTime();
+		while (true) {
+			T evidence = read.read();
+			if (evidence != null || !triples.mayQualifyRdfTermDomainsAfterClose()
+					|| ownedIdentity(triples::currentOwnedDomainTransaction) == REFUSED
+					|| ownedIdentity(values::currentOwnedDomainTransaction) == REFUSED) {
+				return evidence;
+			}
+			if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(30)) {
+				throw new IOException("The published predicate domains did not become readable");
+			}
+			triples.awaitDomainIdentityReady();
+			values.awaitDomainIdentityReady();
+		}
+	}
+
+	@FunctionalInterface
+	interface EvidenceRead<T> {
+		T read() throws IOException;
+	}
+
 	/** A refused identity is an answer that waiting does not change, unlike one that is only unreadable now. */
 	private static long ownedIdentity(IdentityRead read) {
 		try {

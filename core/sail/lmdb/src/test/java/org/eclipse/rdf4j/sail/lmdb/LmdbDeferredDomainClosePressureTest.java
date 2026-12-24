@@ -80,7 +80,8 @@ class LmdbDeferredDomainClosePressureTest {
 			backing = store.getBackingStore();
 			TripleStore triples = backing.getTripleStore();
 			ValueStore values = backing.valueStore();
-			assertNotNull(triples.completeRdfTermDomainVersion(), "a qualified domain must exist before the gate");
+			assertNotNull(LmdbTestUtil.completeRdfTermDomainVersion(store),
+					"a qualified domain must exist before the gate");
 			if (held) {
 				stamp = values.getTxnManager().lockManager().writeLock();
 			}
