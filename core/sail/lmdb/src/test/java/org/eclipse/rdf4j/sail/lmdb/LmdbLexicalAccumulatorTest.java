@@ -895,6 +895,7 @@ class LmdbLexicalAccumulatorTest {
 			var segments = new LmdbLexicalAnchors.Layout();
 			worker.recordLayout(segments);
 			assertTrue(segments.nativeBytes > 0);
+			assertNull(worker.packedProfile("helmet"));
 			assertSuccessorIds(worker, "helmet", 265, 521);
 			assertSuccessorIds(worker, "helmer", 9, 521);
 			worker.finishPublication();
@@ -905,8 +906,20 @@ class LmdbLexicalAccumulatorTest {
 			assertSuccessorIds(worker, "helmet", 265, 521);
 			assertSuccessorIds(worker, "helmer", 9, 521);
 			assertSuccessorIds(worker, "helme", 9, 265, 521);
+			var profile = worker.packedProfile("helmet");
+			assertNotNull(profile);
+			// The shared ID has two different successor tags. Bound raw entries, then verify each distinct ID.
+			assertEquals(4, profile.maximumIds());
+			var necessary = (LexicalPostingBatches) worker.candidates("helmet", null);
+			var driver = new HashSet<Long>();
+			assertTrue(necessary.visitDriver(driver::add));
+			assertEquals(Set.of(9L, 265L, 521L), driver);
+			long[] ids = new long[2];
+			assertEquals(2, necessary.applyAsInt(ids));
+			assertArrayEquals(new long[] { 265, 521 }, ids);
 			try (var delta = worker.retain().writable()) {
 				delta.add(777, "helmet".toCharArray(), 6);
+				assertNull(delta.packedProfile("helmet"));
 				assertSuccessorIds(delta, "helmet", 265, 521, 777);
 				assertSuccessorIds(delta, "helmer", 9, 521);
 				assertSuccessorIds(worker, "helmet", 265, 521);
@@ -1198,6 +1211,52 @@ class LmdbLexicalAccumulatorTest {
 				copy.add(265, "HELMET".toCharArray(), 6, 1);
 				assertArrayEquals(new long[] { 9, 265 }, collectCandidates(copy, "helmet"));
 				assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void packedWindowsPriceTheExistingLongerStream() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] filler = "abcdefghijklmno".toCharArray();
+			char[] common = "aaa".toCharArray();
+			for (int i = 1; i <= 450000; i++) {
+				char[] text = i <= 5000 ? common : filler;
+				index.add(((long) i << 8) | 9, text, text.length, 1);
+			}
+			index.add(9, "aaaaa東京".toCharArray(), 7, 1);
+			index.sealWorker();
+			index.finishPublication();
+			var empty = index.profile("大阪", true);
+			assertNotNull(empty);
+			assertEquals(0, empty.maximumIds());
+			assertEquals(0, empty.minimumReads());
+			assertFalse(empty.independentDriver());
+			assertEquals(0, index.candidateBatches("大阪", true, null).applyAsInt(new long[1]));
+			for (String needle : List.of("東京", "aaaaa")) {
+				assertNull(index.candidates(needle, true));
+				var interrupted = (LexicalPostingBatches) index.candidateBatches(needle, true, () -> {
+					throw new CancellationException();
+				});
+				assertThrows(CancellationException.class, () -> interrupted.visitDriver(id -> {
+					throw new AssertionError("unexpected ID after cancellation");
+				}));
+				var stream = index.candidateBatches(needle, true, null);
+				long[] ids = new long[4096];
+				assertEquals(1, stream.applyAsInt(ids));
+				assertEquals(9, ids[0]);
+				assertEquals(0, stream.applyAsInt(ids));
+				var profile = index.profile(needle, true);
+				assertNotNull(profile, needle);
+				assertEquals(1, profile.maximumIds());
+				assertEquals(1, profile.minimumReads());
+				assertTrue(profile.independentDriver());
+				var driver = new HashSet<Long>();
+				assertTrue(((LexicalPostingBatches) stream).visitDriver(driver::add));
+				assertEquals(Set.of(9L), driver);
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());

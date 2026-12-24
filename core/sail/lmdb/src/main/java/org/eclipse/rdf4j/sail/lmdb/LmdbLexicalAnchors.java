@@ -933,7 +933,22 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	ToIntFunction<long[]> candidates(String needle, Runnable checkpoint) {
 		int[] keys = selectKeys(needle, checkpoint);
-		return keys == null ? null : matches(keys, checkpoint);
+		if (keys == null) {
+			return null;
+		}
+		var packed = packedChoice(keys, Long.MAX_VALUE);
+		return packed == null ? matches(keys, checkpoint) : packed.open(checkpoint);
+	}
+
+	// This is already the preferred stream when fewer than two sealed trigrams exist.
+	// A single complete longer window can bound that stream, including fingerprint collisions.
+	LexicalPostingProfile packedProfile(String needle) {
+		if (runs == null || runs.next != null || !groups.isEmpty()) {
+			return null;
+		}
+		int[] keys = selectKeys(needle, null);
+		var packed = keys == null ? null : packedChoice(keys, Long.MAX_VALUE);
+		return packed == null ? null : packed.profile;
 	}
 
 	private int[] selectKeys(String needle, Runnable checkpoint) {
@@ -997,6 +1012,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// A lone fingerprint can admit collisions that the existing intersection
 		// rejects. Prefer the packed route only for intersecting distinct windows.
 		if (keys == null || keys.length < 2) {
+			return null;
+		}
+		return packedChoice(keys, driverEntries);
+	}
+
+	private PackedChoice packedChoice(int[] keys, long driverEntries) {
+		if (runs == null || runs.next != null || !groups.isEmpty()) {
 			return null;
 		}
 		long candidates = 0;

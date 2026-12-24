@@ -667,7 +667,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// With fewer than two lists the longer-window index may take precedence at open.
 		int anchors = sealedAnchors(needle, large);
 		if (anchors < 2) {
-			return null;
+			return this.anchors.packedProfile(needle);
 		}
 		Posting driver = large[0];
 		long blocks = driver.sealed.count;
