@@ -29,7 +29,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 	}
 
 	static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches) {
-		return choose(plan, row, seenInputs, seenMatches, false);
+		return choose(plan, row, seenInputs, seenMatches, Use.STANDALONE);
 	}
 
 	/** A complete folded condition on the driving object, shared by IR and factorized joins. */
@@ -41,18 +41,24 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
 			return null;
 		}
-		var scan = choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0);
+		var scan = choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0, Use.FOLDED_JOIN);
 		return scan != null && !scan.bySubject() ? recipe : null;
 	}
 
 	/** A wildcard VALUES arm has no independent IR producer to choose postings for it. */
 	static LmdbNativeFilteredScan wildcardArm(FilterPlan plan, RowState row) {
-		var scan = choose(plan, row, 0, 0, true);
+		var scan = choose(plan, row, 0, 0, Use.WILDCARD_ARM);
 		return scan != null && scan.posting != null ? scan : null;
 	}
 
+	private enum Use {
+		STANDALONE,
+		WILDCARD_ARM,
+		FOLDED_JOIN
+	}
+
 	private static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches,
-			boolean wildcardArm) {
+			Use use) {
 		boolean elided = plan instanceof PatternPlan standalone && standalone.p.isConstant();
 		if (row.source == null || row.encounterOrderRequired || row.directLmdbSweep
 				|| !(elided || plan instanceof FilterPlan
@@ -113,7 +119,8 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			return null;
 		}
 		var demand = row.remainingDemand();
-		if ((wildcardArm || demand.bounded()) && !pattern.p.isConstant() && reverse.rootFilters == 1 && both.size() == 1
+		if ((use == Use.WILDCARD_ARM || demand.bounded()) && !pattern.p.isConstant() && reverse.rootFilters == 1
+				&& both.size() == 1
 				&& both.getFirst().mask == (1L << pattern.o.slot) && LmdbNativeStructuralPlan.cleanInput(row)) {
 			var posting = LmdbNativeLexicalCandidates.Start.incoming(both.getFirst().filter, pattern.o.slot, row, true);
 			if (posting != null) {
@@ -147,6 +154,11 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 							+ (1 - skipped) * objectCost;
 				}
 			}
+		}
+		// One identifier per subject can tie the scalar estimates. Only the incoming driver
+		// can batch the object checks and retain complete page masks for later joins.
+		if (use == Use.FOLDED_JOIN && !demand.bounded() && Double.isFinite(objectCost) && objectCost == subjectCost) {
+			return reverse;
 		}
 		return subjectCost < objectCost ? forward : objectCost < subjectCost ? reverse : null;
 	}

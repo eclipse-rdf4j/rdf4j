@@ -25,8 +25,11 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -85,6 +88,65 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	@AfterEach
 	void close() {
 		repository.shutDown();
+	}
+
+	@Test
+	void learnedIncomingMaskReducesOnlyExpectedSerialFilterWork(@TempDir Path dir) throws Exception {
+		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			IRI id = vf.createIRI(NS, "id");
+			IRI tag = vf.createIRI(NS, "tag");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				IRI subject = vf.createIRI(NS, "s" + i);
+				connection.add(subject, id, vf.createLiteral("GrO0824-" + i));
+				connection.add(subject, tag, id);
+				connection.add(subject, tag, tag);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <" + id + "> ?id . ?s <" + tag
+					+ "> ?tag . FILTER(CONTAINS(LCASE(STR(?id)), '0824-33')) }";
+			Captured first = countQuote(connection, body);
+			var train = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?id" + body);
+			train.setIncludeInferred(false);
+			train.setLmdbResultCacheRequested(false);
+			train.setForcedLmdbExecutionStrategy("factorizedRows");
+			try (var rows = train.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(222L);
+			}
+			assertThat(train.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+			Captured learned = countQuote(connection, body);
+			int dispatch = Feature.INTERPRETED_ROW.ordinal();
+			assertThat(first.expectedFeatures()[dispatch]).isPositive();
+			assertThat(learned.expectedFeatures()[dispatch]).isLessThan(first.expectedFeatures()[dispatch]);
+			assertThat(learned.highFeatures()[dispatch]).isEqualTo(first.highFeatures()[dispatch]);
+			assertThat(learned.expectedNanos()).isLessThan(first.expectedNanos());
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static Captured countQuote(SailRepositoryConnection connection, String body) throws Exception {
+		List<CapturedDecision> decisions = new ArrayList<>();
+		var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var capture = LmdbNativeDecisionTestAccess.captureGroups(decisions); var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("222");
+			assertThat(rows.hasNext()).isFalse();
+		}
+		return decisions.stream()
+				.filter(d -> d.point().equals("GROUP"))
+				.flatMap(d -> d.candidates().stream())
+				.filter(c -> c.id().equals(LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL) && c.admitted())
+				.findFirst()
+				.orElseThrow();
 	}
 
 	@Test

@@ -77,12 +77,16 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 
 	static LmdbNativePageFilterCursor foldedDriver(PatternPlan root, MaskedFilter condition, RowState row)
 			throws IOException {
+		var recipe = foldedDriverRecipe(root, condition, row);
+		return recipe == null ? null : open(root, condition.filter, condition.mask, row, null, recipe);
+	}
+
+	static LmdbNativeStringMatcher.Recipe foldedDriverRecipe(PatternPlan root, MaskedFilter condition, RowState row) {
 		if (!root.plainPredicate() || !root.o.hasSlot() || condition.mask != 1L << root.o.slot
 				|| row.remainingDemand().bounded() || !eligible(root, condition.filter, condition.mask, row)) {
 			return null;
 		}
-		var recipe = LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
-		return recipe == null ? null : open(root, condition.filter, condition.mask, row, null, recipe);
+		return LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
 	}
 
 	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {

@@ -1203,8 +1203,24 @@ final class LmdbNativeCostVectors {
 			double candidates = multiply(depth.prefixRows(), depth.expectedRowsPerKey());
 			for (int f = 0; f < filters.length; f++) {
 				if (ordered.filterDepth[f] == i) {
+					double evaluations = candidates;
+					// Partition and queue workers consume external rows, without an incoming page cursor.
+					// Only discount expected dispatches. Missing pages and refused opens retain the full ceiling.
+					if (workers == 1 && !externalRoot && selected != null && prefixLength == 1 && filters.length == 1
+							&& Double.isFinite(candidates) && candidates > 0 && LmdbNativeChunkPipeline.enabled()
+							&& order[0] instanceof PatternPlan root && row.pricedLexicalPattern != root) {
+						var recipe = LmdbNativePageFilterCursor.foldedDriverRecipe(root, filters[f], row);
+						long key = recipe == null ? 0 : LmdbNativeLexicalCandidates.foldedRowKey(recipe);
+						double rejected = key == 0 ? 0 : row.source.estimatedTrigramRejection(root.p.constant, key);
+						if (rejected > 0 && rejected <= 1) {
+							evaluations *= 1 - rejected;
+							filterWork = filterWork.plus(boundedRows(Feature.SCANNED_ROW,
+									Math.ceil(candidates / Long.SIZE),
+									new LmdbNativeWork.RowBounds(0, prefixBounds.high())));
+						}
+					}
 					filterWork = filterWork.plus(LmdbNativePlanExecutionProfile.nativeFilter(
-							filters[f].filter, row, available, candidates, prefixBounds));
+							filters[f].filter, row, available, evaluations, prefixBounds));
 					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
 				}
 			}
