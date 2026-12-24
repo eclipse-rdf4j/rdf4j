@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.function.LongBinaryOperator;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -120,6 +121,26 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			scanFilter = filter;
 			dictionaryOwner = owner;
 		}
+	}
+
+	/** The chunk cursor owns the entire reservation until it closes this program. */
+	boolean foldedDriver(LmdbNativeStringMatcher.Recipe recipe, NativeBooleanFilter filter,
+			LmdbQueryMemoryManager.Reservation reservation) {
+		if (!reservation.tryGrowIfAvailable(FOLDED_SCAN_BYTES + 160L + 1024L)) {
+			return false;
+		}
+		foldedScan = NativeLexicalOps.foldedContainsReducer(recipe.needle());
+		if (foldedScan == null) {
+			return false;
+		}
+		foldedMembership(new long[16], recipe, null, filter);
+		var codec = row.source.nativeValueCodec();
+		var store = codec == null ? null : codec.storeForSource(row.source);
+		if (store != null && !store.getFormat().isLegacy()
+				&& row.termAuthority() instanceof LmdbNativeTermAuthority owned && owned.ownsStoreIds(store)) {
+			dictionary = new LmdbNativeValueCodec.DictionaryBatch(store, null, foldedScan);
+		}
+		return true;
 	}
 
 	private long scanFoldedRows(long pageOrdinal, int count, boolean enumerate) {
@@ -687,7 +708,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		iriPage = null;
 		if (foldedScan != null) {
 			foldedScan = null;
-			candidateMemory.release(FOLDED_SCAN_BYTES);
+			if (candidateMemory != null) {
+				candidateMemory.release(FOLDED_SCAN_BYTES);
+			}
 		}
 		if (candidates != null) {
 			long rejected = candidates.rejected();

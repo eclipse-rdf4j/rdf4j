@@ -32,6 +32,19 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		return choose(plan, row, seenInputs, seenMatches, false);
 	}
 
+	/** A complete folded condition on the driving object, shared by IR and factorized joins. */
+	static LmdbNativeStringMatcher.Recipe incomingFoldedDriver(PatternPlan pattern, MaskedFilter filter, RowState row) {
+		if (filter.mask != 1L << pattern.o.slot) {
+			return null;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, pattern.o.slot);
+		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
+			return null;
+		}
+		var scan = choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0);
+		return scan != null && !scan.bySubject() ? recipe : null;
+	}
+
 	/** A wildcard VALUES arm has no independent IR producer to choose postings for it. */
 	static LmdbNativeFilteredScan wildcardArm(FilterPlan plan, RowState row) {
 		var scan = choose(plan, row, 0, 0, true);

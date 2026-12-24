@@ -2150,6 +2150,87 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "true,false", "false,false", "true,true" })
+	@DefaultLocale("en")
+	void factorizedIdentifierJoinsFilterObjectRuns(boolean covered, boolean spill, @TempDir File dir) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setValueOverlayEnabled(!spill)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		if (!covered) {
+			config.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED)
+					.setDirectAdjacencyPredicates(List.of(Values.iri("urn:tag")));
+		}
+		var store = new LmdbStore(dir, config);
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var inventory = vf.createIRI("urn:inventory");
+			var tag = vf.createIRI("urn:tag");
+			var expected = new ArrayList<String>();
+			String padding = spill ? "x".repeat(3000) : "";
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				var identifier = vf.createLiteral((i % 5 == 0 ? "GrO0824-" : "Gro0825-") + (i / 2) + padding);
+				connection.add(subject, inventory, identifier);
+				for (int k = 0; k < 2 + i % 2; k++) {
+					connection.add(subject, tag, vf.createIRI("urn:t" + k));
+					if (i % 5 == 0) {
+						expected.add(subject.stringValue() + " " + identifier.stringValue());
+					}
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:inventory> ?id . ?s <urn:tag> ?t . "
+					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')) }";
+			var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?id" + body);
+			select.setIncludeInferred(false);
+			select.setLmdbResultCacheRequested(false);
+			select.setForcedLmdbExecutionStrategy("factorizedRows");
+			if (spill) {
+				assertThat(select.explain(Explanation.Level.Telemetry).toString())
+						.contains("dictionaryBatchRootsActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			}
+			try (var rows = select.evaluate()) {
+				assertThat(rows.stream()
+						.map(row -> row.getValue("s").stringValue() + " "
+								+ row.getValue("id").stringValue())
+						.toList()).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var telemetry = select.explain(Explanation.Level.Telemetry).toString();
+			assertThat(telemetry).contains("nativeFactorizedRowsEngagedActual=1");
+			if (covered) {
+				assertThat(telemetry).contains("lexicalMembershipPagesActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			} else {
+				assertThat(telemetry).doesNotContain("lexicalMembershipPagesActual=");
+			}
+			var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+			count.setIncludeInferred(false);
+			count.setLmdbResultCacheRequested(false);
+			count.setForcedLmdbExecutionStrategy("factorizedTail");
+			try (var rows = count.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(expected.size()));
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String group = count.explain(Explanation.Level.Telemetry).toString();
+			assertThat(group).contains("nativeFactorizedTailEngagedActual=");
+			if (covered) {
+				assertThat(group).contains("lexicalMembershipPagesActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			} else {
+				assertThat(group).doesNotContain("lexicalMembershipPagesActual=");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")

@@ -25,13 +25,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * demand. A continued root can span pages and each page contributes only its own fiber weights. Neither disjoint pages
  * nor a lexical ordering of the root IDs is assumed.
  */
-final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
+final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNativeChunkPipeline.BatchStage {
 	private final RowState row;
 	private final PatternPlan pattern;
 	private final boolean bySubject;
 	private final NativeBooleanFilter filter;
 	private final LmdbQueryMemoryManager.Reservation memory;
 	private LmdbNativePageProgram program;
+	private boolean dictionaryFills;
 	private NativeProbe probe;
 	private NativeAdjacency view;
 	private NativeAdjacency subjectCheck;
@@ -67,11 +68,21 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
-		return open(input, filter, mask, row, null);
+		return open(input, filter, mask, row, null, null);
 	}
 
 	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
-		return open(start.labels(), start.filter(), start.mask(), row, start);
+		return open(start.labels(), start.filter(), start.mask(), row, start, null);
+	}
+
+	static LmdbNativePageFilterCursor foldedDriver(PatternPlan root, MaskedFilter condition, RowState row)
+			throws IOException {
+		if (!root.plainPredicate() || !root.o.hasSlot() || condition.mask != 1L << root.o.slot
+				|| row.remainingDemand().bounded() || !eligible(root, condition.filter, condition.mask, row)) {
+			return null;
+		}
+		var recipe = LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
+		return recipe == null ? null : open(root, condition.filter, condition.mask, row, null, recipe);
 	}
 
 	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
@@ -84,7 +95,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	}
 
 	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
-			LmdbNativeLexicalCandidates.Start start) throws IOException {
+			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded) throws IOException {
 		boolean postingsOnly = start != null;
 		if (!(input instanceof PatternPlan pattern) || !eligible(pattern, filter, mask, row)) {
 			return null;
@@ -94,9 +105,10 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
 		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
 		var recipe = bySubject || !postingsOnly && row.pricedLexicalPattern == pattern ? null
-				: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot);
-		boolean canScanPages = bySubject ? predicate != null && predicate.iriPrefix() != null
-				: predicate != null || learned != null;
+				: folded != null ? folded : LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot);
+		boolean canScanPages = folded != null && recipe != null
+				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
+						: predicate != null || learned != null);
 		if (recipe == null && !canScanPages) {
 			return null;
 		}
@@ -134,7 +146,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				if (cursor.program == null) {
 					return null;
 				}
-				if (learned != null) {
+				if (folded != null && recipe != null) {
+					if (!cursor.program.foldedDriver(recipe, filter, memory)) {
+						return null;
+					}
+					cursor.dictionaryFills = true;
+				} else if (learned != null) {
 					if (learned.tree() != null) {
 						cursor.program.membership(learned.tree(), new long[learned.tree().leaves()][16], filter);
 					} else {
@@ -321,7 +338,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		batch.clear();
 		int count = 0;
 		int limit = batch.nextFillRows();
-		try {
+		// The reader belongs to this thread and snapshot only for the duration of the fill.
+		try (var reader = dictionaryFills && !closed ? row.source.openWorkerDictionaryReader() : null) {
 			while (count < limit && next()) {
 				batch.copyFromRow(row.slots, count++);
 			}

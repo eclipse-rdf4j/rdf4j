@@ -118,16 +118,7 @@ final class PhysicalAccessPlanner {
 				|| !request.eligible() || !SlotPlan.encounterOrderReplaySafe(join)) {
 			return null;
 		}
-		var filter = join.filters[0];
-		if (filter.mask != 1L << pattern.o.slot) {
-			return null;
-		}
-		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, pattern.o.slot);
-		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
-			return null;
-		}
-		var scan = LmdbNativeFilteredScan.choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0);
-		if (scan == null || scan.bySubject()) {
+		if (LmdbNativeFilteredScan.incomingFoldedDriver(pattern, join.filters[0], row) == null) {
 			return null;
 		}
 		for (var choice : alternatives(request, row.source.accessMetadata(), true)) {

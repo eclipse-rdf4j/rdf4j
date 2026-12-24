@@ -110,8 +110,8 @@ final class LmdbNativeChunkPipeline {
 
 	/**
 	 * Builds the batched prefix chain for the first {@code flatCount} ordered children, all of which must be plain
-	 * {@link PatternPlan}s, with no filters assigned to prefix depths. Returns null when the shape is unsupported and
-	 * the caller should use its other prefix strategies.
+	 * {@link PatternPlan}s with filters scheduled at their assigned depths. Returns null when the shape is unsupported
+	 * and the caller should use its other prefix strategies.
 	 */
 	static RowCursor tryOpenPrefix(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
 			RowState row, FactorizedTail.MemoBudget memoBudget) throws IOException {
@@ -138,6 +138,16 @@ final class LmdbNativeChunkPipeline {
 		BatchStage stage = null;
 		LmdbNativeLongArena arena = null;
 		try {
+			// A single filtered driver has no downstream merge or SIP stage depending on its scan order.
+			if (flatCount == 1 && plan.filters.length == 1 && derived.filterDepth[0] == 0
+					&& SlotPlan.encounterOrderReplaySafe(plan)) {
+				stage = LmdbNativePageFilterCursor.foldedDriver(root, plan.filters[0], row);
+				if (stage != null) {
+					var cursor = new ChunkPrefixRowCursor(stage, row);
+					metrics.recordChunkEngaged();
+					return cursor;
+				}
+			}
 			ScanStage rootStage = new ScanStage(root, row, metrics);
 			stage = rootStage;
 			stage = appendDepthFilters(stage, plan, derived, 0, row);
