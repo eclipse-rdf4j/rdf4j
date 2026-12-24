@@ -1462,6 +1462,7 @@ public class ValueStoreTest {
 
 	@Test
 	public void testLazyValueSurvivesRollbackThenGc() throws Exception {
+		useWriterDrivenReclamation();
 		long id = storeBNodes("rollback-held")[0];
 		LmdbValue held = valueStore.getLazyValue(id);
 
@@ -1469,34 +1470,62 @@ public class ValueStoreTest {
 		valueStore.startTransaction(true);
 		valueStore.storeValue(Values.bnode("rollback-assigned"));
 		valueStore.rollback();
-		RevisionCollection laterRevisionCollected = trackRevisionCollection(valueStore.getLazyValue(id));
+		LmdbValue laterValue = valueStore.getLazyValue(id);
+		RevisionCollection laterRevisionCollected = trackRevisionCollection(laterValue);
+		assertNotEquals("The rollback must have retired the held value's revision",
+				held.getValueStoreRevision().getRevisionId(), laterRevisionCollected.revisionId());
 		retireValues(Set.of(id));
-		awaitRevisionCollection(laterRevisionCollected);
+		long protectedEpochs = protectedLazyEpochs();
+		Reference.reachabilityFence(laterValue);
+		laterValue = null;
+		awaitObservedCollection(laterRevisionCollected, protectedEpochs);
 		evictRetiredValues();
 		assertNotEquals("A lazy value issued before rollback must prevent its ID from being reused", id,
 				storeBNodes("rollback-replacement")[0]);
 		assertEquals("rollback-held", held.stringValue());
 		Reference.reachabilityFence(held);
+		held = null;
+		awaitReclamationEligibility(laterRevisionCollected);
+		evictRetiredValues();
+		assertEquals("Only the held value may have kept the retired ID from being reused", id,
+				storeBNodes("rollback-after-release")[0]);
 	}
 
 	@Test
 	public void testOlderLazyValueSurvivesConsecutiveGcCohorts() throws Exception {
+		useWriterDrivenReclamation();
 		long[] ids = storeBNodes("first-cohort", "older-held");
 		LmdbValue held = valueStore.getLazyValue(ids[1]);
 		retireValues(Set.of(ids[0]));
-		RevisionCollection laterRevisionCollected = trackRevisionCollection(valueStore.getLazyValue(ids[1]));
+		LmdbValue laterValue = valueStore.getLazyValue(ids[1]);
+		RevisionCollection laterRevisionCollected = trackRevisionCollection(laterValue);
 		retireValues(Set.of(ids[1]));
-		awaitRevisionCollection(laterRevisionCollected);
+		long protectedEpochs = protectedLazyEpochs();
+		Reference.reachabilityFence(laterValue);
+		laterValue = null;
+		awaitObservedCollection(laterRevisionCollected, protectedEpochs);
 		evictRetiredValues();
-		long replacement = storeBNodes("consecutive-replacement")[0];
-		assertNotEquals("An older live lazy revision must retain IDs retired by a later revision", ids[1], replacement);
+		// Free IDs are handed out in order, so a single replacement could take the first cohort's ID and hide that the
+		// held one is free as well.
+		Set<Long> retiredIds = Set.of(ids[0], ids[1]);
+		for (long replacement : storeBNodes("consecutive-replacement-1", "consecutive-replacement-2")) {
+			assertFalse("An older live lazy revision must retain IDs retired by its own and by a later revision",
+					retiredIds.contains(replacement));
+		}
 		assertEquals("older-held", held.stringValue());
 		Reference.reachabilityFence(held);
+		held = null;
+		awaitReclamationEligibility(laterRevisionCollected);
+		evictRetiredValues();
+		long[] reused = storeBNodes("consecutive-after-release-1", "consecutive-after-release-2");
+		assertEquals("Only the held value may have kept both cohorts from being reused", retiredIds,
+				Set.of(reused[0], reused[1]));
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	public void testNestedLazyTripleChildrenKeepOriginalEpoch(boolean primeNewerCache) throws Exception {
+		useWriterDrivenReclamation();
 		TripleTerm inner = Values.tripleTerm(Values.iri("urn:retained:subject"), Values.iri("urn:retained:predicate"),
 				Values.literal("a retained nested literal"));
 		TripleTerm outer = Values.tripleTerm(Values.bnode("retained-outer"), Values.iri("urn:retained:outer-predicate"),
@@ -1508,22 +1537,33 @@ public class ValueStoreTest {
 		LmdbTripleTerm held = (LmdbTripleTerm) valueStore.getLazyValue(outerId);
 		long originalRevisionId = held.getValueStoreRevision().getRevisionId();
 		retireValues(Set.of(unrelatedId));
-		RevisionCollection laterRevisionCollected = trackRevisionCollection(valueStore.getLazyValue(outerId));
+		LmdbValue laterValue = valueStore.getLazyValue(outerId);
+		RevisionCollection laterRevisionCollected = trackRevisionCollection(laterValue);
 		retireValues(Set.of(outerId));
-		if (primeNewerCache) {
-			valueStore.getValue(outerId);
-		}
+		LmdbValue newerValue = primeNewerCache ? valueStore.getValue(outerId) : null;
 		LmdbTripleTerm child = (LmdbTripleTerm) held.getObject();
 		assertEquals("A deferred nested child must inherit its parent's original lifetime", originalRevisionId,
 				child.getValueStoreRevision().getRevisionId());
-		awaitRevisionCollection(laterRevisionCollected);
+		// The deferred child has to retain the lifetime by itself, without its parent's help.
+		held = null;
+		long protectedEpochs = protectedLazyEpochs();
+		Reference.reachabilityFence(laterValue);
+		laterValue = null;
+		awaitObservedCollection(laterRevisionCollected, protectedEpochs);
+		Reference.reachabilityFence(newerValue);
 		evictRetiredValues();
 		LmdbValue leaf = (LmdbValue) child.getObject();
+		assertNotNull("A deferred child must keep its dictionary records until it is resolved", leaf);
 		assertEquals("A deferred grandchild must retain the original lifetime", originalRevisionId,
 				leaf.getValueStoreRevision().getRevisionId());
 		assertEquals("a retained nested literal", leaf.stringValue());
 		assertEquals(inner, child);
-		Reference.reachabilityFence(held);
+		Reference.reachabilityFence(child);
+		child = null;
+		leaf = null;
+		awaitReclamationEligibility(laterRevisionCollected);
+		evictRetiredValues();
+		assertNull("Only the nested values may have kept the retired dictionary records", valueStore.getValue(outerId));
 	}
 
 	@Test
@@ -4152,6 +4192,27 @@ public class ValueStoreTest {
 		}
 		assertTrue("The collected revision must be eligible before checking reclamation",
 				isReclamationEligible(revision.revisionId()));
+	}
+
+	private long protectedLazyEpochs() {
+		return valueStore.protectionSnapshotForTest().legacyEpochs();
+	}
+
+	/**
+	 * Waits until the store itself has seen that the revision is collected. The other protected revisions must be held
+	 * by the caller, so this is the only one that can leave {@code protectedBefore}. Before that, an ID that is not
+	 * reused proves nothing.
+	 */
+	private void awaitObservedCollection(RevisionCollection revision, long protectedBefore)
+			throws InterruptedException {
+		awaitRevisionCollection(revision);
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (protectedLazyEpochs() >= protectedBefore && System.nanoTime() < deadline) {
+			System.gc();
+			Thread.yield();
+		}
+		assertTrue("The store must have seen the collected revision before checking reclamation",
+				protectedLazyEpochs() < protectedBefore);
 	}
 
 	private boolean isReclamationEligible(long revisionId) {
