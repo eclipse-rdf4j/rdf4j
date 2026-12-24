@@ -46,7 +46,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private boolean missing;
 	private boolean allocationRefused;
 	private boolean nativePostings = Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
-	private final int successorBits = nativePostings ? 0 : Successors.configuredBits();
+	private final int successorBits = Successors.configuredBits();
 	// Non-owning. Every populated slot owns one reference through its shared payload.
 	private Slab writerSlab;
 	// Track large populations only. A bucket includes every colliding feature. Its value is
@@ -105,11 +105,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			for (var block = run.first; block != null; block = block.next) {
 				checkBuild();
 				layout.groups += block.bases.length;
-				layout.events += block.offsets.length / 3;
+				layout.events += block.ends[BUCKETS - 1];
+				if (block.nativeOffsets == null) {
+					layout.arrayBytes += block.offsets.length;
+				} else {
+					layout.nativeBytes += block.nativeOffsets.data.byteSize() - 1;
+					layout.nativeReserved += block.nativeOffsets.charge.bytes();
+				}
 				if (block.successors != null) {
 					layout.arrayBytes += block.successors.data.length;
 				}
-				layout.arrayBytes += block.offsets.length + 4L * block.ends.length + 8L * block.bases.length;
+				layout.arrayBytes += 4L * block.ends.length + 8L * block.bases.length;
 			}
 		}
 		layout.groups += groups.size();
@@ -417,7 +423,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		boolean resize = old != null && !old.sealed;
 		if (resize && old.size == CAPACITY) {
 			// Only large builders amortize a shared slab. Never require one to preserve coverage.
-			if (nativePostings && frequencies != null && packNative(old)) {
+			if (nativePostings && frequencies != null && packNative(base, old)) {
 				return old;
 			}
 			// The exclusive writer can reuse its buffer. Charge only the immutable packed copy.
@@ -466,9 +472,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return next;
 	}
 
-	private boolean packNative(Segment head) {
+	private boolean packNative(long base, Segment head) {
 		boolean fresh = writerSlab == null || writerSlab.full();
-		var header = LmdbTrigramIndex.reserve(account, 256);
+		var header = reserveSegment(256L, CAPACITY, head.bits());
 		if (header == null) {
 			nativePostings = false;
 			return false;
@@ -485,11 +491,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (!fresh) {
 				slab.references.incrementAndGet();
 			}
+			// Publication retires whole groups from highest to lowest. Attribute a slab
+			// to the last group to leave, even for interleaved worker input.
+			if (fresh || base < slab.lowestBase) {
+				slab.lowestBase = base;
+				slab.ownerOffset = packed.offset;
+			}
 			slab.used += Segment.PACKED_BYTES;
 			head.next = packed;
 			head.size = 0;
 			writerSlab = slab;
-			bytes += header.bytes() + packed.slabReservation();
+			bytes += header.bytes() + (fresh ? slab.charge.bytes() : 0);
 			installed = true;
 			return true;
 		} finally {
@@ -605,17 +617,31 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private record Block(Block next, LmdbAdjacencySharedCharge charge, long[] bases, int[] ends, byte[] offsets,
-			Successors successors) {
+			Successors successors, Slab nativeOffsets) {
+		long bytes() {
+			return charge.bytes() + (nativeOffsets == null ? 0 : nativeOffsets.charge.bytes());
+		}
+
+		void release() {
+			if (charge.releaseLast() && nativeOffsets != null) {
+				nativeOffsets.release();
+			}
+		}
+
 		int read(int index) {
+			if (nativeOffsets != null) {
+				// One padding byte precedes the first 24-bit entry.
+				return nativeOffsets.data.get(Segment.ENTRY, 3L * index) & 0xffffff;
+			}
 			int i = 3 * index;
 			return ((offsets[i] & 255) << 16) | ((offsets[i + 1] & 255) << 8) | (offsets[i + 2] & 255);
 		}
 	}
 
 	// Terminal worker union only. Keep the original representation for small populations,
-	// native slabs and every group that cannot pay for its own directory.
+	// and every group that cannot pay for its own directory.
 	void finishPublication() {
-		if (frequencies == null || allocationRefused || nativePostings || groups.isEmpty()
+		if (frequencies == null || allocationRefused || groups.isEmpty()
 				|| !Boolean.getBoolean("rdf4j.lmdb.adjacency.featureFirstPostings")) {
 			return;
 		}
@@ -639,17 +665,19 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					long size = 0;
 					for (var part = cursor.getValue(); part != null; part = part.next) {
 						checkBuild();
-						// A worker can switch to heap after a native refusal. Slab charges
-						// belong to the first slot and cannot be retired one group at a time.
-						if (part.slab != null || part.payload != part.charge || !part.sealed) {
+						// Borrowed payloads cannot fund their own replacement.
+						if (part.slab != null && !nativePostings || part.payload != part.charge || !part.sealed) {
 							return;
 						}
 						bits = Math.max(bits, part.bits());
 						events += part.size;
-						size += part.charge.bytes();
+						size += part.charge.bytes() + part.slabReservation();
 					}
 					if (events > MAX_EVENTS - count) {
 						if (n == 0) {
+							if (nativePostings) {
+								return;
+							}
 							cursor = groups.lowerEntry(cursor.getKey());
 						}
 						break;
@@ -662,10 +690,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				long directory = 512L + BUCKETS * 4L + n * 8L;
 				long tags = Successors.bytes(bits, count);
-				if (oldBytes <= directory + 3L * count + tags + 128) {
+				if (oldBytes <= directory + 3L * count + tags + 128 + (nativePostings ? 513 : 0)) {
+					// Never skip over a surviving slot and retire the owner of its slab.
+					if (nativePostings) {
+						return;
+					}
 					continue;
 				}
-				try (var memory = LmdbTrigramIndex.reserve(account, directory + 11L * count + tags + 256)) {
+				long scratch = (nativePostings ? 8L : 11L) * count;
+				try (var memory = LmdbTrigramIndex.reserve(account, directory + scratch + tags + 256)) {
 					if (memory == null) {
 						return;
 					}
@@ -673,8 +706,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						runs = new Run(null, memory.split(128));
 						bytes += runs.charge.bytes();
 					}
-					runs.first = transpose(runs.first, bases, heads, n, count, bits, directory, memory);
-					bytes += runs.first.charge.bytes() - oldBytes;
+					var replacement = transpose(runs.first, bases, heads, n, count, bits, directory, memory);
+					if (replacement == null) {
+						if (runs.first == null) {
+							bytes -= runs.charge.bytes();
+							runs.charge.close();
+							runs = null;
+						}
+						return;
+					}
+					runs.first = replacement;
+					bytes += replacement.bytes() - oldBytes;
 					for (int i = 0; i < n; i++) {
 						release(groups.remove(bases[i]));
 						heads[i] = null;
@@ -690,7 +732,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private static Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count, int bits,
+	private Block transpose(Block next, Long[] bases, Segment[] heads, int n, int count, int bits,
 			long directory, Charge memory) {
 		long[] sorted = new long[n];
 		int[] ends = new int[BUCKETS + 1];
@@ -751,21 +793,37 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			ends[i] = used;
 		}
 		Successors tags = bits == 0 ? null : new Successors(bits, used);
-		byte[] packed = new byte[3 * used];
-		for (int i = 0; i < used; i++) {
-			if ((i & 16383) == 0) {
-				checkBuild();
-			}
-			if (tags != null) {
-				tags.put(i, values[i] & Successors.UNKNOWN);
-			}
-			int value = values[i] >>> 5;
-			packed[3 * i] = (byte) (value >>> 16);
-			packed[3 * i + 1] = (byte) (value >>> 8);
-			packed[3 * i + 2] = (byte) value;
+		// Keep all old slots live until the final compact size is known and charged.
+		Slab nativeOffsets = nativePostings ? Slab.allocate(account, 3 * used + 1) : null;
+		if (nativePostings && nativeOffsets == null) {
+			return null;
 		}
-		long retained = directory + packed.length + Successors.bytes(bits, used);
-		return new Block(next, new LmdbAdjacencySharedCharge(memory, retained), sorted, ends, packed, tags);
+		boolean complete = false;
+		try {
+			byte[] packed = nativeOffsets == null ? new byte[3 * used] : null;
+			var data = packed == null ? nativeOffsets.data.asSlice(1) : MemorySegment.ofArray(packed);
+			for (int i = 0; i < used; i++) {
+				if ((i & 16383) == 0) {
+					checkBuild();
+				}
+				if (tags != null) {
+					tags.put(i, values[i] & Successors.UNKNOWN);
+				}
+				int value = values[i] >>> 5;
+				data.set(ValueLayout.JAVA_BYTE, 3L * i, (byte) (value >>> 16));
+				data.set(ValueLayout.JAVA_BYTE, 3L * i + 1, (byte) (value >>> 8));
+				data.set(ValueLayout.JAVA_BYTE, 3L * i + 2, (byte) value);
+			}
+			long retained = directory + (packed == null ? 0 : packed.length) + Successors.bytes(bits, used);
+			var result = new Block(next, new LmdbAdjacencySharedCharge(memory, retained), sorted, ends, packed, tags,
+					nativeOffsets);
+			complete = true;
+			return result;
+		} finally {
+			if (!complete && nativeOffsets != null) {
+				nativeOffsets.release();
+			}
+		}
 	}
 
 	// Only unpublished, exclusive workers can splice chains. Each segment retains
@@ -821,7 +879,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			bytes += reservation.bytes();
 			for (var block = run.first; block != null; block = block.next) {
 				block.charge.retain();
-				bytes += block.charge.bytes();
+				bytes += block.bytes();
 			}
 			runs.first = run.first;
 		}
@@ -944,7 +1002,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		writerSlab = null;
 		while (runs != null) {
 			for (var block = runs.first; block != null; block = block.next) {
-				block.charge.close();
+				block.release();
 			}
 			runs.charge.close();
 			runs = runs.next;
@@ -980,6 +1038,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final Arena arena;
 		private final MemorySegment data;
 		private int used;
+		private long lowestBase;
+		private int ownerOffset;
 
 		private Slab(Charge charge, Arena arena, MemorySegment data) {
 			this.charge = charge;
@@ -988,7 +1048,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 
 		static Slab allocate(LmdbAdjacencyMemoryAccount account) {
-			var charge = account.tryChargeSearch(512, SIZE);
+			return allocate(account, SIZE);
+		}
+
+		static Slab allocate(LmdbAdjacencyMemoryAccount account, int size) {
+			var charge = account.tryChargeSearch(512, size);
 			if (charge == null) {
 				return null;
 			}
@@ -998,7 +1062,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				arena = Arena.ofShared();
 				MemorySegment data;
 				try {
-					data = arena.allocate(SIZE, 64);
+					data = arena.allocate(size, 64);
 				} catch (OutOfMemoryError refused) {
 					// The VM's native allocation limit can be below the configured adjacency limit.
 					return null;
@@ -1084,7 +1148,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				data.set(END, 2 * prefix, (short) at);
 			}
 			Segment result = new Segment(reservation, null, heap, next);
-			if (slab == null && reservation.bytes() > 256L + PACKED_BYTES) {
+			// The slab holds the offsets only. Optional successor bits belong to the
+			// segment header on both paths and may have been refused independently.
+			if (reservation.bytes() > 256L + (slab == null ? PACKED_BYTES : 0)) {
 				result.successors = successors.resize(size);
 			}
 			result.slab = slab;
@@ -1094,9 +1160,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return result;
 		}
 
-		// Copies and transfers take every segment. Attribute the slab once to its first slot.
+		// Copies and transfers retain the slot belonging to the lowest remaining group.
 		private long slabReservation() {
-			return slab != null && offset == 0 ? slab.charge.bytes() : 0;
+			return slab != null && offset == slab.ownerOffset ? slab.charge.bytes() : 0;
 		}
 
 		private int end(int prefix) {

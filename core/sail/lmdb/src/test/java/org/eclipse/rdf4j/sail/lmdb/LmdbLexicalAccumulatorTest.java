@@ -872,6 +872,164 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void nativeSuccessorsSurviveSlabAndBlockPacking() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			for (int group = 1023; group >= 0; group--) {
+				char[] filler = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 4097; i++) {
+					char[] text = group != 0 ? filler : switch (i) {
+					case 0 -> "helmer".toCharArray();
+					case 1 -> "helmet".toCharArray();
+					case 2 -> "helmet helmer".toCharArray();
+					default -> filler;
+					};
+					worker.add(((long) group << 22) | ((long) i << 8) | 9, text, text.length);
+				}
+			}
+			worker.sealWorker();
+			var segments = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(segments);
+			assertTrue(segments.nativeBytes > 0);
+			assertSuccessorIds(worker, "helmet", 265, 521);
+			assertSuccessorIds(worker, "helmer", 9, 521);
+			worker.finishPublication();
+			var blocks = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(blocks);
+			assertEquals(0, blocks.packedSegments);
+			assertTrue(blocks.nativeBytes > 0);
+			assertSuccessorIds(worker, "helmet", 265, 521);
+			assertSuccessorIds(worker, "helmer", 9, 521);
+			assertSuccessorIds(worker, "helme", 9, 265, 521);
+			try (var delta = worker.retain().writable()) {
+				delta.add(777, "helmet".toCharArray(), 6);
+				assertSuccessorIds(delta, "helmet", 265, 521, 777);
+				assertSuccessorIds(delta, "helmer", 9, 521);
+				assertSuccessorIds(worker, "helmet", 265, 521);
+			}
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePackedBlocksShareOffsetsUntilLastRead() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var pin = new LmdbLexicalAnchors(account);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			populateNativeGroups(worker, 1024);
+			long before = worker.bytes();
+			assertEquals(before, account.totalChargedBytes());
+			worker.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.packedSegments, "native groups still stored as segments");
+			assertEquals(1024, layout.groups);
+			assertEquals(1024L * 4097, layout.events);
+			assertEquals(3 * layout.events, layout.nativeBytes);
+			assertTrue(layout.nativeReserved >= layout.nativeBytes);
+			assertTrue(layout.arrayBytes < 2L << 20);
+			assertTrue(worker.bytes() < before);
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			pin.merge(worker);
+			assertTrue(account.totalChargedBytes() - worker.bytes() < 2L << 20);
+		}
+		assertEquals(pin.bytes(), account.totalChargedBytes());
+		var checks = new AtomicBoolean();
+		var cursor = pin.candidates("東一", () -> {
+			if (checks.compareAndSet(false, true)) {
+				pin.close();
+			}
+			assertTrue(account.totalChargedBytes() > 0);
+		});
+		long[] ids = new long[4098];
+		assertEquals(4097, cursor.applyAsInt(ids));
+		for (int i = 0; i < 4097; i++) {
+			assertEquals(((long) i << 8) | 9, ids[i]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, () -> cursor.applyAsInt(ids));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePublicationKeepsSharedSlabAcrossPartialRetirement() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var pin = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				// The final two slots belong to group zero, in a slab started by a higher
+				// group. Only the high 1024 groups can pay for the feature directory.
+				populateNativeGroups(worker, 1025);
+				worker.finishPublication();
+				var layout = new LmdbLexicalAnchors.Layout();
+				worker.recordLayout(layout);
+				assertEquals(2, layout.packedSegments);
+				assertEquals(1025, layout.groups);
+				assertEquals(1025L * 4097, layout.events);
+				assertEquals(worker.bytes(), account.totalChargedBytes());
+				pin.merge(worker);
+			}
+			assertEquals(pin.bytes(), account.totalChargedBytes());
+			long[] ids = new long[4098];
+			assertEquals(4097, pin.candidates("東一", null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(4097, pin.candidates("東丁", null).applyAsInt(ids));
+			assertEquals((1L << 22) | 9, ids[0]);
+			pin.add(265, "東丁".toCharArray(), 2);
+			assertEquals(4098, pin.candidates("東丁", null).applyAsInt(ids));
+			assertEquals(265, ids[0]);
+			assertEquals((1L << 22) | 9, ids[1]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativeOffsetRefusalLeavesOriginalGroupsRetryable() {
+		long capacity = 128L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(capacity);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			populateNativeGroups(worker, 1024);
+			long before = worker.bytes();
+			// 40 MiB admits the directory and 32 MiB sort but cannot also hold the 12 MiB output.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, capacity - before - (40L << 20))) {
+				assertNotNull(pressure);
+				worker.finishPublication();
+				assertEquals(1, account.searchBudgetRefusals());
+				assertEquals(before, worker.bytes());
+				assertEquals(before + pressure.bytes(), account.totalChargedBytes());
+				var layout = new LmdbLexicalAnchors.Layout();
+				worker.recordLayout(layout);
+				assertEquals(2048, layout.packedSegments);
+				assertEquals(4097, worker.candidates("東一", null).applyAsInt(new long[4098]));
+			}
+			worker.finishPublication();
+			assertTrue(worker.bytes() < before);
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			assertEquals(4097, worker.candidates("東一", null).applyAsInt(new long[4098]));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void populateNativeGroups(LmdbLexicalAnchors worker, int count) {
+		for (int group = count - 1; group >= 0; group--) {
+			char[] text = { '東', (char) (0x4e00 + group) };
+			for (int i = 0; i < 4097; i++) {
+				worker.add(((long) group << 22) | ((long) i << 8) | 9, text, 2);
+			}
+		}
+		worker.sealWorker();
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	void largeSealedPostingsShareNativeSlabsAcrossReaderGenerations() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
