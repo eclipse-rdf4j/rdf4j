@@ -341,10 +341,69 @@ class LmdbLexicalReadinessTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
 	void overlappingIriPagesDecodeSharedSubjectsOnce(@TempDir File directory) throws Exception {
+		checkSharedIriPages(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void denseOutgoingPagesExtendToOverlappingSubjects(@TempDir File directory) throws Exception {
+		checkSharedIriPages(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void staggeredSubjectPagesBoundScratchByActiveInputs(@TempDir File directory) throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var config = new LmdbStoreConfig("spoc,posc").setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			// Each successive page starts inside a different predicate's previous page.
+			for (int i = 0; i < 4096 + 3 * 128; i++) {
+				var subject = vf.createIRI("urn:d:" + (10000 + i));
+				for (int j = 0; j < 4; j++) {
+					if (i >= j * 128 && i < j * 128 + 4096) {
+						connection.add(subject, vf.createIRI("urn:p:" + j), RDF.BAG);
+					}
+				}
+			}
+			connection.commit();
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			assertThat(store.getBackingStore().directAdjacencyStore().rebuildNowForTest())
+					.isTrue();
+			String result = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Adjacency lexical: ") && line.contains(" keys=16388 "))
+					.findFirst()
+					.orElseThrow();
+			assertThat(Long.parseLong(result.split("sharedIriRows=")[1].split(" ")[0])).isPositive();
+			assertThat(Long.parseLong(result.split("scratchBytes=")[1].split(" ")[0])).isLessThan(1L << 20);
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	private void checkSharedIriPages(File directory, boolean dense) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		Level previous = logger.getLevel();
 		var events = new ListAppender<ILoggingEvent>();
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setValueOverlayEnabled(!dense)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
@@ -356,12 +415,17 @@ class LmdbLexicalReadinessTest {
 			String low = "urn:a:" + "ø".repeat(300);
 			String high = "urn:z:😀";
 			connection.begin();
-			for (int i = 0; i < 64; i++) {
-				var subject = vf.createIRI(i == 17 ? low : i == 35 ? high : "urn:m:" + i);
+			// Three dense pages cover [0,31], [16,47], [32,63]. The last page is disjoint.
+			for (int i = 0; i < (dense ? 96 : 64); i++) {
+				var subject = vf
+						.createIRI(dense ? "urn:d:" + (100 + i) : i == 17 ? low : i == 35 ? high : "urn:m:" + i);
 				for (int j = 0; j < 4; j++) {
+					if (dense && !(j == 3 ? i >= 64 : i >= 16 * j && i < 16 * j + 32)) {
+						continue;
+					}
 					connection.add(subject, vf.createIRI("urn:shared:" + j), RDF.BAG);
 				}
-				for (int j = 0; j < 40; j++) {
+				for (int j = 0; !dense && j < 40; j++) {
 					connection.add(RDF.BAG, RDF.VALUE, vf.createIRI("urn:gap:" + i + ":" + j));
 				}
 			}
@@ -380,10 +444,16 @@ class LmdbLexicalReadinessTest {
 				assertThat(base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT).pageCount()).isOne();
 				long[] winners = new long[2];
 				assertThat(base.iriBounds(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 0, winners)).isTrue();
+				if (dense) {
+					int start = i == 3 ? 164 : 100 + i * 16;
+					low = "urn:d:" + start;
+					high = "urn:d:" + (start + 31);
+				}
 				assertThat(winners).containsExactly(values.getId(vf.createIRI(low)), values.getId(vf.createIRI(high)));
 			}
 			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage).toList())
-					.anyMatch(line -> line.startsWith("Adjacency lexical: ") && line.contains(" sharedIriRows=192 "));
+					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
+							&& line.contains(dense ? " sharedIriRows=32 " : " sharedIriRows=192 "));
 		} finally {
 			logger.detachAppender(events);
 			logger.setLevel(previous);

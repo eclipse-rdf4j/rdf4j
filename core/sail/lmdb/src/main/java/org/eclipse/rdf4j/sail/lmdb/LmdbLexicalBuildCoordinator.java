@@ -338,13 +338,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		void advance() {
 			if (cursor.advance()) {
 				key = cursor.firstRoot();
-				(sparse(this) ? sparseHeads : heads).add(this);
+				if (LmdbAdjacencyPlane.isOutgoing(fragment.plane)
+						&& cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) == cursor.quads()) {
+					subjectHeads.add(this);
+				} else {
+					(sparse(this) ? sparseHeads : heads).add(this);
+				}
 			}
 		}
 	}
 
 	private PriorityQueue<Head> heads;
 	private PriorityQueue<Head> sparseHeads;
+	private PriorityQueue<Head> subjectHeads;
 	private Charge headCharge;
 
 	private void prepareMerge() {
@@ -361,7 +367,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (count < 2 || stop) {
 			return;
 		}
-		long bytes = 256L + count * 512L;
+		long bytes = 320L + count * 520L;
 		headCharge = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
 				? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, bytes)
 				: null;
@@ -372,6 +378,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		scratch += bytes;
 		heads = new PriorityQueue<>(count, Comparator.comparingLong(head -> head.key));
 		sparseHeads = new PriorityQueue<>(count, heads.comparator());
+		subjectHeads = new PriorityQueue<>(count, heads.comparator());
 		for (Fragment f : fragments) {
 			if (f != null) {
 				int offset = 0;
@@ -386,9 +393,21 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
-	private Chunk nextChunk(boolean merge) {
-		if (heads != null) {
-			Head head = (merge ? sparseHeads : heads).poll();
+	private PriorityQueue<Head> nextQueue() {
+		if (heads == null) {
+			return null;
+		}
+		var next = !sparseHeads.isEmpty() && (heads.isEmpty() || sparseHeads.peek().key <= heads.peek().key)
+				? sparseHeads
+				: heads;
+		return !subjectHeads.isEmpty() && (next.isEmpty() || subjectHeads.peek().key <= next.peek().key)
+				? subjectHeads
+				: next;
+	}
+
+	private Chunk nextChunk(PriorityQueue<Head> queue) {
+		if (queue != null) {
+			Head head = queue.poll();
 			if (head == null) {
 				return null;
 			}
@@ -527,12 +546,25 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return true;
 		}
 
-		void collect(Chunk first, long end) {
-			chunks[0] = first;
-			size = 1;
-			while (!sparseHeads.isEmpty() && sparseHeads.peek().key <= end && (size < capacity || grow())) {
-				chunks[size++] = nextChunk(true);
+		Chunk collect(PriorityQueue<Head> queue) {
+			size = 0;
+			if (queue == null || queue == heads) {
+				return nextChunk(queue);
 			}
+			// A few staggered streams can chain indefinitely as each poll exposes another page.
+			// Reserve no more subject lanes than there are live input streams at the start.
+			int width = queue == subjectHeads ? Math.min(queue.size(), MAX_LANES) : MAX_LANES;
+			long end = queue.peek().cursor.lastRoot();
+			chunks[size++] = nextChunk(queue);
+			while (size < width && !queue.isEmpty() && queue.peek().key <= end && (size < capacity || grow())) {
+				// An overlapping predicate can connect the current subjects to another page.
+				// Keep sparse object windows independent of these dense subject runs.
+				if (queue == subjectHeads) {
+					end = Math.max(end, queue.peek().cursor.lastRoot());
+				}
+				chunks[size++] = nextChunk(queue);
+			}
+			return chunks[0];
 		}
 
 		// The claim queue supplies pages in first-key order, so the initial array is already
@@ -615,14 +647,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int capacity = Math.min(limit, idle);
 			if (active < (transferred ? capacity
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
-				boolean merge = sparseHeads != null && !sparseHeads.isEmpty()
-						&& (heads.isEmpty() || sparseHeads.peek().key <= heads.peek().key);
-				long end = merge ? sparseHeads.peek().cursor.lastRoot() : -1;
-				Chunk next = nextChunk(merge);
-				window.size = 0;
-				if (end >= 0) {
-					window.collect(next, end);
-				}
+				Chunk next = window.collect(nextQueue());
 				if (next != null) {
 					active++;
 					peakActive = Math.max(peakActive, active);
@@ -1361,6 +1386,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			if (headCharge != null) {
 				heads = null;
 				sparseHeads = null;
+				subjectHeads = null;
 				headCharge.close();
 			}
 			if (languageWorkers != null) {
