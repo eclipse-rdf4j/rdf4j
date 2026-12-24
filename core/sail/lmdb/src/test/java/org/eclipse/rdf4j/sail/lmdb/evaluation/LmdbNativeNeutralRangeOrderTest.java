@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -493,6 +494,10 @@ class LmdbNativeNeutralRangeOrderTest {
 			}
 			SlotPlan plan = compiler.compileTuple(expression, false);
 			assertTrue(copy ? plan instanceof ExtensionPlan : plan instanceof MultiJoinPlan);
+			if (!copy && !optimize) {
+				plan = rangeFirst((MultiJoinPlan) plan, source, iri(vf, "value"), iri(vf, "hasEncounter"),
+						iri(vf, "hasObservation"), iri(vf, "type"));
+			}
 			compiler.layout.freeze(compiler.slotNames);
 			return new Fixture(repository, dataset, source, compiler.layout, plan);
 		} catch (Exception | Error failure) {
@@ -512,6 +517,22 @@ class LmdbNativeNeutralRangeOrderTest {
 			}
 			throw failure;
 		}
+	}
+
+	/**
+	 * Puts the compiled patterns in the order of the given predicates, the one with the range first. The compiler may
+	 * already choose a cheaper order; the tests of a later reordering need the range before the join as written.
+	 */
+	static MultiJoinPlan rangeFirst(MultiJoinPlan compiled, NativeLmdbQuerySource source, IRI... order)
+			throws Exception {
+		List<Long> predicates = new ArrayList<>();
+		for (IRI predicate : order) {
+			predicates.add(source.idOf(predicate));
+		}
+		SlotPlan[] children = compiled.children.clone();
+		Arrays.sort(children, Comparator.comparingInt(child -> predicates.indexOf(((PatternPlan) child).p.constant)));
+		assertTrue(((PatternPlan) children[0]).range != null);
+		return new MultiJoinPlan(children, compiled.filters);
 	}
 
 	private static IRI iri(ValueFactory vf, String name) {

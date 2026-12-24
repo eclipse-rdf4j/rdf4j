@@ -553,32 +553,23 @@ final class MultiJoinPlan implements SlotPlan {
 	}
 
 	/**
-	 * Compares the compiler's finite driver with a connected order reached from this witness's own entry bindings. Both
-	 * offers execute the same stored children. A correlated leg can lead even when the finite domain occurs several
-	 * hops away. Only two complete chains are priced, and an unknown price retains the original order.
+	 * The children in their present order, except that a stored pattern which shares a slot with the entry bindings or
+	 * with a child before it comes ahead of the children that share none. A pattern only crosses children it commutes
+	 * with. Returns null when no child moves.
 	 */
-	MultiJoinPlan priceFiniteWitness(RowState row, long entryMask) {
+	SlotPlan[] connectedOrder(long entryMask) {
 		SlotPlan[] order = children.clone();
 		long bound = entryMask;
 		boolean moved = false;
 		for (int depth = 0; depth < order.length; depth++) {
 			for (int next = depth; next < order.length; next++) {
-				PatternPlan pattern = witnessPattern(order[next]);
-				if (((pattern.producedMask() | pattern.readOnlyMask()) & bound) == 0) {
-					continue;
-				}
-				boolean commutes = true;
-				for (int crossed = depth; crossed < next; crossed++) {
-					if (!pattern.canCommuteWith(order[crossed])
-							|| !witnessPattern(order[crossed]).canCommuteWith(order[next])) {
-						commutes = false;
-						break;
-					}
-				}
-				if (!commutes) {
+				if (((order[next].producedMask() | memoReadMask(order[next])) & bound) == 0L) {
 					continue;
 				}
 				if (next > depth) {
+					if (!commutesAcross(order, depth, next)) {
+						continue;
+					}
 					SlotPlan selected = order[next];
 					System.arraycopy(order, depth, order, depth + 1, next - depth);
 					order[depth] = selected;
@@ -588,7 +579,31 @@ final class MultiJoinPlan implements SlotPlan {
 			}
 			bound |= order[depth].producedMask();
 		}
-		if (!moved || !preservesFilterPlacement(order, entryMask, derivedPlan(entryMask).filterDepth)) {
+		return moved ? order : null;
+	}
+
+	private static boolean commutesAcross(SlotPlan[] order, int from, int moving) {
+		PatternPlan pattern = witnessPattern(order[moving]);
+		if (pattern == null) {
+			return false;
+		}
+		for (int crossed = from; crossed < moving; crossed++) {
+			PatternPlan other = witnessPattern(order[crossed]);
+			if (!pattern.canCommuteWith(order[crossed]) || other != null && !other.canCommuteWith(order[moving])) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Compares the compiler's finite driver with a connected order reached from this witness's own entry bindings. Both
+	 * offers execute the same stored children. A correlated leg can lead even when the finite domain occurs several
+	 * hops away. Only two complete chains are priced, and an unknown price retains the original order.
+	 */
+	MultiJoinPlan priceFiniteWitness(RowState row, long entryMask) {
+		SlotPlan[] order = connectedOrder(entryMask);
+		if (order == null || !preservesFilterPlacement(order, entryMask, derivedPlan(entryMask).filterDepth)) {
 			return this;
 		}
 		var incumbent = LmdbNativeWork.chain(children, children.length, row, entryMask);

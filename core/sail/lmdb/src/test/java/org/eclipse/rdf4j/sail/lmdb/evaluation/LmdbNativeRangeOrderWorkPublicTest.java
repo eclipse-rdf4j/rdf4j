@@ -112,7 +112,10 @@ class LmdbNativeRangeOrderWorkPublicTest {
 								Compare.CompareOp.GT)),
 						false);
 				assertTrue(compiled instanceof MultiJoinPlan, "SETUP: actual range compilation admits four patterns");
-				MultiJoinPlan incumbent = (MultiJoinPlan) compiled;
+				// The compiler may choose a cheaper order. This compares two orders that start with the range.
+				MultiJoinPlan incumbent = LmdbNativeNeutralRangeOrderTest.rangeFirst((MultiJoinPlan) compiled, source,
+						vf.createIRI("urn:range-order:value"), vf.createIRI("urn:range-order:hasEncounter"),
+						vf.createIRI("urn:range-order:hasObservation"), vf.createIRI("urn:range-order:type"));
 				compiler.layout.freeze(compiler.slotNames);
 				RowState row = new RowState(source, compiler.layout, EmptyBindingSet.getInstance());
 				assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, compiler.layout));

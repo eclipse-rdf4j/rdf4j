@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -47,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -215,7 +217,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 					duplicateInsensitive);
 			if (rightRange != null) {
 				SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-				return left == null ? null : SlotPlan.join(rightRange, left);
+				return left == null ? null : joinFilteredProducer(rightRange, left);
 			}
 			return null;
 		}
@@ -238,6 +240,51 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return left == null || right == null ? null : SlotPlan.union(left, right);
 		}
 		return null;
+	}
+
+	/**
+	 * Joins the right operand of an inner join, whose pattern has absorbed a filter, with the left operand. The
+	 * filtered pattern leads, because it is usually the selective one. The left operand was ordered to run first,
+	 * though: its first patterns can share no variable with the filtered one, and then run once for each of its rows.
+	 * In that case the work model chooses between this order, the order in which the later patterns that do share a
+	 * variable come before them, and the order of the operands.
+	 */
+	final SlotPlan joinFilteredProducer(SlotPlan producer, SlotPlan left) {
+		SlotPlan promoted = SlotPlan.join(producer, left);
+		if (!(promoted instanceof MultiJoinPlan join)) {
+			return promoted;
+		}
+		SlotPlan[] order = join.connectedOrder(0L);
+		if (order == null) {
+			return promoted;
+		}
+		RowState row = pricingRow();
+		// The connected order stays on equal and on unknown prices.
+		var best = new MultiJoinPlan(order, join.filters);
+		double bestWork = expectedWork(best, row);
+		for (SlotPlan candidate : new SlotPlan[] { SlotPlan.join(left, producer), promoted }) {
+			if (candidate instanceof MultiJoinPlan other) {
+				double work = expectedWork(other, row);
+				if (work < bestWork) {
+					best = other;
+					bestWork = work;
+				}
+			}
+		}
+		return best;
+	}
+
+	private static double expectedWork(MultiJoinPlan join, RowState row) {
+		return LmdbNativeWork.expectedOrderedJoinWork(join.derivedPlan(0L), row, 0L);
+	}
+
+	/** An unbound row over the slots known so far. The compiler's own layout has to stay open for further slots. */
+	private RowState pricingRow() {
+		var known = new NativeSlotLayout(Map.copyOf(slots), null);
+		known.freeze(slotNames);
+		var row = new RowState(source, known, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		return row;
 	}
 
 	private OrderedRangeFilter extractOrderedRangeFilter(ValueExpr condition) {

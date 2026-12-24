@@ -115,7 +115,9 @@ class LmdbNativeAggregateRangeOrderFirstRedTest {
 						+ ",\"compiledClass\":" + quote(compiled == null ? "null" : compiled.getClass().getName())
 						+ ",\"directReadiness\":" + quote(store.getDirectAdjacencyReadinessDescription()) + "}");
 				assertTrue(compiled instanceof MultiJoinPlan, "SETUP: real range compilation must produce a flat bag");
-				MultiJoinPlan plan = (MultiJoinPlan) compiled;
+				// This is about lowering a bag that starts with the range; the compiler may choose a cheaper order.
+				MultiJoinPlan plan = LmdbNativeNeutralRangeOrderTest.rangeFirst((MultiJoinPlan) compiled, source, value,
+						encounter, observation, type);
 				compiler.layout.freeze(compiler.slotNames);
 				RowState row = new RowState(source, compiler.layout, EmptyBindingSet.getInstance());
 				assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, compiler.layout));

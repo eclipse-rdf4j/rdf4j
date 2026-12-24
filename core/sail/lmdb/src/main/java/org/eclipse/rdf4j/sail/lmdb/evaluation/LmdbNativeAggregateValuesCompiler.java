@@ -969,12 +969,11 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 						duplicateInsensitive, exactFilterRewrite, exactProbeCount);
 				if (rightConstrained != null) {
 					SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-					// The exact domain is the selective producer. Put it first so its reverse adjacency becomes a
-					// genuine sideways-information source instead of probing it once for every row produced by the
+					// The exact domain is usually the selective producer. In front its reverse adjacency becomes a
+					// genuine sideways-information source instead of being probed once for every row produced by the
 					// unconstrained prefix. Inner joins are commutative under bag semantics too; the exact constant
-					// domain
-					// is deduplicated before this method, so this reordering preserves every statement multiplicity.
-					return left == null ? null : SlotPlan.join(rightConstrained, left);
+					// domain is deduplicated before this method, so reordering preserves every statement multiplicity.
+					return left == null ? null : joinFilteredProducer(rightConstrained, left);
 				}
 				return null;
 
