@@ -72,6 +72,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long repeated;
 	private long recordReuses;
 	private long sharedIriRows;
+	private final ValueStore.LexicalScanWork scanWork = new ValueStore.LexicalScanWork();
 	private long seeks;
 	private long advances;
 	private long firstWork;
@@ -998,6 +999,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				inline += acc.inlineReads();
 				repeated += acc.repeats();
 				recordReuses += acc.recordReuses();
+				acc.addScanWorkTo(scanWork);
 				seeks += acc.seeks();
 				advances += acc.advances();
 				workerCpu += cpuTime() - cpu;
@@ -1442,6 +1444,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
 				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
 				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
+				+ "seekStarts={} seekRewinds={} seekWarmup={} seekBackoff={} seekMisses={} advanceHits={} "
+				+ "failedAdvances={} namespaceReads={} overlayHits={} "
 				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} sharedLiteralPages={} literalRows={}",
 				launched, pages, processed + sharedLiteralPages, eligible, installed, domains, keys, dictionary, inline,
 				repeated, seeks,
@@ -1455,7 +1459,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				account.searchHeapRefusals() - initialSearchHeapRefusals,
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
-				layout.slackBytes, layout.nativeBytes, layout.nativeReserved, layout.saturatedBuckets,
+				layout.slackBytes, layout.nativeBytes, layout.nativeReserved,
+				scanWork.starts, scanWork.rewinds, scanWork.warmup, scanWork.backoff, scanWork.misses, scanWork.hits,
+				scanWork.failedAdvances, scanWork.namespaceReads, scanWork.overlayHits, layout.saturatedBuckets,
 				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, sharedLiteralPages, literalRows);
 	}
 

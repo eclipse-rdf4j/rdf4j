@@ -774,6 +774,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return reader.lexicalRecordReuses();
 	}
 
+	void addScanWorkTo(ValueStore.LexicalScanWork total) {
+		total.add(reader.lexicalWork);
+	}
+
 	long seeks() {
 		return reader.seeks();
 	}

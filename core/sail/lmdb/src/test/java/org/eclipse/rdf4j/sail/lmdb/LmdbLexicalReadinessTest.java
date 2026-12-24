@@ -108,6 +108,10 @@ class LmdbLexicalReadinessTest {
 		checkProgress(directory, false);
 	}
 
+	private static long metric(String summary, String name) {
+		return Long.parseLong(summary.split(" " + name + "=")[1].split(" ")[0]);
+	}
+
 	private void checkProgress(File directory, boolean enabled) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		Level previous = logger.getLevel();
@@ -142,6 +146,23 @@ class LmdbLexicalReadinessTest {
 			} else {
 				assertThat(progress).isEmpty();
 			}
+			String summary = messages.stream()
+					.filter(line -> line.startsWith("Adjacency lexical: ") && line.endsWith(" literalRows=3000"))
+					.findFirst()
+					.orElseThrow();
+			assertThat(summary).contains(" seekStarts=", " seekRewinds=", " seekWarmup=", " seekBackoff=",
+					" seekMisses=", " advanceHits=", " failedAdvances=", " namespaceReads=", " overlayHits=");
+			long starts = metric(summary, "seekStarts");
+			long hits = metric(summary, "advanceHits");
+			long misses = metric(summary, "seekMisses");
+			long wasted = metric(summary, "failedAdvances");
+			assertThat(metric(summary, "seeks")).isEqualTo(starts + metric(summary, "seekRewinds")
+					+ metric(summary, "seekWarmup") + metric(summary, "seekBackoff") + misses);
+			assertThat(metric(summary, "dictionaryReads")).isEqualTo(metric(summary, "seeks") + hits
+					+ metric(summary, "recordReuses") + metric(summary, "overlayHits"));
+			assertThat(wasted).isBetween(misses, 16 * misses);
+			assertThat(metric(summary, "advances") - wasted).isBetween(hits, 16 * hits);
+			assertThat(metric(summary, "namespaceReads")).isPositive();
 			assertThat(messages)
 					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
 							&& line.contains(" trigramIndexes=0 missingBlocks=0 anchorBytes=0 ")

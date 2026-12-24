@@ -3137,6 +3137,53 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void distinguishesSparseMissFromBackoffAndLeaseRenewal(@TempDir File dir) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueOverlayEnabled(false).setNoReadahead(true);
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			long[] ids = new long[1100];
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("scan-work-" + i));
+			}
+			store.commit();
+			Arrays.sort(ids);
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				// Start, two warmup requests, then jump over more records than a bounded walk can cover.
+				for (int i = 0; i < 3; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				for (int i = 100; i <= 135; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				assertTrue(worker.accept(ids[0], 1));
+				var work = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(work);
+				assertEquals(1, work.starts);
+				assertEquals(1, work.rewinds);
+				assertEquals(4, work.warmup);
+				assertEquals(32, work.backoff);
+				assertEquals(1, work.misses);
+				assertEquals(16, work.failedAdvances);
+				assertEquals(1, work.hits);
+				assertEquals(39, worker.seeks());
+				assertEquals(40, worker.dictionaryReads());
+				for (int i = 1; i <= 985; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				var renewed = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(renewed);
+				assertEquals(1025, worker.dictionaryReads());
+				assertEquals(2, renewed.starts);
+				assertEquals(worker.dictionaryReads(), worker.seeks() + renewed.hits);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void reusesCursorAndContinuationAcrossPages(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {
@@ -3362,6 +3409,10 @@ class LmdbLexicalAccumulatorTest {
 				assertArrayEquals(new long[] { low, high, prefix(shared), prefix(shared), 4097L << 32 | 4097, 40970 },
 						actual);
 				assertEquals(0, worker.seeks());
+				var work = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(work);
+				assertEquals(2, work.overlayHits);
+				assertEquals(0, work.hits);
 			}
 		} finally {
 			store.close();

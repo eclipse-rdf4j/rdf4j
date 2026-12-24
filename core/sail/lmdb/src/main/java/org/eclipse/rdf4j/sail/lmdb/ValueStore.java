@@ -6972,6 +6972,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		});
 	}
 
+	// Worker-local for a lexical build. Fold into the publisher once per reader, including all sparse lanes.
+	static final class LexicalScanWork {
+		long starts;
+		long rewinds;
+		long warmup;
+		long backoff;
+		long misses;
+		long hits;
+		long failedAdvances;
+		long namespaceReads;
+		long overlayHits;
+
+		void add(LexicalScanWork other) {
+			starts += other.starts;
+			rewinds += other.rewinds;
+			warmup += other.warmup;
+			backoff += other.backoff;
+			misses += other.misses;
+			hits += other.hits;
+			failedAdvances += other.failedAdvances;
+			namespaceReads += other.namespaceReads;
+			overlayHits += other.overlayHits;
+		}
+	}
+
 	/**
 	 * Merge a stream of increasing requests with the ID section of a single read cursor. ID keys are ordered unsigned
 	 * varints. Their numeric distance says nothing about the number of intervening records. Bound the walk and back off
@@ -6991,22 +7016,45 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			increasing = 0;
 		}
 
-		boolean find(ValueStore store, long cursor, ByteBuffer buffer, MDBVal key, MDBVal data, long id)
+		boolean find(ValueStore store, long cursor, ByteBuffer buffer, MDBVal key, MDBVal data, long id,
+				LexicalScanWork work)
 				throws IOException {
 			long from = previous;
 			// An error, including a failed key encoding, must not leave a reusable position.
 			previous = -1L;
 			if (from >= 0 && id > from) {
 				if (increasing >= 2) {
+					long before = advances;
 					if (advance(cursor, key, data, id)) {
+						if (work != null) {
+							work.hits++;
+						}
 						previous = id;
 						return true;
 					}
+					if (work != null) {
+						work.misses++;
+						work.failedAdvances += advances - before;
+					}
 					increasing = -RETRY_AFTER;
 				} else {
+					if (work != null) {
+						if (increasing < 0) {
+							work.backoff++;
+						} else {
+							work.warmup++;
+						}
+					}
 					increasing++;
 				}
 			} else {
+				if (work != null) {
+					if (from < 0) {
+						work.starts++;
+					} else {
+						work.rewinds++;
+					}
+				}
 				increasing = 0;
 			}
 			seeks++;
@@ -7192,7 +7240,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			/** Borrow the record only inside the snapshot transaction, without allocating a buffer per miss. */
 			private int record(long id) {
 				try {
-					if (!scan.find(store, cursor, buffer, key, value, id)) {
+					if (!scan.find(store, cursor, buffer, key, value, id, null)) {
 						return -1;
 					}
 				} catch (IOException e) {
@@ -13029,6 +13077,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Eager workers only read explicit page IDs. Leave the thread's ordinary lookups untouched.
 		private WorkerDictionaryReader(LexicalBuildSnapshot build) {
 			this.build = build;
+			lexicalWork = new LexicalScanWork();
 			context = null;
 			previous = null;
 			revision = null;
@@ -13037,6 +13086,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
 			this.build = null;
+			lexicalWork = null;
 			this.context = context;
 			this.previous = context.workerDictionaryReader;
 			this.revision = revision;
@@ -13090,6 +13140,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private boolean window;
 		private boolean windowHasNativeRecord;
 		private long lexicalRecordReuses;
+		final LexicalScanWork lexicalWork;
 
 		long lexicalRecordReuses() {
 			return lexicalRecordReuses;
@@ -13162,6 +13213,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					visitor.reader = accumulator;
 					try {
 						if (lexicalOverlay.visitRecord(id, visitor)) {
+							lexicalWork.overlayHits++;
 							return visitor.result;
 						}
 					} catch (UncheckedIOException failure) {
@@ -13191,6 +13243,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// cursor at the local-name record, including when that record came from the overlay.
 		boolean readLexicalNamespace(long id, LmdbLexicalAccumulator accumulator) throws IOException {
 			assert ownership.isHeldByCurrentThread() && build != null;
+			lexicalWork.namespaceReads++;
 			try (MemoryStack stack = stackPush()) {
 				MDBVal namespaceKey = MDBVal.calloc(stack);
 				MDBVal namespaceValue = MDBVal.calloc(stack);
@@ -13308,7 +13361,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
-			if (!scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id)) {
+			if (!scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id, lexicalWork)) {
 				throw new MissingRetainedValueException(id);
 			}
 			long address = LmdbUtil.mdbValDataAddress(data);
