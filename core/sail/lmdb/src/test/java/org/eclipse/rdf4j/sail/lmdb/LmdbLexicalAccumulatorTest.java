@@ -335,6 +335,56 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void collidingScriptAnchorsCannotProveAbsenceAfterRefusal() {
+		// An ASCII window and a Han pair share one 18-bit fingerprint. A complete
+		// list is a superset for both. Losing either input invalidates both negatives.
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var pinned = new LmdbLexicalAnchors(account);
+				var folded = new LmdbLexicalAnchors(account)) {
+			first.add(9, "hello".toCharArray(), 5);
+			first.add(265, "嘑俄".toCharArray(), 2);
+			first.add(521, "quiet".toCharArray(), 5);
+			first.add(777, "hello quiet".toCharArray(), 11);
+			first.sealWorker();
+			pinned.merge(first);
+			char[] filler = "abcde".toCharArray();
+			for (int i = 1; i <= 600000; i++) {
+				second.add(((long) (i + 3) << 8) + 9, filler, filler.length);
+			}
+			assertEquals(1, second.incompleteBuckets());
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				second.add((1L << 42) + 9, "嘑俄".toCharArray(), 2);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(2, second.incompleteBuckets());
+			second.sealWorker();
+			first.absorbWorker(second);
+			folded.merge(first);
+			for (String needle : List.of("hello", "嘑俄")) {
+				long[] ids = new long[4];
+				var old = pinned.candidates(needle, null);
+				assertNotNull(old);
+				assertEquals(3, old.applyAsInt(ids));
+				assertArrayEquals(new long[] { 9, 265, 777, 0 }, ids);
+				assertEquals(0, old.applyAsInt(ids));
+				assertNull(first.candidates(needle, null));
+				assertNull(folded.candidates(needle, null));
+			}
+			for (var view : List.of(first, folded)) {
+				long[] ids = new long[4];
+				assertEquals(2, view.candidates("hello quiet", null).applyAsInt(ids));
+				assertArrayEquals(new long[] { 521, 777, 0, 0 }, ids);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void completeWorkerPostingsSurviveCombinedFrequencySaturation() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
 		try (var first = new LmdbLexicalAnchors(account);
