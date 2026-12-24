@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -117,6 +118,11 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 				return;
 			}
 			if (preserveLanguageSpelling && QueryEvaluationUtility.containsLanguageTaggedLiteral(assignment)) {
+				return;
+			}
+			if (!Collections.disjoint(facts.overwrittenInputNames(), assignment.getBindingNames())) {
+				// The argument assigns the variable itself, as BIND does: it would overwrite the anchor's value instead
+				// of joining with it.
 				return;
 			}
 
