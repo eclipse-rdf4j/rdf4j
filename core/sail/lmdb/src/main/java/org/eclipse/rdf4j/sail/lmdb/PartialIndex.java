@@ -47,7 +47,7 @@ import org.lwjgl.util.lmdb.MDBVal;
 
 /**
  * Auxiliary distinct SP, OP or CS pairs, stored in two-field chunks keyed by their last pair (ordered varints) with
- * delta-encoded values. Complete statements live exclusively in full indexes. Explicit and inferred support are
+ * bit-packed values. Complete statements live exclusively in full indexes. Explicit and inferred support are
  * independent. Legacy empty-value pair records are valid singleton chunks.
  */
 final class PartialIndex {

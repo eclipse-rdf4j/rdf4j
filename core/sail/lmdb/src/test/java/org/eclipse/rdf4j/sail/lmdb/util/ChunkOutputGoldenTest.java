@@ -22,8 +22,8 @@ import org.eclipse.rdf4j.sail.lmdb.Chunks;
 import org.junit.jupiter.api.Test;
 
 /**
- * {@link ChunkOutput} must produce exactly the bytes of {@link ReferenceChunkOutput}, the frozen copy of the encoder
- * that defines the on-disk chunk format.
+ * {@link ChunkOutput} must produce exactly the bytes of {@link ReferenceChunkOutput}, the plain encoder that defines
+ * the on-disk chunk format.
  */
 class ChunkOutputGoldenTest {
 

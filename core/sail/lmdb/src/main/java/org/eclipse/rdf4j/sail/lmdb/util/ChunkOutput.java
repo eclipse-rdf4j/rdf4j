@@ -24,9 +24,19 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
  * <p>
  * The last (greatest) tuple is written in full to the key buffer, so the LMDB key of a chunk is its maximum and a
  * ceiling lookup on a target tuple finds the only chunk that can hold the first tuple at or above it. The other tuples
- * share the prefix before the split point and are written, in ascending order, to the value buffer as delta-encoded
- * suffix elements after a header describing the encoding used for each element. Each column's delta chain starts at the
- * key tuple, so the first delta is usually negative.
+ * share the prefix before the split point; their suffix elements are written to the value buffer column by column, in
+ * ascending tuple order.
+ * </p>
+ * <p>
+ * A column stores every element with the same number of bits, as its offset from the column's minimum. An element's
+ * position therefore follows from its index alone, so {@link ChunkInput} can read any tuple directly and binary-search
+ * a chunk without decoding the tuples before it. Low zero bits that all offsets of a column share are not stored.
+ * </p>
+ * <p>
+ * The value section starts with a header: the number of tuples in it as a varint, then per column its bit width (one
+ * byte), a byte combining the shift with {@link #FLAG_MINIMUM_BELOW_KEY}, and the distance between the column's minimum
+ * and the key tuple's element as a varint. The packed columns follow, each padded to a whole byte. The section is
+ * padded to at least {@link #MIN_VALUE_LENGTH} bytes.
  * </p>
  */
 public final class ChunkOutput {
@@ -40,18 +50,18 @@ public final class ChunkOutput {
 
 	private static final int MAX_ELEMENTS = 4;
 	private static final int MAX_VARINT_LENGTH = 9;
-	private static final long SINGLE_BYTE_VARINT_MAX = 240;
-	// widest delta the accumulator packing loop handles: at most 7 pending bits plus the delta fit in 63 bits
+	// widest offset the accumulator packing loop handles: at most 7 pending bits plus the offset fit in 63 bits
 	private static final int MAX_ACCUMULATOR_BIT_WIDTH = 56;
 
-	// Mode flags for the per-element header byte
-	private static final int MODE_VARINT = 0; // varint-encoded deltas, signs present
-	private static final int MODE_PACKED = 1; // bit-packed deltas, signs present
-	private static final int MODE_CONSTANT = 2; // all deltas are zero, no signs, no data
+	/** Lets the decoder load 8 bytes at once from any chunk that has a value section. */
+	static final int MIN_VALUE_LENGTH = Long.BYTES;
+	/** Header flag: the column's minimum is smaller than the key tuple's element, not greater or equal. */
+	static final int FLAG_MINIMUM_BELOW_KEY = 0x40;
+	/** Header bits holding the number of low zero bits left out of every offset of a column. */
+	static final int SHIFT_MASK = 0x3F;
 
 	final long[] keyTuple = new long[4]; // the last tuple added, written as the key
 	final long[] valueTuples; // suffix columns of every tuple added: valueTuples[element * capacity + tupleIndex]
-	final long[] deltaScratch;
 	int tupleLength;
 	int valueElements;
 	int splitPoint;
@@ -59,12 +69,9 @@ public final class ChunkOutput {
 	int size;
 
 	// Reusable state for write(), so encoding a chunk does not allocate.
-	private final int[] lengths = new int[MAX_ELEMENTS];
-	private final int[] modes = new int[MAX_ELEMENTS];
+	private final int[] shifts = new int[MAX_ELEMENTS];
 	private final int[] bitWidths = new int[MAX_ELEMENTS];
-	private final boolean[] allPositive = new boolean[MAX_ELEMENTS];
-	private final int signWordsPerElement;
-	private final long[] signWords; // signWords[element * signWordsPerElement + (tupleIndex >>> 6)]
+	private final long[] minimums = new long[MAX_ELEMENTS];
 	private final byte[] scratch; // encoding target for both the key and the value section
 
 	/**
@@ -80,14 +87,10 @@ public final class ChunkOutput {
 		this.splitPoint = splitPoint;
 		this.valueElements = tupleLength - splitPoint;
 		this.valueTuples = new long[capacity * 4];
-		this.deltaScratch = new long[capacity * 4];
-		this.signWordsPerElement = (capacity + 63) >>> 6;
-		this.signWords = new long[MAX_ELEMENTS * signWordsPerElement];
-		// Per column: data (at most one varint per tuple) plus sign bytes; header: length varint and flag byte per
-		// column and the tuple count varint. This also covers the key tuple.
-		int perColumn = capacity * MAX_VARINT_LENGTH + ((capacity + 7) >>> 3);
-		int header = MAX_ELEMENTS * (MAX_VARINT_LENGTH + 1) + MAX_VARINT_LENGTH;
-		this.scratch = new byte[MAX_ELEMENTS * perColumn + header + EMIT_SLACK];
+		// The header holds the tuple count and, per column, two bytes and a varint; every offset takes at most 63 bits.
+		// This also covers the key tuple.
+		int header = MAX_VARINT_LENGTH + MAX_ELEMENTS * (2 + MAX_VARINT_LENGTH);
+		this.scratch = new byte[header + MAX_ELEMENTS * capacity * Long.BYTES + EMIT_SLACK];
 	}
 
 	/**
@@ -143,7 +146,7 @@ public final class ChunkOutput {
 	 * </p>
 	 *
 	 * @param keyBuffer   buffer that receives the last tuple
-	 * @param valueBuffer buffer that receives the header and the delta-encoded suffix tuples
+	 * @param valueBuffer buffer that receives the header and the packed suffix columns
 	 */
 	public void write(ByteBuffer keyBuffer, ByteBuffer valueBuffer) {
 		final byte[] buf = scratch;
@@ -159,187 +162,91 @@ public final class ChunkOutput {
 
 		// every tuple but the last, which is the key
 		final int valueCount = size - 1;
-		final int signBytes = (valueCount + 7) >>> 3;
-		final int signWordCount = (valueCount + 63) >>> 6;
-
-		final int[] lengths = this.lengths;
-		final int[] modes = this.modes;
+		final int[] shifts = this.shifts;
 		final int[] bitWidths = this.bitWidths;
-		final boolean[] allPositive = this.allPositive;
-		final long[] signWords = this.signWords;
+		final long[] minimums = this.minimums;
 
-		// Analysis pass: compute deltas once per element, cache in deltaScratch, collect sign bits in signWords
-		// and decide the cheapest encoding mode.
-		for (int element = 0; element < valueElements; element++) {
-			long prevValue = keyTuple[splitPoint + element];
-			long maxAbsDelta = 0;
-			long negativeMask = 0; // OR of the sign bits of all deltas
-			int base = element * capacity;
-			int signBase = element * signWordsPerElement;
-			for (int w = 0; w < signWordCount; w++) {
-				signWords[signBase + w] = 0;
-			}
-			for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-				long value = valueTuples[base + tupleIndex];
-				long delta = value - prevValue;
-				long sign = delta >>> 63;
-				// branch-free absolute value: signs of one column are often random, where a branch mispredicts
-				long signMask = delta >> 63;
-				long absDelta = (delta ^ signMask) - signMask;
-				deltaScratch[base + tupleIndex] = absDelta;
-				// the shift distance of a long shift is taken modulo 64
-				signWords[signBase + (tupleIndex >>> 6)] |= sign << tupleIndex;
-				negativeMask |= sign;
-				if (absDelta > maxAbsDelta) {
-					maxAbsDelta = absDelta;
-				}
-				prevValue = value;
-			}
-
-			boolean isAllPositive = negativeMask == 0;
-			allPositive[element] = isAllPositive;
-			int usedSignBytes = isAllPositive ? 0 : signBytes;
-
-			if (maxAbsDelta == 0) {
-				modes[element] = MODE_CONSTANT;
-				bitWidths[element] = 0;
-				lengths[element] = 0;
-				continue;
-			}
-
-			int bitWidth = bitWidth(maxAbsDelta);
-			int packedLength = (bitWidth * valueCount + 7) >>> 3;
-			int packedTotal = usedSignBytes + packedLength;
-
-			// Every varint takes at least one byte, so valueCount is a lower bound for the varint length. It is exact
-			// when all deltas fit in a single varint byte; otherwise the exact length is only needed if packing does
-			// not already beat that lower bound.
-			int varintLength = valueCount;
-			if (maxAbsDelta > SINGLE_BYTE_VARINT_MAX && packedLength >= valueCount) {
-				varintLength = 0;
-				for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-					varintLength += varintLength(deltaScratch[base + tupleIndex]);
-				}
-			}
-			int varintTotal = usedSignBytes + varintLength;
-
-			if (packedTotal < varintTotal) {
-				modes[element] = MODE_PACKED;
-				bitWidths[element] = bitWidth;
-				lengths[element] = packedTotal;
-			} else {
-				modes[element] = MODE_VARINT;
-				bitWidths[element] = 0;
-				lengths[element] = varintTotal;
-			}
-		}
-
-		// Header: the value tuple count, then the section length and flag byte of each column. It comes first, so
-		// a reader learns the layout from the first bytes it touches.
+		// Header: it comes first, so a reader learns the layout from the first bytes it touches.
 		pos = writeVarint(buf, 0, valueCount);
 		for (int element = 0; element < valueElements; element++) {
-			pos = writeVarint(buf, pos, lengths[element]);
-			int mode = modes[element];
-			int flagByte;
-			if (mode == MODE_CONSTANT) {
-				flagByte = 0x00;
-			} else {
-				int signFlag = allPositive[element] ? 0x00 : 0x40;
-				if (mode == MODE_PACKED) {
-					flagByte = 0x80 | signFlag | bitWidths[element];
-				} else {
-					flagByte = signFlag; // MODE_VARINT, no packed-bit flag
-				}
+			int base = element * capacity;
+			long minimum = Long.MAX_VALUE;
+			for (int i = 0; i < valueCount; i++) {
+				minimum = Math.min(minimum, valueTuples[base + i]);
 			}
-			buf[pos++] = (byte) flagByte;
+			long usedBits = 0; // OR of all offsets: its lowest and highest set bits give the shift and the width
+			for (int i = 0; i < valueCount; i++) {
+				usedBits |= valueTuples[base + i] - minimum;
+			}
+			int shift = usedBits == 0 ? 0 : Long.numberOfTrailingZeros(usedBits);
+			int bitWidth = Long.SIZE - Long.numberOfLeadingZeros(usedBits >>> shift);
+			shifts[element] = shift;
+			bitWidths[element] = bitWidth;
+			minimums[element] = minimum;
+
+			long keyDistance = minimum - keyTuple[splitPoint + element];
+			buf[pos++] = (byte) bitWidth;
+			buf[pos++] = (byte) (keyDistance < 0 ? shift | FLAG_MINIMUM_BELOW_KEY : shift);
+			pos = writeVarint(buf, pos, Math.abs(keyDistance));
 		}
 
-		// Emit pass: column data followed by the column's sign bytes (if any).
 		for (int element = 0; element < valueElements; element++) {
-			int mode = modes[element];
-			if (mode == MODE_CONSTANT) {
-				continue;
+			int bitWidth = bitWidths[element];
+			if (bitWidth != 0) {
+				pos = packColumn(buf, pos, element * capacity, valueCount, minimums[element], shifts[element],
+						bitWidth);
 			}
-
-			int base = element * capacity;
-
-			if (mode == MODE_VARINT) {
-				for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-					pos = writeVarint(buf, pos, deltaScratch[base + tupleIndex]);
-				}
-			} else {
-				int bitWidth = bitWidths[element];
-				if (bitWidth < 8) {
-					// LSB-first packing of narrow deltas: at most one byte completes per value, in a regular pattern
-					long acc = 0;
-					int accBits = 0;
-					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-						acc |= deltaScratch[base + tupleIndex] << accBits;
-						accBits += bitWidth;
-						if (accBits >= 8) {
-							buf[pos++] = (byte) acc;
-							acc >>>= 8;
-							accBits -= 8;
-						}
-					}
-					if (accBits > 0) {
-						buf[pos++] = (byte) acc;
-					}
-				} else if (bitWidth <= MAX_ACCUMULATOR_BIT_WIDTH) {
-					// LSB-first packing through a 64-bit accumulator; fewer than 8 bits stay pending after each value.
-					// The number of bytes completed per value varies, so the accumulator is stored as one little-endian
-					// long and only its complete bytes are kept; the bytes past them are overwritten later.
-					long acc = 0;
-					int accBits = 0;
-					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-						acc |= deltaScratch[base + tupleIndex] << accBits;
-						accBits += bitWidth;
-						LONG_LITTLE_ENDIAN.set(buf, pos, acc);
-						int completeBytes = accBits >>> 3;
-						pos += completeBytes;
-						acc >>>= completeBytes << 3;
-						accBits &= 7;
-					}
-					if (accBits > 0) {
-						buf[pos++] = (byte) acc;
-					}
-				} else {
-					int packedByte = 0;
-					int packedBits = 0;
-					for (int tupleIndex = 0; tupleIndex < valueCount; tupleIndex++) {
-						int remainingBits = bitWidth;
-						long remainingValue = deltaScratch[base + tupleIndex];
-						while (remainingBits > 0) {
-							int availableBits = 8 - packedBits;
-							int bitsToWrite = Math.min(remainingBits, availableBits);
-							int mask = (1 << bitsToWrite) - 1;
-							packedByte |= ((int) remainingValue & mask) << packedBits;
-							remainingValue >>>= bitsToWrite;
-							remainingBits -= bitsToWrite;
-							packedBits += bitsToWrite;
-							if (packedBits == 8) {
-								buf[pos++] = (byte) packedByte;
-								packedByte = 0;
-								packedBits = 0;
-							}
-						}
-					}
-					if (packedBits > 0) {
-						buf[pos++] = (byte) packedByte;
-					}
-				}
-			}
-
-			if (!allPositive[element]) {
-				// sign bit of tuple t is bit (t & 7) of sign byte (t >>> 3)
-				int signBase = element * signWordsPerElement;
-				for (int b = 0; b < signBytes; b++) {
-					buf[pos++] = (byte) (signWords[signBase + (b >>> 3)] >>> ((b & 7) << 3));
-				}
-			}
+		}
+		while (pos < MIN_VALUE_LENGTH) {
+			buf[pos++] = 0;
 		}
 
 		valueBuffer.put(buf, 0, pos);
+	}
+
+	/**
+	 * Packs {@code (value - minimum) >>> shift} of {@code count} column values, starting at {@code valueTuples[base]},
+	 * least significant bit first.
+	 *
+	 * @return the position after the column's last byte
+	 */
+	private int packColumn(byte[] buf, int pos, int base, int count, long minimum, int shift, int bitWidth) {
+		final long[] values = valueTuples;
+		// Fewer than 8 bits stay pending in the accumulator after each value.
+		long acc = 0;
+		int accBits = 0;
+		if (bitWidth <= MAX_ACCUMULATOR_BIT_WIDTH) {
+			// The number of bytes completed per value varies, so the accumulator is stored as one little-endian long
+			// and only its complete bytes are kept; the bytes past them are overwritten later.
+			for (int i = 0; i < count; i++) {
+				acc |= ((values[base + i] - minimum) >>> shift) << accBits;
+				accBits += bitWidth;
+				LONG_LITTLE_ENDIAN.set(buf, pos, acc);
+				int completeBytes = accBits >>> 3;
+				pos += completeBytes;
+				acc >>>= completeBytes << 3;
+				accBits &= 7;
+			}
+		} else {
+			// An offset and the pending bits can exceed 64 bits: add its low 32 bits first, then the rest.
+			for (int i = 0; i < count; i++) {
+				long offset = (values[base + i] - minimum) >>> shift;
+				acc |= (offset & 0xFFFFFFFFL) << accBits;
+				LONG_LITTLE_ENDIAN.set(buf, pos, acc);
+				pos += Integer.BYTES;
+				acc = acc >>> Integer.SIZE | (offset >>> Integer.SIZE) << accBits;
+				accBits += bitWidth - Integer.SIZE;
+				LONG_LITTLE_ENDIAN.set(buf, pos, acc);
+				int completeBytes = accBits >>> 3;
+				pos += completeBytes;
+				acc >>>= completeBytes << 3;
+				accBits &= 7;
+			}
+		}
+		if (accBits > 0) {
+			buf[pos++] = (byte) acc;
+		}
+		return pos;
 	}
 
 	/**
@@ -373,23 +280,6 @@ public final class ChunkOutput {
 			}
 			return pos;
 		}
-	}
-
-	/**
-	 * Returns {@link Varint#calcLengthUnsigned(long)} for {@code 0 <= value}, without branches: deltas of one column
-	 * often straddle the length boundaries, where the comparisons of {@code calcLengthUnsigned} mispredict.
-	 */
-	private static int varintLength(long value) {
-		// each (bound - value) >>> 63 is 1 if value > bound; above 67823 the length is 2 plus the value's byte count
-		return (int) (1 + ((240 - value) >>> 63) + ((2287 - value) >>> 63)
-				+ ((67823 - value) >>> 63) * (6 - (Long.numberOfLeadingZeros(value) >>> 3)));
-	}
-
-	private static int bitWidth(long value) {
-		if (value == 0) {
-			return 0;
-		}
-		return 64 - Long.numberOfLeadingZeros(value);
 	}
 
 	/**
