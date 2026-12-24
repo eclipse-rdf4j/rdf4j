@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.DistinctBindingFeedback;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
@@ -65,6 +66,15 @@ public interface RuntimeFeedbackTarget extends InvocationAggregateView {
 
 	/** Releases leased cells without admitting an observation. */
 	void release();
+
+	/**
+	 * Ends this recorder because the operator did not run as planned: a later publication has no effect. A target that
+	 * still accepts a publication after its release has to override this. The counts stay readable.
+	 */
+	@InternalUseOnly
+	default void withhold() {
+		release();
+	}
 
 	final class NoOpRuntimeFeedbackTarget implements RuntimeFeedbackTarget {
 		private NoOpRuntimeFeedbackTarget() {

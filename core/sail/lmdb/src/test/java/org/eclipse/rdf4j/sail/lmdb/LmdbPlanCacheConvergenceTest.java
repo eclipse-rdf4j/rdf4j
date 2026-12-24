@@ -22,10 +22,19 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -36,11 +45,12 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Convergence of the plan cache on a repeated query: one commit, then 8 executions of one query. Per execution it
- * records whether the plan was served and how, the publication attempt's decline, the replan reason, the revision
+ * Convergence of the plan cache on a repeated query: one commit, then 8 or more executions of one query. Per execution
+ * it records whether the plan was served and how, the publication attempt's decline, the replan reason, the revision
  * components that moved (during the planning and during the execution), whether the plan shape changed, the planning
  * time and the plan cache's replay counters. Under the exact-repeat default a repeated query on unchanged data must
  * settle on a served plan once the learning gate has been passed. Plans that read no learned filter evidence (a plain
@@ -48,8 +58,8 @@ import org.junit.jupiter.params.provider.ValueSource;
  * with each of its first three identical complete executions (the gate of
  * FrontierLearningModel.minimumExactObservations is three: those are new evidence, so a replan at executions 2 to 4 is
  * legitimate); from the fourth execution on identical repeats are absorbed and the plan built at execution 4 is
- * replayed identical at execution 5: hits begin at execution 5, or at 6 after one restart of the run (see
- * assertSettles). The failure message of this test is the table.
+ * replayed identical at execution 5. What an execution teaches does not depend on the filter placement that measured
+ * times chose in it. The failure message of this test is the table.
  */
 @Timeout(60)
 class LmdbPlanCacheConvergenceTest {
@@ -80,7 +90,7 @@ class LmdbPlanCacheConvergenceTest {
 		}
 		List<Row> rows;
 		try {
-			rows = run(directory, sparql);
+			rows = run(directory, sparql, 8, null);
 		} finally {
 			System.clearProperty("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit");
 		}
@@ -92,30 +102,114 @@ class LmdbPlanCacheConvergenceTest {
 	}
 
 	/**
-	 * A query without a learned filter surface is served from the second execution on, and stays served. A filter query
-	 * teaches its surface with each of its first {@code gate} identical complete executions (FrontierLearningModel's
-	 * minimumExactObservations, three), so a replan at executions 2 to gate + 1 is legitimate, and what must hold for
-	 * it is the invariant, not a fixed execution number:
-	 * <ul>
-	 * <li>no unexplained replan: every execution from the second on that is not a hit has a replay that changed since
-	 * the previous execution;</li>
-	 * <li>the evidence settles in bounded time: the surface changes at most gate + 1 times (the gate's identical
-	 * observations plus at most one restart of the run), so the first hit is at execution gate + 2 or gate + 3.</li>
-	 * </ul>
-	 * The "+ 1" is measured: the generic engine's adaptive filter placement (AdaptiveFilterPlacementController, cohorts
-	 * chosen by measured time, AdaptiveFilterEvaluationStep lines 1074, 1099, 1113 and 1152) can make the first, cold
-	 * execution's filter see 128 rows (11 passed) instead of 169 (25 passed) in about 4% of runs with pauses between
-	 * executions; the filter statistics' noteExactRun then rightly restarts the run once, and the hits begin at
-	 * execution gate + 3 instead of gate + 2.
-	 * <p>
-	 * "Once served, always served" is NOT pinned for a FILTER: in about 1% of paused runs (two of 210 measured) the
-	 * plan keeps being replanned after the first hit, each replan with a changed learned-surface read, because the
-	 * recorded filter counts depend on the adaptively chosen placement and so differ from one execution to the next and
-	 * are never absorbed as a repeat. The generic engine is the default (LmdbStoreConfig.nativeEvaluationEnabled is
-	 * false unless set), and only the native path has a switch for adaptive placement
-	 * (rdf4j.lmdb.adaptiveFilterPlacement.enabled). The execution at which hits began and the number of replans after
-	 * the first hit are printed, so a drift or a thrashing run is visible in the log; bgp, optional and aggregate read
-	 * no filter observation and must stay served.
+	 * The filter's placement alternates between executions: measured times prefer the moved filter in every odd
+	 * execution and the original one in every even execution, as they can on a loaded machine. The data and the plan
+	 * are the same, so the evidence has to settle as if nothing had moved. The evaluation strategy works in chosen
+	 * input cohorts to decide the comparison of times; it tests the filter once per input row at either placement.
+	 */
+	@ParameterizedTest(name = "{1}")
+	@CsvSource(delimiter = '|', value = {
+			// The filter is on the outer side of the join and teaches its surface.
+			"filter | ?s a t:T . ?s t:name ?n FILTER(CONTAINS(?n, \"7\"))",
+			// The filter is on the inner side, where LMDB teaches no surface (LmdbReinvocablePositions), so nothing is
+			// left that could change and the query is served from its second execution on, like one without a filter.
+			"inner | ?s a t:T . ?s t:name ?n . ?s t:partOf ?p FILTER(CONTAINS(?n, \"7\"))" })
+	void aFilterWhosePlacementAlternatesSettlesLikeAnyOther(String kind, String pattern, @TempDir Path directory)
+			throws Exception {
+		SteeredStrategies steered = new SteeredStrategies();
+		List<Row> rows = run(directory, PREFIX + "SELECT * WHERE { " + pattern + " }", 12, steered);
+		StringBuilder table = new StringBuilder(kind).append(", placements ").append(steered.placements).append('\n');
+		for (Row row : rows) {
+			table.append(row).append('\n');
+		}
+		assertTrue(steered.placements.subList(0, FrontierLearningModel.minimumExactObservations())
+				.containsAll(List.of("moved", "original")),
+				"the first observations must come from both placements: " + table);
+		assertSettles(kind, rows, table);
+	}
+
+	/** The generic LMDB strategy, slow in chosen input cohorts of an adaptive filter; reads which placement won. */
+	private static final class SteeredStrategies extends LmdbDefaultEvaluationStrategyFactory {
+		private static final long WORK_NANOS = 1_000_000L;
+		private static final int TRIAL_START = 64;
+		private static final int TRIAL_END = 96;
+		private static final int DECISION = 160;
+
+		private final List<String> placements = new ArrayList<>();
+		private boolean trialIsFaster;
+		private boolean evaluating;
+		private int calls;
+
+		SteeredStrategies() {
+			super(null);
+		}
+
+		void beforeEvaluation(int execution, TupleExpr plan) {
+			trialIsFaster = execution % 2 == 1;
+			calls = 0;
+			evaluating = true;
+			plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				protected void meetNode(QueryModelNode node) {
+					node.setRuntimeTelemetryEnabled(true);
+					super.meetNode(node);
+				}
+			});
+		}
+
+		void afterEvaluation(TupleExpr plan) {
+			evaluating = false;
+			long[] decisions = new long[2];
+			plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				protected void meetNode(QueryModelNode node) {
+					decisions[0] += Math.max(0L, node.getLongMetricActual("adaptiveFilterCommitsActual"));
+					decisions[1] += Math.max(0L, node.getLongMetricActual("adaptiveFilterRejectedTrialsActual"));
+					super.meetNode(node);
+				}
+			});
+			placements.add(decisions[0] > 0 ? "moved" : decisions[1] > 0 ? "original" : "undecided");
+		}
+
+		private void work() {
+			if (!evaluating) {
+				return;
+			}
+			int cohort = calls++;
+			boolean inTrial = cohort >= TRIAL_START && cohort < TRIAL_END;
+			if (cohort < DECISION && inTrial != trialIsFaster) {
+				long started = System.nanoTime();
+				while (System.nanoTime() - started < WORK_NANOS) {
+					Thread.onSpinWait();
+				}
+			}
+		}
+
+		@Override
+		protected DefaultEvaluationStrategy createStrategy(Dataset dataset, TripleSource source,
+				EvaluationStatistics statistics) {
+			return new LmdbEvaluationStrategy(source, dataset, null, 0L, statistics, isTrackResultSize()) {
+				@Override
+				protected boolean usesStandardPreparation() {
+					return true;
+				}
+
+				@Override
+				public boolean isTrue(QueryValueEvaluationStep condition, BindingSet bindings) {
+					work();
+					return super.isTrue(condition, bindings);
+				}
+			};
+		}
+	}
+
+	/**
+	 * A query without a learned filter surface is served from the second execution on. A filter query teaches its
+	 * surface with each of its first {@code gate} identical complete executions (FrontierLearningModel's
+	 * minimumExactObservations, three), so it is replanned at executions 2 to gate + 1, each time with a replay that
+	 * changed, and served from execution gate + 2 on. Either stays served. The adaptive placement of the filter
+	 * (AdaptiveFilterPlacementController) follows measured times and may differ between the executions; the outcomes it
+	 * teaches do not, so there is no allowance for a restart.
 	 */
 	private static void assertSettles(String kind, List<Row> rows, StringBuilder table) {
 		boolean filter = kind.startsWith("filter");
@@ -138,13 +232,11 @@ class LmdbPlanCacheConvergenceTest {
 				+ replansAfterFirstHit);
 		String message = kind + " hits began at execution " + firstHit + ", replans after the first hit "
 				+ replansAfterFirstHit + "\n" + table;
+		assertEquals(filter ? gate + 2 : 2, firstHit, message);
+		assertEquals(0, replansAfterFirstHit, "once served, always served: " + message);
 		if (!filter) {
-			assertEquals(2, firstHit, message);
-			assertEquals(0, replansAfterFirstHit, "once served, always served: " + message);
 			return;
 		}
-		assertTrue(firstHit == gate + 2 || firstHit == gate + 3,
-				"the first hit is at execution " + (gate + 2) + " or " + (gate + 3) + ": " + message);
 		for (int index = 1; index < rows.size(); index++) {
 			Row row = rows.get(index);
 			if (!"true".equals(row.hit())) {
@@ -154,7 +246,8 @@ class LmdbPlanCacheConvergenceTest {
 		}
 	}
 
-	private static List<Row> run(Path directory, String sparql) throws Exception {
+	private static List<Row> run(Path directory, String sparql, int executions, SteeredStrategies steered)
+			throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)
 				.setNativeEvaluationEnabled(false)
 				.setOptimizerSamplingEnabled(false)
@@ -194,15 +287,17 @@ class LmdbPlanCacheConvergenceTest {
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 30L, TimeUnit.SECONDS);
 			awaitRefreshes(store);
 			String previousShape = null;
-			for (int execution = 1; execution <= 8; execution++) {
+			for (int execution = 1; execution <= executions; execution++) {
 				SailDataset dataset = store.getBackingStore()
 						.getExplicitSailSource()
 						.dataset(IsolationLevels.SNAPSHOT_READ);
 				try {
 					var source = new SailDatasetTripleTermSource(values, dataset);
 					var statistics = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
-					var strategy = assertInstanceOf(LmdbEvaluationStrategy.class, store
-							.getConnectionEvaluationStrategyFactory()
+					EvaluationStrategyFactory strategies = steered == null
+							? store.getConnectionEvaluationStrategyFactory()
+							: steered;
+					var strategy = assertInstanceOf(LmdbEvaluationStrategy.class, strategies
 							.createEvaluationStrategy(null, source, statistics, store.getQueryExecutionPolicy()));
 					strategy.setTrackResultSize(true);
 					TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, sparql, null)
@@ -214,9 +309,15 @@ class LmdbPlanCacheConvergenceTest {
 					long micros = (System.nanoTime() - start) / 1000L;
 					var afterPlanning = new LmdbPipelinePlanCache.Revision(runtime.capturePlanningRevisions(), 0L,
 							true);
+					if (steered != null) {
+						steered.beforeEvaluation(execution, optimized);
+					}
 					QueryEvaluationStep step = strategy.precompile(optimized);
 					try (var result = step.evaluate(EmptyBindingSet.getInstance())) {
 						QueryResults.asList(result);
+					}
+					if (steered != null) {
+						steered.afterEvaluation(optimized);
 					}
 					var afterExecution = new LmdbPipelinePlanCache.Revision(runtime.capturePlanningRevisions(), 0L,
 							true);

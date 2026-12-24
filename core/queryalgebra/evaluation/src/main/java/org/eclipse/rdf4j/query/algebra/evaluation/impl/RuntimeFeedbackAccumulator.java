@@ -249,6 +249,12 @@ public final class RuntimeFeedbackAccumulator implements RuntimeFeedbackTarget {
 	}
 
 	@Override
+	public void withhold() {
+		published = true;
+		release();
+	}
+
+	@Override
 	public void release() {
 		if (!released) {
 			released = true;

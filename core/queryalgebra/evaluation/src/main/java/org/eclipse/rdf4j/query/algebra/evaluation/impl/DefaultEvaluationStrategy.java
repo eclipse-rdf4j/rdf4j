@@ -251,6 +251,11 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
  */
 public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedServiceResolverClient {
 	private static final String ROOT_CLOSE_TELEMETRY_REGISTRAR_METADATA = "org.eclipse.rdf4j.query.algebra.evaluation.impl.rootCloseTelemetryRegistrar";
+	/**
+	 * Set to 1 on an operator whose counts are no observation of the planned operator. For a store that learns from the
+	 * counts in the executed tree; it is copied with the node, like they are.
+	 */
+	private static final String FEEDBACK_WITHHELD_ACTUAL = "optimizer.feedbackPoisonedActual";
 	private static final String DEFERRED_JOIN_COUNTERS_METADATA = "org.eclipse.rdf4j.query.algebra.evaluation.impl.deferredJoinCounters";
 	private static final int DEFERRED_JOIN_LEFT_ROWS = 1;
 	private static final int DEFERRED_JOIN_RIGHT_ROWS = 2;
@@ -976,9 +981,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			return null;
 		}
 		active.lateSubtrees = true;
+		FilterRegion region = active.region;
 		AtomicBoolean claimed = new AtomicBoolean();
 		return preparation -> claimed.compareAndSet(false, true)
-				? active.extend(() -> withRuntimeFeedbackCompilation(active, preparation))
+				? active.extend(region, () -> withRuntimeFeedbackCompilation(active, preparation))
 				: null;
 	}
 
@@ -1249,12 +1255,31 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	private QueryEvaluationStep precompileGenericPlanned(TupleExpr expr, QueryEvaluationContext context) {
 		RuntimeFeedbackCompilation compilation = runtimeFeedbackCompilation.get();
-		QueryEvaluationStep prepared = AdaptiveFilterEvaluationStep.prepare(expr, this, context, evaluationStatistics,
-				() -> precompileStandard(expr, context, compilation));
+		QueryEvaluationStep prepared = AdaptiveFilterEvaluationStep.startsRegion(expr, context)
+				? prepareFilterRegion(expr, context, compilation)
+				: null;
 		if (prepared == null) {
 			prepared = precompileStandard(expr, context, compilation);
 		}
 		return attachOriginalPath(expr, prepared, context);
+	}
+
+	/**
+	 * Prepares the operators inside a region of movable filters. The region's own output is instrumented by the caller,
+	 * outside the region: it is the same at every placement.
+	 */
+	private QueryEvaluationStep prepareFilterRegion(TupleExpr expr, QueryEvaluationContext context,
+			RuntimeFeedbackCompilation compilation) {
+		FilterRegion enclosing = compilation.region;
+		FilterRegion region = new FilterRegion(expr, enclosing);
+		compilation.region = region;
+		try {
+			return AdaptiveFilterEvaluationStep.prepare(expr, this, context, evaluationStatistics,
+					() -> precompileStandard(expr, context, compilation), region::cohortMoved);
+		} finally {
+			compilation.region = enclosing;
+			compilation.add(region);
+		}
 	}
 
 	private QueryEvaluationStep attachOriginalPath(TupleExpr expr, QueryEvaluationStep prepared,
@@ -3963,6 +3988,61 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		}
 	}
 
+	/**
+	 * The operators compiled inside one region of movable filters. Once any input cohort of the region ran with a
+	 * filter away from its planned site, they did not run the planned plan: their operands saw another population. What
+	 * they counted is then no observation of the planned operators, whichever placement the measured times preferred in
+	 * the end. The number of cohorts alone decides whether one moved, so the same data teach the same in every
+	 * execution.
+	 */
+	private static final class FilterRegion {
+		private final TupleExpr root;
+		private final FilterRegion enclosing;
+		private final List<RuntimeFeedbackTarget> targets = new ArrayList<>();
+		private final List<NodeTelemetryAccumulator> telemetry = new ArrayList<>();
+		private volatile boolean moved;
+
+		private FilterRegion(TupleExpr root, FilterRegion enclosing) {
+			this.root = root;
+			this.enclosing = enclosing;
+		}
+
+		private void cohortMoved() {
+			moved = true;
+		}
+
+		private boolean ranAsPlanned() {
+			for (FilterRegion region = this; region != null; region = region.enclosing) {
+				if (region.moved) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/**
+		 * Withholds the feedback of the operators inside; their telemetry still tells what they did.
+		 *
+		 * @param reportsNodes whether the executed tree carries counts, which a store may learn from
+		 */
+		private void withholdFeedback(boolean reportsNodes) {
+			// A withheld target publishes nothing, and its owner sees that the plan was not observed as a whole.
+			targets.forEach(RuntimeFeedbackTarget::withhold);
+			telemetry.forEach(NodeTelemetryAccumulator::withholdOperatorOutcome);
+			if (moved && reportsNodes) {
+				root.visitChildren(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					protected void meetNode(QueryModelNode node) {
+						if (node instanceof TupleExpr) {
+							node.setLongMetricActual(FEEDBACK_WITHHELD_ACTUAL, 1L);
+						}
+						super.meetNode(node);
+					}
+				});
+			}
+		}
+	}
+
 	private static final class RuntimeFeedbackCompilation {
 		private final EvaluationStatistics statistics;
 		private final boolean resolveTargets;
@@ -3978,6 +4058,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		/** An evaluation may still add operators, so the root must publish even if nothing is recorded yet. */
 		private boolean lateSubtrees;
 		private TupleExpr root;
+		/** The region of movable filters whose operators are being compiled, or null. */
+		private FilterRegion region;
+		/** The compiled regions that have operators to report. */
+		private List<FilterRegion> regions = List.of();
 		/** The compiled plan checks for cancellation itself, so the root hands it a request. */
 		private volatile boolean deliversCancellation;
 		private final AtomicBoolean evaluated = new AtomicBoolean();
@@ -4019,6 +4103,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				throw new IllegalStateException("runtime feedback compilation is already frozen");
 			}
 			mutableTargets.add(target);
+			if (region != null) {
+				region.targets.add(target);
+			}
+		}
+
+		private synchronized void add(FilterRegion compiled) {
+			if (regions.isEmpty()) {
+				regions = new ArrayList<>();
+			}
+			regions.add(compiled);
 		}
 
 		private void add(NodeTelemetryAccumulator accumulator) {
@@ -4026,6 +4120,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				throw new IllegalStateException("runtime telemetry compilation is already frozen");
 			}
 			mutableTelemetry.add(accumulator);
+			if (region != null) {
+				region.telemetry.add(accumulator);
+			}
 		}
 
 		private void addPublisher(Runnable publisher) {
@@ -4078,8 +4175,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		/**
 		 * Adds operators that the running evaluation prepares, ahead of the enclosing ones as in one compilation: the
 		 * root is published last. Null if the compilation has not ended or is already published.
+		 *
+		 * @param announcedIn the region of movable filters the operators belong to, or null
 		 */
-		private synchronized QueryEvaluationStep extend(Supplier<QueryEvaluationStep> preparation) {
+		private synchronized QueryEvaluationStep extend(FilterRegion announcedIn,
+				Supplier<QueryEvaluationStep> preparation) {
 			if (published || targets == null) {
 				return null;
 			}
@@ -4089,9 +4189,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			targets = null;
 			telemetry = null;
 			publishers = null;
+			region = announcedIn;
 			try {
 				return preparation.get();
 			} finally {
+				region = null;
 				mutableTargets.addAll(Arrays.asList(enclosingTargets));
 				mutableTelemetry.addAll(Arrays.asList(enclosingTelemetry));
 				mutablePublishers.addAll(Arrays.asList(enclosingPublishers));
@@ -4108,6 +4210,13 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				published = true;
 				complete = rootCompleted && !reevaluated;
 				freeze();
+			}
+			// By index: most queries have no region, and an iterator would be an allocation for each of them.
+			for (int index = 0; index < regions.size(); index++) {
+				FilterRegion compiled = regions.get(index);
+				if (!compiled.ranAsPlanned()) {
+					compiled.withholdFeedback(telemetry.length > 0);
+				}
 			}
 			for (Runnable publisher : publishers) {
 				publisher.run();

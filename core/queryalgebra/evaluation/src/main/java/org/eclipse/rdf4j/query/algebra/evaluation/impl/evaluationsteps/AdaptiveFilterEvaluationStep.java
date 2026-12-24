@@ -119,14 +119,16 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 	private final FilterPlan[] filters;
 	private final ReadOnlyContext expectedInput;
 	private final QueryEvaluationStep fallback;
+	private final Runnable movedCohort;
 
 	private AdaptiveFilterEvaluationStep(TupleExpr root, Node body, FilterPlan[] filters,
-			ReadOnlyContext expectedInput, QueryEvaluationStep fallback) {
+			ReadOnlyContext expectedInput, QueryEvaluationStep fallback, Runnable movedCohort) {
 		this.root = root;
 		this.body = body;
 		this.filters = filters;
 		this.expectedInput = expectedInput;
 		this.fallback = fallback;
+		this.movedCohort = movedCohort;
 	}
 
 	/** Indexes the final algebra once. Queries without filters retain their ordinary runtime steps. */
@@ -327,9 +329,15 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		return RestrictionPlanProvider.find(fallback);
 	}
 
-	/** Null means that standard physical preparation must retain ownership of this operator. */
+	/**
+	 * Null means that standard physical preparation must retain ownership of this operator.
+	 *
+	 * @param movedCohort run by every evaluation of the region when its first input cohort begins with a filter away
+	 *                    from its original site; from then on the operators inside the region have not run as planned
+	 */
 	public static QueryEvaluationStep prepare(TupleExpr expression, DefaultEvaluationStrategy strategy,
-			QueryEvaluationContext context, EvaluationStatistics statistics, Supplier<QueryEvaluationStep> fallback) {
+			QueryEvaluationContext context, EvaluationStatistics statistics, Supplier<QueryEvaluationStep> fallback,
+			Runnable movedCohort) {
 		PlanningContext planning = (PlanningContext) context;
 		if (planning.analysis == null || planning.preparingStandard.contains(expression)) {
 			return null;
@@ -417,7 +425,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		Node body = compiler.compile(expression);
 		planning.compiledRegion = true;
 		return new AdaptiveFilterEvaluationStep(expression, body,
-				compiler.filters, planning.analysis.contextAt(expression), standard);
+				compiler.filters, planning.analysis.contextAt(expression), standard, movedCohort);
 	}
 
 	private static QueryEvaluationStep preparedPrefix(TupleExpr expression, PlanningContext planning,
@@ -481,7 +489,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		AdaptiveFilterPlacementController controller = new AdaptiveFilterPlacementController(candidates, filters.length,
 				execution.budget);
 		try {
-			RegionIteration region = new RegionIteration(controller, candidates, execution, root);
+			RegionIteration region = new RegionIteration(controller, candidates, execution, root, movedCohort);
 			region.open(body, bindings);
 			return region;
 		} catch (RuntimeException | Error failure) {
@@ -1055,6 +1063,8 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		/** Cohort inputs that were opened and have not reported their end. */
 		private int undrainedInputs;
 		private boolean bodyExhausted;
+		/** Null once it has been run. */
+		private Runnable movedCohort;
 
 		@Override
 		protected boolean forwardCancellation() {
@@ -1071,7 +1081,8 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private long sourceRows;
 
 		RegionIteration(AdaptiveFilterPlacementController controller, CandidateCatalog candidates, Execution query,
-				TupleExpr root) {
+				TupleExpr root, Runnable movedCohort) {
+			this.movedCohort = movedCohort;
 			this.controller = controller;
 			this.candidates = candidates;
 			this.query = query;
@@ -1098,6 +1109,10 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 		void beginCohort() {
 			controller.beginCohort();
+			if (movedCohort != null && controller.movedCohort()) {
+				movedCohort.run();
+				movedCohort = null;
+			}
 			if (trackOriginalOutputs && !controller.atOriginalPlacement()) {
 				for (int id = 0; id < candidates.filters.length; id++) {
 					Filter filter = candidates.filters[id].filter;

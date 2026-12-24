@@ -125,6 +125,26 @@ class LmdbPlanningRevisionVersionTest {
 						"a publication into released cells changes nothing a planner reads"));
 	}
 
+	/** Unlike released cells, a withheld target refuses the publication itself: not even the clock moves. */
+	@Test
+	void withheldTargetTeachesNothing(@TempDir Path directory) throws Exception {
+		LmdbOperatorFeedbackStats stats = stats(directory, new AtomicLong());
+		RuntimeFeedbackContract contract = contract(logical("withheld"), APPLICABILITY, ROWS_ONLY, LOGICAL);
+		RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(contract);
+		complete(target, contract, 7L, 7.0d);
+		target.withhold();
+
+		Snapshot before = Snapshot.of(stats);
+		stats.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
+
+		assertAll(
+				() -> assertEquals(before.clock(), stats.observationClock(), "the publication is refused"),
+				() -> assertNull(stats.logicalPosterior(logical("withheld"), APPLICABILITY,
+						FrontierCostDimension.OUTPUT_ROWS), "nothing is learned from it"),
+				() -> assertEquals(before.revision(), stats.planningRevision(), "no planner reads anything new"),
+				() -> assertEquals(1L, target.opens(), "the counts stay readable"));
+	}
+
 	@Test
 	void boundOpenOfAnUnconditionedKeyLeavesThePlanningRevision(@TempDir Path directory) throws Exception {
 		LmdbOperatorFeedbackStats stats = stats(directory, new AtomicLong());

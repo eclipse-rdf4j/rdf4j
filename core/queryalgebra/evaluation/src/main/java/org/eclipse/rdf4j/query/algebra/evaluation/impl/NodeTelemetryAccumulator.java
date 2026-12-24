@@ -62,6 +62,7 @@ final class NodeTelemetryAccumulator {
 	private long expressionErrors;
 	private long shortCircuits;
 	private boolean published;
+	private boolean operatorOutcomeWithheld;
 
 	NodeTelemetryAccumulator(QueryModelNode node, LongSupplier nanoClock, EvaluationStatistics evaluationStatistics,
 			boolean timingEnabled, boolean publishOperatorOutcome) {
@@ -170,6 +171,11 @@ final class NodeTelemetryAccumulator {
 		shortCircuits++;
 	}
 
+	/** Keeps what the operator did in its telemetry, but does not report it as an outcome of the planned operator. */
+	void withholdOperatorOutcome() {
+		operatorOutcomeWithheld = true;
+	}
+
 	void publish() {
 		if (published) {
 			return;
@@ -203,7 +209,7 @@ final class NodeTelemetryAccumulator {
 			EvaluationStatistics.publishRuntimeFeedbackTelemetry(node, runtimeFeedbackTarget);
 		}
 		// A prepared alternative that never ran has no outcome; the one that ran reports the operator.
-		if (publishOperatorOutcome && opens > 0L && evaluationStatistics != null) {
+		if (publishOperatorOutcome && !operatorOutcomeWithheld && opens > 0L && evaluationStatistics != null) {
 			evaluationStatistics.recordOperatorOutcome(node);
 		}
 		QueryRuntimeTelemetryRegistry.record(node);

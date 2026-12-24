@@ -140,6 +140,8 @@ final class LmdbOperatorFeedbackStats {
 	 * flat halving once it rewrites a quarter of the store.
 	 */
 	private static final double MUTATION_DECAY_SLOPE = 2.0d;
+	/** Written by DefaultEvaluationStrategy, which describes it. */
+	private static final String FEEDBACK_WITHHELD_ACTUAL = "optimizer.feedbackPoisonedActual";
 	private static final String LEO_RECORDED_OPERATOR_ACTUAL = "optimizer.leoOperatorFeedbackRecordedActual";
 	private static final String LEO_RECORDED_PLAN_ACTUAL = "optimizer.leoPlanFeedbackRecordedActual";
 	private static final String LEO_RECORDED_LIFECYCLE_ACTUAL = "optimizer.lifecycleFeedbackRecordedActual";
@@ -830,6 +832,11 @@ final class LmdbOperatorFeedbackStats {
 			super(new RuntimeFeedbackAccumulator(contract, destination));
 			this.destination = destination;
 		}
+
+		@Override
+		public void withhold() {
+			delegate.withhold();
+		}
 	}
 
 	private static final class BoundRuntimeFeedbackDestination
@@ -1288,7 +1295,7 @@ final class LmdbOperatorFeedbackStats {
 					? rootObservation
 					: EvaluationStatistics.invocationAggregateObservation(operator, true);
 			recordObservation(operator, true, observation);
-			if (operator instanceof Filter filter) {
+			if (operator instanceof Filter filter && !feedbackWithheld(filter)) {
 				SemiAntiOutcomeObservation semiAnti = EvaluationStatistics.semiAntiOutcomeObservation(filter, true);
 				if (semiAnti != null) {
 					recordSemiAntiOutcome(filter, semiAnti);
@@ -1721,6 +1728,10 @@ final class LmdbOperatorFeedbackStats {
 
 	private synchronized void recordObservation(TupleExpr node, boolean completedRoot,
 			InvocationAggregateObservation invocationObservation) {
+		if (feedbackWithheld(node)) {
+			trace("record-skip-withheld", node, null, "ran-with-a-moved-filter");
+			return;
+		}
 		LeoOperatorLearningPolicy policy = operatorLearningPolicy(node);
 		String poisonReason = invocationObservation == null ? feedbackPoisonReason(node)
 				: typedPoisonReason(invocationObservation);
@@ -1775,6 +1786,23 @@ final class LmdbOperatorFeedbackStats {
 		if (recorded) {
 			markFeedbackRecorded(node);
 		}
+	}
+
+	/**
+	 * Whether the evaluation says that the counts of this operator are no observation of the planned one: it ran inside
+	 * a region of movable filters in which a filter was away from its planned site.
+	 */
+	private static boolean feedbackWithheld(TupleExpr node) {
+		return node != null && node.getLongMetricActual(FEEDBACK_WITHHELD_ACTUAL) > 0L;
+	}
+
+	/**
+	 * Whether the operator is the root of such a region. Its output is the planned one at every placement of the
+	 * filter, but what it read from its operands is not.
+	 */
+	private static boolean operandFeedbackWithheld(TupleExpr node) {
+		return node instanceof BinaryTupleOperator binary
+				&& (feedbackWithheld(binary.getLeftArg()) || feedbackWithheld(binary.getRightArg()));
 	}
 
 	private static String typedPoisonReason(InvocationAggregateObservation observation) {
@@ -1912,6 +1940,11 @@ final class LmdbOperatorFeedbackStats {
 					"key=" + encodedKey
 							+ ", planned=" + node.getStringMetricPlanned(PLANNED_PHYSICAL_JOIN_IMPLEMENTATION)
 							+ ", runtime=" + binary.getAlgorithmName());
+			publishPrepared(() -> dirty = true);
+			return true;
+		}
+		if (operandFeedbackWithheld(node)) {
+			trace("record-frontier-skip-physical-moved-filter", node, null, "key=" + encodedKey);
 			publishPrepared(() -> dirty = true);
 			return true;
 		}
@@ -2435,6 +2468,11 @@ final class LmdbOperatorFeedbackStats {
 	}
 
 	private boolean recordDirectOperatorOutcome(TupleExpr node, InvocationAggregateObservation aggregate) {
+		if (operandFeedbackWithheld(node)) {
+			// These counts relate the output to the operands' rows, so the output alone teaches nothing here.
+			trace("record-skip-withheld", node, null, "operands-ran-with-a-moved-filter");
+			return false;
+		}
 		List<OperatorKey> keys = keysForRecord(node, null);
 		if (keys.isEmpty()) {
 			trace("record-skip-key", node, null, "");
@@ -2502,7 +2540,7 @@ final class LmdbOperatorFeedbackStats {
 	}
 
 	private synchronized void recordPlanShadow(TupleExpr root, InvocationAggregateObservation aggregate) {
-		if (root == null || isPlanFeedbackRecorded(root)) {
+		if (root == null || isPlanFeedbackRecorded(root) || operandFeedbackWithheld(root)) {
 			return;
 		}
 		OperatorObservation observation = observationFor(root, aggregate);
@@ -3633,7 +3671,7 @@ final class LmdbOperatorFeedbackStats {
 				|| longMetric(node, "cancelledActual") > 0.0d
 				|| longMetric(node, "abortedActual") > 0.0d
 				|| longMetric(node, "rollbackActual") > 0.0d
-				|| longMetric(node, "optimizer.feedbackPoisonedActual") > 0.0d) {
+				|| longMetric(node, FEEDBACK_WITHHELD_ACTUAL) > 0.0d) {
 			return "error-timeout-cancel-or-rollback";
 		}
 		// An abort anywhere above this operator truncates its ancestors' consumption of it, and the throw
