@@ -162,10 +162,6 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		anchors.recordLayout(layout);
 	}
 
-	int incompleteBuckets() {
-		return anchors.incompleteBuckets();
-	}
-
 	int missingBlocks() {
 		int count = 0;
 		for (boolean absent : missing) {

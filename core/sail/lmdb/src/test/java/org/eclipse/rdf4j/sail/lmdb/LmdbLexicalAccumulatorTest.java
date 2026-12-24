@@ -294,6 +294,12 @@ class LmdbLexicalAccumulatorTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	private static LmdbLexicalAnchors.Layout anchorLayout(LmdbLexicalAnchors anchors) {
+		var layout = new LmdbLexicalAnchors.Layout();
+		anchors.recordLayout(layout);
+		return layout;
+	}
+
 	@Test
 	void saturatedAndRefusedFingerprintsLeaveOtherAnchorsComplete() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
@@ -306,7 +312,8 @@ class LmdbLexicalAccumulatorTest {
 				worker.add(((long) i << 8) + 9, frequent, 5);
 			}
 			assertNull(worker.candidates("abcde", null));
-			assertEquals(1, worker.incompleteBuckets());
+			assertEquals(1, anchorLayout(worker).incompleteBuckets());
+			assertEquals(1, anchorLayout(worker).saturatedBuckets);
 			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 			worker.add(1L << 42, "snowy".toCharArray(), 5);
 			account.clearRefusalForTest();
@@ -320,7 +327,11 @@ class LmdbLexicalAccumulatorTest {
 			fold.merge(sibling);
 			assertNull(fold.candidates("abcde", null));
 			assertNull(fold.candidates("snowy", null));
-			assertEquals(2, fold.incompleteBuckets());
+			var distribution = anchorLayout(fold);
+			assertEquals(2, distribution.incompleteBuckets());
+			assertEquals(1, distribution.saturatedBuckets);
+			assertEquals(1, distribution.refusedBuckets);
+			assertEquals(0, distribution.bothCauses);
 			assertEquals(1, account.searchBudgetRefusals());
 			assertEquals(0, account.searchHeapRefusals());
 			assertNull(account.tryChargeSearch(Runtime.getRuntime().maxMemory()));
@@ -330,6 +341,42 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(2, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
 			assertArrayEquals(new long[] { 9, 521, 0 }, ids);
 			assertEquals(1, account.refusedCount());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedCoverageCountsBothCausesOncePerBucket() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var discarded = new LmdbLexicalAnchors(account)) {
+			char[] frequent = "abcde".toCharArray();
+			char[] filler = "quiet".toCharArray();
+			for (int i = 1; i <= 600000; i++) {
+				first.add(((long) i << 8) + 9, frequent, 5);
+				second.add(((long) i << 8) + 9, filler, 5);
+			}
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				second.add(1L << 42, frequent, 5);
+				discarded.add(9, frequent, 5);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			first.sealWorker();
+			second.sealWorker();
+			first.absorbWorker(second);
+			var layout = anchorLayout(first);
+			assertEquals(2, layout.saturatedBuckets);
+			assertEquals(1, layout.refusedBuckets);
+			assertEquals(1, layout.bothCauses);
+			assertEquals(2, layout.incompleteBuckets());
+			assertNull(first.candidates("abcde", null));
+			assertNull(first.candidates("quiet", null));
+			discarded.recordLayout(layout);
+			assertEquals(1 << 18, layout.discardedBuckets);
+			assertEquals((1 << 18) + 2, layout.incompleteBuckets());
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
@@ -353,7 +400,7 @@ class LmdbLexicalAccumulatorTest {
 			for (int i = 1; i <= 600000; i++) {
 				second.add(((long) (i + 3) << 8) + 9, filler, filler.length);
 			}
-			assertEquals(1, second.incompleteBuckets());
+			assertEquals(1, anchorLayout(second).incompleteBuckets());
 			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 			try {
 				second.add((1L << 42) + 9, "嘑俄".toCharArray(), 2);
@@ -361,7 +408,7 @@ class LmdbLexicalAccumulatorTest {
 				account.clearRefusalForTest();
 			}
 			assertEquals(1, account.searchBudgetRefusals());
-			assertEquals(2, second.incompleteBuckets());
+			assertEquals(2, anchorLayout(second).incompleteBuckets());
 			second.sealWorker();
 			first.absorbWorker(second);
 			folded.merge(first);
@@ -398,13 +445,13 @@ class LmdbLexicalAccumulatorTest {
 			}
 			first.sealWorker();
 			second.sealWorker();
-			assertEquals(0, first.incompleteBuckets());
-			assertEquals(0, second.incompleteBuckets());
+			assertEquals(0, anchorLayout(first).incompleteBuckets());
+			assertEquals(0, anchorLayout(second).incompleteBuckets());
 			copy.merge(first);
 			copy.merge(second);
 			first.absorbWorker(second);
 			for (var merged : List.of(first, copy)) {
-				assertEquals(0, merged.incompleteBuckets());
+				assertEquals(0, anchorLayout(merged).incompleteBuckets());
 				var matches = merged.candidates("abcde", null);
 				assertNotNull(matches);
 				long[] batch = new long[4096];
@@ -1148,7 +1195,7 @@ class LmdbLexicalAccumulatorTest {
 			worker.recordLayout(layout);
 			assertEquals(0, layout.nativeReserved);
 			assertEquals(1, account.searchBudgetRefusals());
-			assertEquals(0, worker.incompleteBuckets());
+			assertEquals(0, anchorLayout(worker).incompleteBuckets());
 			assertEquals(worker.bytes(), account.totalChargedBytes());
 			var matches = worker.candidates("abcde", null);
 			assertNotNull(matches);

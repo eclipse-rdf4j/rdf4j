@@ -1137,7 +1137,6 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long domains = 0;
 		long trigramIndexes = 0;
 		long missingBlocks = 0;
-		long incompleteBuckets = 0;
 		long anchorBytes = 0;
 		var layout = new LmdbLexicalAnchors.Layout();
 		for (Fragment f : fragments) {
@@ -1217,7 +1216,6 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (postings != null && postings.hasTrigrams()) {
 					trigramIndexes++;
 					missingBlocks += postings.missingBlocks();
-					incompleteBuckets += postings.incompleteBuckets();
 					anchorBytes += postings.anchorBytes();
 					if (logger.isInfoEnabled()) {
 						postings.recordAnchorLayout(layout);
@@ -1272,17 +1270,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
 				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
-				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} literalRows={}",
+				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
+				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
 				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
-				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes, incompleteBuckets,
+				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes,
+				layout.incompleteBuckets(),
 				account.searchHeapRefusals() - initialSearchHeapRefusals,
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
-				layout.slackBytes, layout.nativeBytes, layout.nativeReserved, literalRows);
+				layout.slackBytes, layout.nativeBytes, layout.nativeReserved, layout.saturatedBuckets,
+				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, literalRows);
 	}
 
 	private static long millis(long nanos) {

@@ -65,10 +65,6 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
-	int incompleteBuckets() {
-		return trigrams == null ? 0 : trigrams.incompleteBuckets();
-	}
-
 	int missingBlocks() {
 		return trigrams == null ? 0 : trigrams.missingBlocks();
 	}

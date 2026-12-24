@@ -148,6 +148,7 @@ class LmdbLexicalReadinessTest {
 							&& line.contains(" incompleteBuckets=0 searchHeapRefusals=0 searchBudgetRefusals=0 ")
 							&& line.contains(" anchorGroups=0 anchorEvents=0 anchorPackedSegments=0 ")
 							&& line.contains(" anchorPackedBytes=0 anchorArrayBytes=0 anchorSlackBytes=0 ")
+							&& line.contains(" saturatedBuckets=0 refusedBuckets=0 bothCauses=0 discardedBuckets=0 ")
 							&& line.endsWith(" literalRows=3000"));
 		} finally {
 			logger.detachAppender(events);

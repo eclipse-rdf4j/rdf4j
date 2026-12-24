@@ -151,6 +151,15 @@ The remaining runtime options below are JVM system properties read once when `Lm
 
 The names/defaults are resolved in [`LmdbDirectAdjacencyOptions.resolve()`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyOptions.java). CSF shard allocation and retained ownership are described in [CSF allocation and ownership](storage-csf-format.md#shards-allocation-classes-and-retained-page-ownership). Query and experiment toggles under `LmdbDirectAdjacencyStore` are documented with their query consumers, rather than treated as storage contracts here. Exact property mapping to public Sail config is in [`LmdbStoreConfig`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/config/LmdbStoreConfig.java); adjacency tuning system properties are not themselves serialized into `store.properties`.
 
+### Reading lexical posting coverage
+
+The `Adjacency lexical` completion line reports page installation separately from search coverage. A fully installed page can contain values whose search fingerprints have incomplete posting lists. The engine skips those fingerprints when choosing search candidates. It can use another complete fingerprint or evaluate the original filter directly. Surviving candidates still require verification.
+
+- `saturatedBuckets` counts buckets where a worker reached 262,144 tracked posting events and stopped recording entries. Tracking starts when a builder grows large enough to allocate counters. Repeated values and colliding features can contribute. Combining complete worker lists preserves coverage even when their total exceeds the cutoff.
+- `refusedBuckets` counts buckets where a worker could not reserve space to grow the list. `bothCauses` counts buckets affected by both causes across workers.
+- `discardedBuckets` counts all 262,144 buckets for each entirely discarded anchor index. Individual reasons are unavailable after discard.
+- `incompleteBuckets` sums saturated, refused and discarded buckets across indexes, subtracting the overlap once. The separate `anchorCoverage` fraction describes feature sampling.
+
 ## Developer checklist and contract sources
 
 When changing this subsystem, preserve the invariants that one publication is snapshot-coherent, a missing revision becomes a gap, row absence requires a coverage proof, and every native allocation has one memory-charge owner with an explicit final-release path. For new optional projections, state whether inconsistency invalidates only that projection or the whole base; do not let a projection-level mismatch leak into unrelated rows. For new codecs, validate counts, ordinals, references and lengths before native access, and keep format-version scope explicit.

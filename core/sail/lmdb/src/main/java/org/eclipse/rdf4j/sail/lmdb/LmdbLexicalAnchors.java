@@ -56,7 +56,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// an admission counter since promotion, never a cardinality or a truth guarantee.
 	private static final int BUCKETS = 1 << (Integer.SIZE - SHIFT);
 	private static final long TRACKING_BYTES = 256L + BUCKETS * Integer.BYTES;
-	private static final int INCOMPLETE = 1 << 18;
+	// Complete counters occupy the low 18 bits. Higher bits retain the reasons a worker skipped a posting.
+	private static final int SATURATED = 1 << 18;
+	private static final int REFUSED = 1 << 19;
 	private Charge tracking;
 	private int[] frequencies;
 
@@ -75,19 +77,24 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	// Count unavailable buckets in the published union once, even if several workers
 	// lost the same fingerprint. Unsampled prefixes are reported by coverage separately.
-	int incompleteBuckets() {
+	private void recordCoverage(Layout layout) {
 		if (missing) {
-			return BUCKETS;
-		}
-		int count = 0;
-		if (frequencies != null) {
+			layout.discardedBuckets += BUCKETS;
+		} else if (frequencies != null) {
 			for (int frequency : frequencies) {
-				if (frequency == INCOMPLETE) {
-					count++;
+				if (frequency >= SATURATED) {
+					if ((frequency & SATURATED) != 0) {
+						layout.saturatedBuckets++;
+					}
+					if ((frequency & REFUSED) != 0) {
+						layout.refusedBuckets++;
+					}
+					if (frequency == (SATURATED | REFUSED)) {
+						layout.bothCauses++;
+					}
 				}
 			}
 		}
-		return count;
 	}
 
 	// Published layout only. Each posting event occupies one position, even if another
@@ -101,9 +108,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		long nativeReserved;
 		long arrayBytes;
 		long slackBytes;
+		long saturatedBuckets;
+		long refusedBuckets;
+		long bothCauses;
+		long discardedBuckets;
+
+		long incompleteBuckets() {
+			return saturatedBuckets + refusedBuckets - bothCauses + discardedBuckets;
+		}
 	}
 
 	void recordLayout(Layout layout) {
+		recordCoverage(layout);
 		for (var run = runs; run != null; run = run.next) {
 			for (var block = run.first; block != null; block = block.next) {
 				checkBuild();
@@ -377,7 +393,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				previous = -1;
 				int bucket = key >>> SHIFT;
-				if (frequencies != null && (frequencies[bucket] == INCOMPLETE || ++frequencies[bucket] == INCOMPLETE)) {
+				if (frequencies != null && (frequencies[bucket] >= SATURATED || ++frequencies[bucket] == SATURATED)) {
 					continue;
 				}
 				if (segment == null) {
@@ -396,7 +412,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (segment == null) {
 						allocationRefused = true;
 						if (frequencies != null) {
-							frequencies[bucket] = INCOMPLETE;
+							frequencies[bucket] = REFUSED;
 							continue;
 						}
 						discard();
@@ -555,9 +571,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			// Merging keeps every posting. Only a writer that skipped an ID can invalidate coverage.
 			int left = frequencies[i];
 			int right = part.frequencies[i];
-			frequencies[i] = left == INCOMPLETE || right == INCOMPLETE
-					? INCOMPLETE
-					: Math.min(INCOMPLETE - 1, left + right);
+			frequencies[i] = left >= SATURATED || right >= SATURATED
+					? (left | right) & (SATURATED | REFUSED)
+					: Math.min(SATURATED - 1, left + right);
 		}
 		return true;
 	}
@@ -976,7 +992,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			i += Character.charCount(cp);
 			for (int key = reader.advance(cp, coverage); key != -1; key = reader.takeExtra()) {
 				int frequency = frequency(key);
-				if (frequency == INCOMPLETE) {
+				if (frequency >= SATURATED) {
 					continue;
 				}
 				// Counts start at promotion and include collisions. Use them only to rank
