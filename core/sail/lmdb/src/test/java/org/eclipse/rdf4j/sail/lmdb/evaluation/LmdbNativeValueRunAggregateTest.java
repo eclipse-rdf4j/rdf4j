@@ -329,6 +329,9 @@ class LmdbNativeValueRunAggregateTest {
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	void correctsMixedInventoryPagesAcrossFolds(@TempDir File dir) {
 		checkMixedInventoryPagesAcrossFolds(256, dir);
 	}
@@ -337,6 +340,9 @@ class LmdbNativeValueRunAggregateTest {
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789.-")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 	void correctsMixedInventoryPagesAcrossFoldsWithLargerBudget(@TempDir File dir) {
 		checkMixedInventoryPagesAcrossFolds(1024, dir);
 	}
@@ -397,6 +403,27 @@ class LmdbNativeValueRunAggregateTest {
 					AdjacencyEngagementTestAccess.foldHead(store);
 				}
 				for (var reader : List.of(pinned, connection)) {
+					String search = query.replace("<urn:inventory>", "?p");
+					assertThat(languageCount(reader, search.replace("?item ?id WHERE", "(COUNT(*) AS ?n) WHERE")))
+							.isEqualTo(3);
+					for (var strategy : List.of("auto", "irKernelWildcardInterpreted", "irKernelWildcard")) {
+						var wildcard = (SailTupleQuery) reader.prepareTupleQuery(
+								search.replace("SELECT ?item", "SELECT ?p ?item"));
+						if (!strategy.equals("auto")) {
+							wildcard.setForcedLmdbExecutionStrategy(strategy);
+						}
+						try (var rows = wildcard.evaluate()) {
+							assertThat(rows.stream().map(row -> {
+								assertThat(row.getValue("p")).isEqualTo(inventory);
+								return row.getValue("id").stringValue();
+							}).toList()).containsExactlyInAnyOrder("GRO0824.0", "GRO0824.196608",
+									step == 0 || reader == pinned ? "urn:gro0824" : "new-GRO0824");
+						}
+						assertThat(wildcard.explain(Explanation.Level.Telemetry).toString())
+								.as("%s step=%s pinned=%s", strategy, step, reader == pinned)
+								.containsPattern("lexicalCandidateScansActual=1\\b")
+								.containsPattern("nativeIrRootsVisitedActual=[3-6]\\b");
+					}
 					var miss = reader.prepareTupleQuery(query.replace("gro0824", "эржж"));
 					try (var rows = miss.evaluate()) {
 						assertThat(rows.hasNext()).isFalse();

@@ -18,6 +18,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 
 /**
  * Conservative correction to incoming postings. Keep the original index and one flat set of uncovered or touched IDs,
@@ -43,6 +44,28 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Borrowed for candidate traversal and physical accounting. Counts may exclude corrected keys.
 	static LmdbCharacterSummary postings(Plane source) {
 		return source.changes == null ? source.characters : source.changes.original;
+	}
+
+	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
+	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
+	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
+		var index = postings(source);
+		int previous = source.changes == null ? 0 : source.changes.keys.length;
+		if (index == null || overlayRows > BATCH_SIZE - previous) {
+			return null;
+		}
+		var base = index.profile(needle, lower);
+		int corrections = previous + overlayRows;
+		if (base == null || corrections == 0) {
+			return base;
+		}
+		// Applicable rows guarantee at least one correction, but may all overlap previous keys.
+		// Corrections stream before the base and suppress duplicates by binary search.
+		int depth = Integer.SIZE - Integer.numberOfLeadingZeros(corrections);
+		return new LexicalPostingProfile(base.maximumIds() + corrections,
+				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
+				base.sortUnits() + (long) overlayRows * depth,
+				base.searchSteps() + base.maximumIds() * depth);
 	}
 
 	private static int capacity(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {

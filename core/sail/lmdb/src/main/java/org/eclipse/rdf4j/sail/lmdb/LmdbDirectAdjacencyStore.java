@@ -4352,11 +4352,22 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			boolean lower) {
 		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
 		int incoming = plane(false, explicit);
-		if (ordinal < 0 || hasApplicableRows(view, incoming, predicate)) {
+		if (ordinal < 0) {
 			return null;
 		}
-		var summary = view.base().characters(ordinal, incoming);
-		return summary == null ? null : summary.profile(needle, lower);
+		var domain = view.base().eager(ordinal, incoming);
+		if (domain == null) {
+			return null;
+		}
+		boolean overlay = hasApplicableRows(view, incoming, predicate);
+		if (!overlay && domain.changes == null) {
+			return domain.characters == null ? null : domain.characters.profile(needle, lower);
+		}
+		if (!explicit || overlay && view.snapshotRevision() != view.state().appliedRevision()) {
+			return null;
+		}
+		return LmdbLexicalChanges.profile(domain, overlay ? view.state().overlays().latestRowCount() : 0,
+				needle, lower);
 	}
 
 	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
