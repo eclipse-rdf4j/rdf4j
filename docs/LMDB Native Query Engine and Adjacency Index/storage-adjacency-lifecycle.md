@@ -138,7 +138,8 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `.supernodeEdges` | 4,096 edges | Supernode/chunk sizing input. |
 | `.supernodeChunkEdges` | 4,096 edges | Chunk sizing input for supernode construction. |
 | `.supernodeTargetBytes` | 65,536 bytes | Target byte size used by supernode/chunk construction. |
-| `.buildThreads` | `max(1, processors − 1)` | Worker request, capped at the default and then by readers, useful ranges, and adjacency memory. |
+| `.buildThreads` | JVM-visible processors minus foreground capacity, minimum 1 | Reserve one processor below 12, two at 12–15, and four at 16 or more. Explicit requests obey the same ceiling. Reader slots, useful ranges and workspace memory can further reduce parallelism. |
+| `rdf4j.lmdb.adjacency.lexicalWorkers` | 4 | Zero disables lexical construction. The same CPU ceiling applies. Lexical workers are also limited to one fewer than the effective structural worker count, with a minimum of one when enabled. |
 | `.buildTargetMillis` | 43,200,000 ms (12 hours) | Positive target duration input to build policy. |
 | `.buildRetryMillis` | 60,000 ms | Positive retry delay after recoverable build failure. |
 | `.shadowSampleEvery` | 10,000 probes | Compare cadence in `SHADOW`; source can only sample requests with a transaction. |

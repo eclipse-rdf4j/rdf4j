@@ -198,7 +198,7 @@ class LmdbDirectAdjacencySnapshotTest {
 
 		LmdbAdjacencyMetrics.Snapshot metrics = direct.snapshotMetrics();
 		assertThat(metrics.activeBuildThreads).isZero();
-		long desiredWorkers = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+		long desiredWorkers = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
 		assertThat(metrics.desiredBuildThreads).isEqualTo(desiredWorkers);
 		assertThat(metrics.lastBuildThreads).isEqualTo(Math.min(2, desiredWorkers));
 		assertThat(metrics.maximumBuildConcurrency).isBetween(1L, metrics.lastBuildThreads);

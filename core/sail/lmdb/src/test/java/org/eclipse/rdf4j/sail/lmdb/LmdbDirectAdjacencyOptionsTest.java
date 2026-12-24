@@ -23,6 +23,9 @@ import java.util.function.UnaryOperator;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import com.sun.management.OperatingSystemMXBean;
 
@@ -281,19 +284,50 @@ class LmdbDirectAdjacencyOptionsTest {
 		assertThat(ignored.commitMaxBytes()).isZero();
 	}
 
-	@Test
-	void buildThreadsAlwaysLeaveOneForegroundProcessor() {
+	@ParameterizedTest
+	@CsvSource({ "1,1", "2,1", "8,7", "11,10", "12,10", "13,11", "15,13", "16,12", "17,13", "32,28" })
+	void reservesForegroundProcessorsAtBuildThresholds(int processors, int expected) {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		var all = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, Integer.toString(processors));
+		var one = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "1");
 
-		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, NO_PROPERTIES, 16).buildThreads()).isEqualTo(15);
-		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, NO_PROPERTIES, 2).buildThreads()).isEqualTo(1);
-		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, NO_PROPERTIES, 1).buildThreads()).isEqualTo(1);
+		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, NO_PROPERTIES, processors).buildThreads())
+				.isEqualTo(expected);
+		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, all::get, processors).buildThreads())
+				.isEqualTo(expected);
+		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, one::get, processors).buildThreads())
+				.isOne();
+	}
 
-		Map<String, String> allProcessors = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "16");
-		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, allProcessors::get, 16).buildThreads())
-				.isEqualTo(15);
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2147483647")
+	void lexicalWorkersRespectTheSameProcessorCeiling() {
+		var config = new LmdbStoreConfig().setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		var options = LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, NO_PROPERTIES,
+				Runtime.getRuntime().availableProcessors());
+		assertThat(LmdbLexicalBuildCoordinator.workerLimit()).isEqualTo(options.buildThreads());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "0")
+	void zeroStillDisablesLexicalWorkers() {
+		assertThat(LmdbLexicalBuildCoordinator.workerLimit()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void smallerLexicalWorkerRequestsAreRetained() {
+		assertThat(LmdbLexicalBuildCoordinator.workerLimit()).isOne();
+	}
+
+	@Test
+	void rejectsInvalidBuildThreadCounts() {
+		LmdbStoreConfig config = new LmdbStoreConfig()
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
 		Map<String, String> tooMany = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "17");
 		assertThatIllegalArgumentException()
 				.isThrownBy(() -> LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, tooMany::get, 16));

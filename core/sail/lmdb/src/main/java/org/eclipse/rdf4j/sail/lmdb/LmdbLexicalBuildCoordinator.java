@@ -93,7 +93,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	static int workerLimit() {
-		return Math.max(0, Integer.getInteger("rdf4j.lmdb.adjacency.lexicalWorkers", 4));
+		int requested = Math.max(0, Integer.getInteger("rdf4j.lmdb.adjacency.lexicalWorkers", 4));
+		return Math.min(requested,
+				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
 	}
 
 	LmdbLexicalBuildCoordinator(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
