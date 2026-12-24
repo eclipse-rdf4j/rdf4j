@@ -31,6 +31,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -124,6 +125,33 @@ final class LmdbNativeStringMatcherTest {
 			assertEquals(overlay ? 0 : 2, store.rawReads - raw, "raw record callbacks");
 			assertEquals(overlay ? 2 : 0, store.overlayReads - compressed, "overlay record callbacks");
 		}
+	}
+
+	@Test
+	void foldedKeysKeepOneDistantScalarAndItsPosition() {
+		var keys = new HashSet<Long>();
+		for (String text : List.of("øåǥ漢", "øåǥ汗", "øåǥ", "øåǥø", "abcd", "abcd1", "abcd2", "abcd3", "abcd4",
+				"abcd5", "abcd6", "abcd7", "abcd8", "東京", "𐐨𐐩🦆", "эржжжж")) {
+			long key = foldedKey(text);
+			assertTrue(key != 0 && keys.add(key), text);
+		}
+		for (String base : List.of("abc", "abcd", "åøÿx", "\0\0\0", "\0\0\0\0")) {
+			for (int i = 0; i <= base.length(); i++) {
+				for (String scalar : List.of("漢", "汗", "🦆", Character.toString(0x10ffff))) {
+					String text = base.substring(0, i) + scalar + base.substring(i);
+					long key = foldedKey(text);
+					assertTrue(key != 0 && keys.add(key), text);
+				}
+			}
+		}
+		assertEquals(0, foldedKey("東京198"));
+		assertEquals(0, foldedKey("øå漢汗"));
+		assertEquals(0, foldedKey("øåǥ漢x"));
+	}
+
+	private static long foldedKey(String text) {
+		return LmdbNativeLexicalCandidates.foldedRowKey(LmdbNativeStringMatcher.compile(text,
+				LmdbNativeStringMatcher.Kind.CONTAINS, LmdbNativeStringMatcher.CaseMode.LOWER));
 	}
 
 	@Test

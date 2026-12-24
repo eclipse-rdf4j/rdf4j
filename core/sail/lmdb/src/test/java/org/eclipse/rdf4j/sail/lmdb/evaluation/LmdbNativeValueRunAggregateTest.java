@@ -2426,12 +2426,12 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@CsvSource({ "irKernel,false", "irKernelInterpreted,false", "irKernel,true", "irKernelInterpreted,true" })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void learnsDistinctUnicodeLowercasePositions(String strategy, @TempDir File dir) {
+	void learnsDistinctUnicodeLowercasePositions(String strategy, boolean mixedScript, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -2447,6 +2447,9 @@ class LmdbNativeValueRunAggregateTest {
 				case 1 -> "東亰";
 				case 2 -> "𐐀🌍";
 				case 4 -> "東京198";
+				case 5 -> "ØÅǤ漢";
+				case 6 -> "漢ØÅǤ";
+				case 8 -> "A🦆BCD";
 				default -> "GRO";
 				};
 				connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + "-long inventory value " + i));
@@ -2457,7 +2460,8 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String needle : List.of("эрж", "東京", "東亰", "𐐨🌍")) {
+			for (String needle : mixedScript ? List.of("øåǥ漢", "漢øåǥ", "a🦆bcd", "øåǥ汗")
+					: List.of("эрж", "東京", "東亰", "𐐨🌍")) {
 				String query = "SELECT ?s ?id WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '"
 						+ needle + "')) }";
 				var select = (SailTupleQuery) connection.prepareTupleQuery(query);
@@ -2471,6 +2475,10 @@ class LmdbNativeValueRunAggregateTest {
 					try (var rows = select.evaluate()) {
 						List<String> subjects = rows.stream().map(row -> row.getValue("s").stringValue()).toList();
 						assertThat(subjects).as("%s pass %s", needle, pass).isEqualTo(switch (needle) {
+						case "øåǥ漢" -> List.of("urn:s5");
+						case "漢øåǥ" -> List.of("urn:s6");
+						case "a🦆bcd" -> List.of("urn:s8");
+						case "øåǥ汗" -> List.of();
 						case "эрж" -> List.of("urn:s0");
 						case "東京" -> List.of("urn:s4");
 						case "東亰" -> List.of("urn:s1");

@@ -1075,13 +1075,44 @@ final class LmdbNativeLexicalCandidates {
 			for (int offset = Character.charCount(first); offset < needle.length();) {
 				int point = needle.codePointAt(offset);
 				if (((first ^ point) & ~mask) != 0) {
-					return 0;
+					return mixedFoldedRowKey(needle, count);
 				}
 				packed = (packed << width) | (point & mask);
 				offset += Character.charCount(point);
 			}
 		}
 		return 0xe800_0000_0000_0000L | (packed << 3) | count;
+	}
+
+	// The common-prefix layout uses length tags 1..6. Tags 7 and 0 leave 56 bits for one
+	// full scalar, its position, and the other scalars in order. Never truncate a second outlier.
+	private static long mixedFoldedRowKey(String needle, int count) {
+		if (count != 4 && count != 5) {
+			return 0;
+		}
+		int width = count == 4 ? 11 : 8;
+		int position = -1;
+		int outlier = 0;
+		long rest = 0;
+		for (int i = 0, offset = 0; i < count; i++) {
+			int point = needle.codePointAt(offset);
+			offset += Character.charCount(point);
+			if (point < (1 << width)) {
+				rest = (rest << width) | point;
+			} else if (position < 0) {
+				position = i;
+				outlier = point;
+			} else {
+				return 0;
+			}
+		}
+		if (position < 0) {
+			return 0;
+		}
+		// 3 * 11 + 21 + 2 or 4 * 8 + 21 + 3.
+		long packed = ((long) position << 21) | outlier;
+		packed = (packed << ((count - 1) * width)) | rest;
+		return 0xe800_0000_0000_0000L | (packed << 3) | (count == 4 ? 7 : 0);
 	}
 
 	static long foldedCountKey(NativeBooleanFilter filter, Recipe recipe) {
