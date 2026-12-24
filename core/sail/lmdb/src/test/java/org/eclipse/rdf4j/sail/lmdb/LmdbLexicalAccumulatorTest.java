@@ -3035,6 +3035,68 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void overlappingLanesShareOnlyTheCurrentDictionaryRecord(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long iri = store.storeValue(store.createIRI("urn:shared:across-lanes"));
+			String label = "overlapping literal ø😀";
+			long literal = store.storeValue(store.createLiteral(label, "no"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(() -> false)) {
+				var lanes = new LmdbLexicalAccumulator[8];
+				long[] actual = new long[12];
+				owner.beginWindow();
+				try {
+					for (int i = 0; i < lanes.length; i++) {
+						var lane = owner.pageAccumulator();
+						lanes[i] = lane;
+						lane.reset();
+						assertTrue(lane.acceptIri(iri));
+						lane.writeIri(actual, 0);
+						assertEquals(iri, actual[0]);
+						assertEquals(1, LmdbLexicalAccumulator.classifyIri(actual, 0, "urn:shared:"));
+					}
+					assertEquals(1, owner.seeks());
+					for (int i = 0; i < lanes.length; i++) {
+						var lane = lanes[i];
+						lane.reset();
+						assertTrue(lane.accept(literal, i + 1));
+						lane.write(actual, 0);
+						assertEquals((long) (i + 1) * label.codePointCount(0, label.length()), actual[5]);
+						assertEquals(i + 1, actual[10] >>> 42);
+					}
+					assertEquals(2, owner.seeks());
+					assertEquals(14, owner.recordReuses());
+					assertEquals(0, owner.advances());
+				} finally {
+					owner.endWindow();
+				}
+				// Another accumulator after the barrier must establish a fresh position.
+				var fresh = owner.pageAccumulator();
+				fresh.reset();
+				assertTrue(fresh.accept(literal, 1));
+				assertEquals(3, owner.seeks());
+				// Seventeen reads consumed so far. At 32 the reader drops the barrier automatically.
+				owner.beginWindow();
+				try {
+					for (int n = 18; n <= 33; n++) {
+						var lane = owner.pageAccumulator();
+						lane.reset();
+						assertTrue(lane.accept(literal, n));
+						assertEquals(n == 33 ? 5 : 4, owner.seeks());
+					}
+					assertEquals(28, owner.recordReuses());
+				} finally {
+					owner.endWindow();
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void reusesCursorAndContinuationAcrossPages(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {

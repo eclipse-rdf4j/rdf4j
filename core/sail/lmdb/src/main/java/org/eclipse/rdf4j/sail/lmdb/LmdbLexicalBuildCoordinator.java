@@ -69,6 +69,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long dictionary;
 	private long inline;
 	private long repeated;
+	private long recordReuses;
 	private long seeks;
 	private long advances;
 	private long firstWork;
@@ -856,6 +857,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				dictionary += acc.dictionaryReads();
 				inline += acc.inlineReads();
 				repeated += acc.repeats();
+				recordReuses += acc.recordReuses();
 				seeks += acc.seeks();
 				advances += acc.advances();
 				workerCpu += cpuTime() - cpu;
@@ -1265,7 +1267,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ (generationStart == 0 ? 0 : millis(System.nanoTime() - generationStart))
 				+ ", lexicalRefusals=" + refusals;
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
-				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} firstMillis={} lastMillis={} "
+				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} recordReuses={} firstMillis={} lastMillis={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
@@ -1273,7 +1275,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
 				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} literalRows={}",
 				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
-				advances, firstWork == 0 ? 0 : millis(firstWork - start), lastWork == 0 ? 0 : millis(lastWork - start),
+				advances, recordReuses, firstWork == 0 ? 0 : millis(firstWork - start),
+				lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,

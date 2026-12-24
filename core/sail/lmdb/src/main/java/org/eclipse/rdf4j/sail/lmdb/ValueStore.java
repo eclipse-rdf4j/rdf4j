@@ -13082,6 +13082,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private static final int WINDOW_READS = 32;
 		private long windowStamp;
 		private boolean window;
+		private boolean windowHasNativeRecord;
+		private long lexicalRecordReuses;
+
+		long lexicalRecordReuses() {
+			return lexicalRecordReuses;
+		}
 
 		void beginWindow() {
 			window = true;
@@ -13095,6 +13101,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		void releaseWindow() {
 			if (windowStamp != 0) {
 				long stamp = windowStamp;
+				windowHasNativeRecord = false;
 				windowStamp = 0;
 				try {
 					if (reader != null && (reads >= READS_PER_LEASE || txnManager.hasQueuedOrdinaryReaders())) {
@@ -13159,9 +13166,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
-			if ((cursor == null || cursorVersion != reader.version()) && accumulator.stopped()) {
+			boolean positioned = cursor != null && cursorVersion == reader.version();
+			if (!positioned && accumulator.stopped()) {
 				return null;
 			}
+			// Equal heads of overlapping pages share this worker's native cursor. The descriptor is
+			// valid only within the same uninterrupted read window. Repositioning for a hint,
+			// a failed lookup or cursor release clears scan.previous. Namespace reads use mdb_get.
+			if (windowHasNativeRecord && positioned && id > 0 && scan.previous == id) {
+				lexicalRecordReuses++;
+				return accumulator.read(LmdbUtil.mdbValDataAddress(data), LmdbUtil.mdbValSize(data));
+			}
+			windowHasNativeRecord = true;
 			return readNative(id, accumulator);
 		}
 

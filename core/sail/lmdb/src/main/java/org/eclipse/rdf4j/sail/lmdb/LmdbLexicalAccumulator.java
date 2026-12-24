@@ -740,6 +740,10 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return repeats;
 	}
 
+	long recordReuses() {
+		return reader.lexicalRecordReuses();
+	}
+
 	long seeks() {
 		return reader.seeks();
 	}
