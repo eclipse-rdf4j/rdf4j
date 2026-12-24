@@ -66,6 +66,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	private static final int PAGE_HINT_MASK = PAGE_HINT_SIZE - 1;
 
 	private static final long PENDING_PAGE_ROUGH_BYTES = 128L << 10;
+	// Keep short rows in their partition. A longer row can grow to a full chunk before emission.
+	private static final int LOCAL_ROW_PAIRS = 1024;
 	private static final long ROW_CHUNK_ROUGH_BYTES = 256L << 10;
 	private static final long MODELED_PARTITION_BUILD_SCRATCH_BYTES = 208L << 10;
 	private static final long MODELED_FIXED_BUILD_SCRATCH_BYTES = 4L << 20;
@@ -2833,6 +2835,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (currentQuads > 0 && currentRowRoughBytes() >= ROW_CHUNK_ROUGH_BYTES) {
 				flushPartialRow();
+			} else if (currentQuads == LOCAL_ROW_PAIRS) {
+				currentAccumulator.borrowLargePage();
 			}
 			boolean newFiber = currentQuads == 0 || lastNeighbor != rawNeighborId;
 			if (newFiber) {
@@ -8117,6 +8121,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final CompactCsfPageEncoder encoder;
 		private CompactCsfPageEncoder.Layout layout = new CompactCsfPageEncoder.Layout();
 		private CompactCsfPageEncoder.Layout trial;
+		private CsfPageData largePage;
 		private final CsfPageData.View pageView = new CsfPageData.View();
 		private final CsfPageData.View candidateView = new CsfPageData.View();
 
@@ -8143,7 +8148,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final int partition;
 		private final PageSink sink;
 		private final PageEncoding encoding;
-		private final CsfPageData pending = new CsfPageData();
+		private final CsfPageData local = new CsfPageData();
+		private CsfPageData pending = local;
 		private int targetRows = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
 		private long pendingFirstRowOrdinal;
 		private long acceptedRows;
@@ -8187,6 +8193,21 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			pending.beginRow(row);
 		}
 
+		// Only one input row can be open across all predicates. Move its prefix too so
+		// the splitter sees the same page whether or not this row ultimately fits.
+		void borrowLargePage() {
+			if (encoding.largePage == null) {
+				encoding.largePage = new CsfPageData();
+			}
+			encoding.largePage.takeOpenPage(local);
+			pending = encoding.largePage;
+		}
+
+		private void clearPending() {
+			pending.clear();
+			pending = local;
+		}
+
 		void appendPair(long neighbor, long context, boolean newFiber) {
 			pending.appendPair(neighbor, context, newFiber);
 		}
@@ -8203,7 +8224,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			acceptedQuads = Math.addExact(acceptedQuads, quads);
 			emitSingleRow(pending, rowIndex, rowOrdinal);
-			pending.clear();
+			clearPending();
 			return rowOrdinal;
 		}
 
@@ -8217,7 +8238,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 				emitSingleRow(pending, rowIndex, rowOrdinal);
 				finishExtent();
-				pending.clear();
+				clearPending();
 				return;
 			}
 
@@ -8228,6 +8249,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (pending.rowCount >= targetRows
 					|| pending.roughBytes() >= PENDING_PAGE_ROUGH_BYTES) {
 				flushPending();
+			} else if (pending != local) {
+				// The next row may belong to a different predicate.
+				local.appendRowsFrom(pending, 0, pending.rowCount);
+				clearPending();
 			}
 		}
 
@@ -8242,7 +8267,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			try {
 				emitRows(pending, 0, pending.rowCount, pendingFirstRowOrdinal);
 			} finally {
-				pending.clear();
+				clearPending();
 			}
 		}
 

@@ -30,6 +30,52 @@ class ImmutablePagedQuadCsfStreamingTest {
 	private static final long ROW = 2;
 
 	@Test
+	void oversizedRowsReuseScratchBetweenPredicates() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var output = new TrackingBudget();
+		var staging = new TrackingBudget();
+		int predicates = 32;
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			feedInterleavedRows(builder, predicates, 2);
+			long allocated = 0;
+			for (int p = 0; p < predicates; p++) {
+				boolean neighbors = (p & 1) == 0;
+				builder.beginRow(p, 0, 1L << 40);
+				long before = bean.getCurrentThreadAllocatedBytes();
+				// Stop just before a partial flush so we measure only open row growth.
+				for (int i = 0; i < (neighbors ? 10922 : 32763); i++) {
+					long value = 2L + i * 128L;
+					builder.pair(neighbors ? value : 2, neighbors ? 0 : value);
+				}
+				if (p >= 2) {
+					allocated += bean.getCurrentThreadAllocatedBytes() - before;
+				}
+				builder.pair(1L << 44, 0);
+				builder.pair(1L << 45, 0);
+				builder.endRow();
+			}
+			try (var index = builder.finishIndex()) {
+				var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				for (int p = 0; p < predicates; p++) {
+					long pairs = (p & 1) == 0 ? 10922 : 32763;
+					assertThat(index.rowCount(p, 0)).isEqualTo(3);
+					index.resolve(index.findLocalReference(p, 0, 1L << 40), cursor);
+					assertThat(cursor.edgeCount()).isEqualTo(pairs + 2);
+					assertThat(cursor.neighborAt(pairs + 1)).isEqualTo(1L << 45);
+					assertThat(cursor.contextAt(pairs - 1)).isEqualTo((p & 1) == 0 ? 0 : 2 + (pairs - 1) * 128);
+				}
+			}
+			assertThat(allocated / (predicates - 2)).as("growth bytes per subsequent hub").isLessThan(128 << 10);
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
 	void interleavedPredicatesShareEncodingScratch() {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);

@@ -167,6 +167,30 @@ final class CsfPageData {
 		fiberContextStarts[0] = 0;
 	}
 
+	/** Take a pending page including its open row, preserving a partially written fiber. */
+	void takeOpenPage(CsfPageData source) {
+		if (rowOpen || rowCount != 0 || !source.rowOpen) {
+			throw new IllegalStateException("expected an empty destination and an open CSF row");
+		}
+		int rowsToCopy = source.rowCount + 1;
+		ensureRows(rowsToCopy);
+		ensureFibers(source.fiberCount);
+		ensureContexts(source.quadCount);
+		System.arraycopy(source.rows, 0, rows, 0, rowsToCopy);
+		System.arraycopy(source.rowFiberStarts, 0, rowFiberStarts, 0, rowsToCopy);
+		System.arraycopy(source.rowFiberCounts, 0, rowFiberCounts, 0, rowsToCopy);
+		System.arraycopy(source.rowQuadCounts, 0, rowQuadCounts, 0, rowsToCopy);
+		System.arraycopy(source.neighbors, 0, neighbors, 0, source.fiberCount);
+		System.arraycopy(source.fiberContextStarts, 0, fiberContextStarts, 0, source.fiberCount);
+		System.arraycopy(source.fiberContextCounts, 0, fiberContextCounts, 0, source.fiberCount);
+		System.arraycopy(source.contexts, 0, contexts, 0, source.quadCount);
+		rowCount = source.rowCount;
+		fiberCount = source.fiberCount;
+		quadCount = source.quadCount;
+		rowOpen = true;
+		source.clear();
+	}
+
 	void beginRow(long row) {
 		if (rowOpen) {
 			throw new IllegalStateException("previous CSF scratch row has not ended");
