@@ -163,8 +163,7 @@ class LmdbNativePackedFilterTest {
 	@ValueSource(strings = { "decimal", "integerDecimal", "decimalInteger", "boolean", "float", "double", "floatDouble",
 			"integerFloat", "floatInteger", "integerDouble", "doubleInteger", "decimalFloat", "floatDecimal",
 			"decimalDouble", "doubleDecimal", "date", "dateTime", "stamp",
-			"zonedDateTime",
-			"zonedStamp", "string" })
+			"localDate", "localDateTime", "zonedDateTime", "zonedStamp", "string" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
@@ -246,6 +245,14 @@ class LmdbNativePackedFilterTest {
 								.map(x -> single ? VF.createLiteral(x.floatValue()) : VF.createLiteral(x.doubleValue()))
 								.toList();
 					}
+					case "localDate" -> List.of(VF.createLiteral("2000-02-29", CoreDatatype.XSD.DATE),
+							VF.createLiteral("2001-12-31", CoreDatatype.XSD.DATE),
+							VF.createLiteral("2002-01-01", CoreDatatype.XSD.DATE));
+					case "localDateTime" -> List.of("2001-12-31T23:59:59.999", "2002-01-01T00:00:00",
+							"2002-01-01T00:00:00.0", "2002-01-01T00:00:00.001")
+							.stream()
+							.map(x -> VF.createLiteral(x, CoreDatatype.XSD.DATETIME))
+							.toList();
 					case "date" -> List.of(VF.createLiteral("2001-12-31Z", CoreDatatype.XSD.DATE),
 							VF.createLiteral("2002-01-01Z", CoreDatatype.XSD.DATE));
 					case "zonedDateTime", "zonedStamp" -> List.of("1969-12-31T23:59:59.999Z",
@@ -340,6 +347,44 @@ class LmdbNativePackedFilterTest {
 					}
 				}
 			}
+			if (family.equals("localDateTime")) {
+				var third = VF.createIRI("urn:third");
+				var offset = VF.createIRI("urn:offset");
+				var local = VF.createIRI("urn:local");
+				var zoned = VF.createLiteral("2002-01-01T00:00:00Z", CoreDatatype.XSD.DATETIME);
+				for (var con : List.of(actual, generic)) {
+					con.add(subject, third, VF.createLiteral("2001-12-31T23:59:59.999", CoreDatatype.XSD.DATETIME));
+					con.add(subject, offset, zoned);
+					con.add(subject, local, VF.createLiteral("2002-01-01T00:00:00", CoreDatatype.XSD.DATETIME));
+				}
+				// A submillisecond local value cannot be represented by the packed calendar.
+				var precise = VF.createLiteral("2002-01-01T00:00:00.0001", CoreDatatype.XSD.DATETIME);
+				// Equality across an absent and an explicit timezone may be indeterminate.
+				// A third binder must also retain complete coverage, even for a discarded term.
+				for (boolean add : List.of(true, false)) {
+					for (var con : List.of(actual, generic)) {
+						if (add) {
+							con.add(subject, third, zoned);
+							con.add(subject, local, precise);
+						} else {
+							con.remove(subject, third, zoned);
+							con.remove(subject, local, precise);
+						}
+					}
+					AdjacencyEngagementTestAccess.foldHead(store);
+					for (String route : List.of("irAggregate", "irAggregateInterpreted")) {
+						checkPair(actual, generic,
+								"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:left> ?x . ?s <urn:local> ?y FILTER (?x < ?y) }",
+								route, !add);
+						checkPair(actual, generic,
+								"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:left> ?x . ?s <urn:offset> ?y FILTER (?x = ?y) }",
+								route, false);
+						checkPair(actual, generic,
+								"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?x FILTER (?x < ?y) }",
+								route, !add);
+					}
+				}
+			}
 			var exception = switch (family) {
 			case "boolean" -> VF.createLiteral("invalid", CoreDatatype.XSD.BOOLEAN);
 			case "decimalFloat", "floatDecimal", "decimalDouble", "doubleDecimal", "integerDecimal", "decimalInteger" ->
@@ -348,6 +393,8 @@ class LmdbNativePackedFilterTest {
 			case "float" -> VF.createLiteral(1.0);
 			case "integerFloat", "floatInteger", "integerDouble", "doubleInteger", "double", "floatDouble" ->
 				VF.createLiteral(-0.0);
+			case "localDate" -> VF.createLiteral("2001-12-31Z", CoreDatatype.XSD.DATE);
+			case "localDateTime" -> VF.createLiteral("2002-01-01T00:00:00Z", CoreDatatype.XSD.DATETIME);
 			case "date" -> VF.createLiteral("2001-12-31", CoreDatatype.XSD.DATE);
 			case "zonedDateTime" -> VF.createLiteral("1970-01-01T00:00:00", CoreDatatype.XSD.DATETIME);
 			case "zonedStamp" -> VF.createLiteral("1970-01-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIMESTAMP);

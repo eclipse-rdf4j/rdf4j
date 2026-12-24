@@ -889,11 +889,16 @@ final class LmdbNativePredicateProof {
 			if (bounds != null) {
 				return new PairDomain(bounds.type(), bounds.zone(), 0);
 			}
-			if (datatype == CoreDatatype.XSD.DATETIME || datatype == CoreDatatype.XSD.DATETIMESTAMP) {
-				// Every statement must carry an explicit offset. An absent timezone can make
-				// an ordinary comparison indeterminate and must never be treated as UTC here.
+			if (datatype == CoreDatatype.XSD.DATE || datatype == CoreDatatype.XSD.DATETIME
+					|| datatype == CoreDatatype.XSD.DATETIMESTAMP) {
 				var totals = view.calendarTotals();
-				if (totals != null && totals.withTimezone() > 0
+				// Complete validated coverage with no offsets admits civil comparison only against
+				// another wholly unzoned producer. An absent offset opposite a known one can be indeterminate.
+				if (totals != null && totals.withTimezone() == 0 && datatype != CoreDatatype.XSD.DATETIMESTAMP) {
+					int type = datatype == CoreDatatype.XSD.DATE ? ValueIds.T_DATE : ValueIds.T_DATETIME;
+					return new PairDomain(type, LmdbNativePackedCalendar.NO_TIMEZONE_BITS, 0);
+				}
+				if (datatype != CoreDatatype.XSD.DATE && totals != null && totals.withTimezone() > 0
 						&& totals.withTimezone() == view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false)) {
 					int type = datatype == CoreDatatype.XSD.DATETIME ? ValueIds.T_DATETIME : ValueIds.T_DATETIMESTAMP;
 					return new PairDomain(type, VARIABLE_OFFSET, 0);
@@ -906,8 +911,13 @@ final class LmdbNativePredicateProof {
 			return type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
 		}
 
+		private boolean compatibleZones(PairDomain other) {
+			return zone == other.zone || dateTime() && zone != LmdbNativePackedCalendar.NO_TIMEZONE_BITS
+					&& other.zone != LmdbNativePackedCalendar.NO_TIMEZONE_BITS;
+		}
+
 		PairDomain combine(PairDomain other) {
-			if (other == null || type != other.type || zone != other.zone && !dateTime()) {
+			if (other == null || type != other.type || !compatibleZones(other)) {
 				return null;
 			}
 			return new PairDomain(type, zone == other.zone ? zone : VARIABLE_OFFSET, scales | other.scales);
@@ -915,7 +925,7 @@ final class LmdbNativePredicateProof {
 
 		boolean comparable(PairDomain other) {
 			if (type == other.type) {
-				return zone == other.zone || dateTime();
+				return compatibleZones(other);
 			}
 			return numeric() && other.numeric();
 		}
