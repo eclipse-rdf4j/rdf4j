@@ -1120,6 +1120,13 @@ class LmdbNativeValueRunAggregateTest {
 				connection.begin();
 				connection.remove(vf.createIRI("urn:i0"), label, vf.createLiteral("HeLMeT 0", "en"));
 				connection.add(vf.createIRI("urn:i3"), label, vf.createLiteral("Blue Helmet", "en"));
+				if (multipleTypes) {
+					// Both labels stay in the postings. Only membership in the mandatory join changes.
+					connection.remove(vf.createIRI("urn:i7680"), type, company);
+					var promoted = vf.createIRI("urn:i2560");
+					connection.add(promoted, type, company);
+					connection.add(promoted, type, company, graph);
+				}
 				connection.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(connection.prepareTupleQuery(select).explain(Explanation.Level.Optimized).toString())
@@ -1128,6 +1135,11 @@ class LmdbNativeValueRunAggregateTest {
 				var updated = new ArrayList<>(expected);
 				updated.removeIf("HeLMeT 0"::equals);
 				updated.add("Blue Helmet");
+				if (multipleTypes) {
+					updated.removeIf("HeLMeT 7680"::equals);
+					// Two label contexts multiplied by two type contexts.
+					updated.addAll(Collections.nCopies(4, "HeLMeT 2560"));
+				}
 				for (boolean folded : List.of(false, true)) {
 					if (folded) {
 						AdjacencyEngagementTestAccess.foldHead(store);
@@ -1140,6 +1152,13 @@ class LmdbNativeValueRunAggregateTest {
 							assertThat(rows.stream().map(row -> row.getValue("label").stringValue()).toList())
 									.as("bounded folded=%s pinned=%s", folded, reader == pinned)
 									.containsExactlyInAnyOrderElementsOf(reader == pinned ? expected : updated);
+						}
+						if (multipleTypes) {
+							assertThat(reader.prepareTupleQuery(select + " LIMIT 100")
+									.explain(Explanation.Level.Telemetry)
+									.toJson())
+											.as("precheck folded=%s pinned=%s", folded, reader == pinned)
+											.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*1\\b");
 						}
 						for (var strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
 							var query = (SailTupleQuery) reader.prepareTupleQuery(select);
