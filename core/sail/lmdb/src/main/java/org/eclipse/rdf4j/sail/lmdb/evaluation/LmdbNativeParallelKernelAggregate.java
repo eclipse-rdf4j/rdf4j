@@ -699,6 +699,13 @@ final class LmdbNativeParallelKernelAggregate {
 		if (predicate != null) {
 			return predicate.requiresLexicalBounds() ? workers : ordinary;
 		}
+		// The incoming folded STR path batches dictionary spills and learns a mask on intact pages.
+		if (root instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.bySubject) {
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, slot);
+			if (recipe != null && LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
+				return workers;
+			}
+		}
 		// Learning a membership mask does not require a static lexical bound.
 		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter), slot);
 		return filter != null && (filter.pageOperation() != null || filter.tree() != null) ? workers : ordinary;
