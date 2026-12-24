@@ -56,10 +56,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return total;
 			}
 			int incoming = rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, checkpoint);
-			return incoming == 0 || incoming > BATCH_SIZE ? -1 : incoming;
+			return incoming == 0 ? -1 : incoming;
 		}
-		int distinctBound = appendIncoming(source, rows, predicate, null, checkpoint);
-		return distinctBound > BATCH_SIZE ? -1 : distinctBound;
+		return appendIncoming(source, rows, predicate, null, checkpoint);
 	}
 
 	// Mixed pages contribute their literal roots to the same postings as pure pages.
@@ -138,12 +137,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return source.changes.retain();
 		}
 		// Include the temporary array as well as the sorted, deduplicated result.
-		var charge = account.tryChargeSearch(192L + 2L * capacity * Long.BYTES);
+		long scratch = capacity > BATCH_SIZE ? 64L + BATCH_SIZE / Byte.SIZE : 0;
+		var charge = account.tryChargeSearch(192L + 2L * Math.min(capacity, BATCH_SIZE) * Long.BYTES + scratch);
 		if (charge == null) {
 			return null;
 		}
 		try {
 			long[] keys = collect(source, rows, predicate, capacity, null);
+			if (keys == null) {
+				charge.close();
+				return null;
+			}
 			charge.adjustTo(192L + (long) keys.length * Long.BYTES);
 			return new LmdbLexicalChanges(index, keys, charge);
 		} catch (RuntimeException | Error failure) {
@@ -201,6 +205,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (source.changes != null && capacity == source.changes.keys.length) {
 			return source.changes.keys;
 		}
+		if (capacity > BATCH_SIZE) {
+			return compact(source, rows, predicate, checkpoint);
+		}
 		long[] changed = new long[capacity];
 		if (source.changes != null) {
 			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.keys.length);
@@ -214,6 +221,52 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 		}
 		return used == capacity ? changed : Arrays.copyOf(changed, used);
+	}
+
+	// On overflow, only the latest incoming row for each key can supersede a previous
+	// correction. A tombstone needs no candidate. Stale original postings still pass
+	// through the reader's visibility check, and reinsertion creates a new correction.
+	private static long[] compact(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {
+		long[] previous = source.changes == null ? null : source.changes.keys;
+		long[] deleted = previous == null ? null : new long[(previous.length + 63) >>> 6];
+		long[] changed = new long[BATCH_SIZE];
+		int[] used = { 0 };
+		rows.forEachLatestRow((generation, generationIndex, row) -> {
+			if (checkpoint != null) {
+				checkpoint.run();
+			}
+			if (generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					|| generation.rowPredicateAt(row) != predicate) {
+				return;
+			}
+			long key = generation.rowKeyAt(row);
+			int prior = previous == null ? -1 : Arrays.binarySearch(previous, key);
+			if (generation.tombstoneAt(row)) {
+				if (prior >= 0) {
+					deleted[prior >>> 6] |= 1L << prior;
+				}
+			} else if (prior < 0 && used[0] < BATCH_SIZE) {
+				changed[used[0]++] = key;
+			} else if (prior < 0) {
+				used[0]++;
+			}
+		});
+		int count = used[0];
+		if (count > BATCH_SIZE) {
+			return null;
+		}
+		if (previous != null) {
+			for (int i = 0; i < previous.length; i++) {
+				if ((deleted[i >>> 6] & (1L << i)) == 0) {
+					if (count == BATCH_SIZE) {
+						return null;
+					}
+					changed[count++] = previous[i];
+				}
+			}
+		}
+		Arrays.sort(changed, 0, count);
+		return count == BATCH_SIZE ? changed : Arrays.copyOf(changed, count);
 	}
 
 	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
@@ -232,6 +285,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		long[] changed = rows == null ? source.changes.keys : collect(source, rows, predicate, capacity, checkpoint);
+		if (changed == null) {
+			return null;
+		}
 		return new ToIntFunction<>() {
 			private boolean pending = true;
 			private long[] single = first;

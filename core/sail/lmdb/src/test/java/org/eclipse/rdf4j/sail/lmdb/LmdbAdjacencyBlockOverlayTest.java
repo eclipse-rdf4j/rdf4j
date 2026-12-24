@@ -123,6 +123,67 @@ class LmdbAdjacencyBlockOverlayTest {
 	}
 
 	@Test
+	void replacementAtCorrectionLimitPreservesBothSnapshots() {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var initial = incomingRange(1, 1, 4096);
+		long removed = ValueIds.createId(ValueIds.T_LITERAL, 4096);
+		long added = ValueIds.createId(ValueIds.T_LITERAL, 4097);
+		var update = generation(2, removed, added);
+		when(update.rowPlaneAt(anyInt())).thenReturn(plane);
+		when(update.tombstoneAt(0)).thenReturn(true);
+		var replacement = indexed(update);
+		var restore = generation(3, removed, added);
+		when(restore.rowPlaneAt(anyInt())).thenReturn(plane);
+		when(restore.tombstoneAt(1)).thenReturn(true);
+		var reinsertion = indexed(restore);
+		var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+		header[1] = 1;
+		try (var table = LmdbPageSummaries.create(3, account)) {
+			for (int i = 0; i < 3; i++) {
+				assertThat(table.install(plane + 4 * i, 1, 0, header, 0)).isTrue();
+			}
+			var source = table.plane(plane);
+			source.characters = LmdbCharacterSummary.create(account,
+					LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+			source.characters.enableTrigrams(account);
+			long first = ValueIds.createId(ValueIds.T_LITERAL, 1);
+			source.characters.add(first, "helmet".toCharArray(), 6, 6, 1);
+			var pinned = table.plane(plane + 4);
+			pinned.changes = LmdbLexicalChanges.fold(source, initial, 130, account);
+			assertThat(pinned.changes).isNotNull();
+			var current = table.plane(plane + 8);
+			long before = account.totalChargedBytes();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+			assertThat(LmdbLexicalChanges.fold(pinned, replacement, 130, account)).isNull();
+			account.clearRefusalForTest();
+			assertThat(account.totalChargedBytes()).isEqualTo(before);
+			current.changes = LmdbLexicalChanges.fold(pinned, replacement, 130, account);
+			assertThat(current.changes).isNotNull();
+			var ids = new long[4096];
+			for (var stream : List.of(LmdbLexicalChanges.batches(pinned, replacement, 130, "helmet", true, null),
+					LmdbLexicalChanges.batches(current, null, 130, "helmet", true, null))) {
+				assertThat(stream.applyAsInt(ids)).isEqualTo(ids.length);
+				assertThat(ids).contains(first, added).doesNotContain(removed).doesNotHaveDuplicates();
+				assertThat(stream.applyAsInt(ids)).isZero();
+			}
+			var restored = LmdbLexicalChanges.batches(current, reinsertion, 130, "helmet", true, null);
+			assertThat(restored.applyAsInt(ids)).isEqualTo(ids.length);
+			assertThat(ids).contains(first, removed).doesNotContain(added).doesNotHaveDuplicates();
+			assertThat(restored.applyAsInt(ids)).isZero();
+			var old = LmdbLexicalChanges.batches(pinned, null, 130, "helmet", true, null);
+			assertThat(old.applyAsInt(ids)).isEqualTo(ids.length);
+			assertThat(ids).contains(first, removed).doesNotContain(added);
+			assertThat(old.applyAsInt(ids)).isZero();
+		} finally {
+			initial.release();
+			replacement.release();
+			reinsertion.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void repeatedEditsConsumeOnlyDistinctCorrectionSlots() {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
