@@ -43,6 +43,46 @@ final class LmdbNativeLexicalCandidates {
 	// Three posting/intersection buffers and one run handle per candidate, with headers.
 	static final long WORKSPACE_BYTES = 4L * LIMIT * Long.BYTES + 256L;
 
+	// A rejected open need not imply a scan. A second posting, bound lookup or other strategy may still win.
+	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row) {
+		boolean lower = recipe.mode() == CaseMode.LOWER;
+		var cancellation = row.cursorCancellation();
+		var target = row.telemetryTarget;
+		if (target == null || !target.isRuntimeTelemetryEnabled()) {
+			return view.lexicalCandidateBatches(recipe.needle(), lower, cancellation::checkpointNow);
+		}
+		var probe = new NativeAdjacency.LexicalPostingProbe() {
+			long skipped;
+			long saturated;
+			long refused;
+
+			@Override
+			public void run() {
+				cancellation.checkpointNow();
+			}
+
+			@Override
+			public void skippedWindow(boolean saturation, boolean refusal) {
+				skipped++;
+				saturated += saturation ? 1 : 0;
+				refused += refusal ? 1 : 0;
+			}
+		};
+		var stream = view.lexicalCandidateBatches(recipe.needle(), lower, probe);
+		LmdbNativeExplain.addRuntimeMetric(target, "lexicalBatchAttemptsActual", 1);
+		if (stream == null) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalBatchUnavailableActual", 1);
+		}
+		if (probe.skipped > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalIncompleteWindowsActual", probe.skipped);
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalSaturatedWindowsActual", probe.saturated);
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalRefusedWindowsActual", probe.refused);
+			LmdbNativeExplain.addRuntimeMetric(target,
+					stream == null ? "lexicalIncompleteWithoutStreamActual" : "lexicalIncompleteWithStreamActual", 1);
+		}
+		return stream;
+	}
+
 	/** One necessary gram for repeated bound probes. Collisions and stale positives require the original filter. */
 	static final class PostingFilter implements AutoCloseable {
 		private static final int WORDS = 4096;
@@ -87,8 +127,8 @@ final class LmdbNativeLexicalCandidates {
 				// The caller's outgoing probe can still have an open iterator. Borrow an independent view.
 				try (var lookup = row.source.newProbe(row.cursorCancellation());
 						var view = lookup.adjacency(predicate, false)) {
-					if (view == null || !(view.lexicalCandidateBatches(search.needle(), lower,
-							row.cursorCancellation()::checkpointNow) instanceof NativeAdjacency.LexicalPostingBatches list)
+					if (view == null
+							|| !(openBatches(view, search, row) instanceof NativeAdjacency.LexicalPostingBatches list)
 							|| !list.visitDriver(result::add)) {
 						return null;
 					}
@@ -334,7 +374,7 @@ final class LmdbNativeLexicalCandidates {
 			if (small != null) {
 				return append(small, small.length);
 			}
-			var stream = view.lexicalCandidateBatches(recipe.needle(), lower, row.cursorCancellation()::checkpointNow);
+			var stream = openBatches(view, recipe, row);
 			if (stream == null) {
 				return false;
 			}
@@ -1229,8 +1269,7 @@ final class LmdbNativeLexicalCandidates {
 		int count;
 		int limit = LIMIT;
 		if (ids == null) {
-			var batches = view.lexicalCandidateBatches(recipe.needle(), recipe.mode() == CaseMode.LOWER,
-					row.cursorCancellation()::checkpointNow);
+			var batches = openBatches(view, recipe, row);
 			if (batches == null) {
 				return null;
 			}

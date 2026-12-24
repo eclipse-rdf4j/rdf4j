@@ -160,6 +160,10 @@ The `Adjacency lexical` completion line reports page installation separately fro
 - `discardedBuckets` counts all 262,144 buckets for each entirely discarded anchor index. Individual reasons are unavailable after discard.
 - `incompleteBuckets` sums saturated, refused and discarded buckets across indexes, subtracting the overlap once. The separate `anchorCoverage` fraction describes feature sampling.
 
+For an executed query with runtime telemetry, `lexicalBatchAttemptsActual` counts completed attempts to open a candidate stream. `lexicalBatchUnavailableActual` counts the attempts that returned no stream. Planning, small arrays and interrupted opens do not increment either metric.
+
+When the search skips incomplete fingerprint windows, `lexicalIncompleteWindowsActual` counts each skipped occurrence examined during selection, including repeats. `lexicalSaturatedWindowsActual` and `lexicalRefusedWindowsActual` can overlap. `lexicalIncompleteWithStreamActual` and `lexicalIncompleteWithoutStreamActual` count the affected opens by outcome. A successful open may still lose to another strategy. An unavailable stream alone does not prove a dictionary scan. Check the selected route and actual row and ID counts alongside these metrics.
+
 ## Developer checklist and contract sources
 
 When changing this subsystem, preserve the invariants that one publication is snapshot-coherent, a missing revision becomes a gap, row absence requires a coverage proof, and every native allocation has one memory-charge owner with an explicit final-release path. For new optional projections, state whether inconsistency invalidates only that projection or the whole base; do not let a projection-level mismatch leak into unrelated rows. For new codecs, validate counts, ordinals, references and lengths before native access, and keep format-version scope explicit.

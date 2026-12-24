@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -332,6 +333,23 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(1, distribution.saturatedBuckets);
 			assertEquals(1, distribution.refusedBuckets);
 			assertEquals(0, distribution.bothCauses);
+			int[] skipped = new int[2];
+			var observer = new LexicalPostingProbe() {
+				@Override
+				public void run() {
+					// No cancellation requested.
+				}
+
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+					skipped[0] += saturated ? 1 : 0;
+					skipped[1] += refused ? 1 : 0;
+				}
+			};
+			assertNull(fold.candidates("abcde", observer));
+			assertArrayEquals(new int[] { 1, 0 }, skipped);
+			assertNotNull(fold.candidates("snowy/quiet", observer));
+			assertArrayEquals(new int[] { 1, 1 }, skipped);
 			assertEquals(1, account.searchBudgetRefusals());
 			assertEquals(0, account.searchHeapRefusals());
 			assertNull(account.tryChargeSearch(Runtime.getRuntime().maxMemory()));

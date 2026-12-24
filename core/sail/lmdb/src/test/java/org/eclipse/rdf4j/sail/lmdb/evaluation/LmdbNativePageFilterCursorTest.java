@@ -35,12 +35,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -62,6 +64,49 @@ import org.junitpioneer.jupiter.DefaultLocale;
 import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void incompleteWindowsAreIndependentOfStreamAvailability(boolean available) {
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance(), target);
+		var view = mock(NativeAdjacency.class);
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(true), any())).thenAnswer(call -> {
+			NativeAdjacency.LexicalPostingProbe probe = call.getArgument(2);
+			probe.run();
+			probe.skippedWindow(true, true);
+			probe.skippedWindow(true, false);
+			return available ? (ToIntFunction<long[]>) ids -> 0 : null;
+		});
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		assertThat(LmdbNativeLexicalCandidates.resolve(view, recipe, row) != null).isEqualTo(available);
+		assertThat(target.getLongMetricActual("lexicalBatchAttemptsActual")).isOne();
+		assertThat(target.getLongMetricActual("lexicalIncompleteWindowsActual")).isEqualTo(2);
+		assertThat(target.getLongMetricActual("lexicalSaturatedWindowsActual")).isEqualTo(2);
+		assertThat(target.getLongMetricActual("lexicalRefusedWindowsActual")).isOne();
+		assertThat(target.getLongMetricActual("lexicalIncompleteWithStreamActual")).isEqualTo(available ? 1 : -1);
+		assertThat(target.getLongMetricActual("lexicalIncompleteWithoutStreamActual")).isEqualTo(available ? -1 : 1);
+	}
+
+	@Test
+	void unavailablePostingStreamRecordsAttemptWithoutClaimingAScan() {
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance(), target);
+		var view = mock(NativeAdjacency.class);
+		var recipe = LmdbNativeStringMatcher.compile("helmet", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		assertThat(LmdbNativeLexicalCandidates.resolve(view, recipe, row)).isNull();
+		assertThat(target.getLongMetricActual("lexicalBatchAttemptsActual")).isOne();
+		assertThat(target.getLongMetricActual("lexicalBatchUnavailableActual")).isOne();
+		assertThat(target.getLongMetricActual("lexicalCandidateScansActual")).isLessThanOrEqualTo(0L);
+	}
+
 	@ParameterizedTest
 	@DefaultLocale("en")
 	@ValueSource(strings = { "noRow", "anotherObject", "unknown", "twoObjects", "shared", "unordered",

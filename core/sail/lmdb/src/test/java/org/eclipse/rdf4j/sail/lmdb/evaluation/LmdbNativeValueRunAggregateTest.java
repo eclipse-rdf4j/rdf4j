@@ -630,6 +630,9 @@ class LmdbNativeValueRunAggregateTest {
 					assertThat(rows.stream().map(row -> row.getValue("item")).distinct().count()).isEqualTo(expected);
 				}
 				var telemetry = posting.explain(Explanation.Level.Telemetry);
+				assertThat(telemetry.toString())
+						.containsPattern("lexicalBatchAttemptsActual=1\\b")
+						.doesNotContain("lexicalBatchUnavailableActual=", "lexicalIncompleteWindowsActual=");
 				assertThat(telemetry.toString()).contains("LEXICAL_CANDIDATES");
 				assertThat(telemetry.toJson())
 						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*" + expected + "\\b");

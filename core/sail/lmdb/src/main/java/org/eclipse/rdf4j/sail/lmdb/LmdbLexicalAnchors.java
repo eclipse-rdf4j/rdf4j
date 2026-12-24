@@ -27,6 +27,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 
 /**
  * Retain sampled five-letter windows, phrases, long runs and Han pairs. One threshold applies to all IDs in the
@@ -993,6 +994,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			for (int key = reader.advance(cp, coverage); key != -1; key = reader.takeExtra()) {
 				int frequency = frequency(key);
 				if (frequency >= SATURATED) {
+					if (checkpoint instanceof LexicalPostingProbe probe) {
+						probe.skippedWindow((frequency & SATURATED) != 0, (frequency & REFUSED) != 0);
+					}
 					continue;
 				}
 				// Counts start at promotion and include collisions. Use them only to rank
