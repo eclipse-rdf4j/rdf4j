@@ -3352,6 +3352,12 @@ public interface NativeLmdbQuerySource {
 		return 0;
 	}
 
+	/** Probe hint only. Every page or object still requires an exact decision, including on all-positive masks. */
+	@InternalUseOnly
+	default boolean hasTrigramMembership(long predicate, long key) {
+		return estimatedTrigramRejection(predicate, key) > 0;
+	}
+
 	/** Sampling hint for incoming FILTER work only. Zero also covers unknown membership. */
 	@InternalUseOnly
 	default double estimatedTrigramRejection(long predicate, long key) {

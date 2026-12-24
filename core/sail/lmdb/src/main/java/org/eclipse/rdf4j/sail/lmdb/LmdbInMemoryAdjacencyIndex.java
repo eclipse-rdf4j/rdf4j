@@ -711,6 +711,28 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return p != null && pages == p.pages ? p.lexicalRuns(page) : null;
 	}
 
+	// Even a mask with no rejections can save every dictionary lookup. Probe at most eight
+	// block directories without reading masks or updating recency. A miss only declines reuse.
+	boolean hasTrigramMembership(long ordinal, long key) {
+		var current = summaries;
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = current == null ? null : keyDomain(ordinal, plane);
+		if (domain == null) {
+			return false;
+		}
+		int slot = iriPrefixSlot(ordinal, plane);
+		long pages = domain.pageCount();
+		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
+		int samples = (int) Math.min(8, groups);
+		for (int i = 0; i < samples; i++) {
+			long page = groups <= samples ? (long) i * LEXICAL_GROUP_PAGES : (2 * i + 1) * pages / (2 * samples);
+			if (current.hasTrigramMembership(slot, page, key)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	// Cost hint only. Missing pages contribute no savings. Never turn the sample into a cardinality bound.
 	double estimatedTrigramRejection(long ordinal, long key) {
 		var current = summaries;

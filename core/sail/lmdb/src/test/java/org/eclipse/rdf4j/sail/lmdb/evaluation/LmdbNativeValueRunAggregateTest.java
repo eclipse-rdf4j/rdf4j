@@ -1377,20 +1377,20 @@ class LmdbNativeValueRunAggregateTest {
 			connection.begin();
 			for (int i = 0; i < 8192; i++) {
 				connection.add(vf.createIRI("urn:s" + (i % 32)), label,
-						vf.createLiteral((i >= 8160 ? "com" : "other") + i + (i % 64 == 0 ? "cat" : ""), "en"));
+						vf.createLiteral((i >= 8160 ? "com" : "other") + i + (i % 64 == 0 ? "cat" : "") + "all", "en"));
 			}
 			for (int i = 0; i < 4; i++) {
 				connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:gate"), vf.createIRI("urn:g"));
 			}
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String needle : List.of("zzz", "com")) {
+			for (String needle : List.of("zzz", "com", "all")) {
 				String body = "?s <urn:label> ?o FILTER(CONTAINS(?o,'" + needle + "'))";
 				var seed = (SailTupleQuery) connection
 						.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
 				seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
-				boolean found = needle.equals("com");
-				assertPositionCount(seed, found ? 32 : 0);
+				boolean found = !needle.equals("zzz");
+				assertPositionCount(seed, needle.equals("all") ? 8192 : found ? 32 : 0);
 				if (shape.equals("ask")) {
 					var ask = connection.prepareBooleanQuery("ASK WHERE { " + body + " }");
 					assertThat(ask.evaluate()).isEqualTo(found);
@@ -1402,7 +1402,7 @@ class LmdbNativeValueRunAggregateTest {
 					var join = (SailTupleQuery) connection.prepareTupleQuery(
 							"SELECT ?s WHERE { ?s <urn:gate> ?g . " + body + " }");
 					try (var rows = join.evaluate()) {
-						assertThat(rows.stream().count()).isEqualTo(found ? 4 : 0);
+						assertThat(rows.stream().count()).isEqualTo(needle.equals("all") ? 1024 : found ? 4 : 0);
 					}
 					assertThat(join.explain(Explanation.Level.Telemetry).toString())
 							.contains("lexicalMembershipProbesActual=")
@@ -1434,6 +1434,16 @@ class LmdbNativeValueRunAggregateTest {
 						assertThat(telemetry).doesNotContain("lexicalMembershipProbesActual=");
 					}
 				}
+				var positive = connection.prepareTupleQuery("SELECT ?s WHERE { ?s <urn:gate> ?g . ?s <urn:label> ?o "
+						+ "FILTER(CONTAINS(?o,'all') && CONTAINS(?o,'cat')) }");
+				try (var rows = positive.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("s")).toList())
+							.hasSize(128)
+							.containsOnly(vf.createIRI("urn:s0"));
+				}
+				assertThat(positive.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipProbesActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 			}
 		} finally {
 			repo.shutDown();

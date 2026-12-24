@@ -747,6 +747,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active != null && active.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
 	public double estimatedTrigramRejection(long predicate, long key) {
 		var active = onlyActiveSource();
 		return active == null ? 0 : active.estimatedTrigramRejection(predicate, key);
@@ -1750,6 +1756,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public double estimatedLiteralPageFraction(long predicate) {
 			return delegate.estimatedLiteralPageFraction(predicate);
+		}
+
+		@Override
+		public boolean hasTrigramMembership(long predicate, long key) {
+			return delegate.hasTrigramMembership(predicate, key);
 		}
 
 		@Override

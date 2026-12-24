@@ -48,27 +48,31 @@ final class LmdbLexicalMembership {
 		lastUse = clock = next == null ? 1 : next.clock + 1;
 	}
 
-	static int rejectedRows(LmdbLexicalMembership head, long key) {
+	static LmdbLexicalMembership feature(LmdbLexicalMembership head, long key) {
 		for (var entry = head; entry != null; entry = entry.next) {
 			if (entry.key == key) {
-				return entry.rejectedRows;
-			}
-		}
-		return 0;
-	}
-
-	static Positions find(LmdbLexicalMembership head, long page, long key, boolean consume) {
-		for (var entry = head; entry != null; entry = entry.next) {
-			if (entry.key == key) {
-				var positions = entry.pages[(int) (page % LEXICAL_GROUP_PAGES)];
-				// Without competition even per-object join probes can stay read-only.
-				if (positions != null && consume && head.pendingKey != 0) {
-					entry.lastUse = ++head.clock;
-				}
-				return positions;
+				return entry;
 			}
 		}
 		return null;
+	}
+
+	static int rejectedRows(LmdbLexicalMembership head, long key) {
+		var entry = feature(head, key);
+		return entry == null ? 0 : entry.rejectedRows;
+	}
+
+	static Positions find(LmdbLexicalMembership head, long page, long key, boolean consume) {
+		var entry = feature(head, key);
+		if (entry == null) {
+			return null;
+		}
+		var positions = entry.pages[(int) (page % LEXICAL_GROUP_PAGES)];
+		// Without competition even per-object join probes can stay read-only.
+		if (positions != null && consume && head.pendingKey != 0) {
+			entry.lastUse = ++head.clock;
+		}
+		return positions;
 	}
 
 	private LmdbLexicalMembership replacement(long candidate, int index) {

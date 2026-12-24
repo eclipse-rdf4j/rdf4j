@@ -16276,6 +16276,13 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean hasTrigramMembership(long predicate, long key) {
+			checkOpen();
+			return explicit && directAdjacency != null && hasStatementsInSource()
+					&& directAdjacency.hasTrigramMembership(exactAdjacencyView(false), predicate, key);
+		}
+
+		@Override
 		public double estimatedTrigramRejection(long predicate, long key) {
 			checkOpen();
 			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
@@ -18409,6 +18416,12 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
 					? directAdjacency.estimatedLiteralPageFraction(adjacencyView, predicate)
 					: 0D);
+		}
+
+		@Override
+		public boolean hasTrigramMembership(long predicate, long key) {
+			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
+					&& directAdjacency.hasTrigramMembership(adjacencyView, predicate, key));
 		}
 
 		@Override

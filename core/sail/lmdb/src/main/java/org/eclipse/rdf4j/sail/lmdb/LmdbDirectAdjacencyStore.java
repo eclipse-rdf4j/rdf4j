@@ -4327,6 +4327,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return plane == null || plane.pages == 0 ? 0 : (double) plane.literals / plane.pages;
 	}
 
+	boolean hasTrigramMembership(LmdbAdjacencyReadView view, long predicate, long key) {
+		long ordinal = lexicalCostOrdinal(view, predicate);
+		return ordinal >= 0 && view.state().base().hasTrigramMembership(ordinal, key);
+	}
+
 	double estimatedTrigramRejection(LmdbAdjacencyReadView view, long predicate, long key) {
 		long ordinal = lexicalCostOrdinal(view, predicate);
 		return ordinal < 0 ? 0 : view.state().base().estimatedTrigramRejection(ordinal, key);

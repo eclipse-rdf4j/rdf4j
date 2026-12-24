@@ -975,6 +975,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		return !synthetic(predicate) && delegate.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
 	public double estimatedTrigramRejection(long predicate, long key) {
 		return synthetic(predicate) ? 0 : delegate.estimatedTrigramRejection(predicate, key);
 	}

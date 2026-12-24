@@ -79,7 +79,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 			return single.tree.promising(row.source, predicate) ? single : null;
 		}
 		long key = single.singleKey();
-		return key != 0 && row.source.estimatedTrigramRejection(predicate, key) > 0 ? single : null;
+		return key != 0 && row.source.hasTrigramMembership(predicate, key) ? single : null;
 	}
 
 	static MaskTree learnedMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
@@ -146,7 +146,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		boolean promising(NativeLmdbQuerySource source, long predicate) {
-			return key != 0 ? source.estimatedTrigramRejection(predicate, key) > 0
+			return key != 0 ? source.hasTrigramMembership(predicate, key)
 					: left.promising(source, predicate) && right.promising(source, predicate);
 		}
 
