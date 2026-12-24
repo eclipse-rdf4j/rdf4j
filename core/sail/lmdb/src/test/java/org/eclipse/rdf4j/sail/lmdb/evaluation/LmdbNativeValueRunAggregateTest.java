@@ -18,6 +18,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -50,6 +51,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -841,7 +844,7 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
-	void irPrunesOutgoingLabelsAfterSubjectSelection(@TempDir File dir) {
+	void irPrunesOutgoingLabelsAfterSubjectSelection(@TempDir File dir) throws IOException {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -888,7 +891,8 @@ class LmdbNativeValueRunAggregateTest {
 						.extracting(row -> row.getValue("label").stringValue())
 						.containsExactlyInAnyOrderElementsOf(expected);
 			}
-			assertThat(automatic.explain(Explanation.Level.Telemetry).toJson())
+			var drain = automatic.explain(Explanation.Level.Telemetry).toJson();
+			assertThat(drain)
 					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*1\\b")
 					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*8295\\b")
 					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*2766\\b");
@@ -911,6 +915,25 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(pair.explain(Explanation.Level.Telemetry).toJson())
 					.containsPattern("\"lexicalSubjectChecksOpenedActual\"\\s*:\\s*0\\b")
 					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*1\\b");
+
+			// A productive check must still stop at the slice. Without ORDER BY, any sub-bag is valid.
+			var partial = connection.prepareTupleQuery(select + " LIMIT 40");
+			try (var rows = partial.evaluate()) {
+				var result = rows.stream().toList();
+				assertThat(result).hasSize(40);
+				var remaining = new ArrayList<>(complete);
+				for (var binding : result) {
+					assertThat(remaining).contains(binding);
+					remaining.remove(binding);
+				}
+			}
+			var mapper = new ObjectMapper();
+			var work = mapper.readTree(partial.explain(Explanation.Level.Telemetry).toJson())
+					.required("longMetricsActual");
+			assertThat(work.required("lexicalSubjectChecksOpenedActual").longValue()).isOne();
+			String residuals = "nativeRowTermDomainEvaluationsActual";
+			assertThat(work.required(residuals).longValue()).isPositive()
+					.isLessThan(mapper.readTree(drain).required("longMetricsActual").required(residuals).longValue());
 
 			// Every subject qualifies here, so the extra probe cannot save a dictionary read.
 			for (var suffix : List.of("", " LIMIT 300")) {
