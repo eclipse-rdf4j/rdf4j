@@ -33,6 +33,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
+import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -388,6 +389,69 @@ final class LmdbNativePageFilterCursorTest {
 		assertThat(matches).isEqualTo(1024);
 		assertThat(extra).isLessThan(64);
 		assertThat(probes.get()).isBetween(1, 64);
+	}
+
+	@ParameterizedTest
+	@DefaultLocale("en")
+	@ValueSource(strings = { "late", "pastEnd", "cancel", "shortTail", "huge" })
+	void orderedLexicalDomainSkipsEmptyBlocks(String path) throws Exception {
+		var incoming = mock(NativeAdjacency.class);
+		var source = mock(NativeAdjacency.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(probe.adjacency(55, false)).thenReturn(incoming);
+		when(incoming.lexicalCandidates("helmet", true)).thenReturn(new long[] { 101 });
+		when(incoming.find(101)).thenReturn(1L);
+		when(incoming.size(1)).thenReturn(1L);
+		when(incoming.neighborAt(1, 0)).thenReturn(Long.MIN_VALUE);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(anyLong())).thenReturn(true);
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.LOWER);
+		var restriction = new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory);
+		int length = path.equals("huge") ? Integer.MAX_VALUE : 128 * 8192 + 3;
+		long start = switch (path) {
+		case "pastEnd" -> length;
+		case "shortTail", "huge" -> length - 3;
+		default -> 113 * 8192 - 1;
+		};
+		LongUnaryOperator key = i -> i < start ? Long.MAX_VALUE
+				: i < start + 3 ? Long.MIN_VALUE : Long.MIN_VALUE + 1;
+		var probes = new AtomicInteger();
+		var copies = new AtomicInteger();
+		when(source.neighborInContextSpan(eq(9L), anyLong())).thenAnswer(call -> {
+			long offset = call.getArgument(1);
+			assertThat(offset).isBetween(0L, length - 1L);
+			if (probes.incrementAndGet() == 2 && path.equals("cancel")) {
+				throw new CancellationException();
+			}
+			return key.applyAsLong(offset);
+		});
+		when(source.copyNeighbors(eq(9L), anyLong(), anyInt(), any(long[].class), eq(0))).thenAnswer(call -> {
+			long from = call.getArgument(1);
+			int n = call.getArgument(2);
+			long[] block = call.getArgument(3);
+			assertThat(copies.incrementAndGet()).isLessThanOrEqualTo(4);
+			for (int i = 0; i < n; i++) {
+				block[i] = key.applyAsLong(from + i);
+			}
+			return n;
+		});
+		if (path.equals("cancel")) {
+			assertThatThrownBy(() -> restriction.beforeCopy(source, 9, length, null))
+					.isInstanceOf(CancellationException.class);
+			verify(memory).release(anyLong());
+		} else {
+			var result = restriction.beforeCopy(source, 9, length, null);
+			assertThat(result.length(0)).isEqualTo(path.equals("pastEnd") ? 0 : 3);
+			for (int i = 0; i < result.length(0); i++) {
+				assertThat(result.valueAt(0, i)).isEqualTo(Long.MIN_VALUE);
+			}
+		}
+		assertThat(probes.get()).isBetween(1, path.equals("huge") ? 40 : 18);
+		verify(incoming).close();
 	}
 
 	@ParameterizedTest

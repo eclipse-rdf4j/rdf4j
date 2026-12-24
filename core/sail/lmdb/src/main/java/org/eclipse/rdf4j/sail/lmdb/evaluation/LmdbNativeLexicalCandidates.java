@@ -1427,6 +1427,11 @@ final class LmdbNativeLexicalCandidates {
 					throw new IOException("Invalid domain block length " + n + " for " + batch);
 				}
 				from += n;
+				if (borrowed == null && n == DOMAIN_BLOCK && length - from > DOMAIN_BLOCK
+						&& (block[n - 1] ^ Long.MIN_VALUE) < subjects[next]) {
+					from = skipEmptyBlocks(source, run, from, length, subjects[next]);
+					continue;
+				}
 				n += offset;
 				int low = offset;
 				while (next < subjects.length && subjects[next] <= (block[n - 1] ^ Long.MIN_VALUE)) {
@@ -1462,6 +1467,37 @@ final class LmdbNativeLexicalCandidates {
 						length);
 			}
 			return kept;
+		}
+
+		// Gallop over full blocks after a miss. A fence equal to the target can contain
+		// the first of several contexts, so only strictly smaller fences can be skipped.
+		private int skipEmptyBlocks(NativeAdjacency source, long run, int from, int length, long target) {
+			int blocks = (length - from) / DOMAIN_BLOCK;
+			int low = 0;
+			int high = 1;
+			while (true) {
+				row.cursorCancellation().checkpointNow();
+				long last = source.neighborInContextSpan(run, from + high * DOMAIN_BLOCK - 1);
+				if ((last ^ Long.MIN_VALUE) >= target) {
+					break;
+				}
+				low = high;
+				if (low == blocks) {
+					return from + low * DOMAIN_BLOCK;
+				}
+				high = Math.min(blocks, high * 2);
+			}
+			while (low + 1 < high) {
+				row.cursorCancellation().checkpointNow();
+				int mid = (low + high) >>> 1;
+				long last = source.neighborInContextSpan(run, from + mid * DOMAIN_BLOCK - 1);
+				if ((last ^ Long.MIN_VALUE) < target) {
+					low = mid;
+				} else {
+					high = mid;
+				}
+			}
+			return from + low * DOMAIN_BLOCK;
 		}
 	}
 
