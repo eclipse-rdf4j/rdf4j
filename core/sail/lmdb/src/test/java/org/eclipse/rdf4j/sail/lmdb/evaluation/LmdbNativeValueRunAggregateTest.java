@@ -2118,12 +2118,17 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@CsvSource({ "irKernel,irAggregate", "irKernelInterpreted,irAggregateInterpreted",
+			"irKernel,irAggregateParallel", "irKernelInterpreted,irAggregateParallelInterpreted" })
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 	@DefaultLocale("en")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void batchesFoldedIdentifierSpills(String strategy, @TempDir File dir) {
+	void batchesFoldedIdentifierSpills(String strategy, String aggregate, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -2160,6 +2165,33 @@ class LmdbNativeValueRunAggregateTest {
 			assertThat(select.explain(Explanation.Level.Telemetry).toString())
 					.contains("lexicalMembershipPagesActual=")
 					.doesNotContain("dictionaryBatchRootsActual=", "nativeIrValueFilterEvaluationsActual=");
+
+			for (String needle : List.of("gro0825", "gro0824")) {
+				boolean learned = needle.equals("gro0824");
+				String body = " WHERE { ?s <urn:inventory> ?id FILTER(CONTAINS(LCASE(STR(?id)), '" + needle + "')) }";
+				var count = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+				count.setIncludeInferred(false);
+				count.setLmdbResultCacheRequested(false);
+				count.setForcedLmdbExecutionStrategy(aggregate);
+				var plan = count.explain(Explanation.Level.Telemetry).toString();
+				assertThat(plan).as(needle)
+						.contains(learned ? "lexicalMembershipPagesActual=" : "dictionaryBatchRootsActual=")
+						.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+				if (learned) {
+					assertThat(plan).doesNotContain("dictionaryBatchRootsActual=");
+				}
+				try (var rows = count.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo(learned ? "1025" : "4097");
+					assertThat(rows.hasNext()).isFalse();
+				}
+				var projection = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?id" + body);
+				projection.setIncludeInferred(false);
+				projection.setLmdbResultCacheRequested(false);
+				projection.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(projection.explain(Explanation.Level.Telemetry).toString())
+						.contains("lexicalMembershipPagesActual=")
+						.doesNotContain("dictionaryBatchRootsActual=", "nativeIrValueFilterEvaluationsActual=");
+			}
 		} finally {
 			repo.shutDown();
 		}

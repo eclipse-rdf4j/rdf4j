@@ -516,7 +516,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
 			if (recipe != null) {
 				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
-					program.foldedMembership(matchingRows(), recipe, this);
+					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);
 				}
 				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
 			}
