@@ -344,6 +344,18 @@ final class NativeLexicalOps {
 			this.dot = dot;
 		}
 
+		// Unlike a sealed run, the dictionary bytes still need validation, including the suffix
+		// after an early hit. Reuse the bounded reconstruction buffer for this single label.
+		int foldedLiteral(long address, int size) {
+			if (size > label.length || LENGTH.scan(address, size, null, null) < 0) {
+				return -1;
+			}
+			for (int i = 0; i < size; i++) {
+				label[i] = MemoryUtil.memGetByte(address + i);
+			}
+			return foldedMatch(label, 0, size, foldedNeedle) >= 0 ? 1 : 0;
+		}
+
 		boolean filter(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] weights) {
 			return reducePage(view, ordinal, weights, 0) >= 0;
 		}

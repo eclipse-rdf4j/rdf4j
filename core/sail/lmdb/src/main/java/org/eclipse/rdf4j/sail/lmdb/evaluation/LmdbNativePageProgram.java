@@ -110,10 +110,13 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativeStringMatcher.Recipe foldedRecipe;
 	private NativeLexicalOps.PageReducer foldedScan;
 
-	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe) {
+	private AdjacencyPageCursor foldedPage;
+
+	void foldedMembership(long[] scratch, LmdbNativeStringMatcher.Recipe recipe, LmdbNativeKernelHooks owner) {
 		rowMembership(LmdbNativeLexicalCandidates.foldedRowKey(recipe), scratch);
 		if (!row.remainingDemand().bounded()) {
 			foldedRecipe = recipe;
+			dictionaryOwner = owner;
 		}
 	}
 
@@ -136,11 +139,15 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			}
 		}
 		Arrays.fill(mask, 0, (count + 63) >>> 6, 0L);
-		if (foldedScan.reducePage(view, pageOrdinal, mask, count) < 0) {
-			return false;
+		if (foldedScan.reducePage(view, pageOrdinal, mask, count) >= 0) {
+			scannedPages++;
+		} else {
+			if (foldedPage == null || foldedPage.rowCount() != count || batchWeight(foldedPage, mask) < 0) {
+				return false;
+			}
+			row.cancellation.check();
 		}
 		learning = null;
-		scannedPages++;
 		if (trigram != 0) {
 			view.publishTrigramMatches(pageOrdinal, trigram, mask, count);
 		}
@@ -253,6 +260,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		scanFilter = filter;
 	}
 
+	private long batchWeight(AdjacencyPageCursor page, long[] matches) {
+		if (dictionaryOwner != null) {
+			dictionary = dictionaryOwner.dictionaryBatch(dictionaryOperation, foldedScan);
+			dictionaryOwner = null;
+		}
+		if (dictionary == null) {
+			return -1;
+		}
+		if (matches != null) {
+			// A declining page decoder may have produced a partial mask.
+			Arrays.fill(matches, 0, (page.rowCount() + 63) >>> 6, 0L);
+		}
+		long weight = dictionary.reduce(page, row, matches);
+		if (weight >= 0) {
+			batchRoots += page.rowCount();
+		}
+		return weight;
+	}
+
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		int hits = rowOnly || mask == null || scanFilter == null ? -1
@@ -300,24 +326,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			scannedPages++;
 		} else {
 			// Leave first-pass learning, unsupported terms and incomplete pages on the scalar path.
-			if (learning != null) {
+			if (learning != null || (value = batchWeight(page, learn ? mask : null)) < 0) {
 				return -1;
 			}
-			if (dictionaryOwner != null) {
-				dictionary = dictionaryOwner.dictionaryBatch(dictionaryOperation);
-				dictionaryOwner = null;
-			}
-			if (dictionary == null) {
-				return -1;
-			}
-			if (learn) {
-				// A declining page decoder may have produced a partial mask.
-				Arrays.fill(mask, 0, (rows + 63) >>> 6, 0L);
-			}
-			if ((value = dictionary.reduce(page, row, learn ? mask : null)) < 0) {
-				return -1;
-			}
-			batchRoots += page.rowCount();
 		}
 		learning = null;
 		if (learn) {
@@ -402,6 +413,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
+		foldedPage = foldedRecipe == null ? null : page;
 		learning = null;
 		iriPage = null;
 		onlyIris = false;
@@ -651,6 +663,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void close() {
+		foldedPage = null;
 		learning = null;
 		iriPage = null;
 		if (foldedScan != null) {

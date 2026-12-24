@@ -788,8 +788,14 @@ final class LmdbNativeValueCodec {
 		private long sum;
 
 		DictionaryBatch(ValueStore store, NativeLexicalOps operation) {
+			this(store, operation, null);
+		}
+
+		DictionaryBatch(ValueStore store, NativeLexicalOps operation, NativeLexicalOps.PageReducer folded) {
 			this.store = store;
 			literal.operation = operation;
+			literal.folded = folded;
+			literal.strAccess = folded != null;
 		}
 
 		private boolean[] accepted;
@@ -868,7 +874,7 @@ final class LmdbNativeValueCodec {
 			if (length > LmdbNativeStringMatcher.CHUNK_BYTES) {
 				return false;
 			}
-			literal.datatype = literalDatatype(store, ids[next], false);
+			literal.datatype = literalDatatype(store, ids[next], literal.strAccess);
 			if (literal.datatype == null || literal.read(address, length) != Decision.TRUE) {
 				return false;
 			}
@@ -1021,6 +1027,7 @@ final class LmdbNativeValueCodec {
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
 		private NativeLexicalOps operation;
+		private NativeLexicalOps.PageReducer folded;
 		private LmdbNativePageProgram program;
 		private long id;
 		private int result;
@@ -1085,6 +1092,10 @@ final class LmdbNativeValueCodec {
 			int lexical = header.languageOffset + header.languageLength;
 			int size = length - lexical;
 			long bytes = address + lexical;
+			if (folded != null) {
+				result = folded.foldedLiteral(bytes, size);
+				return result < 0 ? Decision.DECLINE : Decision.TRUE;
+			}
 			if (program != null && program.observing() && (header.languageLength > 0
 					|| header.referenceId == 0 || datatype == CoreDatatype.XSD.STRING)) {
 				// Reuse prefix validation for the length proof. Even a failed match must validate its suffix.

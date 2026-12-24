@@ -516,7 +516,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
 			if (recipe != null) {
 				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
-					program.foldedMembership(matchingRows(), recipe);
+					program.foldedMembership(matchingRows(), recipe, this);
 				}
 				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
 			}
@@ -531,7 +531,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return matchingRows;
 	}
 
-	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation) {
+	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation,
+			NativeLexicalOps.PageReducer folded) {
 		ValueStore store = LmdbNativeValueCodec.storeForSource(source, codec);
 		if (store == null || store.getFormat().isLegacy()
 				|| !(scratch.termAuthority() instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(store)
@@ -539,7 +540,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		dictionaryBatchReserved = true;
-		return new LmdbNativeValueCodec.DictionaryBatch(store, operation);
+		return new LmdbNativeValueCodec.DictionaryBatch(store, operation, folded);
 	}
 
 	@Override

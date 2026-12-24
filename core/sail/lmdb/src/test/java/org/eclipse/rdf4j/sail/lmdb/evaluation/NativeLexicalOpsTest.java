@@ -470,6 +470,18 @@ final class NativeLexicalOpsTest {
 				}
 			}
 			var reducer = NativeLexicalOps.foldedContainsReducer(needle);
+			for (String label : labels) {
+				try (var stack = MemoryStack.stackPush()) {
+					byte[] raw = label.getBytes(StandardCharsets.UTF_8);
+					var data = stack.malloc(raw.length + 1);
+					data.put(raw).put((byte) 0xc2).flip();
+					long address = MemoryUtil.memAddress(data);
+					assertEquals(label.toLowerCase(Locale.ROOT).contains(needle) ? 1 : 0,
+							reducer.foldedLiteral(address, raw.length), needle);
+					// Even a hit before the incomplete final scalar must decline the batch.
+					assertEquals(-1, reducer.foldedLiteral(address, raw.length + 1), needle);
+				}
+			}
 			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
 			assertEquals(0, reducer.applyAsLong(new byte[] { 0 }), needle);
 		}

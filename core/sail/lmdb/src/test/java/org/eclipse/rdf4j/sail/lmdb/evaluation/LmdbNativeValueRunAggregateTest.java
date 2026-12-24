@@ -2073,6 +2073,54 @@ class LmdbNativeValueRunAggregateTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void batchesFoldedIdentifierSpills(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:inventory");
+			String padding = "y".repeat(3000);
+			connection.begin();
+			for (int i = 0; i < 4097; i++) {
+				var label = vf.createLiteral(i + padding + (i % 5 == 0 ? "GrO0824" : "Gro0825"), "en");
+				connection.add(vf.createIRI("urn:s" + i), p, label);
+				if (i % 4 == 0) {
+					connection.add(vf.createIRI("urn:other" + i), p, label);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var select = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?id WHERE { ?s <urn:inventory> ?id "
+					+ "FILTER(CONTAINS(LCASE(STR(?id)), 'gro0824')) }");
+			select.setIncludeInferred(false);
+			select.setLmdbResultCacheRequested(false);
+			select.setForcedLmdbExecutionStrategy(strategy);
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.contains("dictionaryBatchRootsActual=")
+					.doesNotContain("nativeIrValueFilterEvaluationsActual=");
+			try (var rows = select.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("id").stringValue()).toList())
+						.hasSize(1025)
+						.allMatch(value -> value.endsWith("GrO0824"));
+			}
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.contains("lexicalMembershipPagesActual=")
+					.doesNotContain("dictionaryBatchRootsActual=", "nativeIrValueFilterEvaluationsActual=");
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void reusesLowercaseIdentifierPositionsAfterCompleteScans(String strategy, @TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
