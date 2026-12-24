@@ -25,6 +25,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+import org.eclipse.rdf4j.sail.lmdb.estimate.ChunkRowMeasure;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -117,6 +118,26 @@ final class LogicalIndexCursor implements AutoCloseable {
 		}
 		chunkLoaded = false;
 		return found ? lastTuple : null;
+	}
+
+	/**
+	 * Counts the tuples matching {@code pattern} in the first chunk whose key is greater than {@code upper}. That chunk
+	 * is the only one that can hold tuples up to {@code upper} without having its key among them. The cursor position
+	 * afterwards is unspecified; seek again before calling {@link #next()}.
+	 *
+	 * @param upper   greatest tuple of a range; every tuple matching {@code pattern} must lie at or below it
+	 * @param pattern one value per element in index order; a negative value leaves the element unbound
+	 * @return the matching tuples, 0 when {@code upper} is itself a chunk's key or no chunk ends after it
+	 */
+	long countRowsOfChunkEndingAfter(long[] upper, long[] pattern) throws IOException {
+		chunkLoaded = false;
+		encodeSeekKey(upper);
+		if (getChecked(MDB_SET_RANGE) != MDB_SUCCESS || keyVal.mv_data().equals(seekKey)) {
+			return 0;
+		}
+		loadChunk();
+		chunkLoaded = false;
+		return ChunkRowMeasure.matchingRows(chunk.countMatchingRows(pattern));
 	}
 
 	/** Returns the tuple following the current one, or {@code null} at the end of the index. */

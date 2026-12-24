@@ -77,7 +77,7 @@ A lookup now costs about the same as on `develop`. Replaying the query's recorde
 
 Writing did not get slower. Encoding a full chunk takes about 0.73 to 0.94 microseconds instead of 0.86 to 1.56 on the parent commit, and `ChunkUpdaterBenchmark` runs in roughly half the time.
 
-The module's unit tests ran 17,157 tests with 16 failures, all of which also fail on the parent commit: `LmdbMutationDatasetGrowthTest` (12), `LmdbPreflightGrowthTest.preparedClosureForecastCoversSharedNestedValues` (3) and `LmdbNativeIrAggregateParallelTest.slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts` (1). One test process was killed, most likely for lack of memory, while running `LmdbMapGrowthReplayLifecycleTest`; that class passes when run again.
+The module's unit tests ran 17,157 tests with 16 failures, all of which also fail on the parent commit: `LmdbMutationDatasetGrowthTest` (12), `LmdbPreflightGrowthTest.preparedClosureForecastCoversSharedNestedValues` (3) and `LmdbNativeIrAggregateParallelTest.slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts` (1). The last one does not fail on `lmdb-chunks`; it came with the last-tuple keys and has been fixed since, see `execplan-last-tuple-chunk-keys.md`. One test process was killed, most likely for lack of memory, while running `LmdbMapGrowthReplayLifecycleTest`; that class passes when run again.
 
 The module's integration tests ran 162 tests, of which 107 are skipped by default, with one error: `LmdbPharmaNativeRegressionInvestigationIT` exceeded the disk quota of `/tmp` while loading its data. It passes with `java.io.tmpdir` on a larger disk.
 

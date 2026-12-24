@@ -5389,7 +5389,7 @@ class TripleStore implements Closeable {
 			long[] pattern = new long[4];
 			index.toEntry(pattern, subj, pred, obj, context);
 
-			// Small ranges are counted exactly from the decoded chunks, including the chunk that starts before the
+			// Small ranges are counted exactly from the decoded chunks, including the chunk that reaches beyond the
 			// range. The page walker below only sees physical keys, one per chunk.
 			long explicitRows = countRowsWithinChunkBudget(stack, txn, index, true, minTuple, maxTuple, pattern);
 			long inferredRows = countRowsWithinChunkBudget(stack, txn, index, false, minTuple, maxTuple, pattern);
@@ -5405,12 +5405,12 @@ class TripleStore implements Closeable {
 						: index.createKeyMatcher(subj, pred, obj, context);
 				LmdbPageCardinalityEstimator.Estimate explicit = explicitRows >= 0
 						? LmdbPageCardinalityEstimator.exactRows(explicitRows)
-						: estimateRowsFromChunkKeys(stack, txn, view, explicitDbName, true, minKey, maxKey, matcher,
-								indexShape.residualFieldCount(), index, pattern);
+						: estimateRowsFromChunkKeys(stack, txn, view, explicitDbName, true, minKey, maxKey, maxTuple,
+								matcher, indexShape.residualFieldCount(), index, pattern);
 				LmdbPageCardinalityEstimator.Estimate inferred = inferredRows >= 0
 						? LmdbPageCardinalityEstimator.exactRows(inferredRows)
-						: estimateRowsFromChunkKeys(stack, txn, view, inferredDbName, false, minKey, maxKey, matcher,
-								indexShape.residualFieldCount(), index, pattern);
+						: estimateRowsFromChunkKeys(stack, txn, view, inferredDbName, false, minKey, maxKey, maxTuple,
+								matcher, indexShape.residualFieldCount(), index, pattern);
 				return LmdbPageCardinalityEstimator.combineDatabaseEstimates(explicit, inferred);
 			}
 		});
@@ -5465,20 +5465,33 @@ class TripleStore implements Closeable {
 	 * fill differs between parts of the index (full where statements were appended, about half full where they were
 	 * inserted in random order). When that correction does not apply, the matching chunk keys are scaled by the
 	 * database's mean rows per chunk, which the logical statement count and the physical entry count give exactly.
+	 * <p>
+	 * A chunk's key is its last tuple, so the walker misses the chunk that starts in the range and ends beyond it. The
+	 * matching rows of that chunk are counted here, for either kind of estimate.
+	 * </p>
 	 */
 	private LmdbPageCardinalityEstimator.Estimate estimateRowsFromChunkKeys(MemoryStack stack, long txn,
 			LmdbPageCardinalityEstimator.ReadView view, String dbName, boolean explicit, byte[] minKey, byte[] maxKey,
-			GroupMatcher matcher, int residualFieldCount, TripleIndex index, long[] pattern) throws IOException {
+			long[] maxTuple, GroupMatcher matcher, int residualFieldCount, TripleIndex index, long[] pattern)
+			throws IOException {
+		long rowsBeyondLastKey;
+		try (MemoryStack frame = stack.push();
+				LogicalIndexCursor cursor = new LogicalIndexCursor(frame, txn, index.getDB(explicit),
+						index.getIndexSplitPosition())) {
+			rowsBeyondLastKey = cursor.countRowsOfChunkEndingAfter(maxTuple, pattern);
+		}
 		long statements = readStatementCount(stack, txn, explicit);
 		LmdbPageCardinalityEstimator.Estimate chunkKeys = view.estimateEntriesWithQuality(dbName, minKey,
 				minKey.length, maxKey, maxKey.length, matcher, residualFieldCount,
 				chunkRowMeasure(index.getIndexSplitPosition(), pattern, statements));
 		if (chunkKeys.rowsCorrected()) {
-			return chunkKeys;
+			return LmdbPageCardinalityEstimator.addRows(chunkKeys, rowsBeyondLastKey);
 		}
 		long physicalEntries = view.totalEntries(dbName);
 		double rowsPerEntry = physicalEntries > 0 ? (double) statements / physicalEntries : 0.0d;
-		return LmdbPageCardinalityEstimator.scaleToRows(chunkKeys, rowsPerEntry, Chunks.MAX_CHUNK_SIZE);
+		return LmdbPageCardinalityEstimator.addRows(
+				LmdbPageCardinalityEstimator.scaleToRows(chunkKeys, rowsPerEntry, Chunks.MAX_CHUNK_SIZE),
+				rowsBeyondLastKey);
 	}
 
 	/**

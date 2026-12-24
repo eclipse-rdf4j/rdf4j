@@ -22,7 +22,7 @@ The user stated that backwards compatibility with stores written in the old chun
 - [x] Milestone 2: single-tuple writers (`Chunks.mergeChunk`, `Chunks.deleteFromChunk` and helpers) and the removing iterator (`LmdbRecordIterator.remove/flush`).
 - [x] Milestone 3: batch writers (`ChunkUpdater`, `ChunkRemover`, `TripleStoreIndexUpdater` paths, `TripleStore` bulk append, `PartialIndex` pair chunks, `ValueStore` term indexes).
 - [x] Milestone 4: readers (`LmdbRecordIterator.position`, `LogicalIndexCursor`, `ChunkedExactIndexCounter`, `PartialIndex` readers, `ValueStore.findTermQuad`, `TripleStore` planners and probes, estimators).
-- [ ] Milestone 5 (partial, 2026-12-23): formatter, copyright check and benchmark/JFR comparison done. Module verify has 17151 tests and 18 failures: the baseline classes plus `LmdbNativeIrAggregateParallelTest.slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts` (open, see Surprises). `ValueStoreTermIndexRecoveryTest` was fixed by making its raw-key check chunk-aware.
+- [ ] Milestone 5 (partial, 2026-12-23): formatter, copyright check and benchmark/JFR comparison done. Module verify has 17151 tests and 18 failures: the baseline classes plus `LmdbNativeIrAggregateParallelTest.slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts` (resolved on 2026-12-24, see Surprises). `ValueStoreTermIndexRecoveryTest` was fixed by making its raw-key check chunk-aware.
 
 
 ## Surprises & Discoveries
@@ -80,6 +80,7 @@ JFR CPU-time (ms/op inside the profiled runs):
   - Chunk counts per index are identical on both layouts: 135, 136 and 140 chunks for 4200 rows.
   - A new `LogicalIndexCursorTest` shows that ceiling, strict floor, last and successor match a sorted set.
   - So the flip comes from a cost input that reads raw key values; the algebra cost estimates moved by +1 (591 to 592, 34 to 35). The exact input is not yet identified.
+  - Resolved (2026-12-24): the input is `TripleStore.cardinality`. The page walker finds chunks by their keys and so misses the one chunk that reaches across an end of the range. With first-tuple keys that was the chunk before the range, with last-tuple keys it is the chunk after it. Both predicates of the test hold 1200 statements, but were estimated at 1176 and 1185 before and at 1189 and 1179 after the change, which swapped their order. `LogicalIndexCursor.countRowsOfChunkEndingAfter` now counts the rows of that chunk. Test: `CardinalityTest.cardinalityCountsRowsOfTheChunkThatReachesBeyondTheRange`.
 
 ## Context and Orientation
 
