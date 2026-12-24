@@ -437,7 +437,8 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			return measured;
 		}
 		// No sample, learned outcome or exact probe: the proved object range is the better prior than a flat 0.5.
-		return integerRanges.evidence(input, condition);
+		return integerRanges.evidence(input, condition,
+				(tested, rest) -> measuredFilterEvidence(tested, rest, inputEstimate, context));
 	}
 
 	private Optional<FilterEvidence> measuredFilterEvidence(TupleExpr input, ValueExpr condition,
@@ -676,5 +677,4 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	private static boolean valid(double rows) {
 		return Double.isFinite(rows) && rows >= 0.0d;
 	}
-
 }

@@ -35,6 +35,7 @@ import java.util.function.Consumer;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -58,6 +59,8 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -831,7 +834,7 @@ final class LmdbPackedCostModel
 					&& estimatePropertyPath(materializeRelation(query, relationId), query, context, output)) {
 				return;
 			}
-			if (estimateDecoratedFactor(materializeRelation(query, relationId), query, context, output)) {
+			if (estimateDecoratedFactor(withoutProvenConditions(query, relationId), query, context, output)) {
 				return;
 			}
 			output.setRows(Double.NaN, Double.NaN);
@@ -3058,7 +3061,9 @@ final class LmdbPackedCostModel
 			return;
 		}
 		if (query.isFilter(relationId)) {
-			setFilterPhysicalCost(context, output);
+			if (!refineConstantFilter(query, relationId, context, output)) {
+				setFilterPhysicalCost(context, output);
+			}
 		} else if (query.isSlice(relationId) && hasSelectedUnarySpine(query, relationId, context)) {
 			// The join population proof can stop at an ORDER or projection. The selected physical spine
 			// still authenticates this sort's actual input, so price that work without refining output rows.
@@ -4427,6 +4432,9 @@ final class LmdbPackedCostModel
 		}
 		boolean filter = query.isFilter(relationId);
 		if (filter) {
+			if (refineConstantFilter(query, relationId, context, output)) {
+				return;
+			}
 			setFilterPhysicalCost(context, output);
 		}
 		if (filter && refineAnnotatedExactFilterIdentity(query, relationId, context, output)) {
@@ -4898,22 +4906,51 @@ final class LmdbPackedCostModel
 		return true;
 	}
 
-	private static void setFilterPhysicalCost(PackedCostContext context, PackedCostEstimate output) {
-		if (!finiteNonNegative(context.leftInputRows()) || !finiteNonNegative(output.outputRows())) {
-			return;
+	/**
+	 * Prices a filter whose condition is a constant, before any annotation or estimate is read: the range proofs put
+	 * the constant {@code true} in place of a condition, and the alternative keeps the annotations of that condition.
+	 * With {@code true} the rows and the price are those of the input, and the filter adds no certainty to them. With
+	 * any other constant every row is tested and none passes.
+	 */
+	private boolean refineConstantFilter(PackedQueryView query, int relationId, PackedCostContext context,
+			PackedCostEstimate output) {
+		if (!finiteNonNegative(context.leftInputRows())) {
+			return false;
 		}
+		ValueExpr condition = ((Filter) materializeRelation(query, relationId)).getCondition();
+		if (LmdbConstantFilterCondition.alwaysTrue(condition)) {
+			setFilterPhysicalCost(output, context.leftInputRows(), 0.0d, 0.0d);
+			output.setEstimateProvenance("constant-true-filter", "constant_filter");
+			return true;
+		}
+		if (LmdbConstantFilterCondition.neverTrue(condition)) {
+			setFilterPhysicalCost(output, 0.0d, context.leftInputRows(), 0.0d);
+			output.setEstimateProvenance("constant-false-filter", "constant_filter");
+			output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
+			return true;
+		}
+		return false;
+	}
+
+	private static void setFilterPhysicalCost(PackedCostContext context, PackedCostEstimate output) {
+		if (finiteNonNegative(context.leftInputRows()) && finiteNonNegative(output.outputRows())) {
+			setFilterPhysicalCost(output, output.outputRows(), context.leftInputRows(), output.outputRows());
+		}
+	}
+
+	private static void setFilterPhysicalCost(PackedCostEstimate output, double resultRows, double evaluations,
+			double producedRows) {
 		boolean contextualRows = output.hasContextualOutputRows();
 		boolean componentRows = output.hasComponentOutputRows();
-		double resultRows = output.outputRows();
 		output.setLocalPhysicalCost(
 				0.0d,
 				0.0d,
 				0.0d,
-				context.leftInputRows(),
+				evaluations,
 				0.0d,
 				0.0d,
 				0.0d,
-				resultRows,
+				producedRows,
 				0.0d,
 				0.0d);
 		if (componentRows) {
@@ -5278,7 +5315,11 @@ final class LmdbPackedCostModel
 		double peakMemoryRows = metric(accessEstimate, "plannedMemoryRows", 0.0d);
 		for (int index = wrappers.size() - 1; index >= 0; index--) {
 			TupleExpr wrapper = wrappers.get(index);
-			if (wrapper instanceof Filter) {
+			if (wrapper instanceof Filter filter) {
+				if (LmdbConstantFilterCondition.alwaysTrue(filter.getCondition())) {
+					// Neither a test nor a second copy of the rows.
+					continue;
+				}
 				expressionEvaluations = saturatedAdd(expressionEvaluations, inputRows);
 			} else if (wrapper instanceof Extension extension) {
 				expressionEvaluations = saturatedAdd(expressionEvaluations,
@@ -5313,6 +5354,35 @@ final class LmdbPackedCostModel
 				resultRows,
 				0.0d,
 				peakMemoryRows);
+	}
+
+	/**
+	 * The materialized relation with the constant {@code true} in every filter below it whose condition a rule proved
+	 * true. The search takes the alternative without the test there, and the parent is estimated on that input. The
+	 * relation itself keeps its condition: it competes with that alternative and has to pay for its test.
+	 */
+	private TupleExpr withoutProvenConditions(PackedQueryView query, int relationId) {
+		TupleExpr expression = materializeRelation(query, relationId);
+		if (!isStatementAccessWrapper(expression)) {
+			return expression;
+		}
+		TupleExpr result = expression;
+		int depth = 0;
+		for (int relation = relationId; query.childCount(relation) == 1;) {
+			relation = query.childRelationId(relation, 0);
+			depth++;
+			if (query.isProvenTrueFilter(relation)) {
+				if (result == expression) {
+					result = expression.clone();
+				}
+				TupleExpr below = result;
+				for (int level = 0; level < depth; level++) {
+					below = ((UnaryTupleOperator) below).getArg();
+				}
+				((Filter) below).setCondition(new ValueConstant(BooleanLiteral.TRUE));
+			}
+		}
+		return result;
 	}
 
 	private static boolean isStatementAccessWrapper(TupleExpr expression) {

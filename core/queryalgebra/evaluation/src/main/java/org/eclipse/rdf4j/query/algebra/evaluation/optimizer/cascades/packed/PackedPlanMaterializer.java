@@ -551,7 +551,7 @@ final class PackedPlanMaterializer {
 	}
 
 	/** A rule that proves a condition true for every row of its input replaces the condition by this constant. */
-	private static boolean isConstantTrue(PackedQuery query, int scalarId) {
+	static boolean isConstantTrue(PackedQuery query, int scalarId) {
 		return query.scalarOperator(scalarId) == PackedScalarOp.VALUE_CONSTANT
 				&& BooleanLiteral.TRUE.equals(query.objectValue(query.scalarPayload(scalarId)));
 	}

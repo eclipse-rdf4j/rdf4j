@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -219,6 +220,56 @@ class LmdbNativeProvenFilterTest {
 			assertThat(NativeWorkerPlanBinder.canBind(((NativeRowsStep) step).arg)).isTrue();
 			assertThat(((NativeRowsStep) step).arg).isInstanceOf(PatternPlan.class);
 		}
+	}
+
+	/** Queries with a condition that is always true, and the same queries as if nobody had written it. */
+	static Stream<Arguments> provenConditions() {
+		return Stream.of(
+				Arguments.of("proven by the range", "?s ex:q ?value FILTER(?value > 10)", "?s ex:q ?value"),
+				Arguments.of("proven by the kind", "?s ex:q ?value FILTER(isLiteral(?value))", "?s ex:q ?value"),
+				Arguments.of("written as a constant", "?s ex:q ?value FILTER(true)", "?s ex:q ?value"),
+				Arguments.of("in one arm of a UNION", UNION, UNION.replace(PROVEN, "")),
+				Arguments.of("below a join", "?s a ex:Root . ?s ex:p ?p . { SELECT ?s ?value WHERE { ?s ex:q ?value"
+						+ " FILTER(?value > 10) } }",
+						"?s a ex:Root . ?s ex:p ?p . { SELECT ?s ?value WHERE { ?s ex:q ?value } }"),
+				Arguments.of("one side of a conjunction", "?s ex:q ?value FILTER(?value > 10 && ?value != 12)",
+						"?s ex:q ?value FILTER(?value != 12)"),
+				Arguments.of("other side of a conjunction", "?s ex:q ?value FILTER(?value != 12 && ?value > 10)",
+						"?s ex:q ?value FILTER(?value != 12)"),
+				Arguments.of("a filter of its own", "?s ex:q ?value FILTER(?value != 12) FILTER(?value > 10)",
+						"?s ex:q ?value FILTER(?value != 12)"));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("provenConditions")
+	void provenConditionChangesNeitherRowsNorPriceOfThePlan(String form, String pattern, String without) {
+		String query = "SELECT * WHERE { " + pattern + " }";
+		String plain = "SELECT * WHERE { " + without + " }";
+		assertThat(rowsAndPrices(query)).as(form).isEqualTo(rowsAndPrices(plain));
+		assertThat(rows(query, null)).isEqualTo(rows(plain, null));
+	}
+
+	/** What the planner expects of every operator of the plan, from the root down. */
+	private List<String> rowsAndPrices(String query) {
+		List<String> result = new ArrayList<>();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			Explanation explanation = connection.prepareTupleQuery(PREFIX + query)
+					.explain(Explanation.Level.Optimized);
+			((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+				@Override
+				protected void meetNode(QueryModelNode node) {
+					if (node instanceof TupleExpr) {
+						result.add(String.format(Locale.ROOT, "%s rows=%.3f price=%.3f",
+								node.getClass().getSimpleName(), node.getResultSizeEstimate(),
+								node.getCostEstimate()));
+					}
+					super.meetNode(node);
+				}
+			});
+		}
+		assertThat(result).isNotEmpty();
+		return result;
 	}
 
 	private void assertNoFilterWithoutTest(String query, boolean dropsComparison) {

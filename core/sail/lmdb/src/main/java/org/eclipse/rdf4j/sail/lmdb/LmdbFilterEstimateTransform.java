@@ -23,6 +23,11 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 /** Applies FILTER evidence while keeping exact output relations distinct from query-owned finite domains. */
 final class LmdbFilterEstimateTransform {
 
+	private static final FilterEvidence PASSES_EVERY_ROW = new FilterEvidence(1.0d, 1.0d, 1.0d, 1.0d, true,
+			"constant-true-filter");
+	private static final FilterEvidence PASSES_NO_ROW = new FilterEvidence(0.0d, 0.0d, 0.0d, 1.0d, true,
+			"constant-false-filter");
+
 	private final LmdbEstimatorEvidenceSource evidenceSource;
 
 	LmdbFilterEstimateTransform(LmdbEstimatorEvidenceSource evidenceSource) {
@@ -30,21 +35,24 @@ final class LmdbFilterEstimateTransform {
 	}
 
 	BagEstimate apply(TupleExpr input, ValueExpr condition, BagEstimate inputEstimate, EstimateContext context) {
-		FilterEvidence evidence = evidenceSource
-				.filterEvidence(input, condition, inputEstimate, context)
-				.orElseGet(() -> new FilterEvidence(0.5d, 0.0d, 1.0d, 0.0d, false, "uniform-filter"));
+		ValueExpr tested = LmdbConstantFilterCondition.withoutConstantSides(condition);
+		if (LmdbConstantFilterCondition.alwaysTrue(tested)) {
+			// Nothing is tested: the rows, the work and the certainty are those of the input.
+			return withFilterMetrics(inputEstimate, PASSES_EVERY_ROW);
+		}
+		FilterEvidence evidence = LmdbConstantFilterCondition.neverTrue(tested) ? PASSES_NO_ROW
+				: evidenceSource.filterEvidence(input, tested, inputEstimate, context)
+						.orElseGet(() -> new FilterEvidence(0.5d, 0.0d, 1.0d, 0.0d, false, "uniform-filter"));
 		double ratio = !evidence.complete() && evidence.passRatio() == 0.0d
 				? Math.max(Double.MIN_NORMAL, evidence.upperBound())
 				: evidence.passRatio();
-		BagEstimate result = EstimateMath.filter(inputEstimate, ratio, evidence.source());
+		BagEstimate result = withFilterMetrics(EstimateMath.filter(inputEstimate, ratio, evidence.source()), evidence);
+		if (evidence == PASSES_NO_ROW) {
+			return result;
+		}
 		Map<String, Double> metrics = new LinkedHashMap<>(result.metrics());
-		metrics.put("optimizer.filterLowerRatio", evidence.lowerBound());
-		metrics.put("optimizer.filterUpperRatio", evidence.upperBound());
-		metrics.put("optimizer.filterConfidence", evidence.confidence());
-		metrics.put("optimizer.filterComplete", evidence.complete() ? 1.0d : 0.0d);
-		result = result.withMetrics(Map.copyOf(metrics));
 
-		FiniteRelationEstimate exactRelation = evidenceSource.finiteFilterRelation(input, condition, context)
+		FiniteRelationEstimate exactRelation = evidenceSource.finiteFilterRelation(input, tested, context)
 				.orElse(null);
 		if (exactRelation != null) {
 			metrics.put("optimizer.finiteFilterRows", exactRelation.rows());
@@ -52,12 +60,21 @@ final class LmdbFilterEstimateTransform {
 					"lmdb-finite-filter-surface", Map.copyOf(metrics), false)
 					.withFiniteRelation(exactRelation);
 		}
-		FiniteRelationEstimate finiteDomain = evidenceSource.finiteFilterDomain(input, condition, context)
+		FiniteRelationEstimate finiteDomain = evidenceSource.finiteFilterDomain(input, tested, context)
 				.orElse(null);
 		if (finiteDomain == null) {
 			return result;
 		}
 		metrics.put("optimizer.finiteFilterDomainRows", finiteDomain.rows());
 		return result.withMetrics(Map.copyOf(metrics)).withFiniteRelation(finiteDomain);
+	}
+
+	private static BagEstimate withFilterMetrics(BagEstimate estimate, FilterEvidence evidence) {
+		Map<String, Double> metrics = new LinkedHashMap<>(estimate.metrics());
+		metrics.put("optimizer.filterLowerRatio", evidence.lowerBound());
+		metrics.put("optimizer.filterUpperRatio", evidence.upperBound());
+		metrics.put("optimizer.filterConfidence", evidence.confidence());
+		metrics.put("optimizer.filterComplete", evidence.complete() ? 1.0d : 0.0d);
+		return estimate.withMetrics(Map.copyOf(metrics));
 	}
 }

@@ -958,6 +958,26 @@ public final class PackedQueryView {
 				|| operator == PackedRelOp.ANTI_JOIN;
 	}
 
+	/**
+	 * Whether a rule proved the condition of this ordinary filter true for every row of its input, so that its group
+	 * has an alternative without a test. {@link #materializeRelation(int)} still returns the filter as written, and an
+	 * estimate made from that tree would count the condition again.
+	 */
+	@InternalUseOnly
+	public boolean isProvenTrueFilter(int relationId) {
+		if (query.relOperator(relationId) != PackedRelOp.FILTER) {
+			return false;
+		}
+		int group = query.relGroup(relationId);
+		for (int member = 1; member <= query.relationCount(); member++) {
+			if (query.relOperator(member) == PackedRelOp.FILTER && query.relGroup(member) == group
+					&& PackedPlanMaterializer.isConstantTrue(query, query.filterCondition(member))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Ordinary inner JOIN, excluding optional, lateral and semi/anti operators. */
 	public boolean isInnerJoin(int relationId) {
 		return query.relOperator(relationId) == PackedRelOp.JOIN;

@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
@@ -168,7 +169,8 @@ class LmdbEstimationEngineTest {
 		StatementPattern pattern = pattern("s", P1, "x");
 		EstimateContext context = EstimateContext.root(pattern, IDENTITY, 4L);
 
-		Filter filter = new Filter(pattern.clone(), new ValueConstant(VF.createLiteral(true)));
+		Filter filter = new Filter(pattern.clone(),
+				new Compare(Var.of("x"), new ValueConstant(VF.createLiteral(1))));
 		assertEquals(2.0d, engine.estimate(filter, context).rows());
 		assertEquals(2.0d, engine.estimate(new Group(pattern.clone(), Set.of("s")), context).rows());
 		assertEquals(EstimateMath.distinct(source.bag(pattern), pattern.getBindingNames()).rows(),
@@ -286,7 +288,8 @@ class LmdbEstimationEngineTest {
 		LmdbEstimationEngine engine = new LmdbEstimationEngine(source, new EstimateEvidenceResolver());
 		StatementPattern connects = pattern("node", P1, "neighbor");
 		StatementPattern weight = pattern("neighbor", P2, "weight");
-		Filter rhs = new Filter(new Join(connects, weight), new ValueConstant(VF.createLiteral(true)));
+		Filter rhs = new Filter(new Join(connects, weight),
+				new Compare(Var.of("weight"), new ValueConstant(VF.createLiteral(1))));
 		BagEstimate prefix = BagEstimate.exact(1.0d, "one-bound-node")
 				.withVariable("node", VariableEstimate.bound(1.0d, 1.0d));
 		EstimateContext context = EstimateContext.root(rhs, IDENTITY, 4L)

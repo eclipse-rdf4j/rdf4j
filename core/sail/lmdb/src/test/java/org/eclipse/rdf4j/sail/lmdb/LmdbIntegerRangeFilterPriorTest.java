@@ -16,17 +16,25 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -126,6 +134,108 @@ class LmdbIntegerRangeFilterPriorTest {
 			assertRatio(statistics, MIXED, "?v >= 52 && ?v <= 55", 0.5d);
 			assertRatio(statistics, MIXED, "?v IN (52, 60)", 0.5d);
 		});
+	}
+
+	@Test
+	void conjunctionWithAProvenSideIsPricedAsItsOtherSideAlone(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			// every object is above 44 and below 100, so that side of the conjunction tests nothing
+			assertRatio(statistics, "?v > 44 && ?v != 54", 17.0d / 18.0d);
+			assertRatio(statistics, "?v != 54 && ?v > 44", 17.0d / 18.0d);
+			assertRatio(statistics, "?v < 100 && ?v IN (52, 60)", 2.0d / 18.0d);
+			assertRatio(statistics, "?v > 44 && ?v < 100 && ?v != 54", 17.0d / 18.0d);
+			assertRatio(statistics, "?v > 44 && ?v != 80 && ?v < 100", 1.0d);
+			// the range says nothing about the other side, which keeps the flat prior once
+			assertRatio(statistics, "?v > 44 && STR(?v) != \"x\"", 0.5d);
+		});
+	}
+
+	@Test
+	void conjunctionWithARefutedSideHasNoRows(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			assertRatio(statistics, "?v > 67 && STR(?v) != \"x\"", 0.0d);
+			assertRatio(statistics, "STR(?v) != \"x\" && ?v > 67", 0.0d);
+		});
+	}
+
+	@Test
+	void filterAboveAProvenFilterIsPricedAsIfThatFilterWereAbsent(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			for (ValueExpr proven : List.of(condition("?v > 44"), condition("?v > 44 && ?v < 100"),
+					new ValueConstant(BooleanLiteral.TRUE))) {
+				Filter outer = qualifiedFirstFilter("SELECT * WHERE { ?s <" + VALUE + "> ?v . FILTER(?v != 54) }");
+				outer.setArg(new Filter(outer.getArg(), proven));
+				PlanningGraphDomains.capture(outer, PlanningGraphDomain.defaultGraph());
+				assertEquals(17.0d / 18.0d, statistics.estimateFilterPass(outer).getPassRatio(), 1e-9,
+						proven.toString());
+			}
+		});
+	}
+
+	@Test
+	void constantTrueConditionKeepsTheRowsAndTheWorkOfItsInput(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			for (ValueExpr condition : List.of(new ValueConstant(BooleanLiteral.TRUE), constant("text"),
+					new And(new ValueConstant(BooleanLiteral.TRUE), constant("text")),
+					new Or(condition("?v > 54"), new ValueConstant(BooleanLiteral.TRUE)))) {
+				Filter filter = filterWith(condition);
+				BagEstimate input = statistics.estimatorRuntime().estimate(filter.getArg());
+				BagEstimate output = statistics.estimatorRuntime().estimate(filter);
+				assertTrue(input.rows() > 0.0d);
+				assertEquals(input.rows(), output.rows(), 0.0d, condition.toString());
+				assertEquals(input.workRows(), output.workRows(), 0.0d, condition.toString());
+				assertEquals(input.confidence(), output.confidence(), 0.0d, condition.toString());
+				assertEquals(input.source(), output.source(), condition.toString());
+				assertEquals(1.0d, output.metrics().get("optimizer.filterLowerRatio"), condition.toString());
+				assertEquals(1.0d, output.metrics().get("optimizer.filterComplete"), condition.toString());
+			}
+		});
+	}
+
+	@Test
+	void constantConditionThatIsNeverTrueHasExactlyNoRows(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			// a condition without an effective boolean value is an error, which removes the row
+			for (ValueExpr condition : List.of(new ValueConstant(BooleanLiteral.FALSE), constant(""),
+					new ValueConstant(SimpleValueFactory.getInstance().createIRI(VALUE)),
+					new And(condition("?v > 54"), new ValueConstant(BooleanLiteral.FALSE)))) {
+				BagEstimate output = statistics.estimatorRuntime().estimate(filterWith(condition));
+				assertEquals(0.0d, output.rows(), 0.0d, condition.toString());
+				assertEquals(0.0d, output.metrics().get("optimizer.filterUpperRatio"), condition.toString());
+				assertEquals(1.0d, output.metrics().get("optimizer.filterConfidence"), condition.toString());
+				assertEquals(1.0d, output.metrics().get("optimizer.filterComplete"), condition.toString());
+			}
+		});
+	}
+
+	@Test
+	void constantSideOfAConditionLeavesTheOtherSideItsOwnEstimate(@TempDir File dataDir) throws Exception {
+		withStore(dataDir, statistics -> {
+			for (ValueExpr condition : List.of(
+					new And(new ValueConstant(BooleanLiteral.TRUE), condition("?v != 54")),
+					new And(condition("?v != 54"), new ValueConstant(BooleanLiteral.TRUE)),
+					new Or(new ValueConstant(BooleanLiteral.FALSE), condition("?v != 54")))) {
+				assertEquals(17.0d / 18.0d, statistics.estimateFilterPass(filterWith(condition)).getPassRatio(), 1e-9,
+						condition.toString());
+			}
+		});
+	}
+
+	private static ValueConstant constant(String text) {
+		return new ValueConstant(SimpleValueFactory.getInstance().createLiteral(text));
+	}
+
+	private static ValueExpr condition(String condition) {
+		return qualifiedFirstFilter("SELECT * WHERE { ?s <" + VALUE + "> ?v . FILTER(" + condition + ") }")
+				.getCondition()
+				.clone();
+	}
+
+	/** A filter on the integer predicate whose condition no parser would leave there. */
+	private static Filter filterWith(ValueExpr condition) {
+		Filter filter = qualifiedFirstFilter("SELECT * WHERE { ?s <" + VALUE + "> ?v . FILTER(?v > 54) }");
+		filter.setCondition(condition);
+		return filter;
 	}
 
 	private static void assertRatio(LmdbEvaluationStatistics statistics, String condition, double expected) {
