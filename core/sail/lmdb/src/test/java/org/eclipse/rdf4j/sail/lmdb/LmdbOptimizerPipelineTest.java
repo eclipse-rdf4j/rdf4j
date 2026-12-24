@@ -2595,15 +2595,16 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	// The default search measures its allowance on the clock and returns its first plan on a loaded machine (this
-	// test was red in whole-module runs and green alone). Counted work was not enough: it still stops on a cheap
-	// plan, after an amount of provider work that depends on which statistics are published at that moment (red
-	// again in a whole run). The exact search prices every alternative.
+	// The default search measures its allowance on the clock and returns its first plan on a loaded machine; the exact
+	// search prices every alternative it can. Which ones it can price depends on what the store has published: with
+	// "spoc" alone a scan by predicate has no price, and only the exact surface of VALUES and the name pattern, which
+	// is used between the publication of the planning providers and the first Frontier generation, prices the VALUES
+	// plan. The test therefore waits for the first and holds back the second.
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
-	void pageOnlyPipelineKeepsExistsAfterSelectiveJoinBeforeOptional(@TempDir File dataDir) {
+	void pageOnlyPipelineKeepsExistsAfterSelectiveJoinBeforeOptional(@TempDir File dataDir) throws Exception {
 		// This is a planner-admission fixture, not a foreground-deadline test. Its bounded 304-row name
 		// population fits the sampling cap, with ample time for a complete finite-support observation.
-		LmdbStore store = new LmdbStore(dataDir,
+		LmdbStore store = new PageOnlyStore(dataDir,
 				new LmdbStoreConfig("spoc")
 						.setOptimizerSamplingMaxMillis(1_000L)
 						.setOptimizerSamplingMaxRows(4_096));
@@ -2620,6 +2621,7 @@ class LmdbOptimizerPipelineTest {
 				}
 				""";
 		try (NotifyingSailConnection connection = store.getConnection()) {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			connection.begin();
 			for (int index = 0; index < 256; index++) {
 				IRI subject = vf.createIRI("urn:component:" + index);
@@ -2691,6 +2693,9 @@ class LmdbOptimizerPipelineTest {
 					super.meet(pattern);
 				}
 			});
+			assertEquals(FrontierStatisticsAvailability.NO_GENERATION,
+					store.getBackingStore().frontierStatisticsStatus().availability(),
+					"the plan under test is the one before the first statistics generation");
 			assertThat(exists[0]).isNotNull();
 			Supplier<String> existsDiagnostic = () -> "EXISTS probe lookups="
 					+ (probe[0] == null ? "missing"
@@ -2717,6 +2722,26 @@ class LmdbOptimizerPipelineTest {
 			assertThat(probe[0].getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL)).isEqualTo(2L);
 		} finally {
 			store.shutDown();
+		}
+	}
+
+	/** A store that never builds a Frontier generation: its plans rest on index pages and exact finite surfaces. */
+	private static final class PageOnlyStore extends LmdbStore {
+
+		private PageOnlyStore(File dataDir, LmdbStoreConfig config) {
+			super(dataDir, config);
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, null, TripleStore::new, PersistentSetFactory::new,
+					null) {
+				@Override
+				void runScheduledFrontierRebuild() {
+					// The commit of the test data requests a build for one second later, however far the test has got.
+				}
+			};
 		}
 	}
 
