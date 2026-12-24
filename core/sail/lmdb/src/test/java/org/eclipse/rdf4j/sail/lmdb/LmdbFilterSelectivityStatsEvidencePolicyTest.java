@@ -15,7 +15,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -47,6 +46,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbFilterSelectivityStatsEvidencePolicyTest {
+
+	/** The index of the learned surfaces in {@link LmdbFilterSelectivityStats#learnedStateSizes()}. */
+	private static final int SURFACES = 3;
 
 	@Test
 	void failedResetWithdrawsAlreadyIssuedFilterFeedbackLease(@TempDir Path dataDir) {
@@ -146,30 +148,38 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 	}
 
 	@Test
-	void activeRuntimeFeedbackCellsRejectCapacityOverflow(@TempDir Path dataDir) {
+	void runtimeFeedbackKeepsTheLearnedSurfacesWithinTheirBound(@TempDir Path dataDir) {
 		LmdbFilterSelectivityStats stats = stats(dataDir, mock(TripleStore.class), new AtomicBoolean(true));
-		List<LmdbFilterSelectivityStats.ResolvedFilterCells> leases = new ArrayList<>(4_095);
+		int capacity = 4_096;
+		List<Filter> filters = new ArrayList<>();
+		List<LmdbFilterSelectivityStats.ResolvedFilterCells> prepared = new ArrayList<>();
 		StatementPattern pattern = new StatementPattern(new Var("subject"), new Var("predicate"), new Var("value"));
-		for (int index = 0; index < 4_095; index++) {
+		for (int index = 0; index < capacity + 100; index++) {
 			Filter filter = new Filter(pattern.clone(), new Compare(new Var("value"),
 					new ValueConstant(SimpleValueFactory.getInstance().createLiteral(index))));
-			// Each leased cell represents a complete default-graph FILTER query.
+			// Each prepared filter represents a complete default-graph FILTER query.
 			PlanningGraphDomains.capture(filter, PlanningGraphDomain.defaultGraph());
 			LmdbFilterSelectivityStats.ResolvedFilterCells cells = stats.resolveRuntimeFeedbackTarget(filter);
-			assertNotNull(cells, "The configured surface capacity should admit every cell through its limit");
-			leases.add(cells);
+			assertNotNull(cells, "Any number of filters can be prepared at once");
+			filters.add(filter);
+			prepared.add(cells);
+		}
+		assertEquals(0L, stats.learnedStateSizes()[SURFACES], "Prepared filters occupy no cell");
+
+		for (LmdbFilterSelectivityStats.ResolvedFilterCells cells : prepared) {
+			assertTrue(stats.recordRuntimeFeedback(cells, 1L, 3L), "Every filter that ran is learned");
+			assertTrue(stats.learnedStateSizes()[SURFACES] <= capacity, "The store must not grow past its bound");
+			stats.releaseRuntimeFeedbackTarget(cells);
 		}
 
-		Filter overflow = new Filter(pattern.clone(), new Compare(new Var("value"),
-				new ValueConstant(SimpleValueFactory.getInstance().createLiteral(4_096))));
-		PlanningGraphDomains.capture(overflow, PlanningGraphDomain.defaultGraph());
-		assertNull(stats.resolveRuntimeFeedbackTarget(overflow),
-				"A fully leased store must compile a no-op target instead of growing past its bound");
-
-		leases.forEach(stats::releaseRuntimeFeedbackTarget);
-		LmdbFilterSelectivityStats.ResolvedFilterCells replacement = stats.resolveRuntimeFeedbackTarget(overflow);
-		assertNotNull(replacement, "Released cells should become eligible for bounded oldest-first eviction");
-		stats.releaseRuntimeFeedbackTarget(replacement);
+		assertEquals(capacity, stats.learnedStateSizes()[SURFACES]);
+		LmdbFilterSelectivityStats.LearnedSurfaceEstimate newest = stats
+				.estimateLearnedSurface(filters.get(filters.size() - 1));
+		assertNotNull(newest);
+		assertFalse(newest.generalized(), "The newest filter keeps its own cell");
+		LmdbFilterSelectivityStats.LearnedSurfaceEstimate oldest = stats.estimateLearnedSurface(filters.get(0));
+		assertTrue(oldest == null || oldest.generalized(), "The oldest cells make room for the new ones");
+		assertFalse(stats.recordRuntimeFeedback(prepared.get(0), 1L, 3L), "A released target records nothing");
 	}
 
 	private static LmdbFilterSelectivityStats stats(Path dataDir, TripleStore tripleStore,

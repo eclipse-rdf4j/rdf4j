@@ -167,8 +167,14 @@ class LmdbPlanningReadReplayTest {
 		FrontierLearningModel.DimensionDecision before = logicalRead(stats, key);
 		LmdbPlanningReadLog.Log log = record(() -> logicalRead(stats, key));
 
-		// A precompilation lease of the same logical key under another applicability creates an empty cell.
-		stats.resolveRuntimeFeedbackTarget(contract(key, OTHER_APPLICABILITY, ROWS_ONLY, LOGICAL)).release();
+		// An operator with the same logical key under another applicability, cancelled below a completed root, leaves
+		// an
+		// empty cell.
+		RuntimeFeedbackTarget other = stats
+				.resolveRuntimeFeedbackTarget(contract(key, OTHER_APPLICABILITY, ROWS_ONLY, LOGICAL));
+		other.open();
+		other.close(0L, 0.0d, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, TerminationClassification.CANCELLED);
+		stats.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { other }, 1, true);
 		FrontierLearningModel.DimensionDecision after = logicalRead(stats, key);
 
 		assertAll(

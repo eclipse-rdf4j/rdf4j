@@ -227,7 +227,6 @@ final class LmdbOperatorFeedbackStats {
 	private static final class ExactCardinalityCell {
 		private double rows = Double.NaN;
 		private long statementMutationStamp = -1L;
-		private int leases;
 
 		private ExactCardinalityCell() {
 		}
@@ -373,6 +372,11 @@ final class LmdbOperatorFeedbackStats {
 	}
 
 	/**
+	 * Names what the operator's observations will be recorded under and changes nothing that a planning reads: many
+	 * prepared operators never run (a plan that is only explained, the ordinary alternative of a native plan, the arm
+	 * of a union behind a satisfied LIMIT, the right side of a join without left rows). {@link #publishInScope} admits
+	 * the cells, for an operator that was opened and whose root completed.
+	 *
 	 * @param openInputNames the planned node's own variable names; an open whose input binds any of them did not
 	 *                       evaluate the unbound population of an unconditioned key. {@code null} when unknown.
 	 */
@@ -409,7 +413,7 @@ final class LmdbOperatorFeedbackStats {
 				return RuntimeFeedbackTarget.NO_OP;
 			}
 			FrontierLearningModel learningModel = frontierLearning;
-			FrontierLearningModel.ResolvedCells cells = learningModel.resolvePhysical(physical.eventKey(),
+			FrontierLearningModel.ResolvedCells cells = learningModel.preparePhysical(physical.eventKey(),
 					physical.physicalKey(), physical.applicability(),
 					isFiniteNonNegative(contract.rawPrediction().sourceRows()));
 			if (cells == null) {
@@ -437,7 +441,7 @@ final class LmdbOperatorFeedbackStats {
 				|| contract.admits(RuntimeFeedbackContract.ADMIT_SEMI_ANTI);
 		boolean resolvePhysical = contract.admits(RuntimeFeedbackContract.ADMIT_PHYSICAL);
 		FrontierLearningModel learningModel = frontierLearning;
-		FrontierLearningModel.ResolvedCells learningCells = learningModel.resolve(
+		FrontierLearningModel.ResolvedCells learningCells = learningModel.prepare(
 				descriptor.logicalKey(), descriptor.physicalKey(), descriptor.applicability(),
 				resolveLogical, resolvePhysical,
 				resolvePhysical && isFiniteNonNegative(contract.rawPrediction().sourceRows()));
@@ -447,26 +451,15 @@ final class LmdbOperatorFeedbackStats {
 		PlanLifecycleStore lifecycleStore = planLifecycle;
 		PlanLifecycleStore.ResolvedEntry lifecycle = null;
 		if (contract.admits(RuntimeFeedbackContract.ADMIT_LIFECYCLE)) {
-			lifecycle = lifecycleStore.resolve(descriptor.logicalKey(), descriptor.physicalKey(),
+			lifecycle = lifecycleStore.prepare(descriptor.logicalKey(), descriptor.physicalKey(),
 					descriptor.applicability(), new PlanLifecycleStore.ObjectiveEnvelope(
 							contract.objectiveLower(), contract.objectivePoint(), contract.objectiveUpper()));
-			if (lifecycle == null) {
-				learningModel.release(learningCells);
-				return RuntimeFeedbackTarget.NO_OP;
-			}
 		}
-		ExactCardinalityCell exactFact = null;
-		if (contract.admits(RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE)) {
-			exactFact = exactCardinalityCell(
-					exactCardinalityFactKey(descriptor.logicalKey(), descriptor.applicability()), true);
-			if (exactFact == null) {
-				learningModel.release(learningCells);
-				lifecycleStore.release(lifecycle);
-				return RuntimeFeedbackTarget.NO_OP;
-			}
-		}
+		String exactFactKey = contract.admits(RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE)
+				? exactCardinalityFactKey(descriptor.logicalKey(), descriptor.applicability())
+				: null;
 		BoundRuntimeFeedbackDestination destination = new BoundRuntimeFeedbackDestination(this, contract,
-				learningModel, learningCells, lifecycleStore, lifecycle, exactFact,
+				learningModel, learningCells, lifecycleStore, lifecycle, exactFactKey,
 				filterStatistics, filterCells, runtimeTargetGeneration, learnedOutcome, publication, openInputNames);
 		return new BoundRuntimeFeedbackTarget(contract, destination);
 	}
@@ -693,6 +686,7 @@ final class LmdbOperatorFeedbackStats {
 			InvocationAggregateView observation) {
 		if (learnedStateUnavailable || destination.generation != runtimeTargetGeneration || observation == null
 				|| observation.statisticalSampleWeight() != 1L) {
+			// Also an operator that was never opened, or whose root did not complete: neither has any weight.
 			if (estimateTraceEnabled) {
 				System.err.println("[lmdb-operator-feedback-trace] event=publish-runtime-observation-rejected"
 						+ " targetGeneration=" + destination.generation
@@ -740,6 +734,7 @@ final class LmdbOperatorFeedbackStats {
 		boolean unboundPopulationObserved = !destination.openedWithBoundInput
 				|| !(destination.contract.descriptor() instanceof LmdbRuntimeFeedbackDescriptor keyed)
 				|| !LmdbMappedFrontierLearningSession.unconditioned(keyed.applicability());
+		destination.learningModel.lease(destination.learningCells);
 		boolean changed = destination.learningModel.observeResolved(
 				destination.learningCells, destination.contract, observation, epoch, unboundPopulationObserved);
 		boolean matchingPhysicalImplementation = destination.contract.physicalImplementationId() != 0
@@ -751,6 +746,10 @@ final class LmdbOperatorFeedbackStats {
 			if (!isFiniteNonNegative(actualObjective)) {
 				actualObjective = observation.actualRowsSum();
 			}
+			// As in lifecycleBlocked: an admission, or an envelope that replaces another planning's, is versioned.
+			long lifecycleVersion = destination.lifecycleStore.decisionInputVersion();
+			destination.lifecycleStore.lease(destination.lifecycle);
+			lifecycleObservedMutations += destination.lifecycleStore.decisionInputVersion() - lifecycleVersion;
 			// The lifecycle store's revision advances exactly when something its decision reads changed.
 			long lifecycleRevision = destination.lifecycleStore.revision();
 			try {
@@ -761,9 +760,9 @@ final class LmdbOperatorFeedbackStats {
 				lifecycleObservedMutations += destination.lifecycleStore.revision() - lifecycleRevision;
 			}
 		}
-		if (destination.exactFact != null && observation.exactLogicalCardinality()
+		if (destination.exactFactKey != null && observation.exactLogicalCardinality()
 				&& observation.opens() == 1L && !destination.openedWithBoundInput) {
-			ExactCardinalityCell fact = destination.exactFact;
+			ExactCardinalityCell fact = exactCardinalityCell(destination.exactFactKey);
 			double rows = observation.actualRowsSum();
 			if (!fact.hasFact() || fact.statementMutationStamp != appliedStatementMutationStamp
 					|| Double.compare(fact.rows, rows) != 0) {
@@ -818,9 +817,6 @@ final class LmdbOperatorFeedbackStats {
 		destination.released = true;
 		destination.learningModel.release(destination.learningCells);
 		destination.lifecycleStore.release(destination.lifecycle);
-		if (destination.exactFact != null && destination.exactFact.leases > 0) {
-			destination.exactFact.leases--;
-		}
 		if (destination.filterStatistics != null) {
 			destination.filterStatistics.releaseRuntimeFeedbackTarget(destination.filterCells);
 		}
@@ -844,7 +840,7 @@ final class LmdbOperatorFeedbackStats {
 		private final FrontierLearningModel.ResolvedCells learningCells;
 		private final PlanLifecycleStore lifecycleStore;
 		private final PlanLifecycleStore.ResolvedEntry lifecycle;
-		private final ExactCardinalityCell exactFact;
+		private final String exactFactKey;
 		private final LmdbFilterSelectivityStats filterStatistics;
 		private final LmdbFilterSelectivityStats.ResolvedFilterCells filterCells;
 		private final long generation;
@@ -864,9 +860,9 @@ final class LmdbOperatorFeedbackStats {
 		private BoundRuntimeFeedbackDestination(LmdbOperatorFeedbackStats owner, RuntimeFeedbackContract contract,
 				FrontierLearningModel learningModel, FrontierLearningModel.ResolvedCells learningCells,
 				PlanLifecycleStore lifecycleStore, PlanLifecycleStore.ResolvedEntry lifecycle,
-				ExactCardinalityCell exactFact, LmdbFilterSelectivityStats filterStatistics,
+				String exactFactKey, LmdbFilterSelectivityStats filterStatistics,
 				LmdbFilterSelectivityStats.ResolvedFilterCells filterCells, long generation) {
-			this(owner, contract, learningModel, learningCells, lifecycleStore, lifecycle, exactFact,
+			this(owner, contract, learningModel, learningCells, lifecycleStore, lifecycle, exactFactKey,
 					filterStatistics, filterCells, generation, null,
 					LmdbFeedbackReadAuthority.Publication.UNRESTRICTED);
 		}
@@ -874,18 +870,18 @@ final class LmdbOperatorFeedbackStats {
 		private BoundRuntimeFeedbackDestination(LmdbOperatorFeedbackStats owner, RuntimeFeedbackContract contract,
 				FrontierLearningModel learningModel, FrontierLearningModel.ResolvedCells learningCells,
 				PlanLifecycleStore lifecycleStore, PlanLifecycleStore.ResolvedEntry lifecycle,
-				ExactCardinalityCell exactFact, LmdbFilterSelectivityStats filterStatistics,
+				String exactFactKey, LmdbFilterSelectivityStats filterStatistics,
 				LmdbFilterSelectivityStats.ResolvedFilterCells filterCells, long generation,
 				LmdbLearnedFilterSelectivity.BoundOutcome learnedOutcome,
 				LmdbFeedbackReadAuthority.Publication publication) {
-			this(owner, contract, learningModel, learningCells, lifecycleStore, lifecycle, exactFact,
+			this(owner, contract, learningModel, learningCells, lifecycleStore, lifecycle, exactFactKey,
 					filterStatistics, filterCells, generation, learnedOutcome, publication, null);
 		}
 
 		private BoundRuntimeFeedbackDestination(LmdbOperatorFeedbackStats owner, RuntimeFeedbackContract contract,
 				FrontierLearningModel learningModel, FrontierLearningModel.ResolvedCells learningCells,
 				PlanLifecycleStore lifecycleStore, PlanLifecycleStore.ResolvedEntry lifecycle,
-				ExactCardinalityCell exactFact, LmdbFilterSelectivityStats filterStatistics,
+				String exactFactKey, LmdbFilterSelectivityStats filterStatistics,
 				LmdbFilterSelectivityStats.ResolvedFilterCells filterCells, long generation,
 				LmdbLearnedFilterSelectivity.BoundOutcome learnedOutcome,
 				LmdbFeedbackReadAuthority.Publication publication, String[] openInputNames) {
@@ -896,7 +892,7 @@ final class LmdbOperatorFeedbackStats {
 			this.learningCells = learningCells;
 			this.lifecycleStore = lifecycleStore;
 			this.lifecycle = lifecycle;
-			this.exactFact = exactFact;
+			this.exactFactKey = exactFactKey;
 			this.filterStatistics = filterStatistics;
 			this.filterCells = filterCells;
 			this.generation = generation;
@@ -1898,11 +1894,9 @@ final class LmdbOperatorFeedbackStats {
 				&& aggregate.exactLogicalCardinality()
 				&& isFiniteNonNegative(observation.actualRows())) {
 			publishPrepared(() -> {
-				ExactCardinalityCell exactFact = exactCardinalityCell(exactFactKey, false);
-				if (exactFact != null) {
-					exactFact.rows = observation.actualRows();
-					exactFact.statementMutationStamp = appliedStatementMutationStamp;
-				}
+				ExactCardinalityCell exactFact = exactCardinalityCell(exactFactKey);
+				exactFact.rows = observation.actualRows();
+				exactFact.statementMutationStamp = appliedStatementMutationStamp;
 			});
 			trace("record-frontier-exact-fact", node, null,
 					"groupKey=" + logicalGroupKey + ", rows=" + observation.actualRows());
@@ -2286,47 +2280,33 @@ final class LmdbOperatorFeedbackStats {
 				+ LearningKeyCodec.encode(applicability.externalForm());
 	}
 
-	private ExactCardinalityCell exactCardinalityCell(String groupKey, boolean lease) {
-		if (groupKey == null || groupKey.isBlank()) {
-			return null;
-		}
+	/** The cell that is about to take a fact; at the bound, a cell without a current fact makes room for it first. */
+	private ExactCardinalityCell exactCardinalityCell(String groupKey) {
 		ExactCardinalityCell cell = exactCardinalityFacts.get(groupKey);
 		if (cell == null) {
-			if (exactCardinalityFacts.size() >= MAX_ENTRIES && !evictExactCardinalityCell()) {
-				return null;
+			if (exactCardinalityFacts.size() >= MAX_ENTRIES) {
+				evictExactCardinalityCell();
 			}
 			cell = new ExactCardinalityCell();
 			exactCardinalityFacts.put(groupKey, cell);
 			indexExactFact(groupKey, cell);
 		}
-		if (lease) {
-			cell.leases++;
-		}
 		return cell;
 	}
 
-	private boolean evictExactCardinalityCell() {
+	private void evictExactCardinalityCell() {
 		var iterator = exactCardinalityFacts.entrySet().iterator();
 		while (iterator.hasNext()) {
 			Map.Entry<String, ExactCardinalityCell> entry = iterator.next();
 			ExactCardinalityCell candidate = entry.getValue();
-			if (candidate.leases == 0
-					&& (!candidate.hasFact()
-							|| candidate.statementMutationStamp != appliedStatementMutationStamp)) {
+			if (!candidate.hasFact() || candidate.statementMutationStamp != appliedStatementMutationStamp) {
 				evictExactCardinalityCell(iterator, entry.getKey(), candidate);
-				return true;
+				return;
 			}
 		}
 		iterator = exactCardinalityFacts.entrySet().iterator();
-		while (iterator.hasNext()) {
-			Map.Entry<String, ExactCardinalityCell> entry = iterator.next();
-			ExactCardinalityCell candidate = entry.getValue();
-			if (candidate.leases == 0) {
-				evictExactCardinalityCell(iterator, entry.getKey(), candidate);
-				return true;
-			}
-		}
-		return false;
+		Map.Entry<String, ExactCardinalityCell> oldest = iterator.next();
+		evictExactCardinalityCell(iterator, oldest.getKey(), oldest.getValue());
 	}
 
 	private void evictExactCardinalityCell(Iterator<Map.Entry<String, ExactCardinalityCell>> iterator,

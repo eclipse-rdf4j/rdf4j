@@ -184,19 +184,27 @@ final class FrontierLearningModel {
 		this.maximumKeys = maximumKeys;
 	}
 
-	/** Direct posterior destinations leased for one precompiled query execution. */
+	/**
+	 * Posterior destinations of one prepared operator. The keys are fixed when the operator is prepared; the cells are
+	 * looked up, or admitted, and leased only by {@link #lease(ResolvedCells)}. An operator that never runs therefore
+	 * neither occupies a cell nor displaces one that holds evidence.
+	 */
 	static final class ResolvedCells {
-		private final DimensionCounts logical;
-		private final DimensionCounts physical;
-		private final DimensionCounts physicalSource;
+		private final LogicalPosteriorKey logicalKey;
+		private final PhysicalPosteriorKey physicalKey;
+		private final PhysicalPosteriorKey physicalSourceKey;
 		private final long generation;
+		private DimensionCounts logical;
+		private DimensionCounts physical;
+		private DimensionCounts physicalSource;
+		private boolean leased;
 		private boolean released;
 
-		private ResolvedCells(DimensionCounts logical, DimensionCounts physical, DimensionCounts physicalSource,
-				long generation) {
-			this.logical = logical;
-			this.physical = physical;
-			this.physicalSource = physicalSource;
+		private ResolvedCells(LogicalPosteriorKey logicalKey, PhysicalPosteriorKey physicalKey,
+				PhysicalPosteriorKey physicalSourceKey, long generation) {
+			this.logicalKey = logicalKey;
+			this.physicalKey = physicalKey;
+			this.physicalSourceKey = physicalSourceKey;
 			this.generation = generation;
 		}
 
@@ -218,46 +226,75 @@ final class FrontierLearningModel {
 	synchronized ResolvedCells resolve(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
 			LearningApplicability applicability, boolean resolveLogical, boolean resolvePhysical,
 			boolean resolveSource) {
-		if (logicalKey == null || applicability == null || (!resolveLogical && !resolvePhysical)
-				|| resolvePhysical && physicalKey == null) {
-			return null;
-		}
-		DimensionCounts logical = resolveLogical
-				? lease(logicalExact, new LogicalPosteriorKey(logicalKey, applicability))
-				: null;
-		if (resolveLogical && logical == null) {
-			return null;
-		}
-		DimensionCounts physical = resolvePhysical
-				? lease(physicalExact, new PhysicalPosteriorKey(logicalKey, physicalKey, applicability))
-				: null;
-		if (resolvePhysical && physical == null) {
-			release(logical);
-			return null;
-		}
-		DimensionCounts physicalSource = resolvePhysical && resolveSource
-				? lease(physicalExact, new PhysicalPosteriorKey(logicalKey, physicalKey.sourceRowsPredictor(),
-						applicability))
-				: null;
-		// SOURCE refusal cannot discard an independently qualified other-dimension lease.
-		return new ResolvedCells(logical, physical, physicalSource, generation);
+		ResolvedCells cells = prepare(logicalKey, physicalKey, applicability, resolveLogical, resolvePhysical,
+				resolveSource);
+		return cells != null && lease(cells) ? cells : null;
 	}
 
 	synchronized ResolvedCells resolvePhysical(PhysicalEventKey eventKey, PhysicalResidualKey physicalKey,
 			LearningApplicability applicability, boolean resolveSource) {
+		ResolvedCells cells = preparePhysical(eventKey, physicalKey, applicability, resolveSource);
+		return cells != null && lease(cells) ? cells : null;
+	}
+
+	/** Names the cells of an operator without reading or changing the model. */
+	synchronized ResolvedCells prepare(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
+			LearningApplicability applicability, boolean resolveLogical, boolean resolvePhysical,
+			boolean resolveSource) {
+		if (logicalKey == null || applicability == null || (!resolveLogical && !resolvePhysical)
+				|| resolvePhysical && physicalKey == null) {
+			return null;
+		}
+		return new ResolvedCells(
+				resolveLogical ? new LogicalPosteriorKey(logicalKey, applicability) : null,
+				resolvePhysical ? new PhysicalPosteriorKey(logicalKey, physicalKey, applicability) : null,
+				resolvePhysical && resolveSource
+						? new PhysicalPosteriorKey(logicalKey, physicalKey.sourceRowsPredictor(), applicability)
+						: null,
+				generation);
+	}
+
+	/** As {@link #prepare}, for the physical work of an operator that has no logical population key. */
+	synchronized ResolvedCells preparePhysical(PhysicalEventKey eventKey, PhysicalResidualKey physicalKey,
+			LearningApplicability applicability, boolean resolveSource) {
 		if (eventKey == null || physicalKey == null || applicability == null) {
 			return null;
 		}
-		DimensionCounts physical = lease(physicalExact,
-				new PhysicalPosteriorKey(new EventPopulation(eventKey), physicalKey, applicability));
-		if (physical == null) {
-			return null;
+		return new ResolvedCells(null,
+				new PhysicalPosteriorKey(new EventPopulation(eventKey), physicalKey, applicability),
+				resolveSource
+						? new PhysicalPosteriorKey(new EventPopulation(eventKey), physicalKey.sourceRowsPredictor(),
+								applicability)
+						: null,
+				generation);
+	}
+
+	/**
+	 * Looks up or admits the named cells and protects them from eviction until {@link #release(ResolvedCells)}. Answers
+	 * {@code false}, and holds nothing, when the model cannot take the operator's evidence.
+	 */
+	synchronized boolean lease(ResolvedCells cells) {
+		if (cells == null || cells.released || cells.generation != generation) {
+			return false;
 		}
-		DimensionCounts source = resolveSource ? lease(physicalExact,
-				new PhysicalPosteriorKey(new EventPopulation(eventKey), physicalKey.sourceRowsPredictor(),
-						applicability))
-				: null;
-		return new ResolvedCells(null, physical, source, generation);
+		if (cells.leased) {
+			return true;
+		}
+		DimensionCounts logical = cells.logicalKey == null ? null : lease(logicalExact, cells.logicalKey);
+		if (cells.logicalKey != null && logical == null) {
+			return false;
+		}
+		DimensionCounts physical = cells.physicalKey == null ? null : lease(physicalExact, cells.physicalKey);
+		if (cells.physicalKey != null && physical == null) {
+			release(logical);
+			return false;
+		}
+		cells.logical = logical;
+		cells.physical = physical;
+		// SOURCE refusal cannot discard an independently qualified other-dimension lease.
+		cells.physicalSource = cells.physicalSourceKey == null ? null : lease(physicalExact, cells.physicalSourceKey);
+		cells.leased = true;
+		return true;
 	}
 
 	synchronized boolean observeResolved(ResolvedCells cells, RuntimeFeedbackContract contract,

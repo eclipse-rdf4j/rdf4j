@@ -542,6 +542,9 @@ class LmdbPlanningRevisionVersionTest {
 	void publicationTimeLifecycleDecisionOnAnEqualPlannedEnvelopeLeavesThePlanningRevision(@TempDir Path directory)
 			throws Exception {
 		LmdbOperatorFeedbackStats stats = stats(directory, new AtomicLong());
+		// The planning that chose the operator admitted its entry.
+		stats.planLifecycleDecision(logical("lifecycle"), PHYSICAL, APPLICABILITY,
+				new PlanLifecycleStore.ObjectiveEnvelope(50.0d, 60.0d, 70.0d));
 		RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(tokenLifecycleContract());
 		target.open();
 		target.close(6L, 60.0d, 6L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, TerminationClassification.EXHAUSTED);
@@ -592,7 +595,7 @@ class LmdbPlanningRevisionVersionTest {
 	}
 
 	@Test
-	void precompilationEvictingAnExactFactDoesNotReadTheLiveStamp(@TempDir Path directory) throws Exception {
+	void aPublicationEvictingAnExactFactDoesNotReadTheLiveStamp(@TempDir Path directory) throws Exception {
 		AtomicBoolean failing = new AtomicBoolean();
 		LmdbOperatorFeedbackStats stats = stats(directory, () -> {
 			if (failing.get()) {
@@ -606,11 +609,18 @@ class LmdbPlanningRevisionVersionTest {
 		}
 		long before = stats.planningRevision();
 		failing.set(true);
+		RuntimeFeedbackContract next = contract(logical("fact-2048"), APPLICABILITY, ROWS_ONLY,
+				RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
 
-		assertDoesNotThrow(() -> stats.resolveRuntimeFeedbackTarget(contract(logical("fact-2048"), APPLICABILITY,
-				ROWS_ONLY, RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE)).release(),
-				"precompilation must not read the live statement stamp to evict an exact fact");
+		assertDoesNotThrow(() -> stats.resolveRuntimeFeedbackTarget(next).release(),
+				"precompilation must not read the live statement stamp");
+		assertEquals(before, stats.planningRevision(), "an operator that never ran evicts no fact");
+		assertDoesNotThrow(() -> publish(stats, next, 2049L, 2049.0d),
+				"a publication must not read the live statement stamp to evict an exact fact");
 		assertTrue(stats.planningRevision() > before, "evicting a current exact fact is a planner-visible change");
+		failing.set(false);
+		assertTrue(Double.isNaN(stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY)));
+		assertEquals(2049.0d, stats.exactCardinalityFact(logical("fact-2048"), APPLICABILITY), 0.0d);
 	}
 
 	/*
@@ -618,7 +628,7 @@ class LmdbPlanningRevisionVersionTest {
 	 * a fact minted at the old stamp is readable again although it is stale at the applied stamp.
 	 */
 	@Test
-	void precompilationEvictingAFactReadableAtTheLiveButNotTheAppliedStampAdvancesThePlanningRevision(
+	void aPublicationEvictingAFactReadableAtTheLiveButNotTheAppliedStampAdvancesThePlanningRevision(
 			@TempDir Path directory) throws Exception {
 		AtomicLong stamp = new AtomicLong();
 		LmdbOperatorFeedbackStats stats = stats(directory, stamp);
@@ -631,15 +641,21 @@ class LmdbPlanningRevisionVersionTest {
 		stamp.set(0L);
 		double before = stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY);
 		long revision = stats.planningRevision();
+		RuntimeFeedbackContract next = contract(logical("fact-2048"), APPLICABILITY, ROWS_ONLY,
+				RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
 
-		stats.resolveRuntimeFeedbackTarget(contract(logical("fact-2048"), APPLICABILITY, ROWS_ONLY,
-				RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE)).release();
+		stats.resolveRuntimeFeedbackTarget(next).release();
+		double prepared = stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY);
+		long preparedRevision = stats.planningRevision();
+		publish(stats, next, 2049L, 2049.0d);
 
 		assertAll(
 				() -> assertEquals(1.0d, before, 0.0d,
 						"COVERAGE_PREREQUISITE: the fact stamped 0 is readable at the regressed live stamp"),
+				() -> assertEquals(1.0d, prepared, 0.0d, "an operator that never ran evicts no fact"),
+				() -> assertEquals(revision, preparedRevision, "an operator that never ran changes no read"),
 				() -> assertTrue(Double.isNaN(stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY)),
-						"COVERAGE_PREREQUISITE: the precompilation evicted it"),
+						"COVERAGE_PREREQUISITE: the publication evicted it"),
 				() -> assertTrue(stats.planningRevision() > revision,
 						"evicting a fact a planner can read is a planner-visible change, whatever the applied stamp"));
 	}
@@ -684,32 +700,40 @@ class LmdbPlanningRevisionVersionTest {
 	}
 
 	@Test
-	void precompilationEvictingAnEvidenceBearingModelCellAdvancesThePlanningRevision(@TempDir Path directory)
+	void aPublicationEvictingAnEvidenceBearingModelCellAdvancesThePlanningRevision(@TempDir Path directory)
 			throws Exception {
 		LmdbOperatorFeedbackStats stats = stats(directory, new AtomicLong());
 		publish(stats, contract(logical("cell-0"), APPLICABILITY, ROWS_ONLY, LOGICAL), 7L, 7.0d);
 		for (int index = 1; index < 4096; index++) {
-			stats.resolveRuntimeFeedbackTarget(contract(logical("cell-" + index), APPLICABILITY, ROWS_ONLY, LOGICAL))
-					.release();
+			publishWithoutEvidence(stats, contract(logical("cell-" + index), APPLICABILITY, ROWS_ONLY, LOGICAL));
 		}
 		assertNotNull(stats.logicalPosterior(logical("cell-0"), APPLICABILITY, FrontierCostDimension.OUTPUT_ROWS));
 
 		long before = stats.planningRevision();
 		long clock = stats.observationClock();
-		stats.resolveRuntimeFeedbackTarget(contract(logical("cell-4096"), APPLICABILITY, ROWS_ONLY, LOGICAL))
-				.release();
+		RuntimeFeedbackContract next = contract(logical("cell-4096"), APPLICABILITY, ROWS_ONLY, LOGICAL);
+		stats.resolveRuntimeFeedbackTarget(next).release();
+		long prepared = stats.planningRevision();
+		assertNotNull(stats.logicalPosterior(logical("cell-0"), APPLICABILITY, FrontierCostDimension.OUTPUT_ROWS),
+				"an operator that never ran evicts no evidence");
+		assertEquals(clock, stats.observationClock(), "an operator that never ran is no observation");
+		publishWithoutEvidence(stats, contract(logical("cell-1"), APPLICABILITY, ROWS_ONLY, LOGICAL));
+		long withoutEviction = stats.planningRevision();
+		publishWithoutEvidence(stats, next);
 
 		assertAll(
+				() -> assertEquals(before, prepared, "an operator that never ran changes no read"),
+				() -> assertEquals(before, withoutEviction,
+						"COVERAGE_PREREQUISITE: the eviction is the only change of the publication below"),
 				() -> assertNull(stats.logicalPosterior(logical("cell-0"), APPLICABILITY,
 						FrontierCostDimension.OUTPUT_ROWS),
-						"COVERAGE_PREREQUISITE: the lease evicted the oldest cell and its evidence"),
-				() -> assertEquals(clock, stats.observationClock(), "COVERAGE_PREREQUISITE: no publication"),
+						"COVERAGE_PREREQUISITE: the publication evicted the oldest cell and its evidence"),
 				() -> assertTrue(stats.planningRevision() > before,
 						"evicting an evidence-bearing model cell is a planner-visible change"));
 	}
 
 	@Test
-	void precompilationEvictingACurrentExactFactAdvancesThePlanningRevision(@TempDir Path directory)
+	void aPublicationEvictingACurrentExactFactAdvancesThePlanningRevision(@TempDir Path directory)
 			throws Exception {
 		LmdbOperatorFeedbackStats stats = stats(directory, new AtomicLong());
 		for (int index = 0; index < 2048; index++) {
@@ -719,12 +743,17 @@ class LmdbPlanningRevisionVersionTest {
 		assertEquals(1.0d, stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY), 0.0d);
 
 		long before = stats.planningRevision();
-		stats.resolveRuntimeFeedbackTarget(contract(logical("fact-2048"), APPLICABILITY, ROWS_ONLY,
-				RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE)).release();
+		RuntimeFeedbackContract next = contract(logical("fact-2048"), APPLICABILITY, ROWS_ONLY,
+				RuntimeFeedbackContract.EXACT_FACT_ELIGIBLE);
+		stats.resolveRuntimeFeedbackTarget(next).release();
+		assertEquals(1.0d, stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY), 0.0d,
+				"an operator that never ran evicts no fact");
+		assertEquals(before, stats.planningRevision(), "an operator that never ran changes no read");
+		publish(stats, next, 2049L, 2049.0d);
 
 		assertAll(
 				() -> assertTrue(Double.isNaN(stats.exactCardinalityFact(logical("fact-0"), APPLICABILITY)),
-						"COVERAGE_PREREQUISITE: the new cell evicted the oldest current fact"),
+						"COVERAGE_PREREQUISITE: the new fact evicted the oldest current one"),
 				() -> assertTrue(stats.planningRevision() > before,
 						"evicting a current exact fact is a planner-visible change"));
 	}
@@ -921,6 +950,14 @@ class LmdbPlanningRevisionVersionTest {
 			double workRows) {
 		RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(contract);
 		complete(target, contract, rows, workRows);
+		stats.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
+	}
+
+	/** An operator that was cancelled below a completed root: it is published, and no store takes anything from it. */
+	private static void publishWithoutEvidence(LmdbOperatorFeedbackStats stats, RuntimeFeedbackContract contract) {
+		RuntimeFeedbackTarget target = stats.resolveRuntimeFeedbackTarget(contract);
+		target.open();
+		target.close(0L, 0.0d, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, TerminationClassification.CANCELLED);
 		stats.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
 	}
 

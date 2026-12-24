@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 import java.nio.file.Path;
@@ -39,8 +41,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * {@link LmdbFilterSelectivityStats#planningRevision()} must advance whenever a value a planning read of the learned
  * filter surfaces returns can change: a validated plan-cache entry relies on it to know that the reads it replayed all
- * saw one state. A precompilation lease that needs a new surface cell at capacity evicts the oldest unleased cell; when
- * that cell holds observations, the learned-surface read of its filter answers differently afterwards.
+ * saw one state. A publication that needs a new surface cell at capacity evicts the oldest cell; the learned-surface
+ * read of its filter answers differently afterwards. A precompilation needs no cell, because the filter may never run.
  */
 class LmdbFilterPlanningRevisionTruthTest {
 
@@ -51,7 +53,7 @@ class LmdbFilterPlanningRevisionTruthTest {
 	private static final int FILLING_FILTERS = 4200;
 
 	@Test
-	void precompilationEvictingAnEvidenceBearingSurfaceCellAdvancesThePlanningRevision(@TempDir Path directory) {
+	void aPublicationEvictingAnEvidenceBearingSurfaceCellAdvancesThePlanningRevision(@TempDir Path directory) {
 		LmdbFilterSelectivityStats stats = stats(directory);
 		List<Filter> learned = new ArrayList<>();
 		for (int index = 0; index < FILLING_FILTERS; index++) {
@@ -62,35 +64,42 @@ class LmdbFilterPlanningRevisionTruthTest {
 		List<Object> before = surfaceReads(stats, learned);
 		long revision = stats.planningRevision();
 
-		LmdbFilterSelectivityStats.ResolvedFilterCells lease = stats.resolveRuntimeFeedbackTarget(filter("new"));
-		assertNotNull(lease, "COVERAGE_PREREQUISITE: the precompilation lease is granted at capacity");
-		stats.releaseRuntimeFeedbackTarget(lease);
+		LmdbFilterSelectivityStats.ResolvedFilterCells cells = stats.resolveRuntimeFeedbackTarget(filter("new"));
+		assertNotNull(cells, "COVERAGE_PREREQUISITE: the filter has a learnable surface");
+		List<Object> prepared = surfaceReads(stats, learned);
+		long preparedRevision = stats.planningRevision();
+		assertTrue(stats.recordRuntimeFeedback(cells, 1L, 3L));
+		stats.releaseRuntimeFeedbackTarget(cells);
 		List<Object> after = surfaceReads(stats, learned);
 
 		assertAll(
+				() -> assertEquals(before, prepared, "a filter that has not run evicts nothing"),
+				() -> assertEquals(revision, preparedRevision, "a filter that has not run changes no read"),
 				() -> assertNotEquals(before, after,
-						"COVERAGE_PREREQUISITE: the lease evicted a cell that a learned-surface read returned"),
+						"COVERAGE_PREREQUISITE: the publication evicted a cell that a learned-surface read returned"),
 				() -> assertNotEquals(revision, stats.planningRevision(),
 						"an eviction that changes a learned-surface read must advance the planning revision"));
 	}
 
 	@Test
-	void precompilationEvictingOnlyEmptySurfaceCellsLeavesThePlanningRevision(@TempDir Path directory) {
+	void filtersThatNeverRunLeaveTheSurfaceCellsAndThePlanningRevision(@TempDir Path directory) {
 		LmdbFilterSelectivityStats stats = stats(directory);
-		for (int index = 0; index < FILLING_FILTERS; index++) {
-			LmdbFilterSelectivityStats.ResolvedFilterCells lease = stats
-					.resolveRuntimeFeedbackTarget(filter("empty-" + index));
-			assertNotNull(lease, "COVERAGE_PREREQUISITE: every filling lease is granted");
-			stats.releaseRuntimeFeedbackTarget(lease);
-		}
+		List<Filter> learned = List.of(filter("learned"));
+		stats.recordFilterOutcome(learned.get(0), 5L, 3L);
+		List<Object> before = surfaceReads(stats, learned);
 		long revision = stats.planningRevision();
+		long[] sizes = stats.learnedStateSizes();
 
-		LmdbFilterSelectivityStats.ResolvedFilterCells lease = stats.resolveRuntimeFeedbackTarget(filter("new"));
-		assertNotNull(lease, "COVERAGE_PREREQUISITE: the precompilation lease is granted at capacity");
-		stats.releaseRuntimeFeedbackTarget(lease);
+		for (int index = 0; index < FILLING_FILTERS; index++) {
+			LmdbFilterSelectivityStats.ResolvedFilterCells cells = stats
+					.resolveRuntimeFeedbackTarget(filter("empty-" + index));
+			assertNotNull(cells, "COVERAGE_PREREQUISITE: the filter has a learnable surface");
+			stats.releaseRuntimeFeedbackTarget(cells);
+		}
 
-		assertEquals(revision, stats.planningRevision(),
-				"evicting cells that hold no observation changes no read and must not advance the revision");
+		assertEquals(before, surfaceReads(stats, learned), "a filter that never ran evicts nothing");
+		assertArrayEquals(sizes, stats.learnedStateSizes());
+		assertEquals(revision, stats.planningRevision());
 	}
 
 	private static List<Object> surfaceReads(LmdbFilterSelectivityStats stats, List<Filter> filters) {

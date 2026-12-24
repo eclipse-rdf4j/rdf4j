@@ -154,13 +154,17 @@ class LmdbFilterSelectivityStats
 	private volatile boolean learnedStateUnavailable;
 	private volatile LearnedStateObserver learnedStateObserver;
 
+	/**
+	 * The learned surfaces of one prepared filter. Only {@link #recordRuntimeFeedback} looks up or admits their cells:
+	 * a filter that never runs neither occupies a cell nor displaces one that holds evidence.
+	 */
 	static final class ResolvedFilterCells {
-		private final LearnedCounts exact;
-		private final LearnedCounts generalized;
+		private final FilterSurfaceKey exact;
+		private final FilterSurfaceKey generalized;
 		private final long generation;
 		private boolean released;
 
-		private ResolvedFilterCells(LearnedCounts exact, LearnedCounts generalized, long generation) {
+		private ResolvedFilterCells(FilterSurfaceKey exact, FilterSurfaceKey generalized, long generation) {
 			this.exact = exact;
 			this.generalized = generalized;
 			this.generation = generation;
@@ -359,20 +363,8 @@ class LmdbFilterSelectivityStats
 		if (exactKey == null && generalizedKey == null) {
 			return null;
 		}
-		if (!reserveLearnedSurfaceCells(exactKey, generalizedKey)) {
-			return null;
-		}
-		LearnedCounts exact = exactKey == null ? null : learnedSurfaceCell(exactKey);
-		LearnedCounts generalized = generalizedKey == null || generalizedKey.equals(exactKey)
-				? exact
-				: learnedSurfaceCell(generalizedKey);
-		if (exact != null) {
-			exact.leases++;
-		}
-		if (generalized != null && generalized != exact) {
-			generalized.leases++;
-		}
-		return new ResolvedFilterCells(exact, generalized, runtimeTargetGeneration);
+		return new ResolvedFilterCells(exactKey, generalizedKey == null || generalizedKey.equals(exactKey) ? null
+				: generalizedKey, runtimeTargetGeneration);
 	}
 
 	synchronized boolean recordRuntimeFeedback(ResolvedFilterCells cells, long passedCount, long filteredCount) {
@@ -380,11 +372,14 @@ class LmdbFilterSelectivityStats
 				|| passedCount < 0L || filteredCount < 0L || passedCount == 0L && filteredCount == 0L) {
 			return false;
 		}
-		if (cells.exact != null) {
-			cells.exact.add(passedCount, filteredCount);
+		if (!reserveLearnedSurfaceCells(cells.exact, cells.generalized)) {
+			return false;
 		}
-		if (cells.generalized != null && cells.generalized != cells.exact) {
-			cells.generalized.add(passedCount, filteredCount);
+		if (cells.exact != null) {
+			learnedSurfaceCell(cells.exact).add(passedCount, filteredCount);
+		}
+		if (cells.generalized != null) {
+			learnedSurfaceCell(cells.generalized).add(passedCount, filteredCount);
 		}
 		dirty = true;
 		planningRevision++;
@@ -392,15 +387,8 @@ class LmdbFilterSelectivityStats
 	}
 
 	synchronized void releaseRuntimeFeedbackTarget(ResolvedFilterCells cells) {
-		if (cells == null || cells.released) {
-			return;
-		}
-		cells.released = true;
-		if (cells.exact != null && cells.exact.leases > 0) {
-			cells.exact.leases--;
-		}
-		if (cells.generalized != null && cells.generalized != cells.exact && cells.generalized.leases > 0) {
-			cells.generalized.leases--;
+		if (cells != null) {
+			cells.released = true;
 		}
 	}
 
@@ -2168,9 +2156,7 @@ class LmdbFilterSelectivityStats
 		var iterator = learnedBySurface.entrySet().iterator();
 		while (iterator.hasNext()) {
 			Map.Entry<FilterSurfaceKey, LearnedCounts> candidate = iterator.next();
-			if (candidate.getValue().leases == 0
-					&& !candidate.getKey().equals(exact)
-					&& !candidate.getKey().equals(generalized)) {
+			if (!candidate.getKey().equals(exact) && !candidate.getKey().equals(generalized)) {
 				iterator.remove();
 				if (candidate.getValue().total() > 0L) {
 					// The learned-surface read of this cell's filter answers differently from now on.
@@ -2856,7 +2842,6 @@ class LmdbFilterSelectivityStats
 	private static final class LearnedCounts {
 		private long passedCount;
 		private long filteredCount;
-		private int leases;
 		/* The run of identical complete exact observations on one data revision; not persisted. */
 		private long runPassed;
 		private long runFiltered;

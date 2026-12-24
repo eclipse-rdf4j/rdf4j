@@ -91,45 +91,73 @@ final class PlanLifecycleStore {
 		this.maximumEntries = maximumEntries;
 	}
 
-	/** Direct lifecycle destination leased for one precompiled query execution. */
+	/**
+	 * Lifecycle destination of one prepared alternative. The key is fixed when the operator is prepared; the entry is
+	 * looked up, or admitted, and leased only by {@link #lease(ResolvedEntry)}, so that an alternative that never runs
+	 * neither occupies an entry nor replaces the envelope of the one that did.
+	 */
 	static final class ResolvedEntry {
 		private final LifecycleKey key;
-		private final Entry entry;
-		private final GroupCell group;
+		private final GroupKey groupKey;
+		private final ObjectiveEnvelope planned;
 		private final long generation;
+		private Entry entry;
+		private GroupCell group;
 		private boolean released;
 
-		private ResolvedEntry(LifecycleKey key, Entry entry, GroupCell group, long generation) {
+		private ResolvedEntry(LifecycleKey key, ObjectiveEnvelope planned, long generation) {
 			this.key = key;
-			this.entry = entry;
-			this.group = group;
+			this.groupKey = key.group();
+			this.planned = planned;
 			this.generation = generation;
 		}
 	}
 
 	synchronized ResolvedEntry resolve(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
 			LearningApplicability applicability, ObjectiveEnvelope planned) {
-		LifecycleKey key = new LifecycleKey(logicalKey, physicalKey, applicability);
-		Entry entry = entries.get(key);
+		ResolvedEntry resolved = prepare(logicalKey, physicalKey, applicability, planned);
+		return lease(resolved) ? resolved : null;
+	}
+
+	/** Names the entry of a prepared alternative without reading or changing the store. */
+	synchronized ResolvedEntry prepare(LogicalLearningKey logicalKey, PhysicalResidualKey physicalKey,
+			LearningApplicability applicability, ObjectiveEnvelope planned) {
+		return new ResolvedEntry(new LifecycleKey(logicalKey, physicalKey, applicability), planned, generation);
+	}
+
+	/**
+	 * Looks up or admits the named entry for the envelope that the alternative was planned with, and protects it from
+	 * eviction until {@link #release(ResolvedEntry)}. Answers {@code false}, and holds nothing, when the store cannot
+	 * take the alternative.
+	 */
+	synchronized boolean lease(ResolvedEntry resolved) {
+		if (resolved == null || resolved.released || resolved.generation != generation) {
+			return false;
+		}
+		if (resolved.entry != null) {
+			return true;
+		}
+		Entry entry = entries.get(resolved.key);
 		if (entry == null) {
-			entry = admit(key, planned);
+			entry = admit(resolved.key, resolved.planned);
 		}
 		if (entry == null) {
-			return null;
+			return false;
 		}
-		if (!Objects.equals(planned, entry.planned)) {
+		if (!Objects.equals(resolved.planned, entry.planned)) {
 			bookkeepingMutations++;
 		}
-		entry.planned = planned;
+		entry.planned = resolved.planned;
 		entry.leases++;
 		peekInputs++;
-		GroupCell group = groups.computeIfAbsent(key.group(), ignored -> new GroupCell());
-		return new ResolvedEntry(key, entry, group, generation);
+		resolved.group = groups.computeIfAbsent(resolved.groupKey, ignored -> new GroupCell());
+		resolved.entry = entry;
+		return true;
 	}
 
 	synchronized boolean observeResolved(ResolvedEntry resolved, double actualObjective,
 			boolean semanticallyValid, double regressionLimit, long epoch) {
-		if (resolved == null || resolved.released || resolved.generation != generation) {
+		if (resolved == null || resolved.entry == null || resolved.released || resolved.generation != generation) {
 			return false;
 		}
 		return observe(resolved.key, resolved.entry, resolved.group, actualObjective, semanticallyValid,
@@ -141,7 +169,7 @@ final class PlanLifecycleStore {
 			return;
 		}
 		resolved.released = true;
-		if (resolved.entry.leases > 0) {
+		if (resolved.entry != null && resolved.entry.leases > 0) {
 			resolved.entry.leases--;
 			// A lease decides whether admission may evict the entry: a peek of an absent key reads it.
 			peekInputs++;
