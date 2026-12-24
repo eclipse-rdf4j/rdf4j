@@ -970,6 +970,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public double estimatedLiteralPageFraction(long predicate) {
+		return synthetic(predicate) ? 0 : delegate.estimatedLiteralPageFraction(predicate);
+	}
+
+	@Override
 	public double estimatedTrigramRejection(long predicate, long key) {
 		return synthetic(predicate) ? 0 : delegate.estimatedTrigramRejection(predicate, key);
 	}

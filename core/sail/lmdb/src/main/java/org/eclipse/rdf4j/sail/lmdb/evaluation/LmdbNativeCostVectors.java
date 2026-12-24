@@ -1218,6 +1218,18 @@ final class LmdbNativeCostVectors {
 									Math.ceil(candidates / Long.SIZE),
 									new LmdbNativeWork.RowBounds(0, prefixBounds.high())));
 						}
+						if (recipe != null && evaluations > 1) {
+							double fraction = row.source.estimatedLiteralPageFraction(root.p.constant);
+							if (fraction > 0 && fraction <= 1) {
+								// Summarized literal pages can decode a batch per dispatch. Still charge
+								// each residual identifier and keep scalar work on uncovered pages.
+								double batched = evaluations * fraction;
+								double visits = Math.ceil(batched / LmdbNativeValueCodec.DictionaryBatch.WIDTH);
+								evaluations -= Math.max(0D, batched - visits);
+								filterWork = filterWork.plus(boundedRows(Feature.DECODED_ROW, batched,
+										new LmdbNativeWork.RowBounds(0, prefixBounds.high())));
+							}
+						}
 					}
 					filterWork = filterWork.plus(LmdbNativePlanExecutionProfile.nativeFilter(
 							filters[f].filter, row, available, evaluations, prefixBounds));

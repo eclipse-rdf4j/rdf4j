@@ -3346,6 +3346,12 @@ public interface NativeLmdbQuerySource {
 		return false;
 	}
 
+	/** Fraction of incoming pages summarized as literals. A batch cost hint only, zero when unavailable. */
+	@InternalUseOnly
+	default double estimatedLiteralPageFraction(long predicate) {
+		return 0;
+	}
+
 	/** Sampling hint for incoming FILTER work only. Zero also covers unknown membership. */
 	@InternalUseOnly
 	default double estimatedTrigramRejection(long predicate, long key) {

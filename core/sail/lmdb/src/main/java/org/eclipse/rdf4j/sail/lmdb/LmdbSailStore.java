@@ -16262,6 +16262,15 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public double estimatedLiteralPageFraction(long predicate) {
+			checkOpen();
+			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
+				return 0;
+			}
+			return directAdjacency.estimatedLiteralPageFraction(exactAdjacencyView(false), predicate);
+		}
+
+		@Override
 		public double estimatedTrigramRejection(long predicate, long key) {
 			checkOpen();
 			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
@@ -18383,6 +18392,13 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean supportsBorrowedFactorCounts() {
 			return directAdjacency != null;
+		}
+
+		@Override
+		public double estimatedLiteralPageFraction(long predicate) {
+			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
+					? directAdjacency.estimatedLiteralPageFraction(adjacencyView, predicate)
+					: 0D);
 		}
 
 		@Override

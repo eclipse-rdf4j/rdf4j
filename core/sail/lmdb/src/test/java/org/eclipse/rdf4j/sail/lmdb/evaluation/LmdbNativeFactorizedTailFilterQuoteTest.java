@@ -124,6 +124,8 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			Captured learned = countQuote(connection, body);
 			int dispatch = Feature.INTERPRETED_ROW.ordinal();
 			assertThat(first.expectedFeatures()[dispatch]).isPositive();
+			assertThat(first.expectedFeatures()[dispatch]).as("cold dictionary batches").isLessThan(4096D);
+			assertThat(first.highFeatures()[dispatch]).isGreaterThanOrEqualTo(4096D);
 			assertThat(learned.expectedFeatures()[dispatch]).isLessThan(first.expectedFeatures()[dispatch]);
 			assertThat(learned.highFeatures()[dispatch]).isEqualTo(first.highFeatures()[dispatch]);
 			assertThat(learned.expectedNanos()).isLessThan(first.expectedNanos());

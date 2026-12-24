@@ -780,8 +780,9 @@ final class LmdbNativeValueCodec {
 
 	/** A query-local reduction over physical incoming roots. No value address survives a callback. */
 	static final class DictionaryBatch implements ValueStore.ValueDataReader<Boolean> {
-		private final long[] ids = new long[32];
-		private final long[] weights = new long[32];
+		static final int WIDTH = 32;
+		private final long[] ids = new long[WIDTH];
+		private final long[] weights = new long[WIDTH];
 		private final LiteralReader literal = new LiteralReader();
 		private final ValueStore store;
 		private final byte[] positions;
