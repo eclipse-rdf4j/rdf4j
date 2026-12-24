@@ -384,6 +384,70 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private PriorityQueue<Head> sparseHeads;
 	private PriorityQueue<Head> subjectHeads;
 	private Charge headCharge;
+	private int[] literalSources;
+	private long sharedLiteralPages;
+
+	private int literalSource(int predicate, int plane) {
+		return literalSources != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				? literalSources[predicate]
+				: 0;
+	}
+
+	// A deferred build has one pinned dictionary and sealed page boundaries. Only lexical facts
+	// depend solely on the weighted object sequence. Subjects and graphs remain predicate-specific.
+	private void findLiteralSources() {
+		if (!transferred || sealed == null) {
+			return;
+		}
+		int count = winners.length / 4;
+		long bytes = 1024L + 8L * count;
+		if (count < 2 || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+				|| !headCharge.adjustTo(headCharge.bytes() + bytes, bytes)) {
+			return;
+		}
+		scratch += bytes;
+		literalSources = new int[count];
+		int[] candidates = new int[count];
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int p = 0; p < count && !stop; p++) {
+			var domain = sealed.keyDomain(p, plane);
+			if (domain.keyCount() < 1024) {
+				continue;
+			}
+			long quads = sealed.quadCount(p, plane);
+			int bucket = Math.floorMod(Long.hashCode(domain.keyCount() * 31 + quads), count);
+			int slot = candidates[bucket];
+			if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
+					&& sameLiteralPages(sealed.keyDomain(slot / 4, plane), domain)) {
+				literalSources[p] = slot;
+				sharedLiteralPages += domain.pageCount();
+			} else {
+				candidates[bucket] = p * 4 + plane;
+			}
+		}
+	}
+
+	private boolean sameLiteralPages(ImmutablePagedQuadCsfIndex.KeyDomain a, ImmutablePagedQuadCsfIndex.KeyDomain b) {
+		if (a.keyCount() != b.keyCount() || a.pageCount() != b.pageCount()) {
+			return false;
+		}
+		var left = a.pageCursor(0, a.pageCount());
+		var right = b.pageCursor(0, b.pageCount());
+		while (left.advance()) {
+			if (stop || Thread.currentThread().isInterrupted() || !right.advance()
+					|| left.roots() != right.roots() || left.quads() != right.quads()
+					|| left.kindQuads(true, ValueIds.TERM_KIND_LITERAL) != left.quads()
+					|| right.kindQuads(true, ValueIds.TERM_KIND_LITERAL) != right.quads()) {
+				return false;
+			}
+			for (int i = 0; i < left.roots(); i++) {
+				if (left.rootAt(i) != right.rootAt(i) || left.rootQuadCount(i) != right.rootQuadCount(i)) {
+					return false;
+				}
+			}
+		}
+		return !right.advance();
+	}
 
 	private void prepareMerge() {
 		int count = 0;
@@ -408,6 +472,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		scratch += bytes;
+		findLiteralSources();
 		heads = new PriorityQueue<>(count, Comparator.comparingLong(head -> head.key));
 		sparseHeads = new PriorityQueue<>(count, heads.comparator());
 		subjectHeads = new PriorityQueue<>(count, heads.comparator());
@@ -417,7 +482,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				for (int p = 0; p < f.index.predicateCount() && !stop; p++) {
 					var domain = f.index.keyDomain(p, f.plane);
 					if (domain.pageCount() != 0) {
-						new Head(f, domain, offset, p * 4 + f.plane).advance();
+						if (literalSource(p, f.plane) == 0) {
+							new Head(f, domain, offset, p * 4 + f.plane).advance();
+						}
 						offset += Math.toIntExact(domain.pageCount() * WORDS);
 					}
 				}
@@ -910,7 +977,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			boolean reduce;
 			synchronized (this) {
-				reduce = !stop && !reducing && idle == workers && active == 0 && processed == pages;
+				reduce = !stop && !reducing && idle == workers && active == 0
+						&& processed + sharedLiteralPages == pages;
 				if (reduce) {
 					reducing = true;
 					notifyAll();
@@ -1223,6 +1291,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			for (int plane = 0; plane < 4; plane++) {
 				int slot = p * 4 + plane;
 				long expected = base.keyDomain(p, plane).pageCount();
+				int source = literalSource(p, plane);
 				long page = 0;
 				boolean complete = true;
 				for (Fragment f : fragments) {
@@ -1230,6 +1299,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						continue;
 					}
 					long count = f.index.keyDomain(p, plane).pageCount();
+					if (source != 0) {
+						f.offset += Math.toIntExact(count * WORDS);
+						page += count;
+						continue;
+					}
 					for (long k = 0; k < count; k++, page++, f.offset += WORDS) {
 						if ((page & 255) == 0 && Thread.currentThread().isInterrupted()) {
 							throw new CancellationException("lexical publication interrupted");
@@ -1255,6 +1329,20 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 				if (page != expected) {
 					throw new IllegalStateException("Lexical fragment page count differs from sealed domain");
+				}
+				if (source != 0) {
+					eligible += expected;
+					var original = table.plane(source);
+					if (original != null && original.pages == expected && original.literals == expected
+							&& original.known == expected && original.changes == null) {
+						table.shareEquivalent(slot, source);
+						installed += expected;
+						installedEligible += expected;
+						if (original.min != 0 && original.max != 0) {
+							domains++;
+						}
+					}
+					continue;
 				}
 				int at = slot - 1;
 				var domain = table.plane(slot);
@@ -1346,8 +1434,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
 				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
 				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
-				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} literalRows={}",
-				launched, pages, processed, eligible, installed, domains, keys, dictionary, inline, repeated, seeks,
+				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} sharedLiteralPages={} literalRows={}",
+				launched, pages, processed + sharedLiteralPages, eligible, installed, domains, keys, dictionary, inline,
+				repeated, seeks,
 				advances, recordReuses, sharedIriRows, firstWork == 0 ? 0 : millis(firstWork - start),
 				lastWork == 0 ? 0 : millis(lastWork - start),
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
@@ -1359,7 +1448,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
 				layout.slackBytes, layout.nativeBytes, layout.nativeReserved, layout.saturatedBuckets,
-				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, literalRows);
+				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, sharedLiteralPages, literalRows);
 	}
 
 	private static long millis(long nanos) {
@@ -1423,6 +1512,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				heads = null;
 				sparseHeads = null;
 				subjectHeads = null;
+				literalSources = null;
 				headCharge.close();
 			}
 			if (languageWorkers != null) {

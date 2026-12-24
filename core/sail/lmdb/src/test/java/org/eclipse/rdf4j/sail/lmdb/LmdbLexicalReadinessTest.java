@@ -463,6 +463,75 @@ class LmdbLexicalReadinessTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void equalWeightedLiteralPagesShareUntilOnePredicateChanges(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var extra = vf.createIRI("urn:extra");
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				for (int j = 0; j < 5; j++) {
+					var predicate = vf.createIRI("urn:p:" + j);
+					// Keep page fences and totals equal. Change one interior ID or move one extra copy.
+					var value = vf.createLiteral(j == 3 && i == 42 ? "different" : "name" + (1000 + i), "en");
+					connection.add(subject, predicate, value);
+					if (i == (j == 4 ? 94 : 93)) {
+						connection.add(extra, predicate, value);
+					}
+				}
+			}
+			connection.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(direct.snapshotMetrics().currentDataRevision)) {
+				var base = pin.state().base();
+				var table = base.summaries();
+				int[] slots = new int[5];
+				for (int j = 0; j < slots.length; j++) {
+					long id = backing.valueStore().getId(vf.createIRI("urn:p:" + j));
+					slots[j] = Math.toIntExact(base.bindPredicate(id)) * 4 + LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				}
+				for (int slot : slots) {
+					assertThat(base.keyDomain(slot / 4, slot % 4).pageCount()).isEqualTo(2);
+				}
+				var shared = table.plane(slots[0]);
+				assertThat(shared.sum).isEqualTo(2049L * 8);
+				assertThat(table.plane(slots[1])).isSameAs(shared);
+				assertThat(table.plane(slots[2])).isSameAs(shared);
+				assertThat(table.plane(slots[3])).isNotSameAs(shared);
+				assertThat(table.plane(slots[3]).sum).isEqualTo(shared.sum + 1);
+				assertThat(table.plane(slots[4])).isNotSameAs(shared);
+				assertThat(table.plane(slots[4]).sum).isEqualTo(shared.sum);
+
+				connection.add(extra, vf.createIRI("urn:p:1"), vf.createLiteral("name1000", "en"));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.consolidateNowForTest();
+				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				var next = direct.applierStateForTest().base().summaries();
+				assertThat(next.plane(slots[0])).isSameAs(shared);
+				assertThat(next.plane(slots[2])).isSameAs(shared);
+				assertThat(next.plane(slots[1]).sum).isEqualTo(2050L * 8);
+				assertThat(table.plane(slots[1]).sum).isEqualTo(2049L * 8);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void sparsePredicatePagesRetainTheirOwnWeightsAndWinners(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setValueOverlayEnabled(false)
 				.setInlineLiterals(false)

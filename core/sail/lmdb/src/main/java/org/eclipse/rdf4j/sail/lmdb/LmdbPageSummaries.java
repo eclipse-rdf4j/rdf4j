@@ -175,6 +175,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static final class Plane {
+		private int firstSlot = -1;
 		LmdbLanguageHistogram languages;
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
@@ -778,14 +779,27 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return refused || worker.unavailable() || worker.stopped();
 	}
 
+	// Called only during initial publication, before any readers can observe the representative.
+	void shareEquivalent(int slot, int original) {
+		Plane source = planes[original];
+		source.firstSlot = original;
+		share(slot, source);
+	}
+
 	private void share(int slot, Plane source) {
 		source.refs.incrementAndGet();
 		planes[slot] = source;
+		sharedPages += source.known;
+		missingPages += source.pages - source.known;
+		// Every slot owns a reference. Count the payload once even after a fold detaches the first slot.
+		for (int i = source.firstSlot; i >= 0 && i < slot; i += 4) {
+			if (planes[i] == source) {
+				return;
+			}
+		}
 		bytes += source.bytes;
 		runBytes += source.runBytes;
 		runPages += source.runPages;
-		sharedPages += source.known;
-		missingPages += source.pages - source.known;
 	}
 
 	/**
