@@ -726,6 +726,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		int slot = iriPrefixSlot(ordinal, plane);
 		long pages = domain.pageCount();
 		final int limit = 8;
+		// A continuation contributes zero heads, so this density proves no page is a continuation.
+		// Price whole membership blocks under the same lock budget as individual page samples.
+		if (pages >= LEXICAL_GROUP_PAGES && keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS) {
+			return denseTrigramRejection(current, slot, key, pages, keys, limit);
+		}
 		double rejected = 0;
 		if (pages <= limit) {
 			for (int page = 0; page < pages; page++) {
@@ -746,6 +751,27 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 		}
 		return rejected / keys;
+	}
+
+	private static double denseTrigramRejection(LmdbPageSummaries summaries, int slot, long key, long pages,
+			long keys, int limit) {
+		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
+		long rejected = 0;
+		if (groups <= limit) {
+			for (long page = 0; page < pages; page += LEXICAL_GROUP_PAGES) {
+				rejected += summaries.trigramGroupRejections(slot, page, key);
+			}
+			return rejected / (double) keys;
+		}
+		// Sample a whole block around each midpoint. Count unused slots as unknown.
+		long slots = 0;
+		for (int i = 0; i < limit; i++) {
+			long page = (2 * i + 1) * pages / (2 * limit);
+			long first = page - page % LEXICAL_GROUP_PAGES;
+			rejected += summaries.trigramGroupRejections(slot, first, key);
+			slots += Math.min(LEXICAL_GROUP_PAGES, pages - first) * LmdbLexicalMembership.MAX_ROWS;
+		}
+		return rejected / (double) slots;
 	}
 
 	int trigramDecision(long ordinal, int plane, long page, long key, int row) {

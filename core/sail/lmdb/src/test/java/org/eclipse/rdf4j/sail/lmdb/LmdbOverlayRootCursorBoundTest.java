@@ -41,6 +41,60 @@ class LmdbOverlayRootCursorBoundTest {
 	private static final int PLANE = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
 	@Test
+	void learnedRejectionResistsPeriodicCoverage() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[64 * 1024];
+		Arrays.setAll(roots, i -> ValueIds.createId(ValueIds.T_LITERAL, 1000 + i));
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, PLANE).pageCount()).isEqualTo(64);
+			base.beginSummaries(account);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			long[] empty = new long[16];
+			for (int page = 0; page < 64; page++) {
+				assertThat(base.installIriPage(PREDICATE, PLANE, page, header, 0)).isTrue();
+				int filter = page % 8 == 4 ? 1 : 2;
+				base.publishTrigramMatches(ordinal, PLANE, page, filter, empty, 1024);
+				base.publishTrigramMatches(ordinal, PLANE, page, filter, empty, 1024);
+			}
+			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(8.0 / 64);
+			assertThat(base.estimatedTrigramRejection(ordinal, 2)).isEqualTo(56.0 / 64);
+			assertThat(base.estimatedTrigramRejection(ordinal, 3)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 64, 512 })
+	void learnedBlockCostsIncludeOnlyKnownRejections(int fullPages) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 28);
+		long[] roots = new long[fullPages * 1024 + 1];
+		Arrays.setAll(roots, i -> ValueIds.createId(ValueIds.T_LITERAL, 1000 + i));
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			long ordinal = base.bindPredicate(PREDICATE);
+			assertThat(base.keyDomain(ordinal, PLANE).pageCount()).isEqualTo(fullPages + 1);
+			base.beginSummaries(account);
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			long[] alternating = new long[16];
+			Arrays.fill(alternating, 0x5555555555555555L);
+			for (int page = 0; page < fullPages; page += 2) {
+				assertThat(base.installIriPage(PREDICATE, PLANE, page, header, 0)).isTrue();
+				base.publishTrigramMatches(ordinal, PLANE, page, 1, alternating, 1024);
+			}
+			assertThat(base.installIriPage(PREDICATE, PLANE, fullPages, header, 0)).isTrue();
+			base.publishTrigramMatches(ordinal, PLANE, fullPages, 1, new long[] { -2L }, 1);
+			// Two groups fit the census. With nine groups the eight midpoint blocks cover the full pages.
+			double expected = fullPages == 64 ? (fullPages * 256.0 + 1) / roots.length : 0.25;
+			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void learnedRejectionWeightsDistinctKeys() throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
 		long[] roots = new long[1025];

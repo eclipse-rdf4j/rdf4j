@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
  * RDF-term distinctness nor the multiplicity of any match. A missing entry always requires ordinary evaluation.
  */
 final class LmdbLexicalMembership {
+	static final int MAX_ROWS = 1024;
 	private static final int MAX_FEATURES = 4;
 	private static final long DIRECTORY = 192L + LEXICAL_GROUP_PAGES * 8L;
 	private final Positions[] pages = new Positions[LEXICAL_GROUP_PAGES];
@@ -31,6 +32,8 @@ final class LmdbLexicalMembership {
 	private final Charge charge;
 	private LmdbLexicalMembership next;
 	private long lastUse;
+	// One contribution per successful page publication. Eviction retires the count with its positions.
+	private int rejectedRows;
 
 	// Only the head tracks the block clock and a single pending key. No per-miss allocation.
 	private long clock;
@@ -43,6 +46,15 @@ final class LmdbLexicalMembership {
 		this.charge = charge;
 		this.next = next;
 		lastUse = clock = next == null ? 1 : next.clock + 1;
+	}
+
+	static int rejectedRows(LmdbLexicalMembership head, long key) {
+		for (var entry = head; entry != null; entry = entry.next) {
+			if (entry.key == key) {
+				return entry.rejectedRows;
+			}
+		}
+		return 0;
 	}
 
 	static Positions find(LmdbLexicalMembership head, long page, long key, boolean consume) {
@@ -94,7 +106,7 @@ final class LmdbLexicalMembership {
 
 	static LmdbLexicalMembership learn(LmdbAdjacencyMemoryAccount account, LmdbLexicalMembership head,
 			long page, long key, long[] data, int rows, boolean packed) {
-		if (rows <= 0 || rows > 1024 || (packed ? (rows + 63) >>> 6 : rows) > data.length || key == 0) {
+		if (rows <= 0 || rows > MAX_ROWS || (packed ? (rows + 63) >>> 6 : rows) > data.length || key == 0) {
 			return head;
 		}
 		int index = (int) (page % LEXICAL_GROUP_PAGES);
@@ -149,6 +161,7 @@ final class LmdbLexicalMembership {
 				entry = new LmdbLexicalMembership(key, charge, head);
 			}
 			entry.pages[index] = new Positions(data, packed, rows, hits > rows / 2, sparse ? exceptions : -1);
+			entry.rejectedRows += rows - hits;
 		} catch (RuntimeException | Error failure) {
 			if (previous == 0) {
 				charge.close();

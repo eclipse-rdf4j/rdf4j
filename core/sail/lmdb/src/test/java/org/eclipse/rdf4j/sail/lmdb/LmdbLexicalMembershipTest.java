@@ -79,8 +79,11 @@ class LmdbLexicalMembershipTest {
 			}
 			summaries.publishTrigramMatches(0, 0, 5, new long[] { 5 }, 4);
 			assertThat(summaries.trigramRejection(0, 0, 1)).isEqualTo(0.75);
+			assertThat(summaries.trigramGroupRejections(0, 0, 1)).isEqualTo(3);
 			summaries.publishTrigramMatches(0, 0, 5, new long[] { 5 }, 4);
 			assertThat(summaries.trigramDecision(0, 0, 1, 0)).isZero();
+			assertThat(summaries.trigramGroupRejections(0, 0, 1)).isZero();
+			assertThat(summaries.trigramGroupRejections(0, 0, 5)).isEqualTo(2);
 			assertThat(summaries.trigramDecision(0, 0, 5, 0)).isOne();
 			assertThat(summaries.trigramDecision(0, 0, 5, 1)).isEqualTo(-1);
 			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(full + 2);
@@ -115,6 +118,7 @@ class LmdbLexicalMembershipTest {
 			account.refuseKindForTest(LEXICAL_SEARCH);
 			summaries.filterTrigram(0, 0, 25, second, 2, true);
 			assertThat(summaries.filterTrigram(0, 0, 2, weights, 2, false)).isTrue();
+			assertThat(summaries.trigramGroupRejections(0, 0, 25)).isZero();
 			account.clearRefusalForTest();
 			for (int i = 0; i < 2; i++) {
 				summaries.filterTrigram(0, 0, 25, second, 2, true);
@@ -126,7 +130,9 @@ class LmdbLexicalMembershipTest {
 			assertThat(summaries.filterTrigram(0, 0, 1, weights, 2, false)).isTrue();
 			assertThat(summaries.filterTrigram(0, 0, 3, weights, 2, false)).isFalse();
 			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(full);
+			assertThat(summaries.trigramGroupRejections(0, 63, 25)).isOne();
 			summaries.filterTrigram(0, 63, 25, first, 2, true);
+			assertThat(summaries.trigramGroupRejections(0, 0, 25)).isEqualTo(2);
 			assertThat(summaries.filterTrigram(0, 63, 25, weights, 2, false)).isTrue();
 		}
 		assertThat(account.totalChargedBytes()).isZero();

@@ -81,6 +81,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 	static final class Block {
 		private LmdbLexicalMembership membership;
 
+		synchronized int rejectedRows(long key) {
+			return LmdbLexicalMembership.rejectedRows(membership, key);
+		}
+
 		synchronized double rejectedFraction(long page, long key) {
 			var positions = LmdbLexicalMembership.find(membership, page, key, false);
 			return positions == null ? 0 : positions.rejectedFraction();
@@ -352,6 +356,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 	private Block membershipBlock(int slot, long page) {
 		var plane = plane(slot);
 		return plane == null ? null : plane.block(page);
+	}
+
+	int trigramGroupRejections(int slot, long page, long key) {
+		var block = membershipBlock(slot, page);
+		return block == null ? 0 : block.rejectedRows(key);
 	}
 
 	double trigramRejection(int slot, long page, long key) {
