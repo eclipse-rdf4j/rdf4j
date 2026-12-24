@@ -20,11 +20,13 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -158,17 +160,23 @@ class LmdbLexicalReadinessTest {
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(1, directory);
+		assertReplacementIsSummarized(1, directory, false);
 	}
 
 	/** The rewritten row spans whole pages, whose raw IDs all stay the same. */
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementOfWholePagesCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(12_000, directory);
+		assertReplacementIsSummarized(12_000, directory, false);
 	}
 
-	private static void assertReplacementIsSummarized(int subjects, File directory) throws Exception {
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void recycledLanguageWinnerMovesFromMaximumToMinimum(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, true);
+	}
+
+	private static void assertReplacementIsSummarized(int subjects, File directory, boolean language) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
@@ -184,12 +192,15 @@ class LmdbLexicalReadinessTest {
 			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			var vf = connection.getValueFactory();
 			var property = vf.createIRI("urn:p");
-			var original = vf.createLiteral("original label");
-			var replacement = vf.createLiteral("!replacement, this is a longer label");
+			var original = language ? vf.createLiteral("original label", "en") : vf.createLiteral("original label");
+			var replacement = language ? vf.createLiteral("!replacement", "en")
+					: vf.createLiteral("!replacement, this is a longer label");
 			int expected = subjects * replacement.getLabel().length();
 			connection.begin();
-			for (int i = 1; i <= 32; i++) {
-				var label = vf.createLiteral("initial label " + i);
+			int labels = language ? 65_536 : 32;
+			for (int i = 1; i <= labels; i++) {
+				var label = language ? vf.createLiteral("initial label " + i, "en")
+						: vf.createLiteral("initial label " + i);
 				connection.add(vf.createIRI("urn:s:" + i), property, label);
 				expected += label.getLabel().length();
 			}
@@ -202,6 +213,9 @@ class LmdbLexicalReadinessTest {
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
 			assertThat(direct.rebuildNowForTest()).isTrue();
+			if (language) {
+				assertLanguageWinners(connection, vf.createLiteral("initial label 1", "en"), original, true);
+			}
 			long id = values.getId(original);
 			assertThat(id).isPositive();
 			// Apply the two commits together. Their raw quads match, but the label has changed.
@@ -231,12 +245,37 @@ class LmdbLexicalReadinessTest {
 			}
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-			assertReplacementFacts(connection, expected, subjects);
-			direct.consolidateNowForTest();
-			assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
-			assertReplacementFacts(connection, expected, subjects);
+			for (boolean fold : new boolean[] { false, true }) {
+				if (fold) {
+					direct.consolidateNowForTest();
+					assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				}
+				if (language) {
+					assertLanguageWinners(connection, replacement, vf.createLiteral("initial label 9999", "en"), false);
+				} else {
+					assertReplacementFacts(connection, expected, subjects);
+				}
+			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static void assertLanguageWinners(SailRepositoryConnection connection, Literal low, Literal high,
+			boolean requireSummary) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) WHERE { ?s <urn:p> ?o }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		if (requireSummary) {
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("adjacencyLanguageExtremaHitsActual=1");
+		}
+		try (var rows = query.evaluate()) {
+			var row = rows.next();
+			assertThat(row.getValue("lo")).isEqualTo(low);
+			assertThat(row.getValue("hi")).isEqualTo(high);
+			assertThat(rows.hasNext()).isFalse();
 		}
 	}
 
