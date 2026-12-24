@@ -1033,14 +1033,20 @@ class LmdbNativePackedFilterTest {
 			for (var con : List.of(actual, generic)) {
 				con.begin();
 				for (var label : List.of("-140737488355328", "-1.2345", "-0.01", "0.0", "0.0001", "1.2",
-						"1.20", "1.200", "1.2000", "140737488355327", "2.31", "-1.5", "1.5", "-1.5001")) {
+						"1.20", "1.200", "1.2000", "140737488355327", "2.31", "-1.5", "1.5", "-1.5001",
+						"16777216.0", "16777217.0")) {
 					con.add(s, p, VF.createLiteral(new BigDecimal(label)));
 				}
 				con.add(s, p, VF.createLiteral(new BigDecimal("1.20")), graph);
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String filter : List.of("?o >= 1.20", "1.2 = ?o", "?o != 1.20000", "-0.01001 < ?o",
+			// The two adjacent decimal values coincide after float promotion but remain distinct as doubles.
+			String single = "?o = '16777216'^^<http://www.w3.org/2001/XMLSchema#float>";
+			String binary64 = "?o = 16777216E0";
+			for (String filter : List.of(single, binary64, "1.2E0 = ?o", "?o >= 1.20001E0", "1.2E0 > ?o",
+					"?o != 'NaN'^^<http://www.w3.org/2001/XMLSchema#float>", "0E0 <= ?o", "?o > -0E0",
+					"?o >= 1.20", "1.2 = ?o", "?o != 1.20000", "-0.01001 < ?o",
 					"?o <= -1.23451", "?o < -1.2345", "?o > 0", "?o = 1.20001", "?o != -0.00001",
 					"?o < 999999999999999999999.9", "?o >= -999999999999999999999.9",
 					"!(?o < -0.01 || ?o >= 2.31)", "ABS(?o) < 1.21", "1.2 = ABS(?o)", "ABS(?o) != -1",
@@ -1055,16 +1061,27 @@ class LmdbNativePackedFilterTest {
 						query.setForcedLmdbExecutionStrategy(strategy);
 					}
 					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
-						assertThat(QueryResults.asList(a)).as("%s %s", strategy, filter)
+						var rows = QueryResults.asList(a);
+						assertThat(rows).as("%s %s", strategy, filter)
 								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+						if (!count && (filter.equals(single) || filter.equals(binary64))) {
+							assertThat(rows).as(filter).hasSize(filter.equals(single) ? 2 : 1);
+						}
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					assertThat(plan).as("%s %s", strategy, filter)
-							.contains(count ? "packedFusedRootsActual=14" : "packedFusedValuesActual=");
+							.contains(count ? "packedFusedRootsActual=16" : "packedFusedValuesActual=");
 					if (strategy.startsWith("irKernel")) {
 						assertThat(plan).contains("packedDirectComparisonsActual=", "nativeExecutionPath=" + strategy)
 								.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
 					}
+				}
+			}
+			for (String filter : List.of(single, binary64, "1.2E0 = ?o")) {
+				String text = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (" + filter
+						+ ") } GROUP BY ?s";
+				for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+					checkPair(actual, generic, text, route, true);
 				}
 			}
 			var exceptional = VF.createLiteral(new BigDecimal("1.20001"));
@@ -1091,7 +1108,7 @@ class LmdbNativePackedFilterTest {
 					}
 					String plan = query.explain(Explanation.Level.Telemetry).toString();
 					assertThat(plan.contains("packedDirectComparisonsActual=")).as("%s at %d", filter, step)
-							.isEqualTo(step > 0 && filter.endsWith("1.20001"));
+							.isEqualTo(step > 0 && (filter.endsWith("1.20001") || filter.equals("?o >= 1.20001E0")));
 				}
 			}
 		} finally {

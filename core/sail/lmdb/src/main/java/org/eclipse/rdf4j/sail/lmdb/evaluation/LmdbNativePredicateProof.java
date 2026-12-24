@@ -205,6 +205,26 @@ final class LmdbNativePredicateProof {
 		}
 	}
 
+	// Promoted equality can match many distinct coefficients, even at one scale. Keep this
+	// separate from DecimalTest, whose exact cut can also be used for rank and point lookups.
+	private record PromotedDecimalTest(int scales, boolean single, CompareOp op, long threshold)
+			implements PackedCondition {
+		@Override
+		public boolean matches(long id) {
+			return KernelScalar.PromotedDecimal.matches(single, op, id, threshold);
+		}
+
+		@Override
+		public boolean calendar() {
+			return false;
+		}
+
+		@Override
+		public KernelScalar.PackedExpression lower(LongToIntFunction constants) {
+			return new KernelScalar.PromotedDecimal(scales, single, op, constants.applyAsInt(threshold));
+		}
+	}
+
 	private static CoreDatatype inlineType(NativeAdjacency view, NativeAdjacency.LiteralHistogram histogram) {
 		var domain = NativeAdjacency.LiteralDomain.uniform(histogram);
 		if (domain == null || !domain.validatedInline()
@@ -434,8 +454,15 @@ final class LmdbNativePredicateProof {
 						? payload
 						: KernelRuntime.packedStringOrderKey(payload));
 			}
-			if (type == CoreDatatype.XSD.DECIMAL && scalar.numeric() && scalar.floatingValue() == null) {
-				return DecimalTest.bind(histogram.packedDecimalScales(), op, scalar.decimalValue());
+			if (type == CoreDatatype.XSD.DECIMAL && scalar.numeric()) {
+				int scales = histogram.packedDecimalScales();
+				if (scalar.floatingValue() == null) {
+					return DecimalTest.bind(scales, op, scalar.decimalValue());
+				}
+				return scales > 0 && scales <= 31
+						? new PromotedDecimalTest(scales, scalar.coreDatatype() == CoreDatatype.XSD.FLOAT, op,
+								Double.doubleToRawLongBits(scalar.floatingValue()))
+						: null;
 			}
 			if (type == CoreDatatype.XSD.BOOLEAN && scalar.coreDatatype() == CoreDatatype.XSD.BOOLEAN) {
 				Boolean value = scalar.booleanValue();

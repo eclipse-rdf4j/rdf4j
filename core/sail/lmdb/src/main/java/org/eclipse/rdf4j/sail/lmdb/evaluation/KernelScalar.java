@@ -121,8 +121,7 @@ final class KernelScalar {
 
 		private double promoted(int type, long id) {
 			if (type == ValueIds.T_DECIMAL) {
-				double value = PackedDecimal.floatingCoefficient(id);
-				return singlePrecision() ? (float) value : value;
+				return PackedDecimal.floatingCoefficient(id, singlePrecision());
 			}
 			if (type != ValueIds.T_ORD_INTEGER) {
 				return floatingValue(type, id);
@@ -166,8 +165,7 @@ final class KernelScalar {
 				return "KernelRuntime.packedEpochMillis(" + id + ")";
 			}
 			if (type == ValueIds.T_DECIMAL && (floating(firstType) || floating(secondType))) {
-				String value = PackedDecimal.floatingExpression(scales, id);
-				return singlePrecision() ? "((float)" + value + ")" : value;
+				return PackedDecimal.floatingExpression(scales, id, singlePrecision());
 			}
 			if (type == ValueIds.T_ORD_INTEGER && (floating(firstType) || floating(secondType))) {
 				// Java binary numeric promotion performs the long-to-float or long-to-double conversion.
@@ -472,12 +470,13 @@ final class KernelScalar {
 		// Both inputs are exact in binary64. For divisor d <= 10000 and float ulp <= 1, a non-tie
 		// is at least 1/(2d) float ulps from a midpoint. For larger ulps the midpoint is integral,
 		// so the gap is at least 1/d in absolute units, above the division error (<= 2^47 * 2^-53 / d).
-		private static double floatingCoefficient(long id) {
-			return (double) LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+		private static double floatingCoefficient(long id, boolean single) {
+			double value = (double) LmdbNativeValueCodec.inlineDecimalCoefficient(id)
 					/ POWERS[LmdbNativeValueCodec.inlineDecimalScale(id)];
+			return single ? (float) value : value;
 		}
 
-		private static String floatingExpression(int scales, String id) {
+		private static String floatingExpression(int scales, String id, boolean single) {
 			int first = Integer.numberOfTrailingZeros(scales);
 			String divisor = POWERS[first] + ".0";
 			for (int remaining = scales & (scales - 1); remaining != 0; remaining &= remaining - 1) {
@@ -485,7 +484,8 @@ final class KernelScalar {
 				divisor = "((" + id + " >>> 7 & 255L) == " + scale + " ? " + POWERS[scale] + ".0 : "
 						+ divisor + ")";
 			}
-			return "(" + rawCoefficient(id) + " / " + divisor + ")";
+			String value = "(" + rawCoefficient(id) + " / " + divisor + ")";
+			return single ? "((float)" + value + ")" : value;
 		}
 
 		private static String rawCoefficient(String id) {
@@ -511,6 +511,39 @@ final class KernelScalar {
 		@Override
 		public void key(StringBuilder key) {
 			key.append("decimal/").append(scales).append(',').append(op).append(",c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
+	record PromotedDecimal(int scales, boolean single, CompareOp op, int index) implements PackedExpression {
+		static boolean matches(boolean single, CompareOp op, long id, long threshold) {
+			return LmdbNativeExpressionOps.compareDoubleValues(PackedDecimal.floatingCoefficient(id, single),
+					Double.longBitsToDouble(threshold), op);
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(single, op, id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "(" + PackedDecimal.floatingExpression(scales, id, single) + " "
+					+ (op == CompareOp.EQ ? "==" : op.getSymbol()) + " Double.longBitsToDouble(c" + index + "))";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(single ? "decimalFloat/" : "decimalDouble/")
+					.append(scales)
+					.append(',')
+					.append(op)
+					.append(",c")
+					.append(index);
 		}
 
 		@Override

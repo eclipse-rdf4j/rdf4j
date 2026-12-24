@@ -30,6 +30,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.temporal.IsoFields;
 import java.util.ArrayList;
@@ -797,6 +798,52 @@ class LmdbNativeKernelIrEmitterTest {
 				}
 			} finally {
 				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void promotedDecimalKernelsRebindFloatingThresholds() throws Exception {
+		var values = List.of("-140737488355328", "-0.0001", "0.0", "0.1", "1.20", "1.200", "16777216.0",
+				"16777217.0", "16777217.0001", "140737488355327").stream().map(BigDecimal::new).toList();
+		long[] ids = values.stream()
+				.mapToLong(
+						value -> Values.packCompactExact(value.unscaledValue().longValueExact(), value.scale(), true))
+				.toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (boolean single : List.of(true, false)) {
+			for (var op : CompareOp.values()) {
+				var decimal = new KernelScalar.PromotedDecimal(31, single, op, 0);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, decimal);
+				var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				assertTrue(keys.add(ir.shapeKey()));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains(decimal.javaExpression()));
+				assertTrue(source.contains("Double.longBitsToDouble(c0)"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (double cut : new double[] { 16777216, 0.1, -0.0, 1.2, Double.NaN, Double.NEGATIVE_INFINITY,
+							Double.POSITIVE_INFINITY, 16777216 }) {
+						double threshold = single ? (float) cut : cut;
+						long[] constants = { Double.doubleToRawLongBits(threshold) };
+						execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (int i = 0; i < ids.length; i++) {
+							double value = single ? values.get(i).floatValue() : values.get(i).doubleValue();
+							boolean expected = LmdbNativeExpressionOps.compareDoubleValues(value, threshold, op);
+							assertEquals(expected, decimal.test(ids[i], constants));
+							if (expected) {
+								assertEquals(1, execution.fill(output, 1));
+								assertEquals(ids[i], output[0]);
+							}
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
 			}
 		}
 	}
