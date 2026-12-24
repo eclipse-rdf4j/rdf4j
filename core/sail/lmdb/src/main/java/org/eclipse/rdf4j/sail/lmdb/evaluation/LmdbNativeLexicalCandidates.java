@@ -1593,24 +1593,27 @@ final class LmdbNativeLexicalCandidates {
 		return false;
 	}
 
-	// Before reading a label, a mandatory constant-object pattern can reject its only subject.
-	// Across contexts the equal endpoints prove one subject only on an ordered run. More
-	// subjects or incomplete coverage stay with the ordinary join.
+	// Reject a label only if the mandatory pattern excludes every owner. Equal endpoints
+	// cover an ordered run across contexts. Different endpoints cover only a two-row run.
 	private boolean excludedSubject(NativeAdjacency labels, NativeAdjacency check, long requiredObject) {
-		long first;
 		if (weight == 1) {
-			first = labels.neighborAt(handles[index], 0);
-		} else {
-			if (!labels.runsNeighborOrdered()) {
-				return false;
-			}
-			// The sequential accessor may materialize the whole run for a single endpoint.
-			first = labels.neighborInContextSpan(handles[index], 0);
-			if (labels.neighborInContextSpan(handles[index], weight - 1) != first) {
-				return false;
-			}
+			return missesRequiredObject(check, labels.neighborAt(handles[index], 0), requiredObject);
 		}
-		long run = check.find(first);
+		if (!labels.runsNeighborOrdered()) {
+			return false;
+		}
+		// The sequential accessor may materialize the whole run for a single endpoint.
+		long first = labels.neighborInContextSpan(handles[index], 0);
+		long last = labels.neighborInContextSpan(handles[index], weight - 1);
+		if (first != last && weight != 2) {
+			return false;
+		}
+		return missesRequiredObject(check, first, requiredObject)
+				&& (first == last || missesRequiredObject(check, last, requiredObject));
+	}
+
+	private static boolean missesRequiredObject(NativeAdjacency check, long subject, long requiredObject) {
+		long run = check.find(subject);
 		if (run <= 0) {
 			return run == NativeAdjacency.NOT_FOUND;
 		}

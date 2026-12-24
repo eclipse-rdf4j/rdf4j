@@ -65,7 +65,8 @@ final class LmdbNativePageFilterCursorTest {
 	@DefaultLocale("en")
 	@ValueSource(strings = { "noRow", "anotherObject", "unknown", "twoObjects", "shared", "unordered",
 			"sameSubject", "limited", "tinyPosting", "optional", "noView", "dense", "larger", "selective",
-			"unknownSubjects", "orderedHit", "orderedMiss" })
+			"unknownSubjects", "orderedHit", "orderedMiss", "pairAbsent", "pairWrongObject", "pairUnknown",
+			"pairHit", "pairFirstHit", "pairSame" })
 	void prechecksOnlyProvenMandatorySubjectMisses(String path, @TempDir File dir) throws Exception {
 		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(dir, false);
 				var reader = new LmdbNativeStringMatcherTest.Probe(dictionary)) {
@@ -81,17 +82,27 @@ final class LmdbNativePageFilterCursorTest {
 			when(labels.lexicalCandidates("helmet", true)).thenReturn(new long[] { label });
 			when(labels.find(label)).thenReturn(31L);
 			boolean repeated = List.of("shared", "unordered", "sameSubject").contains(path);
-			when(labels.size(31)).thenReturn(repeated ? 3L : 1L);
+			when(labels.size(31)).thenReturn(repeated ? 3L : path.startsWith("pair") ? 2L : 1L);
 			when(labels.runsNeighborOrdered()).thenReturn(!path.equals("unordered"));
 			when(labels.neighborInContextSpan(anyLong(), anyLong())).thenCallRealMethod();
 			when(labels.neighborAt(31, 0)).thenReturn(101L);
-			when(labels.neighborAt(31, 1)).thenReturn(path.equals("sameSubject") ? 101L : 102L);
+			when(labels.neighborAt(31, 1))
+					.thenReturn(path.equals("sameSubject") || path.equals("pairSame") ? 101L : 102L);
 			when(labels.neighborAt(31, 2)).thenReturn(path.equals("shared") ? 102L : 101L);
 			when(check.find(101)).thenReturn(switch (path) {
+			case "pairFirstHit" -> 33L;
 			case "unknown" -> NativeAdjacency.NOT_COVERED;
 			case "anotherObject", "twoObjects", "orderedHit", "orderedMiss" -> 32L;
 			default -> NativeAdjacency.NOT_FOUND;
 			});
+			when(check.find(102)).thenReturn(switch (path) {
+			case "pairWrongObject" -> 32L;
+			case "pairHit" -> 33L;
+			case "pairUnknown" -> NativeAdjacency.NOT_COVERED;
+			default -> NativeAdjacency.NOT_FOUND;
+			});
+			when(check.size(33)).thenReturn(1L);
+			when(check.neighborAt(33, 0)).thenReturn(202L);
 			var probes = new AtomicInteger();
 			if (path.startsWith("ordered")) {
 				when(check.runsNeighborOrdered()).thenReturn(true);
@@ -152,8 +163,17 @@ final class LmdbNativePageFilterCursorTest {
 					out.add(row.id(0));
 				}
 			}
+			if (path.equals("pairAbsent") || path.equals("pairWrongObject")) {
+				assertThat(reads.get()).as(path).isZero();
+			}
+			if (path.equals("pairFirstHit") || path.equals("pairSame")) {
+				verify(check).find(101);
+				verify(check, never()).find(102);
+			}
 			assertThat(out).isEqualTo(switch (path) {
 			case "sameSubject", "anotherObject", "orderedMiss", "noRow", "selective", "unknownSubjects" -> List.of();
+			case "pairAbsent", "pairWrongObject", "pairSame" -> List.of();
+			case "pairUnknown", "pairHit", "pairFirstHit" -> List.of(101L, 102L);
 			case "shared" -> List.of(101L, 102L, 102L);
 			case "unordered" -> List.of(101L, 102L, 101L);
 			default -> List.of(101L);

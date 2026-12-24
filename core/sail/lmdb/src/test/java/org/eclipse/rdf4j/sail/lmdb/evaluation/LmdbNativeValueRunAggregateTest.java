@@ -999,7 +999,10 @@ class LmdbNativeValueRunAggregateTest {
 				connection.add(subject, every, company);
 				connection.add(subject, label, value);
 				if (i % 5 == 0) {
-					connection.add(subject, label, value, graph);
+					// Share some posting false positives across two non-companies. Both owners
+					// must fail the mandatory join before we skip evaluating the label.
+					var owner = i % 32 == 1 && i % 3 == 2 ? vf.createIRI("urn:i" + (i - 1)) : subject;
+					connection.add(owner, label, value, graph);
 				}
 				if (i % 3 == 0) {
 					connection.add(subject, type, company);
