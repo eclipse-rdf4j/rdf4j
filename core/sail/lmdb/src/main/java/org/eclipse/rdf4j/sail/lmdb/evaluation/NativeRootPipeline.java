@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -62,6 +63,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.CancellationPoints;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
@@ -88,6 +90,8 @@ final class NativeRootPipeline {
 	 * choice.
 	 */
 	static final long MAX_TOP_K_ROWS = 1L << 20;
+	/** Preparations of an argument whose ordinary operators every evaluation of a projection boundary shares. */
+	static final AtomicLong ORDINARY_PREPARATIONS = new AtomicLong();
 
 	private NativeRootPipeline() {
 	}
@@ -202,11 +206,14 @@ final class NativeRootPipeline {
 		}
 		boolean substitutedOperand = substitutedEntry
 				&& NativeSubstitutedRowStep.containsSubSelect(projection.getArg());
-		QueryEvaluationStep child = substitutedOperand
-				? substitutedArgument(projection, strategy.exactOriginView(source), context, scopedKeys)
-				: EvaluationScopedSubtree.prepare(projection.getArg(),
-						strategy.exactOriginView(source), context, scopedKeys, strategy);
-		QueryEvaluationStep projected = new NativeBindingSetProjectionStep(child, projection, context);
+		LmdbNativeEvaluationStrategy view = strategy.exactOriginView(source);
+		BoundaryArgument argument = substitutedOperand ? null
+				: new BoundaryArgument(projection.getArg(), view, context, scopedKeys, strategy);
+		UnaryOperator<QueryEvaluationStep> project = input -> new NativeBindingSetProjectionStep(input, projection,
+				context);
+		// Null while the ordinary operators below the projection are not prepared: a sealed plan may run for good.
+		QueryEvaluationStep child = substitutedOperand ? substitutedArgument(projection, view, context, scopedKeys)
+				: argument.deferrable() ? null : argument.prepare();
 		QueryEvaluationStep result = null;
 		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
 		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning
@@ -221,16 +228,31 @@ final class NativeRootPipeline {
 		if (absorbable > 0) {
 			List<TupleExpr> inner = wrappers.subList(wrappers.size() - absorbable, wrappers.size());
 			List<TupleExpr> outer = wrappers.subList(0, wrappers.size() - absorbable);
+			UnaryOperator<QueryEvaluationStep> operators = input -> compose(project.apply(input), inner, keys, strategy,
+					source, context, false);
 			QueryEvaluationStep ordered = NativeSealedProjection.tryCompileOrdered(expression, projection, context,
-					strategy, source, compose(projected, inner, keys, strategy, source, context, false), inner);
+					strategy, source, child != null ? operators.apply(child)
+							: new OrdinaryAlternative(() -> operators.apply(argument.prepareLate())),
+					inner);
 			if (ordered != null) {
+				if (child == null) {
+					argument.leaveToEvaluation();
+				}
 				result = outer.isEmpty() ? ordered : compose(ordered, outer, keys, strategy, source, context);
 			}
 		}
 		if (result == null) {
+			QueryEvaluationStep projected = child != null ? project.apply(child)
+					: new OrdinaryAlternative(() -> project.apply(argument.prepareLate()));
 			if (!substitutedOperand) {
 				projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
 						projected);
+			}
+			if (projected instanceof OrdinaryAlternative) {
+				// No sealed plan, so every evaluation runs the ordinary operators.
+				projected = project.apply(argument.prepare());
+			} else if (child == null) {
+				argument.leaveToEvaluation();
 			}
 			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source, context);
 		}
@@ -291,13 +313,177 @@ final class NativeRootPipeline {
 	}
 
 	/**
-	 * The argument of a semantic projection boundary. A share-safe argument is prepared once, against the compile-time
-	 * context, as before. An argument with query-scope state ({@code NOW()}, blank-node allocation) or non-repeatable
-	 * evaluation must not be: generic preparation folds {@code NOW()} and captures the blank-node scope of the context
-	 * it is prepared against, and a native evaluation owns its own query scope. It is therefore prepared on first use
-	 * in each evaluation, against that evaluation's shared generic context, the way {@link GenericEvalPlan} islands
-	 * are, and shared by every frame of that evaluation. Its rows carry that evaluation's context, so ORDER and TopK
-	 * keys above the argument evaluate in the scope the rows were produced in rather than in the compile-time one.
+	 * The ordinary operators that a sealed plan keeps for an input it does not take. The first such input prepares
+	 * them; evaluations that arrive meanwhile wait for that preparation, and all later ones run the same step. A failed
+	 * preparation fails the evaluation that needed it and is not kept.
+	 */
+	static final class OrdinaryAlternative implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+		private Supplier<QueryEvaluationStep> preparation;
+		private volatile QueryEvaluationStep prepared;
+
+		OrdinaryAlternative(Supplier<QueryEvaluationStep> preparation) {
+			this.preparation = preparation;
+		}
+
+		private QueryEvaluationStep prepared() {
+			QueryEvaluationStep step = prepared;
+			if (step == null) {
+				synchronized (this) {
+					step = prepared;
+					if (step == null) {
+						step = preparation.get();
+						prepared = step;
+						preparation = null;
+					}
+				}
+			}
+			return step;
+		}
+
+		/**
+		 * An evaluation that was cancelled while it prepared the operators, or waited for them, ends here: unlike the
+		 * sealed plan, they need not look for a cancellation themselves.
+		 */
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			QueryEvaluationStep step = prepared;
+			if (step == null) {
+				step = prepared();
+				NativeCancellationToken.checkCurrent();
+				CancellationPoints.check(Thread.currentThread().isInterrupted());
+			}
+			return step.evaluate(bindings);
+		}
+
+		@Override
+		public void explainStrategies() {
+			LmdbNativeStrategyPreview.inspect(prepared());
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			QueryEvaluationStep step = prepared;
+			return step == null ? "OrdinaryAlternative(not prepared)"
+					: step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
+							: step.getClass().getSimpleName();
+		}
+	}
+
+	/** The argument of a projection boundary for the ordinary evaluator, prepared with the query or in evaluation. */
+	private static final class BoundaryArgument {
+		private final TupleExpr expression;
+		private final LmdbNativeEvaluationStrategy strategy;
+		private final QueryEvaluationContext context;
+		private final boolean scopedKeys;
+		private final LmdbNativeEvaluationStrategy owner;
+		private final GenericSubplanDescriptor descriptor;
+		/** The query's own argument, whose operators report the evaluation. */
+		private final TupleExpr measured;
+		/** Adds operators prepared by an evaluation to the measurements of the query; null if nothing measures them. */
+		private Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring;
+		/** The query's own argument may be prepared once; guarded by the alternative that prepares it. */
+		private boolean originalTaken;
+
+		/**
+		 * Share-safety is classified on the pinned snapshot, as for every other generic subtree: an unpinned call
+		 * outside a preparation phase is a conservative barrier, which would needlessly re-prepare share-safe calls.
+		 *
+		 * @param owner the strategy compiling the query, in whose compilation the argument's operators are measured
+		 */
+		BoundaryArgument(TupleExpr expression, LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext context,
+				boolean scopedKeys, LmdbNativeEvaluationStrategy owner) {
+			this.expression = expression;
+			this.strategy = strategy;
+			this.context = context;
+			this.scopedKeys = scopedKeys;
+			this.owner = owner;
+			this.descriptor = GenericSubplanDescriptor.create(expression, strategy);
+			this.measured = LmdbNativeExplain.copiedFrom(expression);
+		}
+
+		private boolean shareable() {
+			return descriptor.shareableAcrossEvaluations();
+		}
+
+		/**
+		 * Whether an evaluation can prepare the argument as the compilation of the query would. An argument that is not
+		 * share-safe has its own preparation per evaluation. A compilation with guarded graph selectors reads right
+		 * after it whether any unit of the query refused the guard, and one with semantic boundaries passes them on to
+		 * every unit; both hold on the compiling thread only.
+		 */
+		boolean deferrable() {
+			return shareable() && NativeContextSelection.guardedSelectors().isEmpty()
+					&& !NativeGraphFusion.compilesSemanticBoundaries();
+		}
+
+		/** Prepares the argument in the running compilation of the query. */
+		QueryEvaluationStep prepare() {
+			if (!shareable()) {
+				leaveToEvaluation();
+				return new EvaluationScopedSubtree(descriptor, null, strategy, context, nodeName(), measured,
+						measuring);
+			}
+			ORDINARY_PREPARATIONS.incrementAndGet();
+			return scoped(measured == expression ? strategy.precompileArgument(expression, context, owner)
+					: prepareOriginal(context));
+		}
+
+		/** Announces to the running compilation of the query that an evaluation may prepare the argument. */
+		void leaveToEvaluation() {
+			measuring = strategy.lateArgument(measured, owner);
+		}
+
+		/**
+		 * Prepares the share-safe argument for all evaluations, after the compilation of the query. The first
+		 * preparation uses the query's own operators, which report the evaluation, as {@link #prepare} does; without
+		 * measurements, and after a preparation that failed or came after the query published them, it uses a copy. The
+		 * value functions are those that were registered when the query was compiled.
+		 */
+		QueryEvaluationStep prepareLate() {
+			ORDINARY_PREPARATIONS.incrementAndGet();
+			// The compilation planned its restrictions in its own context, which has ended: this one plans its own.
+			var late = (EvaluationScopedQueryEvaluationContext) strategy.evaluationContext(context);
+			QueryEvaluationStep step = null;
+			if (!originalTaken) {
+				originalTaken = true;
+				if (descriptor.hasFunctionsOf(measured)) {
+					if (measuring != null) {
+						step = measuring.apply(() -> descriptor.prepareOriginal(measured, strategy,
+								() -> strategy.precompile(measured, late)));
+					}
+					if (step == null && LmdbNativeStrategyPreview.active()) {
+						// An explanation asks while the query is still being compiled, and reports the query's tree.
+						step = prepareOriginal(late);
+					}
+				}
+			}
+			return scoped(step != null ? step
+					: descriptor.precompileRuntimeSubtree(strategy, late.withEnclosingProjection(true)));
+		}
+
+		private QueryEvaluationStep prepareOriginal(QueryEvaluationContext preparation) {
+			return descriptor.prepareOriginal(measured, strategy,
+					() -> strategy.precompileArgument(measured, preparation, owner));
+		}
+
+		private QueryEvaluationStep scoped(QueryEvaluationStep step) {
+			return scopedKeys ? new EvaluationScopedSubtree(null, step, strategy, context, nodeName(), null, null)
+					: step;
+		}
+
+		private String nodeName() {
+			return expression.getClass().getSimpleName();
+		}
+	}
+
+	/**
+	 * The argument of a semantic projection boundary. A share-safe argument is prepared once for all evaluations. An
+	 * argument with query-scope state ({@code NOW()}, blank-node allocation) or non-repeatable evaluation must not be:
+	 * generic preparation folds {@code NOW()} and captures the blank-node scope of the context it is prepared against,
+	 * and a native evaluation owns its own query scope. It is therefore prepared on first use in each evaluation,
+	 * against that evaluation's shared generic context, the way {@link GenericEvalPlan} islands are, and shared by
+	 * every frame of that evaluation. Its rows carry that evaluation's context, so ORDER and TopK keys above the
+	 * argument evaluate in the scope the rows were produced in rather than in the compile-time one.
 	 */
 	private static final class EvaluationScopedSubtree implements QueryEvaluationStep, LmdbNativePhysicalPlan {
 		/** Null when the argument itself is share-safe and only its ORDER keys need the evaluation's scope. */
@@ -330,29 +516,6 @@ final class NativeRootPipeline {
 			this.measured = measured;
 			this.measuring = measuring;
 			this.exposedNames = exposedNames;
-		}
-
-		/**
-		 * Share-safety is classified on the pinned snapshot, as for every other generic subtree: an unpinned call
-		 * outside a preparation phase is a conservative barrier, which would needlessly re-prepare share-safe calls.
-		 *
-		 * @param owner the strategy compiling the query, in whose compilation the argument's operators are measured
-		 */
-		static QueryEvaluationStep prepare(TupleExpr expression, LmdbNativeEvaluationStrategy strategy,
-				QueryEvaluationContext context, boolean scopedKeys, LmdbNativeEvaluationStrategy owner) {
-			String nodeName = expression.getClass().getSimpleName();
-			GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
-			TupleExpr measured = LmdbNativeExplain.copiedFrom(expression);
-			if (!descriptor.shareableAcrossEvaluations()) {
-				return new EvaluationScopedSubtree(descriptor, null, strategy, context, nodeName, measured,
-						strategy.lateArgument(measured, owner));
-			}
-			QueryEvaluationStep step = measured == expression
-					? strategy.precompileArgument(expression, context, owner)
-					: descriptor.prepareOriginal(measured, strategy,
-							() -> strategy.precompileArgument(measured, context, owner));
-			return scopedKeys ? new EvaluationScopedSubtree(null, step, strategy, context, nodeName, null, null)
-					: step;
 		}
 
 		@Override

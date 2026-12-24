@@ -967,11 +967,15 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	protected final Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> lateSubtreeForOwner(TupleExpr expr,
 			DefaultEvaluationStrategy owner) {
 		RuntimeFeedbackCompilation active = owner.runtimeFeedbackCompilation.get();
-		if (active == null || !active.resolvesTargets() || !measuresOperators(expr)) {
+		if (active == null) {
+			return null;
+		}
+		// The operators check for cancellation whether or not anything measures them.
+		active.deliversCancellation = true;
+		if (!active.resolvesTargets() || !measuresOperators(expr)) {
 			return null;
 		}
 		active.lateSubtrees = true;
-		active.deliversCancellation = true;
 		AtomicBoolean claimed = new AtomicBoolean();
 		return preparation -> claimed.compareAndSet(false, true)
 				? active.extend(() -> withRuntimeFeedbackCompilation(active, preparation))

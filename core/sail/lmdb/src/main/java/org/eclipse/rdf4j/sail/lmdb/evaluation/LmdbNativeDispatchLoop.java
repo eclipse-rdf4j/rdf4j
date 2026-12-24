@@ -78,6 +78,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 				: KernelRuntime.closeResource(() -> filters.abort(failure), failure);
 	}
 
+	/** How often the strategies of a row decision were asked for their prices. */
+	static final AtomicLong ROW_ADMISSIONS = new AtomicLong();
+
 	private final LmdbNativeDecisionPoint point;
 	private final List<? extends LmdbNativeStrategy<C, T>> strategies;
 	private final TupleExpr explainTarget;
@@ -98,6 +101,8 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private boolean retriesParallelGroupMemoryRefusals;
 	private NativeGroupResultCursor.PrefixTrial groupPrefixTrial;
 	private LmdbNativePhysicalAccessTrace.Decision trace;
+	/** The candidates that {@link #quote} admitted for the dispatch that follows. */
+	private Admitted quoted;
 
 	LmdbNativeDispatchLoop<C, T> trace(SlotPlan plan, RowState row) {
 		if (LmdbNativeExplain.recordsRuntimeTelemetry(explainTarget)) {
@@ -270,6 +275,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 		final Set<NativeAccessRequirement> exclusions = new LinkedHashSet<>();
 
 		void admit(C context) throws IOException {
+			if (point == LmdbNativeDecisionPoint.ROW) {
+				ROW_ADMISSIONS.incrementAndGet();
+			}
 			admit(context, strategies);
 		}
 
@@ -519,6 +527,38 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 	}
 
+	/**
+	 * Quotes the candidate that wins at this moment, or returns null, and keeps all of them for the {@link #dispatch}
+	 * that follows on this loop: it ranks and opens them as if it had admitted them itself. A caller that does not get
+	 * that far calls {@link #releaseQuoted}. Only an unforced decision can be quoted ahead, because a forced strategy
+	 * is visible to the strategies while they are asked.
+	 */
+	LmdbNativeCostQuote quote(C context) throws IOException {
+		if (forcedTag != null || quoted != null) {
+			throw new IllegalStateException("only one unforced dispatch can be quoted ahead");
+		}
+		Admitted admitted = new Admitted();
+		try {
+			admitted.admit(context);
+			int winner = rank(admitted.candidates).winner();
+			LmdbNativeCostQuote quote = winner < 0 ? null : admitted.candidates.get(winner).quote();
+			quoted = admitted;
+			return quote;
+		} catch (IOException | RuntimeException | Error failure) {
+			admitted.releaseAll(failure);
+			throw failure;
+		}
+	}
+
+	/** Releases the candidates of a quote that no dispatch took. */
+	void releaseQuoted() {
+		Admitted unused = quoted;
+		quoted = null;
+		if (unused != null) {
+			unused.releaseAll();
+		}
+	}
+
 	/** Logs a choice a site made without ranking, under the same format as a ranked selection. */
 	static void logDirect(TupleExpr target, String point, String tag, String reason) {
 		if (!LmdbNativeStrategyPreview.active()) {
@@ -629,12 +669,16 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private Selection<T> dispatchForced(C context) throws IOException {
 		long decisionId = DECISIONS.incrementAndGet();
 		LmdbNativePhysicalAccessTrace.Attempt attempt = null;
-		Admitted admitted = new Admitted();
+		boolean known = quoted != null;
+		Admitted admitted = known ? quoted : new Admitted();
+		quoted = null;
 		// A bind-time decline does not establish a replacement. Retain unselected filter attempts until one opens,
 		// or abort them with the terminal failure if every rival declines or the decision itself fails.
 		List<LmdbNativeCandidate<T>> unselectedAttempts = new ArrayList<>();
 		try {
-			admitted.admit(context);
+			if (!known) {
+				admitted.admit(context);
+			}
 			recordProposalCosts(admitted);
 			if (!admitted.applyForcing()) {
 				if (forcedMandatory()) {

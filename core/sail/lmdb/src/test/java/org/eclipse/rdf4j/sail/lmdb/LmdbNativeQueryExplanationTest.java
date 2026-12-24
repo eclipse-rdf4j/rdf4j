@@ -453,9 +453,8 @@ public class LmdbNativeQueryExplanationTest {
 				.as(optimized.toString())
 				.isTrue();
 		assertThat(optimized.toString())
-				.contains("nativePhysicalPlan=NativeRows(")
-				.contains("MultiJoin(")
-				.contains("GeneralPathPlan");
+				.containsPattern("nativePhysicalPlan=SealedProjection\\(NativeRows\\(arg=Union\\("
+						+ "left=MultiJoin\\(.*, right=GeneralPathPlan\\)");
 
 		Explanation executed = explain(Explanation.Level.Executed, query);
 

@@ -359,6 +359,11 @@ final class NativeGraphFusion {
 						.noneMatch(GraphScopeOptimizer::requiresSemanticSelection));
 	}
 
+	/** Whether the compilation on this thread is that of a semantic alternative. */
+	static boolean compilesSemanticBoundaries() {
+		return SEMANTIC_BOUNDARIES.get() != null;
+	}
+
 	/** A lexical compiler mode for the semantic alternative; it is restored even if compilation fails. */
 	static <T> T withSemanticBoundaries(Supplier<T> compiler) {
 		Boolean previous = SEMANTIC_BOUNDARIES.get();

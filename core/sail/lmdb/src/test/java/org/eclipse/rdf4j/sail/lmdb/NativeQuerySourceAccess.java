@@ -105,6 +105,13 @@ public final class NativeQuerySourceAccess {
 		return sail.getBackingStore().valueStore().compressedValueOverlayMaintenanceStats();
 	}
 
+	/** Free ordinary reader slots of the statement and dictionary environments: fewer after a read that stays open. */
+	public static int availableReadPermits(LmdbStore sail) {
+		var backingStore = sail.getBackingStore();
+		return backingStore.getTripleStore().getTxnManager().availableOrdinaryPermits()
+				+ backingStore.valueStore().getTxnManager().availableOrdinaryPermits();
+	}
+
 	/** Observes dictionary reader admissions until the caller clears the observer. */
 	public static void setDictionaryAdmissionObserver(LmdbStore sail, Runnable observer) {
 		sail.getBackingStore()
