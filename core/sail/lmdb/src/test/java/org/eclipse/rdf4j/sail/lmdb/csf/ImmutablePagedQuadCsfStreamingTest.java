@@ -381,6 +381,66 @@ class ImmutablePagedQuadCsfStreamingTest {
 	}
 
 	@Test
+	void retiringTinyPredicatesDoesNotRequestMaximumStaging() {
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		TrackingBudget optional = new TrackingBudget();
+		var policy = new ImmutablePagedQuadCsfIndex.StreamingStagePolicy() {
+			@Override
+			public long initialGrowthAllowance() {
+				return 8L << 20;
+			}
+
+			@Override
+			public ImmutablePagedQuadCsfIndex.MemoryReservation tryGrow(long bytes, long seal, long remaining) {
+				return optional.reserve(0, bytes);
+			}
+		};
+		int predicates = 64;
+		var range = new ImmutablePagedQuadCsfIndex.StreamingRange(0, true, -1, 0, true);
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, policy, range)) {
+			for (int predicate = 0; predicate < predicates; predicate++) {
+				builder.beginRow(predicate, 0, rowKey(0));
+				builder.pair(neighbor(predicate), 0);
+				builder.endRow();
+			}
+			try (var index = builder.finishIndex()) {
+				assertInterleavedRows(index, predicates, 1);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(optional.live).isZero();
+		assertThat(optional.peak).isZero();
+	}
+
+	@Test
+	void predicateFirstScanPreservesSealedRowsAcrossBufferTransfers() {
+		int predicates = 64;
+		int rows = 1025;
+		var range = new ImmutablePagedQuadCsfIndex.StreamingRange(0, true, -1, 0, true);
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, null, range)) {
+			for (int predicate = 0; predicate < predicates; predicate++) {
+				for (int row = 0; row < rows; row++) {
+					builder.beginRow(predicate, 0, rowKey(row));
+					builder.pair(neighbor(row + predicate * rows), 0);
+					builder.endRow();
+				}
+			}
+			builder.finishPlane(0);
+			try (var index = builder.finishIndex()) {
+				assertInterleavedRows(index, predicates, rows);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
 	void keepsInterleavedPredicatesPackedWithinOneSharedStage() {
 		int predicates = 4;
 		int rows = 8_192;

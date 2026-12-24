@@ -519,10 +519,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				null, new StreamingRange(0, false, -1, 0));
 	}
 
-	/** The source's workload estimate and any proven continuation across its upper bound. */
+	/**
+	 * The source's workload estimate and any proven continuation across its upper bound. A predicate-first range visits
+	 * a single plane in nondecreasing predicate ordinal order.
+	 */
 	@InternalUseOnly
 	public record StreamingRange(long estimatedPairs, boolean knownTail, int continuationPartition,
-			long continuationRow) {
+			long continuationRow, boolean predicateFirst) {
+		public StreamingRange(long estimatedPairs, boolean knownTail, int continuationPartition, long continuationRow) {
+			this(estimatedPairs, knownTail, continuationPartition, continuationRow, false);
+		}
 	}
 
 	/** Optional staging admission and packing telemetry for the LMDB base builder. */
@@ -2741,7 +2747,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private PageEncoding encoding;
 		private PartitionAccumulator currentAccumulator;
 		private boolean rowOpen;
-		private int currentPartition;
+		private int currentPartition = -1;
 		private long currentRow;
 		private long lastNeighbor;
 		private long lastContext;
@@ -2801,9 +2807,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (finishedPlanes[plane]) {
 				throw new IllegalStateException("CSF plane " + plane + " has already been finalized");
 			}
-			currentPartition = Math.toIntExact(predicateOrdinal * PLANE_COUNT + plane);
+			int next = Math.toIntExact(predicateOrdinal * PLANE_COUNT + plane);
+			PartitionAccumulator partition = partition(next);
+			currentPartition = next;
 			currentRow = rawRowId;
-			PartitionAccumulator partition = partition(currentPartition);
 			if (continuation) {
 				partialRowOrdinal = partition.beginContinuation(rawRowId);
 			} else {
@@ -2938,11 +2945,21 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private PartitionAccumulator partition(int index) {
 			PartitionAccumulator accumulator = partitions[index];
-			if (accumulator == null) {
+			if (index != currentPartition && currentPartition >= 0 && sink instanceof StreamingSink streaming
+					&& streaming.range.predicateFirst) {
+				// A predicate-first range covers one plane in unsigned predicate order.
+				// Retain the totals for finish(), but move its cleared page to the new partition.
+				if (index < currentPartition || index % PLANE_COUNT != currentPartition % PLANE_COUNT) {
+					throw new IllegalStateException("CSF source violated predicate order");
+				}
+				CsfPageData page = partitions[currentPartition].releasePage();
+				accumulator = new PartitionAccumulator(index, sink, encoding, page);
+				partitions[index] = accumulator;
+			} else if (accumulator == null) {
 				if (encoding == null) {
 					encoding = new PageEncoding(literalDatatypeLookup);
 				}
-				accumulator = new PartitionAccumulator(index, sink, encoding);
+				accumulator = new PartitionAccumulator(index, sink, encoding, new CsfPageData());
 				partitions[index] = accumulator;
 			}
 			return accumulator;
@@ -7532,6 +7549,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void allocateInitial(CompactCsfPageEncoder.Layout firstPage) {
+			// Transferring a predicate's page can emit a tiny tail before recordCompletedInput
+			// has a final count. Grow from the guaranteed stage as more predicates arrive.
+			if (range.predicateFirst && estimatedPairs <= 0) {
+				allocateMinimum();
+				return;
+			}
 			long estimate = estimatedPairs <= 0 ? 0
 					: Math.max(firstPage.capacity, (long) Math.ceil(
 							estimatedPairs * (firstPage.capacity / (double) firstPage.quadCount)));
@@ -8147,8 +8170,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final int partition;
 		private final PageSink sink;
 		private final PageEncoding encoding;
-		private final CsfPageData local = new CsfPageData();
-		private CsfPageData pending = local;
+		private CsfPageData local;
+		private CsfPageData pending;
 		private int targetRows = CompactCsfPageFormat.MAX_ROWS_PER_PAGE;
 		private long pendingFirstRowOrdinal;
 		private long acceptedRows;
@@ -8157,10 +8180,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private boolean hasRow;
 		private boolean extentOpen;
 
-		private PartitionAccumulator(int partition, PageSink sink, PageEncoding encoding) {
+		private PartitionAccumulator(int partition, PageSink sink, PageEncoding encoding, CsfPageData page) {
 			this.partition = partition;
 			this.sink = sink;
 			this.encoding = encoding;
+			local = page;
+			pending = page;
+		}
+
+		private CsfPageData releasePage() {
+			flushPending();
+			CsfPageData page = local;
+			local = null;
+			pending = null;
+			return page;
 		}
 
 		void validateNextRow(long row) {
@@ -8260,7 +8293,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		void flushPending() {
-			if (pending.isEmpty()) {
+			if (pending == null || pending.isEmpty()) {
 				return;
 			}
 			try {

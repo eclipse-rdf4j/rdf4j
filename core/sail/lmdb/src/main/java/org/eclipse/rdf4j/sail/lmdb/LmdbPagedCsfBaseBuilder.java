@@ -394,20 +394,22 @@ final class LmdbPagedCsfBaseBuilder {
 
 	private static StreamingRange streamingRange(ScanRange[] ranges, ScanRange range,
 			PredicateOrdinalMap ordinals) {
+		boolean predicateFirst = range.sourceRange != null
+				&& range.sourceRange.keyRange().indexFieldSeq().startsWith("p");
 		int nextOrdinal = range.ordinal + 1;
 		if (nextOrdinal == ranges.length || ranges[nextOrdinal].plane != range.plane) {
-			return new StreamingRange(range.estimatedPairs, true, -1, 0);
+			return new StreamingRange(range.estimatedPairs, true, -1, 0, predicateFirst);
 		}
 		AdjacencySourceScanner.ScanRange next = ranges[nextOrdinal].sourceRange;
 		if (range.sourceRange == null || next == null) {
 			// Predicate-coverage ranges own disjoint partitions.
-			return new StreamingRange(range.estimatedPairs, true, -1, 0);
+			return new StreamingRange(range.estimatedPairs, true, -1, 0, predicateFirst);
 		}
 		if (!touches(range.sourceRange, next)) {
 			// Selected-predicate runs can be separated by uncovered key space.
 			boolean differentPredicate = range.sourceRange.predicateConstrained() && next.predicateConstrained()
 					&& range.sourceRange.constrainedPredicate() != next.constrainedPredicate();
-			return new StreamingRange(range.estimatedPairs, differentPredicate, -1, 0);
+			return new StreamingRange(range.estimatedPairs, differentPredicate, -1, 0, predicateFirst);
 		}
 		int partition = -1;
 		if (next.startsWithContinuation()) {
@@ -416,7 +418,7 @@ final class LmdbPagedCsfBaseBuilder {
 				partition = ordinal * ImmutablePagedQuadCsfIndex.PLANE_COUNT + range.plane;
 			}
 		}
-		return new StreamingRange(range.estimatedPairs, true, partition, next.continuationRow());
+		return new StreamingRange(range.estimatedPairs, true, partition, next.continuationRow(), predicateFirst);
 	}
 
 	private static ScanTotals scanPlane(AdjacencySourceScanner scanner, int expectedPlane,

@@ -1183,6 +1183,28 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	void predicateFirstRangesMustNotReturnToEarlierPredicates() throws IOException {
+		for (boolean ordered : new boolean[] { false, true }) {
+			var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+			try (var family = new SelectedFamily(new InterleavedScanner(ordered))) {
+				if (ordered) {
+					assertThatThrownBy(() -> {
+						try (var ignored = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(),
+								account, 1L << 20, 1L << 16, 1, null)) {
+						}
+					}).isInstanceOf(IllegalStateException.class).hasMessageContaining("predicate order");
+				} else {
+					try (var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(),
+							account, 1L << 20, 1L << 16, 1, null)) {
+						assertThat(index.statementCount()).isEqualTo(6);
+					}
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void selectedCoverageSkipsUncoveredPredicateRuns() throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		SelectedFamily family = new SelectedFamily();
@@ -1199,7 +1221,15 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	private static final class SelectedFamily implements AdjacencySourceFamily {
 
-		private final SelectedScanner scanner = new SelectedScanner();
+		private final SelectedScanner scanner;
+
+		SelectedFamily() {
+			this(new SelectedScanner());
+		}
+
+		SelectedFamily(SelectedScanner scanner) {
+			this.scanner = scanner;
+		}
 
 		@Override
 		public AdjacencySourceScanner primary() {
@@ -1230,8 +1260,34 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static final class SelectedScanner implements AdjacencySourceScanner {
+	private static final class InterleavedScanner extends SelectedScanner {
+		private final boolean predicateFirst;
 
+		InterleavedScanner(boolean predicateFirst) {
+			this.predicateFirst = predicateFirst;
+		}
+
+		@Override
+		public ScanRange[] planRanges(int plane, LmdbAdjacencyCoverage coverage, long[] sortedPredicates,
+				int targetRanges) {
+			boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+			String fields = predicateFirst ? (outgoing ? "psoc" : "posc") : (outgoing ? "spoc" : "opsc");
+			return new ScanRange[] { ScanRange.ordinary(new LmdbKeyRange(null, null, fields)) };
+		}
+
+		@Override
+		public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer) {
+			for (int i = 0; i < 3; i++) {
+				long row = ValueIds.createId(ValueIds.T_URI, 100 + i);
+				consumer.begin(row, i == 1 ? UNCOVERED_PREDICATE : PREDICATE, plane);
+				consumer.pair(row, 0);
+				consumer.end();
+			}
+		}
+
+	}
+
+	private static class SelectedScanner implements AdjacencySourceScanner {
 		private final AtomicInteger fullScanGroups = new AtomicInteger();
 		private final AtomicInteger selectedScanGroups = new AtomicInteger();
 
