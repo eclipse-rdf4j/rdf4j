@@ -92,6 +92,15 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 
 	@Test
 	void learnedIncomingMaskReducesOnlyExpectedSerialFilterWork(@TempDir Path dir) throws Exception {
+		checkLearnedPrefix(dir, 4096);
+	}
+
+	@Test
+	void learnedDenseBlockPricesEverySurvivingBatch(@TempDir Path dir) throws Exception {
+		checkLearnedPrefix(dir, 64 * 1024);
+	}
+
+	private static void checkLearnedPrefix(Path dir, int objects) throws Exception {
 		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -102,9 +111,9 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			IRI id = vf.createIRI(NS, "id");
 			IRI tag = vf.createIRI(NS, "tag");
 			connection.begin();
-			for (int i = 0; i < 4096; i++) {
+			for (int i = 0; i < objects; i++) {
 				IRI subject = vf.createIRI(NS, "s" + i);
-				connection.add(subject, id, vf.createLiteral("GrO0824-" + i));
+				connection.add(subject, id, vf.createLiteral((i < 4096 ? "GrO0824-" : "GrO0824-x") + i));
 				connection.add(subject, tag, id);
 				connection.add(subject, tag, tag);
 			}
@@ -124,11 +133,19 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 			Captured learned = countQuote(connection, body);
 			int dispatch = Feature.INTERPRETED_ROW.ordinal();
 			assertThat(first.expectedFeatures()[dispatch]).isPositive();
-			assertThat(first.expectedFeatures()[dispatch]).as("cold dictionary batches").isLessThan(4096D);
-			assertThat(first.highFeatures()[dispatch]).isGreaterThanOrEqualTo(4096D);
+			assertThat(first.expectedFeatures()[dispatch]).as("cold dictionary batches").isLessThan((double) objects);
+			assertThat(first.highFeatures()[dispatch]).isGreaterThanOrEqualTo((double) objects);
 			assertThat(learned.expectedFeatures()[dispatch]).isLessThan(first.expectedFeatures()[dispatch]);
 			assertThat(learned.highFeatures()[dispatch]).isEqualTo(first.highFeatures()[dispatch]);
 			assertThat(learned.expectedNanos()).isLessThan(first.expectedNanos());
+			if (objects == 64 * 1024) {
+				// All 111 matching IDs lie in the first four pages, before the first old sample.
+				// Each batch pays one dispatch plus STR, LCASE and CONTAINS.
+				int unitsPerBatch = 4;
+				assertThat(first.expectedFeatures()[dispatch]).as("cold scalar work")
+						.isEqualTo((double) objects / LmdbNativeValueCodec.DictionaryBatch.WIDTH * unitsPerBatch);
+				assertThat(learned.expectedFeatures()[dispatch] / unitsPerBatch).as("residual batches").isEqualTo(4D);
+			}
 		} finally {
 			repo.shutDown();
 		}
