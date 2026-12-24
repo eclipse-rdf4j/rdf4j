@@ -33,6 +33,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.model.util.Values;
@@ -369,6 +370,20 @@ final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void backsOffAndResumesSubjectChecks(boolean selectiveTail) {
+		checkSubjectProbes(selectiveTail, 0, 0);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 4, 8, 16, 32, 61, 63, 64 })
+	void resumesSubjectChecksOnPeriodicMatches(int period) {
+		checkSubjectProbes(true, period, 32);
+		checkSubjectProbes(true, period, 1025);
+	}
+
+	private static void checkSubjectProbes(boolean selectiveTail, int period, int phase) {
+		// Once the dense prefix ends, a fixed sampling stride can hit only qualifying rows.
+		LongPredicate excluded = id -> (id > 1024) == selectiveTail
+				&& (period == 0 || (id - phase) % period != 0);
 		var labels = mock(NativeAdjacency.class);
 		var check = mock(NativeAdjacency.class);
 		long[] ids = new long[2048];
@@ -380,7 +395,7 @@ final class LmdbNativePageFilterCursorTest {
 		var probes = new AtomicInteger();
 		when(check.find(anyLong())).thenAnswer(call -> {
 			long subject = call.getArgument(0);
-			if ((subject > 1024) == selectiveTail) {
+			if (excluded.test(subject)) {
 				return NativeAdjacency.NOT_FOUND;
 			}
 			probes.incrementAndGet();
@@ -400,11 +415,17 @@ final class LmdbNativePageFilterCursorTest {
 		int matches = 0;
 		int extra = 0;
 		while (candidates.advance(labels, row, 0, exact, check, 202L)) {
-			if ((candidates.id() > 1024) == selectiveTail) {
+			if (excluded.test(candidates.id())) {
 				extra++;
 			} else {
 				matches++;
 			}
+		}
+		if (period != 0) {
+			assertThat(matches).isEqualTo(Arrays.stream(ids).filter(excluded.negate()).count());
+			assertThat(extra).as("unnecessary residuals for period %s at phase %s", period, phase).isLessThan(128);
+			assertThat(probes.get()).isLessThanOrEqualTo(64 + matches - 1024);
+			return;
 		}
 		assertThat(matches).isEqualTo(1024);
 		assertThat(extra).isLessThan(64);

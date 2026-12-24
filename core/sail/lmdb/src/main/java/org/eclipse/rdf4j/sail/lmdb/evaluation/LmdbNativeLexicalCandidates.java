@@ -460,6 +460,7 @@ final class LmdbNativeLexicalCandidates {
 	private int index = -1;
 	private long weight;
 	private int remainingProbes = UNPRODUCTIVE_PROBES;
+	private boolean shorterInterval;
 
 	private LmdbNativeLexicalCandidates(long[] ids, long[] handles, ToIntFunction<long[]> batches) {
 		this.batches = batches;
@@ -1588,7 +1589,10 @@ final class LmdbNativeLexicalCandidates {
 			return true;
 		}
 		if (remainingProbes < 0) {
-			remainingProbes = 0;
+			// A fixed stride can sample only hits in periodic input. Alternate coprime
+			// gaps of 61 and 63 visible labels, independent of posting batch boundaries.
+			shorterInterval = !shorterInterval;
+			remainingProbes = shorterInterval ? -3 : -1;
 		}
 		return false;
 	}
