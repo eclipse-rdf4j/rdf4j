@@ -3152,6 +3152,9 @@ final class LmdbWildcardPredicateBatch {
 		private final Recipe search;
 		private long[] candidates;
 		private int candidateIndex;
+		private static final long REUSE_BYTES = arrayBytes(Long.SIZE, Long.BYTES);
+		private long[] verified;
+		private long matches;
 		private final PredicateMajorParallelScan parallelScan;
 		private final long[] entrySlots;
 		private final int restrictedPredicateOrdinal;
@@ -3353,7 +3356,7 @@ final class LmdbWildcardPredicateBatch {
 							close();
 							return false;
 						}
-						if (!scan.acceptRoot(row, root, predicate(), keys.runSize())) {
+						if (!acceptRoot()) {
 							continue;
 						}
 					}
@@ -3370,6 +3373,27 @@ final class LmdbWildcardPredicateBatch {
 				}
 			}
 			return true;
+		}
+
+		// Posting admission proves a single pure, replay-safe condition on the object alone.
+		// Only reuse the full residual within this cursor's snapshot. Each predicate still
+		// expands its own visible run, including when the weights differ.
+		private boolean acceptRoot() {
+			long rows = keys.runSize();
+			if (candidates == null || verified == null || root == 0L) {
+				return scan.acceptRoot(row, root, predicate(), rows);
+			}
+			int slot = (int) ((root * 0x9e3779b97f4a7c15L) >>> 58);
+			long bit = 1L << slot;
+			if (verified[slot] == root) {
+				boolean accepted = (matches & bit) != 0;
+				scan.filters().getFirst().filter.recordPageOutcome(accepted, rows);
+				return accepted;
+			}
+			boolean accepted = scan.acceptRoot(row, root, predicate(), rows);
+			verified[slot] = root;
+			matches = accepted ? matches | bit : matches & ~bit;
+			return accepted;
 		}
 
 		private boolean openNextPredicate() {
@@ -3419,6 +3443,16 @@ final class LmdbWildcardPredicateBatch {
 					return false;
 				}
 				candidateIndex = 0;
+				if (verified == null && candidates.length > 0 && restrictedPredicateOrdinal == ALL_PREDICATES
+						&& adjacency.predicateCount() > 1 && memory.claim(REUSE_BYTES)) {
+					try {
+						verified = new long[Long.SIZE];
+					} finally {
+						if (verified == null) {
+							memory.release(REUSE_BYTES);
+						}
+					}
+				}
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", candidates.length);
 				return true;
@@ -3484,6 +3518,10 @@ final class LmdbWildcardPredicateBatch {
 				failure = KernelRuntime.closeResource(fixed, failure);
 				failure = KernelRuntime.closeResource(probe, failure);
 				releaseCandidates();
+				if (verified != null) {
+					verified = null;
+					memory.release(REUSE_BYTES);
+				}
 				if (scan != null) {
 					for (int i = 0; i < scan.rootFilters(); i++) {
 						failure = KernelRuntime.closeResource(scan.filters().get(i).filter::close, failure);

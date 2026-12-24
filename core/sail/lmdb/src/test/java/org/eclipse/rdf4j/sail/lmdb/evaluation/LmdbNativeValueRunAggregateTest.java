@@ -307,6 +307,71 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@DefaultLocale("en")
+	void wildcardVerifiesSharedPostingObjectsOnce(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var common = vf.createIRI("urn:common");
+			var selective = vf.createIRI("urn:selective");
+			var subject = vf.createIRI("urn:item");
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				var value = vf.createLiteral("code-" + i);
+				connection.add(subject, common, value);
+				connection.add(subject, selective, value);
+			}
+			for (var predicate : List.of(common, selective)) {
+				connection.add(subject, predicate, vf.createLiteral("Bergen"));
+				connection.add(subject, predicate, vf.createLiteral("bergen"));
+			}
+			connection.add(vf.createIRI("urn:extra"), selective, vf.createLiteral("Bergen"));
+			// More than 64 distinct IDs force replacements even with perfect hash distribution.
+			for (int i = 0; i < 160; i++) {
+				var value = vf.createLiteral((i % 2 == 0 ? "Oslo-" : "oslo-") + i);
+				connection.add(subject, common, value);
+				connection.add(subject, selective, value);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?s ?p WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), 'Bergen')) } LIMIT 4";
+			var query = (SailTupleQuery) connection.prepareTupleQuery(text);
+			query.setForcedLmdbExecutionStrategy("batch");
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(r -> r.getValue("s") + "/" + r.getValue("p")).toList())
+						.containsExactlyInAnyOrder("urn:item/urn:common", "urn:item/urn:selective",
+								"urn:extra/urn:selective");
+			}
+			// Both predicates have the same two candidates. Only the exact case matches.
+			assertThat(query.explain(Explanation.Level.Telemetry).toJson())
+					.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*4\\b")
+					.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*2\\b");
+			for (String needle : List.of("Oslo-", "oslo-")) {
+				var collision = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) } LIMIT 321");
+				collision.setForcedLmdbExecutionStrategy("batch");
+				var expected = new ArrayList<String>();
+				for (int i = needle.equals("Oslo-") ? 0 : 1; i < 160; i += 2) {
+					expected.add("urn:common/" + needle + i);
+					expected.add("urn:selective/" + needle + i);
+				}
+				try (var result = collision.evaluate()) {
+					assertThat(result.stream().map(r -> r.getValue("p") + "/" + r.getValue("o").stringValue()).toList())
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+				assertThat(collision.explain(Explanation.Level.Telemetry).toJson())
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*320\\b");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "0,Bergen,1", "128,Bergen,129", "128,code-0,1" })
 	@DefaultLocale("en")
