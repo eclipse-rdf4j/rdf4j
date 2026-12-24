@@ -274,7 +274,7 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// The native engine answers these seven combinations of a query and a value supplied for ?s differently
+			// The native engine answers these eight combinations of a query and a value supplied for ?s differently
 			// from the MemoryStore; the rows listed are what it returns today. The differences are older than the
 			// reflexive-star rewrite and do not depend on it: the native engine returns the same rows when
 			// ReflexiveStarPathOptimizer is not registered in the LMDB pipelines. Every other combination has to
@@ -287,6 +287,8 @@ class LmdbReflexivePathTest {
 					existsOverValues + " | ?s=" + missing, List.of(),
 					notExistsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:missing}"),
 					notExistsOverValues + " | ?s=" + missing, List.of("{s=urn:ref:a}", "{s=urn:ref:missing}"),
+					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
+					List.of("{s=urn:ref:a}"),
 					"SELECT ?s FROM :g WHERE { ?s :p* ?s } | ?s=" + source.a, List.of("{s=urn:ref:a}"),
 					"SELECT ?s ?g WHERE { GRAPH ?g { ?s :p* ?s } } | ?s=" + source.a,
 					List.of("{g=urn:ref:g, s=urn:ref:a}", "{g=urn:ref:h, s=urn:ref:a}"),

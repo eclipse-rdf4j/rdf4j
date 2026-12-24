@@ -552,8 +552,7 @@ class FilterInValuesOptimizerTest {
 	}
 
 	private static StatementPattern pattern(String subject, IRI predicate, String object) {
-		// Like the parser: as an ordinary variable, one name could not stand for two predicates in the same row.
-		return new StatementPattern(Var.of(subject), Var.of("predicate", predicate, true, true), Var.of(object));
+		return new StatementPattern(Var.of(subject), Var.of("predicate", predicate), Var.of(object));
 	}
 
 	private static final class CountingSource implements TripleSource {

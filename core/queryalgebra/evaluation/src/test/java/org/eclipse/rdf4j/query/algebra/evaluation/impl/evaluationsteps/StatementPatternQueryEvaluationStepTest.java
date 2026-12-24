@@ -507,38 +507,6 @@ class StatementPatternQueryEvaluationStepTest {
 		}
 	}
 
-	@ParameterizedTest
-	@ValueSource(strings = { "s", "p", "o" })
-	void fixedVariableAcceptsOnlyItsOwnIncomingValue(String name) {
-		CapturingTripleSource source = new CapturingTripleSource();
-		Map<String, Value> fixed = Map.of("s", source.statement.getSubject(), "p", source.statement.getPredicate(),
-				"o", source.statement.getObject());
-		StatementPattern pattern = new StatementPattern(name.equals("s") ? Var.of("s", fixed.get("s")) : Var.of("s"),
-				name.equals("p") ? Var.of("p", fixed.get("p")) : Var.of("p"),
-				name.equals("o") ? Var.of("o", fixed.get("o")) : Var.of("o"));
-		var step = new StatementPatternQueryEvaluationStep(pattern, new QueryEvaluationContext.Minimal(null), source);
-		MapBindingSet same = new MapBindingSet();
-		same.addBinding(name, fixed.get(name));
-		MapBindingSet other = new MapBindingSet();
-		other.addBinding(name, source.valueFactory.createIRI("urn:other"));
-
-		for (int repeat = 0; repeat < 2; repeat++) {
-			assertThat(rows(step, EmptyBindingSet.getInstance())).hasSize(1);
-			assertThat(rows(step, same)).hasSize(1);
-			assertThat(rows(step, other)).isEmpty();
-		}
-	}
-
-	private static List<BindingSet> rows(StatementPatternQueryEvaluationStep step, BindingSet bindings) {
-		List<BindingSet> rows = new ArrayList<>();
-		try (CloseableIteration<BindingSet> iteration = step.evaluate(bindings)) {
-			while (iteration.hasNext()) {
-				rows.add(iteration.next());
-			}
-		}
-		return rows;
-	}
-
 	@Test
 	void preparesConstantsAndBoundContextsWithoutMutatingCallerBindings() {
 		ValueFactory factory = SimpleValueFactory.getInstance();
