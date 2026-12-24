@@ -4080,7 +4080,7 @@ public class ValueStoreTest {
 				ValueStore.ReadSnapshotReservation reservation = valueStore.reserveReadSnapshot();
 				ValueStore.ReadSnapshot oldSnapshot = reservation.start(oldTripleTxn)) {
 			oldSnapshot.retainStableIds(oldTripleTxn);
-			awaitRevisionCollection(collected);
+			awaitReclamationEligibility(collected);
 			evictRetiredValues();
 			valueStore.startTransaction(true);
 			long newLiteralId = valueStore.storeValue(Values.literal("new literal", newDatatype));
