@@ -813,6 +813,71 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				.isZero();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "true", "false" })
+	void samplingForecastCountsOnlyProvenLiteralSources(boolean identical) throws Exception {
+		// One 262144-key posting domain fits at full sampling (32 MiB), two need 64 MiB.
+		var account = new LmdbAdjacencyMemoryAccount(48L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.INFO);
+		try (var index = literalDomains(identical);
+				var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 2, System.nanoTime())) {
+			when(base.csfBase()).thenReturn(index);
+			coordinator.completed(0, 1, index, 0, System.nanoTime(), 0, 524288, 524288, 524288, 0, 1);
+			coordinator.transferTo(base);
+			// Refuse all workers after planning. No partial summary may be published.
+			coordinator.start(base);
+			coordinator.awaitForTest();
+			verify(base, never()).attachSummaries(any());
+			String report = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Adjacency lexical: workers="))
+					.findFirst()
+					.orElseThrow();
+			assertThat(report).contains(" processed=0 ", " sharedLiteralPages=0 ");
+			int coverage = Integer.parseInt(report.split("anchorCoverage=")[1].split("/")[0]);
+			if (identical) {
+				assertThat(coverage).isEqualTo(LmdbLexicalAnchors.ALL);
+			} else {
+				assertThat(coverage).isPositive().isLessThan(LmdbLexicalAnchors.ALL);
+			}
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static ImmutablePagedQuadCsfIndex literalDomains(boolean identical) {
+		ImmutablePagedQuadCsfIndex.BuildPlan plan;
+		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
+			appendLiteralDomains(builder, identical);
+			plan = builder.finishPlan();
+		}
+		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+			appendLiteralDomains(builder, identical);
+			return builder.finishIndex();
+		}
+	}
+
+	private static void appendLiteralDomains(ImmutablePagedQuadCsfIndex.Builder builder, boolean identical) {
+		for (int p = 0; p < 2; p++) {
+			for (int key = 1; key <= 262144; key++) {
+				long ordinal = 2L * key + (!identical && p == 1 && key == 70001 ? 1 : 0);
+				builder.beginRow(p, 1, ValueIds.createId(ValueIds.T_LITERAL, ordinal));
+				builder.pair(SUBJECT, 0);
+				builder.endRow();
+			}
+		}
+	}
+
 	@Test
 	void competingPredicatesShareSamplingWhenNoneExceedsTheRunCache() throws Exception {
 		// Each domain fits separately. Together they need 224 MiB for unsampled features

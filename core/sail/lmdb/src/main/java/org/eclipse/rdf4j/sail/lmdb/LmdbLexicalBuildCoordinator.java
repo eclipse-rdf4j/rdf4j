@@ -385,7 +385,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private PriorityQueue<Head> subjectHeads;
 	private Charge headCharge;
 	private int[] literalSources;
-	private long sharedLiteralPages;
+	private long plannedSharedPages;
 
 	private int literalSource(int predicate, int plane) {
 		return literalSources != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
@@ -420,7 +420,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
 					&& sameLiteralPages(sealed.keyDomain(slot / 4, plane), domain)) {
 				literalSources[p] = slot;
-				sharedLiteralPages += domain.pageCount();
+				plannedSharedPages += domain.pageCount();
 			} else {
 				candidates[bucket] = p * 4 + plane;
 			}
@@ -788,6 +788,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long priorityKeys = 0;
 		for (int p = 0; p < index.predicateCount(); p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
+				if (literalSource(p, plane) != 0) {
+					continue;
+				}
 				long count = index.keyDomain(p, plane).keyCount();
 				if (count >= MIN_POSTING_KEYS) {
 					keys += count;
@@ -978,7 +981,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			boolean reduce;
 			synchronized (this) {
 				reduce = !stop && !reducing && idle == workers && active == 0
-						&& processed + sharedLiteralPages == pages;
+						&& processed + plannedSharedPages == pages;
 				if (reduce) {
 					reducing = true;
 					notifyAll();
@@ -1220,13 +1223,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		if (!enabled()) {
 			return;
 		}
-		anchorCoverage = anchorCoverage(index);
+		if (!transferred) {
+			anchorCoverage = anchorCoverage(index);
+		}
 		sealed = index;
 		generationStart = System.nanoTime();
 		if (idle == 0 && !discarded && !mapIncomplete) {
 			prepareMerge();
 		}
 		if (transferred) {
+			// The merge has now proved which predicates need only one physical posting index.
+			anchorCoverage = anchorCoverage(index);
 			launchDeferredWorkers();
 		} else {
 			while (idle < workers) {
@@ -1418,6 +1425,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					i, f.plane, f.completed, f.eligible, f.dictionary, f.inline,
 					continuations, millis(f.nanos));
 		}
+		long sharedLiteralPages = table == null ? 0 : table.sharedPages;
 		var summaries = table;
 		if (table != null) {
 			table.missingPages = pages - installed;
