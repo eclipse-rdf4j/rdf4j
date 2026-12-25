@@ -1259,8 +1259,14 @@ public final class LmdbNativeExpressionCompiler {
 	}
 
 	private LmdbNativeCompiledTruth compileRegex(Regex regex, NativeScalarPlan plan) {
-		String patternText = constantString(regex.getPatternArg());
-		String flagsText = regex.getFlagsArg() == null ? "" : constantString(regex.getFlagsArg());
+		String patternText = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
+		String flagsText = regex.getFlagsArg() == null ? ""
+				: LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getFlagsArg());
+		if (patternText == null && LmdbNativeScalarExpressionCompiler.constantOperand(regex.getPatternArg()) != null
+				|| flagsText == null
+						&& LmdbNativeScalarExpressionCompiler.constantOperand(regex.getFlagsArg()) != null) {
+			return invalidRegex(regex, plan);
+		}
 		if (patternText == null || flagsText == null) {
 			return null;
 		}
@@ -1729,10 +1735,6 @@ public final class LmdbNativeExpressionCompiler {
 			invocationKeys = new NativeScalarPlan.SharingKeys(slots);
 		}
 		return invocationKeys.key(expression);
-	}
-
-	private String constantString(ValueExpr expr) {
-		return scalar.constantString(expr);
 	}
 
 	private LmdbNativeCompiledId compileId(ValueExpr expr) {

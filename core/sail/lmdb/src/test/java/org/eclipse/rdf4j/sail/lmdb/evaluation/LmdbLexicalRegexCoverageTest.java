@@ -32,16 +32,63 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLexicalRegexCoverageTest {
+	private static LmdbStore store(String strategy, File dir) {
+		return strategy.equals("memory") ? null
+				: new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(true)
+						.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+						.setDirectAdjacencyMaxBytes(256L << 20));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "memory", "auto", "irKernel", "irKernelInterpreted" })
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void languageTagsAreValidOnlyOnTheTextArgument(String strategy, @TempDir File dir) {
+		var store = store(strategy, dir);
+		var repo = new SailRepository(store == null ? new MemoryStore() : store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createLiteral("foo", "en");
+			var subject = vf.createIRI("urn:s");
+			var type = vf.createIRI("urn:example");
+			connection.begin();
+			connection.add(subject, vf.createIRI("urn:label"), label);
+			// Keep both scans eligible for fusion even with an invalid constant pattern.
+			connection.add(subject, vf.createIRI("urn:type"), type);
+			connection.commit();
+			if (store != null) {
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			}
+			var checks = new SoftAssertions();
+			for (String args : List.of("?label, '^foo$'", "STR(?label), '^foo$'", "?label, '^foo$', ''",
+					"STR(?label), '^foo$'@en", "?label, 'foo'@en", "?label, '^foo$'@en, ''", "?label, 'foo', 'i'@en")) {
+				String query = "SELECT ?label ?c WHERE { ?s <urn:label> ?label FILTER(REGEX(" + args
+						+ ")) OPTIONAL { ?s <urn:type> ?c } }";
+				var request = (SailTupleQuery) connection.prepareTupleQuery(query);
+				if (strategy.startsWith("irKernel")) {
+					request.setForcedLmdbExecutionStrategy(strategy);
+				}
+				try (var rows = request.evaluate()) {
+					checks.assertThat(QueryResults.asList(rows))
+							.as("%s %s", strategy, args)
+							.extracting(row -> List.of(row.getValue("label"), row.getValue("c")))
+							.containsExactlyElementsOf(
+									args.contains("@en") ? List.of() : List.of(List.of(label, type)));
+				}
+			}
+			checks.assertAll();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "memory", "auto", "irKernel", "irKernelInterpreted" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void preservesAnchorsAndAlternatives(String strategy, @TempDir File dir) {
-		var store = strategy.equals("memory") ? null
-				: new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(true)
-						.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-						.setDirectAdjacencyMaxBytes(256L << 20));
+		var store = store(strategy, dir);
 		var repo = new SailRepository(store == null ? new MemoryStore() : store);
 		var labels = List.of("foo", "foo\n", "foo\r", "foo\r\n", "foo\u0085", "foo\u2028", "foo\u2029",
 				"xfoo\n", "foo\nbar", "foo\n\n", "^foo", "foo$", "bar", "🦆bar", "other");
