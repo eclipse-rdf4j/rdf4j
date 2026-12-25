@@ -11,11 +11,11 @@
 	<name>RDF4J: Server + Workbench Spring Boot runner</name>
 	<properties>
 		<spring.boot.version>4.1.2</spring.boot.version>
-		<spring-boot.run.jvmArguments></spring-boot.run.jvmArguments>
 		<tomcat.version>11.0.27</tomcat.version>
 		<spring-framework.version>${spring.version}</spring-framework.version>
 		<maven.compiler.release>${java.version}</maven.compiler.release>
 		<enforce-javaee-provided.fail>false</enforce-javaee-provided.fail>
+		<spring-boot.run.jvmArguments></spring-boot.run.jvmArguments>
 	</properties>
 	<dependencyManagement>
 		<dependencies>
