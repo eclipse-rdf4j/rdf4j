@@ -2215,6 +2215,12 @@ public interface NativeLmdbQuerySource {
 
 			long rowAt(int rowIndex);
 
+			/** Exact quads in the nonempty physical row range [from, to), or -1 if no shortcut is available. */
+			@InternalUseOnly
+			default long rowRangeQuadCount(int from, int to) {
+				return -1L;
+			}
+
 			long rowQuadCount(int rowIndex);
 
 			int rowFiberCount(int rowIndex);

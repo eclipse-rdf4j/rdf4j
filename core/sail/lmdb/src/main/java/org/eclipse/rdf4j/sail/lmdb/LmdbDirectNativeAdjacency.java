@@ -1616,6 +1616,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 
 		@Override
+		public long rowRangeQuadCount(int from, int to) {
+			return overlay == null ? delegate.rootRangeQuadCount(from, to) : -1L;
+		}
+
+		@Override
 		public long rowQuadCount(int rowIndex) {
 			rowIndex = physicalRow(rowIndex);
 			return replacement != null ? replacement.size

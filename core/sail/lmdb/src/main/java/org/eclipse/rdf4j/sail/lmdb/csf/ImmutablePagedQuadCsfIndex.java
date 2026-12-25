@@ -6620,6 +6620,21 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return rows;
 		}
 
+		/** Two fiber offsets suffice only when each neighbor contributes exactly one quad. */
+		@InternalUseOnly
+		public long rootRangeQuadCount(int from, int to) {
+			int rows = roots();
+			Objects.checkFromToIndex(from, to, rows);
+			if (from == to) {
+				return 0L;
+			}
+			if ((current.summaryInt(page, 0) & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
+				return -1L;
+			}
+			ensurePayloadBound();
+			return (to == rows ? fibers() : rowFiberStart(to)) - rowFiberStart(from);
+		}
+
 		public long rootQuadCount(int rowIndex) {
 			checkedRows(rowIndex);
 			int min = current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);

@@ -333,6 +333,37 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		return weight;
 	}
 
+	private long selectedWeight(AdjacencyPageCursor page, int rows, long quads, boolean subtract) {
+		long weight = 0;
+		boolean ranges = true;
+		for (int offset = 0; offset < rows; offset += Long.SIZE) {
+			row.cancellation.poll(offset >>> 6);
+			long bits = mask[offset >>> 6];
+			if (subtract) {
+				int lanes = Math.min(Long.SIZE, rows - offset);
+				bits = ~bits & (-1L >>> (Long.SIZE - lanes));
+			}
+			while (bits != 0) {
+				int first = Long.numberOfTrailingZeros(bits);
+				long run = bits >>> first;
+				if (ranges && (run & 15L) == 15L) {
+					int end = offset + first + Long.numberOfTrailingZeros(~run);
+					long count = page.rowRangeQuadCount(offset + first, end);
+					if (count > 0) {
+						weight += count;
+						// Adding the lowest set bit carries through the whole run, including a full word.
+						bits &= bits + Long.lowestOneBit(bits);
+						continue;
+					}
+					ranges = false;
+				}
+				weight += page.rowQuadCount(offset + first);
+				bits &= bits - 1;
+			}
+		}
+		return subtract ? quads - weight : weight;
+	}
+
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
@@ -346,23 +377,12 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (hits == rows) {
 				weight = quads;
 			} else if (hits != 0 && rows != quads) {
-				// This is a complete acceptance mask. Count the smaller side using the current page's weights.
-				boolean subtract = hits > rows / 2;
-				weight = 0;
-				for (int offset = 0; offset < rows; offset += Long.SIZE) {
-					row.cancellation.poll(offset >>> 6);
-					long bits = mask[offset >>> 6];
-					if (subtract) {
-						int lanes = Math.min(Long.SIZE, rows - offset);
-						bits = ~bits & (-1L >>> (Long.SIZE - lanes));
-					}
-					while (bits != 0) {
-						weight += page.rowQuadCount(offset + Long.numberOfTrailingZeros(bits));
-						bits &= bits - 1;
-					}
-				}
-				if (subtract) {
-					weight = quads - weight;
+				// The average can reach the certified maximum only if all physical rows have that degree.
+				long maximum = page.headerMaxRowDegree();
+				if (maximum > 0 && maximum <= Long.MAX_VALUE / rows && maximum * rows == quads) {
+					weight = hits * maximum;
+				} else {
+					weight = selectedWeight(page, rows, quads, hits > rows / 2);
 				}
 			}
 			scanFilter.recordPageOutcome(true, weight);
