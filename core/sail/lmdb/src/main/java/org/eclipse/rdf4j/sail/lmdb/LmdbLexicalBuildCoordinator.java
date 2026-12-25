@@ -778,6 +778,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private static final long MIN_POSTING_KEYS = 262144;
 	private long minimumPostingKeys = MIN_POSTING_KEYS;
+	private long minimumDigitKeys = MIN_POSTING_KEYS;
 
 	// Forecast 64 bytes per key at full sampling, leaving half of the available space for
 	// unsampled features. Each eligible domain also needs its own directory and partial lists,
@@ -808,6 +809,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		Runtime vm = Runtime.getRuntime();
 		long available = searchHeadroom(account.availableBytes(),
 				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.chargedBytes(MemoryKind.BUILD_COUNTERS));
+		// Optional digits must not compete with another domain whose unsampled forecast
+		// already exceeds headroom. Sum the other physical domains before text sampling
+		// drops any of them. Testing slotKeys >= keys - capacity avoids a second pass.
+		// This is an admission estimate. All growth still uses the shared account.
+		minimumDigitKeys = Math.max(MIN_POSTING_KEYS, keys - available / 64);
 		long sampleBytes = available / 2;
 		if (keys > sampleBytes / 64) {
 			// The run cache is shared. Even when every domain fits individually, their
@@ -846,7 +852,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
 		// A bounded digit sample can qualify a medium domain independently of text anchors.
-		return keys >= minimumPostingKeys || keys >= MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()
+		return keys >= minimumPostingKeys || keys >= minimumDigitKeys && LmdbTrigramIndex.digitsEnabled()
 				? keys
 				: 0;
 	}
@@ -855,7 +861,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
 				this::trigramKeys, anchorCoverage, slot -> sealed != null
 						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
-				minimumPostingKeys);
+				minimumPostingKeys, minimumDigitKeys);
 		return languageWorkers;
 	}
 

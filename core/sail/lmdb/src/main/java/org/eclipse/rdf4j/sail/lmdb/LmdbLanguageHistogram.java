@@ -369,6 +369,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final IntPredicate collectWinners;
 		private final int coverage;
 		private final long minimumTextKeys;
+		private final long minimumDigitKeys;
 		private final Alphabet alphabet;
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next) {
@@ -391,6 +392,12 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
 				int coverage, IntPredicate collectWinners, long minimumTextKeys) {
+			this(account, length, next, trigramKeys, coverage, collectWinners, minimumTextKeys, 0);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
+				int coverage, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys) {
+			this.minimumDigitKeys = minimumDigitKeys;
 			this.minimumTextKeys = minimumTextKeys;
 			this.collectWinners = collectWinners;
 			this.coverage = coverage;
@@ -434,10 +441,10 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			if (characters[slot] == null) {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
-				if (keys > 0 && keys < minimumTextKeys) {
+				if (keys > 0 && keys >= minimumTextKeys) {
+					characters[slot].enableTrigrams(account, coverage, keys, alphabet, keys >= minimumDigitKeys);
+				} else if (keys > 0 && keys >= minimumDigitKeys) {
 					characters[slot].enableDigits(account, keys, alphabet);
-				} else if (keys > 0) {
-					characters[slot].enableTrigrams(account, coverage, keys, alphabet);
 				}
 			}
 			return characters[slot];

@@ -89,12 +89,13 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void enableTrigrams(LmdbAdjacencyMemoryAccount account) {
-		enableTrigrams(account, LmdbLexicalAnchors.ALL, 0, Alphabet.of(Alphabet.configuration()));
+		enableTrigrams(account, LmdbLexicalAnchors.ALL, 0, Alphabet.of(Alphabet.configuration()), true);
 	}
 
-	void enableTrigrams(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet) {
+	void enableTrigrams(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet,
+			boolean allowDigits) {
 		if (weight == 0 && trigrams == null) {
-			trigrams = LmdbTrigramIndex.create(account, coverage, keys, alphabet);
+			trigrams = LmdbTrigramIndex.create(account, coverage, keys, alphabet, allowDigits);
 		}
 	}
 

@@ -121,6 +121,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet) {
+		return create(account, coverage, keys, alphabet, true);
+	}
+
+	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet,
+			boolean allowDigits) {
 		int[] extra = alphabet.extra;
 		if (extra.length > MAX_EXTRA) {
 			return null;
@@ -131,7 +136,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
 		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
-		return enableDigits(index, keys);
+		return allowDigits ? enableDigits(index, keys) : index;
 	}
 
 	static boolean digitsEnabled() {
