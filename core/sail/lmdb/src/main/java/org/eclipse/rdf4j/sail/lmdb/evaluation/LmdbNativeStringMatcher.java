@@ -118,11 +118,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		}
 
 		boolean supportsDefaultLocale() {
-			if (mode == CaseMode.NONE) {
-				return true;
-			}
-			Locale current = Locale.getDefault();
-			return Locale.ROOT.equals(current) || "en".equals(current.getLanguage());
+			return mode == CaseMode.NONE || simpleCaseLocale();
 		}
 
 		LmdbNativeStringMatcher prepare(LmdbQueryMemoryManager.QueryLedger ledger) {
@@ -301,10 +297,15 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return ((atOrAboveFirst ^ aboveLast) & HIGH_BITS) >>> 2;
 	}
 
+	private static boolean simpleCaseLocale() {
+		Locale current = Locale.getDefault();
+		return Locale.ROOT.equals(current) || "en".equals(current.getLanguage());
+	}
+
 	private Decision resumeContains(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record, byte[] scratch, int base, int from, long previousWord,
 			boolean found) {
-		if (mode != CaseMode.NONE) {
+		if (mode == CaseMode.UPPER || mode == CaseMode.LOWER && !simpleCaseLocale()) {
 			return Decision.DECLINE;
 		}
 		// At most this many preceding ASCII bytes can contribute to the first match in the scalar scan.
@@ -342,6 +343,8 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 			byte[] scratch, int base, int from, int matched, boolean found) {
 		boolean possible = needle.length <= length;
 		int start = kind == Kind.ENDS_WITH ? length - needle.length : 0;
+		boolean lowerSubstring = shortNeedle != NO_SHORT_NEEDLE && mode == CaseMode.LOWER;
+		int codePoint = 0;
 		int continuations = 0;
 		int minimum = 0x80;
 		int maximum = 0xbf;
@@ -356,7 +359,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				from = 0;
 			}
 			for (int i = from; i < count; i++) {
-				// Once the answer is fixed only validation remains, including the ASCII-only casing guard.
+				// Once the answer is fixed only validation remains, including casing eligibility.
 				if ((found || !possible) && continuations == 0) {
 					while (i <= count - Long.BYTES
 							&& (readWord(buffer, offset, address, scratch, base, i) & HIGH_BITS) == 0) {
@@ -368,16 +371,19 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				}
 				byte next = readByte(buffer, offset, address, scratch, base, i);
 				int unsigned = next & 0xff;
-				// The ASCII answer is definitive only when the entire label can use ASCII casing. In the
-				// ordinary byte path, completing UTF-8 validation also preserves malformed-input fallback.
-				if (mode != CaseMode.NONE) {
-					if (next < 0) {
+				if (mode != CaseMode.NONE && next >= 0) {
+					if (continuations != 0) {
 						return Decision.DECLINE;
 					}
 					next = foldAscii(next);
+				} else if (mode != CaseMode.NONE && !lowerSubstring) {
+					return Decision.DECLINE;
 				} else if (continuations != 0) {
 					if (unsigned < minimum || unsigned > maximum) {
 						return Decision.DECLINE;
+					}
+					if (lowerSubstring) {
+						codePoint = (codePoint << 6) | (unsigned & 0x3f);
 					}
 					continuations--;
 					minimum = 0x80;
@@ -396,6 +402,25 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 					} else {
 						return Decision.DECLINE;
 					}
+					if (lowerSubstring) {
+						codePoint = unsigned & (0x3f >>> continuations);
+					}
+				}
+				if (lowerSubstring && next < 0) {
+					if (continuations != 0) {
+						continue;
+					}
+					// Expanding dotted I and context-sensitive sigma require whole-string casing.
+					if (codePoint == 0x0130 || codePoint == 0x03a3) {
+						return Decision.DECLINE;
+					}
+					// Only an ASCII result (e.g. Kelvin sign → k) can extend the ASCII needle.
+					int lower = Character.toLowerCase(codePoint);
+					if (lower >= 0x80) {
+						matched = 0;
+						continue;
+					}
+					next = (byte) lower;
 				}
 				if (!found && possible) {
 					if (prefix != null) {

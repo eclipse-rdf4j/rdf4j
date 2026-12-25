@@ -28,6 +28,8 @@ import static org.mockito.Mockito.verify;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -172,6 +174,49 @@ final class LmdbNativeStringMatcherTest {
 				LmdbNativeStringMatcher.Kind.CONTAINS, LmdbNativeStringMatcher.CaseMode.LOWER));
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void lowercaseContainsVerifiesMultilingualRecordsWithoutDecoding(boolean overlay, @TempDir File directory)
+			throws Exception {
+		Locale previous = Locale.getDefault();
+		Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+		Locale format = Locale.getDefault(Locale.Category.FORMAT);
+		try (var store = new ObservedStore(new File(directory, "unicode-contains"), false);
+				var probe = new Probe(store)) {
+			Locale.setDefault(overlay ? Locale.ENGLISH : Locale.ROOT);
+			var labels = List.of("東京 HeLmEt", "helmet 🦆", "Hel🦆met", "αβ HELMÉT", "Å EKG", "xxxxxxxeKg",
+					"x".repeat(4094) + "EKG", "x".repeat(4095) + "🦆hELMEt", "helmetİ", "Σ HELMET");
+			long[] ids = store.insert(labels.stream().map(VF::createLiteral).toList());
+			if (overlay) {
+				store.warmOverlay();
+			}
+			for (String needle : List.of("helmet", "ekg", "missing", "HELMET")) {
+				var recipe = LmdbNativeStringMatcher.compile(needle, LmdbNativeStringMatcher.Kind.CONTAINS,
+						LmdbNativeStringMatcher.CaseMode.LOWER);
+				var matcher = probe.execution.executionContext().stringMatcher(recipe);
+				for (int i = 0; i < labels.size(); i++) {
+					String text = labels.get(i);
+					var expected = text.contains("İ") || text.contains("Σ") ? LmdbNativeStringMatcher.Decision.DECLINE
+							: text.toLowerCase(Locale.ROOT).contains(needle) ? LmdbNativeStringMatcher.Decision.TRUE
+									: LmdbNativeStringMatcher.Decision.FALSE;
+					byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+					assertEquals(expected, matcher.match(ByteBuffer.wrap(utf8), 0, utf8.length), needle + "/" + i);
+					assertEquals(expected, probe.codec.matchStoredLiteral(probe.reader(ids[i]), 0, false, recipe));
+				}
+				for (byte[] invalid : List.of(new byte[] { -64, -128 }, new byte[] { -19, -96, -128 },
+						new byte[] { -12, -112, -128, -128 }, new byte[] { -30, -126 })) {
+					var input = ByteBuffer.allocate(32).put("helmet東京".getBytes(StandardCharsets.UTF_8)).put(invalid);
+					assertEquals(LmdbNativeStringMatcher.Decision.DECLINE, matcher.match(input, 0, input.position()));
+				}
+			}
+			probe.assertNoDecodedStrings();
+		} finally {
+			Locale.setDefault(previous);
+			Locale.setDefault(Locale.Category.DISPLAY, display);
+			Locale.setDefault(Locale.Category.FORMAT, format);
+		}
+	}
+
 	@Test
 	void storedLiteralDecisionsRespectAccessModeLocaleAndCancellation(@TempDir File directory) throws Exception {
 		Locale previousLocale = Locale.getDefault();
@@ -250,7 +295,8 @@ final class LmdbNativeStringMatcherTest {
 			Locale.setDefault(Locale.ROOT);
 			String crossing = "x".repeat(4094) + "aLpHa" + "x".repeat(10);
 			String mixed = "ALPHA ë";
-			List<String> labels = List.of(crossing, "Istanbul", "ΟC ΟΣ", "Straße", mixed, "", "AlPhA", "istanbul");
+			List<String> labels = List.of(crossing, "Istanbul", "ΟC ΟΣ", "Straße", mixed, "", "AlPhA", "istanbul",
+					"ALPHA İ");
 			long[] ids = store.insert(labels.stream().map(VF::createLiteral).toList());
 			var lowerAlpha = probe.compile(predicate(FN.CONTAINS, lower(new Str(Var.of("v"))), "alpha"));
 			var lowerUppercaseNeedle = probe.compile(predicate(FN.CONTAINS, lower(Var.of("v")), "ALPHA"));
@@ -276,7 +322,8 @@ final class LmdbNativeStringMatcherTest {
 				probe.expectByteMatch(lowerEnds, ids[6], true, overlay);
 				probe.expectByteMatch(empty, ids[5], true, overlay);
 				probe.expectByteMatch(upperStarts, ids[5], false, overlay);
-				probe.expectFallback(lowerAlpha, ids[4], true);
+				probe.expectByteMatch(lowerAlpha, ids[4], true, overlay);
+				probe.expectFallback(lowerAlpha, ids[8], true);
 				probe.expectFallback(finalSigma, ids[2], true);
 				probe.expectFallback(expandingUpper, ids[3], true);
 				for (String language : List.of("tr", "az")) {
