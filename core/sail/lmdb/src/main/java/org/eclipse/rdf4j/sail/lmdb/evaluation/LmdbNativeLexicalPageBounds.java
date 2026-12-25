@@ -688,7 +688,7 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
-				+ (union != null ? LmdbNativeLexicalCandidates.Union.BYTES
+				+ (union != null ? union.bytes()
 						: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
@@ -705,7 +705,7 @@ final class LmdbNativeLexicalPageBounds {
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
 				if (recipe != null || union != null || postings || measure != null || trigram != 0) {
-					long hits = trigram != 0 ? view.trigramCount(trigram) : -1;
+					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
 								: LmdbNativeLexicalCandidates.resolve(view, recipe, row);
@@ -716,7 +716,7 @@ final class LmdbNativeLexicalPageBounds {
 							}
 							// A complete streamed reduction replaces the scan that used to teach the exact
 							// literal count. Publish only after the full filter has checked every candidate.
-							if (candidates.streamed() && trigram != 0) {
+							if (union == null && candidates.streamed() && trigram != 0) {
 								row.cancellation.check();
 								view.publishTrigramCount(trigram, total);
 							}

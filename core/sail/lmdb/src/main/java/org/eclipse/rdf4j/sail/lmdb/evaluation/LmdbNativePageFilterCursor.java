@@ -121,10 +121,11 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		if (recipe == null && union == null && !canScanPages) {
 			return null;
 		}
-		if (start != null && start.preferBoundLabels(row)) {
+		if (start != null && (start.preferBoundLabels(row) || union != null && union.streaming()
+				&& start.preferBoundTraversal(row, union.profile().minimumReads()))) {
 			return null;
 		}
-		long bytes = 65536L + 4096L + (union != null ? LmdbNativeLexicalCandidates.Union.BYTES
+		long bytes = 65536L + 4096L + (union != null ? union.bytes()
 				: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {

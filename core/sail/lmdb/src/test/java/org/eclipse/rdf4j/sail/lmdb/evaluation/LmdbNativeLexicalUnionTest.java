@@ -15,6 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -27,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.util.Values;
@@ -329,5 +333,242 @@ final class LmdbNativeLexicalUnionTest {
 				.isEqualTo(4);
 		verify(view).find(34);
 		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+	}
+
+	@Test
+	void streamsBothAlternativesWithoutLosingOverlapAcrossBatchCuts() throws Exception {
+		var start = start();
+		var early = new AtomicInteger();
+		var late = new AtomicInteger();
+		// Both streams are individually unique, but neither has a global order.
+		// Place the smaller stream second in the expression.
+		long[] page = new long[4096];
+		Arrays.setAll(page, i -> i + 1000L);
+		page[0] = 34;
+		page[4095] = 32;
+		when(view.find(longThat(id -> id >= 1000))).thenReturn(NativeAdjacency.NOT_FOUND);
+		stream("widget", 4097, batches(early, page, new long[] { 31 }));
+		stream("helmet", 5000, batches(late, new long[] { 32, 34, 31 }, new long[] { 35, 33 }));
+		assertThat(start.preview(row)).contains("at most 9097 candidate IDs");
+		assertThat(start.offer(row).ids()).isEqualTo(9097);
+		verify(source, never()).newProbe(any());
+		var subjects = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			assertThat(cursor).isNotNull();
+			assertThat(early.get()).isZero();
+			assertThat(late.get()).isZero();
+			while (cursor.next()) {
+				subjects.add(row.slots[0]);
+			}
+		}
+		assertThat(early.get()).isEqualTo(3);
+		assertThat(late.get()).isEqualTo(3);
+		assertThat(subjects).containsExactlyInAnyOrder(132L, 132L, 133L, 135L);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(view).find(31);
+		verify(view).find(32);
+		verify(view).find(34);
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	private void stream(String needle, long upper, ToIntFunction<long[]> batches) {
+		// Corrected streams are complete even though their independent driver is unavailable.
+		when(metadata.lexicalPostings(11, needle, false))
+				.thenReturn(new LexicalPostingProfile(upper, upper, 0, 0, 0, false));
+		when(view.lexicalCandidates(needle, false)).thenReturn(null);
+		when(view.lexicalCandidateBatches(eq(needle), eq(false), any())).thenReturn(batches);
+	}
+
+	private static ToIntFunction<long[]> batches(AtomicInteger pulls, long[]... pages) {
+		return output -> {
+			int index = pulls.getAndIncrement();
+			if (index == pages.length) {
+				return 0;
+			}
+			System.arraycopy(pages[index], 0, output, 0, pages[index].length);
+			return pages[index].length;
+		};
+	}
+
+	@Test
+	void mixedCountKeepsEveryContextAndChecksArrayVisibilityOnce() throws Exception {
+		var start = start();
+		var pulls = new AtomicInteger();
+		stream("helmet", 70000, batches(pulls, new long[] { 35, 32 }, new long[] { 31, 34 }));
+		var plan = new FilterPlan(start.labels(), start.filter(), 2L);
+		assertThat(LmdbNativeLexicalPageBounds.count(plan, new AggregateSpec[] { AggregateSpec.star("n") }, row))
+				.isEqualTo(4);
+		assertThat(pulls.get()).isEqualTo(3);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(view).find(32);
+		verify(view).find(35);
+		verify(view, never()).neighborAt(anyLong(), anyLong());
+		verify(view, never()).publishTrigramCount(anyLong(), anyLong());
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
+	void firstResultDoesNotDrainEitherStreamOrLoseTheSecondOpen() throws Exception {
+		var start = start();
+		var pulls = new AtomicInteger();
+		stream("helmet", 4097, batches(pulls, new long[] { 32 }, new long[] { 33 }));
+		stream("widget", 6000, output -> {
+			throw new AssertionError("read beyond demand");
+		});
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			assertThat(cursor).isNotNull();
+			verify(view).lexicalCandidateBatches(eq("widget"), eq(false), any());
+			assertThat(cursor.next()).isTrue();
+			assertThat(row.slots[0]).isEqualTo(132);
+		}
+		assertThat(pulls.get()).isOne();
+		assertThat(tested).containsExactly(32L);
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "missing", "arrayGap", "unknown", "overBudget", "overflow", "alias", "scope" })
+	void refusesBeforePullingEitherUnionStream(String reason) throws Exception {
+		var start = start();
+		var pulls = new AtomicInteger();
+		var first = batches(pulls, new long[] { 32 });
+		var second = batches(pulls, new long[] { 35 });
+		stream("helmet", 70000, first);
+		switch (reason) {
+		case "missing" -> {
+			stream("helmet", 5000, first);
+			stream("widget", 80000, null);
+		}
+		case "arrayGap" -> when(view.find(35)).thenReturn(NativeAdjacency.NOT_COVERED);
+		case "unknown" -> when(metadata.lexicalPostings(11, "widget", false)).thenReturn(null);
+		case "overBudget" -> stream("widget", 65537, second);
+		case "overflow" -> stream("widget", Long.MAX_VALUE, second);
+		case "alias" -> {
+			stream("helmet", 5000, first);
+			stream("widget", 80000, first);
+		}
+		case "scope" -> when(metadata.scope()).thenReturn(null);
+		default -> throw new AssertionError(reason);
+		}
+		assertThat(LmdbNativePageFilterCursor.open(start, row)).isNull();
+		assertThat(pulls.get()).isZero();
+		assertThat(tested).isEmpty();
+		if (List.of("missing", "alias", "arrayGap").contains(reason)) {
+			verify(view).close();
+			verify(probe).close();
+		} else {
+			verify(source, never()).newProbe(any());
+		}
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
+	void streamingScratchIsReservedBeforeOpeningEitherArm() throws Exception {
+		var start = start();
+		stream("helmet", 65536, output -> 0);
+		stream("widget", 70000, output -> 0);
+		assertThat(start.offer(row)).isNotNull();
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(524288L, 524288L);
+			assertThat(LmdbNativePageFilterCursor.open(start, row)).isNull();
+			verify(source, never()).newProbe(any());
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "cancel", "negative", "tooMany", "lookupGap", "estimateExceeded" })
+	void neverRestartsAfterStreamingOutput(String reason) throws Exception {
+		var start = start();
+		stream("helmet", 1, batches(new AtomicInteger(), new long[] { 33 }, new long[] { 32 }));
+		if (!reason.equals("estimateExceeded")) {
+			stream("helmet", 4097, batches(new AtomicInteger(), new long[] { 33 }));
+		}
+		stream("widget", 70000, output -> {
+			if (reason.equals("cancel")) {
+				throw new CancellationException();
+			}
+			output[0] = 35;
+			return switch (reason) {
+			case "negative" -> -1;
+			case "tooMany" -> 4097;
+			default -> 1;
+			};
+		});
+		when(view.find(35)).thenReturn(NativeAdjacency.NOT_COVERED);
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			assertThat(cursor).isNotNull();
+			assertThat(cursor.next()).isTrue();
+			assertThatThrownBy(cursor::next).isInstanceOf(
+					reason.equals("cancel") ? CancellationException.class : IllegalStateException.class);
+		}
+		assertThat(tested).containsExactly(33L);
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void automaticStreamingUnionPreservesBagInBothOrders(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				var value = vf.createLiteral((i < 5000 ? "Alpine " : "")
+						+ (i >= 3500 && i < 10000 ? "Helmet " : "other ") + i, "en");
+				connection.add(subject, label, value);
+				if (i == 4096) {
+					connection.add(subject, label, value, label);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String first : List.of("alp", "hel")) {
+				String next = first.equals("alp") ? "hel" : "alp";
+				String where = (" WHERE { ?s <urn:label> ?o FILTER(CONTAINS(LCASE(STR(?o)), '%s')"
+						+ " || CONTAINS(LCASE(STR(?o)), '%s')) }").formatted(first, next);
+				var select = connection.prepareTupleQuery("SELECT ?s" + where);
+				var count = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+				int[] seen = new int[10000];
+				try (var rows = select.evaluate()) {
+					while (rows.hasNext()) {
+						var subject = rows.next().getValue("s").stringValue();
+						seen[Integer.parseInt(subject.substring("urn:i".length()))]++;
+					}
+				}
+				for (int i = 0; i < seen.length; i++) {
+					assertThat(seen[i]).as("multiplicity of urn:i%d", i).isEqualTo(i == 4096 ? 2 : 1);
+				}
+				try (var rows = count.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo("10001");
+				}
+				for (var query : List.of(select, count)) {
+					String telemetry = query.explain(Explanation.Level.Telemetry).toJson();
+					assertThat(telemetry)
+							.containsPattern("\"lexicalBatchAttemptsActual\"\\s*:\\s*2\\b")
+							.containsPattern("\"lexicalUnionInputIdsActual\"\\s*:\\s*11500\\b")
+							.containsPattern("\"lexicalUnionDuplicatesActual\"\\s*:\\s*1500\\b")
+							.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*10000\\b");
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 }
