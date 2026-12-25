@@ -146,8 +146,15 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 						: LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
 			}
 			if (cursor.candidates == null) {
+				// After a posting miss, an unbounded projection can still reuse the incoming
+				// folded runs. Keep explicit posting offers and existing page proofs separate.
+				var driver = recipe == null ? null : folded;
 				if (!canScanPages) {
-					return null;
+					driver = postingsOnly || recipe == null ? null
+							: foldedDriverRecipe(pattern, new MaskedFilter(filter, mask), row);
+					if (driver == null) {
+						return null;
+					}
 				}
 				if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
 						|| predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
@@ -162,8 +169,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				if (cursor.program == null) {
 					return null;
 				}
-				if (folded != null && recipe != null) {
-					if (!cursor.program.foldedDriver(recipe, filter, memory)) {
+				if (driver != null) {
+					if (!cursor.program.foldedDriver(driver, filter, memory)) {
 						return null;
 					}
 					cursor.dictionaryFills = true;
