@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
  * ordering of dictionary visits. A missing worker invalidates the entire digit path.
  */
 final class LmdbDigitPostings implements AutoCloseable {
+	private static final long MAX_COMPACTION_BYTES = 16L << 20;
 	private static final int CHUNK = 64;
 	private static final int SLAB = 1 << 16;
 	private static final int LINKS = SLAB / CHUNK;
@@ -248,6 +249,70 @@ final class LmdbDigitPostings implements AutoCloseable {
 			tail = tail.next;
 		}
 		tail.next = other;
+	}
+
+	// Only the exclusive publication owner can replace the transferred worker chain. Bound both the
+	// directory walk and the extra live storage by the charged input size. Concatenation needs at most
+	// the original number of chunks, and one directory instead of one per worker.
+	LmdbDigitPostings finishPublication(int limit) {
+		if (next == null || bytes() > MAX_COMPACTION_BYTES) {
+			return this;
+		}
+		var packed = create(account, counts.length);
+		if (packed == null) {
+			return this;
+		}
+		boolean complete = false;
+		try {
+			for (int key = 0; key < counts.length; key++) {
+				int entries = 0;
+				for (var part = this; part != null && entries <= limit; part = part.next) {
+					entries += part.counts[key];
+				}
+				if (entries > limit) {
+					// Preserve refusal even if workers contain duplicate IDs. No probe can read this list.
+					packed.counts[key] = limit + 1;
+				} else if (entries != 0) {
+					packed.counts[key] = entries;
+					for (var part = this; part != null; part = part.next) {
+						if (part.counts[key] != 0 && !packed.copyList(part, key)) {
+							return this;
+						}
+					}
+				}
+			}
+			complete = true;
+		} finally {
+			if (!complete) {
+				packed.close();
+			}
+		}
+		close();
+		return packed;
+	}
+
+	// Every worker starts each list with an absolute ID. Concatenate the encoded bytes verbatim,
+	// including duplicates, so the probe bound and the decoder's signed-ID sort remain unchanged.
+	private boolean copyList(LmdbDigitPostings source, int key) {
+		for (int offset = source.first[key]; offset != 0;) {
+			var from = source.slab(offset);
+			int nextChunk = from.links[offset % SLAB / CHUNK];
+			int length = nextChunk == 0 ? source.end[key] - offset : CHUNK;
+			int copied = 0;
+			while (copied < length) {
+				if (end[key] % CHUNK == 0 && !extend(key)) {
+					return false;
+				}
+				int dest = end[key];
+				int size = Math.min(length - copied, CHUNK - dest % CHUNK);
+				System.arraycopy(from.data, offset % SLAB + copied, slab(dest).data, dest % SLAB, size);
+				end[key] += size;
+				copied += size;
+			}
+			offset = nextChunk;
+		}
+		previous[key] = source.previous[key];
+		return true;
 	}
 
 	record Probe(int key, int entries) {

@@ -1061,6 +1061,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	void finishPublication() {
 		anchors.finishPublication();
+		if (compatible && digits != null) {
+			digits = digits.finishPublication(POSTING_LIMIT);
+		}
 	}
 
 	void sealWorker() {

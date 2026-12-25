@@ -39,12 +39,148 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void discardedDigitSamplePreventsPartialPublication() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+			for (int worker = 0; worker < 3; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+					for (int i = 0; i < (worker == 2 ? 1 : 2048); i++) {
+						part.add(i, "0012".toCharArray(), 4, 1);
+					}
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			index.finishPublication();
+			assertFalse(index.hasCoverage());
+			assertNull(index.candidates("0012", false));
+			assertNull(index.candidates("9999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void workerCompactionKeepsRawIdsAndSaturationAcrossSlabs() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8_000_000, alphabet)) {
+			long[] ids = new long[4096];
+			var random = new Random(6662);
+			for (int worker = 0; worker < 2; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 8_000_000, alphabet)) {
+					char[] text = "01234-56789-99999".toCharArray();
+					for (int i = 0; i < 2048; i++) {
+						long id = switch (i) {
+						case 0 -> 0;
+						case 1 -> Long.MIN_VALUE;
+						case 2 -> -1;
+						case 3 -> Long.MAX_VALUE;
+						default -> random.nextLong();
+						};
+						ids[worker * 2048 + i] = id;
+						part.add(id, text, text.length, 1);
+					}
+					part.add(42 + worker, "99999".toCharArray(), 5, 1);
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			long before = index.bytes();
+			index.finishPublication();
+			assertTrue(index.bytes() < before);
+			long[] expected = Arrays.stream(ids).distinct().sorted().toArray();
+			assertArrayEquals(expected, index.candidates("01234", false));
+			assertArrayEquals(expected, index.candidates("56789", true));
+			assertEquals(4096, index.profile("01234", false).smallListEntries());
+			assertNull(index.candidates("99999", false));
+			assertNull(index.profile("99999", true));
+			assertArrayEquals(new long[0], index.candidates("00000", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void refusedPublicationCompactionRetainsEveryWorker() {
+		for (long available : new long[] { 0, 210_000 }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			var alphabet = LmdbTrigramIndex.Alphabet.of("");
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+				index.add(0, "0000".toCharArray(), 4, 1);
+				index.sealWorker();
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+					part.add(-1, "0000".toCharArray(), 4, 1);
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+				long before = index.bytes();
+				try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - available)) {
+					assertNotNull(held);
+					index.finishPublication();
+					assertEquals(1, account.searchBudgetRefusals());
+				}
+				assertEquals(before, account.totalChargedBytes());
+				assertArrayEquals(new long[] { -1, 0 }, index.candidates("0000", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void publicationCompactsGroupedDigitWorkers(TestReporter reporter) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+			for (int worker = 0; worker < 4; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+					for (int i = 0; i < 65536; i++) {
+						if (i / 1024 % 4 == worker) {
+							String value = "0000-0002-" + Integer.toString(10000 + i % 10000).substring(1)
+									+ "-" + Integer.toString(10000 + i * 37 % 10000).substring(1);
+							part.add((long) i << 8, value.toCharArray(), value.length(), 1);
+						}
+					}
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			long before = index.bytes();
+			assertEquals(before, account.totalChargedBytes());
+			index.finishPublication();
+			reporter.publishEntry("grouped digit bytes", before + " -> " + index.bytes());
+			assertTrue(index.bytes() < before / 3, () -> before + " -> " + index.bytes());
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			assertNull(index.candidates("0000", false));
+			assertNull(index.candidates("0002", true));
+			assertNull(index.candidates("abc", false));
+			for (int key = 1; key < 10000; key += 97) {
+				long[] expected = new long[14];
+				int count = 0;
+				for (int i = 0; i < 65536; i++) {
+					if (i % 10000 == key || i * 37 % 10000 == key) {
+						expected[count++] = (long) i << 8;
+					}
+				}
+				String needle = Integer.toString(10000 + key).substring(1);
+				assertArrayEquals(Arrays.copyOf(expected, count), index.candidates(needle, false), needle);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
