@@ -1178,7 +1178,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		TupleExpr expression = (TupleExpr) tupleExpr.clone();
 		boolean repeatable = hasRepeatableQueryInputs(expression);
 		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
-				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred)
+				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred,
+						lmdbStore.getQueryExecutionPolicy())
 				: null;
 		long cacheRevision = 0L;
 		if (cacheKey != null) {

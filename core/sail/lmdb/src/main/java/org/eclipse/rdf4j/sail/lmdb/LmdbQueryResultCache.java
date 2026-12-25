@@ -43,6 +43,8 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -69,16 +71,25 @@ final class LmdbQueryResultCache {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
-	/** Include the default locale because LCASE and UCASE use it when evaluating strings. */
+	/**
+	 * LCASE and UCASE use the default locale. LANG uses the store's immutable policy, whose effective casing can change
+	 * through a system property. Snapshot that casing for lookup and consult the same policy at publication.
+	 */
 	record Key(QuerySnapshot query, Set<Resource> defaultGraphs, Set<Resource> namedGraphs,
-			boolean explicitReadDataset, boolean includeInferred, Locale locale) {
+			boolean explicitReadDataset, boolean includeInferred, Locale locale, QueryExecutionPolicy policy,
+			LangTagCase langTagCase) {
+
+		static Key prepare(TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred) {
+			return prepare(expression, dataset, bindings, includeInferred, QueryExecutionPolicy.DEFAULT);
+		}
 
 		/**
 		 * Freeze repeatable VALUES sources on the evaluation's private algebra tree. The key and the execution thus see
 		 * the same rows, even for a provider whose serialized state is just a reference to an external table. An
 		 * algebra extension with non-serializable state is evaluated normally, without a cache entry.
 		 */
-		static Key prepare(TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred) {
+		static Key prepare(TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred,
+				QueryExecutionPolicy policy) {
 			expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 				@Override
 				public void meet(BindingSetAssignment assignment) {
@@ -105,7 +116,8 @@ final class LmdbQueryResultCache {
 			return new Key(new QuerySnapshot(bytes.toByteArray()),
 					dataset == null ? null : snapshotGraphs(dataset.getDefaultGraphResources()),
 					dataset == null ? null : snapshotGraphs(dataset.getNamedGraphResources()),
-					dataset != null && dataset.isExplicitReadDataset(), includeInferred, Locale.getDefault());
+					dataset != null && dataset.isExplicitReadDataset(), includeInferred, Locale.getDefault(), policy,
+					policy.langTagCase());
 		}
 
 		private static Set<Resource> snapshotGraphs(Set<Resource> graphs) {
@@ -248,9 +260,10 @@ final class LmdbQueryResultCache {
 			}
 			boolean hasNext = source.hasNext();
 			if (!hasNext) {
-				// Only publish a complete result if the data revision and evaluation locale still match.
+				// Only publish a complete result if the data revision and casing settings still match.
 				if (rows != null && currentRevision.getAsLong() == revision
-						&& key.locale().equals(Locale.getDefault())) {
+						&& key.locale().equals(Locale.getDefault())
+						&& key.langTagCase() == key.policy().langTagCase()) {
 					store(key, revision, rows);
 				}
 				rows = null;
