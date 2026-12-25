@@ -1555,6 +1555,59 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void sealedPostingsShareLowBitsWithinTheBudget() {
+		long[] ids = new long[4096];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = Long.MAX_VALUE - 511 + ((long) ((i * 31) % ids.length) << 8);
+		}
+		long bytes = 256L + ids.length * Character.BYTES;
+		var account = new LmdbAdjacencyMemoryAccount(bytes);
+		var block = LmdbLexicalPostingBlock.seal(account, ids, null);
+		assertNotNull(block);
+		try {
+			assertEquals(bytes, block.bytes);
+			assertTrue(block.sameIds(ids));
+			ids[1]++;
+			assertFalse(block.sameIds(ids));
+		} finally {
+			block.release();
+		}
+		assertEquals(0, account.totalChargedBytes());
+		assertNull(LmdbLexicalPostingBlock.seal(account, ids, null));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void scaledPostingOffsetsPreserveUnsignedBoundsAndPinnedBlocks() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		long[] ids = { 0xffffffffffL, 0xffL, 0x1ffL, 0x80000000ffL };
+		var first = LmdbLexicalPostingBlock.seal(account, ids, null);
+		assertNotNull(first);
+		try {
+			assertEquals(256L + ids.length * Integer.BYTES, first.bytes);
+			assertTrue(first.sameIds(ids));
+			for (long[] next : List.of(new long[] { -1, 0, Long.MIN_VALUE, Long.MAX_VALUE },
+					new long[] { 9, 9, 9 }, new long[] { Long.MIN_VALUE + 9, 9, 9 },
+					new long[] { 0xffff09, 9, 0x1ff09 })) {
+				var block = LmdbLexicalPostingBlock.seal(account, next, first);
+				assertNotNull(block);
+				try {
+					long[] expected = next.clone();
+					next[0]++;
+					assertTrue(block.sameIds(expected));
+					assertTrue(block.previous.sameIds(ids));
+				} finally {
+					block.release();
+				}
+				assertEquals(first.bytes, account.totalChargedBytes());
+			}
+		} finally {
+			first.release();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void alignedPostingBlocksAvoidRepeatedPeerScans() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {

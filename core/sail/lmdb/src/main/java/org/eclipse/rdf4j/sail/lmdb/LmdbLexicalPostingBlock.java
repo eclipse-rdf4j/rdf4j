@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 final class LmdbLexicalPostingBlock {
 	private final LmdbAdjacencySharedCharge charge;
 	private final long base;
+	private final int shift;
 	private final char[] narrow;
 	private final int[] wide;
 	private final long[] full;
@@ -29,8 +30,9 @@ final class LmdbLexicalPostingBlock {
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous) {
-		long min = ids[0], max = ids[0];
+		long min = ids[0], max = ids[0], varying = 0;
 		for (long id : ids) {
+			varying |= id ^ min;
 			if (Long.compareUnsigned(id, min) < 0) {
 				min = id;
 			}
@@ -38,7 +40,11 @@ final class LmdbLexicalPostingBlock {
 				max = id;
 			}
 		}
-		long span = max - min;
+		// Every differing bit is observed even when the running minimum changes. The common
+		// suffix (often the value type) stays in base. Unsigned subtraction also covers
+		// ranges crossing the signed long boundary.
+		int shift = varying == 0 ? 0 : Long.numberOfTrailingZeros(varying);
+		long span = (max - min) >>> shift;
 		int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
 				: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
 		long bytes = 256L + width * (long) ids.length;
@@ -47,30 +53,31 @@ final class LmdbLexicalPostingBlock {
 			return null;
 		}
 		try {
-			return new LmdbLexicalPostingBlock(reservation, ids, min, width, previous);
+			return new LmdbLexicalPostingBlock(reservation, ids, min, shift, width, previous);
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
 		}
 	}
 
-	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, long min, int width,
+	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, long min, int shift, int width,
 			LmdbLexicalPostingBlock previous) {
 		charge = new LmdbAdjacencySharedCharge(reservation);
 		this.previous = previous;
 		bytes = reservation.bytes() + (previous == null ? 0 : previous.bytes);
 		count = 1 + (previous == null ? 0 : previous.count);
 		base = min;
+		this.shift = shift;
 		narrow = width == 2 ? new char[ids.length] : null;
 		wide = width == 4 ? new int[ids.length] : null;
 		full = width == 8 ? ids.clone() : null;
 		if (narrow != null) {
 			for (int i = 0; i < ids.length; i++) {
-				narrow[i] = (char) (ids[i] - min);
+				narrow[i] = (char) ((ids[i] - min) >>> shift);
 			}
 		} else if (wide != null) {
 			for (int i = 0; i < ids.length; i++) {
-				wide[i] = (int) (ids[i] - min);
+				wide[i] = (int) ((ids[i] - min) >>> shift);
 			}
 		}
 		if (previous != null) {
@@ -79,8 +86,11 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	long id(int index) {
-		return narrow != null ? base + narrow[index]
-				: wide != null ? base + Integer.toUnsignedLong(wide[index]) : full[index];
+		if (full != null) {
+			return full[index];
+		}
+		long offset = narrow != null ? narrow[index] : Integer.toUnsignedLong(wide[index]);
+		return base + (offset << shift);
 	}
 
 	boolean sameIds(long[] ids) {
