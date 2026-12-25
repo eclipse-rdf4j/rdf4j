@@ -207,6 +207,36 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	@Test
+	void rowCountBranchFiltersPriceTheActualMemoKey() {
+		for (boolean wider : new boolean[] { false, true }) {
+			StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L)
+					.predicate(2L, BRANCH_DEGREE, 2L);
+			RowState row = row(source);
+			MaskedFilter filter = new MaskedFilter(candidate -> false, wider ? 6L : 4L);
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] {
+					edge(0, 1L, 1, PREFIX_ROWS), edge(0, 2L, 2, 2D * BRANCH_DEGREE)
+			}, new MaskedFilter[] { filter });
+			var ordered = plan.deriveExplicit(row.boundMask(), plan.children);
+			var rows = LmdbNativeFactorizedRows.tryCreate(plan, ordered, row, row.boundMask(), new int[] { 0, 1 },
+					false);
+			assertThat(rows).isNotNull();
+			try {
+				assertThat(rows.branches[0].role).isEqualTo(LmdbNativeFactorizedRows.ROLE_COUNT);
+				assertThat(rows.branches[0].keySlots).hasSize(wider ? 2 : 1);
+				double expected = (wider ? PREFIX_ROWS : 2D) * BRANCH_DEGREE;
+				assertThat(rows.physicalProfile(row).vector().expected(Feature.INTERPRETED_ROW))
+						.as("predicate evaluation per candidate with widened key %s", wider)
+						.isEqualTo(expected);
+				assertThat(rows.orderedCostVector(row, Long.MAX_VALUE, PREFIX_ROWS).expected(Feature.INTERPRETED_ROW))
+						.isEqualTo(expected);
+			} finally {
+				rows.branches[0].close();
+				row.memoryScope.close();
+			}
+		}
+	}
+
+	@Test
 	void aFilteredCountBranchQuotesCandidatesForDistinctMemoKeys() {
 		MaskedFilter branch = new MaskedFilter(candidate -> false, 1L << 2);
 		LmdbNativeCostVector quote = tailQuote(branch, false);

@@ -156,6 +156,33 @@ class LmdbNativeChunkHashBuildTest {
 	}
 
 	@Test
+	void countedBranchPricesFilterWorkBeforeReducingMultiplicity() {
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("root", 0, "tail", 1), null);
+		layout.freeze(List.of("root", "tail"));
+		RowState row = new RowState(new CountingSource(1, false, true), layout, EmptyBindingSet.getInstance());
+		PatternPlan root = new PatternPlan(Term.slot(0), Term.constant(7), Term.constant(8), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1);
+		PatternPlan tail = new PatternPlan(Term.slot(0), Term.constant(9), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2);
+		SlotPlan[] order = { root, tail };
+		MaskedFilter filter = new MaskedFilter(candidate -> candidate.slots[1] == 10_100L, 1L << 1, 1);
+		MultiJoinPlan plan = new MultiJoinPlan(order, new MaskedFilter[] { filter });
+		var factorized = LmdbNativeFactorizedRows.tryCreate(plan, new MultiJoinPlan.OrderedPlan(order, new int[] { 1 }),
+				row, 0L, new int[] { 0 }, false);
+		assertThat(factorized).isNotNull();
+		assertThat(factorized.branches[0].role).isEqualTo(LmdbNativeFactorizedRows.ROLE_COUNT);
+		assertThat(factorized.branches[0].filters).hasSize(1);
+		var bare = LmdbNativeCostVectors.factorizedRowsProfile(order, 1,
+				new LmdbNativeCostVectors.BranchRole[] { LmdbNativeCostVectors.BranchRole.COUNT }, Double.NaN, row, 0L);
+		var priced = factorized.physicalProfile(row);
+		assertThat(priced.emittedRows()).isEqualTo(bare.emittedRows());
+		var dispatch = LmdbNativeCostVector.Feature.INTERPRETED_ROW;
+		assertThat(priced.vector().expected(dispatch)).as("each candidate still evaluates the branch filter")
+				.isGreaterThan(bare.vector().expected(dispatch));
+		assertThat(priced.vector().high(dispatch)).as("opaque callback work has no finite bound").isInfinite();
+	}
+
+	@Test
 	void tailBranchCloseReleasesMemoReservationsExactlyOnce() throws Exception {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("root", 0, "tail", 1), null);
 		layout.freeze(List.of("root", "tail"));

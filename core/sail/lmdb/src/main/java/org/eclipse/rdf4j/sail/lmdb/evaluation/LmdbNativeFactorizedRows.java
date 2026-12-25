@@ -774,14 +774,14 @@ final class LmdbNativeFactorizedRows {
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				derived.firstEdgeUnfiltered());
+				derived.firstEdgeUnfiltered(), branches);
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows, derived.firstEdgeUnfiltered());
+				emitCap, outputRows, derived.firstEdgeUnfiltered(), branches);
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
