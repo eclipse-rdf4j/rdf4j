@@ -13,10 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
-import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
@@ -43,12 +41,13 @@ import org.lwjgl.util.lmdb.MDBVal;
 /**
  * Exact row counts over a key range of a chunked statement index, with one cursor step per chunk.
  * <p>
- * Every LMDB entry of a chunked index is a chunk: its key is the first tuple (the anchor) and its value holds the
- * following tuples and a footer with their count. Rows are sorted, so all rows of a chunk lie between its anchor and
- * the next anchor. A chunk whose anchor is at or above the lower bound and whose successor anchor is at or below the
- * upper bound therefore lies entirely in the range, and if both anchors share the group prefix, entirely in one group.
- * Such chunks are counted from their footer alone; only chunks that cross a range bound or a group boundary are
- * decoded. The chunk anchored before the lower bound is always examined, because it can hold rows inside the range.
+ * Every LMDB entry of a chunked index is a chunk: its key is the last tuple and its value holds the preceding tuples
+ * and a header with their count. Rows are sorted, so the rows of a chunk are exactly the stored rows above its
+ * predecessor's key and up to its own key. A chunk whose predecessor's key is at or above the lower bound and whose own
+ * key is below the upper bound therefore lies entirely in the range, and if both keys share the group prefix, entirely
+ * in one group. Such chunks are counted from their header alone; only chunks that cross a range bound or a group
+ * boundary are decoded. The walk starts at the first chunk whose key is at or above the lower bound, which is decoded
+ * because its predecessor is not read, and stops once a chunk's predecessor key reaches the upper bound.
  * </p>
  * <p>
  * Bounds are raw key bytes: {@code lower} is inclusive and {@code upper} exclusive, either may be {@code null} for
@@ -105,6 +104,10 @@ final class ChunkedExactIndexCounter {
 		private long cursor;
 		private byte[] currentKey;
 		private byte[] currentValue;
+		/** Key of the chunk before the current one, or {@code null} if it was not read or there is none. */
+		private byte[] previousKey;
+		/** Whether the current chunk is the index's first, so that nothing precedes its rows. */
+		private boolean currentIsFirst;
 		private byte[] runPrefix;
 		private byte[] runRepresentative;
 		private long runEntries;
@@ -135,20 +138,13 @@ final class ChunkedExactIndexCounter {
 			}
 		}
 
-		/** Positions on the chunk anchored before {@code lower}, or on the first chunk. */
+		/** Positions on the first chunk whose key is at or above {@code lower}, or on the first chunk. */
 		private int position() throws IOException {
 			if (lower == null) {
+				currentIsFirst = true;
 				return get(MDB_FIRST);
 			}
-			int rc = seek(lower);
-			if (rc == MDB_SUCCESS) {
-				if (get(MDB_PREV) == MDB_SUCCESS) {
-					return MDB_SUCCESS;
-				}
-				// No predecessor: the first chunk at or above the bound is the start.
-				return seek(lower);
-			}
-			return get(MDB_LAST);
+			return seek(lower);
 		}
 
 		private int seek(byte[] target) throws IOException {
@@ -187,31 +183,33 @@ final class ChunkedExactIndexCounter {
 			if (cancelled.getAsBoolean()) {
 				throw new CancellationException("Exact LMDB index walk cancelled");
 			}
-			if (currentKey == null || upper != null && Arrays.compareUnsigned(currentKey, upper) >= 0) {
-				// Every later anchor, and every row it starts, is at or above the upper bound.
+			if (currentKey == null
+					|| upper != null && previousKey != null && Arrays.compareUnsigned(previousKey, upper) >= 0) {
+				// Every row of this and every later chunk lies above the previous key, so at or above the bound.
 				finish();
 				return;
 			}
 			chunksVisited++;
-			byte[] nextKey = null;
-			byte[] nextValue = null;
-			if (get(MDB_NEXT) == MDB_SUCCESS) {
-				nextKey = copy(key.mv_data());
-				nextValue = copy(value.mv_data());
-			}
-			boolean anchorInRange = lower == null || Arrays.compareUnsigned(currentKey, lower) >= 0;
-			boolean endsInRange = nextKey == null ? upper == null
-					: upper == null || Arrays.compareUnsigned(nextKey, upper) <= 0;
+			boolean startsInRange = previousKey != null
+					? lower == null || Arrays.compareUnsigned(previousKey, lower) >= 0
+					: currentIsFirst;
+			boolean endsInRange = upper == null || Arrays.compareUnsigned(currentKey, upper) < 0;
 			boolean oneGroup = prefixLength == 0
-					|| nextKey != null && Arrays.equals(currentKey, 0, groupPrefixBytes(currentKey), nextKey, 0,
-							groupPrefixBytes(nextKey));
-			if (anchorInRange && endsInRange && oneGroup) {
+					|| previousKey != null && Arrays.equals(previousKey, 0, groupPrefixBytes(previousKey), currentKey,
+							0, groupPrefixBytes(currentKey));
+			if (startsInRange && endsInRange && oneGroup) {
 				accept(currentKey, Chunks.tupleCount(ByteBuffer.wrap(currentValue), 4, splitPoint));
 			} else {
 				decodeCurrent();
 			}
-			currentKey = nextKey;
-			currentValue = nextValue;
+			previousKey = currentKey;
+			currentIsFirst = false;
+			if (get(MDB_NEXT) == MDB_SUCCESS) {
+				loadCurrent();
+			} else {
+				currentKey = null;
+				currentValue = null;
+			}
 		}
 
 		/** Counts the rows of the current chunk one by one, honouring both bounds and group boundaries. */

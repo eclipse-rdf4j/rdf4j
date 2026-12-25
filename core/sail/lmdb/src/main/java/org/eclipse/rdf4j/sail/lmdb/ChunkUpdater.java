@@ -102,8 +102,6 @@ public final class ChunkUpdater {
 	private int tupleLength;
 	private int splitPoint;
 	private boolean sortedInsertion;
-	/** Bounds of the chunk located by {@link #locateStored}, valid until the next cursor operation. */
-	private boolean locatedHasUpper;
 	/** Whether the range being flushed is spread evenly over its output chunks instead of filling each one. */
 	private boolean balanced;
 	/** Tuples of the range being flushed that are not yet added to an output chunk. */
@@ -309,7 +307,7 @@ public final class ChunkUpdater {
 
 	private boolean inRange(AnchorState anchor, long[] tuple) {
 		return samePrefix(anchor.lower, tuple) && compare(anchor.lower, 0, tuple, 0) <= 0
-				&& (!anchor.hasUpper || compare(tuple, 0, anchor.upper, 0) < 0);
+				&& (!anchor.hasUpper || compare(tuple, 0, anchor.upper, 0) <= 0);
 	}
 
 	private boolean samePrefix(long[] a, long[] b) {
@@ -400,13 +398,26 @@ public final class ChunkUpdater {
 				recordLocate(false);
 				return MDB_NOTFOUND;
 			}
+			boolean hasUpper = true;
 			if (!locatedRangeContains(nextAddition)) {
-				recordLocate(false);
-				return REMOVAL_DEFERRED;
+				// Above the chunk's key the addition still joins it if it is the last chunk of the prefix.
+				if (!samePrefix(upperScratch, nextAddition) || !locatedIsLastOfPrefix(cursor, keyVal, dataVal)) {
+					recordLocate(false);
+					return REMOVAL_DEFERRED;
+				}
+				hasUpper = false;
 			}
 			recordLocate(true);
-			anchorLoads++;
-			anchor = cacheAnchor(keyVal, dataVal, true, locatedHasUpper);
+			anchor = cachedChunk(upperScratch);
+			if (anchor == null) {
+				anchorLoads++;
+				anchor = cacheAnchor(keyVal, dataVal, true, hasUpper);
+			} else if (!hasUpper) {
+				anchor.hasUpper = false;
+			}
+			if (compare(tuple, 0, anchor.lower, 0) < 0) {
+				System.arraycopy(tuple, 0, anchor.lower, 0, tupleLength);
+			}
 		}
 		int row = existingRow(anchor, tuple);
 		if (row < 0 || (anchor.removedBits & (1L << row)) != 0) {
@@ -431,45 +442,43 @@ public final class ChunkUpdater {
 	}
 
 	/**
-	 * Positions the cursor on the stored chunk whose range contains {@code tuple} and leaves its anchor in
-	 * {@link #lowerScratch} and the next anchor of the same prefix, if any, in {@link #upperScratch}.
+	 * Positions the cursor on the stored chunk that holds {@code tuple} if it is stored: the first chunk whose key, its
+	 * last tuple, is at or above the tuple. The chunk's key is left in {@link #upperScratch}.
 	 *
-	 * @return {@code false} if no chunk of the tuple's prefix starts at or before it
+	 * @return {@code false} if no chunk of the tuple's prefix has a key at or above it, so the tuple is not stored
 	 */
 	private boolean locateStored(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
 		writeKey(keyVal, tuple);
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		if (rc == MDB_SUCCESS) {
-			readKey(keyVal.mv_data(), upperScratch);
-			if (compare(upperScratch, 0, tuple, 0) == 0) {
-				// the tuple is a chunk's anchor: that chunk holds it, and its successor gives the upper bound
-				System.arraycopy(upperScratch, 0, lowerScratch, 0, tupleLength);
-				locatedHasUpper = false;
-				if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT)) == MDB_SUCCESS) {
-					readKey(keyVal.mv_data(), upperScratch);
-					locatedHasUpper = samePrefix(upperScratch, tuple);
-				}
-				writeKey(keyVal, tuple);
-				E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-				return true;
-			}
-			locatedHasUpper = samePrefix(upperScratch, tuple);
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
-		} else {
-			locatedHasUpper = false;
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
-		}
-		if (rc != MDB_SUCCESS) {
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
 			return false;
 		}
-		readKey(keyVal.mv_data(), lowerScratch);
-		return samePrefix(lowerScratch, tuple);
+		readKey(keyVal.mv_data(), upperScratch);
+		return samePrefix(upperScratch, tuple);
 	}
 
-	/** Whether {@code tuple} lies in the chunk range found by the last {@link #locateStored} call. */
+	/**
+	 * Whether {@code tuple} certainly lies in the chunk found by the last {@link #locateStored} call: it follows the
+	 * located tuple, which the chunk holds, and does not exceed the chunk's key.
+	 */
 	private boolean locatedRangeContains(long[] tuple) {
-		return samePrefix(lowerScratch, tuple) && compare(lowerScratch, 0, tuple, 0) <= 0
-				&& (!locatedHasUpper || compare(tuple, 0, upperScratch, 0) < 0);
+		return samePrefix(upperScratch, tuple) && compare(tuple, 0, upperScratch, 0) <= 0;
+	}
+
+	/**
+	 * Whether the chunk found by the last {@link #locateStored} call is the last chunk of its prefix, so that its range
+	 * has no upper bound. Leaves the cursor on that chunk.
+	 */
+	private boolean locatedIsLastOfPrefix(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {
+		boolean last = true;
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_NEXT)) == MDB_SUCCESS) {
+			readKey(keyVal.mv_data(), tupleScratch);
+			last = !samePrefix(tupleScratch, upperScratch);
+		}
+		writeKey(keyVal, upperScratch);
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET)) != MDB_SUCCESS) {
+			throw new IOException("Located chunk is missing: " + Arrays.toString(upperScratch));
+		}
+		return last;
 	}
 
 	/** Encodes {@code tuple} as a chunk key into {@link #keyScratch} and points {@code keyVal} at it. */
@@ -481,8 +490,19 @@ public final class ChunkUpdater {
 		keyVal.mv_data(keyScratch.flip());
 	}
 
+	/**
+	 * Finds the range that receives {@code tuple}, which no cached range covers, and caches it.
+	 * <p>
+	 * A chunk's key is its last tuple, so the tuple belongs to the first chunk of its prefix whose key is at or above
+	 * it; above every key of its prefix it is appended to the prefix's last chunk; a prefix without chunks forms one
+	 * gap range. A chunk's range is cached as the stored tuples plus the tuples routed to it so far, and up to its key
+	 * (or without upper bound for the prefix's last chunk); when a later tuple is routed to a chunk that is already
+	 * cached, its range is widened instead.
+	 * </p>
+	 *
+	 * @return the range, or {@code null} if the tuple is a chunk key and therefore stored
+	 */
 	private AnchorState loadAnchor(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
-		anchorLoads++;
 		writeKey(keyVal, tuple);
 		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
 		boolean hasUpper = false;
@@ -491,27 +511,64 @@ public final class ChunkUpdater {
 			if (compare(upperScratch, 0, tuple, 0) == 0) {
 				return null;
 			}
-			hasUpper = samePrefix(upperScratch, tuple);
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
+			if (samePrefix(upperScratch, tuple)) {
+				hasUpper = true;
+			} else {
+				// The ceiling belongs to a later prefix: the tuple is appended to this prefix's last chunk, if any.
+				rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
+			}
 		} else {
 			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
 		}
-		boolean hasExisting = false;
-		if (rc == MDB_SUCCESS) {
-			readKey(keyVal.mv_data(), lowerScratch);
-			hasExisting = samePrefix(lowerScratch, tuple);
+		if (!hasUpper) {
+			if (rc == MDB_SUCCESS) {
+				readKey(keyVal.mv_data(), upperScratch);
+			}
+			if (rc != MDB_SUCCESS || !samePrefix(upperScratch, tuple)) {
+				// No chunk of this prefix: the gap covers the whole prefix, not just this insertion.
+				anchorLoads++;
+				Arrays.fill(lowerScratch, 0L);
+				System.arraycopy(tuple, 0, lowerScratch, 0, splitPoint);
+				return cacheAnchor(keyVal, dataVal, false, false);
+			}
 		}
-		if (!hasExisting) {
-			// The gap before a prefix's first stored anchor covers every smaller suffix, not just this insertion.
-			Arrays.fill(lowerScratch, 0L);
-			System.arraycopy(tuple, 0, lowerScratch, 0, splitPoint);
+		AnchorState cached = cachedChunk(upperScratch);
+		if (cached != null) {
+			// The chunk is cached with a narrower range: widen it to the tuple. Ranges stay sorted and disjoint,
+			// because the chunk's true range lies between the keys of its neighbours.
+			if (compare(tuple, 0, cached.lower, 0) < 0) {
+				System.arraycopy(tuple, 0, cached.lower, 0, tupleLength);
+			}
+			if (!hasUpper) {
+				cached.hasUpper = false;
+			}
+			return cached;
 		}
-		return cacheAnchor(keyVal, dataVal, hasExisting, hasUpper);
+		anchorLoads++;
+		AnchorState anchor = cacheAnchor(keyVal, dataVal, true, hasUpper);
+		if (compare(tuple, 0, anchor.lower, 0) < 0) {
+			System.arraycopy(tuple, 0, anchor.lower, 0, tupleLength);
+		}
+		return anchor;
+	}
+
+	/** The cached range of the stored chunk whose key is {@code key}, or {@code null}. */
+	private AnchorState cachedChunk(long[] key) {
+		int index = upperBound(key);
+		if (index == 0) {
+			return null;
+		}
+		AnchorState candidate = anchors[index - 1];
+		return candidate.existingCount > 0
+				&& compare(candidate.existingTuples, (candidate.existingCount - 1) * TUPLE_STRIDE, key, 0) == 0
+						? candidate
+						: null;
 	}
 
 	/**
-	 * Caches the range with bounds {@link #lowerScratch} and, if {@code hasUpper}, {@link #upperScratch}, decoding the
-	 * chunk at the cursor's position (in {@code keyVal}/{@code dataVal}) if {@code hasExisting}.
+	 * Caches a range. With {@code hasExisting}, the chunk at the cursor's position (in {@code keyVal}/{@code dataVal})
+	 * is decoded, the range starts at its first tuple and ends at its key, {@link #upperScratch}, if {@code hasUpper};
+	 * without it the range is a gap starting at {@link #lowerScratch}.
 	 */
 	private AnchorState cacheAnchor(MDBVal keyVal, MDBVal dataVal, boolean hasExisting, boolean hasUpper) {
 		if (anchorCount == anchors.length) {
@@ -526,7 +583,6 @@ public final class ChunkUpdater {
 		anchor.existingCount = 0;
 		anchor.removedBits = 0;
 		anchor.hasUpper = hasUpper;
-		System.arraycopy(lowerScratch, 0, anchor.lower, 0, tupleLength);
 		if (hasUpper) {
 			System.arraycopy(upperScratch, 0, anchor.upper, 0, tupleLength);
 		}
@@ -543,6 +599,9 @@ public final class ChunkUpdater {
 				System.arraycopy(existing, 0, target, count++ * TUPLE_STRIDE, tupleLength);
 			}
 			anchor.existingCount = count;
+			System.arraycopy(target, 0, anchor.lower, 0, tupleLength);
+		} else {
+			System.arraycopy(lowerScratch, 0, anchor.lower, 0, tupleLength);
 		}
 		// Binary search + block move instead of insertion sort: O(log n + memmove) for large anchor limits.
 		int index = upperBound(anchor.lower);
@@ -561,8 +620,9 @@ public final class ChunkUpdater {
 	}
 
 	/**
-	 * Merges all cached ranges into LMDB in anchor order and clears pending state. Existing anchors are overwritten in
-	 * place; additional output chunks are inserted without changing neighboring ranges.
+	 * Merges all cached ranges into LMDB in range order and clears pending state. A stored chunk whose key, its last
+	 * row, is still the last row of its rewritten range is overwritten in place; otherwise it is deleted. Output chunks
+	 * are inserted under their last rows without changing neighboring ranges.
 	 * <p>
 	 * A range whose tuples are only appended after its existing ones is packed into full chunks, and a full existing
 	 * chunk is then left untouched. Any other range that needs several chunks is spread evenly over the fewest chunks
@@ -594,20 +654,21 @@ public final class ChunkUpdater {
 			long[] existing = anchor.existingTuples;
 			int existingCount = anchor.existingCount;
 			int existingIndex = 0;
-			if ((removed & 1L) != 0) {
-				// The chunk's key is its first row: drop that record; the survivors are written under a new key.
-				deleteChunk(cursor, keyVal, dataVal, existing);
-			}
 			int survivors = existingCount - Long.bitCount(removed);
-			if (survivors + size == 0) {
-				continue;
-			}
 			boolean appendOnly = size > 0 && (existingCount == 0
 					|| compare(existing, (existingCount - 1) * TUPLE_STRIDE, tuples, indexes.get(0)) < 0);
 			if (appendOnly && existingCount == Chunks.MAX_CHUNK_SIZE && removed == 0) {
 				// The full existing chunk stays as it is; the appended tuples start new chunks after it.
 				existingIndex = existingCount;
 				survivors = 0;
+			} else if (existingCount > 0 && (survivors + size == 0
+					|| !lastOfRangeIsKey(existing, existingCount, removed, tuples, indexes))) {
+				// The chunk's key is its last row: unless the rewritten range still ends with it, the record is
+				// dropped and the output chunks are written under their own last rows.
+				deleteChunk(cursor, keyVal, dataVal, existing, existingCount);
+			}
+			if (survivors + size == 0) {
+				continue;
 			}
 			balanced = !appendOnly;
 			rangeRemaining = survivors + size;
@@ -645,9 +706,27 @@ public final class ChunkUpdater {
 		}
 	}
 
-	/** Deletes the chunk whose key is the first tuple of {@code existing}. */
-	private void deleteChunk(long cursor, MDBVal keyVal, MDBVal dataVal, long[] existing) throws IOException {
-		System.arraycopy(existing, 0, tupleScratch, 0, tupleLength);
+	/**
+	 * Whether the last tuple a range writes is the key of its stored chunk, the chunk's last row: then the last output
+	 * chunk overwrites the stored record. That row may be removed and added again in the same pass.
+	 */
+	private boolean lastOfRangeIsKey(long[] existing, int existingCount, long removed, long[] tuples,
+			IntArrayList indexes) {
+		int keyOffset = (existingCount - 1) * TUPLE_STRIDE;
+		if (!indexes.isEmpty()) {
+			int cmp = compare(tuples, indexes.getLast(), existing, keyOffset);
+			if (cmp != 0) {
+				return cmp < 0 && (removed & (1L << (existingCount - 1))) == 0;
+			}
+			return true;
+		}
+		return (removed & (1L << (existingCount - 1))) == 0;
+	}
+
+	/** Deletes the chunk whose key is the last tuple of {@code existing}. */
+	private void deleteChunk(long cursor, MDBVal keyVal, MDBVal dataVal, long[] existing, int existingCount)
+			throws IOException {
+		System.arraycopy(existing, (existingCount - 1) * TUPLE_STRIDE, tupleScratch, 0, tupleLength);
 		writeKey(keyVal, tupleScratch);
 		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET)) == MDB_NOTFOUND) {
 			throw new IOException("Chunk to delete is missing: " + Arrays.toString(tupleScratch));

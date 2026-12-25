@@ -536,16 +536,16 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 
 	/**
 	 * Converts an estimate of physical entries into logical rows for databases whose entries each hold between one and
-	 * {@code maxRowsPerEntry} rows (chunked statement indexes, whose key is the first row of the chunk).
+	 * {@code maxRowsPerEntry} rows (chunked statement indexes, whose key is the last row of the chunk).
 	 * <p>
 	 * The point estimate scales by the mean {@code rowsPerEntry}; relative quality figures are scale invariant and
 	 * kept. Each counted entry contributes at least its key row, so the lower bound is kept. The upper bound allows
-	 * full entries plus one entry that starts before the key range, whose rows may continue into it.
+	 * full entries. Rows of the entry whose key lies beyond the key range are not covered, see {@link #addRows}.
 	 * </p>
 	 */
 	public static Estimate scaleToRows(Estimate entries, double rowsPerEntry, int maxRowsPerEntry) {
-		long upper = entries.hardUpperBound() >= Long.MAX_VALUE / maxRowsPerEntry - 1 ? Long.MAX_VALUE
-				: (entries.hardUpperBound() + 1) * maxRowsPerEntry;
+		long upper = entries.hardUpperBound() >= Long.MAX_VALUE / maxRowsPerEntry ? Long.MAX_VALUE
+				: entries.hardUpperBound() * maxRowsPerEntry;
 		long lower = Math.min(entries.hardLowerBound(), upper);
 		long rows = Math.max(lower, Math.min(upper, Math.round(entries.entries() * rowsPerEntry)));
 		return new Estimate(rows, false, false, lower, upper, entries.effectiveSampleSize(),
@@ -555,6 +555,30 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 				entries.additionalEvidenceUsed(), entries.secondaryEvidenceRecommended(),
 				entries.physicalProbeBudgetUsed(), entries.residualPilotProbeBudgetUsed(),
 				entries.residualFinalProbeBudgetUsed(), entries.conditionalProbeBudgetUsed(), false);
+	}
+
+	/**
+	 * Adds rows that were counted exactly outside the walked key range to a row estimate. The walker finds an entry by
+	 * its key, so it misses the rows of the entry that reaches into the range from beyond its upper end.
+	 */
+	@InternalUseOnly
+	public static Estimate addRows(Estimate rows, long additionalRows) {
+		if (additionalRows == 0L) {
+			return rows;
+		}
+		return new Estimate(saturatedAdd(rows.entries(), additionalRows), rows.exact(), rows.exhaustive(),
+				saturatedAdd(rows.hardLowerBound(), additionalRows),
+				saturatedAdd(rows.hardUpperBound(), additionalRows), rows.effectiveSampleSize(),
+				rows.effectiveSampleFraction(), rows.sampledMassFraction(), rows.relativeStandardError(),
+				rows.disagreement(), rows.physicalPilotDisagreement(), rows.pilotFinalDisagreement(),
+				rows.directRatioDisagreement(), rows.lowEffectiveSample(), rows.disagreementDetected(),
+				rows.additionalEvidenceUsed(), rows.secondaryEvidenceRecommended(), rows.physicalProbeBudgetUsed(),
+				rows.residualPilotProbeBudgetUsed(), rows.residualFinalProbeBudgetUsed(),
+				rows.conditionalProbeBudgetUsed(), rows.rowsCorrected());
+	}
+
+	private static long saturatedAdd(long first, long second) {
+		return first >= Long.MAX_VALUE - second ? Long.MAX_VALUE : first + second;
 	}
 
 	/** Adds reliability evidence for disjoint explicit and inferred databases. */

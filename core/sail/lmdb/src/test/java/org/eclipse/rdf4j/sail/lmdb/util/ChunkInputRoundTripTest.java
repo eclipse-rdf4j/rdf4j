@@ -23,12 +23,13 @@ import java.util.Arrays;
 import java.util.SplittableRandom;
 
 import org.eclipse.rdf4j.sail.lmdb.Chunks;
+import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.junit.jupiter.api.Test;
 
 /**
- * Randomized round-trip characterization of {@link ChunkInput} against {@link ChunkOutput}. Covers all value column
- * encodings (constant, packed, varint), signed deltas, every varint length, chunks spanning several decode blocks, heap
- * and direct buffers in both byte orders, and exactly sized buffers so that end-of-buffer read paths are hit.
+ * Randomized round-trip characterization of {@link ChunkInput} against {@link ChunkOutput}. Covers constant columns and
+ * every bit width, minimums above and below the key tuple's value, chunks larger than the store's maximum, heap and
+ * direct buffers in both byte orders, and exactly sized buffers so that end-of-buffer read paths are hit.
  */
 class ChunkInputRoundTripTest {
 
@@ -59,6 +60,216 @@ class ChunkInputRoundTripTest {
 			}
 		}
 		assertTrue(checked > 0);
+	}
+
+	@Test
+	void keyIsTheLastTuple() {
+		SplittableRandom random = new SplittableRandom(2312);
+		for (int round = 0; round < 200; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 1 + random.nextInt(Chunks.MAX_CHUNK_SIZE), splitPoint);
+				ByteBuffer key = encode(tuples, splitPoint, ByteOrder.BIG_ENDIAN, false)[0];
+				long[] decoded = new long[ELEMENTS];
+				for (int i = 0; i < ELEMENTS; i++) {
+					decoded[i] = Varint.readUnsigned(key);
+				}
+				assertArrayEquals(tuples[tuples.length - 1], decoded, "the chunk key must be its greatest tuple");
+				assertEquals(0, key.remaining());
+			}
+		}
+	}
+
+	@Test
+	void seeksToCeilingOfAnyTarget() {
+		SplittableRandom random = new SplittableRandom(2313);
+		for (int round = 0; round < 400; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 1 + random.nextInt(MAX_UNCACHED_TUPLES), splitPoint);
+				ByteOrder order = ORDERS[random.nextInt(ORDERS.length)];
+				ByteBuffer[] encoded = encode(tuples, splitPoint, order, random.nextBoolean());
+				for (int probe = 0; probe < 8; probe++) {
+					long[] target = randomTarget(random, tuples);
+					int expected = 0;
+					while (expected < tuples.length && Chunks.compareTuples(tuples[expected], target, ELEMENTS) < 0) {
+						expected++;
+					}
+					boolean withConsumer = random.nextBoolean();
+					ChunkInput input = new ChunkInput(encoded[0].duplicate().order(order),
+							encoded[1].duplicate().order(order), ELEMENTS, splitPoint);
+					int skipStart = 0;
+					if (random.nextInt(4) == 0 && tuples.length > 1) {
+						// consume a prefix first, as a scan does before it seeks
+						skipStart = random.nextInt(Math.min(expected + 1, tuples.length));
+						for (int i = 0; i < skipStart; i++) {
+							assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+						}
+					}
+					long[][] skipped = new long[tuples.length][];
+					int[] skippedCount = { 0 };
+					int cmp = withConsumer
+							? input.seek(target, t -> skipped[skippedCount[0]++] = Arrays.copyOf(t, ELEMENTS))
+							: input.seek(target);
+					if (expected == tuples.length) {
+						assertEquals(-1, cmp, "a target above the key tuple lies beyond the chunk");
+					} else {
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[expected], target, ELEMENTS)),
+								Integer.signum(cmp));
+						assertArrayEquals(tuples[expected], Arrays.copyOf(input.current(), ELEMENTS));
+					}
+					if (withConsumer) {
+						assertEquals(Math.max(0, expected - skipStart), skippedCount[0]);
+						for (int i = 0; i < skippedCount[0]; i++) {
+							assertArrayEquals(tuples[skipStart + i], skipped[i]);
+						}
+					}
+					for (int i = expected; i < tuples.length; i++) {
+						assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+					}
+					assertNull(input.next());
+					input.rewind();
+					verifyIteration(input, tuples);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Interleaves seeks, single steps and rewinds on one decoder over chunks whose columns repeat few distinct values,
+	 * so that seeks have to compare every suffix column to find their tuple, and checks each step against a model of
+	 * the decoder's position.
+	 */
+	@Test
+	void interleavesSeeksStepsAndRewindsOnClusteredChunks() {
+		SplittableRandom random = new SplittableRandom(2314);
+		for (int round = 0; round < 600; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generateClustered(random, 1 + random.nextInt(MAX_UNCACHED_TUPLES), splitPoint);
+				ByteOrder order = ORDERS[random.nextInt(ORDERS.length)];
+				ByteBuffer[] encoded = encode(tuples, splitPoint, order, random.nextBoolean());
+				ChunkInput input = new ChunkInput(encoded[0].duplicate().order(order),
+						encoded[1].duplicate().order(order), ELEMENTS, splitPoint);
+				int position = 0; // index of the tuple the next call to next() returns
+				for (int op = 0; op < 16; op++) {
+					int kind = random.nextInt(8);
+					if (kind < 3) {
+						long[] next = input.next();
+						if (position == tuples.length) {
+							assertNull(next);
+						} else {
+							assertArrayEquals(tuples[position++], Arrays.copyOf(next, ELEMENTS));
+						}
+					} else if (kind < 7) {
+						long[] target = clusteredTarget(random, tuples);
+						int expected = position;
+						while (expected < tuples.length
+								&& Chunks.compareTuples(tuples[expected], target, ELEMENTS) < 0) {
+							expected++;
+						}
+						int skippedFrom = position;
+						long[][] skipped = new long[tuples.length][];
+						int[] skippedCount = { 0 };
+						boolean withConsumer = kind == 6;
+						int cmp = withConsumer
+								? input.seek(target, t -> skipped[skippedCount[0]++] = Arrays.copyOf(t, ELEMENTS))
+								: input.seek(target);
+						if (expected == tuples.length) {
+							assertEquals(-1, cmp);
+						} else {
+							assertEquals(Integer.signum(Chunks.compareTuples(tuples[expected], target, ELEMENTS)),
+									Integer.signum(cmp));
+							assertArrayEquals(tuples[expected], Arrays.copyOf(input.current(), ELEMENTS));
+						}
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[0], target, ELEMENTS)),
+								Integer.signum(input.compareFirstTo(target)));
+						assertEquals(Integer.signum(Chunks.compareTuples(tuples[tuples.length - 1], target, ELEMENTS)),
+								Integer.signum(input.compareKeyTo(target)));
+						if (withConsumer) {
+							assertEquals(expected - skippedFrom, skippedCount[0]);
+							for (int i = 0; i < skippedCount[0]; i++) {
+								assertArrayEquals(tuples[skippedFrom + i], skipped[i]);
+							}
+						}
+						position = expected;
+					} else {
+						input.rewind();
+						position = 0;
+					}
+				}
+				for (int i = position; i < tuples.length; i++) {
+					assertArrayEquals(tuples[i], Arrays.copyOf(input.next(), ELEMENTS));
+				}
+				assertNull(input.next());
+				input.rewind();
+				verifyIteration(input, tuples);
+			}
+		}
+	}
+
+	/** Tuples whose suffix columns mostly take one of a few small values, with rare large outliers. */
+	private static long[][] generateClustered(SplittableRandom random, int size, int splitPoint) {
+		long[] prefix = new long[splitPoint];
+		for (int i = 0; i < splitPoint; i++) {
+			prefix[i] = randomValue(random);
+		}
+		long[][] tuples = new long[size][];
+		for (int t = 0; t < size; t++) {
+			long[] tuple = new long[ELEMENTS];
+			System.arraycopy(prefix, 0, tuple, 0, splitPoint);
+			for (int e = splitPoint; e < ELEMENTS; e++) {
+				tuple[e] = switch (random.nextInt(32)) {
+				case 0 -> randomValue(random);
+				case 1 -> Long.MAX_VALUE;
+				default -> random.nextInt(3);
+				};
+			}
+			tuples[t] = tuple;
+		}
+		Arrays.sort(tuples, Chunks::compareTuples);
+		int distinct = 1;
+		for (int t = 1; t < size; t++) {
+			if (Chunks.compareTuples(tuples[t], tuples[distinct - 1]) != 0) {
+				tuples[distinct++] = tuples[t];
+			}
+		}
+		return Arrays.copyOf(tuples, distinct);
+	}
+
+	/** A stored tuple, or one with some trailing elements replaced by zeros, small values or the greatest value. */
+	private static long[] clusteredTarget(SplittableRandom random, long[][] tuples) {
+		long[] target = tuples[random.nextInt(tuples.length)].clone();
+		int from = random.nextInt(ELEMENTS + 1);
+		boolean zeros = random.nextBoolean();
+		for (int e = from; e < ELEMENTS; e++) {
+			target[e] = zeros ? 0 : random.nextInt(8) == 0 ? Long.MAX_VALUE : random.nextInt(4);
+		}
+		return target;
+	}
+
+	/** A stored tuple, a neighbour of one that differs in its last element, or a tuple below or above all of them. */
+	private static long[] randomTarget(SplittableRandom random, long[][] tuples) {
+		long[] base = tuples[random.nextInt(tuples.length)].clone();
+		switch (random.nextInt(5)) {
+		case 0:
+			return base;
+		case 1:
+			if (base[ELEMENTS - 1] < Long.MAX_VALUE) {
+				base[ELEMENTS - 1]++;
+			}
+			return base;
+		case 2:
+			if (base[ELEMENTS - 1] > 0) {
+				base[ELEMENTS - 1]--;
+			}
+			return base;
+		case 3:
+			return new long[ELEMENTS];
+		default:
+			long[] above = tuples[tuples.length - 1].clone();
+			if (above[ELEMENTS - 1] < Long.MAX_VALUE) {
+				above[ELEMENTS - 1]++;
+			}
+			return above;
+		}
 	}
 
 	@Test
@@ -171,7 +382,7 @@ class ChunkInputRoundTripTest {
 		for (int i = 0; i < splitPoint; i++) {
 			prefix[i] = randomValue(random);
 		}
-		// Per column magnitude: small values favour packed or constant columns, mixed magnitudes favour varint.
+		// Per column magnitude, so that chunks mix narrow and wide columns.
 		int[] maxBits = new int[ELEMENTS];
 		boolean[] constant = new boolean[ELEMENTS];
 		for (int e = splitPoint; e < ELEMENTS; e++) {
@@ -208,9 +419,9 @@ class ChunkInputRoundTripTest {
 		return Arrays.copyOf(tuples, distinct);
 	}
 
-	/** Returns a value whose varint length is uniformly distributed over all possible lengths. */
+	/** Returns a value whose bit length is uniformly distributed over 0 to 63, the range of non-negative longs. */
 	private static long randomValue(SplittableRandom random) {
-		int bits = random.nextInt(63);
+		int bits = random.nextInt(Long.SIZE);
 		return bits == 0 ? 0 : (1L << (bits - 1)) | random.nextLong(1L << (bits - 1));
 	}
 

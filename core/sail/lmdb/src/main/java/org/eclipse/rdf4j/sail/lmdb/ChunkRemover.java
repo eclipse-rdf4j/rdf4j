@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
@@ -38,8 +37,9 @@ import org.lwjgl.util.lmdb.MDBVal;
  * touched chunk is loaded once and written once, or deleted when nothing survives in it, however many of its tuples are
  * removed.
  * <p>
- * The chunk being edited is held decoded together with the half-open key range {@code [anchor, upper)} that it covers
- * in the index: every tuple of that range is either in it or absent from the index. A chunk left with fewer than
+ * The key of a chunk is its last tuple, so a chunk covers the tuples above its predecessor's key and up to its own. The
+ * chunk being edited is held decoded together with the range it covers, which ends at {@code rangeUpper}, the key of
+ * its last chunk: every tuple of that range is either in it or absent from the index. A chunk left with fewer than
  * {@link Chunks#MIN_CHUNK_SIZE} tuples absorbs its successor when both share the prefix before the split point and fit
  * into one chunk, and the union is then edited further; failing that it is merged into its predecessor, as
  * {@link Chunks#deleteFromChunk} does for single tuples.
@@ -60,9 +60,12 @@ final class ChunkRemover implements AutoCloseable {
 
 	private boolean loaded;
 	/** Key of the edited chunk as stored in LMDB; absorbed successors no longer have keys of their own. */
-	private final long[] anchor = new long[4];
-	private final long[] upper = new long[4];
-	private boolean hasUpper;
+	private final long[] storedKey = new long[4];
+	/** Greatest tuple of the edited range: the key of the last chunk it took in. */
+	private final long[] rangeUpper = new long[4];
+	/** Key of the chunk after the edited range, if {@link #hasSuccessor}. */
+	private final long[] successor = new long[4];
+	private boolean hasSuccessor;
 	/** Decoded tuples of the edited range, {@code tupleLength} longs each, in index order. */
 	private final long[] rows = new long[ROW_CAPACITY * 4];
 	private final boolean[] removed = new boolean[ROW_CAPACITY];
@@ -93,7 +96,7 @@ final class ChunkRemover implements AutoCloseable {
 	 * @return {@code MDB_SUCCESS} if the tuple was stored and is now removed, otherwise {@code MDB_NOTFOUND}
 	 */
 	int remove(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
-		while (loaded && hasUpper && Chunks.compareTuples(tuple, upper, tupleLength) >= 0) {
+		while (loaded && Chunks.compareTuples(tuple, rangeUpper, tupleLength) > 0) {
 			// The tuple lies past the edited range. An under-full range takes in its successor and keeps going.
 			if (!absorbSuccessor(cursor, keyVal, dataVal)) {
 				finish(cursor, keyVal, dataVal);
@@ -124,7 +127,7 @@ final class ChunkRemover implements AutoCloseable {
 		int survivors = rowCount - removedCount;
 		if (survivors == 0) {
 			loaded = false;
-			positionAt(cursor, keyVal, dataVal, anchor);
+			positionAt(cursor, keyVal, dataVal, storedKey);
 			E(mdb_cursor_del(cursor, 0));
 			return;
 		}
@@ -137,21 +140,12 @@ final class ChunkRemover implements AutoCloseable {
 		}
 		ChunkOutput chunk = Chunks.getChunk(tupleLength, splitPoint);
 		try {
-			int first = -1;
 			for (int i = 0; i < rowCount; i++) {
 				if (!removed[i]) {
-					if (first < 0) {
-						first = i;
-					}
 					chunk.addTuple(row(i));
 				}
 			}
-			positionAt(cursor, keyVal, dataVal, anchor);
-			boolean keepsAnchor = compareRow(first, anchor) == 0;
-			if (!keepsAnchor) {
-				E(mdb_cursor_del(cursor, 0));
-			}
-			put(cursor, keyVal, dataVal, chunk, keepsAnchor ? MDB_CURRENT : 0);
+			writeOverStoredKey(cursor, keyVal, dataVal, chunk);
 		} finally {
 			Chunks.chunkPool.offer(chunk);
 		}
@@ -167,29 +161,49 @@ final class ChunkRemover implements AutoCloseable {
 		}
 	}
 
-	/** Loads the chunk whose range holds {@code tuple}; false if no stored chunk can hold it. */
+	/**
+	 * Writes {@code chunk}, the rewritten range, over the stored chunk under the cursor's control: in place while its
+	 * last tuple is still the stored key, otherwise under its new last tuple after deleting the stored record.
+	 */
+	private void writeOverStoredKey(long cursor, MDBVal keyVal, MDBVal dataVal, ChunkOutput chunk) throws IOException {
+		boolean keepsKey = compareRow(lastSurvivor(), storedKey) == 0;
+		positionAt(cursor, keyVal, dataVal, storedKey);
+		if (!keepsKey) {
+			E(mdb_cursor_del(cursor, 0));
+		}
+		put(cursor, keyVal, dataVal, chunk, keepsKey ? MDB_CURRENT : 0);
+	}
+
+	private int lastSurvivor() {
+		for (int i = rowCount - 1; i >= 0; i--) {
+			if (!removed[i]) {
+				return i;
+			}
+		}
+		throw new IllegalStateException("No surviving tuple in the edited range");
+	}
+
+	/**
+	 * Loads the chunk whose range holds {@code tuple}: the first chunk whose key, its last tuple, is at or above it.
+	 * False if no stored chunk of the tuple's prefix can hold it.
+	 */
 	private boolean load(long cursor, MDBVal keyVal, MDBVal dataVal, long[] tuple) throws IOException {
 		encode(tuple);
 		keyVal.mv_data(keyScratch);
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		if (rc == MDB_SUCCESS && !keyVal.mv_data().equals(keyScratch)) {
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
-		} else if (rc != MDB_SUCCESS) {
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
-		}
-		if (rc != MDB_SUCCESS) {
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
 			return false;
 		}
 		readKey(keyVal.mv_data(), scratch);
 		if (!samePrefix(scratch, tuple)) {
 			return false;
 		}
-		System.arraycopy(scratch, 0, anchor, 0, tupleLength);
+		System.arraycopy(scratch, 0, storedKey, 0, tupleLength);
+		System.arraycopy(scratch, 0, rangeUpper, 0, tupleLength);
 		rowCount = 0;
 		removedCount = 0;
 		dirty = false;
 		decodeInto(keyVal.mv_data(), dataVal.mv_data());
-		readUpper(cursor, keyVal, dataVal, MDB_NEXT);
+		readSuccessor(cursor, keyVal, dataVal, MDB_NEXT);
 		loaded = true;
 		return true;
 	}
@@ -200,29 +214,30 @@ final class ChunkRemover implements AutoCloseable {
 	 */
 	private boolean absorbSuccessor(long cursor, MDBVal keyVal, MDBVal dataVal) throws IOException {
 		int survivors = rowCount - removedCount;
-		if (!hasUpper || !dirty || survivors == 0 || survivors >= Chunks.MIN_CHUNK_SIZE) {
+		if (!hasSuccessor || !dirty || survivors == 0 || survivors >= Chunks.MIN_CHUNK_SIZE) {
 			return false;
 		}
-		positionAt(cursor, keyVal, dataVal, upper);
-		if (!Chunks.fitsWith(survivors, keyVal.mv_data(), dataVal.mv_data(), anchor, tupleLength, splitPoint)) {
+		positionAt(cursor, keyVal, dataVal, successor);
+		if (!Chunks.fitsWith(survivors, keyVal.mv_data(), dataVal.mv_data(), storedKey, tupleLength, splitPoint)) {
 			return false;
 		}
 		compact();
 		decodeInto(keyVal.mv_data(), dataVal.mv_data());
 		E(mdb_cursor_del(cursor, 0));
+		System.arraycopy(successor, 0, rangeUpper, 0, tupleLength);
 		// The deleted key still orders the index: its ceiling is the next chunk.
-		encode(upper);
+		encode(successor);
 		keyVal.mv_data(keyScratch);
-		readUpper(cursor, keyVal, dataVal, MDB_SET_RANGE);
+		readSuccessor(cursor, keyVal, dataVal, MDB_SET_RANGE);
 		return true;
 	}
 
 	/** Moves the survivors into the predecessor chunk when it has the same prefix and room for them. */
 	private boolean mergeIntoPredecessor(long cursor, MDBVal keyVal, MDBVal dataVal, int survivors)
 			throws IOException {
-		positionAt(cursor, keyVal, dataVal, anchor);
+		positionAt(cursor, keyVal, dataVal, storedKey);
 		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV)) != MDB_SUCCESS
-				|| !Chunks.fitsWith(survivors, keyVal.mv_data(), dataVal.mv_data(), anchor, tupleLength,
+				|| !Chunks.fitsWith(survivors, keyVal.mv_data(), dataVal.mv_data(), storedKey, tupleLength,
 						splitPoint)) {
 			return false;
 		}
@@ -238,20 +253,19 @@ final class ChunkRemover implements AutoCloseable {
 					chunk.addTuple(row(i));
 				}
 			}
-			positionAt(cursor, keyVal, dataVal, anchor);
+			// The merged chunk ends with the survivors, so the predecessor's key goes away.
 			E(mdb_cursor_del(cursor, 0));
-			// Same key as the predecessor: replaces its value.
-			put(cursor, keyVal, dataVal, chunk, 0);
+			writeOverStoredKey(cursor, keyVal, dataVal, chunk);
 		} finally {
 			Chunks.chunkPool.offer(chunk);
 		}
 		return true;
 	}
 
-	private void readUpper(long cursor, MDBVal keyVal, MDBVal dataVal, int op) throws IOException {
-		hasUpper = E(mdb_cursor_get(cursor, keyVal, dataVal, op)) == MDB_SUCCESS;
-		if (hasUpper) {
-			readKey(keyVal.mv_data(), upper);
+	private void readSuccessor(long cursor, MDBVal keyVal, MDBVal dataVal, int op) throws IOException {
+		hasSuccessor = E(mdb_cursor_get(cursor, keyVal, dataVal, op)) == MDB_SUCCESS;
+		if (hasSuccessor) {
+			readKey(keyVal.mv_data(), successor);
 		}
 	}
 

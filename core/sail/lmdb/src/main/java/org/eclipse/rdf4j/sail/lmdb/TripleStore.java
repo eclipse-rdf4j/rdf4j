@@ -3418,7 +3418,7 @@ class TripleStore implements Closeable {
 		byte[] lower = exactBoundPrefix(index, subj, pred, obj, context);
 		byte[] upper = lower == null ? null : LmdbExactPrefixRunCursor.successor(lower);
 		if (isChunked(index)) {
-			// Page headers count chunks, not rows: count one footer per chunk on the pinned snapshot instead.
+			// Page headers count chunks, not rows: count one chunk header per chunk on the pinned snapshot instead.
 			long stamp = pinExactSnapshot(txn);
 			try {
 				LmdbPageCardinalityEstimator.ExactCount count = ChunkedExactIndexCounter.count(txn.get(), index,
@@ -5157,9 +5157,9 @@ class TripleStore implements Closeable {
 	 * count instead of ranges of equal key space. On a predicate-leading index the first key of a predicate marks the
 	 * boundary between two predicates' runs, so the difference of two approximate key ranks is the approximate size of
 	 * the run between them, in entries; entries are chunks, so the sizes are scaled to statements by the plane's exact
-	 * statement count, except for runs of a few chunks, whose footers are counted exactly. Ranks come from a B-tree
-	 * descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which costs
-	 * one page read per tree level per predicate rather than one per statement.
+	 * statement count, except for runs of a few chunks, whose chunk headers are counted exactly. Ranks come from a
+	 * B-tree descent over the pinned snapshot's pages ({@link LmdbPageCardinalityEstimator#estimateEntryRanks}), which
+	 * costs one page read per tree level per predicate rather than one per statement.
 	 * <p>
 	 * {@code txnRef} supplies the transaction id and the short-run counts, so the estimate describes exactly the
 	 * snapshot the caller is scanning. {@code null} is returned — meaning "carry on without weights" — when the page
@@ -5207,7 +5207,7 @@ class TripleStore implements Closeable {
 			long[] ranks = estimator.estimateEntryRanks(txnId, dbName, predicateStartKeys);
 			// Ranks count LMDB entries, which are chunks of up to Chunks.MAX_CHUNK_SIZE statements. A short run's
 			// partly filled chunks are far from the plane's average fill: a predicate with six statements in one chunk
-			// must not be weighted like a full chunk. Count the few footers of short runs exactly, and scale the
+			// must not be weighted like a full chunk. Count the few chunk headers of short runs exactly, and scale the
 			// remaining runs by the statements per entry that the exact counts leave over.
 			boolean chunked = isChunked(predicateLeading);
 			long[] counts = new long[sortedPredicates.length];
@@ -5389,7 +5389,7 @@ class TripleStore implements Closeable {
 			long[] pattern = new long[4];
 			index.toEntry(pattern, subj, pred, obj, context);
 
-			// Small ranges are counted exactly from the decoded chunks, including the chunk that starts before the
+			// Small ranges are counted exactly from the decoded chunks, including the chunk that reaches beyond the
 			// range. The page walker below only sees physical keys, one per chunk.
 			long explicitRows = countRowsWithinChunkBudget(stack, txn, index, true, minTuple, maxTuple, pattern);
 			long inferredRows = countRowsWithinChunkBudget(stack, txn, index, false, minTuple, maxTuple, pattern);
@@ -5405,12 +5405,12 @@ class TripleStore implements Closeable {
 						: index.createKeyMatcher(subj, pred, obj, context);
 				LmdbPageCardinalityEstimator.Estimate explicit = explicitRows >= 0
 						? LmdbPageCardinalityEstimator.exactRows(explicitRows)
-						: estimateRowsFromChunkKeys(stack, txn, view, explicitDbName, true, minKey, maxKey, matcher,
-								indexShape.residualFieldCount(), index, pattern);
+						: estimateRowsFromChunkKeys(stack, txn, view, explicitDbName, true, minKey, maxKey, maxTuple,
+								matcher, indexShape.residualFieldCount(), index, pattern);
 				LmdbPageCardinalityEstimator.Estimate inferred = inferredRows >= 0
 						? LmdbPageCardinalityEstimator.exactRows(inferredRows)
-						: estimateRowsFromChunkKeys(stack, txn, view, inferredDbName, false, minKey, maxKey, matcher,
-								indexShape.residualFieldCount(), index, pattern);
+						: estimateRowsFromChunkKeys(stack, txn, view, inferredDbName, false, minKey, maxKey, maxTuple,
+								matcher, indexShape.residualFieldCount(), index, pattern);
 				return LmdbPageCardinalityEstimator.combineDatabaseEstimates(explicit, inferred);
 			}
 		});
@@ -5465,20 +5465,33 @@ class TripleStore implements Closeable {
 	 * fill differs between parts of the index (full where statements were appended, about half full where they were
 	 * inserted in random order). When that correction does not apply, the matching chunk keys are scaled by the
 	 * database's mean rows per chunk, which the logical statement count and the physical entry count give exactly.
+	 * <p>
+	 * A chunk's key is its last tuple, so the walker misses the chunk that starts in the range and ends beyond it. The
+	 * matching rows of that chunk are counted here, for either kind of estimate.
+	 * </p>
 	 */
 	private LmdbPageCardinalityEstimator.Estimate estimateRowsFromChunkKeys(MemoryStack stack, long txn,
 			LmdbPageCardinalityEstimator.ReadView view, String dbName, boolean explicit, byte[] minKey, byte[] maxKey,
-			GroupMatcher matcher, int residualFieldCount, TripleIndex index, long[] pattern) throws IOException {
+			long[] maxTuple, GroupMatcher matcher, int residualFieldCount, TripleIndex index, long[] pattern)
+			throws IOException {
+		long rowsBeyondLastKey;
+		try (MemoryStack frame = stack.push();
+				LogicalIndexCursor cursor = new LogicalIndexCursor(frame, txn, index.getDB(explicit),
+						index.getIndexSplitPosition())) {
+			rowsBeyondLastKey = cursor.countRowsOfChunkEndingAfter(maxTuple, pattern);
+		}
 		long statements = readStatementCount(stack, txn, explicit);
 		LmdbPageCardinalityEstimator.Estimate chunkKeys = view.estimateEntriesWithQuality(dbName, minKey,
 				minKey.length, maxKey, maxKey.length, matcher, residualFieldCount,
 				chunkRowMeasure(index.getIndexSplitPosition(), pattern, statements));
 		if (chunkKeys.rowsCorrected()) {
-			return chunkKeys;
+			return LmdbPageCardinalityEstimator.addRows(chunkKeys, rowsBeyondLastKey);
 		}
 		long physicalEntries = view.totalEntries(dbName);
 		double rowsPerEntry = physicalEntries > 0 ? (double) statements / physicalEntries : 0.0d;
-		return LmdbPageCardinalityEstimator.scaleToRows(chunkKeys, rowsPerEntry, Chunks.MAX_CHUNK_SIZE);
+		return LmdbPageCardinalityEstimator.addRows(
+				LmdbPageCardinalityEstimator.scaleToRows(chunkKeys, rowsPerEntry, Chunks.MAX_CHUNK_SIZE),
+				rowsBeyondLastKey);
 	}
 
 	/**
@@ -5814,23 +5827,19 @@ class TripleStore implements Closeable {
 
 		keyVal.mv_data(keyScratch);
 
-		int rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET));
-		if (rc == MDB_SUCCESS) {
+		// A chunk's key is its last tuple: only the first chunk whose key is at or above the tuple can hold it.
+		if (E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE)) != MDB_SUCCESS) {
+			return false;
+		}
+		ByteBuffer key = keyVal.mv_data();
+		if (key.equals(keyScratch)) {
 			return true;
 		}
-		rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_SET_RANGE));
-		if (rc == MDB_SUCCESS) {
-			E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_PREV));
-		} else {
-			rc = E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_LAST));
+		if (compareRegion(keyScratch, 0, key, 0, keyPrefixLength) != 0) {
+			return false;
 		}
-		if (rc == MDB_SUCCESS) {
-			if (compareRegion(keyScratch, 0, keyVal.mv_data(), 0, keyPrefixLength) == 0) {
-				chunkInput.reset(keyVal.mv_data(), dataVal.mv_data(), 4, splitPoint);
-				return chunkInput.seek(tuple) == 0;
-			}
-		}
-		return false;
+		chunkInput.reset(key, dataVal.mv_data(), 4, splitPoint);
+		return chunkInput.seek(tuple) == 0;
 	}
 
 	private boolean tripleExistsInMainIndex(long[] quad, boolean explicit) throws IOException {

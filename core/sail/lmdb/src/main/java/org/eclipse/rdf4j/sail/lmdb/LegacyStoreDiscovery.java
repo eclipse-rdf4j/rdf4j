@@ -18,11 +18,9 @@ import static org.lwjgl.system.MemoryUtil.NULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_BAD_VALSIZE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_INCOMPATIBLE;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
-import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
@@ -1986,15 +1984,9 @@ final class LegacyStoreDiscovery {
 						: stack.malloc(encoded.remaining()).put(encoded.duplicate()).flip();
 				MDBVal key = MDBVal.calloc(stack).mv_data(seek);
 				MDBVal value = MDBVal.calloc(stack);
+				// A chunk's key is its last tuple: only the first chunk whose key is at or above the target can hold
+				// it.
 				int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
-				if (rc == MDB_NOTFOUND) {
-					rc = mdb_cursor_get(cursor, key, value, MDB_LAST);
-				} else {
-					E(rc);
-					if (!key.mv_data().equals(encoded.duplicate())) {
-						rc = mdb_cursor_get(cursor, key, value, MDB_PREV);
-					}
-				}
 				if (rc == MDB_NOTFOUND) {
 					return false;
 				}

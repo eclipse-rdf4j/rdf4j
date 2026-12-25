@@ -65,12 +65,13 @@ class TripleStoreMergedUpdateTest {
 
 			// spoc: each subject's chunk gets 8 removals and 8 additions and is decoded once, by the updater.
 			// posc: the removals (objects 50..57) fill about 50 chunks that get no addition and are left to the
-			// remover; the additions (objects 60..67) go after them. Removing first and adding afterwards would
-			// load the 200 spoc chunks twice, once in each writer.
+			// remover; the additions (objects 60..67) go after them, into the chunk whose key (its last row) follows
+			// them, so the chunk ending the removed rows is the remover's too. Removing first and adding afterwards
+			// would load the 200 spoc chunks twice, once in each writer.
 			long updaterLoads = store.chunkAnchorLoads() - updaterBefore;
 			long removerLoads = store.chunkRemoverLoads() - removerBefore;
 			assertThat(updaterLoads).as("chunks decoded by the updater").isBetween((long) SUBJECTS, SUBJECTS + 10L);
-			assertThat(removerLoads).as("chunks decoded by the remover").isBetween(1L, 50L);
+			assertThat(removerLoads).as("chunks decoded by the remover").isBetween(1L, 51L);
 
 			assertThat(reported).hasSize(SUBJECTS * 8);
 			assertThat(added).hasSize(SUBJECTS * 8);
