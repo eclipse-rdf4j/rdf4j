@@ -18,4 +18,16 @@ fi
 # having to repeat/replace the image's own JAVA_OPTIONS defaults.
 export JAVA_OPTIONS="$JAVA_OPTIONS $RDF4J_OPTS"
 
+# Probe the server runtime without starting user-supplied agents. A stripped runtime uses scalar code.
+java_home=$JAVA_HOME
+case " $JAVA_OPTIONS " in
+	*" --add-modules=jdk.incubator.vector "*) ;;
+	*)
+		if (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
+			"${java_home:+$java_home/bin/}java" --describe-module jdk.incubator.vector) >/dev/null 2>&1; then
+			export JAVA_OPTIONS="$JAVA_OPTIONS --add-modules=jdk.incubator.vector"
+		fi
+		;;
+esac
+
 exec /docker-entrypoint.sh "$@"
