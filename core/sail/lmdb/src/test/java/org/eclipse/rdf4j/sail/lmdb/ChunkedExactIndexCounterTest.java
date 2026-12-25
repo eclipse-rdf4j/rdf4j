@@ -13,9 +13,11 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,6 +42,15 @@ class ChunkedExactIndexCounterTest {
 	File dir;
 
 	private static final int PREDICATES = 6;
+
+	@Test
+	void groupingUsesOnlyTheCurrentKeyView() throws IOException {
+		byte[] reusable = LmdbExactPrefixRunCursor.encodePrefix(new long[] { 1, Long.MAX_VALUE, 3, 4 });
+		assertEquals(1, ChunkedExactIndexCounter.groupPrefixBytes(reusable, 1, 1));
+		assertEquals(reusable.length, ChunkedExactIndexCounter.groupPrefixBytes(reusable, reusable.length, 4));
+		assertThrows(IOException.class, () -> ChunkedExactIndexCounter.groupPrefixBytes(reusable, 1, 2));
+		assertThrows(IOException.class, () -> ChunkedExactIndexCounter.groupPrefixBytes(reusable, 3, 2));
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
