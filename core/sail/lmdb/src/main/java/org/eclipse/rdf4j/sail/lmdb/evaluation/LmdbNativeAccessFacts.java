@@ -301,7 +301,7 @@ final class LmdbNativeAccessFacts {
 			if (residualFields == 0 && pattern.range == null) {
 				// the prefix covers every bound field: a direct lookup that visits exactly the matching rows; the
 				// seek is certain, the matches are an estimate that may turn out empty
-				if (!(retainedVisits >= 0d) && Double.isFinite(pattern.staticEstimate)) {
+				if (!(retainedVisits >= 0d) && pattern.relationLimitsLookup(slotMask(mask), source)) {
 					// without a fan-out statistic the matches are a fixed guess; they are part of the relation
 					rows = Math.min(rows, Math.max(0D, pattern.staticEstimate) * scans);
 				}
@@ -452,6 +452,16 @@ final class LmdbNativeAccessFacts {
 
 	/** Rows matching the pattern when exactly the given physical fields are bound. */
 	private double rows(int mask) {
+		double rows = pattern.estimateForBoundMask(slotMask(mask), source);
+		double entries = profile.entries();
+		if (!Double.isFinite(rows) || rows < 0D) {
+			return entries;
+		}
+		return Math.min(rows, entries);
+	}
+
+	/** The slots that are bound when exactly the given physical fields are. */
+	private long slotMask(int mask) {
 		long slotMask = 0L;
 		if ((mask & SUBJECT) != 0 && pattern.s.hasSlot()) {
 			slotMask |= 1L << pattern.s.slot;
@@ -465,12 +475,7 @@ final class LmdbNativeAccessFacts {
 		if ((mask & CONTEXT) != 0 && pattern.c.hasSlot()) {
 			slotMask |= 1L << pattern.c.slot;
 		}
-		double rows = pattern.estimateForBoundMask(slotMask, source);
-		double entries = profile.entries();
-		if (!Double.isFinite(rows) || rows < 0D) {
-			return entries;
-		}
-		return Math.min(rows, entries);
+		return slotMask;
 	}
 
 	private static double sortWork(double rows) {

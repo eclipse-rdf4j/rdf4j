@@ -156,11 +156,9 @@ final class PatternPlan implements SlotPlan {
 		// can still filter it. A fixed value that keeps an earlier binding of its name filters nothing.
 		long exact = s.isConstant() ? population.subjectDegree()
 				: o.isConstant() ? population.objectDegree() : population.predicateRows();
-		this.staticEstimate = exact >= 0 && range == null && !namedContextScope && !contexts.isFixed()
-				&& !c.isConstant() && !c.hasSlot() && !hasRepeatedSlot() && !hasFieldEqualities()
-				&& readOnlyMask() == 0L && !(s.isConstant() && o.isConstant())
-						? exact
-						: staticEstimate;
+		this.staticEstimate = exact >= 0 && keepsEveryRowOfItsKeys() && !(s.isConstant() && o.isConstant())
+				? exact
+				: staticEstimate;
 		this.accessProfile = accessProfile;
 		this.accessSource = accessSource;
 		selectedMask = this.selectedAccess == null ? -1 : this.selectedAccess.getSelectedStatementIndexLookupMask();
@@ -807,6 +805,22 @@ final class PatternPlan implements SlotPlan {
 		return source != null && (producedMask & boundMask) != 0L && Double.isFinite(staticEstimate)
 				? Math.min(rows, Math.max(0D, staticEstimate))
 				: rows;
+	}
+
+	/**
+	 * Whether the estimate of the whole relation limits the rows that one lookup in it visits. The relation holds at
+	 * least the measured mean number of rows per key, unless something else in this pattern filters them. A smaller
+	 * estimate of the relation is then wrong and limits nothing.
+	 */
+	boolean relationLimitsLookup(long boundMask, NativeLmdbQuerySource source) {
+		return Double.isFinite(staticEstimate)
+				&& (!keepsEveryRowOfItsKeys() || fanOutForBoundMask(boundMask, source).isEmpty());
+	}
+
+	/** No graph, repeated field, field read from the entry row or range filters the rows that the keys select. */
+	private boolean keepsEveryRowOfItsKeys() {
+		return range == null && !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
+				&& !hasRepeatedSlot() && !hasFieldEqualities() && readOnlyMask() == 0L;
 	}
 
 	/** Whether planning can cost this shape without falling back to pseudo-cardinalities. */

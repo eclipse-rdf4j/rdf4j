@@ -236,17 +236,21 @@ class LmdbNativeHashJoinBatchTest {
 		};
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("s", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource();
+		// The planner expects a build that fits under the row limit and saves many lookups. The build input holds twice
+		// as many rows as it expects, so the limit is reached only while the table is filled.
+		int rows = 64;
+		int expectedBuildRows = rows / 2;
+		CountingJoinSource source = new CountingJoinSource(rows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
 		PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(2), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, expectedBuildRows);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { left, right },
 				new MaskedFilter[] { new MaskedFilter(countingFilter, 1L << 2) });
-		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1");
+		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(expectedBuildRows));
 		resetCounters();
 
 		BatchCursor admitted = LmdbNativeHashJoin.tryOpen(plan, row, 2);
@@ -260,8 +264,8 @@ class LmdbNativeHashJoinBatchTest {
 			}
 		}
 
-		assertThat(emitted).isEqualTo(3);
-		assertThat(evaluations).hasValue(3);
+		assertThat(emitted).isEqualTo(rows);
+		assertThat(evaluations).hasValue(rows);
 		assertThat(closes).hasValue(1);
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.CAP_FALLBACKS.get()).isOne();
@@ -566,16 +570,18 @@ class LmdbNativeHashJoinBatchTest {
 		// both because each fresh ledger starts at zero against the per-query cap.
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("s", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource();
+		// enough rows for the hash join to be cheaper than one lookup per row
+		int rows = 48;
+		CountingJoinSource source = new CountingJoinSource(rows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
 		PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(2), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
-		long buildBytes = LmdbNativeHashJoin.estimateBuildBytes(6, 1, 1);
+		long buildBytes = LmdbNativeHashJoin.estimateBuildBytes(rows, 1, 1);
 		LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
 				.createForTesting(1 << 20, buildBytes + buildBytes / 2);
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
@@ -593,7 +599,7 @@ class LmdbNativeHashJoinBatchTest {
 					while ((count = second.fill(batch)) > 0) {
 						total += count;
 					}
-					assertThat(total).as("refused build still answers through the fallback").isEqualTo(3);
+					assertThat(total).as("refused build still answers through the fallback").isEqualTo(rows);
 					assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get())
 							.as("second build refused by the shared per-query cap")
 							.isOne();

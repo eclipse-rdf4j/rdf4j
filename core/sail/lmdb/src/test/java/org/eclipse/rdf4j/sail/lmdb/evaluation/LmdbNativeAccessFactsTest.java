@@ -382,12 +382,38 @@ class LmdbNativeAccessFactsTest {
 		}
 	}
 
+	/**
+	 * The relation holds at least the measured mean number of rows per key, so an estimate of the relation below that
+	 * mean is wrong. It must not make a lookup look cheaper than what it reads. One graph can hold fewer rows.
+	 */
+	@Test
+	void anEstimateBelowTheMeasuredFanOutDoesNotLimitALookup() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("low-estimate"), "spoc,posc,cpos", false)) {
+			double measured = fixture.source.meanFanOut(fixture.predicateId, false).orElseThrow();
+			assertThat(measured).as("rows per object").isGreaterThan(20D);
+			int bound = LmdbNativeAccessFacts.PREDICATE | LmdbNativeAccessFacts.OBJECT;
+
+			assertThat(quote(fixture, fixture.predicateId, 3D, bound).scannedRows()).isEqualTo(measured);
+
+			PatternPlan oneGraph = pattern(fixture, fixture.predicateId, 3D,
+					new ContextConstraint(new long[] { 0L }));
+			assertThat(LmdbNativeAccessFacts.forPattern(oneGraph, fixture.source).quote(bound).scannedRows())
+					.as("three rows of the relation are in the graph")
+					.isEqualTo(3D);
+		}
+	}
+
+	private static PatternPlan pattern(Fixture fixture, long predicate, double relationRows,
+			ContextConstraint contexts) {
+		return new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(1), Term.unbound(), contexts, false,
+				null, "", null, relationRows, fixture.source.indexAccessProfile());
+	}
+
 	private static LmdbNativeAccessFacts.Quote quote(Fixture fixture, long predicate, double relationRows,
 			int physicalMask) {
-		PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, null, "", null, relationRows,
-				fixture.source.indexAccessProfile());
-		return LmdbNativeAccessFacts.forPattern(pattern, fixture.source).quote(physicalMask);
+		return LmdbNativeAccessFacts
+				.forPattern(pattern(fixture, predicate, relationRows, ContextConstraint.UNRESTRICTED), fixture.source)
+				.quote(physicalMask);
 	}
 
 	/** The same pattern on a {@code spoc}-only store must price as a sweep with a finite ceiling, not as unknown. */
