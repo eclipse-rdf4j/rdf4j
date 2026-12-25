@@ -135,12 +135,17 @@ class LmdbPreparedDomainStartupTest {
 			assertRowsAndIds(reopened, seed, count, hasNoncanonical);
 			ValueStore values = (ValueStore) reopened.getBackingStore().getValueFactory();
 			TripleStore triples = reopened.getBackingStore().getTripleStore();
-			long activeValueTransactionId = values.lastTransactionId();
-			assertTrue(activeValueTransactionId > before.values().transactionId(),
-					"the active dictionary must advance the closed CLEAN generation during startup");
-			assertEquals(values.trustedClosedTransactionId(), activeValueTransactionId,
-					"the active dictionary generation must equal its last owned native transaction");
-			assertEquals(before.triples().transactionId(), triples.trustedTransactionId());
+			// The index workers start with the store and may still commit; the dictionary's records each commit only
+			// after it has happened.
+			LmdbTestUtil.observeAtRest(reopened, () -> {
+				long activeValueTransactionId = values.lastTransactionId();
+				assertTrue(activeValueTransactionId > before.values().transactionId(),
+						"the active dictionary must advance the closed CLEAN generation during startup");
+				assertEquals(values.trustedClosedTransactionId(), activeValueTransactionId,
+						"the active dictionary generation must equal its last owned native transaction");
+				assertEquals(before.triples().transactionId(), triples.trustedTransactionId());
+				return null;
+			});
 			assertEquals(0L, reopened.getMapGrowthCount(),
 					"prepared opening must finish without native map growth");
 			withPairedDomainView(reopened, () -> {

@@ -15,15 +15,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
@@ -112,6 +115,67 @@ class TripleStoreNativeOwnershipPublicationTest {
 		}
 	}
 
+	/**
+	 * A store whose abandoned index trees are already empty finds nothing to delete when it is opened again. LMDB
+	 * publishes no transaction for such a batch, so its ID goes to the next writer, here a foreign one that commits as
+	 * soon as the batch has released the writer lock.
+	 */
+	@Test
+	void anIndexBatchThatWroteNothingDoesNotRecordAForeignCommitAsItsOwn(@TempDir Path directory) throws Exception {
+		ownedStoreWithOneStatement(directory).close();
+		try (EmptyCleanupStore store = new EmptyCleanupStore(directory)) {
+			store.beginBulkOwnership();
+			long before = store.lastTransactionId();
+
+			store.cleanUpWith(() -> commitForeignWrite(store));
+
+			assertEquals(before + 1L, store.lastTransactionId(), "the foreign commit takes the ID of the empty batch");
+			Writer own = new Writer(() -> store(store, 102L));
+			own.start();
+			own.join();
+			IOException refused = assertInstanceOf(IOException.class, own.failure.get(),
+					"a commit outside this store's bookkeeping must be refused");
+			assertEquals("TripleStore observed an intervening native writer", refused.getMessage());
+			assertThrows(IOException.class, store::trustedTransactionId);
+		}
+	}
+
+	@Test
+	void anIndexBatchThatWroteNothingLeavesItsIdToTheNextOwnWriter(@TempDir Path directory) throws Exception {
+		ownedStoreWithOneStatement(directory).close();
+		try (EmptyCleanupStore store = new EmptyCleanupStore(directory)) {
+			store.beginBulkOwnership();
+			long before = store.lastTransactionId();
+
+			store.cleanUpWith(() -> {
+			});
+
+			assertEquals(before, store.trustedTransactionId(), "the batch must be empty");
+			store(store, 102L);
+			assertEquals(before + 1L, store.trustedTransactionId());
+		}
+	}
+
+	/** Each batch of a rebuild is recorded, also the last one, which only deletes. */
+	@Test
+	void anOwnWriterFollowsACompleteIndexRebuild(@TempDir Path directory) throws Exception {
+		ownedStoreWithOneStatement(directory).close();
+		try (TripleStore store = new TripleStore(directory.toFile(),
+				new LmdbStoreConfig("posc").setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE), null)) {
+			store.beginBulkOwnership();
+			long before = store.lastTransactionId();
+
+			store.startBackgroundIndexRebuild();
+			assertTrue(store.awaitIndexRebuild(30, TimeUnit.SECONDS), store::indexRebuildStatus);
+
+			assertEquals(Set.of("posc"), store.explicitIndexEntryCounts().keySet());
+			assertTrue(store.lastTransactionId() > before, "the rebuild must have written");
+			assertEquals(store.lastTransactionId(), store.trustedTransactionId());
+			store(store, 102L);
+			assertEquals(store.lastTransactionId(), store.trustedTransactionId());
+		}
+	}
+
 	private static TripleStore ownedStoreWithOneStatement(Path directory) throws Exception {
 		TripleStore store = new TripleStore(directory.toFile(),
 				new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE), null);
@@ -163,6 +227,65 @@ class TripleStoreNativeOwnershipPublicationTest {
 	@FunctionalInterface
 	private interface Work {
 		Object run() throws Exception;
+	}
+
+	/** Opens the store as discovery does that has found index trees outside the manifest; those are empty here. */
+	private static final class EmptyCleanupStore extends TripleStore {
+		private final AtomicReference<Runnable> afterCommit = new AtomicReference<>();
+		private final AtomicInteger batches = new AtomicInteger();
+
+		private EmptyCleanupStore(Path directory) throws IOException {
+			super(directory.toFile(), pendingCleanup(directory), new LmdbStoreConfig("spoc,posc")
+					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE), null);
+		}
+
+		private static StoreProperties pendingCleanup(Path directory) {
+			StoreProperties properties = new StoreProperties(directory.toFile());
+			properties.statementIndexCleanupPending = true;
+			return properties;
+		}
+
+		/**
+		 * Runs the cleanup and then the work: as soon as the store looks at the last ID after its commit, or after the
+		 * commit when the store does not look.
+		 */
+		private void cleanUpWith(Runnable work) throws Exception {
+			long before = lastTransactionId();
+			Runnable checked = () -> {
+				try {
+					assertEquals(before, super.lastTransactionId(), "the batch must not have written");
+				} catch (IOException failure) {
+					throw new UncheckedIOException(failure);
+				}
+				work.run();
+			};
+			afterCommit.set(checked);
+			startBackgroundIndexRebuild();
+			assertTrue(awaitIndexRebuild(30, TimeUnit.SECONDS), this::indexRebuildStatus);
+			assertEquals(1, batches.get(), "the cleanup must be one batch");
+			Runnable remaining = afterCommit.getAndSet(null);
+			if (remaining != null) {
+				remaining.run();
+			}
+		}
+
+		@Override
+		boolean commitReindexTransaction() throws IOException {
+			batches.incrementAndGet();
+			return super.commitReindexTransaction();
+		}
+
+		@Override
+		long lastTransactionId() throws IOException {
+			// The constructor of the superclass can look at the last ID before the fields of this class are set.
+			if (batches != null && batches.get() > 0) {
+				Runnable work = afterCommit.getAndSet(null);
+				if (work != null) {
+					work.run();
+				}
+			}
+			return super.lastTransactionId();
+		}
 	}
 
 	private static final class Writer {

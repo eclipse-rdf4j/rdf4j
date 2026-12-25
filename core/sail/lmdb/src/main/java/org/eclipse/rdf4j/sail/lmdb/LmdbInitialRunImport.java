@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.model.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -78,6 +79,8 @@ final class LmdbInitialRunImport implements Closeable {
 	private final int indexCount;
 	private final boolean syncsCommits;
 	private volatile Future<?> markerSync;
+	private final TripleStore.CollectedRdfTermDomains committedDomains = new TripleStore.CollectedRdfTermDomains();
+	private final TripleStore.CollectedRdfTermDomains provisionalDomains = new TripleStore.CollectedRdfTermDomains();
 	private long committedKeyBytes;
 	private long provisionalKeyBytes;
 	private volatile boolean completing;
@@ -191,9 +194,23 @@ final class LmdbInitialRunImport implements Closeable {
 		}
 	}
 
+	/** Adds the objects of rows given to {@link #addQuads}: the runs hold only their IDs. */
+	void addDomains(long[] predicates, Value[] objects, int count) {
+		for (int i = 0; i < count; i++) {
+			provisionalDomains.add(predicates[i], objects[i]);
+		}
+	}
+
+	/** The domains of the committed rows. */
+	TripleStore.CollectedRdfTermDomains domains() {
+		return committedDomains;
+	}
+
 	/** The open native chunk committed: its rows survive a later rollback. */
 	void commitChunk() {
 		triples.commit();
+		committedDomains.addAll(provisionalDomains);
+		provisionalDomains.clear();
 		committedKeyBytes += provisionalKeyBytes;
 		provisionalKeyBytes = 0;
 	}
@@ -201,6 +218,7 @@ final class LmdbInitialRunImport implements Closeable {
 	/** The open native chunk rolled back: its rows are dropped. */
 	void rollbackChunk() {
 		triples.rollback();
+		provisionalDomains.clear();
 		provisionalKeyBytes = 0;
 	}
 

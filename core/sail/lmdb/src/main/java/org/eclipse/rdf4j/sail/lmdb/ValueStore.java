@@ -13252,6 +13252,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return stableTripleTxn != null;
 		}
 
+		/** The native transaction this snapshot started on, also after its dictionary reader was detached. */
+		long nativeTransactionId() {
+			return nativeTransactionId;
+		}
+
 		/** Exact admitted pair identity; valid logical dictionary detachment keeps its stable triple authority. */
 		boolean isPairedWith(Txn tripleTxn) {
 			return tripleTxn != null && !closed && retiredKind == null && stableTripleTxn == tripleTxn
@@ -16005,8 +16010,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * writer is checked to directly follow the last recorded commit. The record can be wrong in one case, for this
 	 * answer as for {@link #currentOwnedDomainTransaction()}: a writer that wrote nothing leaves its ID to the next
 	 * writer, and a foreign commit that takes it before {@link #trustedPostCommitTransactionId} has looked passes for
-	 * that writer. A foreign dictionary commit alone changes no statement, so it cannot make a domain untrue; the
-	 * triple snapshot is checked on its own.
+	 * that writer. A foreign dictionary commit alone changes no statement, so it cannot make a domain untrue as long as
+	 * it gives no used ID another value; one that did would change what the statements say to every reader. The triple
+	 * snapshot is checked on its own.
 	 */
 	boolean ownsDomainTransaction(long transactionId) {
 		return valueStoreInitializationComplete && env != 0L && transactionId <= lastTrustedNativeTransactionId;

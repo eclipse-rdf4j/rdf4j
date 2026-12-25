@@ -4461,6 +4461,7 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void execute() throws IOException {
 			tripleStore.appendInitialImportRuns(tripleRuns, runImport.projectedTripleBytes());
+			tripleStore.recordRdfTermDomains(runImport.domains());
 		}
 
 		void queueBackupRecords() throws IOException {
@@ -16406,6 +16407,9 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 			runImport.addQuads(batch.subjects, batch.predicates, batch.objects, batch.contexts, batch.size);
+			if (tripleStore.maintainsRdfTermDomains()) {
+				runImport.addDomains(batch.predicates, batch.objectValues, batch.size);
+			}
 			if (batch.size > 0) {
 				recordNoneMutation(true);
 			}

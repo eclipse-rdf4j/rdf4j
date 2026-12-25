@@ -733,7 +733,8 @@ class TripleStore implements Closeable {
 	/** The current native attempt may extend that identity only after a proven write and a successful commit. */
 	private long scannedDomainWriterTransaction;
 	private long scannedDomainWriterPredecessor = -1L;
-	private boolean scannedDomainWriterDirty;
+	/** Whether the current native writer has written, as far as {@link #recordNativeWrite} is told. */
+	private boolean nativeWriterDirty;
 	private volatile boolean nativeOwnershipInvalidated;
 	private boolean setupCommitWithoutNativeWrites;
 	private boolean indexDatabaseCreated;
@@ -1674,8 +1675,14 @@ class TripleStore implements Closeable {
 	 * visible an instant before its ID is recorded, and a foreign commit is only noticed while the current native
 	 * identity can be read. A planning that asked again could put a plan built without the domains under the version of
 	 * the plans that have them, or a plan built with them where a refused snapshot finds it. A pair that was served may
-	 * keep its domains: nothing that commits later changes its snapshots. It loses them for good when the store
-	 * withdraws the domains, because those it publishes next can be narrower than the pinned snapshot allows.
+	 * keep its domains: nothing that commits later changes its snapshots. Once the store withdraws the domains, it no
+	 * longer answers for them, and a pair that has met this is refused until its pin is released, also when domains are
+	 * published again.
+	 *
+	 * <p>
+	 * A dictionary map that grows detaches the dictionary reader of the pair. That is no withdrawal: the domains are
+	 * kinds of terms and integer bounds without dictionary IDs, read from the pinned statement snapshot.
+	 * </p>
 	 */
 	private boolean planningPinServesRdfTermDomains(PlanningPin pin) {
 		Txn triples = livePinnedPlanningTxn();
@@ -1683,12 +1690,11 @@ class TripleStore implements Closeable {
 		if (triples == null || values == null) {
 			return false;
 		}
-		boolean published = rdfTermDomainsReadable() && values.isPairedWith(triples) && !values.dictionaryDetached()
-				&& values.txnRef().isNativeActive()
-				&& rdfTermDomainsPublishedBy(triples.nativeTransactionId(), values.txnRef().nativeTransactionId());
+		boolean published = rdfTermDomainsReadable() && values.isPairedWith(triples)
+				&& rdfTermDomainsPublishedBy(triples.nativeTransactionId(), values.nativeTransactionId());
 		if (pin.rdfTermDomainValues != values) {
 			pin.rdfTermDomainsServed = published
-					&& ownsRdfTermDomainSnapshot(triples.nativeTransactionId(), values.txnRef().nativeTransactionId());
+					&& ownsRdfTermDomainSnapshot(triples.nativeTransactionId(), values.nativeTransactionId());
 			pin.rdfTermDomainValues = values;
 		} else if (!published) {
 			pin.rdfTermDomainsServed = false;
@@ -1727,10 +1733,11 @@ class TripleStore implements Closeable {
 
 	/**
 	 * Whether a committed native transaction is one of this owner's, without the current native identity. Each own
-	 * writer is checked to directly follow the recorded own commit, and only an own commit is recorded. The record can
-	 * be wrong in one case, for this answer as for the readable identity: an index rebuild batch that wrote nothing
-	 * leaves its ID to the next writer, and a foreign commit that takes it before the store has looked at the last ID
-	 * passes for that batch.
+	 * writer is checked to directly follow the recorded own commit, and only an own commit that wrote something is
+	 * recorded: LMDB publishes no transaction for any other, and its ID goes to the next writer, which can be a foreign
+	 * one. An ordinary writer commits only what it has written, the empty set-up commit of an opening store is left out
+	 * ({@link #setupCommitWithoutNativeWrites}), and an index rebuild batch says whether it wrote
+	 * ({@link #commitReindexTransaction()}).
 	 */
 	private boolean ownsDomainTransaction(long transactionId) {
 		long recorded = expectedNativeTransactionId;
@@ -2007,10 +2014,10 @@ class TripleStore implements Closeable {
 				if (plan.startup() == RdfTermDomainStartup.REBUILD_ALL) {
 					int domainsDrop = mdb_drop(writeTxn, predicateObjectDomainsDbi, false);
 					checkMutationResult(domainsDrop);
-					recordScannedDomainWrite(writeTxn, domainsDrop);
+					recordNativeWrite(writeTxn, domainsDrop);
 					int degradationsDrop = mdb_drop(writeTxn, predicateObjectDomainDegradationsDbi, false);
 					checkMutationResult(degradationsDrop);
-					recordScannedDomainWrite(writeTxn, degradationsDrop);
+					recordNativeWrite(writeTxn, degradationsDrop);
 					if (bootstrap && (domainsDrop != MDB_SUCCESS || degradationsDrop != MDB_SUCCESS)) {
 						throw new IOException("Cannot establish predicate domains without successful native clears");
 					}
@@ -2197,10 +2204,10 @@ class TripleStore implements Closeable {
 		try {
 			int domainsDrop = mdb_drop(writeTxn, predicateObjectDomainsDbi, false);
 			checkMutationResult(domainsDrop);
-			recordScannedDomainWrite(writeTxn, domainsDrop);
+			recordNativeWrite(writeTxn, domainsDrop);
 			int degradationsDrop = mdb_drop(writeTxn, predicateObjectDomainDegradationsDbi, false);
 			checkMutationResult(degradationsDrop);
-			recordScannedDomainWrite(writeTxn, degradationsDrop);
+			recordNativeWrite(writeTxn, degradationsDrop);
 			stageRdfTermDomainCacheClear();
 			if (valueStore != null) {
 				Map<Long, PendingRdfTermDomain> guarantees = new HashMap<>();
@@ -2390,6 +2397,23 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/** Whether writers have to report the objects of the statements they add to {@link #recordRdfTermDomain}. */
+	boolean maintainsRdfTermDomains() {
+		return predicateGuaranteeIndexEnabled;
+	}
+
+	/** Records domains that were collected ahead of the write transaction that stores their statements. */
+	void recordRdfTermDomains(CollectedRdfTermDomains collected) throws IOException {
+		if (!predicateGuaranteeIndexEnabled) {
+			return;
+		}
+		for (Long2ObjectMap.Entry<PendingRdfTermDomain> entry : collected.byPredicate.long2ObjectEntrySet()) {
+			if (!isPredicateGuaranteeExcluded(entry.getLongKey())) {
+				CollectedRdfTermDomains.add(pendingRdfTermDomains, entry.getLongKey(), entry.getValue());
+			}
+		}
+	}
+
 	void recordPredicateObjectRemoval(long predicateId, Value object) throws IOException {
 		if (!predicateGuaranteeIndexEnabled || isPredicateGuaranteeExcluded(predicateId)) {
 			return;
@@ -2545,7 +2569,7 @@ class TripleStore implements Closeable {
 		dataVal.mv_data(dataBuf);
 		int result = mdb_put(writeTxn, predicateObjectDomainsDbi, keyVal, dataVal, 0);
 		checkMutationResult(result);
-		recordScannedDomainWrite(writeTxn, result);
+		recordNativeWrite(writeTxn, result);
 		stageRdfTermDomainCacheWrite(predicateId, guarantee);
 		nativeMutation = true;
 	}
@@ -2572,7 +2596,7 @@ class TripleStore implements Closeable {
 		if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
 			throw new IOException(mdb_strerror(rc));
 		}
-		recordScannedDomainWrite(writeTxn, rc);
+		recordNativeWrite(writeTxn, rc);
 		stageRdfTermDomainCacheDelete(predicateId);
 		nativeMutation = true;
 	}
@@ -2679,7 +2703,7 @@ class TripleStore implements Closeable {
 		dataVal.mv_data(dataBuf);
 		int result = mdb_put(writeTxn, predicateObjectDomainDegradationsDbi, keyVal, dataVal, 0);
 		checkMutationResult(result);
-		recordScannedDomainWrite(writeTxn, result);
+		recordNativeWrite(writeTxn, result);
 		nativeMutation = true;
 	}
 
@@ -2688,7 +2712,7 @@ class TripleStore implements Closeable {
 		if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
 			throw new IOException(mdb_strerror(rc));
 		}
-		recordScannedDomainWrite(writeTxn, rc);
+		recordNativeWrite(writeTxn, rc);
 	}
 
 	private static RdfTermDomainDegradation readRdfTermDomainDegradation(MDBVal dataVal) {
@@ -2762,6 +2786,47 @@ class TripleStore implements Closeable {
 
 		void recordRemoval(long removedMask) {
 			this.removedMask |= removedMask;
+		}
+	}
+
+	/**
+	 * The domains of statements that reach the indexes later, by a write that does not see their objects any more. The
+	 * caller adds what it collected with the statements to the write transaction that stores them (see
+	 * {@link #recordRdfTermDomains}).
+	 */
+	static final class CollectedRdfTermDomains {
+		private final Long2ObjectOpenHashMap<PendingRdfTermDomain> byPredicate = new Long2ObjectOpenHashMap<>();
+
+		void add(long predicateId, Value object) {
+			RdfTermDomain observed = RdfTermDomain.classify(object);
+			PendingRdfTermDomain pending = byPredicate.get(predicateId);
+			if (pending == null) {
+				byPredicate.put(predicateId, PendingRdfTermDomain.of(observed));
+			} else {
+				pending.recordObserved(observed);
+			}
+		}
+
+		void addAll(CollectedRdfTermDomains other) {
+			for (Long2ObjectMap.Entry<PendingRdfTermDomain> entry : other.byPredicate.long2ObjectEntrySet()) {
+				add(byPredicate, entry.getLongKey(), entry.getValue());
+			}
+		}
+
+		void clear() {
+			byPredicate.clear();
+		}
+
+		private static void add(Long2ObjectOpenHashMap<PendingRdfTermDomain> target, long predicateId,
+				PendingRdfTermDomain added) {
+			PendingRdfTermDomain pending = target.get(predicateId);
+			if (pending == null) {
+				// The collected domain can be added again by a replay, so it is never shared with the target.
+				target.put(predicateId, new PendingRdfTermDomain(added.guarantee, added.observedMask, 0L));
+			} else {
+				pending.guarantee = pending.guarantee.joinObserved(added.guarantee);
+				pending.observedMask |= added.observedMask;
+			}
 		}
 	}
 
@@ -4486,7 +4551,7 @@ class TripleStore implements Closeable {
 			dataValue.mv_data(data);
 			int result = mdb_put(txn, namespacesDbi, keyValue, dataValue, 0);
 			checkMutationResult(result);
-			recordScannedDomainWrite(txn, result);
+			recordNativeWrite(txn, result);
 		} finally {
 			memFree(data);
 		}
@@ -4586,7 +4651,7 @@ class TripleStore implements Closeable {
 		for (String fieldSeq : TripleIndex.orderIndexSpecs(indexSpecs)) {
 			logger.trace("Initializing index '{}'...", fieldSeq);
 			indexes.add(new TripleIndex(getIndexName(fieldSeq), fieldSeq, true, env, writeTxn,
-					this::openIndexDatabaseForInitialization));
+					this::openIndexDatabase));
 			nativeMutation = true;
 			unjournaledMutation = true;
 		}
@@ -4594,13 +4659,16 @@ class TripleStore implements Closeable {
 		rebuildIndexSelectionTable();
 	}
 
-	private int openIndexDatabaseForInitialization(long transaction, String name, int flags) throws IOException {
+	/** Opens an index database, and records whether it had to be created. */
+	private int openIndexDatabase(long transaction, String name, int flags) throws IOException {
 		try (MemoryStack stack = stackPush()) {
 			IntBuffer handle = stack.mallocInt(1);
 			int result = mdb_dbi_open(transaction, name, 0, handle);
 			if (result == MDB_NOTFOUND) {
 				indexDatabaseCreated = true;
-				E(mdb_dbi_open(transaction, name, flags, handle));
+				result = mdb_dbi_open(transaction, name, flags, handle);
+				E(result);
+				recordNativeWrite(transaction, result);
 			} else {
 				E(result);
 			}
@@ -5071,6 +5139,7 @@ class TripleStore implements Closeable {
 				if (rc != MDB_NOTFOUND) {
 					checkMutationResult(rc);
 				}
+				recordNativeWrite(txn, rc);
 			} else {
 				writeNamespaceDatabaseValue(stack, txn, INDEX_BUILD_KEY, build.encode(mdb_txn_id(txn)));
 			}
@@ -5116,7 +5185,7 @@ class TripleStore implements Closeable {
 				}
 			}
 			if (exists || create.contains(spec)) {
-				indexHandles.put(spec, new TripleIndex(spec, spec, true, env, writeTxn));
+				indexHandles.put(spec, new TripleIndex(spec, spec, true, env, writeTxn, this::openIndexDatabase));
 			}
 		}
 	}
@@ -5159,7 +5228,9 @@ class TripleStore implements Closeable {
 							if (removed == INDEX_REBUILD_BATCH_SIZE) {
 								return false;
 							}
-							checkMutationResult(mdb_cursor_del(cursor, 0));
+							int result = mdb_cursor_del(cursor, 0);
+							checkMutationResult(result);
+							recordNativeWrite(writeTxn, result);
 							removed++;
 							rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
 						}
@@ -5383,17 +5454,17 @@ class TripleStore implements Closeable {
 		try {
 			long transaction = writeTxn;
 			long committedTransactionId = mdb_txn_id(transaction);
-			long ownedTransaction = expectedNativeTransactionId >= 0L ? committedTransactionId : -1L;
+			// LMDB publishes no transaction for a writer without dirty pages, such as a rebuild batch that finds
+			// nothing left to write. Its ID goes to the next writer, so the last ID cannot tell whose commit it is.
+			boolean ownsTransaction = expectedNativeTransactionId >= 0L && nativeWriterDirty;
 			writeTxn = 0;
 			result = mdb_txn_commit(transaction);
 			completeScannedDomainWriter(transaction, committedTransactionId, result);
 			if (result == MDB_SUCCESS) {
 				nativeCommitGeneration.incrementAndGet();
 				try {
-					// LMDB publishes no transaction for a writer without dirty pages, such as a rebuild batch that
-					// finds nothing left to write. Only a commit that advanced the environment is this owner's.
-					if (expectedNativeTransactionId >= 0L && lastTransactionId() == committedTransactionId) {
-						publishOwnedNativeTransaction(ownedTransaction);
+					if (ownsTransaction) {
+						publishOwnedNativeTransaction(committedTransactionId);
 					}
 					if (publishIndexGeneration) {
 						afterIndexManifestCommitBeforePublication();
@@ -9925,7 +9996,7 @@ class TripleStore implements Closeable {
 		int result = mdb_put(txn, frontierMutationJournalDbi, key, value, 0);
 		if (txn == writeTxn) {
 			checkMutationResult(result);
-			recordScannedDomainWrite(txn, result);
+			recordNativeWrite(txn, result);
 			nativeMutation = true;
 		} else {
 			E(result);
@@ -11701,7 +11772,8 @@ class TripleStore implements Closeable {
 	 * transaction. One thread per index merges that index's runs, skipping duplicate quads, and encodes the keys; this
 	 * thread appends them with {@code MDB_APPEND}. Each distinct quad is counted for its context and recorded in the
 	 * fan-out statistics exactly as a regular insert would. The Frontier mutation journal gets one gap for the whole
-	 * import instead of a row per quad.
+	 * import instead of a row per quad. The runs hold no terms, so the caller adds the domains of the objects to the
+	 * same transaction with {@link #recordRdfTermDomains}.
 	 *
 	 * @param runsByIndex the run files of each active index, in the order of {@link #initialImportFieldOrders()}
 	 * @return the number of distinct statements written
@@ -13223,16 +13295,18 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	/** Record a successful native mutation only for this exact admitted write attempt. */
-	private void recordScannedDomainWrite(long transaction, int result) {
-		if (result == MDB_SUCCESS && transaction != 0L && transaction == writeTxn
-				&& transaction == scannedDomainWriterTransaction) {
-			scannedDomainWriterDirty = true;
+	/**
+	 * Record a successful native mutation only for this exact admitted write attempt. The record of a commit rests on
+	 * it in two cases: a store with a scanned identity, and an index rebuild batch.
+	 */
+	private void recordNativeWrite(long transaction, int result) {
+		if (result == MDB_SUCCESS && transaction != 0L && transaction == writeTxn) {
+			nativeWriterDirty = true;
 		}
 	}
 
 	private void completeScannedDomainWriter(long transaction, long transactionId, int result) {
-		if (transaction == scannedDomainWriterTransaction && scannedDomainWriterDirty && result == MDB_SUCCESS
+		if (transaction == scannedDomainWriterTransaction && nativeWriterDirty && result == MDB_SUCCESS
 				&& expectedNativeTransactionId < 0L && !nativeOwnershipInvalidated
 				&& scannedDomainTransactionId == scannedDomainWriterPredecessor
 				&& transactionId == scannedDomainWriterPredecessor + 1L) {
@@ -13244,7 +13318,7 @@ class TripleStore implements Closeable {
 	private void clearScannedDomainWriter() {
 		scannedDomainWriterTransaction = 0L;
 		scannedDomainWriterPredecessor = -1L;
-		scannedDomainWriterDirty = false;
+		nativeWriterDirty = false;
 	}
 
 	private void commit(boolean advanceDataRevision) throws IOException {
