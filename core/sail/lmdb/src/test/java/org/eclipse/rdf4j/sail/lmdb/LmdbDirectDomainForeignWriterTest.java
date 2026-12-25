@@ -266,6 +266,8 @@ class LmdbDirectDomainForeignWriterTest {
 			fixture.runForeignWriter(directory, evidence, Case.FOREIGN_TRIPLES_AFTER_COMMIT);
 			assertEquals(unusedCandidate, triples.lastTransactionId(), "the child must consume that exact candidate");
 			assertTrue(knownDomain(fixture.backing, gate.predicateId).isEmpty());
+			assertTrue(knownDomainDuringOwnCommit(fixture.backing, gate.predicateId).isEmpty(),
+					"an own commit at work cannot hide the foreign generation of the snapshot");
 			assertNull(triples.completeRdfTermDomainVersion());
 			try (var source = fixture.backing.getExplicitSailSource();
 					var sink = source.sink(IsolationLevels.READ_COMMITTED)) {
@@ -274,6 +276,8 @@ class LmdbDirectDomainForeignWriterTest {
 			}
 			assertTrue(knownDomain(fixture.backing, gate.predicateId).isEmpty(),
 					"a later owned commit cannot bridge an unseen foreign generation");
+			assertTrue(knownDomainDuringOwnCommit(fixture.backing, gate.predicateId).isEmpty(),
+					"nor can it while another own commit hides the current identity");
 		}
 	}
 
@@ -373,6 +377,26 @@ class LmdbDirectDomainForeignWriterTest {
 				return backing.getTripleStore().getKnownRdfTermDomain(predicate);
 			}
 		}
+	}
+
+	/**
+	 * Reads the domain of a snapshot of the last native commit while the commit barrier of the store hides its current
+	 * identity. A pooled reader can still hold the snapshot from before a foreign commit, which is this owner's; like
+	 * every own commit, the reset makes the next reader start from the last commit.
+	 */
+	private static java.util.Optional<RdfTermDomain> knownDomainDuringOwnCommit(LmdbSailStore backing, long predicate)
+			throws Exception {
+		TripleStore triples = backing.getTripleStore();
+		LmdbTestUtil.duringNativeCommitBarrier(triples, () -> {
+			triples.getTxnManager().reset();
+			return null;
+		});
+		long last = triples.lastTransactionId();
+		return LmdbTestUtil.inPairedPlanningView(backing, () -> LmdbTestUtil.duringNativeCommitBarrier(triples, () -> {
+			assertEquals(last, triples.borrowedPlanningTxn().nativeTransactionId(), "the snapshot of the last commit");
+			assertEquals(-1L, triples.currentOwnedDomainTransaction(), "the barrier must hide the identity");
+			return triples.getKnownRdfTermDomain(predicate);
+		}));
 	}
 
 	private static void assertRows(LmdbSailStore backing) {

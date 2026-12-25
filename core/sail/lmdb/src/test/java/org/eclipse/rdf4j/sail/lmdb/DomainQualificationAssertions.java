@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -181,6 +182,9 @@ public final class DomainQualificationAssertions {
 
 	private static void assertDomains(LmdbStore store, LmdbStoreConfig config, Set<Statement> rows,
 			List<IRI> predicates, boolean canonicalComplete, String phase) throws IOException {
+		if (canonicalComplete) {
+			awaitPublishedDomains(store);
+		}
 		LmdbSailStore backing = store.getBackingStore();
 		LmdbEstimatorRuntime runtime = assertInstanceOf(LmdbEvaluationStatistics.class,
 				store.getSailStore().getEvaluationStatistics()).estimatorRuntime();
@@ -243,6 +247,15 @@ public final class DomainQualificationAssertions {
 			}
 			System.out.println("QUALIFY_DOMAIN=" + phase + ", predicate=" + predicate + ", served=" + served
 					+ ", known=" + known);
+		}
+	}
+
+	private static void awaitPublishedDomains(LmdbStore store) throws IOException {
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while waiting for the predicate domains", interrupted);
 		}
 	}
 

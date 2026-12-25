@@ -16000,6 +16000,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/**
+	 * Whether a committed native transaction belongs to this owner, without the current native identity. Each own
+	 * writer is checked to directly follow the last recorded commit. The record can be wrong in one case, for this
+	 * answer as for {@link #currentOwnedDomainTransaction()}: a writer that wrote nothing leaves its ID to the next
+	 * writer, and a foreign commit that takes it before {@link #trustedPostCommitTransactionId} has looked passes for
+	 * that writer. A foreign dictionary commit alone changes no statement, so it cannot make a domain untrue; the
+	 * triple snapshot is checked on its own.
+	 */
+	boolean ownsDomainTransaction(long transactionId) {
+		return valueStoreInitializationComplete && env != 0L && transactionId <= lastTrustedNativeTransactionId;
+	}
+
 	/** No snapshot, native barrier or writer authority may be retained while awaiting this state. */
 	void awaitDomainIdentityReady() throws IOException {
 		long stamp = txnManager.acquireReadBarrier();

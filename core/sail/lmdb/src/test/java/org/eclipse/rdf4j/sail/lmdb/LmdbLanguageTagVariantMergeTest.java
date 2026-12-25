@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -667,15 +668,19 @@ class LmdbLanguageTagVariantMergeTest {
 		}
 	}
 
-	private static Map<String, RdfTermDomain> predicateDomains(LmdbStore store) throws IOException {
+	/** The served guarantees; without a pinned paired view every one of them would read as unrestricted. */
+	private static Map<String, RdfTermDomain> predicateDomains(LmdbStore store) throws Exception {
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 		ValueStore valueStore = valueStore(store);
 		TripleStore tripleStore = tripleStore(store);
-		Map<String, RdfTermDomain> domains = new LinkedHashMap<>();
-		for (String predicate : List.of("label", "note", "quote", "cites", "dir", "other")) {
-			long id = valueStore.getId(iri(predicate));
-			domains.put(predicate, tripleStore.getRdfTermDomain(id));
-		}
-		return domains;
+		return LmdbTestUtil.inPairedPlanningView(store.getBackingStore(), () -> {
+			Map<String, RdfTermDomain> domains = new LinkedHashMap<>();
+			for (String predicate : List.of("label", "note", "quote", "cites", "dir", "other")) {
+				domains.put(predicate, tripleStore.getKnownRdfTermDomain(valueStore.getId(iri(predicate)))
+						.orElseThrow(() -> new AssertionError("no guarantee is served for :" + predicate)));
+			}
+			return domains;
+		});
 	}
 
 	// ---------------------------------------------------------------------------------------------------------

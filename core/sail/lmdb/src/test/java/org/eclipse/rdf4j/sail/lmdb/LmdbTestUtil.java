@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -245,46 +246,51 @@ public final class LmdbTestUtil {
 		}
 	}
 
-	/**
-	 * Reads a predicate guarantee as the planner of a query sees it, under a paired read view, and repeats an "unknown"
-	 * that maintenance may have caused. The store answers "unknown" whenever it cannot check its native identity at
-	 * that instant: while a publication, a value store writer, a commit or a Frontier acknowledgement is active. That
-	 * is safe for a planner, but a test that reads once depends on the timing of those workers. An "unknown" is only
-	 * returned when the identity was readable, and the same, before and after the read.
-	 */
+	/** Reads a predicate guarantee once, as the planner of a query does; a writer at work must not hide it. */
 	static Optional<RdfTermDomain> knownRdfTermDomain(LmdbStore store, IRI predicate) {
 		LmdbSailStore backing = store.getBackingStore();
-		TripleStore triples = backing.getTripleStore();
-		ValueStore values = (ValueStore) backing.getValueFactory();
 		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) backing.getEvaluationStatistics();
-		long started = System.nanoTime();
 		try {
-			while (true) {
-				long triplesBefore = ownedIdentity(triples::currentOwnedDomainTransaction);
-				long valuesBefore = ownedIdentity(values::currentOwnedDomainTransaction);
-				Optional<RdfTermDomain> known;
-				try (LmdbSailStore.DatasetAdmission admission = backing
-						.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
-					LmdbSailStore.ReadView view = admission.view();
-					view.requireDictionaryTermSnapshot();
-					try (TripleStore.PlanningReadPin ignored = statistics.estimatorRuntime()
-							.pinPlanningReads(view.tripleTxn(), view.valueSnapshot())) {
-						known = statistics.getKnownRdfTermDomain(predicate);
-					}
-				}
-				if (known.isPresent() || triplesBefore != UNREADABLE_NOW && valuesBefore != UNREADABLE_NOW
-						&& triplesBefore == ownedIdentity(triples::currentOwnedDomainTransaction)
-						&& valuesBefore == ownedIdentity(values::currentOwnedDomainTransaction)) {
-					return known;
-				}
-				if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(30)) {
-					throw new IOException("The LMDB native identity did not become readable");
-				}
-				triples.awaitDomainIdentityReady();
-				values.awaitDomainIdentityReady();
-			}
+			return inPairedPlanningView(backing, () -> statistics.getKnownRdfTermDomain(predicate));
 		} catch (IOException failure) {
 			throw new UncheckedIOException(failure);
+		}
+	}
+
+	/** Runs a read under one new paired view whose snapshots are pinned, as the planner of a query does. */
+	static <T> T inPairedPlanningView(LmdbSailStore backing, EvidenceRead<T> read) throws IOException {
+		LmdbEstimatorRuntime runtime = ((LmdbEvaluationStatistics) backing.getEvaluationStatistics())
+				.estimatorRuntime();
+		try (LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+				null)) {
+			LmdbSailStore.ReadView view = admission.view();
+			view.requireDictionaryTermSnapshot();
+			try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(),
+					view.valueSnapshot())) {
+				return read.read();
+			}
+		}
+	}
+
+	/** Runs a read while the native commit barrier of the triple store is held, as it is during every own commit. */
+	static <T> T duringNativeCommitBarrier(TripleStore triples, EvidenceRead<T> read) throws IOException {
+		return duringNativeCommitBarrier(triples.getTxnManager(), read);
+	}
+
+	/** As above, for the store that owns the transaction manager: the triple store or the dictionary. */
+	static <T> T duringNativeCommitBarrier(TxnManager transactions, EvidenceRead<T> read) throws IOException {
+		StampedLongAdderLockManager barrier = transactions.lockManager();
+		long stamp;
+		try {
+			stamp = barrier.writeLock();
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while taking the native commit barrier", interrupted);
+		}
+		try {
+			return read.read();
+		} finally {
+			barrier.unlockWrite(stamp);
 		}
 	}
 

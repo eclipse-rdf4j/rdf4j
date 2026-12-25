@@ -1227,6 +1227,9 @@ class TripleStore implements Closeable {
 		final Txn txn;
 		final long lease;
 		int depth = 1;
+		/** The dictionary half of the pair {@link #rdfTermDomainsServed} was decided for, or null before that. */
+		ValueStore.ReadSnapshot rdfTermDomainValues;
+		boolean rdfTermDomainsServed;
 
 		PlanningPin(Txn txn, long lease) {
 			this.txn = txn;
@@ -1605,13 +1608,25 @@ class TripleStore implements Closeable {
 	 * change in which guarantees exist invalidates cached plans. It is a schema version only: the contents of a
 	 * guarantee change with commits and are tracked per predicate through the cached domains
 	 * ({@link #getRdfTermDomain(long)}), which the plan caches capture as a predicate-range identity.
+	 *
+	 * <p>
+	 * While the calling thread has pinned its planning reads, the answer is that of the pinned pair, from the same
+	 * decision as every domain read under that pin ({@link #planningPinServesRdfTermDomains}). The packed plan cache
+	 * compares nothing else about the domains than this version and the data revision, so a plan that used a domain
+	 * must never be stored under, or found with, the version of a planning that is refused the domains, and the other
+	 * way round. Without a pin it describes the committed state; such a caller reads no domain and keys no plan.
+	 * </p>
 	 */
 	String effectiveRdfTermDomainsVersion() {
 		if (!predicateGuaranteeIndexEnabled) {
 			return PREDICATE_OBJECT_DOMAINS_VERSION + "-disabled";
 		}
 		String version = currentRdfTermDomainsVersion();
-		return rdfTermDomainEvidenceAvailable() ? version : version + "-unreadable";
+		boolean served = pairedRdfTermDomainOwner && !hasPlanningReadContext()
+				? rdfTermDomainsReadable()
+						&& ownsRdfTermDomainSnapshot(rdfTermDomainTripleFloor, rdfTermDomainValueFloor)
+				: planningReadsServeRdfTermDomains();
+		return served ? version : version + "-unreadable";
 	}
 
 	private boolean rdfTermDomainsReadable() {
@@ -1639,21 +1654,83 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	private boolean rdfTermDomainSnapshotQualified(Txn triples) {
-		if (!rdfTermDomainsReadable()) {
-			return false;
-		}
+	/** Whether planner-time reads of the calling thread are served the predicate domains. */
+	private boolean planningReadsServeRdfTermDomains() {
 		if (!pairedRdfTermDomainOwner) {
-			return true;
+			return rdfTermDomainsReadable();
 		}
-		ValueStore.ReadSnapshot values = valueStore.borrowedPlanningSnapshot();
-		if (triples == null || values == null || !values.isPairedWith(triples) || values.dictionaryDetached()
-				|| !values.txnRef().isNativeActive()) {
+		PlanningPin pin = planningPin.get();
+		return pin != null && planningPinServesRdfTermDomains(pin);
+	}
+
+	/**
+	 * Decides once for a pinned pair whether it is served the predicate domains, and keeps the answer until the pin is
+	 * released. The answer is a fact about two immutable snapshots, but what is known of it changes: an own commit is
+	 * visible an instant before its ID is recorded, and a foreign commit is only noticed while the current native
+	 * identity can be read. A planning that asked again could put a plan built without the domains under the version of
+	 * the plans that have them, or a plan built with them where a refused snapshot finds it. A pair that was served may
+	 * keep its domains: nothing that commits later changes its snapshots. It loses them for good when the store
+	 * withdraws the domains, because those it publishes next can be narrower than the pinned snapshot allows.
+	 */
+	private boolean planningPinServesRdfTermDomains(PlanningPin pin) {
+		Txn triples = livePinnedPlanningTxn();
+		ValueStore.ReadSnapshot values = valueStore == null ? null : valueStore.borrowedPlanningSnapshot();
+		if (triples == null || values == null) {
 			return false;
 		}
-		return triples.nativeTransactionId() >= rdfTermDomainTripleFloor
-				&& values.txnRef().nativeTransactionId() >= rdfTermDomainValueFloor
-				&& rdfTermDomainEvidenceAvailable();
+		boolean published = rdfTermDomainsReadable() && values.isPairedWith(triples) && !values.dictionaryDetached()
+				&& values.txnRef().isNativeActive()
+				&& rdfTermDomainsPublishedBy(triples.nativeTransactionId(), values.txnRef().nativeTransactionId());
+		if (pin.rdfTermDomainValues != values) {
+			pin.rdfTermDomainsServed = published
+					&& ownsRdfTermDomainSnapshot(triples.nativeTransactionId(), values.txnRef().nativeTransactionId());
+			pin.rdfTermDomainValues = values;
+		} else if (!published) {
+			pin.rdfTermDomainsServed = false;
+		}
+		return pin.rdfTermDomainsServed;
+	}
+
+	private boolean rdfTermDomainsPublishedBy(long tripleSnapshot, long valueSnapshot) {
+		long tripleFloor = rdfTermDomainTripleFloor;
+		long valueFloor = rdfTermDomainValueFloor;
+		return tripleFloor >= 0L && valueFloor >= 0L && tripleSnapshot >= tripleFloor && valueSnapshot >= valueFloor;
+	}
+
+	/**
+	 * Whether a pair of native snapshots carries this owner's domains: it starts at or after their publication and no
+	 * other native writer is behind it. The current native identity shows that when it can be read. While a writer of
+	 * this store hides it (an open dictionary writer, a commit, a Frontier acknowledgement), the snapshots themselves
+	 * do: everything up to the last recorded own commit is this owner's (see {@link #ownsDomainTransaction}), and the
+	 * writer at work cannot change a snapshot that has started. A planner must not lose the domains of its snapshot to
+	 * such a writer.
+	 */
+	private boolean ownsRdfTermDomainSnapshot(long tripleSnapshot, long valueSnapshot) {
+		if (!rdfTermDomainsPublishedBy(tripleSnapshot, valueSnapshot)) {
+			return false;
+		}
+		try {
+			long triples = currentOwnedDomainTransaction();
+			long values = valueStore.currentOwnedDomainTransaction();
+			return (triples >= 0L ? triples >= rdfTermDomainTripleFloor : ownsDomainTransaction(tripleSnapshot))
+					&& (values >= 0L ? values >= rdfTermDomainValueFloor
+							: valueStore.ownsDomainTransaction(valueSnapshot));
+		} catch (IOException refused) {
+			return false;
+		}
+	}
+
+	/**
+	 * Whether a committed native transaction is one of this owner's, without the current native identity. Each own
+	 * writer is checked to directly follow the recorded own commit, and only an own commit is recorded. The record can
+	 * be wrong in one case, for this answer as for the readable identity: an index rebuild batch that wrote nothing
+	 * leaves its ID to the next writer, and a foreign commit that takes it before the store has looked at the last ID
+	 * passes for that batch.
+	 */
+	private boolean ownsDomainTransaction(long transactionId) {
+		long recorded = expectedNativeTransactionId;
+		long authority = recorded >= 0L ? recorded : scannedDomainTransactionId;
+		return env != 0L && !nativeOwnershipInvalidated && transactionId <= authority;
 	}
 
 	private String currentRdfTermDomainsVersion() {
@@ -2363,11 +2440,12 @@ class TripleStore implements Closeable {
 		if (pinned != null && pinned.snapshotRevision() >= 0L) {
 			return getPersistedRdfTermDomain(predicateId);
 		}
-		if (!predicateGuaranteeIndexEnabled || !rdfTermDomainSnapshotQualified(pinned)
+		if (!predicateGuaranteeIndexEnabled || !planningReadsServeRdfTermDomains()
 				|| isPredicateGuaranteeExcluded(predicateId)) {
 			return Optional.empty();
 		}
-		return getCachedRdfTermDomain(predicateId);
+		Optional<RdfTermDomain> found = getCachedRdfTermDomain(predicateId);
+		return planningReadsServeRdfTermDomains() ? found : Optional.empty();
 	}
 
 	Optional<RdfTermDomain> getCachedRdfTermDomain(long predicateId) {
@@ -2375,8 +2453,7 @@ class TripleStore implements Closeable {
 	}
 
 	Optional<RdfTermDomain> getPersistedRdfTermDomain(long predicateId) throws IOException {
-		Txn pinned = livePinnedPlanningTxn();
-		if (!predicateGuaranteeIndexEnabled || !rdfTermDomainSnapshotQualified(pinned)
+		if (!predicateGuaranteeIndexEnabled || !planningReadsServeRdfTermDomains()
 				|| isPredicateGuaranteeExcluded(predicateId)) {
 			return Optional.empty();
 		}
@@ -2393,7 +2470,7 @@ class TripleStore implements Closeable {
 			}
 			return Optional.of(readRdfTermDomain(dataVal));
 		});
-		return rdfTermDomainSnapshotQualified(pinned) ? found : Optional.empty();
+		return planningReadsServeRdfTermDomains() ? found : Optional.empty();
 	}
 
 	private void flushPendingRdfTermDomains() throws IOException {

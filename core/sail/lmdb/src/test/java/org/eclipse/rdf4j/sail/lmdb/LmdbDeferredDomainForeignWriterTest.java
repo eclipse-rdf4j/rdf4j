@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -94,12 +95,35 @@ class LmdbDeferredDomainForeignWriterTest {
 				} else {
 					assertEquals(before, values.lastTransactionId());
 				}
-				Optional<RdfTermDomain> oldAfter = known(runtime, triples, old, predicate);
+				// A pooled reader can hold the snapshot from before the foreign commit; start the next one anew.
+				LmdbTestUtil.duringNativeCommitBarrier(values.getTxnManager(), () -> {
+					values.getTxnManager().reset();
+					return null;
+				});
 				try (LmdbSailStore.ReadView current = openView(backing)) {
-					Optional<RdfTermDomain> currentAfter = known(runtime, triples, current, predicate);
+					assertEquals(values.lastTransactionId(), current.valueSnapshot().txnRef().nativeTransactionId(),
+							"the current view must read the last dictionary generation");
+					// While no own writer is at work, the identity is readable and shows the foreign commit to both.
+					Optional<RdfTermDomain> oldAfter = LmdbTestUtil.observeAtRest(store,
+							() -> known(runtime, triples, old, predicate));
+					Optional<RdfTermDomain> currentAfter = LmdbTestUtil.observeAtRest(store,
+							() -> known(runtime, triples, current, predicate));
+					// An own dictionary commit hides it. The old view is still a snapshot of this owner, and the
+					// domain is true of it; the current one is later than the last own commit.
+					List<Optional<RdfTermDomain>> hidden = LmdbTestUtil
+							.duringNativeCommitBarrier(values.getTxnManager(), () -> {
+								assertEquals(-1L, values.currentOwnedDomainTransaction(),
+										"the identity must be hidden");
+								return List.of(known(runtime, triples, old, predicate),
+										known(runtime, triples, current, predicate));
+							});
 					assertAll("foreign generation authority is not borrowed by either read view",
 							() -> assertEquals(!foreign, oldAfter.isPresent(), "old paired view"),
 							() -> assertEquals(!foreign, currentAfter.isPresent(), "current paired view"),
+							() -> assertEquals(Optional.of(RdfTermDomain.IRI), hidden.get(0),
+									"old paired view during an own commit"),
+							() -> assertEquals(!foreign, hidden.get(1).isPresent(),
+									"current paired view during an own commit"),
 							() -> assertTrue(containsObject(triples, old, predicate, object),
 									"old row remains visible"),
 							() -> assertTrue(containsObject(triples, current, predicate, object),
@@ -118,7 +142,7 @@ class LmdbDeferredDomainForeignWriterTest {
 	}
 
 	private static Optional<RdfTermDomain> known(LmdbEstimatorRuntime runtime, TripleStore triples,
-			LmdbSailStore.ReadView view, long predicate) throws Exception {
+			LmdbSailStore.ReadView view, long predicate) throws IOException {
 		try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(), view.valueSnapshot())) {
 			return triples.getKnownRdfTermDomain(predicate);
 		}

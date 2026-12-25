@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -181,8 +182,12 @@ class LmdbPackedPredicateRangePlanningTest {
 				writer.add(VF.createIRI("urn:vendor:a"), IRI_PREDICATE, VF.createIRI("urn:contract:1"));
 			}
 			assertTrue(backing.getCachedRdfTermDomain(IRI_PREDICATE).isPresent(), "committed heap guarantee");
-			assertTrue(triples.currentOwnedDomainTransaction() >= 0L, "owned triple transaction after commit");
-			assertTrue(values.currentOwnedDomainTransaction() >= 0L, "owned dictionary transaction after commit");
+			// A maintenance writer can hide the current identity for an instant; a refused one fails the read.
+			assertNotNull(LmdbTestUtil.servedRdfTermDomainEvidence(store,
+					() -> readable(triples.currentOwnedDomainTransaction())), "owned triple transaction after commit");
+			assertNotNull(LmdbTestUtil.servedRdfTermDomainEvidence(store,
+					() -> readable(values.currentOwnedDomainTransaction())),
+					"owned dictionary transaction after commit");
 			assertTrue(LmdbTestUtil.knownRdfTermDomain(store, IRI_PREDICATE).isPresent(),
 					() -> "qualified paired reader before rebuild: "
 							+ backing.getTripleStore().effectiveRdfTermDomainsVersion());
@@ -695,6 +700,10 @@ class LmdbPackedPredicateRangePlanningTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static Long readable(long ownedTransaction) {
+		return ownedTransaction < 0L ? null : ownedTransaction;
 	}
 
 	private static SailRepository repository(File dataDir) {

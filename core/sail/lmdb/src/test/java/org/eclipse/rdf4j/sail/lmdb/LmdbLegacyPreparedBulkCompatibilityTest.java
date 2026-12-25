@@ -187,6 +187,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 				assertThat(ValueIds.getIdType(id)).isEqualTo(ValueIds.T_URI);
 				assertThat(ordinals.add(ValueIds.referenceOrdinal(id))).isTrue();
 			}
+			awaitDomainMarker(bulkStore);
 		} finally {
 			repository.shutDown();
 		}
@@ -215,6 +216,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			duplicateResizeChecks = backing.trackedTripleResizeCheckCount();
 			assertRows(reopened, connection, expected);
 			assertIds(reopened, ids);
+			awaitDomainMarker(reopened);
 		} finally {
 			repository.shutDown();
 		}
@@ -236,6 +238,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			for (Value dependency : List.of(OUTER, INNER, LEAF_SUBJECT, LONG_LITERAL)) {
 				assertThat(((ValueStore) collected.getValueFactory()).getId(dependency)).isEqualTo(ids.get(dependency));
 			}
+			awaitDomainMarker(collected);
 		} finally {
 			repository.shutDown();
 		}
@@ -254,6 +257,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			connection.commit();
 			expected.add(KEEPER);
 			assertRows(afterCollection, connection, expected);
+			awaitDomainMarker(afterCollection);
 		} finally {
 			repository.shutDown();
 		}
@@ -261,11 +265,9 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		try (var metadataInput = Files.newInputStream(directory.resolve("store.properties"))) {
 			reopenedProperties.load(metadataInput);
 		}
-		// A legacy-writer owner cannot qualify the derived predicate-domain marker on open, so every reopen withdraws
-		// it
-		// (RdfTermDomainQualification.beginPairedWriter, de7d35f97b) and the bulk path keeps it withheld
-		// (TripleStore.beginBulkOwnership). Every other property, including the identity, must survive unchanged.
-		expectedProperties.remove(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY);
+		// A legacy owner withdraws the derived predicate-domain marker when it opens
+		// (RdfTermDomainQualification.beginPairedWriter), rebuilds the domains and then writes the marker again. Each
+		// owner above finished that rebuild before it closed, so every property survives unchanged.
 		assertThat(reopenedProperties).as("canonical metadata keeps every protocol and capability property")
 				.isEqualTo(expectedProperties);
 		assertThat(directory.resolve("lmdbrdf.ver")).doesNotExist();
@@ -287,6 +289,14 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 				.isBetween(3, duplicateMaximumBatches + 2);
 		// Duplicate main keys do not insert secondary keys; the stream retains the aligned native path.
 		assertThat(duplicateResizeChecks).isBetween(1, input.size() + duplicateMaximumBatches + 4);
+	}
+
+	/**
+	 * An owner that closes before its post-ready worker has written the marker again leaves the store without it, and
+	 * no later owner of a legacy store writes a marker that it did not find.
+	 */
+	private static void awaitDomainMarker(LmdbStore store) throws Exception {
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 	}
 
 	private int maximumNativeBatches(int statementCount) {

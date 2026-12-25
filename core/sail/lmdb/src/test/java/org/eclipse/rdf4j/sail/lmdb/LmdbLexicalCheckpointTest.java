@@ -188,6 +188,12 @@ class LmdbLexicalCheckpointTest {
 				// A new store qualifies its RDF term domains after init(), in one statement-free commit of the triple
 				// environment. It has to precede the baseline, or it is counted as a commit of the writer below.
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			} else {
+				// Every opened store also cleans up its triple-term indexes, in one dictionary commit of a worker that
+				// the post-ready maintenance starts just before the qualification. A qualification that sees the
+				// dictionary advance after its own commit rightly starts again, with a second commit.
+				values.startIndexRebuildAfterStoreInitialization();
+				assertTrue(values.awaitIndexRebuild(30, TimeUnit.SECONDS), values.indexRebuildStatus());
 			}
 			assertEquals(startup != null, triples.hasDeferredRdfTermDomainStartup());
 			List<String> committers = new CopyOnWriteArrayList<>();
@@ -313,7 +319,8 @@ class LmdbLexicalCheckpointTest {
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 				assertFalse(triples.hasDeferredRdfTermDomainStartup(), "the term domains must be qualified");
 				assertEquals(publish ? 1 : 0, triples.getDataRevision() - revisionBefore);
-				assertEquals(publish ? 2 : 1, triples.getNativeCommitGeneration() - tripleBefore);
+				assertEquals(publish ? 2 : 1, triples.getNativeCommitGeneration() - tripleBefore,
+						() -> "native commits by " + committers);
 				assertEquals(publish ? 2 : 1, committers.size());
 				assertEquals(committers.size() - 1, committers.indexOf(POST_READY),
 						"only the last commit may come from the startup maintenance");
