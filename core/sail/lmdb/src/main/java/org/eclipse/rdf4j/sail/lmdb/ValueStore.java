@@ -1153,6 +1153,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private volatile boolean lastNativeCommitSucceeded;
 	/** Last native transaction ID whose dictionary/ref-count state this instance has established as trustworthy. */
 	private volatile long lastTrustedNativeTransactionId = -1L;
+	/** The last unbroken run of commits by the triple-term index worker, null before its first one. */
+	private volatile IndexWorkerCommits indexWorkerCommits;
 	private long closingTripleTransactionId = -1L;
 	private boolean cleanCloseInvalidated;
 	private boolean durableCleanupCloseRequested;
@@ -1214,9 +1216,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Published before writer IDs, and released only after commit or abort metadata has settled. */
 	private volatile WriterPublication writerPublication;
 
+	/** Native transactions {@code after + 1} to {@code last} of this dictionary, all committed by the index worker. */
+	private record IndexWorkerCommits(long after, long last) {
+	}
+
 	private static final class WriterPublication {
 		private final Thread owner;
 		private final WriterTransaction transaction;
+		private final DictionaryTransactionPurpose purpose;
 		private Map<String, Long> namespaceCandidates;
 		private ReverseIdCache.State<NamespaceKey> namespaceCandidateState;
 		private ValueStoreRevision namespaceCandidateRevision;
@@ -1231,9 +1238,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private boolean drainingCheckpointRange;
 		private boolean wroteTripleTerm;
 
-		private WriterPublication(Thread owner, WriterTransaction transaction) {
+		private WriterPublication(Thread owner, WriterTransaction transaction,
+				DictionaryTransactionPurpose purpose) {
 			this.owner = owner;
 			this.transaction = transaction;
+			this.purpose = purpose;
 		}
 	}
 
@@ -16018,6 +16027,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return valueStoreInitializationComplete && env != 0L && transactionId <= lastTrustedNativeTransactionId;
 	}
 
+	/**
+	 * Called before the commit becomes the last trusted one, so whoever sees its ID as the current one also sees it
+	 * here. The writer was checked to follow the last trusted commit directly.
+	 */
+	private void recordIndexWorkerCommit(long transactionId) {
+		IndexWorkerCommits previous = indexWorkerCommits;
+		long after = previous != null && previous.last() == transactionId - 1L ? previous.after() : transactionId - 1L;
+		indexWorkerCommits = new IndexWorkerCommits(after, transactionId);
+	}
+
+	/**
+	 * Whether every ID has the same value in both of these own transactions. It is known only where nothing but the
+	 * index worker has committed after the older one: it writes the indexes of triple terms and their manifest, and no
+	 * term. Any other commit, also a foreign one, is not in the run that is recorded here.
+	 *
+	 * @param current an ID that {@link #currentOwnedDomainTransaction()} has returned
+	 */
+	boolean sameTermsAsOwnedDomainTransaction(long scanned, long current) {
+		if (scanned == current) {
+			return true;
+		}
+		IndexWorkerCommits commits = indexWorkerCommits;
+		return commits != null && commits.after() <= scanned && scanned < current && current <= commits.last();
+	}
+
 	/** No snapshot, native barrier or writer authority may be retained while awaiting this state. */
 	void awaitDomainIdentityReady() throws IOException {
 		long stamp = txnManager.acquireReadBarrier();
@@ -18550,7 +18584,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			synchronized (writerAdmission) {
 				writeTxn = pp.get(0);
 				writeTxnOwner = Thread.currentThread();
-				writerPublication = new WriterPublication(Thread.currentThread(), transaction);
+				writerPublication = new WriterPublication(Thread.currentThread(), transaction, purpose);
 				replayDecision = transaction.replayDecision;
 				writerFirstAppendedId = nextId;
 				writerReusedIds.clear();
@@ -18973,6 +19007,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		ValueOverlayRegistry.Prepared overlay = prepareCompressedValueMutation(writeTxn);
 		boolean mutated = nativeMutation;
+		boolean indexesOnly = publication.purpose == DictionaryTransactionPurpose.DERIVED_INDEX && !mutated
+				&& nextId == writerFirstAppendedId;
 		long nativeId = mdb_txn_id(writeTxn);
 		long priorNativeId = lastTransactionId();
 		try {
@@ -18998,6 +19034,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				long observed = trustedPostCommitTransactionId(nativeId, priorNativeId);
 				if (startupInitializationInProgress) {
 					startupExpectedLastTransactionId = observed;
+				}
+				if (indexesOnly && observed == nativeId) {
+					recordIndexWorkerCommit(nativeId);
 				}
 				lastTrustedNativeTransactionId = observed;
 				completeCompressedValueMutation(overlay);

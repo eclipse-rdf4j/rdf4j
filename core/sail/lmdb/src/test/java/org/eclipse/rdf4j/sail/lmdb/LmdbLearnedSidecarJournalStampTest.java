@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -62,6 +63,7 @@ import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -318,7 +320,7 @@ class LmdbLearnedSidecarJournalStampTest {
 			assertTrue(failures.isEmpty(), "COVERAGE_PREREQUISITE: the staged failure was met");
 			assertEquals(List.of(RdfTermDomainStartup.REBUILD_ALL),
 					scans.stream().map(DomainScan::startup).distinct().toList());
-			// A commit of the index worker to the dictionary can make the store scan again: the last scan is published.
+			// A scan can be repeated: the last one is published.
 			DomainScan scan = scans.get(scans.size() - 1);
 			assertEquals(skipFails ? lost - 1L : lost + 1L, scan.sequence(), "the sequence that the scan has seen");
 			assertEquals(lost + 1L, triples.latestFrontierMutationSequence(), "the lost sequence is skipped");
@@ -401,6 +403,42 @@ class LmdbLearnedSidecarJournalStampTest {
 					"a later open has nothing left to skip");
 		} finally {
 			second.shutDown();
+		}
+	}
+
+	/**
+	 * A writer can hold a commit barrier while it waits for the filter statistics, so an observation never waits for
+	 * the barrier: it is dropped, and there is nothing to persist until the next one.
+	 */
+	@Test
+	@Timeout(60)
+	void anObservationThatMeetsADictionaryCommitIsDropped(@TempDir File dataDir) throws Exception {
+		LmdbStore store = openStore(dataDir);
+		try {
+			addStatement(store, "first");
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			LmdbSailStore backing = store.getBackingStore();
+			LmdbFilterSelectivityStats filters = field(backing, "filterSelectivityStats",
+					LmdbFilterSelectivityStats.class);
+			File sidecar = new File(dataDir, FILTER_SIDECAR);
+			try (PlanningStatisticsRead read = openPlanningStatistics(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				Filter filter = filter("5");
+				statistics.prepareFilterOutcome(filter, read.source(), null);
+				LmdbTestUtil.duringNativeCommitBarrier(backing.valueStore().getTxnManager(), () -> {
+					assertTrue(statistics.feedbackPublicationAllowed(), "the source itself is still current");
+					statistics.recordFilterOutcome(filter, 20L, 80L);
+					return null;
+				});
+				filters.persistIfDirty();
+				assertFalse(sidecar.exists(), "the observation was dropped");
+
+				statistics.recordFilterOutcome(filter, 20L, 80L);
+				filters.persistIfDirty();
+				assertTrue(sidecar.isFile(), "without a commit the same observation is learned");
+			}
+		} finally {
+			store.shutDown();
 		}
 	}
 
@@ -653,6 +691,9 @@ class LmdbLearnedSidecarJournalStampTest {
 
 	private static void trainAndPersistLearnedSurfaces(LmdbStore store) throws Exception {
 		LmdbSailStore backingStore = store.getBackingStore();
+		// The index worker of an open commits to the dictionary, also after the open is ready. An observation that
+		// meets such a commit is dropped, see anObservationThatMeetsADictionaryCommitIsDropped.
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		try (PlanningStatisticsRead read = openPlanningStatistics(store)) {
 			LmdbEvaluationStatistics statistics = read.statistics();
 			Filter filter = filter("5");

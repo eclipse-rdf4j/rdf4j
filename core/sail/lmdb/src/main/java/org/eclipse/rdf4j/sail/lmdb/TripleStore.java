@@ -1962,19 +1962,29 @@ class TripleStore implements Closeable {
 	}
 
 	/** Check a detached paired scan without retaining either native reader or its admission barrier. */
-	boolean deferredDomainPlanCurrent(DeferredRdfTermDomainPlan plan) throws IOException {
+	DeferredDomainValidity deferredDomainPlanValidity(DeferredRdfTermDomainPlan plan) throws IOException {
 		if (plan.startup() != deferredRdfTermDomainStartup) {
-			return false;
+			return DeferredDomainValidity.CHANGED;
 		}
 		boolean bootstrap = plan.startup() == RdfTermDomainStartup.REBUILD_ALL
 				&& expectedNativeTransactionId < 0L && scannedDomainTransactionId < 0L;
 		long currentTriples = bootstrap ? currentUnownedDomainTransaction() : currentOwnedDomainTransaction();
 		long currentValues = valueStore.currentOwnedDomainTransaction();
-		return currentTriples >= 0L && currentValues >= 0L && currentTriples == plan.tripleTransaction()
-				&& currentValues == plan.valueTransaction();
+		if (currentTriples < 0L || currentValues < 0L) {
+			return DeferredDomainValidity.UNAVAILABLE;
+		}
+		return currentTriples == plan.tripleTransaction()
+				&& valueStore.sameTermsAsOwnedDomainTransaction(plan.valueTransaction(), currentValues)
+						? DeferredDomainValidity.VALID
+						: DeferredDomainValidity.CHANGED;
 	}
 
-	/** Caller owns the paired store's publication and sink authority, but holds no native reader. */
+	/**
+	 * Caller owns the paired store's publication and sink authority, but holds no native reader.
+	 *
+	 * @return whether the publication is prepared. A plan that was refused is as it was before: it can be offered again
+	 *         if {@link #deferredDomainPlanValidity} still accepts it.
+	 */
 	boolean publishDeferredRdfTermDomains(DeferredRdfTermDomainPlan plan) throws IOException {
 		if (plan.startup() != deferredRdfTermDomainStartup) {
 			return false;
@@ -1986,7 +1996,7 @@ class TripleStore implements Closeable {
 						.addExact(plan.tripleTransaction(), 1L)) {
 			throw new IOException("TripleStore observed an intervening native writer for predicate domains");
 		}
-		if (!deferredDomainPlanCurrent(plan)) {
+		if (deferredDomainPlanValidity(plan) != DeferredDomainValidity.VALID) {
 			return false;
 		}
 		long qualifiedTriples = plan.tripleTransaction();
@@ -2006,7 +2016,8 @@ class TripleStore implements Closeable {
 					}
 					return false;
 				}
-				if (ownedValues < 0L || ownedValues != plan.valueTransaction()) {
+				if (ownedValues < 0L
+						|| !valueStore.sameTermsAsOwnedDomainTransaction(plan.valueTransaction(), ownedValues)) {
 					return false;
 				}
 				// These direct domain writes have no entries in the statement mutation journal.
@@ -2096,7 +2107,8 @@ class TripleStore implements Closeable {
 			// validated against these same transactions before it becomes visible (see
 			// validateDeferredRdfTermDomainPublication), after waiting for the identity without any authority held.
 			if (afterTriples >= 0L && afterTriples != qualifiedTriples
-					|| afterValues >= 0L && afterValues != plan.valueTransaction()) {
+					|| afterValues >= 0L
+							&& !valueStore.sameTermsAsOwnedDomainTransaction(plan.valueTransaction(), afterValues)) {
 				if (committed) {
 					withdrawCommittedDeferredDomains();
 				}
@@ -2139,10 +2151,10 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	/** Outcome of checking a prepared domain publication against the live native identity. */
+	/** Outcome of checking a scan, or the publication prepared from it, against the live native identity. */
 	enum DeferredDomainValidity {
 		VALID,
-		/** The pair, the profile or the pending plan no longer matches: the committed domain cannot be activated. */
+		/** The pair, the profile or the pending plan no longer matches: only a new scan can be published. */
 		CHANGED,
 		/** The identity could not be read at this instant (native lock or writer gate busy): wait and ask again. */
 		UNAVAILABLE
@@ -2160,7 +2172,8 @@ class TripleStore implements Closeable {
 			// A negative identity is "not readable now", never evidence that another writer advanced the store.
 			return DeferredDomainValidity.UNAVAILABLE;
 		}
-		return triples == pending.tripleTransaction() && values == pending.plan().valueTransaction()
+		return triples == pending.tripleTransaction()
+				&& valueStore.sameTermsAsOwnedDomainTransaction(pending.plan().valueTransaction(), values)
 				&& (properties.ownerLocalLegacyRdfTermDomains
 						|| properties.hasAvailableRdfTermDomainsVersion(currentRdfTermDomainsVersion()))
 								? DeferredDomainValidity.VALID

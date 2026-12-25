@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -204,12 +203,8 @@ class LmdbOutdatedDomainVersionTest {
 
 	private ObservedStore open(LmdbStoreConfig config, boolean leaveOutImport) throws Exception {
 		ObservedStore store = new ObservedStore(data, config, leaveOutImport);
-		try {
-			store.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-		} finally {
-			store.indexWorkerMayCommit.countDown();
-		}
+		store.init();
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 		return store;
 	}
 
@@ -246,15 +241,9 @@ class LmdbOutdatedDomainVersionTest {
 			Set<String> literalNames, Optional<RdfTermDomain> value, Optional<RdfTermDomain> name) {
 	}
 
-	/**
-	 * Records each scan of its open. It can also leave out the domains of an initial import.
-	 * <p>
-	 * Every reopen starts an index worker that commits once to the dictionary. A scan that has begun before that commit
-	 * is repeated after it, so the worker is held until the domains are published.
-	 */
+	/** Records each scan of its open. It can also leave out the domains of an initial import. */
 	private static final class ObservedStore extends LmdbStore {
 		private final List<RdfTermDomainStartup> scans = new CopyOnWriteArrayList<>();
-		private final CountDownLatch indexWorkerMayCommit = new CountDownLatch(1);
 		private final boolean leaveOutImport;
 
 		private ObservedStore(File directory, LmdbStoreConfig config, boolean leaveOutImport) {
@@ -266,13 +255,7 @@ class LmdbOutdatedDomainVersionTest {
 		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
 				throws IOException {
 			return new LmdbSailStore(directory, properties, config,
-					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
-							valueConfig) {
-						@Override
-						void beforeTermIndexMaintenanceForTest() throws InterruptedException {
-							indexWorkerMayCommit.await();
-						}
-					},
+					null,
 					(tripleDirectory, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDirectory,
 							tripleProperties, tripleConfig, values) {
 						@Override

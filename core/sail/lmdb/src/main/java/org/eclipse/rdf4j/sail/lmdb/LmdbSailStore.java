@@ -8464,14 +8464,19 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	/** Scans a paired snapshot first, then publishes only after fresh writer and generation validation. */
+	/**
+	 * Scans a paired snapshot first, then publishes only after fresh writer and generation validation. A scan reads
+	 * every statement, so it is kept while an attempt only has to wait, and repeated once the data has changed.
+	 */
 	private void initializeDeferredRdfTermDomains() throws IOException {
 		IOException firstCapacity = null;
+		TripleStore.DeferredRdfTermDomainPlan plan = null;
 		while (!closing && tripleStore.hasDeferredRdfTermDomainStartup()) {
-			TripleStore.DeferredRdfTermDomainPlan plan;
-			try (ReadView view = openDomainMaintenanceReadView()) {
-				view.ensureNativeSnapshotsValid();
-				plan = tripleStore.scanDeferredRdfTermDomains(view.tripleTxn(), view.valueSnapshot());
+			if (plan == null) {
+				try (ReadView view = openDomainMaintenanceReadView()) {
+					view.ensureNativeSnapshotsValid();
+					plan = tripleStore.scanDeferredRdfTermDomains(view.tripleTxn(), view.valueSnapshot());
+				}
 			}
 			boolean waitForWriter = false;
 			boolean waitForSink = false;
@@ -8488,8 +8493,12 @@ class LmdbSailStore implements SailStore {
 				waitForWriter = true;
 			} else {
 				try (DeferredDomainNativeAttempt attempt = registerDeferredDomainNativeAttempt(domainOwner, lease)) {
-					if (!tripleStore.deferredDomainPlanCurrent(plan)) {
+					TripleStore.DeferredDomainValidity validity = tripleStore.deferredDomainPlanValidity(plan);
+					if (validity != TripleStore.DeferredDomainValidity.VALID) {
 						retry = true;
+						if (validity == TripleStore.DeferredDomainValidity.CHANGED) {
+							plan = null;
+						}
 					} else {
 						// The preceding generation check releases both read barriers before native begin can wait.
 						tripleStore.beginDeferredDomainNativeWriter(attempt.nativeOwner);
@@ -8527,11 +8536,14 @@ class LmdbSailStore implements SailStore {
 						throw unavailable;
 					}
 					waitForCommitBarrier = true;
+					// The attempt has begun to write, which can have changed what the plan holds.
+					plan = null;
 				} catch (TripleStore.MapFullException | LmdbUtil.MapFullException full) {
 					if (capacity != full) {
 						// A capacity exception from owner cleanup is not a retryable write failure.
 						throw full;
 					}
+					plan = null;
 				} catch (IOException | RuntimeException | Error failure) {
 					if (prepared) {
 						abandonDeferredRdfTermDomains(failure);
@@ -8551,6 +8563,7 @@ class LmdbSailStore implements SailStore {
 					abandonDeferredRdfTermDomains(failure);
 					throw failure;
 				}
+				plan = null;
 				continue;
 			}
 			if (capacity != null) {
@@ -8589,7 +8602,7 @@ class LmdbSailStore implements SailStore {
 					throw firstCapacity;
 				}
 			} else if (waitForWriter) {
-				// Rescan after the conflicting logical writer has released its authority.
+				// Only once the conflicting writer has released its authority can the scan be judged again.
 				awaitWriterRelease();
 			} else if (waitForPublication) {
 				awaitDomainPublicationAdmission();
