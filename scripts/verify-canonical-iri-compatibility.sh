@@ -110,17 +110,18 @@ if ${regenerate} || ${regenerate_unsupported}; then
     fixture_versions=()
     if ${regenerate}; then fixture_versions+=(2); fi
     if ${regenerate_unsupported}; then fixture_versions+=(6); fi
+    vector_option=$("$repo_root/scripts/java-vector-option.sh" java)
     for version in "${fixture_versions[@]}"; do
         commit=${release_commit}
         if [[ ${version} == 6 ]]; then
             commit=${format_six_commit}
         fi
         mkdir -p "${generation}/format-${version}"
-        java -ea -cp "$(cat "${work_root}/format-${version}/classpath.txt")" \
+        java ${vector_option:+"$vector_option"} -ea -cp "$(cat "${work_root}/format-${version}/classpath.txt")" \
             org.eclipse.rdf4j.sail.lmdb.CanonicalIriCompatibilityProcess create \
             "${generation}/format-${version}/store" "${generation}/format-${version}/manifest.properties" \
             "${commit}" >"${generation}/format-${version}/producer.log" 2>&1
-        java -ea -cp "$(cat "${work_root}/format-${version}/classpath.txt")" \
+        java ${vector_option:+"$vector_option"} -ea -cp "$(cat "${work_root}/format-${version}/classpath.txt")" \
             org.eclipse.rdf4j.sail.lmdb.CanonicalIriCompatibilityProcess verify \
             "${generation}/format-${version}/store" "${generation}/format-${version}/manifest.properties" \
             >"${generation}/format-${version}/original-reopen.log" 2>&1

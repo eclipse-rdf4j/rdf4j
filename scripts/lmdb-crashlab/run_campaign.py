@@ -159,7 +159,7 @@ def prepare_guest_inputs(root: Path, results: Path, qemu_root: Path, inputs: dic
     sources = [inputs["backend"], GUEST_DIR / "Rdf4jCrashlabOracle.java",
                GUEST_DIR / "CrashPostBaselineWriterMain.java", GUEST_DIR / "writer-controller.py",
                GUEST_DIR / "boot-writer.sh", GUEST_DIR / "boot-recovery.sh",
-               GUEST_DIR / "bootstrap-user-data.yaml.in"]
+               SCRIPT_DIR.parent / "java-vector-option.sh", GUEST_DIR / "bootstrap-user-data.yaml.in"]
     source_hashes = [{"path": str(path), "sha256": sha256_file(path)} for path in sources]
     manifest = {
         "repo_root": str(inputs["repo_root"]),
