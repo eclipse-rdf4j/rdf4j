@@ -45,7 +45,7 @@ class LmdbNativeHashPostingTest {
 
 	@Test
 	void recordsAutomaticJoinedLabels(@TempDir File directory, TestReporter reporter) {
-		checkJoinedLabels(directory, reporter);
+		checkJoinedLabels(directory, reporter, false);
 	}
 
 	@Test
@@ -55,10 +55,20 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void screensJoinedLabelsOnceAcrossBatches(@TempDir File directory) {
-		checkJoinedLabels(directory, null);
+		checkJoinedLabels(directory, null, false);
 	}
 
-	private static void checkJoinedLabels(File directory, TestReporter automatic) {
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "true")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void pricesSurvivingKeysAndSkipsRefusedHashBuilds(@TempDir File directory) {
+		checkJoinedLabels(directory, null, true);
+	}
+
+	private static void checkJoinedLabels(File directory, TestReporter automatic, boolean checkAdmission) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -111,30 +121,36 @@ class LmdbNativeHashPostingTest {
 			assertThat(expected).hasSize(514);
 			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128")).hasSize(4);
 			if (automatic != null) {
-				var query = actual.prepareTupleQuery(SELECT);
-				long builds = LmdbNativeHashJoin.BUILDS.get();
-				long batches = LmdbNativeHashJoin.PROBE_BATCHES.get();
-				long merges = LmdbNativeMergeJoin.JOINS.get();
-				try (var rows = query.evaluate()) {
-					assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+				recordAutomatic(actual, SELECT, expected, automatic);
+				for (String text : keyFilters()) {
+					recordAutomatic(actual, text, reference(generic, text), automatic);
 				}
-				long hash = LmdbNativeHashJoin.BUILDS.get() - builds;
-				long output = LmdbNativeHashJoin.PROBE_BATCHES.get() - batches;
-				long merge = LmdbNativeMergeJoin.JOINS.get() - merges;
-				var telemetry = query.explain(Explanation.Level.Telemetry);
-				automatic.publishEntry("automatic", "hashBuilds=" + hash + " hashBatches=" + output
-						+ " mergeJoins=" + merge + " " + telemetry.toJson());
-				assertThat(telemetry.toString()).contains("nativeExecutionPath=");
 				return;
 			}
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			if (checkAdmission) {
+				checkSurvivingKeysAndRefusal(actual, generic, budget);
+				return;
+			}
 			String work = verifyHash(actual, SELECT, expected);
 			assertThat(budget.usedBytes()).isZero();
 			assertThat(work).contains("lexicalPostingFiltersActual=1", "lexicalPostingRejectsActual=")
 					.doesNotContain("lexicalCandidateScansActual=")
 					.containsPattern("nativeRowTermDomainEvaluationsActual=[1-9][0-9]{2}\\b");
 			assertThat(work).containsPattern("lexicalPostingProbesActual=8[.][0-9]+K");
+			for (String text : keyFilters()) {
+				var filtered = reference(generic, text);
+				assertThat(filtered).hasSize(512);
+				assertThat(filtered).noneMatch(row -> row.getValue("item").stringValue().equals("urn:i32"));
+				assertThat(filtered).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128"))
+						.hasSize(4);
+				assertThat(verifyHash(actual, text, filtered))
+						.containsPattern("lexicalPostingFiltersActual=1\\b")
+						.containsPattern("lexicalPostingRejectsActual=9[.][0-9]+K")
+						.doesNotContain("lexicalCandidateScansActual=");
+				assertThat(budget.usedBytes()).isZero();
+			}
 			var early = (SailTupleQuery) actual.prepareTupleQuery(SELECT);
 			early.setForcedLmdbExecutionStrategy("batch");
 			try (var rows = early.evaluate()) {
@@ -160,6 +176,10 @@ class LmdbNativeHashPostingTest {
 			LmdbNativeHashJoin.queryMemoryOverride = refused;
 			assertThat(verifyHash(actual, SELECT, expected)).doesNotContain("lexicalPostingFiltersActual=",
 					"lexicalPostingRejectsActual=");
+			for (String text : keyFilters()) {
+				assertThat(verifyHash(actual, text, reference(generic, text)))
+						.doesNotContain("lexicalPostingFiltersActual=", "lexicalPostingRejectsActual=");
+			}
 			assertThat(refused.usedBytes()).isZero();
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			for (var connection : List.of(actual, generic)) {
@@ -174,6 +194,80 @@ class LmdbNativeHashPostingTest {
 			repository.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkSurvivingKeysAndRefusal(SailRepositoryConnection actual, SailRepositoryConnection generic,
+			LmdbQueryMemoryManager budget) {
+		String broad = keyFilters().get(0);
+		var expected = reference(generic, broad);
+		assertThat(expected).hasSize(512);
+		assertThat(verifyHash(actual, broad, expected)).contains("lexicalPostingFiltersActual=1");
+		assertThat(budget.usedBytes()).isZero();
+
+		// Reversing the source groups does not force the optimizer to reverse its filter order.
+		// Keep both key predicates identical apart from selectivity and verify physical work.
+		for (String text : keyFilters()) {
+			String prefix = text.replace("!sameTerm(?item, <urn:i32>)", "STRSTARTS(STR(?item), 'urn:i')");
+			var all = reference(generic, prefix);
+			assertThat(all).hasSize(514);
+			assertThat(verifyHash(actual, prefix, all)).contains("lexicalPostingFiltersActual=1");
+			String thin = prefix.replace("'urn:i'", "'urn:i816'");
+			var filtered = reference(generic, thin);
+			assertThat(filtered).hasSize(2)
+					.allMatch(row -> row.getValue("item").stringValue().equals("urn:i8160"));
+			assertThat(verifyHash(actual, thin, filtered)).doesNotContain("lexicalPostingFiltersActual=",
+					"lexicalPostingProbesActual=", "lexicalPostingRejectsActual=");
+			assertThat(budget.usedBytes()).isZero();
+		}
+
+		// Leave enough room for the posting and memo (~80 KiB), but refuse the member table.
+		long bytes = 128L << 10;
+		assertThat(LmdbNativeHashJoin.estimateBuildBytes(8193, 1, 0)).isGreaterThan(bytes);
+		var refused = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+		LmdbNativeHashJoin.queryMemoryOverride = refused;
+		var query = (SailTupleQuery) actual.prepareTupleQuery(broad);
+		query.setForcedLmdbExecutionStrategy("batch");
+		long builds = LmdbNativeHashJoin.BUILDS.get();
+		long preflights = LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get();
+		try (var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isGreaterThan(preflights);
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+		assertThat(refused.usedBytes()).isZero();
+		long beforeExplain = LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get();
+		assertThat(query.explain(Explanation.Level.Telemetry).toString()).contains("nativeExecutionPath=batch,")
+				.doesNotContain("lexicalPostingFiltersActual=", "lexicalPostingProbesActual=",
+						"lexicalPostingRejectsActual=");
+		assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isGreaterThan(beforeExplain);
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+		assertThat(refused.usedBytes()).isZero();
+	}
+
+	// Separate pattern groups preserve two independent predicate masks through join flattening.
+	private static List<String> keyFilters() {
+		String member = "{ ?item <urn:member> <urn:company> FILTER(!sameTerm(?item, <urn:i32>)) }";
+		String label = "{ ?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
+		String select = "SELECT ?item ?label WHERE { %s %s }";
+		return List.of(select.formatted(member, label), select.formatted(label, member));
+	}
+
+	private static void recordAutomatic(SailRepositoryConnection actual, String text, List<BindingSet> expected,
+			TestReporter reporter) {
+		var query = actual.prepareTupleQuery(text);
+		long builds = LmdbNativeHashJoin.BUILDS.get();
+		long batches = LmdbNativeHashJoin.PROBE_BATCHES.get();
+		long merges = LmdbNativeMergeJoin.JOINS.get();
+		try (var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		long hash = LmdbNativeHashJoin.BUILDS.get() - builds;
+		long output = LmdbNativeHashJoin.PROBE_BATCHES.get() - batches;
+		long merge = LmdbNativeMergeJoin.JOINS.get() - merges;
+		var telemetry = query.explain(Explanation.Level.Telemetry);
+		reporter.publishEntry("automatic", text + " hashBuilds=" + hash + " hashBatches=" + output
+				+ " mergeJoins=" + merge + " " + telemetry.toJson());
+		assertThat(telemetry.toString()).contains("nativeExecutionPath=");
 	}
 
 	private static List<BindingSet> reference(SailRepositoryConnection generic, String query) {

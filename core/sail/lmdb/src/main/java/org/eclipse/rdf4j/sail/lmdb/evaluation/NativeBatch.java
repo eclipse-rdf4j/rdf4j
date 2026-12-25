@@ -460,6 +460,16 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		return arg;
 	}
 
+	// A preceding key filter can thin or fully reject hash batches. Price against the first
+	// nonempty surviving selection and never start a posting on a hash fallback.
+	private boolean activeHashJoin() {
+		BatchCursor input = arg;
+		while (input instanceof FilterBatchCursor preceding) {
+			input = preceding.arg;
+		}
+		return input instanceof HashJoinBatchCursor hash && hash.fallback == null;
+	}
+
 	@Override
 	public int fill(NativeBatch batch) throws IOException {
 		if (closed) {
@@ -469,8 +479,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
-			if (observedRows == 0 && labels != null && arg instanceof HashJoinBatchCursor hash
-					&& hash.fallback == null) {
+			if (observedRows == 0 && labels != null && activeHashJoin()) {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
 				if (posting != null) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);

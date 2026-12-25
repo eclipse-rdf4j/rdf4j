@@ -855,22 +855,40 @@ final class LmdbNativeHashJoin {
 		BatchCursor open(MultiJoinPlan plan, RowState row, int capacity) {
 			BatchCursor cursor = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
 					probe, build, row, keySlots, capacity, maxBuildRows, buildRowsEstimate);
-			// Only one mandatory producer may supply the filtered object. Never infer its plane
-			// from a shared hash key, a pre-bound slot or a composite build.
-			if (plan.filters.length == 1 && build instanceof PatternPlan other && !row.encounterOrderRequired
-					&& !row.hashedExpressionDomains && !row.remainingDemand().bounded()
-					&& LmdbNativeStructuralPlan.cleanInput(row)) {
-				var condition = plan.filters[0];
-				long mask = condition.mask;
-				if (Long.bitCount(mask) == 1 && ((probe.producedMask() ^ other.producedMask()) & mask) != 0
-						&& condition.filter.batchReadMask() == mask) {
-					PatternPlan labels = (probe.producedMask() & mask) != 0 ? probe : other;
-					if (labels.o.slot == Long.numberOfTrailingZeros(mask)) {
-						return new FilterBatchCursor(cursor, condition.filter, row, mask, labels);
-					}
-				}
+			if (plan.filters.length == 0 || !(build instanceof PatternPlan other) || row.encounterOrderRequired
+					|| row.hashedExpressionDomains || row.remainingDemand().bounded()
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 			}
-			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			// Keep all key predicates at their original positions. At most one remaining condition
+			// can own a posting, and only for a fresh object from one mandatory producer.
+			long keys = HashJoinBatchCursor.maskOf(keySlots);
+			MaskedFilter candidate = null;
+			for (var condition : plan.filters) {
+				if (condition.mask != 0 && (condition.mask & ~keys) == 0
+						&& condition.filter.capabilities().replaySafe()
+						&& condition.filter.capabilities().correlationReads() == condition.mask) {
+					continue;
+				}
+				if (candidate != null || Long.bitCount(condition.mask) != 1
+						|| ((probe.producedMask() ^ other.producedMask()) & condition.mask) == 0
+						|| condition.filter.batchReadMask() != condition.mask) {
+					return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+				}
+				candidate = condition;
+			}
+			if (candidate == null) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			PatternPlan labels = (probe.producedMask() & candidate.mask) != 0 ? probe : other;
+			if (labels.o.slot != Long.numberOfTrailingZeros(candidate.mask)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			for (var condition : plan.filters) {
+				cursor = new FilterBatchCursor(cursor, condition.filter, row, condition.mask,
+						condition == candidate ? labels : null);
+			}
+			return cursor;
 		}
 
 		BatchCursor openBushy(JoinPlan plan, RowState row, int capacity) {
