@@ -52,6 +52,15 @@ by default each have a 300-second timeout. Curl times HTTP/1.1 POST through
 complete download. ASK requests SPARQL JSON, all other queries request TSV.
 Temporary responses are removed on normal completion and exceptions.
 
+On macOS, optionally append `--server-pid "$SERVER_PID"` with the local RDF4J
+JVM's PID. This adds `pageins`, `read_bytes` and `written_bytes` to each row.
+The client samples process counters immediately before and after curl, outside
+curl's timer. Verify the PID belongs to the endpoint and keep the server idle
+apart from the benchmark. Background JVM work contributes to these deltas.
+They cannot distinguish random from sequential I/O or identify the file read.
+Sampling stops with an error if the process changes or a counter decreases.
+Omit the option for the original six-column format.
+
 The output records milliseconds, bytes, response SHA-256 and the Boolean,
 scalar count or number of data rows. Repeats must match run 0 on unordered
 TSV row multisets, ordered grouped output, counts and Boolean answers.

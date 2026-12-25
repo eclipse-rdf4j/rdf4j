@@ -123,7 +123,26 @@ def check_identifiers(name, data, value):
             raise ValueError(f"{name} returned different identifier bindings")
 
 
-def measure(endpoint, queries, output, repeats):
+def process_sampler(pid):
+    """Read process-wide counters from macOS sys/resource.h rusage_info_v2."""
+    if sys.platform != "darwin" or not 0 < pid < 2**31:
+        raise ValueError("Server I/O sampling requires macOS and a positive server PID")
+    import ctypes as c
+
+    read = c.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    read.argtypes = [c.c_int, c.c_int, c.c_void_p]
+    # The 16-byte UUID precedes 18 uint64 fields in version 2.
+    info = (c.c_uint64 * 20)()
+
+    def sample():
+        if read(pid, 2, info) != 0:
+            raise OSError(c.get_errno(), f"Cannot sample server PID {pid}")
+        return info[10], info[6], info[18], info[19]
+
+    return sample
+
+
+def measure(endpoint, queries, output, repeats, *, sample=None):
     if repeats < 1:
         raise ValueError("At least one measured repeat is required")
     check_repository(endpoint)
@@ -131,19 +150,35 @@ def measure(endpoint, queries, output, repeats):
     with output.open("x", newline="", encoding="utf-8") as log, tempfile.TemporaryDirectory(
             dir=output.parent) as scratch:
         writer = csv.writer(log, delimiter="\t", lineterminator="\n")
-        writer.writerow("query run ms bytes sha256 answer".split())
+        fields = "query run ms bytes sha256 answer".split()
+        if sample is not None:
+            fields.extend(["pageins", "read_bytes", "written_bytes"])
+        writer.writerow(fields)
+        process_start = None
         body = Path(scratch) / "reply"
         for name, query in queries:
             times = []
             for run in range(repeats + 1):
+                if sample is not None:
+                    start, *before = sample()
+                    if process_start is None:
+                        process_start = start
+                    if start != process_start:
+                        raise ValueError("Server process changed between requests")
                 ms, size = request(endpoint, query, name.startswith("06-"), body)
+                changes = []
+                if sample is not None:
+                    end, *after = sample()
+                    changes = [b - a for a, b in zip(before, after)]
+                    if end != start or min(changes) < 0:
+                        raise ValueError(f"Server changed or counters decreased during {name}")
                 data = body.read_bytes()
                 if size != len(data):
                     raise ValueError(f"Incomplete response for {name}")
                 value = answer(name[:2], data)
                 if name[:2] >= "19":
                     check_identifiers(name, data, value)
-                writer.writerow([name, run, round(ms, 3), size, hashlib.sha256(data).hexdigest(), value])
+                writer.writerow([name, run, round(ms, 3), size, hashlib.sha256(data).hexdigest(), value, *changes])
                 log.flush()
                 if run == 0:
                     first, first_ms = signature(name[:2], data, value), ms
@@ -164,6 +199,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="New extension output TSV")
     parser.add_argument("--port", type=int, default=18897)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--server-pid", type=int, help="Include macOS server page-ins and disk bytes per request")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--misses", action="store_true", help="Run only verified misses 25–28")
     group.add_argument("--outside", action="store_true", help="Run only outside-alphabet searches 29–36")
@@ -171,4 +207,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     measure(f"http://127.0.0.1:{args.port}/rdf4j-server/repositories/truthy",
             workload(identifiers=args.identifiers, misses=args.misses, outside=args.outside),
-            args.output, args.repeats)
+            args.output, args.repeats,
+            sample=process_sampler(args.server_pid) if args.server_pid is not None else None)

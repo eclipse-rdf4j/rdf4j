@@ -10,6 +10,31 @@ import extension as ext
 
 
 class ExtensionTest(unittest.TestCase):
+    @patch("extension.check_repository")
+    @patch("extension.request")
+    def test_process_samples(self, request, check):
+        def fake(endpoint, path, ask, body):
+            body.write_bytes(b'{"boolean":true}')
+            return 10.0, 16
+
+        request.side_effect = fake
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "report.tsv"
+            samples = iter([(1, 4, 20, 3), (1, 9, 50, 8), (1, 40, 110, 30), (1, 40, 110, 31)])
+            ext.measure("url", [ext.workload()[5]], out, 1, sample=lambda: next(samples))
+            with out.open() as report:
+                rows = list(csv.DictReader(report, delimiter="\t"))
+            self.assertEqual([("5", "30", "5"), ("0", "0", "1")],
+                             [(r["pageins"], r["read_bytes"], r["written_bytes"]) for r in rows])
+            for i, last in enumerate([(2, 9, 50, 8), (1, 3, 50, 8), (1, 9, 19, 8), (1, 9, 50, 2)]):
+                samples = iter([(1, 4, 20, 3), last])
+                with self.assertRaises(ValueError):
+                    ext.measure("url", [ext.workload()[5]], out.with_suffix(f".{i}"), 1, sample=lambda: next(samples))
+
+            samples = iter([(1, 4, 20, 3), (1, 9, 50, 8), (2, 40, 110, 30)])
+            with self.assertRaisesRegex(ValueError, "between requests"):
+                ext.measure("url", [ext.workload()[5]], out.with_suffix(".restart"), 1, sample=lambda: next(samples))
+
     def test_manifest(self):
         self.assertEqual(18, len(ext.workload()))
         with tempfile.TemporaryDirectory() as root:
@@ -65,6 +90,7 @@ class ExtensionTest(unittest.TestCase):
             ext.measure("url", [ext.workload()[5]], out, 2)
             with out.open() as report:
                 rows = list(csv.DictReader(report, delimiter="\t"))
+            self.assertEqual("query run ms bytes sha256 answer".split(), list(rows[0]))
             self.assertEqual(["0", "1", "2"], [row["run"] for row in rows])
             self.assertTrue(all(call.args[2] for call in request.call_args_list))
             self.assertEqual([out], list(out.parent.iterdir()))
