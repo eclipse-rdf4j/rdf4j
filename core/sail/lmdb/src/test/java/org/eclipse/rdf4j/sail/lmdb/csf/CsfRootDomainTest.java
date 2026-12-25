@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
@@ -147,6 +148,105 @@ class CsfRootDomainTest {
 					assertThat(second.copiedRows).isZero();
 					assertThat(a.alignedBatches).isPositive();
 				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	void alignedJoinDotsPackedStartsWithoutRewritingBothColumns() {
+		try (var index = varyingWeights(1283, false)) {
+			var a = index.keyDomain(0, 0).pageCursor();
+			var b = index.keyDomain(1, 0).pageCursor();
+			long[] left = new long[1024];
+			long[] right = new long[1024];
+			int base = 0;
+			while (a.advance()) {
+				assertThat(b.advance()).isTrue();
+				assertThat(a.roots()).isEqualTo(b.roots());
+				long expected = 0;
+				for (int i = base; i < base + a.roots(); i++) {
+					expected += (1 + i % 2) * (1 + i / 2 % 2);
+				}
+				assertThat(a.alignedDegreeProduct(b, left, right)).isEqualTo(expected);
+				// The bulk decoder writes the original offsets once. Neither column needs another row-wise write.
+				long x = 0;
+				long y = 0;
+				for (int i = 0; i < a.roots(); i++) {
+					assertThat(left[i]).isEqualTo(x);
+					assertThat(right[i]).isEqualTo(y);
+					x += 1 + (base + i) % 2;
+					y += 1 + (base + i) / 2 % 2;
+				}
+				base += a.roots();
+			}
+			assertThat(b.advance()).isFalse();
+			assertThat(base).isEqualTo(1283);
+			checkDirectProduct(index, 320 * 9 + 5, 2);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "true")
+	void alignedDegreePlanesRetainExactWeights() {
+		checkVaryingProduct(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	void alignedSeparateContextCountsRetainExactWeights() {
+		checkVaryingProduct(true);
+	}
+
+	private static void checkVaryingProduct(boolean contexts) {
+		try (var index = varyingWeights(259, contexts)) {
+			var b = index.keyDomain(1, 0).pageCursor();
+			assertThat(b.advance()).isTrue();
+			assertThat(b.hasUnitFiberWeights()).isEqualTo(!contexts);
+			if (!contexts) {
+				assertThat(b.copyRootDegreePlanes(new long[259], new long[259])).isOne();
+			}
+			// Every four rows contribute 1 + 2 + 2 + 4, with the last three contributing 5.
+			checkDirectProduct(index, 64 * 9 + 5, 1);
+		}
+	}
+
+	private static void checkDirectProduct(ImmutablePagedQuadCsfIndex index, int expected, int batches) {
+		for (int left = 0; left < 2; left++) {
+			try (var first = directCursor(index, left, 0); var second = directCursor(index, 1 - left, 0)) {
+				var firstCopies = first.observePageCopies();
+				var secondCopies = second.observePageCopies();
+				assertThat(StructuralCountCursor.degreePlaneProduct(first, second)).isEqualTo(expected);
+				assertThat(first.alignedBatches).isEqualTo(batches);
+				assertThat(firstCopies.copiedRows).isZero();
+				assertThat(secondCopies.copiedRows).isZero();
+			}
+		}
+	}
+
+	private static ImmutablePagedQuadCsfIndex varyingWeights(int rows, boolean contexts) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
+			feedVaryingWeights(sizing, rows, contexts);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedVaryingWeights(builder, rows, contexts);
+				return builder.finishIndex();
+			}
+		}
+	}
+
+	private static void feedVaryingWeights(ImmutablePagedQuadCsfIndex.Builder builder, int rows, boolean contexts) {
+		for (int p = 0; p < 2; p++) {
+			for (int i = 0; i < rows; i++) {
+				builder.beginRow(p, 0, key(i + 1));
+				builder.pair(key(1), 0);
+				if ((i & (1 << p)) != 0) {
+					if (p == 1 && contexts) {
+						builder.pair(key(1), key(3));
+					} else {
+						builder.pair(key(2), 0);
+					}
+				}
+				builder.endRow();
 			}
 		}
 	}

@@ -6626,14 +6626,42 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (peerMin == other.current.summaryInt(other.page, CsfShard.MAX_ROW_DEGREE)) {
 				return peerMin * first;
 			}
-			copyDegrees(a, current.summaryInt(page, 0), rows, fibers(), Math.toIntExact(first), 0, rows, left, 0);
-			copyDegrees(b, other.current.summaryInt(other.page, 0), rows, other.fibers(), Math.toIntExact(second),
-					0, rows, right, 0);
+			int flags = current.summaryInt(page, 0);
+			int peerFlags = other.current.summaryInt(other.page, 0);
+			if (packedQuadStarts(flags) && packedQuadStarts(peerFlags)) {
+				copyStarts(a, rows, left);
+				copyStarts(b, rows, right);
+				// Page totals are the exclusive ends of the last rows. Fold both differences into the dot
+				// product instead of rewriting both columns as counts and reading them again.
+				long sum = 0;
+				for (int i = rows - 1; i >= 0; i--) {
+					long x = left[i];
+					long y = right[i];
+					sum += (first - x) * (second - y);
+					first = x;
+					second = y;
+				}
+				return sum;
+			}
+			copyDegrees(a, flags, rows, fibers(), Math.toIntExact(first), 0, rows, left, 0);
+			copyDegrees(b, peerFlags, rows, other.fibers(), Math.toIntExact(second), 0, rows, right, 0);
 			long sum = 0;
 			for (int i = 0; i < rows; i++) {
 				sum += left[i] * right[i];
 			}
 			return sum;
+		}
+
+		private static boolean packedQuadStarts(int flags) {
+			int mask = CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR
+					| CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE | CompactCsfPageFormat.FLAG_FIBER_PLANES;
+			return (flags & mask) == CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR;
+		}
+
+		private static void copyStarts(long header, int rows, long[] target) {
+			long starts = header
+					+ CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
+			PackedLongVector.nativeCopy(starts, rows, 0, rows, target, 0);
 		}
 
 		/** Copy the complete low-width degree planes without binding or exposing the page payload. */
