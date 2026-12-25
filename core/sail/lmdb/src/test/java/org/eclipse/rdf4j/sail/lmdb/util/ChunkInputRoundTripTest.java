@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -26,6 +27,7 @@ import java.util.SplittableRandom;
 import org.eclipse.rdf4j.sail.lmdb.Chunks;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.junit.jupiter.api.Test;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Randomized round-trip characterization of {@link ChunkInput} against {@link ChunkOutput}. Covers constant columns and
@@ -281,6 +283,41 @@ class ChunkInputRoundTripTest {
 		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(63, 1));
 		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(0, 1));
 		assertThrows(IllegalStateException.class, () -> ChunkInput.checkedColumnShift(1, 0x80));
+	}
+
+	/** One decoder is given chunks as addresses, native buffers and heap buffers in turn, and must not mix them up. */
+	@Test
+	void readsChunksGivenByAddressLikeBuffers() {
+		SplittableRandom random = new SplittableRandom(2318);
+		ChunkInput input = new ChunkInput();
+		for (int round = 0; round < 400; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 1 + random.nextInt(MAX_UNCACHED_TUPLES), splitPoint);
+				int kind = random.nextInt(3);
+				ByteBuffer[] encoded = encode(tuples, splitPoint, ByteOrder.LITTLE_ENDIAN, kind != 0);
+				ByteBuffer key = embedded(encoded[0], ByteOrder.LITTLE_ENDIAN, random.nextInt(64));
+				ByteBuffer value = embedded(encoded[1], ByteOrder.LITTLE_ENDIAN, random.nextInt(64));
+				if (kind == 2) {
+					// a chunk of a single tuple has no value section
+					input.reset(MemoryUtil.memAddress(key), key.remaining(),
+							value.hasRemaining() ? MemoryUtil.memAddress(value) : 0L, value.remaining(), ELEMENTS,
+							splitPoint);
+				} else {
+					input.reset(key, value, ELEMENTS, splitPoint);
+				}
+
+				int row = random.nextInt(tuples.length);
+				assertEquals(0, input.seek(tuples[row]));
+				assertArrayEquals(tuples[row], Arrays.copyOf(input.next(), ELEMENTS));
+				input.rewind();
+				verifyIteration(input, tuples);
+				Reference.reachabilityFence(encoded);
+				Reference.reachabilityFence(key);
+				Reference.reachabilityFence(value);
+			}
+		}
+		input.reset(0L, 0, 0L, 0, ELEMENTS, 1);
+		assertNull(input.next(), "an empty key section holds no tuple");
 	}
 
 	/** Rows after a seek are first read directly and then unpacked; both must agree wherever the seek lands. */

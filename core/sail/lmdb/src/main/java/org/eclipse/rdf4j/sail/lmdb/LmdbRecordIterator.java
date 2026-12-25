@@ -32,7 +32,6 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
@@ -73,8 +72,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		private final MDBVal keyData = MDBVal.malloc();
 		private final MDBVal valueData = MDBVal.malloc();
 		private final ChunkInput chunkInput = new ChunkInput();
-		// Big-endian like the encoded keys, so writing one does not switch the byte order for every value.
-		private final ByteBuffer minKeyBuf = MemoryUtil.memAlloc((Long.BYTES + 1) * 4).order(ByteOrder.BIG_ENDIAN);
+		private final ByteBuffer minKeyBuf = MemoryUtil.memAlloc(TripleIndex.MAX_KEY_LENGTH);
+		private final long minKeyAddress = MemoryUtil.memAddress(minKeyBuf);
 		private final long[] minTuple = new long[4];
 		private final long[] maxTuple = new long[4];
 		private final long[] quad = new long[4];
@@ -689,11 +688,13 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private void encodeMinKey(long[] entry) {
-		state.minKeyBuf.clear();
-		for (long value : entry) {
-			Varint.writeUnsigned(state.minKeyBuf, value);
+		// The buffer has room for four values of the greatest length, so each write may touch 9 bytes.
+		long start = state.minKeyAddress;
+		long end = start;
+		for (int i = 0; i < 4; i++) {
+			end = Varint.writeUnsigned(end, entry[i]);
 		}
-		state.minKeyBuf.flip();
+		state.minKeyBuf.clear().limit((int) (end - start));
 	}
 
 	private int compareKeyBuffer(byte[] key) {
@@ -708,8 +709,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private void resetChunk() {
-		state.chunkInput.reset(state.keyData.mv_data(), state.valueData.mv_data(),
-				4, index.getIndexSplitPosition());
+		// Pass addresses, since this runs for almost every lookup and buffers would be two new objects each time.
+		state.chunkInput.reset(LmdbUtil.mdbValDataAddress(state.keyData), LmdbUtil.mdbValSize(state.keyData),
+				LmdbUtil.mdbValDataAddress(state.valueData), LmdbUtil.mdbValSize(state.valueData), 4,
+				index.getIndexSplitPosition());
 	}
 
 	private void preserveFiltered(long[] tuple) {

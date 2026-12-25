@@ -89,6 +89,10 @@ final class ChunkedExactIndexCounter {
 		return new Walker(txn, index, explicit, lower, upper, prefixLength, cancelled);
 	}
 
+	/**
+	 * Each step moves the LMDB cursor and then reads the chunk in place. Only the chunk's key is copied, so nothing
+	 * refers to the mapped file between two calls, when it may be remapped.
+	 */
 	private static final class Walker implements ExactPrefixCursor {
 		private final byte[] lower;
 		private final byte[] upper;
@@ -98,18 +102,26 @@ final class ChunkedExactIndexCounter {
 		private final MDBVal key = MDBVal.malloc();
 		private final MDBVal value = MDBVal.malloc();
 		private final ByteBuffer seekKey = MemoryUtil.memAlloc(TripleIndex.MAX_KEY_LENGTH);
-		private final ByteBuffer tupleKey = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		private final ByteBuffer rowKey = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		private final ByteBuffer groupKey = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		private final long[] group = new long[4]; // the fields of the row in groupKey
 		private final ChunkInput chunk = new ChunkInput();
 		private final ArrayDeque<PrefixRun> completed = new ArrayDeque<>();
 		private long cursor;
-		private byte[] currentKey;
-		private byte[] currentValue;
-		/** Key of the chunk before the current one, or {@code null} if it was not read or there is none. */
-		private byte[] previousKey;
-		/** Whether the current chunk is the index's first, so that nothing precedes its rows. */
-		private boolean currentIsFirst;
-		private byte[] runPrefix;
+		/** Whether the cursor was moved to its first chunk. */
+		private boolean positioned;
+		private byte[] currentKey = new byte[TripleIndex.MAX_KEY_LENGTH];
+		private int currentLength;
+		private int currentPrefixBytes;
+		/** Key of the chunk before the current one, valid if {@link #hasPrevious}. */
+		private byte[] previousKey = new byte[TripleIndex.MAX_KEY_LENGTH];
+		private int previousLength;
+		private int previousPrefixBytes;
+		/** Whether the chunk before the current one was visited, false if it was not read or there is none. */
+		private boolean hasPrevious;
+		/** First row of the group being counted, or {@code null} if there is none. */
 		private byte[] runRepresentative;
+		private int runPrefixBytes;
 		private long runEntries;
 		private boolean finished;
 		private long chunksVisited;
@@ -131,25 +143,15 @@ final class ChunkedExactIndexCounter {
 				freeBuffers();
 				throw failure;
 			}
-			if (position() == MDB_SUCCESS) {
-				loadCurrent();
-			} else {
-				currentKey = null;
-			}
 		}
 
 		/** Positions on the first chunk whose key is at or above {@code lower}, or on the first chunk. */
 		private int position() throws IOException {
 			if (lower == null) {
-				currentIsFirst = true;
 				return get(MDB_FIRST);
 			}
-			return seek(lower);
-		}
-
-		private int seek(byte[] target) throws IOException {
 			seekKey.clear();
-			seekKey.put(target).flip();
+			seekKey.put(lower).flip();
 			key.mv_data(seekKey);
 			return get(MDB_SET_RANGE);
 		}
@@ -162,9 +164,32 @@ final class ChunkedExactIndexCounter {
 			return rc;
 		}
 
-		private void loadCurrent() {
-			currentKey = copy(key.mv_data());
-			currentValue = copy(value.mv_data());
+		/** Moves to the next chunk and copies its key; the chunk before it becomes the previous one. */
+		private boolean advance() throws IOException {
+			if (positioned) {
+				byte[] reusable = previousKey;
+				previousKey = currentKey;
+				previousLength = currentLength;
+				previousPrefixBytes = currentPrefixBytes;
+				hasPrevious = true;
+				currentKey = reusable;
+				if (upper != null && compare(previousKey, previousLength, upper) >= 0) {
+					// Every row of the next and every later chunk lies above this key, so at or above the bound.
+					return false;
+				}
+			}
+			int rc = positioned ? get(MDB_NEXT) : position();
+			positioned = true;
+			if (rc != MDB_SUCCESS) {
+				return false;
+			}
+			currentLength = LmdbUtil.mdbValSize(key);
+			long address = LmdbUtil.mdbValDataAddress(key);
+			for (int i = 0; i < currentLength; i++) {
+				currentKey[i] = MemoryUtil.memGetByte(address + i);
+			}
+			currentPrefixBytes = groupPrefixBytes(currentKey);
+			return true;
 		}
 
 		@Override
@@ -183,94 +208,104 @@ final class ChunkedExactIndexCounter {
 			if (cancelled.getAsBoolean()) {
 				throw new CancellationException("Exact LMDB index walk cancelled");
 			}
-			if (currentKey == null
-					|| upper != null && previousKey != null && Arrays.compareUnsigned(previousKey, upper) >= 0) {
-				// Every row of this and every later chunk lies above the previous key, so at or above the bound.
-				finish();
+			if (!advance()) {
+				completeRun();
+				finished = true;
 				return;
 			}
 			chunksVisited++;
-			boolean startsInRange = previousKey != null
-					? lower == null || Arrays.compareUnsigned(previousKey, lower) >= 0
-					: currentIsFirst;
-			boolean endsInRange = upper == null || Arrays.compareUnsigned(currentKey, upper) < 0;
-			boolean oneGroup = prefixLength == 0
-					|| previousKey != null && Arrays.equals(previousKey, 0, groupPrefixBytes(previousKey), currentKey,
-							0, groupPrefixBytes(currentKey));
+			// The walk starts at the lower bound, so only its first chunk can hold rows below it.
+			boolean startsInRange = lower == null || hasPrevious;
+			boolean endsInRange = upper == null || compare(currentKey, currentLength, upper) < 0;
+			boolean oneGroup = prefixLength == 0 || hasPrevious && Arrays.equals(previousKey, 0, previousPrefixBytes,
+					currentKey, 0, currentPrefixBytes);
 			if (startsInRange && endsInRange && oneGroup) {
-				accept(currentKey, Chunks.tupleCount(ByteBuffer.wrap(currentValue), 4, splitPoint));
+				accept(currentKey, currentLength, currentPrefixBytes,
+						Chunks.tupleCount(LmdbUtil.mdbValDataAddress(value), LmdbUtil.mdbValSize(value)));
 			} else {
-				decodeCurrent();
-			}
-			previousKey = currentKey;
-			currentIsFirst = false;
-			if (get(MDB_NEXT) == MDB_SUCCESS) {
-				loadCurrent();
-			} else {
-				currentKey = null;
-				currentValue = null;
+				decodeCurrent(!startsInRange, !endsInRange);
 			}
 		}
 
-		/** Counts the rows of the current chunk one by one, honouring both bounds and group boundaries. */
-		private void decodeCurrent() {
-			chunk.reset(ByteBuffer.wrap(currentKey), ByteBuffer.wrap(currentValue), 4, splitPoint);
+		/**
+		 * Counts the rows of the current chunk one by one, honouring group boundaries and those bounds that the chunk
+		 * may cross. Rows are only encoded to compare them with a bound or to represent a new group.
+		 */
+		private void decodeCurrent(boolean checkLower, boolean checkUpper) {
+			chunk.reset(LmdbUtil.mdbValDataAddress(key), LmdbUtil.mdbValSize(key), LmdbUtil.mdbValDataAddress(value),
+					LmdbUtil.mdbValSize(value), 4, splitPoint);
+			long rows = 0L; // rows of the current group in this chunk, whose first row is encoded in groupKey
+			int groupLength = 0;
 			long[] tuple;
 			while ((tuple = chunk.next()) != null) {
-				tupleKey.clear();
-				for (int i = 0; i < 4; i++) {
-					Varint.writeUnsigned(tupleKey, tuple[i]);
+				if (checkLower) {
+					if (compare(rowKey.array(), encode(tuple, rowKey), lower) < 0) {
+						continue;
+					}
+					checkLower = false; // later rows are larger
 				}
-				byte[] encoded = Arrays.copyOf(tupleKey.array(), tupleKey.position());
-				if (lower != null && Arrays.compareUnsigned(encoded, lower) < 0) {
-					continue;
+				if (checkUpper && compare(rowKey.array(), encode(tuple, rowKey), upper) >= 0) {
+					break;
 				}
-				if (upper != null && Arrays.compareUnsigned(encoded, upper) >= 0) {
-					return;
+				if (rows > 0L) {
+					if (Arrays.equals(tuple, 0, prefixLength, group, 0, prefixLength)) {
+						rows++;
+						continue;
+					}
+					accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array()), rows);
 				}
-				accept(encoded, 1L);
+				groupLength = encode(tuple, groupKey);
+				System.arraycopy(tuple, 0, group, 0, prefixLength);
+				rows = 1L;
+			}
+			if (rows > 0L) {
+				accept(groupKey.array(), groupLength, groupPrefixBytes(groupKey.array()), rows);
 			}
 		}
 
-		/** Adds rows starting with {@code representative}'s group, completing the previous group on a change. */
-		private void accept(byte[] representative, long rows) {
-			int length = groupPrefixBytes(representative);
-			if (runPrefix != null && Arrays.equals(runPrefix, 0, runPrefix.length, representative, 0, length)) {
+		private static int encode(long[] tuple, ByteBuffer target) {
+			target.clear();
+			for (int i = 0; i < 4; i++) {
+				Varint.writeUnsigned(target, tuple[i]);
+			}
+			return target.position();
+		}
+
+		private static int compare(byte[] encoded, int length, byte[] bound) {
+			return Arrays.compareUnsigned(encoded, 0, length, bound, 0, bound.length);
+		}
+
+		/**
+		 * Adds rows of the group that {@code key}, the first of them, starts with, completing the previous group on a
+		 * change. The key is copied if it starts a group.
+		 */
+		private void accept(byte[] key, int length, int prefixBytes, long rows) {
+			if (runRepresentative != null
+					&& Arrays.equals(runRepresentative, 0, runPrefixBytes, key, 0, prefixBytes)) {
 				runEntries += rows;
 				return;
 			}
 			completeRun();
-			runPrefix = Arrays.copyOf(representative, length);
-			runRepresentative = representative;
+			runRepresentative = Arrays.copyOf(key, length);
+			runPrefixBytes = prefixBytes;
 			runEntries = rows;
 		}
 
 		private void completeRun() {
-			if (runPrefix != null && runEntries > 0L) {
+			if (runRepresentative != null) {
 				completed.add(new PrefixRun(runRepresentative, runEntries));
 			}
-			runPrefix = null;
 			runRepresentative = null;
 			runEntries = 0L;
 		}
 
-		private void finish() {
-			completeRun();
-			finished = true;
-			currentKey = null;
-			currentValue = null;
-		}
-
 		/** Byte length of the first {@code prefixLength} varint fields of an encoded key. */
 		private int groupPrefixBytes(byte[] encodedKey) {
-			if (prefixLength == 0) {
-				return 0;
-			}
-			ByteBuffer buffer = ByteBuffer.wrap(encodedKey);
+			int length = 0;
 			for (int i = 0; i < prefixLength; i++) {
-				Varint.skipUnsigned(buffer);
+				length += Varint.firstToLength(encodedKey[length]);
 			}
-			return buffer.position();
+			return length;
 		}
 
 		@Override
@@ -294,12 +329,6 @@ final class ChunkedExactIndexCounter {
 				value.free();
 				MemoryUtil.memFree(seekKey);
 			}
-		}
-
-		private static byte[] copy(ByteBuffer buffer) {
-			byte[] bytes = new byte[buffer.remaining()];
-			buffer.duplicate().get(bytes);
-			return bytes;
 		}
 	}
 }
