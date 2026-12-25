@@ -5176,10 +5176,14 @@ class TripleStore implements Closeable {
 						break;
 					}
 				}
-				// interior boundaries plus lastKey are valid split points (a split == lastKey yields a
-				// non-empty final partition holding exactly that key); firstKey is the scan start, not a split
-				for (int i = 1; i < boundaries.size() - 1 && result.size() < targetSplits; i++) {
-					result.add(boundaries.get(i));
+				// A bisection round can overshoot the requested number of cuts. Taking the first cuts
+				// would strand every surplus interval in the final range. Spread the cuts by interval
+				// rank, retaining the original snapped keys and excluding both endpoints.
+				int intervals = boundaries.size() - 1;
+				int partitions = Math.min(targetSplits, intervals - 1) + 1;
+				for (int i = 1; i < partitions; i++) {
+					int boundary = (int) (((long) i * intervals + partitions / 2) / partitions);
+					result.add(boundaries.get(boundary));
 				}
 				return result;
 			} finally {

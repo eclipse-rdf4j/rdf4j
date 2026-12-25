@@ -140,6 +140,55 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 	}
 
 	@Test
+	void nonPowerOfTwoRangeCountsSpreadCutsAcrossTheWholeIndex(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		long predicate = uri(10);
+		int statements = 8192;
+		tripleStore.startTransaction();
+		for (int i = 0; i < statements; i++) {
+			tripleStore.storeTriple(uri(1000 + i), predicate, uri(10000), 0, true);
+		}
+		tripleStore.commit();
+
+		try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(tripleStore)) {
+			AdjacencySourceScanner scanner = family.primary();
+			for (int plane : new int[] { LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT,
+					LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT }) {
+				for (int target : new int[] { 24, 12, 20, 32 }) {
+					var ranges = scanner.planRanges(plane, LmdbAdjacencyCoverage.full(), new long[] { predicate },
+							target);
+					assertThat(ranges).hasSize(target);
+					List<Integer> sizes = new ArrayList<>();
+					for (var range : ranges) {
+						var counter = new AdjacencySourceScanner.GroupConsumer() {
+							int pairs;
+
+							@Override
+							public void begin(long key, long p, int sourcePlane) {
+							}
+
+							@Override
+							public void pair(long neighbor, long context) {
+								pairs++;
+							}
+
+							@Override
+							public void end() {
+							}
+						};
+						scanner.scanRange(plane, LmdbAdjacencyCoverage.full(), range, counter);
+						sizes.add(counter.pairs);
+					}
+					assertThat(sizes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(statements);
+					int interval = statements / Integer.highestOneBit(target);
+					assertThat(sizes).as("plane %s, target %s", plane, target)
+							.allMatch(size -> size > 0 && size <= interval + 1);
+				}
+			}
+		}
+	}
+
+	@Test
 	void oneSkewedPredicateIsPartitionedAcrossRecursiveRowRanges(@TempDir File dataDir) throws Exception {
 		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
 		long predicate = uri(10);
