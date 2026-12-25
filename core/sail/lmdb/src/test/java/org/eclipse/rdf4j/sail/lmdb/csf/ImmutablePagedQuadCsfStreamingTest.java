@@ -30,6 +30,74 @@ class ImmutablePagedQuadCsfStreamingTest {
 	private static final long ROW = 2;
 
 	@Test
+	void namedGraphUnitsPromoteAtEveryBoundary() {
+		for (int exception : new int[] { 0, 1, 16, 512, 1023, 1024, 1025, -1 }) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(3, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				for (int row = 0; row < 1026; row++) {
+					for (int p = 0; p < 3; p++) {
+						builder.beginRow(p, 2, rowKey(row));
+						builder.pair(neighbor(row), row == exception && p == 0 ? 0 : rowKey(2));
+						if (row == exception && p != 0) {
+							builder.pair(neighbor(p == 1 ? row : row + 1), rowKey(3));
+						}
+						builder.endRow();
+					}
+				}
+				try (var index = builder.finishIndex()) {
+					var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+					for (int p = 0; p < 3; p++) {
+						assertThat(index.rowCount(p, 2)).isEqualTo(1026);
+						for (int row = 0; row < 1026; row++) {
+							index.resolve(index.findLocalReference(p, 2, rowKey(row)), cursor);
+							boolean extra = row == exception && p != 0;
+							assertThat(cursor.edgeCount()).isEqualTo(extra ? 2 : 1);
+							assertThat(cursor.neighborAt(0)).isEqualTo(neighbor(row));
+							assertThat(cursor.contextAt(0)).isEqualTo(row == exception && p == 0 ? 0 : rowKey(2));
+							if (extra) {
+								assertThat(cursor.neighborAt(1)).isEqualTo(neighbor(p == 1 ? row : row + 1));
+								assertThat(cursor.contextAt(1)).isEqualTo(rowKey(3));
+							}
+						}
+					}
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
+
+	@Test
+	void commonGraphRowsDeferPerPredicateOffsetArrays() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		int predicates = 512;
+		for (int pass = 0; pass < 2; pass++) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				feedInterleavedRows(builder, predicates, 16);
+				long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+				if (pass != 0) {
+					// Sixteen pairs need 256 bytes. Allow partition state and shared encoder initialization.
+					assertThat(allocated / predicates).as("bytes per pending unit page").isLessThan(1024L);
+				}
+				try (var index = builder.finishIndex()) {
+					assertInterleavedRows(index, predicates, 16);
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
+
+	@Test
 	void oversizedRowsReuseScratchBetweenPredicates() {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);
