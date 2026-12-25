@@ -779,14 +779,6 @@ public class LmdbStore extends AbstractNotifyingSail
 			}
 		}
 
-		File dataDir = getDataDir();
-		if (isTmpDatadir && dataDir != null) {
-			try {
-				deleteTemporaryDirectory(dataDir);
-			} catch (IOException | UncheckedIOException failure) {
-				logger.error("Could not delete temporary data directory " + dataDir, failure);
-			}
-		}
 		logger.debug("LmdbStore shut down");
 	}
 
@@ -828,11 +820,25 @@ public class LmdbStore extends AbstractNotifyingSail
 			} else {
 				super.shutDown();
 			}
-			if (isTmpDatadir) {
-				setDataDir(null);
-			}
 		} finally {
-			initializationLock.writeLock().unlock();
+			try {
+				// A successful retry can still report a failure saved before the applier timed out.
+				// Only retire a private directory after both native environments have actually closed.
+				if (isTmpDatadir && !isInitialized() && backingStore != null && backingStore.nativeStoresClosed()) {
+					File directory = getDataDir();
+					if (directory != null) {
+						try {
+							deleteTemporaryDirectory(directory);
+						} catch (IOException | UncheckedIOException failure) {
+							logger.error("Could not delete temporary data directory " + directory, failure);
+						} finally {
+							setDataDir(null);
+						}
+					}
+				}
+			} finally {
+				initializationLock.writeLock().unlock();
+			}
 		}
 	}
 

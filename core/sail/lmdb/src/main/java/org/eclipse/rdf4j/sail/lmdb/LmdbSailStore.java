@@ -9674,6 +9674,12 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private volatile PendingAdjacencyClose pendingAdjacencyClose;
+	private boolean valueStoreClosed;
+	private boolean tripleStoreClosed;
+
+	boolean nativeStoresClosed() {
+		return valueStoreClosed && tripleStoreClosed;
+	}
 
 	boolean adjacencyClosePending() {
 		return pendingAdjacencyClose != null;
@@ -9773,7 +9779,10 @@ class LmdbSailStore implements SailStore {
 				failure = attemptClose(failure, valueStore::closeReadTransactions);
 				// Reader managers are already closed. Retain durable unused candidates for bounded post-ready or
 				// explicit maintenance instead of admitting fresh liveness reads during shutdown.
-				failure = attemptClose(failure, valueStore::close);
+				failure = attemptClose(failure, () -> {
+					valueStore.close();
+					valueStoreClosed = true;
+				});
 				if (asyncValueCleanupCoordinator != null) {
 					asyncValueCleanupCoordinator.finishSpool(failure == null
 							? valueStore.durableCleanupClosedTransactionId()
@@ -9781,7 +9790,10 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 			if (tripleStore != null) {
-				failure = attemptClose(failure, tripleStore::close);
+				failure = attemptClose(failure, () -> {
+					tripleStore.close();
+					tripleStoreClosed = true;
+				});
 			}
 			PersistentSetFactory<Long> factory = setFactory;
 			setFactory = null;

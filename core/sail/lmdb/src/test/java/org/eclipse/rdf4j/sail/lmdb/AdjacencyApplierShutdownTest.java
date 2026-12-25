@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -28,6 +30,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -44,6 +47,52 @@ import org.junit.jupiter.api.io.TempDir;
 
 @Timeout(120)
 class AdjacencyApplierShutdownTest {
+
+	@Test
+	void retryCleansPrivateDirectoryEvenWhenEarlierFailureIsRethrown() throws Exception {
+		var expected = new IllegalStateException("replay retirement failure");
+		var config = new LmdbStoreConfig().setDirectAdjacencyEnabled(true).setDirectAdjacencyBuildOnStart(false);
+		var store = new LmdbStore(config) {
+			@Override
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings,
+					boolean sketch) throws IOException {
+				return new LmdbSailStore(directory, properties, settings, sketch, getFormat(),
+						getQueryExecutionPolicy()) {
+					@Override
+					void awaitReplayRetirements() {
+						super.awaitReplayRetirements();
+						throw expected;
+					}
+				};
+			}
+		};
+		try (var pools = mockConstruction(ExecutorAdjacencyWorkerPool.class)) {
+			store.init();
+			File directory = store.getDataDir();
+			var lock = new DirectoryLockManager(directory);
+			var workers = pools.constructed().get(0);
+			try {
+				when(workers.awaitIdle(anyLong(), any(TimeUnit.class))).thenReturn(false, true);
+				assertThrows(IllegalStateException.class, store::shutDown);
+				assertTrue(lock.isLocked());
+				assertEquals(directory, store.getDataDir());
+				assertSame(expected, assertThrows(IllegalStateException.class, store::shutDown));
+				assertFalse(lock.isLocked());
+				assertAll(() -> assertFalse(directory.exists()), () -> assertNull(store.getDataDir()));
+			} finally {
+				try {
+					if (lock.isLocked()) {
+						when(workers.awaitIdle(anyLong(), any(TimeUnit.class))).thenReturn(true);
+						assertSame(expected, assertThrows(IllegalStateException.class, store::shutDown));
+					}
+				} finally {
+					if (!lock.isLocked()) {
+						LmdbTestUtil.deleteDir(directory);
+					}
+				}
+			}
+		}
+	}
 
 	@Test
 	void expiredWorkerWaitRetainsTheStoreUntilSuccessfulRetry(@TempDir File directory) throws Exception {
