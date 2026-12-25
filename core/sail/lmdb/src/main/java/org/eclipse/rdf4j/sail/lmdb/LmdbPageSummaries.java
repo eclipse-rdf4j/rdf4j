@@ -619,6 +619,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					long quads = domain.quadsBeforeKey(domain.keyCount());
 					if (target.characters != null) {
 						if (target.characters.covers(quads)) {
+							target.characters.retainReweightedDigits(source.characters);
 							target.bytes += target.characters.bytes();
 							bytes += target.characters.bytes();
 						} else {

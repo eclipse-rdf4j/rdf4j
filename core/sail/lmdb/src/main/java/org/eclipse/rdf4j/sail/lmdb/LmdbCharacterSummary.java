@@ -121,13 +121,25 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	LmdbCharacterSummary copyForFold(LmdbAdjacencyMemoryAccount account) {
 		var copy = create(account, MemoryKind.JAVA_METADATA);
-		if (copy != null) {
+		if (copy == null) {
+			return null;
+		}
+		try {
 			if (trigrams != null) {
 				copy.trigrams = trigrams.emptyForFold(account);
 			}
 			copy.merge(this);
+			return copy;
+		} catch (RuntimeException | Error failure) {
+			copy.close();
+			throw failure;
 		}
-		return copy;
+	}
+
+	void retainReweightedDigits(LmdbCharacterSummary source) {
+		if (trigrams != null && source.trigrams != null) {
+			trigrams.retainReweightedDigits(source.trigrams);
+		}
 	}
 
 	// Total code point length bounds each partial position sum. Each root contributes

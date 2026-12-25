@@ -60,7 +60,13 @@ class LmdbLexicalAccumulatorTest {
 			}
 			long before = digits.bytes();
 			assertTrue(before > 16L << 20);
+			assertFalse(digits.retainSealed());
 			assertSame(digits, digits.finishPublication(4096));
+			assertTrue(digits.retainSealed());
+			try (var retained = digits) {
+				assertFalse(retained.exclusive());
+			}
+			assertTrue(digits.exclusive());
 			assertEquals(before - 9L * 1_200_000L, digits.bytes());
 			assertEquals(before, account.highWaterBytes());
 			assertEquals(digits.bytes(), account.totalChargedBytes());
@@ -393,6 +399,64 @@ class LmdbLexicalAccumulatorTest {
 				}
 			}
 			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void reweightSharesSealedDigitPostingsUntilLastReader() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (boolean digitsOnly : new boolean[] { true, false }) {
+			for (boolean oldFirst : new boolean[] { true, false }) {
+				var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				LmdbCharacterSummary copy = null;
+				try {
+					if (digitsOnly) {
+						original.enableDigits(account, 1024, LmdbTrigramIndex.Alphabet.of(""));
+					} else {
+						original.enableTrigrams(account);
+					}
+					char[] value = "0802".toCharArray();
+					original.add(9, value, 4, 4, 2);
+					original.finishPublication();
+					assertArrayEquals(new long[] { 9 }, original.candidates("0802", false));
+					long prior = account.totalChargedBytes();
+					copy = original.copyForFold(account);
+					copy.reweight(value, 4, 4, 3);
+					assertNull(copy.candidates("0802", true));
+					copy.retainReweightedDigits(original);
+					assertTrue(copy.covers(5));
+					assertTrue(original.covers(2));
+					assertArrayEquals(new long[] { 9 }, copy.candidates("0802", true));
+					assertArrayEquals(new long[0], copy.candidates("7773", false));
+					assertTrue(account.totalChargedBytes() - prior < 100_000);
+					try (var next = copy.copyForFold(account)) {
+						next.reweight(value, 4, 4, -1);
+						next.retainReweightedDigits(copy);
+						assertArrayEquals(new long[] { 9 }, next.candidates("0802", false));
+						next.add(10, value, 4, 4, 1);
+						assertNull(next.candidates("0802", false));
+					}
+					if (oldFirst) {
+						original.close();
+						original = null;
+						assertArrayEquals(new long[] { 9 }, copy.candidates("0802", true));
+					} else {
+						copy.close();
+						copy = null;
+						assertArrayEquals(new long[] { 9 }, original.candidates("0802", false));
+					}
+				} finally {
+					if (original != null) {
+						original.close();
+					}
+					if (copy != null) {
+						copy.close();
+					}
+				}
+				assertEquals(0, account.totalChargedBytes());
+			}
 		}
 	}
 

@@ -699,6 +699,78 @@ class LmdbPairedReadViewAdmissionTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void digitPostingsSurvivePhysicalSplitAndMerge(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, dictionaryConfig().setAsyncValueCleanup(false)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		var repository = new SailRepository(store);
+		var label = VF.createLiteral("catalog-7773-original");
+		var graph = VF.createIRI("urn:inventory:extra");
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			writer.add(dictionarySubject(0), PREDICATE, label);
+			for (int i = 1; i < 262144; i++) {
+				writer.add(dictionarySubject(i), PREDICATE,
+						VF.createLiteral("inventory-0000-" + Integer.toString(i, 36)));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			assertTrue(direct.rebuildNowForTest());
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long predicate;
+			long object;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				predicate = ((NativeLmdbQuerySource) dataset).idOf(PREDICATE);
+				object = ((NativeLmdbQuerySource) dataset).idOf(label);
+			}
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pin.state().base();
+				long ordinal = old.bindPredicate(predicate);
+				long pages = old.keyDomain(ordinal, in).pageCount();
+				long[] expected = { object };
+				assertArrayEquals(expected, old.characters(ordinal, in).candidates("7773", false));
+				for (boolean split : List.of(true, false)) {
+					writer.begin();
+					if (split) {
+						for (int i = 1; i <= 80000; i++) {
+							writer.add(dictionarySubject(i), PREDICATE, label, graph);
+						}
+					} else {
+						writer.remove((IRI) null, PREDICATE, label, graph);
+					}
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					AdjacencyEngagementTestAccess.foldHead(store);
+					var next = direct.publishedStateForTest().base();
+					long current = next.keyDomain(ordinal, in).pageCount();
+					assertTrue(split ? current > pages : current < pages);
+					pages = current;
+					assertEquals(1, next.summaries().reweightedRoots);
+					assertTrue(next.characters(ordinal, in).covers(262144 + (split ? 80000 : 0)));
+					assertArrayEquals(expected, next.characters(ordinal, in).candidates("7773", false));
+					assertTrue(old.characters(ordinal, in).covers(262144));
+					assertArrayEquals(expected, old.characters(ordinal, in).candidates("7773", false));
+				}
+			}
+			assertTrue(account.highWaterBytes() <= account.maxBytes());
+		} finally {
+			repository.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void digitPostingCandidatesFollowTheReadersSnapshot(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(512L << 20));
 		var repository = new SailRepository(store);

@@ -164,8 +164,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
 	// Start with unrestricted anchors so merge can retain the original coverage and payload directly.
 	LmdbTrigramIndex emptyForFold(LmdbAdjacencyMemoryAccount account) {
-		return compatible && hasText() ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters)
+		return hasCoverage() ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters)
 				: null;
+	}
+
+	// Called on a fresh fold copy only after the page merger has verified every object identity.
+	void retainReweightedDigits(LmdbTrigramIndex source) {
+		if (compatible && source.compatible && digits == null && source.digits != null
+				&& source.digits.retainSealed()) {
+			digitWidth = source.digitWidth;
+			digits = source.digits;
+		}
 	}
 
 	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
@@ -1089,7 +1098,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Only an exclusive worker transfer preserves the complete digit stream.
 		// A fold that borrows its input must decline until it has its own coverage proof.
-		if (!consume || digitWidth != part.digitWidth || digitSample != null || part.digitSample != null) {
+		if (!consume || digitWidth != part.digitWidth || digitSample != null || part.digitSample != null
+				|| digits != null && !digits.exclusive() || part.digits != null && !part.digits.exclusive()) {
 			discardDigits();
 		} else if (part.digits != null) {
 			sampleRemaining = 0;

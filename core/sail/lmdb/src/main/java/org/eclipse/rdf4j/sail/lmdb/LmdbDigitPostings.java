@@ -36,6 +36,8 @@ final class LmdbDigitPostings implements AutoCloseable {
 	private int chunks;
 	private long bytes;
 	private LmdbDigitPostings next;
+	// Only the head of a transferred chain owns the directory and slabs of every member.
+	private int owners = 1;
 
 	static LmdbDigitPostings create(LmdbAdjacencyMemoryAccount account, int keys) {
 		var charge = account.tryChargeSearch(2560L + 20L * keys);
@@ -255,6 +257,23 @@ final class LmdbDigitPostings implements AutoCloseable {
 		return true;
 	}
 
+	synchronized boolean retainSealed() {
+		if (owners == 0 || owners == Integer.MAX_VALUE) {
+			throw new IllegalStateException("Cannot retain digit postings with " + owners + " owners");
+		}
+		for (var part = this; part != null; part = part.next) {
+			if (part.end != null) {
+				return false;
+			}
+		}
+		owners++;
+		return true;
+	}
+
+	synchronized boolean exclusive() {
+		return owners == 1;
+	}
+
 	void absorb(LmdbDigitPostings other) {
 		var tail = this;
 		while (tail.next != null) {
@@ -452,7 +471,13 @@ final class LmdbDigitPostings implements AutoCloseable {
 	}
 
 	@Override
-	public void close() {
+	public synchronized void close() {
+		if (owners == 0) {
+			throw new IllegalStateException("Digit postings already released");
+		}
+		if (--owners != 0) {
+			return;
+		}
 		for (var part = this; part != null; part = part.next) {
 			for (var group : part.groups) {
 				if (group != null) {
