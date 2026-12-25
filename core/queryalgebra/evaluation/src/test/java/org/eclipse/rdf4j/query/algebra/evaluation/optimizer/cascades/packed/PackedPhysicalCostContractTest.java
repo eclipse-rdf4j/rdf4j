@@ -1431,6 +1431,82 @@ class PackedPhysicalCostContractTest {
 		assertTrue(observed[0]);
 	}
 
+	/**
+	 * The second pattern of the subquery is looked up through the rows the first one returned for the outer row, so
+	 * nothing is read again in full for each outer row, although the second pattern has no variable of the outer row.
+	 */
+	@Test
+	void patternLinkedThroughTheOuterRowsIsNotReopenedInFull() {
+		SimpleValueFactory values = SimpleValueFactory.getInstance();
+		StatementPattern outer = new StatementPattern(Var.of("subject"),
+				Var.of("outerPredicate", values.createIRI("urn:linked-outer"), true, true), Var.of("outerValue"));
+		StatementPattern correlated = new StatementPattern(Var.of("subject"),
+				Var.of("observationPredicate", values.createIRI("urn:linked-observation"), true, true),
+				Var.of("observation"));
+		StatementPattern linked = new StatementPattern(Var.of("observation"),
+				Var.of("valuePredicate", values.createIRI("urn:linked-value"), true, true), Var.of("value"));
+		Filter filter = new Filter(outer, new Not(new Exists(new Join(correlated, linked))));
+		boolean[] observed = new boolean[1];
+		PackedCostModel model = new PackedCostModel() {
+
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return Double.NaN;
+			}
+
+			@Override
+			public PackedCostSession openSession(PackedQueryView query) {
+				return new PackedCostSession() {
+
+					@Override
+					public void estimateLeaf(int relationId, PackedCostContext context,
+							PackedCostEstimate output) {
+						if (!query.isStatementPattern(relationId)) {
+							return;
+						}
+						TupleExpr expression = query.materializeRelation(relationId);
+						double rows;
+						if (expression.equals(outer)) {
+							rows = 10.0d;
+						} else if (expression.equals(correlated)) {
+							rows = 100.0d;
+						} else {
+							rows = query.prefixBindsStatementComponent(context, relationId, 0) ? 100.0d : 1_000_000.0d;
+						}
+						output.setRows(rows, rows);
+						output.setInclusivePhysicalCost(rows, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d);
+					}
+
+					@Override
+					public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+						estimateLeaf(relationId, context, output);
+					}
+
+					@Override
+					public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+						if (!query.isAntiJoin(relationId)) {
+							return;
+						}
+						assertEquals(0.0d,
+								output.plannedDoubleMetric(
+										"plannedDependentSubqueryContainsOuterIndependentWork", 0.0d));
+						assertTrue(Double.isNaN(output.plannedDoubleMetric(
+								"plannedDependentSubqueryReopenObjectiveCost", Double.NaN)));
+						observed[0] = true;
+						output.setContextualOutputRowsPreservingPhysicalCost(9.0d);
+						output.setLocalPhysicalCost(1.0d, 0.0d, 1.0d, 0.0d, 0.0d, 10.0d, 0.0d, 9.0d, 0.0d,
+								0.0d);
+						output.setDependentSubqueriesCosted(true);
+					}
+				};
+			}
+		};
+
+		PackedCascadesPlanner.optimize(filter, OptimizationGoal.root(), model);
+
+		assertTrue(observed[0]);
+	}
+
 	@Test
 	void compositeDependentPlanPublishesOuterIndependentReopenEvent() {
 		SimpleValueFactory values = SimpleValueFactory.getInstance();

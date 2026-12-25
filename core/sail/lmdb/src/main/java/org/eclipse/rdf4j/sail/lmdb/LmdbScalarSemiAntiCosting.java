@@ -53,7 +53,12 @@ final class LmdbScalarSemiAntiCosting {
 				? outputRatio
 				: 1.0d - outputRatio;
 		LmdbSemiAntiPhysicalCost.DependentRhs dependent = LmdbSemiAntiPhysicalCost.DependentRhs.from(output);
-		double probeWork = Math.max(correlated.getWorkRows(), dependent.required() ? dependent.workRows() : 0.0d);
+		// The factor cost of several patterns follows their written order, not the order the probe runs them in.
+		double plannedProbeWork = statementPatternCount(query, query.semiAntiRightRelationId(relationId)) > 1
+				? LmdbSemiAntiPhysicalCost.plannedProbeWork(output)
+				: Double.NaN;
+		double boundWork = Double.isNaN(plannedProbeWork) ? correlated.getWorkRows() : plannedProbeWork;
+		double probeWork = Math.max(boundWork, dependent.required() ? dependent.workRows() : 0.0d);
 		// A native statement cursor can stop at its first matching row. A composite RHS may have blocking or
 		// independent startup work before that row; its complete bounded factor cost must remain payable.
 		double firstMatchWork = right instanceof StatementPattern && !dependent.required()
@@ -95,6 +100,17 @@ final class LmdbScalarSemiAntiCosting {
 		output.putPlannedDoubleMetric("plannedSemiAntiStreamingObjectiveCost", physical.streamingObjective());
 		output.putPlannedDoubleMetric("plannedSemiAntiMemoizedObjectiveCost", physical.memoizedObjective());
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializedObjectiveCost", physical.materializedObjective());
+	}
+
+	private static int statementPatternCount(PackedQueryView query, int relationId) {
+		if (query.isStatementPattern(relationId)) {
+			return 1;
+		}
+		int count = 0;
+		for (int ordinal = 0; ordinal < query.childCount(relationId); ordinal++) {
+			count += statementPatternCount(query, query.childRelationId(relationId, ordinal));
+		}
+		return count;
 	}
 
 	private static boolean usable(FactorCostEstimate estimate) {

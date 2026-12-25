@@ -70,7 +70,7 @@ final class PackedDependentSubqueryCosting {
 
 	static void publishDefaultPlanInputs(PackedQuery query, PackedMemo memo, int relationId,
 			PackedCostEstimate destination) {
-		publishScalarPlanInputs(query, memo, conditionId(query, relationId), 0,
+		publishScalarPlanInputs(query, memo, conditionId(query, relationId), 0, Double.NaN,
 				query.relOutputMaskId(relationId), destination);
 	}
 
@@ -80,7 +80,7 @@ final class PackedDependentSubqueryCosting {
 			PackedCostEstimate destination) {
 		int inputContextId = memo.internEvidenceContext(prefixRelations, prefixContributionRows, 0, prefixCount,
 				prefixRows, prefixEvidenceStateId, bindingLayoutId, correlationMaskId, semanticScopeMaskId);
-		publishScalarPlanInputs(query, memo, conditionId(query, relationId), inputContextId,
+		publishScalarPlanInputs(query, memo, conditionId(query, relationId), inputContextId, prefixRows,
 				query.relOutputMaskId(relationId), destination);
 	}
 
@@ -247,7 +247,7 @@ final class PackedDependentSubqueryCosting {
 	}
 
 	private static void publishScalarPlanInputs(PackedQuery query, PackedMemo memo, int scalarId, int inputContextId,
-			int outerBindingMaskId, PackedCostEstimate destination) {
+			double contextRows, int outerBindingMaskId, PackedCostEstimate destination) {
 		if (scalarId == 0) {
 			return;
 		}
@@ -259,11 +259,15 @@ final class PackedDependentSubqueryCosting {
 				int winnerId = selectedWinner(query, memo, subqueryRelationId, inputContextId);
 				if (winnerId != 0) {
 					memo.publishDependentPlanInput(winnerId, outerBindingMaskId, destination);
+					if (inputContextId != 0 && memo.winnerInputContextId(winnerId) == inputContextId) {
+						// This plan was made for the outer rows and its cost covers all of them, once.
+						destination.putPlannedDoubleMetric("plannedDependentSubqueryPricedInvocations", contextRows);
+					}
 				}
 			}
 		}
 		for (int ordinal = 0; ordinal < query.scalarChildCount(scalarId); ordinal++) {
-			publishScalarPlanInputs(query, memo, query.scalarChild(scalarId, ordinal), inputContextId,
+			publishScalarPlanInputs(query, memo, query.scalarChild(scalarId, ordinal), inputContextId, contextRows,
 					outerBindingMaskId, destination);
 		}
 	}

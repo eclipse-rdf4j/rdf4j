@@ -97,6 +97,20 @@ record LmdbSemiAntiPhysicalCost(double outerRows, double streamingRowsExamined, 
 				Math.max(Math.min(1.0d, exhaustionWork), exhaustionWork / Math.max(1.0d, outputRows)));
 	}
 
+	/**
+	 * The work of one probe in the plan the search made for the outer rows, or NaN without such a plan. The probing
+	 * algorithms charge one seek and one open per probe themselves, so these two are left out.
+	 */
+	static double plannedProbeWork(PackedCostEstimate estimate) {
+		double probes = estimate.plannedDoubleMetric("plannedDependentSubqueryPricedInvocations", Double.NaN);
+		double cost = estimate.plannedDoubleMetric("plannedDependentSubqueryObjectiveCost", Double.NaN);
+		if (!Double.isFinite(probes) || !(probes > 0.0d) || !Double.isFinite(cost) || cost == Double.MAX_VALUE
+				|| estimate.plannedDoubleMetric("optimizer.dependentCostEventCount", 0.0d) != 1.0d) {
+			return Double.NaN;
+		}
+		return Math.max(1.0d, cost / probes - 2.0d);
+	}
+
 	static int memoCapacity() {
 		String configured = System.getProperty(MEMO_CAPACITY_PROPERTY);
 		if (configured != null && !configured.isBlank()) {

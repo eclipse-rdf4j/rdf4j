@@ -2697,10 +2697,13 @@ final class PackedMemo implements AutoCloseable {
 		if (!winnerDependsOnOuterBindings(winnerId, outerMask)) {
 			return hasCompleteWinnerPhysicalVector(winnerId);
 		}
+		int childOuterMask = outerMask;
 		for (int ordinal = 0; ordinal < winnerChildCount(winnerId); ordinal++) {
-			if (!canCollectOuterIndependentPhysicalCost(winnerChildWinnerId(winnerId, ordinal), outerMask)) {
+			int childWinnerId = winnerChildWinnerId(winnerId, ordinal);
+			if (!canCollectOuterIndependentPhysicalCost(childWinnerId, childOuterMask)) {
 				return false;
 			}
+			childOuterMask = outerMaskOfNextChild(winnerId, childWinnerId, childOuterMask);
 		}
 		return true;
 	}
@@ -2714,9 +2717,12 @@ final class PackedMemo implements AutoCloseable {
 			return winnerTotalCost(winnerId);
 		}
 		double objective = 0.0d;
+		int childOuterMask = outerBindingMaskId;
 		for (int ordinal = 0; ordinal < winnerChildCount(winnerId); ordinal++) {
+			int childWinnerId = winnerChildWinnerId(winnerId, ordinal);
 			objective = saturatedAdd(objective, collectOuterIndependentReopenCost(
-					winnerChildWinnerId(winnerId, ordinal), outerBindingMaskId, destination, collectPhysical));
+					childWinnerId, childOuterMask, destination, collectPhysical));
+			childOuterMask = outerMaskOfNextChild(winnerId, childWinnerId, childOuterMask);
 		}
 		return objective;
 	}
@@ -2726,11 +2732,53 @@ final class PackedMemo implements AutoCloseable {
 			return winnerStartupCost(winnerId);
 		}
 		double startup = 0.0d;
+		int childOuterMask = outerBindingMaskId;
 		for (int ordinal = 0; ordinal < winnerChildCount(winnerId); ordinal++) {
-			startup = saturatedAdd(startup, collectOuterIndependentReopenStartupCost(
-					winnerChildWinnerId(winnerId, ordinal), outerBindingMaskId));
+			int childWinnerId = winnerChildWinnerId(winnerId, ordinal);
+			startup = saturatedAdd(startup, collectOuterIndependentReopenStartupCost(childWinnerId, childOuterMask));
+			childOuterMask = outerMaskOfNextChild(winnerId, childWinnerId, childOuterMask);
 		}
 		return startup;
+	}
+
+	/**
+	 * The bindings that restrict the child after {@code childWinnerId} within one invocation of the subquery. A join
+	 * that opens its next input per row passes on the bindings of the rows read so far. Where those rows depend on the
+	 * outer row, an input linked to them is looked up for the rows of that outer row, not read again in full. A hash
+	 * join reads its inputs independently and passes nothing on.
+	 */
+	private int outerMaskOfNextChild(int winnerId, int childWinnerId, int outerBindingMaskId) {
+		if (!winnerPassesRowsToNextChild(winnerId)
+				|| !winnerDependsOnOuterBindings(childWinnerId, outerBindingMaskId)) {
+			return outerBindingMaskId;
+		}
+		return query.unionMasks(outerBindingMaskId, winnerAssuredMaskId(childWinnerId));
+	}
+
+	private boolean winnerPassesRowsToNextChild(int winnerId) {
+		int metadataId = winnerPhysicalMetadataId(winnerId);
+		int metricCount = metadataId == 0 ? 0 : physicalMetadata.plannedStringMetricCount(metadataId);
+		for (int ordinal = 0; ordinal < metricCount; ordinal++) {
+			if ("optimizer.physicalJoinImplementation"
+					.equals(physicalMetadata.plannedStringMetricName(metadataId, ordinal))) {
+				Object implementation = physicalMetadata.plannedStringMetricValue(metadataId, ordinal);
+				return "dependent-iteration".equals(implementation) || "memoized-correlated".equals(implementation);
+			}
+		}
+		return false;
+	}
+
+	/** The names every row of the winner binds; a join the search derived binds what its inputs bind. */
+	private int winnerAssuredMaskId(int winnerId) {
+		int source = physicalSourceLogicalExpressionId(winnerPhysicalExpressionId(winnerId));
+		if (source > 0 && source <= baseLogicalExpressionCount) {
+			return query.relAssuredMaskId(source);
+		}
+		int mask = 0;
+		for (int ordinal = 0; ordinal < winnerChildCount(winnerId); ordinal++) {
+			mask = query.unionMasks(mask, winnerAssuredMaskId(winnerChildWinnerId(winnerId, ordinal)));
+		}
+		return mask;
 	}
 
 	boolean winnerDependsOnOuterBindings(int winnerId, int outerBindingMaskId) {
