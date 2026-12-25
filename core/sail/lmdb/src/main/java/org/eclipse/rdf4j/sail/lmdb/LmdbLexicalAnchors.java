@@ -49,7 +49,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private boolean missing;
 	private boolean allocationRefused;
 	private boolean nativePostings = Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
-	private final int successorBits = Successors.configuredBits();
+	private final int successorBits;
+	private final Charge regionOwner;
 	// Non-owning. Every populated slot owns one reference through its shared payload.
 	private Slab writerSlab;
 	// Track large populations only. A bucket includes every colliding feature. Its value is
@@ -68,7 +69,29 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private long[] refusals;
 
 	LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account) {
+		this(account, null);
+	}
+
+	// Ordinary anchors are covered by the trigram directory. The optional owner
+	// needs its own reservation for the map, writer, reference count and header.
+	static LmdbLexicalAnchors mixedRegions(LmdbAdjacencyMemoryAccount account) {
+		var charge = LmdbTrigramIndex.reserve(account, 768);
+		if (charge == null) {
+			return null;
+		}
+		try {
+			return new LmdbLexicalAnchors(account, charge);
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+	}
+
+	private LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account, Charge regionOwner) {
 		this.account = account;
+		this.regionOwner = regionOwner;
+		successorBits = regionOwner == null ? Successors.configuredBits() : 0;
+		writer = new Windows(regionOwner != null);
 	}
 
 	// Only narrow the set, including when a worker collected no admitted features.
@@ -77,7 +100,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	long bytes() {
-		return bytes;
+		return bytes + (regionOwner == null ? 0 : regionOwner.bytes());
 	}
 
 	// Count unavailable buckets in the published union once, even if several workers
@@ -227,7 +250,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	// A writer is exclusive, while each query needs its own cursor. The low offset bits of
 	// every feature are zero, so -1 unambiguously signals the absence of a constraint.
-	private final Windows writer = new Windows();
+	private final Windows writer;
 
 	// This is optional rejection evidence. A missing vector, a conflicting occurrence or
 	// the reserved all-ones code always leaves verification to the original expression.
@@ -329,6 +352,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private static final class Windows {
+		private final boolean mixed;
 		private boolean sampled;
 		private int run;
 		private int han;
@@ -336,6 +360,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private long window;
 		private long wide;
 		private int extra;
+
+		Windows(boolean mixed) {
+			this.mixed = mixed;
+		}
 
 		void reset() {
 			run = han = 0;
@@ -353,6 +381,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			sampled = false;
 			extra = -1;
 			int c = Character.toLowerCase(cp);
+			if (mixed) {
+				if (c < 128 || !Character.isLetter(c)) {
+					run = 0;
+					return -1;
+				}
+				// The low 63 bits hold exactly three folded scalars. Use the full
+				// 18-bit fingerprint rather than sharing the surround list's 14-bit slot.
+				letters = (letters << 21 | (c == 0x3c2 ? 0x3c3 : c)) & Long.MAX_VALUE;
+				return ++run >= 3 ? feature(letters) : -1;
+			}
 			if (c < 'a' || c > 'z') {
 				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
 				int first = han;
@@ -1089,7 +1127,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing || coverage == 0) {
 			return null;
 		}
-		var reader = new Windows();
+		var reader = new Windows(regionOwner != null);
 		int[] keys = new int[4];
 		int count = 0;
 		int scanned = 0;
@@ -1265,6 +1303,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		} while (!owners.compareAndSet(current, current - 1));
 		if (current == 1) {
 			clear();
+			if (regionOwner != null) {
+				regionOwner.close();
+			}
 		}
 	}
 

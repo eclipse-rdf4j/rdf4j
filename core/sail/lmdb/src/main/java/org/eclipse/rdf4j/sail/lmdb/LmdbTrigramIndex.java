@@ -57,6 +57,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private long bytes;
 	private boolean compatible = true;
 	private LmdbLexicalAnchors anchors;
+	private LmdbLexicalAnchors mixedRegions;
 	private LmdbDigitPostings digits;
 	private int digitWidth;
 	private boolean sawFiveDigits;
@@ -136,6 +137,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
 		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
+		if (index != null && !index.outsideLetters && extra.length == 0 && coverage > 0
+				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions")) {
+			try {
+				index.mixedRegions = LmdbLexicalAnchors.mixedRegions(account);
+			} catch (RuntimeException | Error failure) {
+				index.close();
+				throw failure;
+			}
+		}
 		return allowDigits ? enableDigits(index, keys) : index;
 	}
 
@@ -205,11 +215,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long anchorBytes() {
-		return anchors.bytes();
+		return anchors.bytes() + (mixedRegions == null ? 0 : mixedRegions.bytes());
 	}
 
 	void recordAnchorLayout(LmdbLexicalAnchors.Layout layout) {
 		anchors.recordLayout(layout);
+		if (mixedRegions != null) {
+			mixedRegions.recordLayout(layout);
+		}
 	}
 
 	int missingBlocks() {
@@ -223,7 +236,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long bytes() {
-		long retained = bytes + anchors.bytes() + (digits == null ? 0 : digits.bytes());
+		long retained = bytes + anchorBytes() + (digits == null ? 0 : digits.bytes());
 		if (digitSample != null) {
 			retained += digitSample.bytes();
 		}
@@ -447,6 +460,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (recordId && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
 			anchors.add(id, text, units);
+		}
+		// A new meaning for a reused ID needs its own entry. Old entries can only
+		// add residual checks. A multiplicity-only change does not add membership.
+		if (mixedRegions != null && recordId && units >= 3) {
+			mixedRegions.add(id, text, units);
 		}
 		if (++stamp == 0) {
 			for (int b = 0; b < blocks.length; b++) {
@@ -742,6 +760,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return size == result.length ? result : Arrays.copyOf(result, size);
 	}
 
+	private boolean tryMixedRegion(String needle) {
+		return mixedRegions != null && needle.length() <= 6 && needle.codePointCount(0, needle.length()) == 3;
+	}
+
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		if (!compatible || !supported(needle, lower)) {
 			return null;
@@ -758,6 +780,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int anchors = sealedAnchors(needle, large);
 		if (anchors < 2) {
 			var longer = this.anchors.candidates(needle, checkpoint);
+			if (anchors == 0 && longer == null && tryMixedRegion(needle)) {
+				return mixedRegions.candidates(needle, checkpoint);
+			}
 			if (longer != null || anchors == 0) {
 				return longer;
 			}
@@ -848,7 +873,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// With fewer than two lists the longer-window index may take precedence at open.
 		int anchors = sealedAnchors(needle, large);
 		if (anchors == 0) {
-			return this.anchors.packedProfile(needle);
+			// An unpriced Han pair still wins at open, even if the region is fully packed.
+			return tryMixedRegion(needle)
+					? this.anchors.packedProfile(needle, mixedRegions.packedProfile(needle))
+					: this.anchors.packedProfile(needle);
 		}
 		Posting driver = large[0];
 		long blocks = driver.sealed.count;
@@ -1114,6 +1142,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	void finishPublication() {
 		anchors.finishPublication();
+		if (mixedRegions != null) {
+			mixedRegions.finishPublication();
+		}
 		if (compatible && digits != null) {
 			digits = digits.finishPublication(POSTING_LIMIT);
 		}
@@ -1124,6 +1155,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			discardDigits();
 		}
 		anchors.sealWorker();
+		if (mixedRegions != null) {
+			mixedRegions.sealWorker();
+		}
 	}
 
 	void absorbWorker(LmdbTrigramIndex part) {
@@ -1157,6 +1191,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		batchLimit = Math.min(batchLimit, part.batchLimit);
 		outsideLetters &= part.outsideLetters;
+		// Only transfer exclusive, complete worker histories. A borrowed fold or
+		// missing participant cannot supply a negative, even for a previously empty range.
+		if (mixedRegions != null) {
+			if (consume && part.mixedRegions != null) {
+				mixedRegions.absorbWorker(part.mixedRegions);
+			} else {
+				discardMixedRegions();
+			}
+		}
 		if (consume) {
 			anchors.absorbWorker(part.anchors);
 		} else if (!part.anchors.empty()) {
@@ -1189,6 +1232,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	private void discardMixedRegions() {
+		if (mixedRegions != null) {
+			mixedRegions.close();
+			mixedRegions = null;
+		}
+	}
+
 	@Override
 	public void close() {
 		for (Block block : blocks) {
@@ -1197,6 +1247,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 		discardDigits();
+		discardMixedRegions();
 		anchors.close();
 		directory.close();
 	}
