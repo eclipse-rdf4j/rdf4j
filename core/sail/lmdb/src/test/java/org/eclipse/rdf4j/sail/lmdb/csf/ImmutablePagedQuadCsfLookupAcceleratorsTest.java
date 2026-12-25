@@ -17,14 +17,119 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfRowLookupAccelerators.Kind;
 import org.junit.jupiter.api.Test;
 
 class ImmutablePagedQuadCsfLookupAcceleratorsTest {
+
+	@Test
+	void interruptedPromotionLeavesLookupRetryable() {
+		try (ImmutablePagedQuadCsfIndex index = build(sequentialRows(1_024, 3_000_000))) {
+			var lookup = index.sharedPartitionLookup(0, 0);
+			lookup.observeQuery(10_000, 1L, Runnable::run);
+			lookup.observeQuery(10_000, 2L, task -> {
+				Thread.currentThread().interrupt();
+				try {
+					task.run();
+					assertTrue(Thread.currentThread().isInterrupted());
+				} finally {
+					Thread.interrupted();
+				}
+			});
+			assertEquals("cold", lookup.acceleratorKind());
+			lookup.observeQuery(10_000, 3L, Runnable::run);
+			assertTrue(lookup.neighborsDecoded());
+		}
+	}
+
+	@Test
+	void interruptedContinuationDecodeReleasesItsClaim() throws Exception {
+		try (ImmutablePagedQuadCsfIndex index = buildWithWideFirstRow(new long[] { 258 }, 10_000)) {
+			var lookup = index.sharedPartitionLookup(0, 0);
+			interruptClaimedPromotion(lookup);
+			assertTrue(lookup.accelerated(), "the completed affine mapper remains usable");
+			lookup.observeQuery(10_000, 3L, Runnable::run);
+			assertTrue(lookup.neighborsDecoded());
+		}
+	}
+
+	@Test
+	void interruptedMapperBuildRefundsAndRetriesDenseAndExact() throws Exception {
+		long[] dense = sequentialRows(1_024, 3_000_000);
+		dense[dense.length - 1] += 128;
+		checkMapperRetry(dense, "dense-rank");
+		checkMapperRetry(randomRows(1_024, 773), "exact-slot-hash");
+	}
+
+	private static void checkMapperRetry(long[] rows, String kind) throws Exception {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		try (ImmutablePagedQuadCsfIndex index = build(rows)) {
+			var lookup = index.sharedPartitionLookup(0, 0);
+			interruptClaimedPromotion(lookup);
+			assertFalse(lookup.accelerated());
+			lookup.observeQuery(10_000, 3L, Runnable::run);
+			assertEquals(kind + "+decoded-neighbors", lookup.acceleratorKind());
+		}
+		assertEquals(initial, CsfAdaptiveMemory.claimedBytes());
+	}
+
+	private static void interruptClaimedPromotion(ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup)
+			throws Exception {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		lookup.observeQuery(10_000, 1L, Runnable::run);
+		FutureTask<Boolean> work = new FutureTask<>(() -> {
+			lookup.observeQuery(10_000, 2L, Runnable::run);
+			return Thread.currentThread().isInterrupted();
+		});
+		// Interrupt inside the scan, while close would have to wait for the lookup monitor.
+		Thread worker = new Thread(work) {
+			private int claimedPolls;
+
+			@Override
+			public boolean isInterrupted() {
+				if (Thread.holdsLock(lookup) && CsfAdaptiveMemory.claimedBytes() > before && ++claimedPolls == 2) {
+					interrupt();
+				}
+				return super.isInterrupted();
+			}
+		};
+		worker.start();
+		assertTrue(worker.join(Duration.ofSeconds(10)));
+		assertFalse(lookup.neighborsDecoded());
+		assertTrue(work.get());
+		assertEquals(before, CsfAdaptiveMemory.claimedBytes());
+	}
+
+	@Test
+	void closeSignalsBeforeWaitingForThePromotionMonitor() throws Exception {
+		try (ImmutablePagedQuadCsfIndex index = build(sequentialRows(1_024, 3_000_000))) {
+			var lookup = index.sharedPartitionLookup(0, 0);
+			lookup.observeQuery(10_000, 1L, Runnable::run);
+			FutureTask<Void> close = new FutureTask<>(lookup::close, null);
+			Thread closer = new Thread(close);
+			// Hold the same monitor as a running promotion and let close reach its release barrier.
+			synchronized (lookup) {
+				lookup.observeQuery(10_000, 2L, task -> {
+					closer.start();
+					long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+					while (closer.getState() != Thread.State.BLOCKED && !close.isDone() && System.nanoTime() < limit) {
+						Thread.onSpinWait();
+					}
+					assertEquals(Thread.State.BLOCKED, closer.getState());
+					task.run();
+					assertFalse(lookup.accelerated());
+				});
+			}
+			close.get(5, TimeUnit.SECONDS);
+		}
+	}
 
 	@Test
 	void sharedDecodedCsrRequiresTwoQueryLifetimesAndIsPublishedByTheExecutor() {

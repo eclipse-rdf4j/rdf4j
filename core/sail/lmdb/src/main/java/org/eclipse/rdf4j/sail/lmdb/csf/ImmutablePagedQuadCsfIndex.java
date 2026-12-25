@@ -3476,6 +3476,30 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void promoteEligible(long total) {
+			try {
+				promoteIfActive(total);
+			} catch (PromotionCancelled cancelled) {
+				// Optional work only. Unpublished arrays have already refunded their claims. A later query can retry.
+			}
+		}
+
+		private static final class PromotionCancelled extends RuntimeException {
+			private static final long serialVersionUID = 1L;
+		}
+
+		private void checkPromotion() {
+			if (closed || Thread.currentThread().isInterrupted()) {
+				throw new PromotionCancelled();
+			}
+		}
+
+		private KeyCursor promotionCursor(boolean includeEdgeCount) {
+			KeyCursor cursor = new KeyCursor(owner, partition, includeEdgeCount);
+			cursor.setOrdinalWindowPoll(this::checkPromotion);
+			return cursor;
+		}
+
+		private void promoteIfActive(long total) {
 			SharedAccelerator current = accelerator;
 			if (current == null && !promotionRefused && total >= analysisAt) {
 				promote(total);
@@ -3511,8 +3535,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (closed || accelerator != null || promotionRefused) {
 				return;
 			}
+			checkPromotion();
 			if (!analyzedSparse) {
 				Analysis analysis = analyze();
+				checkPromotion();
 				if (analysis.affine) {
 					accelerator = new AffineAccelerator(analysis.first, analysis.affineStride);
 					CsfAdaptiveMemory.recordPromotion();
@@ -3533,7 +3559,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				promotionRefused = true;
 				return Analysis.EMPTY;
 			}
-			KeyCursor cursor = new KeyCursor(owner, partition, false);
+			KeyCursor cursor = promotionCursor(false);
 			long first = 0;
 			long previous = 0;
 			long last = 0;
@@ -3611,7 +3637,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return false;
 			}
 			try {
-				KeyCursor cursor = new KeyCursor(owner, partition, false);
+				KeyCursor cursor = promotionCursor(false);
 				int seen = 0;
 				while (cursor.advance()) {
 					long delta = cursor.key() - analysis.first;
@@ -3636,6 +3662,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 				int rank = 0;
 				for (int word = 0; word < words; word++) {
+					if ((word & 255) == 0) {
+						checkPromotion();
+					}
 					if (shortRanks) {
 						shortPrefix[word] = (short) rank;
 					} else {
@@ -3648,6 +3677,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				} else {
 					intPrefix[words] = rank;
 				}
+				checkPromotion();
 				accelerator = new DenseAccelerator(analysis.first, analysis.unit, range, bits, shortPrefix,
 						intPrefix, claim);
 				CsfAdaptiveMemory.recordPromotion();
@@ -3665,6 +3695,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			 * required before that hot row can be retained as a zero-copy decoded CSR. Keeping the old one-page skip
 			 * therefore prevented the root-domain allocation hotspot from ever reaching the decoded path.
 			 */
+			checkPromotion();
 			if (rowCount > Integer.MAX_VALUE) {
 				return false;
 			}
@@ -3700,7 +3731,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return false;
 			}
 			try {
-				KeyCursor cursor = new KeyCursor(owner, partition, false);
+				KeyCursor cursor = promotionCursor(false);
 				int ordinal = 0;
 				int mask = tableLength - 1;
 				while (cursor.advance()) {
@@ -3714,6 +3745,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					int slot = mixShared(key) & mask;
 					while (slotKeys[slot] != 0) {
 						slot = slot + 1 & mask;
+						if ((slot & 255) == 0) {
+							checkPromotion();
+						}
 					}
 					slotKeys[slot] = key;
 					if (shortOrdinals) {
@@ -3726,6 +3760,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (ordinal != count) {
 					throw new IllegalStateException("shared exact cursor produced " + ordinal + " of " + count);
 				}
+				checkPromotion();
 				accelerator = new ExactAccelerator(slotKeys, shortSlotOrdinals, intSlotOrdinals, mask, claim);
 				CsfAdaptiveMemory.recordPromotion();
 				return true;
@@ -3740,6 +3775,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					|| accelerator == null) {
 				return;
 			}
+			checkPromotion();
 			// Every mapper now resolves directly to the sorted row ordinal, including irregular exact partitions.
 			// Physical page coordinates are reconstructed only for the uncommon context-reading fallback.
 			if (rowCount <= 0 || rowCount > Integer.MAX_VALUE) {
@@ -3768,7 +3804,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return;
 			}
 			try {
-				KeyCursor cursor = new KeyCursor(owner, partition, true);
+				KeyCursor cursor = promotionCursor(true);
 				int row = 0;
 				int edge = 0;
 				while (cursor.advance()) {
@@ -3781,10 +3817,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 						throw new IllegalStateException("decoded partition edge count exceeds int addressing");
 					}
 					int count = (int) runSize;
-					int copied = cursor.copyPairs(0, count, neighbors, edge, null, 0);
-					if (copied != count) {
-						throw new IllegalStateException(
-								"decoded partition copied " + copied + " of " + count + " neighbors");
+					// A single logical row can span many pages. Resume from the previous extent between polls.
+					for (int offset = 0; offset < count;) {
+						int length = Math.min(4096, count - offset);
+						int copied = cursor.copyPairs(offset, length, neighbors, edge + offset, null, 0);
+						if (copied != length) {
+							throw new IllegalStateException(
+									"decoded partition copied " + copied + " of " + length + " neighbors");
+						}
+						offset += copied;
+						if (offset < count) {
+							checkPromotion();
+						}
 					}
 					edge += count;
 					row++;
@@ -3795,6 +3839,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 									+ " edges");
 				}
 				rowOffsets[rows] = edge;
+				checkPromotion();
 				decodedNeighbors = new DecodedNeighbors(accelerator, rowOffsets, neighbors, claim);
 				CsfAdaptiveMemory.recordPromotion();
 			} catch (RuntimeException | Error failure) {
@@ -3837,11 +3882,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		@Override
-		public synchronized void close() {
-			if (closed) {
-				return;
-			}
+		public void close() {
+			// Signal before waiting for the monitor held by promotion. All closers must wait for release.
 			closed = true;
+			releaseAccelerators();
+		}
+
+		private synchronized void releaseAccelerators() {
 			DecodedNeighbors decoded = decodedNeighbors;
 			decodedNeighbors = null;
 			if (decoded != null) {
