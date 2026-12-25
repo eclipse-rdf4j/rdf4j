@@ -957,7 +957,7 @@ final class KernelScalar {
 		}
 		Direct direct = plan.directPredicate();
 		return new Binding(plan.scalarOperation(), filter::accept, direct, null,
-				direct == null ? KernelFilterTree.compile(plan) : null);
+				direct == null ? KernelFilterTree.compile(filter) : null);
 	}
 
 	static Operation operation(FunctionCall call) {

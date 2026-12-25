@@ -121,6 +121,11 @@ interface LmdbNativeTruthEvaluator {
 	LmdbNativeTruth eval(LmdbNativeSlotReader row);
 }
 
+/** Keep the whole predicate at one call site so two operands can inspect the same borrowed record. */
+@FunctionalInterface
+interface SharedRecordEvaluator extends LmdbNativeTruthEvaluator {
+}
+
 @Experimental
 interface LmdbNativeValueEvaluator {
 	LmdbNativeValueCodec.DecodedValue eval(LmdbNativeSlotReader row);
@@ -168,6 +173,10 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		this.requiredMask = requiredMask;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+	}
+
+	boolean sharesStoredRecord() {
+		return evaluator instanceof SharedRecordEvaluator;
 	}
 
 	long requiredMask() {

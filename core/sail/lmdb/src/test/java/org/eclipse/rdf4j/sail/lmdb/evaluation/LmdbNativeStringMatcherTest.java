@@ -108,6 +108,13 @@ final class LmdbNativeStringMatcherTest {
 				probe.expectByteMatch(range, ids[i], i == 1 || i == 2 || i == 4, overlay);
 				probe.expectByteMatch(untagged, ids[i], i == 5, overlay);
 			}
+			try (var worker = new Probe(store)) {
+				var workerContext = NativeScalarPlan.WorkerContext.forSource(worker.source, null);
+				var rebound = exact.bindForWorker(workerContext);
+				assertNotNull(rebound);
+				worker.expectByteMatch(rebound, ids[0], false, overlay);
+				worker.expectByteMatch(rebound, ids[1], true, overlay);
+			}
 			var plain = probe.compile(contains.clone());
 			assertTrue(probe.accept(plain, ids[0]));
 			assertFalse(probe.accept(exact, ids[0]));

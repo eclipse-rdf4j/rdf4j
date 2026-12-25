@@ -180,12 +180,18 @@ public final class LmdbNativeExpressionCompiler {
 		if (ownedExpression instanceof Regex regex) {
 			return compiler.finishCompilation(compiler.compileRegex(regex, scalarPlan));
 		}
-		var compiled = compiler.finishCompilation(compiler.compileTruth(ownedExpression, expr, declined));
+		return compiler.finishBoolean(ownedExpression, compiler.compileTruth(ownedExpression, expr, declined),
+				scalarPlan);
+	}
+
+	private LmdbNativeCompiledTruth finishBoolean(ValueExpr ownedExpression, LmdbNativeCompiledTruth truth,
+			NativeScalarPlan scalarPlan) {
+		var compiled = finishCompilation(truth);
 		if (compiled == null) {
 			return null;
 		}
 		if (ownedExpression instanceof And and) {
-			var shared = compiler.languageAndContains(and, compiled, scalarPlan);
+			var shared = languageAndContains(and, compiled, scalarPlan);
 			if (shared != null) {
 				return shared;
 			}
@@ -217,13 +223,14 @@ public final class LmdbNativeExpressionCompiler {
 		}
 		var tagCase = source.queryExecutionPolicy().langTagCase();
 		Predicate<String> accepted = tag -> tags.test(tagCase.format(tag));
-		return new LmdbNativeCompiledTruth(fallback.requiredMask, row -> switch (codec.matchStoredLiteral(row,
+		SharedRecordEvaluator evaluator = row -> switch (codec.matchStoredLiteral(row,
 				stored.slot(), stored.lexical(), stored.recipe(), accepted)) {
 		case TRUE -> TRUE;
 		case FALSE -> FALSE;
 		case ERROR -> ERROR;
 		case DECLINE -> fallback.evaluator.eval(row);
-		}, plan, true);
+		};
+		return new LmdbNativeCompiledTruth(fallback.requiredMask, evaluator, plan, true);
 	}
 
 	static LmdbNativeCompiledInlineId compileInlineId(ValueExpr expr, NativeLmdbQuerySource source,
@@ -288,9 +295,11 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		var expression = plan.expression();
-		var compiled = compiler.finishCompilation(expression instanceof Regex regex && plan.preparedRegex() != null
-				? compiler.bindRegex(regex, plan.preparedRegex(), null)
-				: compiler.compileTruth(expression));
+		var compiled = compiler.finishBoolean(expression,
+				expression instanceof Regex regex && plan.preparedRegex() != null
+						? compiler.bindRegex(regex, plan.preparedRegex(), null)
+						: compiler.compileTruth(expression),
+				plan);
 		return compiled == null ? null : new LmdbNativeCompiledBoolean(compiled.requiredMask, compiled.evaluator, plan);
 	}
 

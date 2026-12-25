@@ -29,6 +29,7 @@ import java.util.function.IntPredicate;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -1505,6 +1506,87 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "ask", "auto", "irKernel", "irKernelInterpreted", "irAggregate",
+			"irAggregateInterpreted" })
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void languageFiltersPreserveNullableRows(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			var vf = generic.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var category = vf.createIRI("urn:category");
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 64; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					con.add(item, label, vf.createLiteral((i < 32 ? "Helmet " : "Visor ") + i,
+							i % 2 == 0 ? "en" : "fr"));
+					if (i % 4 == 0) {
+						con.add(item, category, vf.createIRI("urn:a"));
+						con.add(item, category, vf.createIRI("urn:b"));
+					}
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String pattern = "?s <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet') && LANG(?label) = 'en')";
+			if (strategy.equals("ask")) {
+				for (String tag : List.of("en", "nb")) {
+					String text = "ASK WHERE { " + pattern.replace("'en'", "'" + tag + "'") + " }";
+					var ask = actual.prepareBooleanQuery(text);
+					assertThat(ask.evaluate()).isEqualTo(generic.prepareBooleanQuery(text).evaluate())
+							.isEqualTo(tag.equals("en"));
+					String work = ask.explain(Explanation.Level.Telemetry).toString();
+					if (tag.equals("en")) {
+						assertThat(work).contains("lexicalLanguageVerificationsActual=");
+					} else {
+						assertThat(work).containsPattern("lexicalLanguageRejectsActual=64\\b")
+								.doesNotContain("lexicalLanguageVerificationsActual=");
+					}
+				}
+				return;
+			}
+			boolean grouped = strategy.startsWith("irAggregate");
+			String reverse = "?s <urn:label> ?label FILTER(LANGMATCHES(LANG(?label), 'EN')"
+					+ " && CONTAINS(LCASE(STR(?label)), 'helmet'))";
+			for (String condition : List.of(pattern, reverse)) {
+				String query = "SELECT " + (grouped ? "?c (COUNT(*) AS ?n) (COUNT(?c) AS ?bound)" : "?s ?c")
+						+ " WHERE { " + condition + " OPTIONAL { ?s <urn:category> ?c } }"
+						+ (grouped ? " GROUP BY ?c" : "");
+				var request = (SailTupleQuery) actual.prepareTupleQuery(query);
+				request.setLmdbResultCacheRequested(false);
+				if (!strategy.equals("auto")) {
+					request.setForcedLmdbExecutionStrategy(strategy);
+				}
+				try (var rows = request.evaluate(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+					var bag = QueryResults.asList(rows);
+					assertThat(bag).hasSize(grouped ? 3 : 24)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+					assertThat(bag.stream().filter(row -> !row.hasBinding("c")).count()).isEqualTo(grouped ? 1 : 8);
+				}
+				String work = request.explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).containsPattern("lexicalLanguageRejectsActual=32\\b")
+						.containsPattern("lexicalLanguageVerificationsActual=32\\b");
+				if (!strategy.equals("auto")) {
+					String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(work).contains("nativeExecutionPath=" + strategy + ",")
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "ask", "join", "batch" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
@@ -1567,8 +1649,11 @@ class LmdbNativeValueRunAggregateTest {
 					try (var rows = join.evaluate()) {
 						assertThat(rows.stream().count()).isEqualTo(needle.equals("all") ? 1024 : found ? 4 : 0);
 					}
-					assertThat(join.explain(Explanation.Level.Telemetry).toString())
-							.contains("lexicalMembershipProbesActual=")
+					// Four bound gate subjects each visit 256 labels, including rejected positions.
+					var explanation = join.explain(Explanation.Level.Telemetry);
+					assertThat(explanation.toJson())
+							.containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*1024\\b");
+					assertThat(explanation.toString()).contains("strategy: factorizedRows")
 							.doesNotContain("nativeIrValueFilterEvaluationsActual=")
 							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 				}
