@@ -16,6 +16,7 @@ import java.util.concurrent.CancellationException;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
@@ -46,6 +47,87 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return source.changes == null ? source.characters : source.changes.original;
 	}
 
+	// Latest rows are ordered by key, not predicate. For a large overlay use generation metadata
+	// only if both the number of directories and ALL versions in touching directories are small.
+	// Count the entire touching generation, even unrelated planes, deletions and superseded rows.
+	private static Incoming incoming(LmdbAdjacencyOverlaySet rows, long predicate) {
+		int total = rows.latestRowCount();
+		if (total > BATCH_SIZE && rows.generationCount() <= SINGLE_PASS) {
+			int versions = 0;
+			for (int i = 0; i < rows.generationCount(); i++) {
+				var generation = rows.generation(i);
+				if (generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
+					if (generation.rowCount() > SINGLE_PASS - versions) {
+						versions = 0;
+						break;
+					}
+					versions += (int) generation.rowCount();
+				}
+			}
+			if (versions > 0) {
+				return new Incoming(rows, predicate, versions);
+			}
+		}
+		return total <= DIRECTORY_LIMIT ? new Incoming(rows, predicate, 0) : null;
+	}
+
+	private record Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions) {
+		private void forEach(Runnable checkpoint, LatestRowConsumer consumer) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			if (versions == 0) {
+				rows.forEachLatestRow((generation, generationIndex, row) -> {
+					if (checkpoint != null) {
+						checkpoint.run();
+					}
+					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+						consumer.accept(generation, generationIndex, row);
+					}
+				});
+				return;
+			}
+			for (int i = 0; i < rows.generationCount(); i++) {
+				var generation = rows.generation(i);
+				if (!generation.hasRows(plane, predicate)) {
+					continue;
+				}
+				for (int row = 0; row < generation.rowCount(); row++) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					}
+					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+						var latest = rows.findLatest(generation.rowKeyAt(row), plane, predicate);
+						if (latest.generation() == generation && latest.rowIndex() == row) {
+							consumer.accept(generation, i, row);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	static LexicalPostingProfile profile(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
+			String needle, boolean lower) {
+		if (rows == null || rows.latestRowCount() <= BATCH_SIZE) {
+			return profile(source, rows == null ? 0 : rows.latestRowCount(), needle, lower);
+		}
+		var incoming = incoming(rows, predicate);
+		if (incoming == null || incoming.versions == 0) {
+			return null;
+		}
+		var profile = profile(source, incoming.versions, needle, lower);
+		if (profile == null) {
+			return null;
+		}
+		// One metadata pass for admission and one per traversal. Previous keys need a count
+		// before filling. Price every scanned version as a latest-row lookup (AVL or radix).
+		int passes = source.changes == null ? 1 : 2;
+		int depth = Integer.SIZE - Integer.numberOfLeadingZeros(rows.latestRowCount());
+		long steps = (1L + passes) * rows.generationCount() * Integer.SIZE
+				+ (long) passes * incoming.versions * Math.max(Integer.SIZE, 2 * depth);
+		return new LexicalPostingProfile(profile.maximumIds(), profile.minimumReads(), profile.smallListEntries(),
+				profile.sortUnits(), profile.searchSteps() + steps, false);
+	}
+
 	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
 	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
@@ -68,20 +150,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				base.searchSteps() + base.maximumIds() * depth, false);
 	}
 
-	private static int capacity(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {
+	private static int capacity(Plane source, Incoming incoming, Runnable checkpoint) {
 		int previous = source.changes == null ? 0 : source.changes.keys.length;
-		int total = rows.latestRowCount();
-		if (total > DIRECTORY_LIMIT) {
-			return -1;
-		}
 		if (previous == 0) {
+			if (incoming.versions > 0) {
+				return incoming.versions;
+			}
+			int total = incoming.rows.latestRowCount();
 			if (total <= SINGLE_PASS) {
 				return total;
 			}
-			int incoming = rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, checkpoint);
-			return incoming == 0 ? -1 : incoming;
+			int count = incoming.rows.latestRowCount(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
+					incoming.predicate, checkpoint);
+			return count == 0 ? -1 : count;
 		}
-		return appendIncoming(source, rows, predicate, null, checkpoint);
+		return appendIncoming(source, incoming, null, checkpoint);
 	}
 
 	// Mixed pages contribute their literal roots to the same postings as pure pages.
@@ -151,7 +234,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || !index.hasTrigrams()) {
 			return null;
 		}
-		int capacity = capacity(source, rows, predicate, null);
+		var incoming = incoming(rows, predicate);
+		int capacity = incoming == null ? -1 : capacity(source, incoming, null);
 		if (capacity < 0) {
 			return null;
 		}
@@ -166,7 +250,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		try {
-			long[] keys = collect(source, rows, predicate, capacity, null);
+			long[] keys = collect(source, incoming, capacity, null);
 			if (keys == null) {
 				charge.close();
 				return null;
@@ -197,45 +281,39 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	// Count before reserving, then fill from the same immutable latest-row directory. It has one row per
 	// (plane, predicate, key). Count only new keys so an unchanged set can be borrowed without copying.
-	private static int appendIncoming(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, long[] output,
+	private static int appendIncoming(Plane source, Incoming incoming, long[] output,
 			Runnable checkpoint) {
 		int previous = source.changes == null ? 0 : source.changes.keys.length;
-		int total = rows.latestRowCount();
-		boolean poll = checkpoint != null && (output == null || total > SINGLE_PASS);
+		int total = incoming.rows.latestRowCount();
 		int[] counts = { previous, 0 };
-		rows.forEachLatestRow((generation, generationIndex, row) -> {
-			if (poll) {
-				checkpoint.run();
-			}
-			if (generation.rowPlaneAt(row) == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-					&& generation.rowPredicateAt(row) == predicate) {
-				counts[1]++;
-				long key = generation.rowKeyAt(row);
-				if (previous == 0 || Arrays.binarySearch(source.changes.keys, key) < 0) {
-					if (output != null) {
-						output[counts[0]] = key;
+		incoming.forEach(output == null || total > SINGLE_PASS ? checkpoint : null,
+				(generation, generationIndex, row) -> {
+					counts[1]++;
+					long key = generation.rowKeyAt(row);
+					if (previous == 0 || Arrays.binarySearch(source.changes.keys, key) < 0) {
+						if (output != null) {
+							output[counts[0]] = key;
+						}
+						counts[0]++;
 					}
-					counts[0]++;
-				}
-			}
-		});
+				});
 		// A large unrelated overlay still declines. A fully overlapping one retains the old correction set.
 		return output == null && counts[1] == 0 && total > SINGLE_PASS - previous ? -1 : counts[0];
 	}
 
-	private static long[] collect(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int capacity,
+	private static long[] collect(Plane source, Incoming incoming, int capacity,
 			Runnable checkpoint) {
 		if (source.changes != null && capacity == source.changes.keys.length) {
 			return source.changes.keys;
 		}
 		if (capacity > BATCH_SIZE) {
-			return compact(source, rows, predicate, checkpoint);
+			return compact(source, incoming, checkpoint);
 		}
 		long[] changed = new long[capacity];
 		if (source.changes != null) {
 			System.arraycopy(source.changes.keys, 0, changed, 0, source.changes.keys.length);
 		}
-		int count = appendIncoming(source, rows, predicate, changed, checkpoint);
+		int count = appendIncoming(source, incoming, changed, checkpoint);
 		Arrays.sort(changed, 0, count);
 		int used = 0;
 		for (int i = 0; i < count; i++) {
@@ -249,19 +327,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// On overflow, only the latest incoming row for each key can supersede a previous
 	// correction. A tombstone needs no candidate. Stale original postings still pass
 	// through the reader's visibility check, and reinsertion creates a new correction.
-	private static long[] compact(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, Runnable checkpoint) {
+	private static long[] compact(Plane source, Incoming incoming, Runnable checkpoint) {
 		long[] previous = source.changes == null ? null : source.changes.keys;
 		long[] deleted = previous == null ? null : new long[(previous.length + 63) >>> 6];
 		long[] changed = new long[BATCH_SIZE];
 		int[] used = { 0 };
-		rows.forEachLatestRow((generation, generationIndex, row) -> {
-			if (checkpoint != null) {
-				checkpoint.run();
-			}
-			if (generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-					|| generation.rowPredicateAt(row) != predicate) {
-				return;
-			}
+		incoming.forEach(checkpoint, (generation, generationIndex, row) -> {
 			long key = generation.rowKeyAt(row);
 			int prior = previous == null ? -1 : Arrays.binarySearch(previous, key);
 			if (generation.tombstoneAt(row)) {
@@ -298,7 +369,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || rows == null && source.changes == null) {
 			return null;
 		}
-		int capacity = rows == null ? 0 : capacity(source, rows, predicate, checkpoint);
+		var incoming = rows == null ? null : incoming(rows, predicate);
+		int capacity = rows == null ? 0 : incoming == null ? -1 : capacity(source, incoming, checkpoint);
 		if (capacity < 0) {
 			return null;
 		}
@@ -307,7 +379,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (first == null && batches == null) {
 			return null;
 		}
-		long[] changed = rows == null ? source.changes.keys : collect(source, rows, predicate, capacity, checkpoint);
+		long[] changed = rows == null ? source.changes.keys : collect(source, incoming, capacity, checkpoint);
 		if (changed == null) {
 			return null;
 		}

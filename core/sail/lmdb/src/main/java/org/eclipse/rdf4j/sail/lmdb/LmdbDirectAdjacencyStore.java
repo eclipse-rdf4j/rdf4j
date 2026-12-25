@@ -4387,8 +4387,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!explicit || overlay && view.snapshotRevision() != view.state().appliedRevision()) {
 			return null;
 		}
-		return LmdbLexicalChanges.profile(domain, overlay ? overlays.latestRowCount() : 0,
-				needle, lower);
+		return LmdbLexicalChanges.profile(domain, overlay ? overlays : null, predicate, needle, lower);
 	}
 
 	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
