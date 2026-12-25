@@ -35,6 +35,11 @@ JVM_ARGS=(
   "-Dlogging.config=${LOGGING_CONFIG}"
 )
 
+# A custom runtime image may omit the incubator module.
+if "${JAVA_CMD}" --describe-module jdk.incubator.vector >/dev/null 2>&1; then
+  JVM_ARGS+=("--add-modules=jdk.incubator.vector")
+fi
+
 if [[ -n "${RDF4J_JAVA_OPTS:-}" ]]; then
   # shellcheck disable=SC2206
   EXTRA_OPTS=(${RDF4J_JAVA_OPTS})
