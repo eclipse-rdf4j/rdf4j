@@ -21,6 +21,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -40,6 +41,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
@@ -123,6 +125,16 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 					vf.createLiteral("9007199254740992", XSD.DECIMAL));
 			addNumericValue(conn, vf, "integerBoundaryValue", "integerBoundary",
 					vf.createLiteral("9007199254740992", XSD.INTEGER));
+			// The decimal keeps the planner's integer range rules away from this predicate: they can neither prove nor
+			// replace a comparison here, so it always runs as a filter.
+			addNumericValue(conn, vf, "mixedBoundaryValue", "integer992",
+					vf.createLiteral("9007199254740992", XSD.INTEGER));
+			addNumericValue(conn, vf, "mixedBoundaryValue", "decimal992Half",
+					vf.createLiteral("9007199254740992.5", XSD.DECIMAL));
+			addNumericValue(conn, vf, "mixedBoundaryValue", "integer993",
+					vf.createLiteral("9007199254740993", XSD.INTEGER));
+			addNumericValue(conn, vf, "mixedBoundaryValue", "integer994",
+					vf.createLiteral("9007199254740994", XSD.INTEGER));
 			addNumericValue(conn, vf, "doubleBoundaryValue", "doubleBoundary",
 					vf.createLiteral("9007199254740992", XSD.DOUBLE));
 			addNumericValue(conn, vf, "nanValue", "nanValue", vf.createLiteral("NaN", XSD.FLOAT));
@@ -204,7 +216,12 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		 * equal to the constant (the batch strategy, which has no filter left to run, then declines the plan); before
 		 * that the filter runs inside the native batch. Both are native plans, so nothing is forced.
 		 */
-		EQUALITY_AGAINST_CONSTANT
+		EQUALITY_AGAINST_CONSTANT,
+		/**
+		 * The stored range of the predicate proves the comparison true for every row: neither engine has a filter, and
+		 * the native batch reads the pattern alone.
+		 */
+		PROVEN_BY_STORED_RANGE
 	}
 
 	private List<BindingSet> rowsWithNativePlan(String query, boolean nativeEnabled) {
@@ -237,6 +254,9 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 			}
 			List<BindingSet> result = QueryResults.asList(prepared.evaluate());
 			String telemetry = prepared.explain(Explanation.Level.Telemetry).toString();
+			if (route == Route.PROVEN_BY_STORED_RANGE) {
+				assertThat(telemetry).contains("rule=packed-predicate-range-tautology").doesNotContain("Filter (");
+			}
 			if (nativeEnabled) {
 				assertThat(telemetry).contains("plannedExecutionEngine=lmdb-native")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
@@ -264,6 +284,10 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 				case EQUALITY_AGAINST_CONSTANT:
 					assertThat(telemetry).containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg="
 							+ "(Filter|MultiJoin\\(order=\\[Values\\()");
+					break;
+				case PROVEN_BY_STORED_RANGE:
+					assertThat(telemetry).contains("nativeExecutionPath=batch")
+							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Pattern\\(");
 					break;
 				}
 			} else {
@@ -1172,10 +1196,25 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		// Decimal and integer comparisons retain exact precision above the binary64 integer range.
 		assertNativeParity(numericValueQuery("decimalBoundaryValue", "?value < 9007199254740993"),
 				subjectRows("decimalBoundary"));
-		assertNativeParity(numericValueQuery("integerBoundaryValue", "?value < 9007199254740993"),
-				subjectRows("integerBoundary"));
+		// The range rules read integer constants only, so this one stays a filter on an integer predicate too.
 		assertNativeParity(numericValueQuery("integerBoundaryValue", "?value < 9007199254740993.0"),
 				subjectRows("integerBoundary"));
+		// In binary64 both 9007199254740992.5 and 9007199254740993 become 9007199254740992: the strict comparisons
+		// would lose rows and the others would gain some.
+		for (String fraction : List.of("", ".0")) {
+			String lower = "9007199254740992" + fraction;
+			String upper = "9007199254740993" + fraction;
+			assertNativeParity(numericValueQuery("mixedBoundaryValue", "?value < " + upper),
+					subjectRows("integer992", "decimal992Half"));
+			assertNativeParity(numericValueQuery("mixedBoundaryValue", upper + " > ?value"),
+					subjectRows("integer992", "decimal992Half"));
+			assertNativeParity(numericValueQuery("mixedBoundaryValue", "?value > " + lower),
+					subjectRows("decimal992Half", "integer993", "integer994"));
+			assertNativeParity(numericValueQuery("mixedBoundaryValue", "?value <= " + lower),
+					subjectRows("integer992"));
+			assertNativeParity(numericValueQuery("mixedBoundaryValue", "?value >= " + upper),
+					subjectRows("integer993", "integer994"));
+		}
 		// A double is the one promotion case where rounding to binary64 is required.
 		assertNativeParity(numericValueQuery("doubleBoundaryValue", "?value = 9007199254740993"),
 				subjectRows("doubleBoundary"), Route.EQUALITY_AGAINST_CONSTANT);
@@ -1203,6 +1242,28 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 		assertResultParity(numericComparisonQuery(">="),
 				subjectRows("floatGreater", "integerGreater", "floatRoundedEqual", "floatDecimalRoundedEqual",
 						"doubleRoundedEqual"));
+	}
+
+	@Test
+	public void comparisonProvenByTheStoredIntegerRangeNeedsNoFilter() throws Exception {
+		// The store publishes its ranges in the background after it has opened; until then nothing is proven.
+		LmdbTestUtil.awaitPostReadyInitialization((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
+		// The default search may stop on the clock before it has priced the plan without the filter.
+		String mode = "rdf4j.optimizer.lmdb.cascades.mode";
+		String previous = System.getProperty(mode);
+		System.setProperty(mode, "exact");
+		try {
+			assertNativeParity(numericValueQuery("integerBoundaryValue", "?value < 9007199254740993"),
+					subjectRows("integerBoundary"), Route.PROVEN_BY_STORED_RANGE);
+			assertNativeParity(numericValueQuery("integerBoundaryValue", "9007199254740991 < ?value"),
+					subjectRows("integerBoundary"), Route.PROVEN_BY_STORED_RANGE);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(mode);
+			} else {
+				System.setProperty(mode, previous);
+			}
+		}
 	}
 
 	@Test
