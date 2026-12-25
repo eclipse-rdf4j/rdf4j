@@ -212,6 +212,46 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return match(null, 0, 0, record.lexicalByteLength(), record, scratch);
 	}
 
+	record ContainsPair(Recipe first, Recipe second, boolean conjunction) {
+	}
+
+	/** Two nonempty ASCII needles on the same input. Partial matches survive overlay chunk boundaries. */
+	Decision matchPair(LmdbNativeStringMatcher second, boolean conjunction, long address, int length,
+			ValueStoreRecordVisitor.Record record, byte[] scratch) {
+		int left = 0;
+		int right = 0;
+		for (int base = 0; base < length;) {
+			NativeCancellationToken.checkpoint();
+			int count = Math.min(length - base, CHUNK_BYTES);
+			if (record != null) {
+				record.copyLexical(base, scratch, 0, count);
+			}
+			for (int i = 0; i < count; i++) {
+				byte next = readByte(null, 0, address, scratch, base, i);
+				// Even a decided result must validate its suffix. Non-ASCII text requires the ordinary
+				// decoder, including whole-string casing for expansions and context-sensitive mappings.
+				if (next < 0) {
+					return Decision.DECLINE;
+				}
+				if (conjunction ? left == needle.length && right == second.needle.length
+						: left == needle.length || right == second.needle.length) {
+					continue;
+				}
+				next = foldAscii(next);
+				if (left < needle.length) {
+					left = advancePrefix(next, left, needle, prefix);
+				}
+				if (right < second.needle.length) {
+					right = advancePrefix(next, right, second.needle, second.prefix);
+				}
+			}
+			base += count;
+		}
+		boolean found = conjunction ? left == needle.length && right == second.needle.length
+				: left == needle.length || right == second.needle.length;
+		return found ? Decision.TRUE : Decision.FALSE;
+	}
+
 	private Decision match(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record,
 			byte[] scratch) {

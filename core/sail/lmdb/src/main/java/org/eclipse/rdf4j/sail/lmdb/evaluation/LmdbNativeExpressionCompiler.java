@@ -196,8 +196,43 @@ public final class LmdbNativeExpressionCompiler {
 				return shared;
 			}
 		}
+		if (compiled.invocationShared() && (ownedExpression instanceof And || ownedExpression instanceof Or)) {
+			var binary = (BinaryValueOperator) ownedExpression;
+			var left = directContains(binary.getLeftArg());
+			var right = directContains(binary.getRightArg());
+			if (left != null && right != null && left.slot() == right.slot() && left.lexical() == right.lexical()
+					&& left.recipe().mode() == right.recipe().mode()) {
+				// Keep the pair atomic when generating a kernel. Both backends retain the shared decoded
+				// expression for records that cannot be checked in one streaming pass.
+				var pair = new LmdbNativeStringMatcher.ContainsPair(left.recipe(), right.recipe(),
+						binary instanceof And);
+				SharedRecordEvaluator evaluator = row -> switch (codec.matchContainsPair(row, left.slot(),
+						left.lexical(), pair)) {
+				case TRUE -> TRUE;
+				case FALSE -> FALSE;
+				case ERROR -> ERROR;
+				case DECLINE -> compiled.evaluator.eval(row);
+				};
+				return new LmdbNativeCompiledTruth(compiled.requiredMask, evaluator, scalarPlan, true);
+			}
+		}
 		return new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
 				compiled.invocationShared());
+	}
+
+	private StoredString directContains(ValueExpr expression) {
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 2
+				|| !FN.CONTAINS.stringValue().equals(call.getURI()) || LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+		if (needle == null || needle.isEmpty() || needle.length() > 64) {
+			return null;
+		}
+		var stored = directString(call.getArgs().getFirst(), slots, Kind.CONTAINS, needle);
+		return stored != null && stored.recipe() != null && stored.recipe().utf8Length() == needle.length()
+				? stored
+				: null;
 	}
 
 	// Only a direct, same-slot string search can share the record with LANG. Retain the ordinary

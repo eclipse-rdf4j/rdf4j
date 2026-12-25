@@ -998,18 +998,30 @@ final class LmdbNativeValueCodec {
 		if (row.summaryCell(slot) != null || !ValueIds.isLiteralReference(row.id(slot))) {
 			return Decision.DECLINE;
 		}
-		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0, language);
+		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0, language, null);
 	}
 
 	/** A generated filter supplies the current argument directly. Its scratch row holds only the binding context. */
 	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
 			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site) {
-		return matchStoredLiteral(row, slot, id, strAccess, recipe, prepared, site, null);
+		return matchStoredLiteral(row, slot, id, strAccess, recipe, prepared, site, null, null);
+	}
+
+	Decision matchContainsPair(LmdbNativeSlotReader row, int slot, boolean strAccess,
+			LmdbNativeStringMatcher.ContainsPair pair) {
+		if (row.summaryCell(slot) != null) {
+			return Decision.DECLINE;
+		}
+		long id = row.id(slot);
+		if (!ValueIds.isLiteralReference(id)) {
+			return Decision.DECLINE;
+		}
+		return matchStoredLiteral(row, slot, id, strAccess, pair.first(), null, 0, null, pair);
 	}
 
 	private Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
 			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site,
-			Predicate<String> language) {
+			Predicate<String> language, LmdbNativeStringMatcher.ContainsPair pair) {
 		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 			return Decision.ERROR;
 		}
@@ -1068,14 +1080,18 @@ final class LmdbNativeValueCodec {
 			default -> Decision.DECLINE;
 			};
 		}
+		var second = pair == null ? null : execution.stringMatcher(pair.second());
+		if (second != null && !second.admitted()) {
+			return Decision.DECLINE;
+		}
 		// A nested store callback must not overwrite an outer invocation's pending arguments.
 		LiteralReader reader = LITERAL_READER.get();
 		Object generation = null;
 		Object matcherKey = matcher.memoKey();
 		if (reader.datatype != null) {
 			reader = new LiteralReader();
-		} else if (language == null) {
-			// The substring memo knows nothing about restrictions on the language.
+		} else if (language == null && pair == null) {
+			// The single substring memo knows nothing about a tag restriction or another needle.
 			generation = valueStore.valuePayloadGeneration();
 			if (generation != null) {
 				Decision remembered = reader.rememberedDecision(matcherKey, generation, strAccess, id);
@@ -1087,6 +1103,8 @@ final class LmdbNativeValueCodec {
 		}
 		reader.matcher = matcher;
 		reader.program = pageProgram(row);
+		reader.second = second;
+		reader.conjunction = pair != null && pair.conjunction();
 		reader.language = language;
 		reader.target = language == null ? null : row.expressionTelemetryTarget();
 		reader.id = id;
@@ -1100,6 +1118,7 @@ final class LmdbNativeValueCodec {
 			}
 			return decision;
 		} finally {
+			reader.second = null;
 			reader.language = null;
 			reader.target = null;
 			reader.matcher = null;
@@ -1120,6 +1139,8 @@ final class LmdbNativeValueCodec {
 		private long[] recentIds;
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
+		private LmdbNativeStringMatcher second;
+		private boolean conjunction;
 		private Predicate<String> language;
 		private TupleExpr target;
 		private NativeLexicalOps operation;
@@ -1222,6 +1243,9 @@ final class LmdbNativeValueCodec {
 					}
 				}
 			}
+			if (second != null) {
+				return matcher.matchPair(second, conjunction, bytes, size, null, null);
+			}
 			return operation == null ? matcher.match(bytes, size) : scan(bytes, size, null, null);
 		}
 
@@ -1242,6 +1266,9 @@ final class LmdbNativeValueCodec {
 			}
 			int length = record.lexicalByteLength();
 			byte[] scratch = utf8Scratch(Math.min(length, LmdbNativeStringMatcher.CHUNK_BYTES));
+			if (second != null) {
+				return matcher.matchPair(second, conjunction, 0, length, record, scratch);
+			}
 			return operation == null ? matcher.match(record, scratch) : scan(0, length, record, scratch);
 		}
 
