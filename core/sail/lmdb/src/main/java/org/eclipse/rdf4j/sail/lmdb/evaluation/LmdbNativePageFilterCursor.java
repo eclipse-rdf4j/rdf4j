@@ -108,19 +108,24 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		var predicate = postingsOnly ? null
 				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
 		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
-		var recipe = bySubject || !postingsOnly && row.pricedLexicalPattern == pattern ? null
+		boolean tryPostings = !bySubject && (postingsOnly || row.pricedLexicalPattern != pattern);
+		var recipe = !tryPostings ? null
 				: folded != null ? folded
 						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant);
+		var union = tryPostings && recipe == null
+				? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
+				: null;
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null);
-		if (recipe == null && !canScanPages) {
+		if (recipe == null && union == null && !canScanPages) {
 			return null;
 		}
 		if (start != null && start.preferBoundLabels(row)) {
 			return null;
 		}
-		long bytes = 65536L + 4096L + (recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+		long bytes = 65536L + 4096L + (union != null ? LmdbNativeLexicalCandidates.Union.BYTES
+				: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {
 			return null;
@@ -131,7 +136,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		try {
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
-			if (recipe != null && cursor.view != null) {
+			if (union != null && cursor.view != null) {
+				cursor.candidates = union.resolve(cursor.view, row);
+			} else if (recipe != null && cursor.view != null) {
 				cursor.candidates = LmdbNativeLexicalCandidates.absentLanguage(cursor.view, filter, pattern.o.slot, row)
 						? LmdbNativeLexicalCandidates.empty()
 						: LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);

@@ -677,15 +677,19 @@ final class LmdbNativeLexicalPageBounds {
 		var recipe = !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.recipe(input.filter, slot, row, pattern.p.constant)
 				: null;
+		var union = recipe == null && !bySubject && input.filterMask == 1L << slot
+				? LmdbNativeLexicalCandidates.union(input.filter, slot, row, pattern.p.constant)
+				: null;
 		if (trigram == 0 && recipe != null) {
 			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);
 		}
-		if (recipe == null && !postings && trigram == 0 && measure == null && languages == null
+		if (recipe == null && union == null && !postings && trigram == 0 && measure == null && languages == null
 				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
 		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
-				+ (recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+				+ (union != null ? LmdbNativeLexicalCandidates.Union.BYTES
+						: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
@@ -700,10 +704,11 @@ final class LmdbNativeLexicalPageBounds {
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
-				if (recipe != null || postings || measure != null || trigram != 0) {
+				if (recipe != null || union != null || postings || measure != null || trigram != 0) {
 					long hits = trigram != 0 ? view.trigramCount(trigram) : -1;
-					if (hits < 0 && recipe != null) {
-						var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+					if (hits < 0 && (recipe != null || union != null)) {
+						var candidates = union != null ? union.resolve(view, row)
+								: LmdbNativeLexicalCandidates.resolve(view, recipe, row);
 						if (candidates != null) {
 							long total = 0;
 							while (candidates.advance(view, row, slot, input.filter)) {
