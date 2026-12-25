@@ -29,9 +29,9 @@ final class LmdbDigitPostings implements AutoCloseable {
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
 	private final int[] first;
-	private final int[] end;
+	private int[] end;
 	private final int[] counts;
-	private final long[] previous;
+	private long[] previous;
 	private final Slab[][] groups = new Slab[256][];
 	private int chunks;
 	private long bytes;
@@ -214,6 +214,9 @@ final class LmdbDigitPostings implements AutoCloseable {
 
 	// Zero introduces an absolute ID. Unsigned modular subtraction keeps even backwards steps lossless.
 	boolean append(int key, long id, int limit) {
+		if (end == null) {
+			return false;
+		}
 		if (counts[key] > limit || counts[key] != 0 && previous[key] == id) {
 			return true;
 		}
@@ -260,12 +263,42 @@ final class LmdbDigitPostings implements AutoCloseable {
 		tail.next = other;
 	}
 
+	LmdbDigitPostings finishPublication(int limit) {
+		var result = compact(limit);
+		for (var part = result; part != null; part = part.next) {
+			part.retireWriter();
+		}
+		return result;
+	}
+
+	private void retireWriter() {
+		if (end == null) {
+			return;
+		}
+		// Chunk offsets are aligned. Store the final chunk length in the spare low bits.
+		// Zero means a full chunk for nonempty lists. Empty lists retain a zero head.
+		for (int key = 0; key < first.length; key++) {
+			first[key] |= end[key] & (CHUNK - 1);
+		}
+		long released = (long) first.length * (Integer.BYTES + Long.BYTES);
+		end = null;
+		previous = null;
+		directory.adjustTo(directory.bytes() - released);
+		bytes -= released;
+	}
+
 	// Only the exclusive publication owner can replace the transferred worker chain. Bound both the
 	// directory walk and the extra live storage by the charged input size. Concatenation needs at most
 	// the original number of chunks, and one directory instead of one per worker.
-	LmdbDigitPostings finishPublication(int limit) {
+	private LmdbDigitPostings compact(int limit) {
 		if (next == null || bytes() > MAX_COMPACTION_BYTES) {
 			return this;
+		}
+		for (var part = this; part != null; part = part.next) {
+			if (part.end == null) {
+				// An already published worker has packed heads. Keep the transferred chain.
+				return this;
+			}
 		}
 		var packed = create(account, counts.length);
 		if (packed == null) {
@@ -320,7 +353,6 @@ final class LmdbDigitPostings implements AutoCloseable {
 			}
 			offset = nextChunk;
 		}
-		previous[key] = source.previous[key];
 		return true;
 	}
 
@@ -373,17 +405,16 @@ final class LmdbDigitPostings implements AutoCloseable {
 	}
 
 	private int decode(int key, long[] output, int size) {
-		int offset = first[key];
+		int offset = first[key] & -CHUNK;
+		int tail = (end == null ? first[key] : end[key]) & (CHUNK - 1);
 		long id = 0;
 		long gap = 0;
 		int shift = 0;
 		int raw = 0;
 		while (offset != 0) {
 			var slab = slab(offset);
-			int stop = offset + CHUNK;
-			if ((end[key] - 1) / CHUNK == offset / CHUNK) {
-				stop = end[key];
-			}
+			int nextChunk = slab.links[offset % SLAB / CHUNK];
+			int stop = offset + (nextChunk == 0 && tail != 0 ? tail : CHUNK);
 			for (int i = offset; i < stop; i++) {
 				int b = slab.data[i % SLAB] & 255;
 				if (raw > 0) {
@@ -407,7 +438,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 				}
 				output[size++] = id;
 			}
-			offset = slab.links[offset % SLAB / CHUNK];
+			offset = nextChunk;
 		}
 		return size;
 	}

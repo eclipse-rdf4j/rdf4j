@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -46,6 +47,83 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void largeWorkerChainDropsOnlyTerminalDirectoryState() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			for (int i = 0; i < 9; i++) {
+				var part = i == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (i > 0) {
+					digits.absorb(part);
+				}
+				assertTrue(part.append(12345, 4 - i, 4096));
+			}
+			long before = digits.bytes();
+			assertTrue(before > 16L << 20);
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before - 9L * 1_200_000L, digits.bytes());
+			assertEquals(before, account.highWaterBytes());
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertSame(digits, digits.finishPublication(4096));
+			assertArrayEquals(new long[] { -4, -3, -2, -1, 0, 1, 2, 3, 4 },
+					digits.candidates(digits.probe("12345", 5, 4096)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void finalizedDigitWorkerCanStillTransferWithoutAllowingNewWrites() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+			index.add(-1, "1234".toCharArray(), 4, 1);
+			index.sealWorker();
+			try (var part = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+				part.add(0, "1234".toCharArray(), 4, 1);
+				part.add(-1, "1234".toCharArray(), 4, 1);
+				part.sealWorker();
+				part.finishPublication();
+				index.absorbWorker(part);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { -1, 0 }, index.candidates("1234", false));
+			assertEquals(3, index.profile("1234", false).smallListEntries());
+			index.add(7, "1234".toCharArray(), 4, 1);
+			assertNull(index.candidates("1234", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void terminalDigitDirectoriesReleaseWriterStateWithoutCopyingSlabs() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			// First absolute ID takes nine bytes. The following gaps take one byte each.
+			for (int n : new int[] { 55, 56, 57, 120, 121 }) {
+				for (int i = 0; i < n; i++) {
+					assertTrue(digits.append(n, (long) i << 8, 4096));
+				}
+			}
+			long before = account.totalChargedBytes();
+			long peak = account.highWaterBytes();
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before - 1_200_000L, digits.bytes());
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertEquals(peak, account.highWaterBytes());
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before - 1_200_000L, account.totalChargedBytes());
+			assertArrayEquals(new long[0], digits.candidates(digits.probe("00000", 5, 4096)));
+			for (int n : new int[] { 55, 56, 57, 120, 121 }) {
+				long[] expected = new long[n];
+				Arrays.setAll(expected, i -> (long) i << 8);
+				String needle = Integer.toString(100000 + n).substring(1);
+				assertArrayEquals(expected, digits.candidates(digits.probe(needle, 5, 4096)));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	void discardedDigitSamplePreventsPartialPublication() {
@@ -131,7 +209,9 @@ class LmdbLexicalAccumulatorTest {
 					index.finishPublication();
 					assertEquals(1, account.searchBudgetRefusals());
 				}
-				assertEquals(before, account.totalChargedBytes());
+				// Both worker chains survive refusal. Only their terminal writer arrays are released.
+				assertEquals(before - 2L * 10_000 * (Integer.BYTES + Long.BYTES), index.bytes());
+				assertEquals(index.bytes(), account.totalChargedBytes());
 				assertArrayEquals(new long[] { -1, 0 }, index.candidates("0000", false));
 			}
 			assertEquals(0, account.totalChargedBytes());
