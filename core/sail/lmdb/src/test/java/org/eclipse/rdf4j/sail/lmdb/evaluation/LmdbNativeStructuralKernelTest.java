@@ -229,6 +229,60 @@ class LmdbNativeStructuralKernelTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void denseWitnessNeedsOnlyMembershipForUnitDriver() {
+		for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
+			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);
+			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+			assertThat(compiled).isNotSameAs(program);
+			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+				try (var a = starWord(0b1110, true, 8, 8); var b = starWord(0b1010, true, 7, 14)) {
+					a.countEntries = new StructuralCountCursor.CountEntries();
+					long expected = op == Op.EXISTS ? 2 : 1;
+					assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+							.isEqualTo(BigInteger.valueOf(expected));
+					assertThat(a.countEntries.rootWordRows).isEqualTo(expected);
+				} finally {
+					kernel.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void unitOptionalWitnessPreservesClippedWeightedDriver() {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.OPTIONAL, A, B), 2, 0, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+		assertThat(compiled).isNotSameAs(program);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			try {
+				for (long clipped : new long[] { 9, -1 }) {
+					var left = mock(NativeAdjacency.RootWordCursor.class);
+					when(left.exactQuadCount()).thenReturn(clipped);
+					if (clipped < 0) {
+						when(left.degree(3)).thenReturn(2L);
+						when(left.degree(4)).thenReturn(3L);
+						when(left.degree(5)).thenReturn(4L);
+					} else {
+						when(left.degree(3)).thenThrow(new AssertionError("read despite exact clipped total"));
+					}
+					try (var a = starWord(left, 0b1110, true, 8, 16); var b = starWord(0b1010, true, 7, 7)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+								.isEqualTo(BigInteger.valueOf(9));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(3);
+					}
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void sparseWitnessSkipsUnmatchedRanks() {
 		for (var op : new Op[] { Op.OPTIONAL, Op.NOT_EXISTS }) {
 			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);

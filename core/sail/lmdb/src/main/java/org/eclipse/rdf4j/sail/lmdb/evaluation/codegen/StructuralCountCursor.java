@@ -386,18 +386,37 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (witness == null) {
 				return null;
 			}
+			// An independent OPTIONAL with at most one witness preserves the entire left bag.
+			// Only telemetry needs the number of distinct roots in the clipped range.
+			boolean unchanged = optional && inputs[1 - left].hasUnitDegrees();
+			if (unchanged) {
+				driver.checkCancelled();
+				long clipped = root.exactQuadCount();
+				if (clipped >= 0) {
+					var entries = inputs[0].countEntries;
+					if (entries != null) {
+						long rows = 0;
+						while (root.advance()) {
+							driver.checkCancelled();
+							rows += Long.bitCount(root.membership());
+						}
+						entries.rootWordRows += rows;
+					}
+					return BigInteger.valueOf(clipped);
+				}
+			}
 			// For sparse witnesses, count one copy of the left bag first. Only overlapping
 			// lanes can add OPTIONAL copies or remove anti-join copies.
-			long leftKeys = optional || exclude ? driver.adjacency.keyCount() : -1;
+			boolean unit = driver.hasUnitDegrees();
+			long leftKeys = !unit && !unchanged && (optional || exclude) ? driver.adjacency.keyCount() : -1;
 			long rightKeys = leftKeys > 0 ? inputs[1 - left].adjacency.keyCount() : -1;
 			boolean sparse = rightKeys >= 0 && rightKeys <= leftKeys / 2;
-			boolean unit = sparse && driver.hasUnitDegrees();
-			long base = sparse && !unit ? root.exactQuadCount() : -1;
+			long base = sparse ? root.exactQuadCount() : -1;
 			boolean adjust = unit || base > 0;
 			long total = 0;
 			long matched = 0;
 			BigInteger high = BigInteger.ZERO;
-			boolean present = witness.advance();
+			boolean present = !unchanged && witness.advance();
 			while ((optional || exclude || present) && root.advance()) {
 				driver.checkCancelled();
 				long index = root.wordIndex();
@@ -410,7 +429,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long mask = optional ? original : original & (exclude ? ~right : right);
 				matched += Long.bitCount(mask);
 				if (adjust) {
-					mask = unit && exclude ? 0 : original & right;
+					mask = unit && !optional ? 0 : original & right;
 				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);

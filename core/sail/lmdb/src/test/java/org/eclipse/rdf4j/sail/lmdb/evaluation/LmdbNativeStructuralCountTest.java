@@ -634,6 +634,7 @@ class LmdbNativeStructuralCountTest {
 			var a = vf.createIRI("urn:ex:left");
 			var b = vf.createIRI("urn:ex:right");
 			var sparse = vf.createIRI("urn:ex:sparse");
+			var unit = vf.createIRI("urn:ex:unit");
 			var g1 = vf.createIRI("urn:ex:g1");
 			var g2 = vf.createIRI("urn:ex:g2");
 			var x = vf.createIRI("urn:ex:x");
@@ -642,6 +643,9 @@ class LmdbNativeStructuralCountTest {
 				var root = vf.createIRI("urn:ex:outer" + i);
 				connection.add(root, a, x, g1);
 				connection.add(root, a, x, g2);
+				if (i < 224) {
+					connection.add(root, unit, x, g1);
+				}
 				if (i % 2 == 1) {
 					connection.add(root, sparse, x, g1);
 					connection.add(root, sparse, x, g2);
@@ -658,6 +662,7 @@ class LmdbNativeStructuralCountTest {
 			String optional = "?s :left ?a OPTIONAL { ?s :right ?b }";
 			String exists = "?s :left ?a FILTER EXISTS { ?s :right ?b }";
 			String minus = "?s :left ?a MINUS { ?s :right ?b }";
+			String unitOptional = "?s :left ?a OPTIONAL { ?s :unit ?b }";
 			int total = 192 * 6 + 65 * 2;
 			checkFallback(connection, "?s :left ?a MINUS { ?other :right ?b }", 514);
 			checkFallback(connection, "GRAPH :g1 { " + optional + " }", 257);
@@ -669,6 +674,9 @@ class LmdbNativeStructuralCountTest {
 					checkStarRoute(connection, optional, backend, total, 257, route);
 					checkStarRoute(connection, exists, backend, 384, 192, route);
 					checkStarRoute(connection, minus, backend, 130, 65, route);
+					checkStarRoute(connection, unitOptional, backend, 514, 257, route);
+					checkStarRoute(connection, "?s :unit ?a FILTER EXISTS { ?s :right ?b }", backend, 192, 192, route);
+					checkStarRoute(connection, "?s :unit ?a MINUS { ?s :right ?b }", backend, 32, 32, route);
 					checkStarRoute(connection, "?s :left ?a OPTIONAL { ?s :sparse ?b }", backend,
 							128 * 4 + 129 * 2, 257, route);
 					checkStarRoute(connection, "?s :left ?a MINUS { ?s :sparse ?b }", backend,
@@ -677,7 +685,10 @@ class LmdbNativeStructuralCountTest {
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			try {
+				connection.begin();
 				connection.add(vf.createIRI("urn:ex:outer256"), b, x, g2);
+				connection.add(vf.createIRI("urn:ex:outer192"), unit, x, g2);
+				connection.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 				for (boolean compiled : new boolean[] { false, true }) {
@@ -685,6 +696,7 @@ class LmdbNativeStructuralCountTest {
 					String backend = compiled ? "Generated" : "Interpreted";
 					checkStar(connection, minus, backend, 128, 0);
 					checkStar(connection, exists, backend, 386, 0);
+					checkStar(connection, unitOptional, backend, 516, 0);
 				}
 			} finally {
 				AdjacencyEngagementTestAccess.eagerFolding(store, true);
