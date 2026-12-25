@@ -441,11 +441,11 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource(delimiter = ';', nullValues = "default", value = { "4;1;1;default;true", "1024;1;1;default;true",
-			"1073741824;1;1;default;true", "4;1;1;spoc,cspo,posc;true", "4;32;256;default;true",
-			"4;1;1;default;false" })
+	@CsvSource(delimiter = ';', nullValues = "default", value = { "4;1;1;default;true;2", "1024;1;1;default;true;2",
+			"1073741824;1;1;default;true;2", "4;1;1;spoc,cspo,posc;true;2", "4;32;256;default;true;2",
+			"4;32;256;default;true;8", "4;1;1;default;false;2" })
 	void preparedClosureForecastCoversSharedNestedValues(int operationSize, int tripleMapMiB, int valueMapMiB,
-			String termIndexes, boolean namespace, @TempDir File dataDir) {
+			String termIndexes, boolean namespace, int depth, @TempDir File dataDir) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(tripleMapMiB * 1024L * 1024L)
 				.setValueDBSize(valueMapMiB * 1024L * 1024L)
 				.setBulkOperationSize(operationSize)
@@ -456,6 +456,7 @@ class LmdbPreflightGrowthTest {
 		ProbeStore store = new ProbeStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		Set<Statement> expected = new HashSet<>();
 		try {
 			store.firstNativeValueMap.set(0L);
 			store.preparedValueReservation.set(0L);
@@ -466,16 +467,22 @@ class LmdbPreflightGrowthTest {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				long replaysBefore = store.getBackingStore().growthMetricsSnapshot().statementReplays();
 				connection.begin(IsolationLevels.READ_COMMITTED);
+				expected.add(VF.createStatement(graph, predicate, shared, graph));
 				connection.add(graph, predicate, shared, graph);
 				if (namespace) {
 					connection.setNamespace("forecast", "urn:preflight:");
 				}
 				for (int row = 0; row < 2050; row++) {
-					Value value = row % 2 == 0 ? shared
-							: VF.createTripleTerm(graph, predicate,
-									VF.createTripleTerm(graph, predicate,
-											VF.createLiteral("new nested payload " + row)));
-					connection.add(VF.createIRI("urn:preflight:row:" + row), predicate, value, graph);
+					Value value = shared;
+					if (row % 2 != 0) {
+						value = VF.createLiteral("new nested payload " + row);
+						for (int level = 0; level < depth; level++) {
+							value = VF.createTripleTerm(graph, predicate, value);
+						}
+					}
+					IRI subject = VF.createIRI("urn:preflight:row:" + row);
+					expected.add(VF.createStatement(subject, predicate, value, graph));
+					connection.add(subject, predicate, value, graph);
 				}
 				connection.commit();
 				assertTrue(store.preparedReservations.get() > 0, "the real fresh prepared native route must be used");
@@ -496,6 +503,12 @@ class LmdbPreflightGrowthTest {
 		try (SailRepositoryConnection connection = reopened.getConnection()) {
 			assertEquals(2051, connection.size());
 			assertEquals(namespace ? "urn:preflight:" : null, connection.getNamespace("forecast"));
+			try (var rows = connection.getStatements(null, null, null, false)) {
+				while (rows.hasNext()) {
+					assertTrue(expected.remove(rows.next()), "extra, changed or repeated quad");
+				}
+				assertTrue(expected.isEmpty(), "missing nested quads after reopen");
+			}
 		} finally {
 			reopened.shutDown();
 		}

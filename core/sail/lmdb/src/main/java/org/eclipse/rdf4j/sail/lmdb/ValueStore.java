@@ -690,8 +690,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final int TERM_INDEX_REBUILD_BATCH_SIZE = 2_048;
 	/** A key holds four varints, so this is the longest varint. */
 	private static final long MAX_VARINT_BYTES = TripleIndex.MAX_KEY_LENGTH / 4;
-	/** Bound on a chunk header: the tuple-count varint and a length varint and flag byte per column, plus one byte. */
-	private static final long CHUNK_HEADER_MAX_BYTES = 4L * (MAX_VARINT_BYTES + 1L) + MAX_VARINT_BYTES + 1L;
+	/** Count, then a width, flags and a distance varint per column; the last tuple is the key, not a value row. */
+	private static final long CHUNK_HEADER_MAX_BYTES = MAX_VARINT_BYTES + 4L * (2L + MAX_VARINT_BYTES);
+	static final long MAX_TERM_CHUNK_BYTES = CHUNK_HEADER_MAX_BYTES + (Chunks.MAX_CHUNK_SIZE - 1L) * 4L * Long.BYTES;
 	/**
 	 * Worst-case map growth for writing one record into one chunked term index: the tuple's suffix in a chunk value (at
 	 * most one full key plus its sign bits), at most one new chunk when the insert splits a full chunk (an anchor key
@@ -745,7 +746,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final long TRANSACTION_VALUE_CACHE_BYTES_PER_ENTRY = 4 * 1024L;
 	private static final int MAX_SHARED_VALUE_CACHE_LEXICAL_CHARS = 1024 * 1024;
 	private static final long BULK_AUXILIARY_DATABASE_RESERVATION_PAGES = 16L;
-	private static final long PREPARED_TERM_CHUNK_BYTES = 4096L;
 	private static final byte REFCOUNT_MARKER_KEY = 0;
 	private static final int REFCOUNT_MARKER_MAGIC = 0x52434654; // R C F T
 	private static final byte REFCOUNT_MARKER_VERSION = 1;
@@ -8959,8 +8959,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private TermChunkWrites preparedTermChunkWrites(long tripleRecords) {
 		// One logical insertion/deletion can rewrite an existing chunk and split off a second one.
 		long puts = multiply(tripleRecords, 2L);
-		return new TermChunkWrites(puts, multiply(puts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH,
-				PREPARED_TERM_CHUNK_BYTES)), multiply(puts, overflowPages(PREPARED_TERM_CHUNK_BYTES, pageSize)));
+		return new TermChunkWrites(puts,
+				multiply(puts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES)),
+				multiply(puts, preparedTermChunkOverflowPages(pageSize)));
+	}
+
+	static long preparedTermChunkOverflowPages(int pageSize) {
+		return needsOverflow(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES, pageSize)
+				? overflowPages(MAX_TERM_CHUNK_BYTES, pageSize)
+				: 0L;
 	}
 
 	private long preparedNewTreePages(long puts, long entryBytes, long overflowPages) {
