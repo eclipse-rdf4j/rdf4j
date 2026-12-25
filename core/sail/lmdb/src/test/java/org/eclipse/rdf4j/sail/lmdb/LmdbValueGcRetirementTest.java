@@ -197,8 +197,8 @@ public class LmdbValueGcRetirementTest {
 	}
 
 	/**
-	 * Disabling {@code rdf4j.lmdb.valueGc.deferForPinnedReaders} permits reclamation despite a pinned reader. Explicit
-	 * bounded publications finish the recursive frontier, preserving the documented pre-pinning degraded behavior.
+	 * Disabling {@code rdf4j.lmdb.valueGc.deferForPinnedReaders} permits reclamation despite a pinned reader. Bounded
+	 * post-commit publications finish the recursive frontier, preserving the documented pre-pinning degraded behavior.
 	 */
 	@Test
 	public void killSwitchRestoresEagerReclamation() throws Exception {
@@ -224,9 +224,15 @@ public class LmdbValueGcRetirementTest {
 					assertThat(readObjects(reader, subjectV, pred)).containsExactly("v-value");
 
 					removeAtNone(store, subjectV, pred);
-					LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
-
-					ValueStore valueStore = (ValueStore) store.getBackingStore().getValueFactory();
+					// Startup recovery may enqueue child IDs after removing the initial retirement batch.
+					LmdbGcTestMaintenance.awaitPostReady(store);
+					LmdbSailStore backing = store.getBackingStore();
+					ValueStore valueStore = backing.valueStore();
+					// Explicit recovery ignores reader pins. Exercise normal post-commit batches instead;
+					// even singleton batches can drain this one statement, its datatype and namespaces.
+					for (int round = 0; round < 16 && valueStore.hasRetiredIds(); round++) {
+						backing.completePostCommitValueMaintenance();
+					}
 					assertThat(valueStore.hasRetiredIds())
 							.as("eager maintenance consumes its bounded frontier despite the pinned reader")
 							.isFalse();
