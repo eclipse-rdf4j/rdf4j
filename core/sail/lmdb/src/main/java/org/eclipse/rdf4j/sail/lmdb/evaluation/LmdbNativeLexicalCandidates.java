@@ -1284,6 +1284,11 @@ final class LmdbNativeLexicalCandidates {
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, Start start) {
+		return resolve(view, recipe, row, joinMemory, checkRows, start, null);
+	}
+
+	private static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row,
+			Reservation joinMemory, long checkRows, Start start, SubjectRestriction restriction) {
 		row.cursorCancellation().checkpointNow();
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -1291,7 +1296,7 @@ final class LmdbNativeLexicalCandidates {
 		if (ids == null) {
 			var batches = openBatches(view, recipe, row);
 			if (batches == null) {
-				return null;
+				return restriction == null ? null : restriction.learnedPairs(view, checkRows);
 			}
 			if (start != null && batches instanceof NativeAdjacency.LexicalPostingBatches postings
 					&& start.preferBoundTraversal(row, postings.minimumPostingReads())) {
@@ -1325,6 +1330,11 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 		}
+		return resolveHandles(view, row, ids, count, limit, joinMemory != null);
+	}
+
+	private static LmdbNativeLexicalCandidates resolveHandles(NativeAdjacency view, RowState row, long[] ids,
+			int count, int limit, boolean joined) {
 		// A late NOT_COVERED must decline the whole attempt before the first row or filter outcome escapes.
 		long[] handles = new long[count];
 		long remaining = limit;
@@ -1335,7 +1345,7 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			// A few labels may still be hubs. Bound subject probes before evaluating any filters.
-			if (joinMemory != null && handle > 0 && (remaining -= view.size(handle)) < 0) {
+			if (joined && handle > 0 && (remaining -= view.size(handle)) < 0) {
 				return null;
 			}
 			handles[i] = handle;
@@ -1354,15 +1364,83 @@ final class LmdbNativeLexicalCandidates {
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final long predicate;
 		private final KernelRuntime.MemoryAccount owner;
+		private final long pairKey;
 		private boolean attempted;
 
 		SubjectRestriction(Recipe recipe, RowState row, NativeLmdbQuerySource.NativeProbe probe, long predicate,
 				KernelRuntime.MemoryAccount owner) {
+			this(recipe, row, probe, predicate, owner, 0);
+		}
+
+		SubjectRestriction(Recipe recipe, RowState row, NativeLmdbQuerySource.NativeProbe probe, long predicate,
+				KernelRuntime.MemoryAccount owner, long pairKey) {
+			this.pairKey = pairKey;
 			this.recipe = recipe;
 			this.row = row;
 			this.probe = probe;
 			this.predicate = predicate;
 			this.owner = owner;
+		}
+
+		// Ordinary postings declined. The existing query reservation (WORKSPACE_BYTES) covers
+		// two LIMIT arrays and one page mask. Never retain positions across a block unlock.
+		private LmdbNativeLexicalCandidates learnedPairs(NativeAdjacency incoming, long checkRows) {
+			if (pairKey == 0) {
+				return null;
+			}
+			var estimate = row.source.estimatedTrigramWork(predicate, pairKey);
+			if (estimate.covered() != 1 || !(estimate.rejected() > 0 && estimate.rejected() <= 1)) {
+				return null;
+			}
+			long pages = incoming.pageCount();
+			int words = 1024 / Long.SIZE;
+			if (pages <= 0 || pages > checkRows / words) {
+				return null;
+			}
+			long keys = incoming.keyCount();
+			if (keys <= 0 || pages * words + (1 - estimate.rejected()) * keys >= checkRows) {
+				return null;
+			}
+			// The estimate prices the attempt only. Recheck all physical pages in this view,
+			// including the last one, and reject continuations rather than emitting duplicate keys.
+			int count = 0;
+			long rows = 0;
+			long[] ids = new long[LIMIT];
+			long[] mask = new long[words];
+			try (var cursor = incoming.openPageCursor()) {
+				if (cursor == null) {
+					return null;
+				}
+				for (long p = 0; p < pages; p++) {
+					row.cursorCancellation().checkpointNow();
+					if (!cursor.advance()) {
+						return null;
+					}
+					int n = cursor.rowCount();
+					if (n <= 0 || n > words * Long.SIZE || !incoming.copyTrigramMatches(p, pairKey, mask, n)) {
+						return null;
+					}
+					rows += n;
+					for (int at = 0; at < n; at += Long.SIZE) {
+						long hits = mask[at >>> 6] & (-1L >>> -Math.min(Long.SIZE, n - at));
+						while (hits != 0) {
+							if (count == LIMIT) {
+								return null;
+							}
+							ids[count++] = cursor.rowAt(at + Long.numberOfTrailingZeros(hits));
+							hits &= hits - 1;
+						}
+					}
+				}
+				if (cursor.advance() || rows != keys) {
+					return null;
+				}
+			}
+			var result = resolveHandles(incoming, row, ids, count, LIMIT, true);
+			if (result != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPairMaskPagesActual", pages);
+			}
+			return result;
 		}
 
 		BoundDomains beforeCopy(NativeAdjacency source, long handle, int length, NativeAdjacency.NeighborSlice borrowed)
@@ -1394,7 +1472,7 @@ final class LmdbNativeLexicalCandidates {
 					if (scratch == null) {
 						return domains;
 					}
-					var candidates = resolve(incoming, recipe, row, scratch, length);
+					var candidates = resolve(incoming, recipe, row, scratch, length, null, this);
 					if (candidates == null) {
 						return domains;
 					}

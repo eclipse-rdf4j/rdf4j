@@ -65,6 +65,93 @@ import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
+	@ValueSource(strings = { "fit", "unknown", "cancel", "continuation", "late", "empty", "ordinary", "dense", "refuse",
+			"invalidEstimate" })
+	void learnedPairRequiresEveryPageBeforeRestrictingSubjects(String path) throws Exception {
+		var incoming = mock(NativeAdjacency.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(probe.adjacency(55, false)).thenReturn(incoming);
+		var source = mock(NativeLmdbQuerySource.class);
+		long key = NativeLexicalOps.contains("あカ").membershipKey(true);
+		when(source.estimatedTrigramWork(55, key)).thenReturn(
+				new NativeLmdbQuerySource.TrigramWork(1, path.equals("invalidEstimate") ? Double.NaN : 1));
+		var page = mock(AdjacencyPageCursor.class);
+		when(incoming.pageCount()).thenReturn(2L);
+		when(incoming.keyCount()).thenReturn(path.equals("continuation") ? 128L : 129L);
+		when(incoming.openPageCursor()).thenReturn(page);
+		when(page.advance()).thenReturn(true, true, false);
+		when(page.rowCount()).thenReturn(64, 65);
+		when(page.rowAt(63)).thenReturn(101L);
+		when(page.rowAt(64)).thenReturn(102L);
+		when(incoming.copyTrigramMatches(anyLong(), eq(key), any(long[].class), anyInt())).thenAnswer(call -> {
+			long ordinal = call.getArgument(0);
+			if (ordinal == 1 && path.equals("cancel")) {
+				throw new CancellationException();
+			}
+			if (ordinal == 1 && path.equals("unknown")) {
+				return false;
+			}
+			long[] mask = call.getArgument(2);
+			mask[0] = path.equals("empty") || ordinal == 1 ? 0 : Long.MIN_VALUE;
+			mask[1] = path.equals("empty") || ordinal == 0 ? 0 : 1;
+			return true;
+		});
+		if (path.equals("dense")) {
+			when(incoming.pageCount()).thenReturn(5000L);
+		}
+		if (path.equals("ordinary")) {
+			when(incoming.lexicalCandidates("あカ", false)).thenReturn(new long[] { 101, 102 });
+		}
+		when(incoming.find(101)).thenReturn(1L);
+		when(incoming.find(102)).thenReturn(path.equals("late") ? NativeAdjacency.NOT_COVERED : 2L);
+		when(incoming.size(1)).thenReturn(1L);
+		when(incoming.size(2)).thenReturn(1L);
+		when(incoming.neighborAt(1, 0)).thenReturn(31L);
+		when(incoming.neighborAt(2, 0)).thenReturn(32L);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var target = new SingletonSet();
+		target.setRuntimeTelemetryEnabled(true);
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), target);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(memory.tryReserve(anyLong())).thenReturn(!path.equals("refuse"));
+		long[] keys = new long[5000];
+		Arrays.fill(keys, 33);
+		keys[0] = keys[2] = 32;
+		keys[1] = 31;
+		var original = new BoundDomains(new long[][] { keys }, new int[1], new int[] { keys.length });
+		var recipe = LmdbNativeStringMatcher.compile("あカ", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		var restriction = new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe, 55, memory, key);
+		if (path.equals("cancel")) {
+			assertThatThrownBy(() -> restriction.afterBinding(original)).isInstanceOf(CancellationException.class);
+		} else {
+			var result = restriction.afterBinding(original);
+			if (path.equals("fit") || path.equals("ordinary")) {
+				assertThat(result.length(0)).isEqualTo(3);
+				assertThat(Arrays.copyOf(result.values[0], 3)).containsExactly(32, 31, 32);
+			} else if (path.equals("empty")) {
+				assertThat(result.length(0)).isZero();
+			} else {
+				assertThat(result).isSameAs(original);
+			}
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		assertThat(target.getLongMetricActual("lexicalPairMaskPagesActual"))
+				.isEqualTo(List.of("fit", "empty", "refuse").contains(path) ? 2L : -1L);
+		if (path.equals("ordinary") || path.equals("dense") || path.equals("invalidEstimate")) {
+			verify(incoming, never()).openPageCursor();
+		} else {
+			verify(page).close();
+		}
+		if (path.equals("unknown") || path.equals("cancel") || path.equals("continuation")) {
+			verify(incoming, never()).find(anyLong());
+		}
+		verify(incoming).close();
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void incompleteWindowsAreIndependentOfStreamAvailability(boolean available) {
 		var target = new SingletonSet();

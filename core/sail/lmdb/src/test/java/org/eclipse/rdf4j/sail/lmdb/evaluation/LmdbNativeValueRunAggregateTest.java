@@ -963,6 +963,65 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	void learnedPairRestrictsReverseJoin(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			connection.begin();
+			for (int i = 0; i < 12288; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				if (i < 8192) {
+					connection.add(subject, type, company);
+				}
+				connection.add(subject, label, vf.createLiteral((i == 8191 ? "가붷" : "other") + i, "ko"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'가붷'))";
+			var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+			seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			assertPositionCount(seed, 1);
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+			for (String strategy : List.of("irKernelInterpreted", "irKernel")) {
+				var join = (SailTupleQuery) connection.prepareTupleQuery(
+						"SELECT ?s ?o WHERE { ?s <urn:type> <urn:company> . " + body + " }");
+				join.setForcedLmdbExecutionStrategy(strategy);
+				try (var rows = join.evaluate()) {
+					assertThat(rows.stream().map(r -> r.getValue("s").stringValue()).toList())
+							.containsExactly("urn:i8191");
+				}
+				assertThat(join.explain(Explanation.Level.Telemetry).toJson()).as(strategy)
+						.containsPattern("\"lexicalBatchUnavailableActual\"\\s*:\\s*1\\b")
+						.containsPattern("\"lexicalPairMaskPagesActual\"\\s*:\\s*[1-9]")
+						.containsPattern("\"lexicalCandidateIdsActual\"\\s*:\\s*1\\b")
+						.containsPattern("\"nativeIrValueFilterEvaluationsActual\"\\s*:\\s*1\\b");
+			}
+			// The old pair mask must not reject the new object.
+			connection.add(vf.createIRI("urn:i0"), label, vf.createLiteral("가붷", "ko"));
+			var changed = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:type> <urn:company> . " + body + " }");
+			changed.setForcedLmdbExecutionStrategy("irKernelInterpreted");
+			try (var rows = changed.evaluate()) {
+				assertThat(rows.stream().map(r -> r.getValue("s").stringValue()).toList())
+						.containsExactlyInAnyOrder("urn:i0", "urn:i8191");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@DefaultLocale("en")
