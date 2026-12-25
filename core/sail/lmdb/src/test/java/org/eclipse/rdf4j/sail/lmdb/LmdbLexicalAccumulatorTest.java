@@ -450,6 +450,49 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void firstSkippedPairInvalidatesOnlyTheFoldedPosting() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		int limit = 1 << 18;
+		try (var pinned = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL / 4)) {
+			// Promote the frequency table on another bucket. Han pairs are retained even
+			// under partial five-letter sampling, and have no shorter trigram fallback.
+			char[] filler = "大阪".toCharArray();
+			for (int i = 1; i <= 600_000; i++) {
+				pinned.add(((long) i << 8) + 9, filler, filler.length, 1);
+			}
+			char[] pair = "東京".toCharArray();
+			long base = (1L << 42) + 9;
+			for (int i = 1; i < limit; i++) {
+				pinned.add(base + ((long) i << 8), pair, pair.length, 1);
+			}
+			pinned.sealWorker();
+			pinned.finishPublication();
+			try (var fold = pinned.emptyForFold(account)) {
+				fold.merge(pinned);
+				fold.add(base + ((long) limit << 8), pair, pair.length, 1);
+				assertNull(fold.candidates("東京", false));
+				assertNull(fold.candidateBatches("東京", false, null));
+				assertNull(fold.profile("東京", false));
+				var layout = new LmdbLexicalAnchors.Layout();
+				fold.recordAnchorLayout(layout);
+				assertEquals(2, layout.saturatedBuckets);
+				assertEquals(0, layout.refusedBuckets);
+			}
+			var stream = pinned.candidateBatches("東京", false, null);
+			assertNotNull(stream);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = stream.applyAsInt(batch)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertEquals(base + ((long) ++seen << 8), batch[i]);
+				}
+			}
+			assertEquals(limit - 1, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void completeWorkerPostingsSurviveCombinedFrequencySaturation() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
 		try (var first = new LmdbLexicalAnchors(account);
