@@ -1966,9 +1966,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 
 		if (node.jjtGetParent() instanceof ASTOptionalGraphPattern) {
 			// Later siblings join this LeftJoin; group FILTERs remain conditions of the enclosing OPTIONAL.
-			TupleExpr leftJoin = graphPattern.buildOptionalTE(graphPattern.buildJoinFromRequiredTEs());
-			graphPattern.clearRequiredTEs();
-			graphPattern.addRequiredTE(leftJoin);
+			graphPattern.finishNestedOptional();
 		}
 
 		return null;

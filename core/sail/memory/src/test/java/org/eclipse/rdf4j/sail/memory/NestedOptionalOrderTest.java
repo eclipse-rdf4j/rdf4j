@@ -12,10 +12,19 @@
 package org.eclipse.rdf4j.sail.memory;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.model.util.Values.iri;
+import static org.eclipse.rdf4j.model.util.Values.literal;
+import static org.eclipse.rdf4j.model.util.Values.tripleTerm;
+
+import java.util.List;
 
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -24,6 +33,15 @@ class NestedOptionalOrderTest {
 	private static final String NS = "http://example.org/";
 	private static final String PREFIX = "PREFIX : <" + NS + ">\n";
 	private static final String INNER = "OPTIONAL { ?s :p ?o } ";
+	private static final String TERM_WHERE = "WHERE { VALUES ?seed { 1 } OPTIONAL { %s "
+			+ "OPTIONAL { ?s :flag ?x } BIND(<<( ?s :new %s )>> AS ?t) } }";
+
+	private final SailRepository repository = new SailRepository(new MemoryStore());
+
+	@AfterEach
+	void shutDown() {
+		repository.shutDown();
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = {
@@ -37,7 +55,6 @@ class NestedOptionalOrderTest {
 			"FILTER(?later = 1) " + INNER + "VALUES (?o ?later) { (\"1\" 1) }"
 	})
 	void subsequentPatternJoinsTheInnerLeftJoin(String pattern) {
-		var repository = new SailRepository(new MemoryStore());
 		try (var connection = repository.getConnection()) {
 			connection.prepareUpdate(PREFIX + """
 					INSERT DATA { :s1 :p "1" . :s2 :p "2" . :s3 :p "3" . }
@@ -61,8 +78,77 @@ class NestedOptionalOrderTest {
 					assertThat(result.get(i - 1)).isEqualTo(expected);
 				}
 			}
-		} finally {
-			repository.shutDown();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void bindConstructsTripleTermsWhetherOrNotTheyOccurInTheStore(boolean storeOneTerm) {
+		try (var connection = repository.getConnection()) {
+			seedTermInputs(connection);
+			if (storeOneTerm) {
+				connection.prepareUpdate(PREFIX + "INSERT DATA { :z :stored <<( :a :new :b )>> }").execute();
+			}
+			var seed = literal("1", XSD.INTEGER);
+			var a = iri(NS, "a");
+			var b = iri(NS, "b");
+			var d = iri(NS, "d");
+			var e = iri(NS, "e");
+			var predicate = iri(NS, "new");
+			// Also cover a required join, an initially empty left side, and successive OPTIONAL boundaries.
+			for (String required : List.of("?s :p ?o", "?s :p ?key . ?key :alias ?o",
+					"OPTIONAL { :absent :flag ?unused } ?s :p ?o",
+					"?s :p ?key OPTIONAL { :absent :flag ?unused } ?key :alias ?o")) {
+				String query = PREFIX + "SELECT ?seed ?s ?o ?t ?x " + TERM_WHERE.formatted(required, "?o");
+				try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.stream().toList()).as(required)
+							.containsExactlyInAnyOrder(
+									new ListBindingSet(List.of("seed", "s", "o", "t", "x"),
+											seed, a, b, tripleTerm(a, predicate, b), literal(true)),
+									new ListBindingSet(List.of("seed", "s", "o", "t"),
+											seed, d, e, tripleTerm(d, predicate, e)));
+				}
+			}
+		}
+	}
+
+	@Test
+	void insertWhereWritesBothConstructedTripleTerms() {
+		try (var connection = repository.getConnection()) {
+			seedTermInputs(connection);
+			connection.prepareUpdate(PREFIX + "INSERT { ?s :copy ?t } " + TERM_WHERE.formatted("?s :p ?o", "?o"))
+					.execute();
+		}
+		var copy = iri(NS, "copy");
+		var predicate = iri(NS, "new");
+		var a = iri(NS, "a");
+		var d = iri(NS, "d");
+		try (var fresh = repository.getConnection(); var statements = fresh.getStatements(null, copy, null, false)) {
+			var vf = fresh.getValueFactory();
+			assertThat(statements.stream().toList()).containsExactlyInAnyOrder(
+					vf.createStatement(a, copy, tripleTerm(a, predicate, iri(NS, "b"))),
+					vf.createStatement(d, copy, tripleTerm(d, predicate, iri(NS, "e"))));
+		}
+	}
+
+	@Test
+	void optionalOnlyInputKeepsTheStoredTermLookup() {
+		try (var connection = repository.getConnection()) {
+			seedTermInputs(connection);
+			// ?x is optional, so the existing lookup can supply it from this stored term.
+			connection.prepareUpdate(PREFIX + "INSERT DATA { :z :stored <<( :d :new :filled )>> }").execute();
+			String query = PREFIX + "SELECT ?s ?x ?t " + TERM_WHERE.formatted("?s :p ?o", "?x");
+			try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+				var d = iri(NS, "d");
+				var filled = iri(NS, "filled");
+				assertThat(rows.stream().toList()).containsExactly(new ListBindingSet(List.of("s", "x", "t"),
+						d, filled, tripleTerm(d, iri(NS, "new"), filled)));
+			}
+		}
+	}
+
+	private static void seedTermInputs(RepositoryConnection connection) {
+		connection.prepareUpdate(PREFIX + "INSERT DATA { :a :p :b . :d :p :e . :a :flag true . "
+				+ ":b :alias :b . :e :alias :e }").execute();
 	}
 }
