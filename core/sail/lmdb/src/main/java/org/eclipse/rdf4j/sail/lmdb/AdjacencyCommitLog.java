@@ -236,16 +236,29 @@ final class AdjacencyCommitLog {
 			}
 		}
 
-		private synchronized void retire() {
+		private void retire() {
+			rethrowRetirementFailure(retire(null));
+		}
+
+		private synchronized Throwable retire(Throwable failure) {
 			retired = true;
 			AdjacencyPending keys = pending;
 			pending = null;
 			if (sealed) {
-				releaseRowsLocked();
+				try {
+					releaseRowsLocked();
+				} catch (RuntimeException | Error rowFailure) {
+					failure = appendRetirementFailure(failure, rowFailure);
+				}
 			}
 			if (keys != null) {
-				keys.logReleased();
+				try {
+					keys.logReleased();
+				} catch (RuntimeException | Error keyFailure) {
+					failure = appendRetirementFailure(failure, keyFailure);
+				}
 			}
+			return failure;
 		}
 
 		private synchronized void gap() {
@@ -468,11 +481,34 @@ final class AdjacencyCommitLog {
 			throw new IllegalArgumentException("cannot trim beyond the head: " + revision + " > " + head);
 		}
 		floor = revision;
+		// The advanced floor makes this entire prefix unreachable. Attempt every release before
+		// reporting the first failure, including keys from records whose row release failed.
+		Throwable failure = null;
 		for (long r = previous + 1; r <= revision; r++) {
 			Record record = records.remove(r);
 			if (record != null) {
-				record.retire();
+				failure = record.retire(failure);
 			}
+		}
+		rethrowRetirementFailure(failure);
+	}
+
+	private static Throwable appendRetirementFailure(Throwable first, Throwable next) {
+		if (first == null) {
+			return next;
+		}
+		if (first != next) {
+			first.addSuppressed(next);
+		}
+		return first;
+	}
+
+	private static void rethrowRetirementFailure(Throwable failure) {
+		if (failure instanceof RuntimeException runtime) {
+			throw runtime;
+		}
+		if (failure instanceof Error error) {
+			throw error;
 		}
 	}
 }

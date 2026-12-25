@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -21,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -44,9 +46,74 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Timeout(120)
 class AdjacencyApplierShutdownTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SuppressWarnings("unchecked")
+	void failedLogRetirementStillClosesAndRetiresEveryRecord(boolean rowsFail) {
+		var scheduler = new SteppingApplierScheduler();
+		var workers = new DirectWorkerPool();
+		var log = new AdjacencyCommitLog(0);
+		AdjacencyIndexOps<Object, Object, Object> ops = mock(AdjacencyIndexOps.class);
+		var applier = new AdjacencyApplier<>(log, ops, (b, o, index) -> null, workers, scheduler,
+				Long.MAX_VALUE, 1000);
+		applier.start();
+		var rows = new IllegalStateException("first rows");
+		var keys = new IllegalStateException("first keys");
+		var nextKeys = new IllegalStateException("second keys");
+		var first = sealedDelta(1);
+		var second = sealedDelta(2);
+		var third = sealedDelta(3);
+		if (rowsFail) {
+			doThrow(rows).when(first).releaseRows();
+		}
+		var firstPending = first.pending();
+		var secondPending = second.pending();
+		doThrow(keys).when(firstPending).logReleased();
+		doThrow(nextKeys).when(secondPending).logReleased();
+		log.stage(1, CompletableFuture.completedFuture(first));
+		log.confirm();
+		log.stage(2, CompletableFuture.completedFuture(second));
+		log.confirm();
+		log.stage(3, CompletableFuture.completedFuture(third));
+		log.confirm();
+		assertEquals(96, log.unappliedBytes());
+
+		applier.requestClose();
+		scheduler.drain();
+		assertEquals(AdjacencyState.Status.CLOSED, applier.state().status());
+		var reported = assertThrows(IllegalStateException.class, applier::close);
+		assertSame(rowsFail ? rows : keys, reported);
+		assertArrayEquals(rowsFail ? new Throwable[] { keys, nextKeys } : new Throwable[] { nextKeys },
+				reported.getSuppressed());
+		assertEquals(0, log.unappliedBytes());
+		assertEquals(3, log.floorRevision());
+		applier.close();
+		for (AdjacencyDelta delta : new AdjacencyDelta[] { first, second, third }) {
+			verify(delta).releaseRows();
+			verify(delta.pending()).logReleased();
+		}
+		var later = sealedDelta(4);
+		log.stage(4, CompletableFuture.completedFuture(later));
+		log.confirm();
+		verify(later).releaseRows();
+		verify(later.pending()).logReleased();
+	}
+
+	private static AdjacencyDelta sealedDelta(long revision) {
+		var delta = mock(AdjacencyDelta.class);
+		var keys = mock(AdjacencyPending.class);
+		when(keys.tryRetain()).thenReturn(true);
+		when(delta.pending()).thenReturn(keys);
+		when(delta.revision()).thenReturn(revision);
+		when(delta.bytes()).thenReturn(32L);
+		return delta;
+	}
 
 	@Test
 	void retryCleansPrivateDirectoryEvenWhenEarlierFailureIsRethrown() throws Exception {

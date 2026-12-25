@@ -1399,7 +1399,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();
-		log.detach(listener);
+		releaseAfterClose(() -> log.detach(listener));
 		publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(), current.gapFromRevision(),
 				current.minSnapshotRevision(), Status.CLOSED, Phase.CLOSED, null, this::onStateReleased),
 				dropAll(current));
