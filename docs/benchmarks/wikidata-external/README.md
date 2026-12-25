@@ -115,3 +115,102 @@ distinctness where required, and membership against an independent complete
 oracle on the same snapshot. For ordered cuts also verify the boundary and
 tie group. Do not infer equivalence from matching counts, or from raw byte
 hashes alone. No matched performance or full dataset validation is claimed.
+
+## Independent offline references
+
+Run `python3 -B -m unittest` for the local runner and comparator checks.
+The [offline comparator](reference.py) reads one candidate log and an
+independently prepared reference directory. No endpoint is contacted. Use the
+same RDF snapshot, graph scope, inference and query semantics on both sides.
+Record the independent engine, version and capture procedure. Independence and
+complete source coverage are operator attestations.
+
+For deterministic queries the normal candidate log suffices. Use the original
+pinned query with the reference engine and keep the complete SPARQL JSON
+response as `N.json`, where N is the one-based decimal ordinal without padding.
+Supply `manifest.json` alongside the responses, for example
+
+```json
+{
+  "engine": "independent reference engine and version",
+  "suite": "wdqs",
+  "dataset": "truthy",
+  "dataset_sha256": "same dataset digest as candidate",
+  "statements": 7919157949,
+  "references": {
+    "1": {
+      "mode": "original",
+      "status": "ok",
+      "complete": true,
+      "query_sha256": "from audit.jsonl",
+      "sha256": "digest of 1.json",
+      "rows": 123
+    }
+  }
+}
+```
+
+Replace example values with actual receipts. Mark timeouts, partial responses
+and engine-imposed caps as incomplete. An original query reaching its LIMIT
+returns `unknown-capped`, even if the candidate and reference subsets agree.
+A digest match uses exact term encodings, including language and datatype
+metadata. It preserves bag multiplicity and checks sequence when ORDER BY
+appears. Equivalent lexical or datatype representations may require manual
+review. Sequence changes with an identical bag produce `order-review` because
+ties and inner sorts may leave order unspecified. Blank nodes, SAMPLE and
+GROUP_CONCAT require independent review.
+
+### Unordered cuts
+
+For a correctness pass, append `--cuts /path/to/new-cuts` to the candidate
+`run` command. This persists complete JSON responses for LIMIT queries by
+ordinal after the timer. Use a dedicated output directory and budget disk
+space first. All MillenniumDB queries have LIMIT, so this may be large. Keep
+this pass separate from performance comparisons because writes between
+requests affect cache state. A previously captured byte-identical candidate
+body may also be used. The comparator checks its digest against the log.
+
+For a single SELECT ending in `}` followed by LIMIT and a decimal integer,
+execute the exact query through that final closing brace on the independent
+engine, omitting the trailing LIMIT. Do this only when the reference engine can
+return the full result without truncation. Keep DISTINCT and all other query
+semantics intact. Put one SPARQL JSON solution object per line in `N.jsonl`,
+without a header. Sort by Python's
+`json.dumps(row, sort_keys=True, separators=(",", ":"))` using default ASCII
+escaping and bytewise order. An external sort with `LC_ALL=C` works on lines
+already encoded this way. Include duplicate solutions unless DISTINCT applies.
+Replace the ordinal's reference entry with the following shape
+
+```json
+{
+  "mode": "uncapped",
+  "status": "ok",
+  "complete": true,
+  "query_sha256": "original query digest from audit.jsonl",
+  "executed_sha256": "UTF-8 digest through the closing brace, no extra newline",
+  "variables": ["x"],
+  "sha256": "digest of N.jsonl including line endings",
+  "rows": 123456
+}
+```
+
+Run from this directory, omitting `--cuts` for original references only.
+
+```sh
+python3 -B reference.py /path/to/inputs candidate.jsonl /path/to/references --cuts /path/to/new-cuts
+```
+
+The comparator checks each ordinal independently and exits nonzero for any
+unresolved result. `valid-cut` means the candidate has the required cardinality
+and each solution fits within the complete reference multiplicity. The check
+streams uncapped rows and holds the bounded candidate bag plus one previous
+reference key. Original JSON responses use memory proportional to one query.
+An incomplete or differently ordered reference stream cannot certify a cut.
+Ordered cuts, subqueries, and OFFSET remain outside this check. Preserve
+the decision counts alongside the timing report.
+
+The runner records first_body_ms and last_body_ms for the first and last
+observed nonempty body chunks, even on interrupted reads. These are client
+chunk timestamps. first_ms measures the first decoded binding, while ms
+includes the final EOF check. A failed read retains partial bytes, digest and
+an end timestamp. Only successful validated responses contribute timings.

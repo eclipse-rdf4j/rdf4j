@@ -149,7 +149,7 @@ def execute(args, query, record):
     connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=args.timeout)
     data = bytearray()
     start = time.monotonic()
-    record.update(start_ns=time.time_ns(), first_ms=None, status="failed")
+    record.update(start_ns=time.time_ns(), first_ms=None, first_body_ms=None, last_body_ms=None, status="failed")
     decoder = json.JSONDecoder()
     try:
         path = f"/rdf4j-server/repositories/{args.repository}?timeout={args.timeout}"
@@ -158,9 +158,12 @@ def execute(args, query, record):
             record["http"] = response.status
             while chunk := response.read1(65536):
                 end = time.monotonic()
+                record["last_body_ms"] = (end - start) * 1000
+                if not data:
+                    record["first_body_ms"] = record["last_body_ms"]
+                data.extend(chunk)
                 if end - start > args.timeout:
                     raise TimeoutError("Client deadline")
-                data.extend(chunk)
                 if record["first_ms"] is None:
                     match = re.search(rb'"bindings"\s*:\s*\[\s*\{', data)
                     if match:
@@ -178,8 +181,13 @@ def execute(args, query, record):
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
         record.update(error=str(error), elapsed_ms=(time.monotonic() - start) * 1000)
     finally:
+        record.setdefault("end_ns", time.time_ns())
         record.update(bytes=len(data), body_sha256=sha(data))
         connection.close()
+    # Optional correctness evidence, written after timing. Keep raw bytes tied to this request.
+    if record["status"] == "ok" and getattr(args, "cuts", None) and re.search(r"(?i)\bLIMIT\b", query):
+        with (args.cuts / f'{record["ordinal"]}.json').open("xb") as capture:
+            capture.write(data)
 
 
 def run(args):
@@ -197,6 +205,8 @@ def run(args):
     if not re.fullmatch("[a-f0-9]{64}", meta["dataset_sha256"]):
         raise ValueError("Expected dataset SHA-256")
     with args.output.open("x") as out:
+        if getattr(args, "cuts", None):
+            args.cuts.mkdir()
         print(json.dumps(dict(meta=meta, suite=args.suite, timeout=args.timeout,
                               source=SOURCES[args.suite])), file=out, flush=True)
         for info, query in records:
@@ -267,6 +277,7 @@ def main():
             cmd.add_argument("suite", choices=SOURCES)
             cmd.add_argument("metadata", type=Path)
             cmd.add_argument("output", type=Path)
+            cmd.add_argument("--cuts", type=Path, help="New evidence directory for LIMIT response bodies")
             cmd.add_argument("--repository", default="truthy")
             cmd.add_argument("--port", type=int, default=18897)
             cmd.add_argument("--timeout", type=int, default=300)

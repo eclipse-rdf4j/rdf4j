@@ -71,6 +71,8 @@ class OfflineTest(unittest.TestCase):
                 row = {}
                 ext.execute(args, "SELECT ?x WHERE {}", row)
                 self.assertEqual(status, row["status"])
+                self.assertLessEqual(row["first_body_ms"], row["last_body_ms"])
+                self.assertLessEqual(row["last_body_ms"], row["ms"])
                 if data == body("a"):
                     self.assertLessEqual(row["first_ms"], row["ms"])
                 if data == body(""):
@@ -107,3 +109,31 @@ class OfflineTest(unittest.TestCase):
             self.assertEqual(["incomplete", "match", "incomplete"], [r["decision"] for r in pairs])
             with self.assertRaises(FileExistsError):
                 ext.run(args)
+
+    def test_capture_after_complete_download_only(self):
+        from email.message import Message
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp, patch("external.http.client.HTTPConnection") as connect:
+            args = SimpleNamespace(port=18897, timeout=300, repository="truthy", cuts=Path(tmp))
+            response = connect.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.headers = Message()
+            response.headers["Content-Type"] = "application/sparql-results+json"
+            response.length = 0
+            query = "SELECT ?x WHERE {} LIMIT 1"
+            data = body("a")
+            response.read1.side_effect = [data[:10], TimeoutError("interrupted")]
+            row = {"ordinal": 1}
+            ext.execute(args, query, row)
+            self.assertEqual("failed", row["status"])
+            self.assertEqual(10, row["bytes"])
+            self.assertGreaterEqual(row["end_ns"], row["start_ns"])
+            self.assertEqual([], list(args.cuts.iterdir()))
+            response.read1.side_effect = [data, b""]
+            row = {"ordinal": 2}
+            ext.execute(args, query, row)
+            self.assertEqual(data, (args.cuts / "2.json").read_bytes())
+            self.assertEqual(ext.sha(data), row["body_sha256"])
