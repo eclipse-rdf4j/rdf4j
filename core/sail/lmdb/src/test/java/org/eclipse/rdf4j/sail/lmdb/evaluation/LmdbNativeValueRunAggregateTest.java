@@ -2443,6 +2443,33 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			assertThat(languageCount(actual, template.formatted(folded.replace("com", "klm")))).isEqualTo(1);
 			String lower = "CONTAINS(LCASE(STR(?o)), 'helmet')";
+			String frequent = lower.replace("helmet", "comcom");
+			String rowsQuery = "SELECT ?s ?o WHERE { ?s <urn:gram> ?o FILTER(%s && %s) }";
+			for (String query : List.of(rowsQuery.formatted(lower, frequent), rowsQuery.formatted(frequent, lower))) {
+				try (var rows = actual.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.hasNext()).as(query).isFalse();
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(query)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateIdsActual=3\\b");
+			}
+			String supplier = lower.replace("helmet", "supplier");
+			for (String condition : List.of(lower + " && " + supplier, supplier + " && " + lower)) {
+				String query = "SELECT ?o WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+				try (var rows = actual.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.stream().map(binding -> binding.getValue("o").stringValue()).toList())
+							.containsExactly("Helmet supplier", "Helmet supplier");
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(condition)
+						.containsPattern("lexicalCandidateIdsActual=1\\b");
+				String counted = template.formatted(condition);
+				assertThat(languageCount(actual, counted)).as(condition).isEqualTo(2);
+				assertThat(actual.prepareTupleQuery(counted).explain(Explanation.Level.Telemetry).toString())
+						.as(condition)
+						.containsPattern("lexicalCandidateIdsActual=1\\b");
+			}
 			String count = template.formatted(lower);
 			assertThat(languageCount(actual, count)).isEqualTo(4);
 			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())

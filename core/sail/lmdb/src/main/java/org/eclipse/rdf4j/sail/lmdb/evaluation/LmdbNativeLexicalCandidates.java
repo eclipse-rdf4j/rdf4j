@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
@@ -28,6 +29,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDoma
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
@@ -107,17 +110,17 @@ final class LmdbNativeLexicalCandidates {
 					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}
-			var search = recipe(filter, pattern.o.slot);
+			var choices = anchors(filter, pattern.o.slot);
 			var metadata = row.source.accessMetadata();
-			if (search == null || metadata == null || metadata.scope() == null) {
+			if (choices == null || metadata == null || metadata.scope() == null) {
 				return null;
 			}
-			boolean lower = search.mode() == CaseMode.LOWER;
 			long predicate = pattern.p.constant;
-			var profile = metadata.lexicalPostings(predicate, search.needle(), lower);
-			if (!bounded(profile)) {
+			var posting = choices.choose(metadata, predicate, PostingFilter::bounded);
+			if (posting == null) {
 				return null;
 			}
+			var search = posting.recipe;
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 			if (memory == null) {
 				return null;
@@ -245,7 +248,7 @@ final class LmdbNativeLexicalCandidates {
 	/** Retain at most one complete predicate mask, even when the scan visits thousands of predicates. */
 	static final class WildcardCandidates implements KernelHooks.PageProgram {
 		private final NativeLmdbQuerySource.WildcardAdjacency wildcard;
-		private final Recipe recipe;
+		private final Anchors choices;
 		private final RowState row;
 		private final KernelRuntime.MemoryAccount memory;
 		private final SharedPosting shared;
@@ -259,9 +262,14 @@ final class LmdbNativeLexicalCandidates {
 
 		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
+			this(wildcard, new Anchors(recipe), row, memory, shared);
+		}
+
+		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Anchors choices, RowState row,
+				KernelRuntime.MemoryAccount memory, SharedPosting shared) {
 			this.shared = shared;
 			this.wildcard = wildcard;
-			this.recipe = recipe;
+			this.choices = choices;
 			this.row = row;
 			this.memory = memory;
 		}
@@ -281,9 +289,11 @@ final class LmdbNativeLexicalCandidates {
 				var metadata = row.source.accessMetadata();
 				if (view != null && metadata != null) {
 					long predicate = wildcard.predicateAt(current);
-					var cost = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
-					if (cost != null && cost.maximumIds() < view.keyCount()
-							&& (!row.remainingDemand().bounded() || cost.minimumReads() == 0)) {
+					var posting = choices.choose(metadata, predicate,
+							profile -> !row.remainingDemand().bounded() || profile.minimumReads() == 0);
+					if (posting != null && posting.profile.maximumIds() < view.keyCount()) {
+						var recipe = posting.recipe;
+						var cost = posting.profile;
 						if (shared != null && predicate == shared.predicate && metadata.scope() == shared.scope
 								&& cost.maximumIds() <= PageCandidates.CAPACITY) {
 							candidates = shared.borrow(view, recipe, row, memory);
@@ -552,9 +562,9 @@ final class LmdbNativeLexicalCandidates {
 					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 				return null;
 			}
-			var recipe = recipe(search.filter, pattern.o.slot);
+			var choices = anchors(search.filter, pattern.o.slot);
 			var metadata = row.source.accessMetadata();
-			if (recipe == null || metadata == null) {
+			if (choices == null || metadata == null) {
 				return null;
 			}
 			// Bound proposal work and duplicate tracking to one word. Larger lists keep the ordinary join.
@@ -577,7 +587,8 @@ final class LmdbNativeLexicalCandidates {
 						search.filterMask, row)) {
 					return null;
 				}
-				if (Start.incoming(search.filter, recipe, row, row.remainingDemand().bounded(), metadata, id) != null) {
+				if (Start.incoming(search.filter, choices, row, row.remainingDemand().bounded(), metadata,
+						id) != null) {
 					postings |= 1L << i;
 				}
 				left &= ~duplicates(values.rows, entry, left & (left - 1));
@@ -678,7 +689,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
-	record PostingWork(Recipe search, long savedRoots, LmdbNativeCostVector setup) {
+	record PostingWork(Anchors search, long savedRoots, LmdbNativeCostVector setup) {
 	}
 
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
@@ -834,16 +845,17 @@ final class LmdbNativeLexicalCandidates {
 					|| mask != (1L << labels.o.slot)) {
 				return null;
 			}
-			var search = recipe(filter, labels.o.slot);
-			if (search == null) {
+			var choices = anchors(filter, labels.o.slot);
+			if (choices == null) {
 				return null;
 			}
 			var metadata = row.source.accessMetadata();
-			var profile = metadata == null || metadata.scope() == null ? null
-					: metadata.lexicalPostings(labels.p.constant, search.needle(), search.mode() == CaseMode.LOWER);
-			if (profile == null) {
+			var posting = metadata == null || metadata.scope() == null ? null
+					: choices.choose(metadata, labels.p.constant, profile -> true);
+			if (posting == null) {
 				return null;
 			}
+			var profile = posting.profile;
 			long ids = profile.maximumIds();
 			// Preserve runtime degree checks for tiny correlated inputs, the direct
 			// empty/singleton route and the existing mandatory-read dominance test.
@@ -923,8 +935,8 @@ final class LmdbNativeLexicalCandidates {
 			if (!LmdbNativePageFilterCursor.eligible(labels, filter, mask, row) || mask != (1L << labels.o.slot)) {
 				return null;
 			}
-			var search = recipe(filter, labels.o.slot);
-			if (search == null) {
+			var choices = anchors(filter, labels.o.slot);
+			if (choices == null) {
 				return null;
 			}
 			var estimate = startup(row);
@@ -942,14 +954,15 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			var metadata = row.source.accessMetadata();
-			var profile = metadata == null || metadata.scope() == null ? null
-					: metadata.lexicalPostings(labels.p.constant, search.needle(), search.mode() == CaseMode.LOWER);
-			if (profile == null) {
+			var posting = metadata == null || metadata.scope() == null ? null
+					: choices.choose(metadata, labels.p.constant, profile -> true);
+			if (posting == null) {
 				LmdbNativeStrategyPreview.runtime("lexical access",
 						List.of("LEXICAL_CANDIDATES", "ordinary row offers"),
 						"Posting coverage and cost must be checked at execution");
 				return null;
 			}
+			var profile = posting.profile;
 			if (profile.minimumReads() > 0 && preferBoundTraversal(row, profile.minimumReads())) {
 				LmdbNativeStrategyPreview.direct("lexical access", "ordinary row offers",
 						"Prefer bound subject probes over " + profile.minimumReads() + " minimum posting reads", null);
@@ -961,7 +974,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		// Break a serial scan tie only when a complete posting can avoid root evaluations.
-		// Sampling one cached plane keeps proposal work independent of the number of predicates.
+		// Sampling up to eight cached planes bounds proposal work independently of the catalog size.
 		static boolean prefersWildcard(SlotPlan input, RowState row) {
 			if (!(input instanceof LeftJoinPlan optional) || row.remainingDemand().bounded()
 					|| !LmdbNativeKernelExecution.filteredWildcardScan(optional.left, row)
@@ -977,7 +990,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static PostingWork incoming(NativeBooleanFilter filter, int objectSlot, RowState row, boolean batch) {
-			var search = recipe(filter, objectSlot);
+			var search = anchors(filter, objectSlot);
 			var metadata = row.source.accessMetadata();
 			if (search == null || metadata == null) {
 				return null;
@@ -997,20 +1010,20 @@ final class LmdbNativeLexicalCandidates {
 			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
 		}
 
-		private static PostingWork incoming(NativeBooleanFilter filter, Recipe search, RowState row, boolean batch,
+		private static PostingWork incoming(NativeBooleanFilter filter, Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id) {
 			var setup = LmdbNativeCostVector.builder();
 			long saved = accumulate(search, row, batch, metadata, id, setup);
 			return saved == 0 ? null : profitable(filter, search, saved, setup.build());
 		}
 
-		private static long accumulate(Recipe search, RowState row, boolean batch,
+		private static long accumulate(Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id, LmdbNativeCostVector.Builder work) {
-			var profile = metadata.lexicalPostings(id, search.needle(), search.mode() == CaseMode.LOWER);
-			if (profile == null || profile.maximumIds() > PageCandidates.CAPACITY
-					|| batch && !smallPosting(profile)) {
+			var posting = search.choose(metadata, id, profile -> !batch || smallPosting(profile));
+			if (posting == null || posting.profile.maximumIds() > PageCandidates.CAPACITY) {
 				return 0;
 			}
+			var profile = posting.profile;
 			long keys = row.source.adjacencyKeyDomainCardinality(id, false).orElse(0);
 			long saved = keys - profile.maximumIds();
 			if (saved <= 0) {
@@ -1026,7 +1039,7 @@ final class LmdbNativeLexicalCandidates {
 			return saved;
 		}
 
-		private static PostingWork profitable(NativeBooleanFilter filter, Recipe search, long saved,
+		private static PostingWork profitable(NativeBooleanFilter filter, Anchors search, long saved,
 				LmdbNativeCostVector setup) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double evaluation = prior.coefficient(Feature.GENERATED_ROW)
@@ -1079,7 +1092,95 @@ final class LmdbNativeLexicalCandidates {
 				&& profile.maximumIds() <= LIMIT;
 	}
 
+	// A posting can only reject an object. Even a complete posting does not certify
+	// the other conjuncts, so leave the original expression and its evaluation order intact.
+	record Posting(Recipe recipe, LexicalPostingProfile profile) {
+	}
+
+	static final class Anchors {
+		private final Recipe[] options = new Recipe[4];
+		private int size;
+		private int remaining = 32;
+
+		Anchors(Recipe first) {
+			options[size++] = first;
+		}
+
+		private boolean stopCollecting() {
+			return size == options.length || --remaining < 0;
+		}
+
+		private void add(Recipe candidate) {
+			for (int i = 0; i < size; i++) {
+				if (options[i].mode() == candidate.mode() && options[i].needle().equals(candidate.needle())) {
+					return;
+				}
+			}
+			options[size++] = candidate;
+		}
+
+		// No probe or posting reads during selection. Profile the same bounded set
+		// on each incoming plane, including planes with different coverage.
+		Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible) {
+			Posting best = null;
+			double price = Double.POSITIVE_INFINITY;
+			for (int i = 0; i < size; i++) {
+				var search = options[i];
+				var profile = metadata.lexicalPostings(predicate, search.needle(), search.mode() == CaseMode.LOWER);
+				if (profile == null || !eligible.test(profile)) {
+					continue;
+				}
+				double cost = size == 1 ? 0 : price(profile);
+				if (best == null || cost < price || cost == price && earlier(search, best.recipe)) {
+					best = new Posting(search, profile);
+					price = cost;
+				}
+			}
+			return best;
+		}
+
+		private static boolean earlier(Recipe candidate, Recipe incumbent) {
+			int order = candidate.needle().compareTo(incumbent.needle());
+			return order < 0 || order == 0 && candidate.mode().compareTo(incumbent.mode()) < 0;
+		}
+
+		// Only costs which differ between drivers. Every visible candidate must still
+		// pass the very same residual, and both drivers produce the same result rows.
+		private static double price(LexicalPostingProfile profile) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			return (profile.minimumReads() + (double) profile.smallListEntries())
+					* prior.coefficient(Feature.SCANNED_ROW)
+					+ profile.sortUnits() * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ profile.searchSteps() * prior.coefficient(Feature.MEMBERSHIP_TEST)
+					+ profile.maximumIds() * (prior.coefficient(Feature.ADJACENCY_PROBE)
+							+ prior.coefficient(Feature.INTERPRETED_ROW));
+		}
+	}
+
 	static Recipe recipe(NativeBooleanFilter filter, int slot) {
+		var choices = anchors(filter, slot);
+		return choices == null ? null : choices.options[0];
+	}
+
+	static Recipe recipe(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+		var choices = anchors(filter, slot);
+		if (choices == null) {
+			return null;
+		}
+		var metadata = choices.size == 1 ? null : row.source.accessMetadata();
+		var best = metadata == null ? null : choices.choose(metadata, predicate, profile -> true);
+		// Unknown metadata is not a negative. Keep the ordinary runtime attempt.
+		return best == null ? choices.options[0] : best.recipe;
+	}
+
+	static Anchors anchors(NativeBooleanFilter filter, int slot) {
+		return collect(filter, slot, null);
+	}
+
+	private static Anchors collect(NativeBooleanFilter filter, int slot, Anchors choices) {
+		if (choices != null && choices.stopCollecting()) {
+			return choices;
+		}
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
@@ -1088,39 +1189,47 @@ final class LmdbNativeLexicalCandidates {
 		if (filter instanceof BooleanCombinationFilter both && both.conjunction) {
 			var proof = both.capabilities();
 			if (proof.effects() != EffectClass.PURE || proof.correlationReads() != (1L << slot)) {
-				return null;
+				return choices;
 			}
-			var left = recipe(both.left, slot);
-			return left != null ? left : recipe(both.right, slot);
+			return collect(both.right, slot, collect(both.left, slot, choices));
 		}
 		if (!(filter instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != 1L << slot) {
-			return null;
+			return choices;
 		}
 		var plan = scalar.scalarPlan();
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != scalar.requiredMask()) {
-			return null;
+			return choices;
 		}
-		return recipe(plan.expression(), plan, slot);
+		return collect(plan.expression(), plan, slot, choices);
 	}
 
-	private static Recipe recipe(ValueExpr expr, NativeScalarPlan plan, int slot) {
+	private static Anchors collect(ValueExpr expr, NativeScalarPlan plan, int slot, Anchors choices) {
+		if (choices != null && choices.stopCollecting()) {
+			return choices;
+		}
 		if (expr instanceof And both) {
-			var left = recipe(both.getLeftArg(), plan, slot);
-			return left != null ? left : recipe(both.getRightArg(), plan, slot);
+			return collect(both.getRightArg(), plan, slot, collect(both.getLeftArg(), plan, slot, choices));
 		}
 		if (!(expr instanceof FunctionCall call) || call.getArgs().size() != 2
 				|| LmdbNativeFunctionLibrary.entry(call) == null
 				|| KernelScalar.operation(call) != KernelScalar.Operation.CONTAINS) {
-			return null;
+			return choices;
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
 		if (needle == null || needle.length() < 2 || needle.length() > 64) {
-			return null;
+			return choices;
 		}
 		var stored = LmdbNativeExpressionCompiler.storedString(call.getArgs().getFirst(), plan.frozenSlotResolver(),
 				Kind.CONTAINS, needle);
 		var recipe = stored == null || stored.slot() != slot ? null : stored.recipe();
-		return recipe != null && recipe.mode() != CaseMode.UPPER && recipe.supportsDefaultLocale() ? recipe : null;
+		if (recipe == null || recipe.mode() == CaseMode.UPPER || !recipe.supportsDefaultLocale()) {
+			return choices;
+		}
+		if (choices == null) {
+			return new Anchors(recipe);
+		}
+		choices.add(recipe);
+		return choices;
 	}
 
 	// A candidate recipe can come from just one conjunct. Only the complete

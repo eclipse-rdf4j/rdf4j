@@ -29,7 +29,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
@@ -3149,7 +3148,7 @@ final class LmdbWildcardPredicateBatch {
 		private final NativeLmdbQuerySource.WildcardAdjacency adjacency;
 		private final NativeLmdbQuerySource.NativeAdjacency fixed;
 		private final LmdbNativeFilteredScan scan;
-		private final Recipe search;
+		private final LmdbNativeLexicalCandidates.Anchors search;
 		private long[] candidates;
 		private int candidateIndex;
 		private static final long REUSE_BYTES = arrayBytes(Long.SIZE, Long.BYTES);
@@ -3430,15 +3429,15 @@ final class LmdbWildcardPredicateBatch {
 					|| plane.keyCount() != adjacency.keyCount()) {
 				return false;
 			}
-			boolean lower = search.mode() == CaseMode.LOWER;
-			var profile = metadata.lexicalPostings(predicate(), search.needle(), lower);
-			if (!LmdbNativeLexicalCandidates.smallPosting(profile) || profile.maximumIds() >= plane.keyCount()
+			var posting = search.choose(metadata, predicate(), LmdbNativeLexicalCandidates::smallPosting);
+			if (posting == null || posting.profile().maximumIds() >= plane.keyCount()
 					|| !memory.claim(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
 				return false;
 			}
 			try {
 				row.cursorCancellation().checkpointNow();
-				candidates = plane.lexicalCandidates(search.needle(), lower);
+				var recipe = posting.recipe();
+				candidates = plane.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 				if (candidates == null) {
 					return false;
 				}

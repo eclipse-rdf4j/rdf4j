@@ -241,7 +241,7 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		int slot = pattern.o.slot;
 		var recipe = filter != null && filter.filterMask == (1L << slot)
-				? LmdbNativeLexicalCandidates.recipe(filter.filter, slot)
+				? LmdbNativeLexicalCandidates.recipe(filter.filter, slot, row, pattern.p.constant)
 				: null;
 		if (filter != null && recipe == null) {
 			return null;
@@ -431,7 +431,7 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		int slot = start.labels().o.slot;
-		var recipe = LmdbNativeLexicalCandidates.recipe(start.filter(), slot);
+		var recipe = LmdbNativeLexicalCandidates.recipe(start.filter(), slot, row, start.labels().p.constant);
 		if (recipe == null) {
 			return null;
 		}
@@ -675,7 +675,7 @@ final class LmdbNativeLexicalPageBounds {
 		long trigram = operation == null ? 0 : operation.countKey();
 		boolean postings = operation != null && operation.hasMandatoryTriples();
 		var recipe = !bySubject && input.filterMask == 1L << slot
-				? LmdbNativeLexicalCandidates.recipe(input.filter, slot)
+				? LmdbNativeLexicalCandidates.recipe(input.filter, slot, row, pattern.p.constant)
 				: null;
 		if (trigram == 0 && recipe != null) {
 			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);

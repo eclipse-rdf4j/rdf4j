@@ -401,7 +401,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		var hook = filters[filter.filterId];
-		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
+		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row,
+				adjacencyRequests[join.probeAdjacency].predicate);
 		if (recipe == null) {
 			return null;
 		}
@@ -427,9 +428,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !LmdbNativeStructuralPlan.cleanInput(scratch)) {
 			return null;
 		}
-		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
-		return recipe == null ? null
-				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, recipe, scratch, memory, sharedPosting);
+		var choices = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
+		return choices == null ? null
+				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
 	}
 
 	@Override
@@ -527,7 +528,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (program != null && filter >= 0 && tree == null && membershipKey == 0
 				&& !adjacencyRequests[adjacency].bySubject) {
 			var hook = filters[filter];
-			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch,
+					adjacencyRequests[adjacency].predicate);
 			if (recipe != null) {
 				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
 					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);

@@ -39,6 +39,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
@@ -773,6 +774,105 @@ final class LmdbNativePageFilterCursorTest {
 		} else if (!path.equals("absent")) {
 			verify(view).close();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "first", "second", "unpriced", "expensive" })
+	void pricesAndOpensTheSameNecessaryConjunct(String path) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(11, false)).thenReturn(view);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(1000));
+		when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		if (!path.equals("unpriced")) {
+			when(metadata.lexicalPostings(11, "widget", false)).thenReturn(path.equals("expensive")
+					? new NativeLmdbQuerySource.LexicalPostingProfile(1, 100000, 0, 0, 0)
+					: new NativeLmdbQuerySource.LexicalPostingProfile(600, 0, 600, 0, 0));
+		}
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { 31, 32 });
+		when(view.find(31)).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(view.find(32)).thenReturn(2L);
+		when(view.size(2)).thenReturn(3L);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var first = containsExpr(path.equals("first") ? "helmet" : "widget");
+		var second = containsExpr(path.equals("first") ? "widget" : "helmet");
+		var scalar = NativeScalarPlan.create(new And(first, second), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 0L, false, false);
+		var tested = new ArrayList<Long>();
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> {
+			tested.add(input.id(1));
+			return LmdbNativeTruth.FALSE;
+		}, scalar);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 5000D, null,
+				new PatternPlan.Population(5000, -1, -1));
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		assertThat(start.preview(row)).contains("at most 2 candidate IDs");
+		assertThat(start.offer(row).ids()).isEqualTo(2);
+		verify(source, never()).newProbe(any());
+		try (var cursor = LmdbNativePageFilterCursor.open(start, row)) {
+			assertThat(cursor.next()).isFalse();
+		}
+		verify(view).lexicalCandidates("helmet", false);
+		verify(view, never()).lexicalCandidates("widget", false);
+		verify(view, never()).neighborAt(anyLong(), anyLong());
+		assertThat(tested).containsExactly(32L);
+	}
+
+	@Test
+	void pricesOneNecessaryConjunctPerPredicateWithoutOpeningEither() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.largestIncomingPredicate(0)).thenReturn(OptionalLong.of(11));
+		when(metadata.largestIncomingPredicate(1)).thenReturn(OptionalLong.of(22));
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(1000));
+		when(source.adjacencyKeyDomainCardinality(22, false)).thenReturn(OptionalLong.of(800));
+		when(metadata.lexicalPostings(11, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		when(metadata.lexicalPostings(22, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(300, 0, 300, 0, 0));
+		when(metadata.lexicalPostings(22, "widget", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 0, 1, 0, 0));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var left = containsFilter("helmet");
+		var right = containsFilter("widget");
+		for (var filter : List.of(new BooleanCombinationFilter(left, right, true),
+				new BooleanCombinationFilter(right, left, true))) {
+			for (boolean batch : List.of(true, false)) {
+				var work = LmdbNativeLexicalCandidates.Start.incoming(filter, 1, row, batch);
+				assertThat(work.savedRoots()).isEqualTo(1797);
+				assertThat(work.setup().expected(LmdbNativeCostVector.Feature.OPEN)).isEqualTo(2);
+				assertThat(work.setup().expected(LmdbNativeCostVector.Feature.SCANNED_ROW)).isEqualTo(3);
+			}
+		}
+		var either = new BooleanCombinationFilter(left, right, false);
+		assertThat(LmdbNativeLexicalCandidates.Start.incoming(either, 1, row, true)).isNull();
+		verify(source, never()).newProbe(any());
+	}
+
+	private static FunctionCall containsExpr(String text) {
+		return new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(Values.literal(text)));
+	}
+
+	private static NativeBooleanFilter containsFilter(String text) {
+		var scalar = NativeScalarPlan.create(containsExpr(text), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+				false, 0L, false, false);
+		return new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
 	}
 
 	@Test

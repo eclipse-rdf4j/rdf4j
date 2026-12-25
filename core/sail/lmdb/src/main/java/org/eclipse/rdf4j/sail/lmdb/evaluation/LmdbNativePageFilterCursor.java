@@ -109,7 +109,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
 		var learned = bySubject || postingsOnly ? null : LmdbNativeStructuralFilter.learnedFilter(pattern, filter, row);
 		var recipe = bySubject || !postingsOnly && row.pricedLexicalPattern == pattern ? null
-				: folded != null ? folded : LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot);
+				: folded != null ? folded
+						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant);
 		boolean canScanPages = folded != null && recipe != null
 				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
 						: predicate != null || learned != null);
