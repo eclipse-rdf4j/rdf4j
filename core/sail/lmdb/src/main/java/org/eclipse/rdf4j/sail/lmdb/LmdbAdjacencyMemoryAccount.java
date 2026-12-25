@@ -356,6 +356,17 @@ final class LmdbAdjacencyMemoryAccount {
 		return tryReserve(kind, bytes, headroom) ? new Charge(this, kind, bytes) : null;
 	}
 
+	// Supplemental runs share the posting publication check, but belong to the page table.
+	Charge tryChargeSurplusRuns(long bytes, long borrowed) {
+		if (Math.max(bytes, borrowed) > Long.MAX_VALUE / 8) {
+			return null;
+		}
+		long margin = Math.max(bytes, borrowed) * 8;
+		return reserve(MemoryKind.JAVA_METADATA, bytes, margin, margin) == Admission.GRANTED
+				? new Charge(this, MemoryKind.JAVA_METADATA, bytes)
+				: null;
+	}
+
 	synchronized long availableBytes() {
 		long local = maxBytes - totalChargedBytes - retiringDeltaBytes;
 		return parent == null ? local : Math.min(local, parent.availableBytes());
@@ -374,14 +385,19 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
 		requireKindAndNonNegative(kind, bytes);
+		long required = headroom;
 		if (searchHeapBytes >= 0) {
-			// Each ancestor also sees its other builders. Only the root sees all pending heap copies.
-			headroom = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
-			if (parent == null && !fitsHeap(headroom + searchHeapBytes)) {
+			// Each ancestor already includes its children. Add its publication space only once.
+			long publication = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+			if (publication > Long.MAX_VALUE - headroom) {
+				return Admission.PUBLICATION;
+			}
+			required += publication;
+			if (parent == null && !fitsHeap(publication + searchHeapBytes)) {
 				return Admission.HEAP;
 			}
 		}
-		if (headroom > 0 && maxBytes - totalChargedBytes - retiringDeltaBytes - bytes < headroom) {
+		if (required > 0 && maxBytes - totalChargedBytes - retiringDeltaBytes - bytes < required) {
 			return Admission.PUBLICATION;
 		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {

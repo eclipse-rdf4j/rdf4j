@@ -34,8 +34,11 @@ final class LmdbLexicalRuns {
 	static final class Budget {
 		static final int DIRECTORY_BYTES = 640;
 		private final LmdbAdjacencyMemoryAccount account;
+		private static final int ESTIMATED_BYTES_PER_KEY = 32;
 		private final long limit;
 		private long remaining;
+		private boolean surplus;
+
 		// Only the build retains these links. Neither published pages nor shared folds refer to a fragment.
 		private final Candidate[] buckets = new Candidate[32];
 		private final long[] bytesByBucket = new long[buckets.length];
@@ -52,38 +55,59 @@ final class LmdbLexicalRuns {
 			remaining = limit;
 		}
 
+		// Called before launching deferred workers, once all incoming populations are known.
+		void allowSurplus() {
+			surplus = true;
+		}
+
 		// At an estimated 32 bytes per key, even the entire run cache cannot cover larger domains.
 		long estimatedKeyCapacity() {
-			return limit / 32;
+			return limit / ESTIMATED_BYTES_PER_KEY;
 		}
 
 		// Rank by charged bytes per dictionary lookup avoided. Require at least a twofold improvement
 		// before displacing an earlier page, so similar pages never churn as workers finish out of order.
-		private synchronized Charge reserve(long bytes, int bucket) {
+		private synchronized Charge reserve(long bytes, int bucket, int dictionary) {
 			if (bytes > limit || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes * 4)) {
 				return null;
 			}
 			if (bytes > remaining) {
-				long available = remaining;
+				// An exchange only has to reclaim the new page's cost, even when previous pages
+				// borrowed space. Requiring all outstanding bytes would evict unrelated pages.
+				long available = Math.max(0, remaining);
 				for (int i = worst; i > bucket + 1 && available < bytes; i--) {
 					available += bytesByBucket[i];
 				}
 				if (available < bytes) {
-					return null;
+					// Only borrow for pages at or below our estimated bytes per avoided lookup.
+					// Keep the original estimate and per-page workspace limit. Negative remaining
+					// tracks cumulative borrowing, so the copy margin grows with retained data.
+					if (!surplus || bytes > (long) dictionary * ESTIMATED_BYTES_PER_KEY) {
+						return null;
+					}
+					var extra = account.tryChargeSurplusRuns(bytes, bytes - remaining);
+					if (extra != null) {
+						remaining -= bytes;
+					}
+					return extra;
 				}
 			}
 			// A refusal must not evict already admitted pages. Copy only after reclaiming their space.
-			var charge = account.tryChargeKeepingHeadroom(MemoryKind.JAVA_METADATA, bytes, bytes * 8);
+			var charge = remaining < 0
+					? account.tryChargeSurplusRuns(bytes, -remaining)
+					: account.tryChargeKeepingHeadroom(MemoryKind.JAVA_METADATA, bytes, bytes * 8);
 			if (charge == null) {
 				return null;
 			}
-			while (remaining < bytes) {
+			long reclaim = bytes - Math.max(0, remaining);
+			while (reclaim > 0) {
 				var candidate = buckets[worst];
 				var old = candidate.pages[candidate.page];
 				candidate.pages[candidate.page] = null;
 				long released = PAGE_OVERHEAD + (long) old.data.length;
 				old.charge.close();
 				remaining += released;
+				reclaim -= released;
 				bytesByBucket[worst] -= released;
 				buckets[worst] = candidate.next;
 				while (worst > 0 && buckets[worst] == null) {
@@ -233,7 +257,7 @@ final class LmdbLexicalRuns {
 			}
 			long bytes = PAGE_OVERHEAD + (long) used;
 			int bucket = Long.SIZE - Long.numberOfLeadingZeros((bytes - 1) / dictionary);
-			var charge = budget.reserve(bytes, bucket);
+			var charge = budget.reserve(bytes, bucket, dictionary);
 			if (charge == null) {
 				return null;
 			}

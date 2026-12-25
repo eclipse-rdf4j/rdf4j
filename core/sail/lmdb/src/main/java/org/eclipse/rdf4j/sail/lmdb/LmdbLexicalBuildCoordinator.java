@@ -243,6 +243,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			target--;
 		}
 		limit = target;
+		if (noPostingDemand && launched == 0 && !mapIncomplete) {
+			runsBudget.allowSurplus();
+		}
 		while (launched < limit) {
 			launchWorker();
 		}
@@ -775,6 +778,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private LmdbLanguageHistogram.Worker languageWorkers;
 	private ImmutablePagedQuadCsfIndex sealed;
 	private int anchorCoverage;
+	private boolean noPostingDemand;
 
 	private static final long MIN_POSTING_KEYS = 262144;
 	private long minimumPostingKeys = MIN_POSTING_KEYS;
@@ -813,6 +817,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// already exceeds headroom. Sum the other physical domains before text sampling
 		// drops any of them. Testing slotKeys >= keys - capacity avoids a second pass.
 		// This is an admission estimate. All growth still uses the shared account.
+		// A zero sample after priority filtering can still leave posting work outstanding.
+		noPostingDemand = keys == 0;
 		minimumDigitKeys = Math.max(MIN_POSTING_KEYS, keys - available / 64);
 		long sampleBytes = available / 2;
 		if (keys > sampleBytes / 64) {
