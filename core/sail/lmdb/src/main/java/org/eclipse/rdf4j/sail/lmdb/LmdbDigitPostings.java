@@ -25,6 +25,8 @@ final class LmdbDigitPostings implements AutoCloseable {
 	private static final int CHUNK = 64;
 	private static final int SLAB = 1 << 16;
 	private static final int LINKS = SLAB / CHUNK;
+	private static final long SLAB_BYTES = SLAB + LINKS * Integer.BYTES + 256L;
+	private static final long GROUP_BYTES = 1056L;
 
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
@@ -39,8 +41,12 @@ final class LmdbDigitPostings implements AutoCloseable {
 	// Only the head of a transferred chain owns the directory and slabs of every member.
 	private int owners = 1;
 
+	private static long directoryBytes(int keys) {
+		return 2560L + 20L * keys;
+	}
+
 	static LmdbDigitPostings create(LmdbAdjacencyMemoryAccount account, int keys) {
-		var charge = account.tryChargeSearch(2560L + 20L * keys);
+		var charge = account.tryChargeSearch(directoryBytes(keys));
 		if (charge == null) {
 			return null;
 		}
@@ -185,7 +191,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 		int offset = ++chunks * CHUNK;
 		int group = offset >>> 23;
 		if (slabMissing(offset)) {
-			var charge = account.tryChargeSearch(SLAB + LINKS * 4L + 256L + (groups[group] == null ? 1056 : 0));
+			var charge = account.tryChargeSearch(SLAB_BYTES + (groups[group] == null ? GROUP_BYTES : 0));
 			if (charge == null) {
 				return false;
 			}
@@ -306,18 +312,42 @@ final class LmdbDigitPostings implements AutoCloseable {
 		bytes -= released;
 	}
 
-	// Only the exclusive publication owner can replace the transferred worker chain. Bound both the
-	// directory walk and the extra live storage by the charged input size. Concatenation needs at most
-	// the original number of chunks, and one directory instead of one per worker.
-	private LmdbDigitPostings compact(int limit) {
-		if (next == null || bytes() > MAX_COMPACTION_BYTES) {
-			return this;
-		}
+	// Bound the directory walk separately from the transient writer. A large input can consist
+	// mostly of short lists, each using a whole chunk per worker for just a few bytes.
+	private boolean fitsCompaction() {
+		long directorySize = directoryBytes(counts.length);
+		long directories = 0;
+		long projected = 0;
+		long input = 0;
 		for (var part = this; part != null; part = part.next) {
-			if (part.end == null) {
-				// An already published worker has packed heads. Keep the transferred chain.
-				return this;
+			directories += directorySize;
+			if (part.end == null || directories > MAX_COMPACTION_BYTES) {
+				return false;
 			}
+			projected += part.chunks;
+			input += part.bytes;
+		}
+		if (input <= MAX_COMPACTION_BYTES) {
+			return true;
+		}
+		// Only the last chunk of each list can be partial. Concatenation removes one chunk
+		// per complete chunk of unused tails for the same key. Include even saturated lists
+		// in this upper bound, although publication will skip their payloads.
+		for (int key = 0; key < counts.length; key++) {
+			int unused = 0;
+			for (var part = this; part != null; part = part.next) {
+				unused += -part.end[key] & (CHUNK - 1);
+			}
+			projected -= unused / CHUNK;
+		}
+		// Offset zero is reserved, so a nonempty slab holds chunks starting at offset CHUNK.
+		long slabs = projected == 0 ? 0 : projected / LINKS + 1;
+		return directorySize + slabs * SLAB_BYTES + Math.ceilDiv(slabs, 128) * GROUP_BYTES <= MAX_COMPACTION_BYTES;
+	}
+
+	private LmdbDigitPostings compact(int limit) {
+		if (next == null || !fitsCompaction()) {
+			return this;
 		}
 		var packed = create(account, counts.length);
 		if (packed == null) {

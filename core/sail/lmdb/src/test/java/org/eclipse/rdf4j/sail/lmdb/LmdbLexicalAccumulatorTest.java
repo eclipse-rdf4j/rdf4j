@@ -31,6 +31,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -47,6 +48,59 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void compactWideDigitWorkersByBoundedOutput() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var digits = LmdbDigitPostings.create(account, 100_000);
+		try {
+			for (int worker = 0; worker < 4; worker++) {
+				var part = worker == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (worker != 0) {
+					digits.absorb(part);
+				}
+				for (int key = 0; key < 100_000; key++) {
+					assertTrue(part.append(key, 4L * key + worker, 4096));
+				}
+			}
+			long input = digits.bytes();
+			assertTrue(input > 16L << 20);
+			digits = digits.finishPublication(4096);
+			assertTrue(digits.bytes() < input / 3, () -> "Input bytes " + input);
+			assertTrue(account.highWaterBytes() <= input + (16L << 20));
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertArrayEquals(new long[] { 0, 1, 2, 3 }, digits.candidates(digits.probe("00000", 5, 4096)));
+			assertArrayEquals(new long[] { 399996, 399997, 399998, 399999 },
+					digits.candidates(digits.probe("99999", 5, 4096)));
+		} finally {
+			digits.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void oversizedMergedDigitPayloadKeepsWorkersWithoutAllocating() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			for (int worker = 0; worker < 4; worker++) {
+				var part = worker == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (worker != 0) {
+					digits.absorb(part);
+				}
+				for (int key = 0; key < 100_000; key++) {
+					for (int i = 0; i < 4; i++) {
+						assertTrue(part.append(key, 4L * worker + i, 4096));
+					}
+				}
+			}
+			long before = account.totalChargedBytes();
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before, account.highWaterBytes());
+			assertEquals(0, account.searchBudgetRefusals());
+			assertArrayEquals(LongStream.range(0, 16).toArray(), digits.candidates(digits.probe("77777", 5, 4096)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void largeWorkerChainDropsOnlyTerminalDirectoryState() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
