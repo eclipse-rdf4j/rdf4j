@@ -462,6 +462,28 @@ final class NativeScalarPlan {
 		return FN.CONTAINS.stringValue().equals(uri) ? NativeLexicalOps.Kind.CONTAINS : null;
 	}
 
+	KernelScalar.CivilPair civilPair(long mask, int firstArg, int secondArg) {
+		if (dependencyMask != mask || Long.bitCount(mask) != 2 || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		int first = Long.numberOfTrailingZeros(mask);
+		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
+		var field = calendarField(compare.getLeftArg(), first);
+		boolean forward = field != null;
+		if (!forward) {
+			field = calendarField(compare.getLeftArg(), second);
+		}
+		if (field == null || field != calendarField(compare.getRightArg(), forward ? second : first)) {
+			return null;
+		}
+		// Only compare identical numeric components. TZ is lexical and epoch functions normalize offsets.
+		return switch (field) {
+		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> new KernelScalar.CivilPair(field, compare.getOperator(),
+				forward ? firstArg : secondArg, forward ? secondArg : firstArg);
+		default -> null;
+		};
+	}
+
 	/** Hook arguments follow ascending slot order. String predicates must retain the original needle side. */
 	KernelScalar.PackedInstruction stringPair(long mask, int firstArg, int secondArg) {
 		if (dependencyMask != mask || Long.bitCount(mask) != 2) {

@@ -607,6 +607,40 @@ final class KernelScalar {
 		}
 	}
 
+	record CivilPair(CalendarField field, CompareOp op, int firstArg, int secondArg) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long left = field.extract(argument(firstArg, first, second, third));
+			long right = field.extract(argument(secondArg, first, second, third));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
+		}
+
+		@Override
+		public String javaExpression() {
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			return "(" + field.expression("a" + firstArg) + " " + symbol + " "
+					+ field.expression("a" + secondArg) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("civilPair(")
+					.append(field.name())
+					.append(',')
+					.append(op.name())
+					.append(',')
+					.append(firstArg)
+					.append(',')
+					.append(secondArg)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
 	record LengthPair(CompareOp op, int firstArg, int secondArg) implements PackedInstruction {
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {

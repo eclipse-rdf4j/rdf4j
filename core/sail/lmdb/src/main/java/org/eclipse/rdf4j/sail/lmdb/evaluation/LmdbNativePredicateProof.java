@@ -1088,15 +1088,15 @@ final class LmdbNativePredicateProof {
 			var prior = operands.putIfAbsent(node, test);
 			return prior == null || prior.equals(test);
 		}
-		return node instanceof OrderedSlotCompareFilter || stringPair(node, mask, null) != null
+		return node instanceof OrderedSlotCompareFilter || scalarPair(node, mask, null) != null
 				|| depth > 0 && node instanceof BooleanCombinationFilter branch
 						&& certifyOperands(branch.left, mask, slot, view, operands, depth - 1)
 						&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
 	}
 
 	// First recognize the shape before acquiring any views. Only issue an instruction after both
-	// argument positions have a certified short-string domain across every possible first binder.
-	private static KernelScalar.PackedInstruction stringPair(NativeBooleanFilter node, long mask,
+	// argument positions have the required certified domains across every possible first binder.
+	private static KernelScalar.PackedInstruction scalarPair(NativeBooleanFilter node, long mask,
 			PairDomain[] domains) {
 		var exact = node instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : node;
 		if (!(exact instanceof LmdbNativeCompiledBoolean compiled) || compiled.scalarPlan() == null) {
@@ -1108,11 +1108,29 @@ final class LmdbNativePredicateProof {
 		}
 		int first = argumentIndex(mask, Long.numberOfTrailingZeros(reads));
 		int second = argumentIndex(mask, Long.numberOfTrailingZeros(reads & (reads - 1)));
-		if (domains != null && (domains[first].type != ValueIds.T_SHORTSTRING
-				|| domains[second].type != ValueIds.T_SHORTSTRING)) {
+		var plan = compiled.scalarPlan();
+		if (domains == null) {
+			var string = plan.stringPair(reads, first, second);
+			return string != null ? string : plan.civilPair(reads, first, second);
+		}
+		var left = domains[first];
+		var right = domains[second];
+		if (left.type == ValueIds.T_SHORTSTRING && right.type == ValueIds.T_SHORTSTRING) {
+			return plan.stringPair(reads, first, second);
+		}
+		if (!LmdbNativePackedCalendar.supportsType(left.type) || !LmdbNativePackedCalendar.supportsType(right.type)) {
 			return null;
 		}
-		return compiled.scalarPlan().stringPair(reads, first, second);
+		// Civil components ignore offsets. Dates lack time fields, so both inputs must prove a time for those.
+		var civil = plan.civilPair(reads, first, second);
+		if (civil == null) {
+			return null;
+		}
+		return switch (civil.field()) {
+		case YEAR, MONTH, DAY -> civil;
+		case HOURS, MINUTES, SECONDS -> left.dateTime() && right.dateTime() ? civil : null;
+		default -> null;
+		};
 	}
 
 	private static int argumentIndex(long mask, int slot) {
@@ -1132,7 +1150,7 @@ final class LmdbNativePredicateProof {
 			return left == null || right == null ? null : new PairBranch(branch.conjunction, left, right);
 		}
 		if (!(node instanceof OrderedSlotCompareFilter pair)) {
-			var instruction = stringPair(node, mask, domains);
+			var instruction = scalarPair(node, mask, domains);
 			return instruction == null ? null : new PairComparison(instruction);
 		}
 		int first = argumentIndex(mask, Math.min(pair.leftSlot, pair.rightSlot));
@@ -1152,7 +1170,7 @@ final class LmdbNativePredicateProof {
 			NativeBooleanFilter original, long mask) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
 		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter
-				|| stringPair(root, mask, null) != null)
+				|| scalarPair(root, mask, null) != null)
 				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
 			return null;
 		}

@@ -801,6 +801,87 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesCivilFieldsAcrossSlots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var x = VF.createIRI("urn:x");
+		var y = VF.createIRI("urn:y");
+		var third = VF.createIRI("urn:third");
+		var s = VF.createIRI("urn:s");
+		// The first two instants coincide but civil years, months, days, hours and minutes differ.
+		var times = List.of("1999-12-31T23:30:00Z", "2000-01-01T05:00:00+05:30",
+				"2000-02-29T12:15:00.001-03:30", "2001-03-01T13:45:00.999Z")
+				.stream()
+				.map(v -> VF.createLiteral(v, CoreDatatype.XSD.DATETIME))
+				.toList();
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (var time : times) {
+					con.add(s, x, time);
+					con.add(s, y, time);
+					con.add(s, third, time);
+				}
+				con.add(s, y, times.get(0), VF.createIRI("urn:g"));
+				con.add(s, VF.createIRI("urn:date"), VF.createLiteral("2000-01-01", CoreDatatype.XSD.DATE));
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:row" + i);
+					con.add(subject, x, times.get(i % times.size()));
+					con.add(subject, y, times.get((i + 1) % times.size()));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String inputs = " WHERE { ?s <urn:x> ?x . ?s <urn:y> ?y ";
+			for (String route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				for (String condition : List.of("YEAR(?x) < YEAR(?y)", "MONTH(?y) >= MONTH(?x)",
+						"DAY(?x) != DAY(?y)", "HOURS(?y) > HOURS(?x)", "MINUTES(?x) <= MINUTES(?y)",
+						"SECONDS(?x) = SECONDS(?y)", "SECONDS(?y) < SECONDS(?x)")) {
+					String plan = checkPair(actual, generic, select + inputs + "FILTER(" + condition + ") }", route,
+							true);
+					String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(plan).as(condition).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+				}
+				checkPair(actual, generic, select + inputs + "FILTER(TZ(?x) < TZ(?y)) }", route, false);
+				checkPair(actual, generic, select + inputs + "FILTER(YEAR(?x) > MONTH(?y)) }", route, false);
+				checkPair(actual, generic, select + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y "
+						+ "FILTER(YEAR(?x) = YEAR(?y)) }", route, true);
+			}
+			// A possible first binder has an unrepresentable fraction even though the join eliminates it.
+			var exception = VF.createLiteral("2000-01-01T05:00:00.0001Z", CoreDatatype.XSD.DATETIME);
+			for (boolean add : List.of(true, false)) {
+				for (var con : List.of(actual, generic)) {
+					if (add) {
+						con.add(s, third, exception);
+					} else {
+						con.remove(s, third, exception);
+					}
+				}
+				AdjacencyEngagementTestAccess.foldHead(store);
+				for (String route : List.of("irAggregate", "irAggregateInterpreted")) {
+					String count = "SELECT (COUNT(*) AS ?n)";
+					checkPair(actual, generic,
+							count + inputs + ". ?s <urn:third> ?x FILTER(SECONDS(?x) < SECONDS(?y)) }",
+							route, !add);
+					checkPair(actual, generic, count + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y "
+							+ "FILTER(HOURS(?x) = HOURS(?y)) }", route, false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static String checkPair(RepositoryConnection actual, RepositoryConnection generic, String text,
 			String route,
 			boolean packed) {
