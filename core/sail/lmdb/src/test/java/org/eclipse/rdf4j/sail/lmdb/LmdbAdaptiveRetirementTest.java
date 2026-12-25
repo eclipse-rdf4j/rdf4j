@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -26,6 +27,7 @@ import java.io.IOException;
 import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -52,6 +54,154 @@ class LmdbAdaptiveRetirementTest {
 		if (LmdbLexicalBuildCoordinator.workerLimit() >= 12) {
 			checkRetirement(12);
 		}
+	}
+
+	@Test
+	void temporarilyPausedWriterResumesBeforeTheLastPagesDrain() throws Exception {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 2);
+		int pages = 5;
+		var account = spy(new LmdbAdjacencyMemoryAccount(32L << 20));
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		when(snapshot.availableWorkers()).thenReturn(2);
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var sealed = mock(ImmutablePagedQuadCsfIndex.class);
+		when(base.csfBase()).thenReturn(sealed);
+		when(sealed.predicateCount()).thenReturn(1);
+		when(sealed.quadCount(0, IN)).thenReturn((long) pages * ROWS);
+		var finished = new CountDownLatch(1);
+		doAnswer(call -> {
+			finished.countDown();
+			return null;
+		}).when(base).lexicalFinished(any());
+		for (int plane = 0; plane < 4; plane++) {
+			var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+			when(domain.pageCount()).thenReturn(plane == IN ? (long) pages : 0L);
+			when(domain.keyCount()).thenReturn(plane == IN ? (long) pages * ROWS : 0L);
+			when(sealed.keyDomain(0, plane)).thenReturn(domain);
+			when(base.keyDomain(0, plane)).thenReturn(domain);
+		}
+		doAnswer(call -> {
+			call.getArgument(0, LmdbPageSummaries.class).close();
+			return null;
+		}).when(base).attachSummaries(any());
+
+		// Observe the real forecast refusal before letting the other writer finish its first page.
+		var pressureSeen = new CountDownLatch(1);
+		var betweenPages = new CountDownLatch(1);
+		var observations = new AtomicInteger();
+		var resumeClaim = new CountDownLatch(1);
+		var events = new LinkedBlockingQueue<String>();
+		doAnswer(call -> {
+			boolean fits = (boolean) call.callRealMethod();
+			if (!fits) {
+				pressureSeen.countDown();
+				if (betweenPages.getCount() == 0 && observations.getAndIncrement() == 0) {
+					events.offer("still paused");
+				}
+			}
+			return fits;
+		}).when(account).fitsSearchGrowth(anyLong());
+		var proceed = new Semaphore[] { new Semaphore(0), new Semaphore(0) };
+		var opened = new AtomicInteger();
+		var visited = new AtomicInteger();
+		var reduced = new AtomicInteger();
+		when(snapshot.openWorker(any())).thenAnswer(open -> {
+			int lane = opened.getAndIncrement();
+			var acc = mock(LmdbLexicalAccumulator.class);
+			var last = new long[1];
+			if (lane == 1) {
+				// Hold the continuing writer between completion accounting and its next claim.
+				var completed = new AtomicInteger();
+				when(acc.dictionaryReads()).thenAnswer(call -> {
+					if (last[0] != 0) {
+						completed.incrementAndGet();
+					}
+					return 0L;
+				});
+				when(acc.unavailable()).thenAnswer(call -> {
+					if (completed.get() == 1) {
+						betweenPages.countDown();
+						await(resumeClaim);
+					}
+					return false;
+				});
+			}
+			when(acc.accept(anyLong(), anyLong())).thenAnswer(call -> {
+				if ((long) call.getArgument(1) == 0) {
+					reduced.incrementAndGet();
+					return true;
+				}
+				last[0] = call.getArgument(0);
+				visited.incrementAndGet();
+				if (ValueIds.getValue(last[0]) / 2 % ROWS == 0) {
+					events.add("page " + lane);
+					assertThat(proceed[lane].tryAcquire(30, TimeUnit.SECONDS)).isTrue();
+				}
+				return true;
+			});
+			doAnswer(call -> {
+				long[] data = call.getArgument(0);
+				int at = call.getArgument(1);
+				data[at] = data[at + 1] = last[0];
+				return null;
+			}).when(acc).write(any(long[].class), anyInt());
+			doAnswer(call -> {
+				events.add("closed " + lane);
+				return null;
+			}).when(acc).close();
+			return acc;
+		});
+
+		try (var build = new LmdbLexicalBuildCoordinator(snapshot, account, 3, pages, 1, System.nanoTime())) {
+			for (int page = 0; page < pages; page++) {
+				addPage(build, page);
+			}
+			build.transferTo(base);
+			build.start(base);
+			try {
+				assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
+						.containsExactlyInAnyOrder("page 0", "page 1");
+				// A 4 MiB forecast fails while the two workers' 256 KiB scratch still fits.
+				try (var postings = account.tryChargeSearch(8L << 20);
+						var hold = account.tryCharge(MemoryKind.BASE,
+								account.availableBytes() - account.lexicalPublicationBytes() - (2L << 20))) {
+					assertThat(postings).isNotNull();
+					assertThat(hold).isNotNull();
+					assertThat(account.fitsSearchGrowth(2 * LmdbLexicalAccumulator.WORKER_BYTES)).isTrue();
+					proceed[0].release();
+					await(pressureSeen);
+					proceed[1].release();
+					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("still paused");
+					resumeClaim.countDown();
+					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 1");
+					hold.close();
+					assertThat(account.fitsSearchGrowth(4L << 20)).isTrue();
+					// Both original readers must be inside distinct page callbacks at the same time.
+					proceed[1].release();
+					assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
+							.containsExactlyInAnyOrder("page 0", "page 1");
+				}
+				assertThat(visited.get()).isEqualTo(pages * ROWS);
+				assertThat(reduced.get()).isZero();
+				proceed[0].release();
+				proceed[1].release();
+				await(finished);
+			} finally {
+				resumeClaim.countDown();
+				for (var gate : proceed) {
+					gate.release(pages);
+				}
+				if (finished.getCount() != 0) {
+					build.cancel(base);
+				}
+				build.awaitForTest();
+			}
+			assertThat(reduced.get()).isEqualTo(2 * pages);
+			verify(snapshot, times(2)).openWorker(any());
+			verify(snapshot).close();
+			verify(base).attachSummaries(any());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

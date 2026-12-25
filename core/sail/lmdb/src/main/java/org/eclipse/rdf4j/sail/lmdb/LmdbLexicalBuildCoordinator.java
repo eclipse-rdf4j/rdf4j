@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.Nativ
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.concurrent.CancellationException;
@@ -55,12 +56,16 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private final Controller controller = new Controller();
 	private ExecutorService pool;
 	private long scratch;
+	private long peakScratch;
 	private volatile boolean stop;
 	private boolean discarded;
 	private Throwable failure;
 	private int idle;
 	private int launched;
 	private int active;
+	// Unlike active, a writer slot stays assigned between completing a page and claiming its successor.
+	private int writers;
+	private long nextWake;
 	private boolean reducing;
 	private long pages;
 	private long processed;
@@ -84,6 +89,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long workerCpu;
 	private long refusals;
 	private int peakActive;
+	private long pauses;
+	private long resumptions;
 	private int completedRanges;
 	private final Plane[] planes = { new Plane(), new Plane(), new Plane(), new Plane() };
 	private final Object draining = new Object();
@@ -653,8 +660,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private final class Window implements AutoCloseable {
-		private boolean claimed;
+		private boolean writing;
 		private boolean retired;
+		private boolean paused;
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
 		private final Lane[] heap = new Lane[MAX_LANES];
@@ -682,6 +690,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			reservations[capacity] = charge;
 			scratch += bytes;
+			peakScratch = Math.max(peakScratch, scratch);
 			capacity += added;
 			return true;
 		}
@@ -761,8 +770,38 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 		}
 
+		// Between completed windows no cursor or run buffer is borrowed. Keep the writable
+		// posting builder, but refund sparse lanes and their peak run capacity before waiting.
+		void pause() {
+			releaseSlot();
+			releaseLanes();
+			Arrays.fill(lanes, null);
+			Arrays.fill(heap, null);
+			Arrays.fill(chunks, null);
+			Arrays.fill(reservations, null);
+			size = capacity = 0;
+			full = false;
+			paused = true;
+			pauses++;
+		}
+
+		private void releaseSlot() {
+			if (writing) {
+				writing = false;
+				writers--;
+			}
+		}
+
 		@Override
 		public void close() {
+			synchronized (LmdbLexicalBuildCoordinator.this) {
+				releaseSlot();
+				LmdbLexicalBuildCoordinator.this.notifyAll();
+			}
+			releaseLanes();
+		}
+
+		private void releaseLanes() {
 			for (Lane lane : lanes) {
 				if (lane != null) {
 					lane.runs.close();
@@ -774,6 +813,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					}
 				}
 			}
+			synchronized (LmdbLexicalBuildCoordinator.this) {
+				scratch -= capacity * LmdbLexicalAccumulator.WORKER_BYTES;
+			}
 			for (Charge reservation : reservations) {
 				if (reservation != null) {
 					reservation.close();
@@ -782,22 +824,41 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	// Limit contention from paused readers on dense predicates. The timed claim wait also
+	// covers external memory releases and the last partial batch.
+	private void signalProgress() {
+		if (!transferred || processed >= nextWake || processed + plannedSharedPages >= pages) {
+			nextWake = processed + 256;
+			notifyAll();
+		}
+	}
+
 	private synchronized Chunk claim(Window window) throws InterruptedException {
-		while (!stop) {
-			// A requested reader can be refused. Retire only with a peer actively processing pages.
-			// Budget the next growth of each parallel writer before refusing any of its features.
-			// Use the mean search allocation so far as a conservative allowance per additional
-			// writer. As workers retire the allowance falls, leaving the last reader to drain.
-			if (transferred && limit > 1 && window.claimed && active > 0
+		while (!stop && !reducing) {
+			// A forecast is advisory. Size it for the peers currently writing, so a
+			// reduced cohort can keep working and grow again when headroom returns.
+			// Never park the last reader, even if other requested readers failed to open.
+			int peers = writers - (window.writing ? 1 : 0);
+			if (transferred && limit > 1 && peers > 0 && (window.writing || window.paused)
 					&& processed + plannedSharedPages < pages) {
 				long perWriter = account.chargedBytes(MemoryKind.LEXICAL_SEARCH) / launched;
-				long forecast = Math.max(limit * LmdbLexicalAccumulator.WORKER_BYTES, perWriter * (limit - 1));
+				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
+				long forecast = Math.max(minimum, perWriter * peers);
 				if (!account.fitsSearchGrowth(forecast)) {
+					if (forecast > minimum && account.fitsSearchGrowth(minimum)) {
+						if (!window.paused) {
+							window.pause();
+							continue;
+						}
+						wait(350);
+						continue;
+					}
 					logger.info("Adjacency lexical retirement: workers={} remaining={} processed={} forecastBytes={} "
 							+ "heapRefusals={} budgetRefusals={}", launched, limit - 1, processed, forecast,
 							account.searchHeapRefusals() - initialSearchHeapRefusals,
 							account.searchBudgetRefusals() - initialSearchBudgetRefusals);
 					limit--;
+					window.releaseSlot();
 					window.retired = true;
 					return null;
 				}
@@ -807,7 +868,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
 				Chunk next = window.collect(nextQueue());
 				if (next != null) {
-					window.claimed = true;
+					if (window.paused) {
+						window.paused = false;
+						resumptions++;
+					}
+					if (!window.writing) {
+						window.writing = true;
+						writers++;
+					}
 					active++;
 					peakActive = Math.max(peakActive, active);
 					if (firstWork == 0) {
@@ -818,9 +886,6 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (idle == workers) {
 					return null;
 				}
-			}
-			if (reducing) {
-				return null;
 			}
 			wait(350);
 		}
@@ -980,7 +1045,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						workerNanos += elapsed;
 						sharedWindows++;
 						sharedWindowNanos += elapsed;
-						notifyAll();
+						signalProgress();
 					}
 					if (!available) {
 						break;
@@ -1049,7 +1114,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					fragment.roots += physicalRoots;
 					fragment.completed += visited;
 					planes[fragment.plane].eligible += valid;
-					notifyAll();
+					signalProgress();
 				}
 				if (acc.unavailable()) {
 					break;
@@ -1526,6 +1591,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "/" + eligible + ", lexicalMillis="
 				+ (generationStart == 0 ? 0 : millis(System.nanoTime() - generationStart))
 				+ ", lexicalRefusals=" + refusals;
+		if (pauses > 0) {
+			logger.info("Adjacency lexical throttling: pauses={} resumptions={}", pauses, resumptions);
+		}
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} recordReuses={} sharedIriRows={} firstMillis={} lastMillis={} "
 				+ "workerNanos={} sharedWindows={} sharedWindowNanos={} "
@@ -1542,7 +1610,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				advances, recordReuses, sharedIriRows, firstWork == 0 ? 0 : millis(firstWork - start),
 				lastWork == 0 ? 0 : millis(lastWork - start),
 				workerNanos, sharedWindows, sharedWindowNanos,
-				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
+				millis(workerNanos), millis(workerCpu), Math.max(scratch, peakScratch), table == null ? 0 : table.bytes,
+				refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
 				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes,

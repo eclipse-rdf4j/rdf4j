@@ -1,6 +1,6 @@
 # Substring access under memory pressure
 
-See the [two- and four-worker comparison](worker-comparison.md) for the matched server configurations, output differences and the completed two-worker run. Both historical runs exposed eight processors. Future benchmarks on the 16-core host expose all 16 processors to the JVM and reserve four cores in the builder.
+See the [two- and four-worker comparison](worker-comparison.md) for the matched server configurations, output differences and the completed two-worker run. Both historical runs exposed eight processors. The [structural scaling and lexical retirement measurements](structural-scaling.md) expose all 16 processors to the JVM and reserve four cores in the builder.
 
 ## What failed and what we know
 

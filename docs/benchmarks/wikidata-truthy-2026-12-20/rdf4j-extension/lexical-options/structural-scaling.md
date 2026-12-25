@@ -1,0 +1,105 @@
+# Structural scan occupancy on Wikidata Truthy
+
+**Nine workers ran out of eligible ranges while three continued scanning SPOC.** This happened in both 12-worker builds on 25 December 2026. More POSC workers would leave the same outgoing bottleneck. The first experiment worth running is to fund a fourth general worker and rebalance the outgoing cuts.
+
+## Measurement
+
+The two control JVMs used Zulu 27.0.1, a 16 GiB heap and a 90 GiB adjacency limit. Each format-10 store held 7,919,157,949 statements in each of SPOC and POSC. Workers 0–2 took four outgoing ranges (plane 0, ordinals 0–3). Workers 3–11 took fifteen incoming ranges (plane 1, ordinals 4–18). The numbered build thread names start at 1. The structural and lexical pools are separate. Changing the lexical worker setting alone does not change this allocation.
+
+The local evidence is under `logs/truthy-sparqloscope-20261220/semantic/` in `d4-format10-aedb5dee15-wide300/control/` and `d4-format10-280044d591-retire302/control/`. Use `args.txt` and the `Adjacency range` records in `server.log`. For each distinct ordinal, sum `endMillis − startMillis` for occupied worker time and `cpuMillis` separately. Divide occupied time by twelve times the interval from the earliest start to the latest end. Times below are seconds at the logs’ millisecond resolution. Endpoints use the coordinator’s clock. The logged `idle` field tracks producer handoff and cannot measure idle time between claims.
+
+| Run | Plane | Worker seconds | CPU seconds | Last range end |
+| --- | --- | ---: | ---: | ---: |
+| wide300 | SPOC | 1,368.685 | 667.656 | 478.821 |
+| wide300 | POSC | 1,872.750 | 834.183 | 252.262 |
+| retire302 | SPOC | 1,282.019 | 640.245 | 447.303 |
+| retire302 | POSC | 1,804.042 | 782.102 | 235.316 |
+
+| Run | First start | Range interval | Occupied / available worker seconds | Occupancy | Time after POSC finished | Final single-worker interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| wide300 | 0.855 | 477.966 | 3,241.435 / 5,735.592 | 56.51% | 226.559 | 32.486 |
+| retire302 | 0.841 | 446.462 | 3,086.061 / 5,357.544 | 57.60% | 211.987 | 25.760 |
+
+All 19 ranges are present in each log and the pairs sum to the full store size in each direction. The three large SPOC ranges contained 2.475–2.599 billion pairs apiece. Worker 2 followed ordinal 1 with the remaining 370,814,620 pairs in ordinal 3. Workers 0 and 1 had already taken their only ranges. For at least 47% of each range interval, nine workers had no more eligible work. The final single-worker interval begins when the second-to-last SPOC range ends.
+
+Occupied time includes scanning, building and sealing a fragment, and any waiting within the task. It excludes gaps between ranges and downstream work. From the store’s adjacency creation log to structural publication, wide300 took 522.487 seconds and retire302 took 492.208 seconds. These intervals include separate node-predicate projections of 36.722 and 38.143 seconds respectively. Both builds reported the same 83,950,512,220-byte high water at publication. The lexical pass and query timings are outside the occupancy measure. Each revision ran once. Profiling, filesystem cache state and other host conditions can differ. The shorter interval in retire302 cannot be attributed to lexical retirement.
+
+## Query results, coverage and shutdown
+
+**retire302 took 593.354 seconds longer to reach the lexical summary.** It retained more posting events and served the first lowercase `helmet` SELECT in 3.257 seconds compared with 105.512 seconds in wide300. The upstream total moved in the opposite direction.
+
+| Observation | wide300 | retire302 |
+| --- | ---: | ---: |
+| Creation to lexical summary, s | 816.824 | 1,410.178 |
+| Structural publication to lexical summary, s | 294.337 | 917.970 |
+| Extension 01 first request, ms | 105,511.500 | 3,257.349 |
+| Extension 01 repeats in order, ms | 105,256.653 / 125,071.751 | 145.900 / 132.528 / 131.204 |
+| Upstream queries passed | 105/105 | 105/105 |
+| Sum of upstream query medians, ms | 13,299.797 | 13,874.612 |
+| Geometric mean of upstream query medians, ms | 14.901 | 14.868 |
+| Anchor sampling threshold out of 65,536 | 3,264 | 3,188 |
+| Anchor events | 306,482,173 | 888,814,999 |
+| Missing blocks / incomplete buckets | 830 / 1,441,580 | 0 / 85 |
+| Search heap / budget refusals | 9,571,864 / 0 | 5,816 / 0 |
+| Adjacency used / high water at lexical memory log, MiB | 82,806 / 87,546 | 84,910 / 88,632 |
+| SIGTERM sent to process wait return, s | 8.295 | 7.023 |
+
+Both builds installed 6,929,339 pages including all 6,707,008 eligible pages. Page installation alone does not prove complete posting coverage. The 85 incomplete buckets in retire302 were saturated. The memory numbers describe the adjacency account, not process RSS.
+
+The upstream summary in `benchmark.log` uses three measured requests per query and excludes the extension. All seven completed Extension 01 records in `extension.tsv` show 8,740 rows and 998,582 bytes. The three wide300 hashes differ from each other and from the stable retire302 hash. Counts and sizes alone cannot establish equal result bags. The wide300 supervisor was interrupted during the extension. Only two repeats completed and no full extension comparison is available. Both `shutdown-events.json` receipts show exit code zero, no forced kill and no sampler errors. Server exit does not imply workload completion.
+
+## Independent thread samples from retire302
+
+The collapsed async-profiler stacks in `logs/helmet-frequencies/profile302/` provide a cross-check. Keep only stacks starting with `[lmdb-paged-csf-build-` and sum the final sample weights. The frame columns below count inclusive occurrences once per stack and can overlap. The samples cover short windows of the build.
+
+| File | Interval | Build thread samples | In runRangeTask | In getTask | Containing mdb_cursor_get |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| scan/cpu.txt | CPU 8 ms | 9,638 | 9,576 | 0 | 2,161 |
+| scan/wall.txt | Wall 20 ms | 8,885 | 8,850 | 0 | 4,659 |
+| outgoing/wall.txt | Wall 20 ms | 9,072 | 2,265 | 6,804 | 1,355 |
+
+In the outgoing window, every sample on threads 4–12 was in the pool’s `getTask` path (9 × 756). Threads 1–3 were in `runRangeTask` for 2,265 of 2,268 samples. This distinguishes workers waiting for assignments from active scan workers. The scan CPU window also had 3,024 leaf samples in `LmdbPagedCsfBaseBuilder$1.begin`, which spans group setup, validation and predicate lookup. Sampling cannot isolate an individual instruction there. Cursor frames identify a code path. They do not establish random I/O, page faults, storage latency or a count of physical reads.
+
+## Why the work stops spreading
+
+At both revisions, `LmdbPagedCsfBaseBuilder` requests up to four cuts per requested worker per plane in `planRanges` (lines 595–620). Three later decisions matter.
+
+1. `planWorkspace` (lines 754–808) reserves the costliest possible concurrent scans and protects minimum seal and output space. A tenth of remaining room is the soft scratch allowance. Interleaved SPOC can keep partitions open across the catalog. The model charges 208 KiB per active predicate plus catalog arrays in `ImmutablePagedQuadCsfIndex` (lines 71 and 594–596). A predicate-first POSC worker can retire previous predicates. Its estimate allows one active partition, 4 MiB of headroom and 256 bytes per additional predicate (builder lines 1211–1235). The first build reservation in retire302 was 7,842,668,356 bytes. Dividing it by three would overstate the incremental price of a general worker because it also covers shared and ordered-worker costs.
+2. `coalesceRanges` (lines 696–750) targets the general width for interleaved work and the full width for predicate-first work. Extra SPOC cuts can flush partially filled pages across many predicates.
+3. `RangeClaims.claim` (lines 910–929) lets general workers take ordered work after exhausting interleaved ranges. Ordered-only workers lack the scratch reservation to take SPOC. The tail therefore persists even though an executor thread is available.
+
+## Experiments in priority order
+
+1. Record actual general and ordered widths, per-class reservations, live open partitions, staging growth, partial-page counts and seal headroom. Keep the same 12 workers and compare 3+9 with 4+8, then 5+7 only if safely funded. Recompute the SPOC cuts for each width. Preserve all hard limits and fall back to the previous width on refusal. If the extra reservation cannot fit, first test bounded early flushing of cold partitions with charged growth and correct continuation handling.
+2. Separate that experiment from simply adjusting range boundaries at 3+9. Holding measured worker time fixed and perfectly balancing within each class gives an optimistic interval of `max(SPOC worker seconds / general workers, POSC worker seconds / ordered workers)` for these assignments. At 3+9 this is 456.2 and 427.3 seconds, leaving only 21.7 and 19.1 seconds of modeled upside from better cuts alone. At 4+8 it is 342.2 and 320.5 seconds. At 5+7 it is 273.7 and 257.7 seconds. These are arithmetic scenarios. Worker service time, bandwidth, page fill and merge cost can all change with width.
+3. Force split rows, mixed predicates, duplicate contexts, budget refusal and cancellation in focused tests. Compare ordered rows, exact multiplicities, fanout sums and continuation fences with a serial oracle. Verify pinned reads and complete refunds. Then alternate fresh paired runs and record scan occupancy, merge and projection time, structural publication, lexical completion, page counts, peak memory, physical reads and page-ins separately. Require a net publication benefit with unchanged answers and bounded memory before changing defaults.
+
+## Lexical worker retirement after publication
+
+In retire302, the first 15-second lexical wall sample captured only the publisher comparing two
+weighted literal domains. All 757 publisher samples included `sameWeightedLiterals`. An exact comparison
+of batches of logical keys and weights could amortize the cursor overhead while preserving continuation
+counts. The next 16-second window saw all twelve workers. Of 7,807 worker samples, 3,980 included
+`WorkerDictionaryReader.readLexical`. Later, only two workers remained. Of 1,208 worker samples then,
+674 included `LmdbCharacterSummary.adjust`. The windows cover different data and cannot isolate the
+effect of changing concurrency.
+
+The controller retired ten workers between 23:58:03.348 and 23:58:31.100 CET. Each event reported
+zero heap and budget refusals so far. The first decision projected 2,704,211,840 bytes of growth from
+the accumulated search charge per launched worker times eleven. It treated all of that growth as heap
+demand. The milestone 28 ms earlier shows 735,145,975 bytes of build counters. The raw fragment
+allowance for 6,929,339 pages in 19 ranges was 776,087,792 bytes.
+
+With a 16 GiB heap, the larger of the two estimated free-heap requirements was about 7.93 GiB.
+One test doubles publication plus growth for copy headroom. The other adds the configured reserve
+(at least 4 GiB) to publication plus growth, including pending allocations. The shared account
+had about 6.59 GiB available after publication at the nearby milestone, enough for the 2.52 GiB
+forecast. This points to the heap test. The exact check and instantaneous free heap were not logged.
+G1 logged a collection from 8,824 to 7,460 MiB at JVM uptime 595.558 s, near the first retirement.
+A collection can restore headroom, but a retired writer cannot return in this build.
+
+Test releasing idle lane scratch before retiring, separating heap growth from native growth and
+rechecking after a retiring writer has sealed and refunded its workspace. Compare with temporary
+pauses that retain only bounded state and allow recovery. Retain the independent allocation checks,
+including the last reader's publication space. Record the deciding check, free heap, pending
+publication and actual per-worker allocation deltas at each decision.
