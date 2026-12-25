@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
@@ -641,12 +642,14 @@ class LmdbLexicalReadinessTest {
 	}
 
 	@Test
-	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "3")
+	@ClearSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY)
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "4")
 	void deferredWorkersCanOutnumberStructuralProducers(@TempDir File directory) throws Exception {
+		int processors = Runtime.getRuntime().availableProcessors();
+		System.setProperty(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY,
+				Integer.toString(Math.min(3, processors)));
 		seed(directory);
-		int expected = Math.min(4,
-				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
+		int expected = Math.min(4, LmdbDirectAdjacencyOptions.buildWorkerLimit(processors));
 		started = new CountDownLatch(expected);
 		var store = gatedStore(directory);
 		var repository = new SailRepository(store);
