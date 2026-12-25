@@ -2916,6 +2916,87 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "auto", "irKernel", "irKernelInterpreted" })
+	@DefaultLocale("en")
+	@ResourceLock(Resources.LOCALE)
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void reusedCaseFiltersFollowEvaluationLocale(String strategy, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			var vf = generic.getValueFactory();
+			var p = vf.createIRI("urn:label");
+			var prefixes = List.of("ISTANBUL", "İstanbul", "istanbul", "ıstanbul", "ΟΣ", "ΟΣΑ", "Straße",
+					"i\u0307stanbul", "ΟΣ\u0301");
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 4097; i++) {
+					String prefix = i < prefixes.size() ? prefixes.get(i) : "other";
+					connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(prefix + " label " + i, "tr"));
+				}
+				connection.add(vf.createIRI("urn:s0"), vf.createIRI("urn:category"), vf.createIRI("urn:a"));
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String needle : List.of("ist", "i\u0307st", "ıst", "ος", "οσ", "IST", "İST", "STRASSE")) {
+				Locale.setDefault(Locale.ROOT);
+				String transform = Character.isUpperCase(needle.codePointAt(0)) ? "UCASE" : "LCASE";
+				String query = "SELECT ?s ?label ?c WHERE { ?s <urn:label> ?label FILTER(CONTAINS(" + transform
+						+ "(STR(?label)), '" + needle + "')) OPTIONAL { ?s <urn:category> ?c } }";
+				var reused = (SailTupleQuery) actual.prepareTupleQuery(query);
+				if (!strategy.equals("auto")) {
+					reused.setForcedLmdbExecutionStrategy(strategy);
+				}
+				for (Locale locale : List.of(Locale.ROOT, Locale.ENGLISH, Locale.forLanguageTag("tr"),
+						Locale.ENGLISH)) {
+					Locale.setDefault(locale);
+					var fresh = (SailTupleQuery) actual.prepareTupleQuery(query);
+					if (!strategy.equals("auto")) {
+						fresh.setForcedLmdbExecutionStrategy(strategy);
+					}
+					var reference = generic.prepareTupleQuery(query);
+					try (var rows = reference.evaluate()) {
+						var expected = QueryResults.asList(rows);
+						if (needle.equals("ist")) {
+							// Same count in English and Turkish, but a different first subject.
+							assertThat(expected).extracting(row -> row.getValue("s").stringValue())
+									.containsExactlyInAnyOrder(locale.getLanguage().equals("tr") ? "urn:s1" : "urn:s0",
+											"urn:s2");
+						}
+						for (var request : List.of(reused, fresh)) {
+							assertThat(request.isLmdbResultCacheRequested()).isFalse();
+							try (var result = request.evaluate()) {
+								assertThat(QueryResults.asList(result)).as("%s %s %s reused=%s", strategy, locale,
+										needle, request == reused).containsExactlyInAnyOrderElementsOf(expected);
+							}
+						}
+					}
+					if (needle.equals("ist") && !strategy.equals("auto")) {
+						String work = reused.explain(Explanation.Level.Telemetry).toString();
+						String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+						assertThat(work).contains("nativeExecutionPath=" + strategy + ",")
+								.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+						if (locale.getLanguage().equals("tr")) {
+							assertThat(work).doesNotContain("lexicalMembershipPagesActual=");
+						} else {
+							assertThat(work).contains("lexicalMembershipPagesActual=");
+						}
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
 	@DefaultLocale("en")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
