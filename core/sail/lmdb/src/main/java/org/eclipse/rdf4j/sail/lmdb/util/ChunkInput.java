@@ -17,11 +17,13 @@ import static org.eclipse.rdf4j.sail.lmdb.Chunks.compareTuples;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.Chunks;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Decodes tuples from the split key/value chunk representation written by {@link ChunkOutput}, which describes the
@@ -34,23 +36,31 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
  * </p>
  * <p>
  * Every element of a column has the same bit width, so any tuple can be read directly from its index. {@link #seek}
- * uses that to binary-search one column after the other, reading only the elements it compares. A run of
- * {@link #next()} calls reads its first {@link #DIRECT_ROWS} tuples directly, which is all a point lookup needs, and
- * then unpacks the remaining tuples column by column into a scratch array. That array stays valid until the next
- * {@link #reset}, so {@link #rewind()} replays it.
+ * uses that for a binary search that compares only the columns the target binds. A run of {@link #next()} calls reads
+ * its first tuples directly, {@link #DIRECT_ROWS} of them at the start of the chunk and {@link #DIRECT_ROWS_AFTER_SEEK}
+ * after a seek, and then unpacks the remaining tuples column by column into a scratch array. That array stays valid
+ * until the next {@link #reset}, so {@link #rewind()} replays it.
  * </p>
  * <p>
- * All reads use absolute positions, so decoding never moves the position of either buffer.
+ * Decoding never moves the position of either buffer, and ignores its byte order. It reads native memory by address,
+ * which is much faster than one bounds-checked buffer access per element. The extent of the value section is therefore
+ * checked once, when its header is decoded. Heap buffers are copied to native memory first. As with any view of LMDB
+ * memory, the caller must not use the decoder after the transaction that owns the buffers has ended.
  * </p>
  */
 public final class ChunkInput {
 	private static final ByteBuffer EMPTY_READ_ONLY_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
 	private static final int MAX_ELEMENTS = 4;
+	/** Distance between the tuples that {@link #readAll} writes, whatever their number of elements. */
+	private static final int TUPLE_STRIDE = 4;
 
-	/** Number of tuples read one by one after a reset, seek or rewind before the rest of the chunk is unpacked. */
+	/** Number of tuples read one by one after a reset or rewind before the rest of the chunk is unpacked. */
 	private static final int DIRECT_ROWS = 2;
+	/** The same after a seek, which mostly serves a lookup that needs only a few of the remaining tuples. */
+	private static final int DIRECT_ROWS_AFTER_SEEK = 8;
 	/** Widest element that fits into one 8-byte load at any bit offset. */
 	private static final int MAX_SINGLE_LOAD_BIT_WIDTH = 57;
+	private static final boolean NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
 	private ByteBuffer keyBuffer;
 	private ByteBuffer valueBuffer;
@@ -65,16 +75,24 @@ public final class ChunkInput {
 	private int valueCount; // number of tuples in the value section; the key tuple has this index
 	private int position; // index of the tuple after the current one
 	private boolean pending; // a seek positioned on the current tuple, which next() has yet to return
-	private int directRows; // number of tuples read directly since the last reset, seek or rewind
+	private int directRows; // number of tuples that may still be read directly before the rest is unpacked
 
 	// Layout of the value columns, indexed by element
-	private final int[] columnPositions = new int[MAX_ELEMENTS]; // absolute position of the first byte
+	private final long[] columnAddresses = new long[MAX_ELEMENTS]; // native address of the first byte
 	private final int[] bitWidths = new int[MAX_ELEMENTS];
 	private final int[] shifts = new int[MAX_ELEMENTS];
 	private final long[] masks = new long[MAX_ELEMENTS]; // the lowest bitWidth bits
 	private final long[] minimums = new long[MAX_ELEMENTS];
-	private int lastLoadPosition; // last position in the value section from which 8 bytes can be read
-	private boolean bigEndian;
+	private long lastLoadAddress; // last address in the value section from which 8 bytes can be read
+
+	// The columns a seek has to compare, in order, and per column the smallest packed offset that is not below the
+	// target
+	private final int[] searchColumns = new int[MAX_ELEMENTS];
+	private final long[] searchBounds = new long[MAX_ELEMENTS];
+
+	private ByteBuffer nativeKey; // native copies of the current sections if they are on the heap, allocated on first
+									// use
+	private ByteBuffer nativeValue;
 
 	private long[] unpacked; // unpacked[element * unpackedStride + index], allocated on first use
 	private int unpackedStride;
@@ -129,7 +147,7 @@ public final class ChunkInput {
 	public void rewind() {
 		position = 0;
 		pending = false;
-		directRows = 0;
+		directRows = DIRECT_ROWS;
 	}
 
 	/**
@@ -168,7 +186,7 @@ public final class ChunkInput {
 			return emit(index);
 		}
 		if (index < unpackedFrom) {
-			if (++directRows <= DIRECT_ROWS) {
+			if (--directRows >= 0) {
 				return emit(index);
 			}
 			unpack(index);
@@ -196,10 +214,12 @@ public final class ChunkInput {
 			return;
 		}
 		final long[] key = keyTuple;
-		int pos = kb.position();
+		nativeKey = toNative(kb, nativeKey);
+		long address = MemoryUtil.memAddress(kb.isDirect() ? kb : nativeKey);
 		for (int e = 0; e < n; e++) {
-			key[e] = Varint.readUnsigned(kb, pos);
-			pos += Varint.firstToLength(kb.get(pos));
+			final int first = MemoryUtil.memGetByte(address) & 0xFF;
+			key[e] = Varint.readUnsigned(address, first);
+			address += Varint.firstToLength(first);
 			tuple[e] = key[e];
 		}
 
@@ -207,17 +227,19 @@ public final class ChunkInput {
 		if (!vb.hasRemaining()) {
 			return;
 		}
-		bigEndian = vb.order() == ByteOrder.BIG_ENDIAN;
-		lastLoadPosition = vb.limit() - Long.BYTES;
-		pos = vb.position();
-		final int count = (int) Varint.readUnsigned(vb, pos);
-		pos += Varint.firstToLength(vb.get(pos));
-		valueCount = count;
+		nativeValue = toNative(vb, nativeValue);
+		address = MemoryUtil.memAddress(vb.isDirect() ? vb : nativeValue);
+		final long end = address + vb.remaining();
+		lastLoadAddress = end - Long.BYTES;
+		final int firstOfCount = MemoryUtil.memGetByte(address) & 0xFF;
+		final int count = (int) Varint.readUnsigned(address, firstOfCount);
+		address += Varint.firstToLength(firstOfCount);
 		for (int e = sp; e < n; e++) {
-			final int width = vb.get(pos++);
-			final int flags = vb.get(pos++);
-			final long keyDistance = Varint.readUnsigned(vb, pos);
-			pos += Varint.firstToLength(vb.get(pos));
+			final int width = MemoryUtil.memGetByte(address++);
+			final int flags = MemoryUtil.memGetByte(address++);
+			final int first = MemoryUtil.memGetByte(address) & 0xFF;
+			final long keyDistance = Varint.readUnsigned(address, first);
+			address += Varint.firstToLength(first);
 			bitWidths[e] = width;
 			masks[e] = width == 0 ? 0 : -1L >>> (Long.SIZE - width);
 			shifts[e] = flags & ChunkOutput.SHIFT_MASK;
@@ -225,32 +247,89 @@ public final class ChunkInput {
 					: key[e] + keyDistance;
 		}
 		for (int e = sp; e < n; e++) {
-			columnPositions[e] = pos;
-			pos += (bitWidths[e] * count + 7) >>> 3;
+			columnAddresses[e] = address;
+			address += ((long) bitWidths[e] * count + 7) >>> 3;
 		}
+		if (count < 0 || address > end || vb.remaining() < ChunkOutput.MIN_VALUE_LENGTH) {
+			initialised = false;
+			throw new IllegalStateException("Corrupt chunk: its value section has " + vb.remaining()
+					+ " bytes, but its columns end at byte " + (address - end + vb.remaining()));
+		}
+		valueCount = count;
 	}
 
-	/** Reads element {@code e} of value tuple {@code index}; packed bits are little-endian in any buffer. */
+	/** Returns {@code copy}, grown if necessary, which holds the content of {@code source} if that is a heap buffer. */
+	private static ByteBuffer toNative(ByteBuffer source, ByteBuffer copy) {
+		if (source.isDirect()) {
+			return copy;
+		}
+		final int length = source.remaining();
+		final ByteBuffer target = copy == null || copy.capacity() < length ? ByteBuffer.allocateDirect(length) : copy;
+		target.put(0, source, source.position(), length);
+		return target;
+	}
+
+	/** Loads 8 bytes as a little-endian number, the order in which columns are packed on every platform. */
+	private static long load(long address) {
+		final long bits = MemoryUtil.memGetLongUnaligned(address);
+		return NATIVE_LITTLE_ENDIAN ? bits : Long.reverseBytes(bits);
+	}
+
+	/** Reads element {@code e} of value tuple {@code index}. */
 	private long read(int e, int index) {
 		final int width = bitWidths[e];
 		if (width == 0) {
 			return minimums[e];
 		}
 		final int bit = index * width;
-		final int pos = columnPositions[e] + (bit >>> 3);
+		final long address = columnAddresses[e] + (bit >>> 3);
 		// Near the end of the section, load its last 8 bytes instead and shift out the bytes before the element.
-		final int loadPos = Math.min(pos, lastLoadPosition);
-		final int bitOffset = (bit & 7) + ((pos - loadPos) << 3);
-		long bits = valueBuffer.getLong(loadPos);
-		if (bigEndian) {
-			bits = Long.reverseBytes(bits);
-		}
-		bits >>>= bitOffset;
+		final long loadAddress = Math.min(address, lastLoadAddress);
+		final int bitOffset = (bit & 7) + ((int) (address - loadAddress) << 3);
+		long bits = load(loadAddress) >>> bitOffset;
 		if (bitOffset + width > Long.SIZE) {
 			// a wide element continues in a ninth byte; the bits it does not need are masked off
-			bits |= (long) valueBuffer.get(loadPos + Long.BYTES) << (Long.SIZE - bitOffset);
+			bits |= (long) MemoryUtil.memGetByte(loadAddress + Long.BYTES) << (Long.SIZE - bitOffset);
 		}
 		return minimums[e] + ((bits & masks[e]) << shifts[e]);
+	}
+
+	/**
+	 * Decodes the whole chunk, whatever was read from it before, into {@code target}. This is cheaper than iterating
+	 * when every tuple is kept, because each column is unpacked straight to its place. Afterwards the chunk is
+	 * consumed: {@link #next()} returns {@code null} until the next {@link #rewind()} or
+	 * {@link #reset(ByteBuffer, ByteBuffer, int, int)}. Public only for the chunk writers in the parent package.
+	 *
+	 * @param target receives the tuples in ascending order, one every {@value #TUPLE_STRIDE} longs; if tuples have
+	 *               fewer elements, the longs after them are left unchanged
+	 * @param offset index in {@code target} of the first element of the first tuple
+	 * @return the number of tuples
+	 * @throws IndexOutOfBoundsException if the tuples do not fit into {@code target}, which is then left unchanged
+	 */
+	@InternalUseOnly
+	public int readAll(long[] target, int offset) {
+		if (!initialised) {
+			init();
+		}
+		if (empty) {
+			return 0;
+		}
+		final int count = valueCount;
+		final int rows = count + 1;
+		Objects.checkFromIndexSize(offset, rows * TUPLE_STRIDE, target.length);
+		for (int e = 0; e < splitPoint; e++) {
+			final long shared = keyTuple[e];
+			for (int i = 0; i < rows; i++) {
+				target[offset + i * TUPLE_STRIDE + e] = shared;
+			}
+		}
+		for (int e = splitPoint; e < elements; e++) {
+			unpackColumn(e, 0, target, offset + e, TUPLE_STRIDE);
+			target[offset + count * TUPLE_STRIDE + e] = keyTuple[e];
+		}
+		position = rows;
+		pending = false;
+		return rows;
 	}
 
 	/** Fills in and returns the current tuple with the suffix of tuple {@code index}, read directly. */
@@ -276,38 +355,36 @@ public final class ChunkInput {
 			unpacked = new long[MAX_ELEMENTS * unpackedStride];
 		}
 		for (int e = splitPoint; e < elements; e++) {
-			unpackColumn(e, from);
+			unpackColumn(e, from, unpacked, e * unpackedStride, 1);
 		}
 		unpackedFrom = from;
 	}
 
-	private void unpackColumn(int e, int from) {
-		final long[] target = unpacked;
-		final int offset = e * unpackedStride;
+	/** Writes element {@code e} of every value tuple {@code i} from {@code from} on to {@code offset + i * stride}. */
+	private void unpackColumn(int e, int from, long[] target, int offset, int stride) {
 		final int count = valueCount;
 		final int width = bitWidths[e];
 		final long minimum = minimums[e];
 		int i = from;
-		if (width <= MAX_SINGLE_LOAD_BIT_WIDTH && !bigEndian) {
-			final ByteBuffer vb = valueBuffer;
-			final int start = columnPositions[e];
+		if (width <= MAX_SINGLE_LOAD_BIT_WIDTH) {
+			final long start = columnAddresses[e];
 			final long mask = masks[e];
 			final int shift = shifts[e];
-			// Every element that starts before lastLoadPosition can be loaded in place; read() handles the others.
-			final int end = width == 0 ? 0 : Math.min(count, ((lastLoadPosition - start) << 3) / width);
+			// Every element that starts before lastLoadAddress can be loaded in place; read() handles the others.
+			final int end = width == 0 ? 0 : Math.min(count, ((int) (lastLoadAddress - start) << 3) / width);
 			for (; i < end; i++) {
 				final int bit = i * width;
-				target[offset + i] = minimum
-						+ (((vb.getLong(start + (bit >>> 3)) >>> (bit & 7)) & mask) << shift);
+				target[offset + i * stride] = minimum
+						+ (((load(start + (bit >>> 3)) >>> (bit & 7)) & mask) << shift);
 			}
 		}
 		if (width == 0) {
 			for (; i < count; i++) {
-				target[offset + i] = minimum;
+				target[offset + i * stride] = minimum;
 			}
 		}
 		for (; i < count; i++) {
-			target[offset + i] = read(e, i);
+			target[offset + i * stride] = read(e, i);
 		}
 	}
 
@@ -370,8 +447,8 @@ public final class ChunkInput {
 	/**
 	 * Advances until the current tuple is greater than or equal to the target tuple.
 	 * <p>
-	 * The key tuple is the chunk's greatest tuple, so a target above it lies beyond the chunk. Otherwise the remaining
-	 * value tuples are binary-searched. Without a consumer, skipped tuples are never materialised.
+	 * The remaining value tuples are binary-searched. If all of them are smaller, the key tuple, the chunk's greatest,
+	 * decides whether the target lies beyond the chunk. Without a consumer, skipped tuples are never materialised.
 	 * </p>
 	 *
 	 * @param targetTuple tuple to search for
@@ -392,11 +469,9 @@ public final class ChunkInput {
 			return -1;
 		}
 
-		final int low;
-		if (compareKeyTo(targetTuple) < 0) {
-			low = valueCount + 1;
-		} else {
-			low = lowerBound(from, targetTuple);
+		int low = lowerBound(from, targetTuple);
+		if (low == valueCount && compareKeyTo(targetTuple) < 0) {
+			low++;
 		}
 
 		if (output != null) {
@@ -411,8 +486,14 @@ public final class ChunkInput {
 		emit(low);
 		position = low + 1;
 		pending = true;
-		directRows = 0;
-		return compareTuples(tuple, targetTuple, elements);
+		directRows = DIRECT_ROWS_AFTER_SEEK;
+		// The tuple is not smaller than the target, so it is greater unless they are equal. Which element differs first
+		// is unpredictable, so look at all of them instead of branching on each.
+		long difference = 0;
+		for (int e = 0, n = elements; e < n; e++) {
+			difference |= tuple[e] ^ targetTuple[e];
+		}
+		return difference == 0 ? 0 : 1;
 	}
 
 	/**
@@ -467,65 +548,153 @@ public final class ChunkInput {
 				return keyTuple[e] < target[e] ? valueCount : from;
 			}
 		}
-		// Invariant: the tuples from low to high - 1 equal the target in the columns searched so far, so the next
-		// column
-		// ascends among them. Tuples before low are smaller than the target, tuples from high on are greater.
-		int low = from;
-		int high = valueCount;
-		for (int e = splitPoint; e < columns && low < high; e++) {
-			low = lowerBound(e, target[e], low, high);
-			if (e + 1 < columns && target[e] != Long.MAX_VALUE) {
-				high = lowerBound(e, target[e] + 1, low, high);
+		// Collect the columns to compare, each with the smallest packed offset that is not below the target's element.
+		int count = 0;
+		for (int e = splitPoint; e < columns; e++) {
+			final long distance = target[e] - minimums[e];
+			if (distance < 0) {
+				break; // every element is greater, so tuples that equal the target in the columns before are not
+						// smaller
 			}
+			final int width = bitWidths[e];
+			if (width == 0) {
+				if (distance == 0) {
+					continue;
+				}
+				// every element is smaller, so tuples that equal the target in the columns before are smaller too
+				if (count == 0) {
+					return valueCount;
+				}
+				searchBounds[count - 1]++;
+				break;
+			}
+			if (width > MAX_SINGLE_LOAD_BIT_WIDTH) {
+				return lowerBoundOfWideColumns(from, target, columns);
+			}
+			// The distance rounded up to a multiple of 1 << shift. The sum may exceed 63 bits, which the unsigned shift
+			// takes into account.
+			final int shift = shifts[e];
+			final long bound = (distance + ((1L << shift) - 1)) >>> shift;
+			searchColumns[count] = e;
+			searchBounds[count++] = bound;
+			if (bound << shift != distance) {
+				break; // no element equals the target's, so the columns after this one do not matter
+			}
+		}
+		return switch (count) {
+		case 0 -> from;
+		case 1 -> searchOneColumn(from);
+		case 2 -> searchTwoColumns(from);
+		default -> searchColumns(from, count);
+		};
+	}
+
+	/*
+	 * The searches below halve the range without branching on the comparison, whose outcome is unpredictable: the
+	 * number of rounds then depends only on the size of the range. For the same reason they compare all columns in
+	 * every round rather than searching one column after the other. Offsets have at most MAX_SINGLE_LOAD_BIT_WIDTH bits
+	 * and bounds are not negative, so their difference cannot overflow and its sign tells whether the offset is below
+	 * the bound.
+	 */
+
+	/** {@link #searchColumns(int, int)} for one column. */
+	private int searchOneColumn(int from) {
+		final int e = searchColumns[0];
+		final long bound = searchBounds[0];
+		final long start = columnAddresses[e];
+		final int width = bitWidths[e];
+		final long mask = masks[e];
+		final long lastLoad = lastLoadAddress;
+		int low = from;
+		int remaining = valueCount - from;
+		while (remaining > 0) {
+			final int half = (remaining + 1) >>> 1;
+			low += half & (int) ((offset(start, width, mask, lastLoad, low + half - 1) - bound) >> 63);
+			remaining -= half;
+		}
+		return low;
+	}
+
+	/** {@link #searchColumns(int, int)} for two columns. */
+	private int searchTwoColumns(int from) {
+		final int e0 = searchColumns[0];
+		final int e1 = searchColumns[1];
+		final long bound0 = searchBounds[0];
+		final long bound1 = searchBounds[1];
+		final long start0 = columnAddresses[e0];
+		final long start1 = columnAddresses[e1];
+		final int width0 = bitWidths[e0];
+		final int width1 = bitWidths[e1];
+		final long mask0 = masks[e0];
+		final long mask1 = masks[e1];
+		final long lastLoad = lastLoadAddress;
+		int low = from;
+		int remaining = valueCount - from;
+		while (remaining > 0) {
+			final int half = (remaining + 1) >>> 1;
+			final int index = low + half - 1;
+			final long difference0 = offset(start0, width0, mask0, lastLoad, index) - bound0;
+			final long difference1 = offset(start1, width1, mask1, lastLoad, index) - bound1;
+			low += half & (int) isBelow(difference0, difference1 >> 63);
+			remaining -= half;
 		}
 		return low;
 	}
 
 	/**
-	 * Returns the first index from {@code low} to {@code high - 1} at which column {@code e} is not smaller than
-	 * {@code value}, or {@code high} if there is none. The column must ascend in that range.
+	 * Returns the index of the first value tuple from {@code from} on that is not below {@link #searchBounds} in the
+	 * first {@code count} {@link #searchColumns}, or {@link #valueCount} if there is none.
 	 */
-	private int lowerBound(int e, long value, int low, int high) {
-		final long distance = value - minimums[e];
-		if (distance <= 0) {
-			return low;
-		}
-		// Compare packed offsets: the smallest one that is not below value is its distance, rounded up to a multiple of
-		// 1 << shift. The sum may exceed 63 bits, which the unsigned shift takes into account.
-		final int shift = shifts[e];
-		final long bound = (distance + ((1L << shift) - 1)) >>> shift;
-		final long mask = masks[e];
-		if (bound > mask) {
-			return high; // no offset of this width reaches it; always the case for a constant column
-		}
-		final int width = bitWidths[e];
-		if (width > MAX_SINGLE_LOAD_BIT_WIDTH || bigEndian) {
-			while (low < high) {
-				final int middle = (low + high) >>> 1;
-				if (read(e, middle) < value) {
-					low = middle + 1;
-				} else {
-					high = middle;
-				}
-			}
-			return low;
-		}
-		final ByteBuffer vb = valueBuffer;
-		final int start = columnPositions[e];
-		final int lastLoad = lastLoadPosition;
-		// Halve the range without branching on the comparison, whose outcome is unpredictable: the number of rounds
-		// then
-		// depends only on the size of the range.
-		int remaining = high - low;
+	private int searchColumns(int from, int count) {
+		final long lastLoad = lastLoadAddress;
+		int low = from;
+		int remaining = valueCount - from;
 		while (remaining > 0) {
 			final int half = (remaining + 1) >>> 1;
-			final int bit = (low + half - 1) * width;
-			final int pos = start + (bit >>> 3);
-			final int loadPos = Math.min(pos, lastLoad); // see read()
-			final long offset = (vb.getLong(loadPos) >>> ((bit & 7) + ((pos - loadPos) << 3))) & mask;
-			// all ones if offset < bound; neither exceeds 63 bits, so the difference cannot overflow
-			low += half & (int) ((offset - bound) >> 63);
+			final int index = low + half - 1;
+			long below = 0;
+			for (int i = count - 1; i >= 0; i--) {
+				final int e = searchColumns[i];
+				below = isBelow(offset(columnAddresses[e], bitWidths[e], masks[e], lastLoad, index) - searchBounds[i],
+						below);
+			}
+			low += half & (int) below;
 			remaining -= half;
+		}
+		return low;
+	}
+
+	/**
+	 * All ones if {@code difference} is negative, or if it is zero and {@code belowInLaterColumns} is all ones;
+	 * otherwise zero.
+	 */
+	private static long isBelow(long difference, long belowInLaterColumns) {
+		return (difference >> 63) | (belowInLaterColumns & ~((difference | -difference) >> 63));
+	}
+
+	/** Reads one packed offset of at most {@link #MAX_SINGLE_LOAD_BIT_WIDTH} bits; see {@link #read}. */
+	private static long offset(long start, int width, long mask, long lastLoad, int index) {
+		final int bit = index * width;
+		final long address = start + (bit >>> 3);
+		final long loadAddress = Math.min(address, lastLoad);
+		return (load(loadAddress) >>> ((bit & 7) + ((int) (address - loadAddress) << 3))) & mask;
+	}
+
+	/** {@link #lowerBound} for chunks with a column whose offsets may not fit into one load. */
+	private int lowerBoundOfWideColumns(int from, long[] target, int columns) {
+		int low = from;
+		int high = valueCount;
+		while (low < high) {
+			final int middle = (low + high) >>> 1;
+			int comparison = 0;
+			for (int e = splitPoint; e < columns && comparison == 0; e++) {
+				comparison = Long.compare(read(e, middle), target[e]);
+			}
+			if (comparison < 0) {
+				low = middle + 1;
+			} else {
+				high = middle;
+			}
 		}
 		return low;
 	}
