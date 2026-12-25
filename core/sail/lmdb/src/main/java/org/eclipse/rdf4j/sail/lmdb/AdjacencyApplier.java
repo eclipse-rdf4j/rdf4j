@@ -813,31 +813,46 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			} catch (Throwable failure) {
 				outcome = Outcome.failure(failure);
 			}
-			onPrepared(first, through, state, outcome);
+			onPrepared(first, through, state, outcome, null);
 			return true;
 		}
 		// Inline work is serialized with publication. A queued worker, however, can be overtaken by a rebuild.
 		List<Record> inputs = records == null ? List.of(record) : records;
 		for (int i = 0; i < inputs.size(); i++) {
 			if (!inputs.get(i).tryPinRows()) {
-				for (int j = 0; j < i; j++) {
-					inputs.get(j).unpinRows();
-				}
-				onPrepared(first, through, state, Outcome.failure(new AdjacencyGapException(inputs.get(i).revision())));
+				onPrepared(first, through, state, Outcome.failure(new AdjacencyGapException(inputs.get(i).revision())),
+						unpinRows(inputs, i));
 				return true;
 			}
 		}
 		try {
 			workers.submit(() -> records == null ? ops.prepare(record, base, overlays)
 					: ops.prepare(records, base, overlays), outcome -> {
-						inputs.forEach(Record::unpinRows);
-						enqueueOutcome(() -> onPrepared(first, through, state, outcome));
+						Throwable cleanup = unpinRows(inputs, inputs.size());
+						enqueueOutcome(() -> onPrepared(first, through, state, outcome, cleanup));
 					});
 		} catch (RuntimeException | Error failure) {
-			inputs.forEach(Record::unpinRows);
-			onPrepared(first, through, state, Outcome.failure(failure));
+			onPrepared(first, through, state, Outcome.failure(failure), unpinRows(inputs, inputs.size()));
 		}
 		return true;
+	}
+
+	// Completion can run inside submit. Letting a release failure escape would look like a submission
+	// failure and unpin the same rows twice. Hand cleanup failures back with the original outcome.
+	private static Throwable unpinRows(List<Record> inputs, int pinned) {
+		Throwable first = null;
+		for (int i = 0; i < pinned; i++) {
+			try {
+				inputs.get(i).unpinRows();
+			} catch (RuntimeException | Error failure) {
+				if (first == null) {
+					first = failure;
+				} else if (failure != first) {
+					first.addSuppressed(failure);
+				}
+			}
+		}
+		return first;
 	}
 
 	/**
@@ -845,8 +860,12 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	 * success the state advances to {@code revision}; on failure every revision of the run becomes a gap from
 	 * {@code first}, so no reader inside the run is served from a generation that was never built.
 	 */
-	private void onPrepared(long first, long revision, AdjacencyState<B, O> predecessor, Outcome<G> outcome) {
+	private void onPrepared(long first, long revision, AdjacencyState<B, O> predecessor, Outcome<G> outcome,
+			Throwable cleanup) {
 		prepareInFlight = -1;
+		if (cleanup != null) {
+			rememberReleaseFailure(cleanup);
+		}
 		releasePremise(predecessor);
 		G generation = outcome.succeeded() ? outcome.result() : null;
 		AdjacencyState<B, O> current = published.get();
