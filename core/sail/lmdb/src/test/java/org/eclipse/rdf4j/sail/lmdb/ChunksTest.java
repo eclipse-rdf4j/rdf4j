@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
@@ -34,6 +35,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_begin;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -103,6 +105,33 @@ class ChunksTest {
 		}
 		if (environment != 0) {
 			mdb_env_close(environment);
+		}
+	}
+
+	@Test
+	void tupleCountByAddressMatchesBuffer() throws Exception {
+		ByteBuffer value = MemoryUtil.memAlloc(16);
+		try {
+			for (int suffixTuples = 1; suffixTuples < Chunks.MAX_CHUNK_SIZE; suffixTuples++) {
+				value.clear();
+				Varint.writeUnsigned(value, suffixTuples);
+				value.position(8).flip();
+				assertEquals(suffixTuples + 1, Chunks.tupleCount(value, 4, SPLIT));
+				assertEquals(suffixTuples + 1, Chunks.tupleCount(MemoryUtil.memAddress(value), value.remaining()));
+			}
+			assertEquals(1, Chunks.tupleCount(MemoryUtil.memAddress(value), 0), "only the key tuple");
+			for (long invalid : new long[] { 0, Chunks.MAX_CHUNK_SIZE, 1L << 40 }) {
+				value.clear();
+				Varint.writeUnsigned(value, invalid);
+				assertThrows(IOException.class, () -> Chunks.tupleCount(MemoryUtil.memAddress(value, 0), 9),
+						"count " + invalid);
+			}
+			// the first byte announces a longer number than the section holds
+			IOException truncated = assertThrows(IOException.class,
+					() -> Chunks.tupleCount(MemoryUtil.memAddress(value, 0), 1));
+			assertEquals("Truncated statement chunk header", truncated.getMessage());
+		} finally {
+			MemoryUtil.memFree(value);
 		}
 	}
 

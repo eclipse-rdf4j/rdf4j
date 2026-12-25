@@ -34,6 +34,7 @@ import java.util.function.Consumer;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkOutput;
 import org.eclipse.rdf4j.sail.lmdb.util.MpmcRingBuffer;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.lmdb.MDBVal;
 
 /**
@@ -60,14 +61,29 @@ public class Chunks {
 		}
 		try {
 			// the value section starts with its value tuple count
-			long suffixTuples = Varint.readUnsigned(value.duplicate());
-			if (suffixTuples <= 0L || suffixTuples >= MAX_CHUNK_SIZE) {
-				throw new IOException("Invalid statement chunk tuple count");
-			}
-			return (int) suffixTuples + 1;
+			return tupleCount(Varint.readUnsigned(value.duplicate()));
 		} catch (BufferUnderflowException e) {
 			throw new IOException("Truncated statement chunk header", e);
 		}
+	}
+
+	/** Like {@link #tupleCount(ByteBuffer, int, int)}, for a value section in native memory. */
+	static int tupleCount(long valueAddress, int valueLength) throws IOException {
+		if (valueLength == 0) {
+			return 1;
+		}
+		int first = MemoryUtil.memGetByte(valueAddress) & 0xFF;
+		if (Varint.firstToLength(first) > valueLength) {
+			throw new IOException("Truncated statement chunk header");
+		}
+		return tupleCount(Varint.readUnsigned(valueAddress, first));
+	}
+
+	private static int tupleCount(long suffixTuples) throws IOException {
+		if (suffixTuples <= 0L || suffixTuples >= MAX_CHUNK_SIZE) {
+			throw new IOException("Invalid statement chunk tuple count");
+		}
+		return (int) suffixTuples + 1;
 	}
 
 	/**
