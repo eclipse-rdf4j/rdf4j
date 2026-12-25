@@ -244,33 +244,50 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	/** Enqueues a close and blocks until the state is closed, then shuts the scheduler and workers down. */
 	@Override
 	public void close() {
-		requestClose();
-		waitLock.lock();
+		// An interrupt does not transfer ownership of the inbox. Wait for publication, the loop and its
+		// workers within their original deadlines, then restore the caller's interrupt after cleanup.
+		boolean interrupted = false;
 		try {
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-			while (published.get().status() != Status.CLOSED) {
-				long remaining = deadline - System.nanoTime();
-				if (remaining <= 0) {
-					logger.warn("Adjacency applier did not close within 30 seconds: {}", published.get());
-					break;
+			requestClose();
+			waitLock.lock();
+			try {
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+				while (published.get().status() != Status.CLOSED) {
+					long remaining = deadline - System.nanoTime();
+					if (remaining <= 0) {
+						logger.warn("Adjacency applier did not close within 30 seconds: {}", published.get());
+						break;
+					}
+					try {
+						changed.awaitNanos(remaining);
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
 				}
+			} finally {
+				waitLock.unlock();
+			}
+			scheduler.shutdown();
+			workers.shutdown();
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			long remaining;
+			while ((remaining = deadline - System.nanoTime()) > 0) {
 				try {
-					changed.awaitNanos(remaining);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
+					workers.awaitIdle(remaining, TimeUnit.NANOSECONDS);
 					break;
+				} catch (InterruptedException e) {
+					interrupted = true;
 				}
 			}
+			drainAfterClose();
 		} finally {
-			waitLock.unlock();
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
 		}
-		scheduler.shutdown();
-		workers.shutdown();
-		try {
-			workers.awaitIdle(30, TimeUnit.SECONDS);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-		}
+	}
+
+	private void drainAfterClose() {
 		// The loop thread is gone; outcomes of interrupted workers still sit in the inbox. Their units only release
 		// what the work retained, so running them here is what frees the last base and generation holds.
 		Runnable unit;
