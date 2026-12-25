@@ -455,6 +455,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 			boolean unitRoot = driver.hasUnitDegrees();
 			boolean unitA = inputA.hasUnitDegrees();
 			boolean unitB = inputB.hasUnitDegrees();
+			boolean allUnit = unitRoot && unitA && unitB;
+			long duplicates = 0;
 			long total = 0;
 			BigInteger high = BigInteger.ZERO;
 			boolean left = a.advance();
@@ -476,6 +478,13 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long z = root.membership();
 				long mask = z & (union ? x | y : x & y);
 				matched += Long.bitCount(mask);
+				if (allUnit) {
+					// UNION contributes a second solution for each root present in both branches.
+					if (union) {
+						duplicates += Long.bitCount(mask & x & y);
+					}
+					continue;
+				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
 					mask ^= bit;
@@ -496,6 +505,9 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			if (inputs[0].countEntries != null) {
 				inputs[0].countEntries.rootWordRows += matched;
+			}
+			if (allUnit) {
+				return BigInteger.valueOf(matched).add(BigInteger.valueOf(duplicates));
 			}
 			return high.add(BigInteger.valueOf(total));
 		}

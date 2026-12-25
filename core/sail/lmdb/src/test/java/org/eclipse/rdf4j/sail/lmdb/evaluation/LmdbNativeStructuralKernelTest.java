@@ -184,6 +184,33 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void unitWordStarPreservesUnionMultiplicityAndMatchedRoots() {
+		for (boolean union : new boolean[] { false, true }) {
+			var expr = new Binary(Op.JOIN, new Binary(union ? Op.UNION : Op.JOIN, A, B), C);
+			for (int driver = union ? 2 : 0; driver < 3; driver++) {
+				var program = new LmdbNativeStructuralKernel(expr, 3, driver, false);
+				var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+				assertThat(compiled).isNotSameAs(program);
+				for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+					try (var a = starWord(0b0110, true, 8, 8);
+							var b = starWord(0b1100, true, 8, 8);
+							var c = starWord(0b1110, true, 8, 8)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						var inputs = new StructuralCountCursor[] { a, b, c };
+						assertThat(kernel.count(inputs, program::wide)).isEqualTo(BigInteger.valueOf(union ? 4 : 1));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(union ? 3 : 1);
+						assertThat(a.countEntries.generated).isEqualTo(kernel == program ? 0 : 1);
+					} finally {
+						kernel.close();
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	void declinedStarDoesNotReadPlaneTotals() {
 		var adjacency = mock(NativeAdjacency.class);
 		var pages = mock(AdjacencyPageCursor.class);
