@@ -9668,8 +9668,18 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	@Override
-	public void close() throws SailException {
+	// Preserve the shutdown boundary and any earlier failure across a refused adjacency close.
+	// In particular, a retry must not re-run spool preparation or admit a second publication.
+	private record PendingAdjacencyClose(Throwable failure) {
+	}
+
+	private volatile PendingAdjacencyClose pendingAdjacencyClose;
+
+	boolean adjacencyClosePending() {
+		return pendingAdjacencyClose != null;
+	}
+
+	private Throwable prepareToClose() {
 		if (Thread.currentThread() == tripleStoreOwnerThread
 				|| Thread.currentThread() == mapGrowthCoordinator.growthThread
 				|| sinkStoreAccessLock.isHeldByCurrentThread() || publicationContext.get() != null) {
@@ -9701,8 +9711,18 @@ class LmdbSailStore implements SailStore {
 		if (postCommitBackupPublisher != null) {
 			failure = attemptClose(failure, postCommitBackupPublisher::close);
 		}
+		return failure;
+	}
+
+	@Override
+	public void close() throws SailException {
+		PendingAdjacencyClose retry = pendingAdjacencyClose;
+		Throwable failure = retry == null ? prepareToClose() : retry.failure();
 		if (directAdjacency != null) {
-			failure = attemptClose(failure, directAdjacency::close);
+			// Never put this in attemptClose. A late worker can still be using either environment.
+			pendingAdjacencyClose = new PendingAdjacencyClose(failure);
+			directAdjacency.close();
+			pendingAdjacencyClose = null;
 		}
 		failure = attemptClose(failure, this::shutdownAndAwaitIndexPreparationExecutor);
 		failure = attemptClose(failure, this::cancelAndDrainScheduledBackgroundSampling);

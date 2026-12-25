@@ -181,6 +181,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private volatile boolean committersWaitWhilePaused;
 	private volatile CompletableFuture<Void> startupScheduling;
 	private volatile boolean closed;
+	private boolean stopped;
 
 	LmdbDirectAdjacencyStore(TripleStore tripleStore, ValueStore valueStore, AtomicBoolean storeTxnStarted,
 			LmdbDirectAdjacencyOptions options) {
@@ -2251,7 +2252,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	@Override
 	public void close() {
-		if (closed) {
+		if (stopped) {
 			return;
 		}
 		closed = true;
@@ -2260,6 +2261,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		applier.close();
 		captureExecutor.shutdown();
 		accelerationExecutor.shutdownNow();
+		stopped = true;
 	}
 
 	// ------------------------------------------------------------------

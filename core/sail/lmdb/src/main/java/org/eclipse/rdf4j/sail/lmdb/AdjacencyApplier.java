@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -78,6 +79,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private final AtomicReference<AdjacencyState<B, O>> published;
 	private final ConcurrentLinkedQueue<Runnable> inbox = new ConcurrentLinkedQueue<>();
+	private final AtomicBoolean draining = new AtomicBoolean();
+	private volatile boolean retireLateOutcomes;
 	private final Set<AdjacencyState<B, O>> liveStates = ConcurrentHashMap.newKeySet();
 	private final Set<AdjacencyRetentionHold> holds = ConcurrentHashMap.newKeySet();
 	/** After a short spin, wait for publication. A scheduler yield can outlast the entire fold. */
@@ -248,15 +251,16 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		// workers within their original deadlines, then restore the caller's interrupt after cleanup.
 		boolean interrupted = false;
 		try {
-			requestClose();
+			if (published.get().status() != Status.CLOSED) {
+				requestClose();
+			}
 			waitLock.lock();
 			try {
 				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 				while (published.get().status() != Status.CLOSED) {
 					long remaining = deadline - System.nanoTime();
 					if (remaining <= 0) {
-						logger.warn("Adjacency applier did not close within 30 seconds: {}", published.get());
-						break;
+						throw new IllegalStateException("Adjacency close still awaiting CLOSED: " + published.get());
 					}
 					try {
 						changed.awaitNanos(remaining);
@@ -269,17 +273,24 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			}
 			scheduler.shutdown();
 			workers.shutdown();
+			boolean idle = false;
 			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
 			long remaining;
 			while ((remaining = deadline - System.nanoTime()) > 0) {
 				try {
-					workers.awaitIdle(remaining, TimeUnit.NANOSECONDS);
+					idle = workers.awaitIdle(remaining, TimeUnit.NANOSECONDS);
 					break;
 				} catch (InterruptedException e) {
 					interrupted = true;
 				}
 			}
+			// From here on, only worker callbacks can return retained resources. Publish the handoff
+			// before polling so a callback racing the timeout either sees it or is already in the inbox.
+			retireLateOutcomes = true;
 			drainAfterClose();
+			if (!idle) {
+				throw new IllegalStateException("Adjacency workers still own the store after shutdown");
+			}
 		} finally {
 			if (interrupted) {
 				Thread.currentThread().interrupt();
@@ -287,7 +298,27 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 	}
 
+	private void enqueueOutcome(Runnable unit) {
+		enqueue(unit);
+		if (retireLateOutcomes) {
+			drainAfterClose();
+		}
+	}
+
 	private void drainAfterClose() {
+		do {
+			if (!draining.compareAndSet(false, true)) {
+				return;
+			}
+			try {
+				drainOutcomes();
+			} finally {
+				draining.set(false);
+			}
+		} while (!inbox.isEmpty());
+	}
+
+	private void drainOutcomes() {
 		// The loop thread is gone; outcomes of interrupted workers still sit in the inbox. Their units only release
 		// what the work retained, so running them here is what frees the last base and generation holds.
 		Runnable unit;
@@ -752,7 +783,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			workers.submit(() -> records == null ? ops.prepare(record, base, overlays)
 					: ops.prepare(records, base, overlays), outcome -> {
 						inputs.forEach(Record::unpinRows);
-						enqueue(() -> onPrepared(first, through, state, outcome));
+						enqueueOutcome(() -> onPrepared(first, through, state, outcome));
 					});
 		} catch (RuntimeException | Error failure) {
 			inputs.forEach(Record::unpinRows);
@@ -915,7 +946,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					null, this::onStateReleased), dropAll(current));
 		}
 		try {
-			workers.submit(() -> ops.build(hold), outcome -> enqueue(() -> onBuilt(hold, outcome)));
+			workers.submit(() -> ops.build(hold), outcome -> enqueueOutcome(() -> onBuilt(hold, outcome)));
 		} catch (RuntimeException | Error failure) {
 			onBuilt(hold, Outcome.failure(failure));
 		}
@@ -1084,11 +1115,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		O overlays = state.overlays();
 		if (plan.type() == AdjacencyCompactionPlan.Type.RANGE) {
 			workers.submit(() -> ops.merge(base, overlays, plan.from(), plan.toInclusive()),
-					outcome -> enqueue(() -> onMerged(plan, state, outcome)));
+					outcome -> enqueueOutcome(() -> onMerged(plan, state, outcome)));
 		} else {
 			foldRequested = false;
 			workers.submit(() -> ops.fold(base, overlays, plan.prefixCount()),
-					outcome -> enqueue(() -> onFolded(plan, state, retryPrefix, outcome)));
+					outcome -> enqueueOutcome(() -> onFolded(plan, state, retryPrefix, outcome)));
 		}
 	}
 
