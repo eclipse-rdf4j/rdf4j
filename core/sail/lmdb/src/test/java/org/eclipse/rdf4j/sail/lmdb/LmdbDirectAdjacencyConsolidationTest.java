@@ -1757,13 +1757,21 @@ class LmdbDirectAdjacencyConsolidationTest {
 		long buildsBefore = store.snapshotMetrics().buildsStarted;
 		try (LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(held.isExact()).isTrue();
-			// a burst of requests while one rebuild runs collapses into at most one more rebuild
-			for (int i = 0; i < 21; i++) {
+			// A reader keeps its base alive but does not delay publication of the replacement.
+			// Hold the first build in flight until all twenty follow-up requests are queued.
+			store.pauseApplierForTest(true);
+			try {
 				store.scheduleQuiescentRebuild();
+				ApplierStepping.stepUntil(store, store::buildInFlightForTest, "the first rebuild was submitted");
+				for (int i = 0; i < 20; i++) {
+					store.scheduleQuiescentRebuild();
+				}
+			} finally {
+				store.pauseApplierForTest(false);
 			}
 		}
 
-		store.awaitCompactionForTest();
-		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isLessThanOrEqualTo(2);
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(2);
 	}
 }
