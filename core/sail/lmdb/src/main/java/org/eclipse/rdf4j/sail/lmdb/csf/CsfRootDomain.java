@@ -720,9 +720,11 @@ final class CsfRootDomain {
 
 	// The low bits of the base also distinguish IRI, blank node and paired resource coordinates.
 	long contiguousStart(CsfRootDomain reference) {
-		return selectRanges == CONTIGUOUS && reference.selectRanges == CONTIGUOUS && base == reference.base
-				? ranks[0]
-				: -1L;
+		if (selectRanges != CONTIGUOUS) {
+			// Only an identical immutable membership makes ranks a common coordinate across holes.
+			return this == reference ? 0L : -1L;
+		}
+		return reference.selectRanges == CONTIGUOUS && base == reference.base ? ranks[0] : -1L;
 	}
 
 	long firstWordIndex() {

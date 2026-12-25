@@ -53,19 +53,30 @@ class LmdbNativeStructuralKernelTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void contiguousRootCountsAvoidWordTraversal() {
+		checkRootSpans(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sharedNoncontiguousRootsUseTheSameRankCoordinates() {
+		checkRootSpans(true);
+	}
+
+	private static void checkRootSpans(boolean shared) {
 		try (var index = spanIndex()) {
 			for (int driver = 0; driver < 3; driver++) {
-				checkContiguous(index, Op.JOIN, driver);
-				checkContiguous(index, Op.UNION, driver);
+				checkSpan(index, shared, Op.JOIN, driver);
+				checkSpan(index, shared, Op.UNION, driver);
 			}
 			for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS, Op.OPTIONAL }) {
-				checkContiguous(index, op, 0);
-				checkContiguous(index, op, 1);
+				checkSpan(index, shared, op, 0);
+				checkSpan(index, shared, op, 1);
 			}
 		}
 	}
 
-	private static void checkContiguous(ImmutablePagedQuadCsfIndex index, Op op, int driver) {
+	private static void checkSpan(ImmutablePagedQuadCsfIndex index, boolean shared, Op op, int driver) {
 		boolean star = op == Op.JOIN || op == Op.UNION;
 		var expr = star
 				? new Binary(Op.JOIN, new Binary(op, new Input((driver + 1) % 3), new Input((driver + 2) % 3)),
@@ -74,6 +85,11 @@ class LmdbNativeStructuralKernelTest {
 		var plan = new LmdbNativeStructuralKernel(expr, star ? 3 : 2, driver, false);
 		int first = op == Op.OPTIONAL ? 3 : star ? 0 : driver;
 		int second = star || op == Op.OPTIONAL ? 1 : 3;
+		if (shared) {
+			// The next four predicates share a domain with holes. The fourth has nonunit weights.
+			first += 7;
+			second += 7;
+		}
 		var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
 		assertThat(compiled).isNotSameAs(plan);
 		for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
@@ -85,7 +101,7 @@ class LmdbNativeStructuralKernelTest {
 					var visits = new AtomicInteger();
 					try (var a = spanInput(index, first, from, to, visits);
 							var b = spanInput(index, second, from, to, visits);
-							var c = star ? spanInput(index, 2, from, to, visits) : null) {
+							var c = star ? spanInput(index, shared ? 9 : 2, from, to, visits) : null) {
 						var inputs = new StructuralCountCursor[star ? 3 : 2];
 						if (star) {
 							inputs[driver] = c;
@@ -103,6 +119,11 @@ class LmdbNativeStructuralKernelTest {
 							int x = i >= 1 && i < 8449 ? 1 : 0;
 							int y = i >= 65 && i < 8705 ? 1 : 0;
 							int z = i >= 33 && i < 8601 ? 1 : 0;
+							if (shared) {
+								x = x == 1 && i % 16 != 5 ? 1 : 0;
+								y = x;
+								z = x;
+							}
 							int mandatory = driver == 0 ? x : y;
 							int count = switch (op) {
 							case JOIN -> x * y * z;
@@ -123,6 +144,29 @@ class LmdbNativeStructuralKernelTest {
 				}
 			} finally {
 				kernel.close();
+			}
+		}
+	}
+
+	@Test
+	void sharedNoncontiguousPairCannotStandInForAThirdDomain() {
+		try (var index = spanIndex()) {
+			// Each interval has 526 full groups of 16 and four common keys. The third predicate
+			// omits a different key in each group, despite identical endpoints and population.
+			long shared = 526L * 15 + 4;
+			long common = 526L * 14 + 4;
+			for (boolean union : new boolean[] { false, true }) {
+				var visits = new AtomicInteger();
+				try (var root = spanInput(index, 7, 29, 8449, visits);
+						var a = spanInput(index, 8, 29, 8449, visits);
+						var b = spanInput(index, 11, 29, 8449, visits)) {
+					root.countEntries = new StructuralCountCursor.CountEntries();
+					assertThat(
+							StructuralCountCursor.countRootWords(new StructuralCountCursor[] { root, a, b }, 0, union))
+									.isEqualTo(BigInteger.valueOf(union ? shared + common : common));
+					assertThat(root.countEntries.rootWordRows).isEqualTo(union ? shared : common);
+					assertThat(visits.get()).isPositive();
+				}
 			}
 		}
 	}
@@ -187,7 +231,7 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	private static ImmutablePagedQuadCsfIndex spanIndex() {
-		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(7)) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(12)) {
 			feedSpans(sizing);
 			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
 				feedSpans(builder);
@@ -197,15 +241,15 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	private static void feedSpans(ImmutablePagedQuadCsfIndex.Builder builder) {
-		int[] from = { 1, 65, 33, 1, 1, 1, 4097 };
-		int[] to = { 8449, 8705, 8601, 8449, 8449, 8449, 12545 };
+		int[] from = { 1, 65, 33, 1, 1, 1, 4097, 1, 1, 1, 1, 1 };
+		int[] to = { 8449, 8705, 8601, 8449, 8449, 8449, 12545, 8449, 8449, 8449, 8449, 8449 };
 		for (int p = 0; p < from.length; p++) {
 			for (int i = from[p]; i < to[p]; i++) {
-				if (p == 4 && i == 101) {
+				if (p == 4 && i == 101 || p >= 7 && i % 16 == (p == 11 ? 6 : 5)) {
 					continue;
 				}
 				builder.beginRow(p, 0, raw(2 * i + (p == 5 ? 1 : 0)));
-				int weight = p == 3 ? 2 + i % 2 : 1;
+				int weight = p == 3 || p == 10 ? 2 + i % 2 : 1;
 				for (int k = 1; k <= weight; k++) {
 					builder.pair(raw(2), raw(2 * k));
 				}

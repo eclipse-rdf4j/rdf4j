@@ -3123,9 +3123,10 @@ public interface NativeLmdbQuerySource {
 				int exactKeyCount();
 
 				/**
-				 * First clipped slot in the common coordinate system, or -1 unless both ranges are consecutive and
-				 * share one snapshot, resource encoding, base and clip. The exclusive end is the start plus
-				 * exactKeyCount(), including for an empty interval. Neither cursor is advanced.
+				 * First clipped position in a common consecutive coordinate system, or -1 without proof. All
+				 * participants must share one snapshot, resource encoding, base and clip. Use resource slots for
+				 * consecutive domains. For domains with holes, only identical membership permits using dense ranks
+				 * instead. The exclusive end is the start plus exactKeyCount(). Neither cursor is advanced.
 				 */
 				long contiguousStart(Ranked reference);
 			}
