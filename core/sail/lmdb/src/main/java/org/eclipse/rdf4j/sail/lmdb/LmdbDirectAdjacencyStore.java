@@ -2258,10 +2258,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		closed = true;
 		// a paused loop would never reach the close unit
 		scheduler.resume();
-		applier.close();
-		captureExecutor.shutdown();
-		accelerationExecutor.shutdownNow();
-		stopped = true;
+		try {
+			applier.close();
+		} finally {
+			if (applier.stopped()) {
+				captureExecutor.shutdown();
+				accelerationExecutor.shutdownNow();
+				stopped = true;
+			}
+		}
+	}
+
+	boolean stopped() {
+		return stopped;
 	}
 
 	// ------------------------------------------------------------------

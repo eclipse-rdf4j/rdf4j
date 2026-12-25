@@ -81,6 +81,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private final ConcurrentLinkedQueue<Runnable> inbox = new ConcurrentLinkedQueue<>();
 	private final AtomicBoolean draining = new AtomicBoolean();
 	private volatile boolean retireLateOutcomes;
+	private Throwable releaseFailure;
+	private boolean stopped;
 	private final Set<AdjacencyState<B, O>> liveStates = ConcurrentHashMap.newKeySet();
 	private final Set<AdjacencyRetentionHold> holds = ConcurrentHashMap.newKeySet();
 	/** After a short spin, wait for publication. A scheduler yield can outlast the entire fold. */
@@ -247,6 +249,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	/** Enqueues a close and blocks until the state is closed, then shuts the scheduler and workers down. */
 	@Override
 	public void close() {
+		if (stopped) {
+			return;
+		}
 		// An interrupt does not transfer ownership of the inbox. Wait for publication, the loop and its
 		// workers within their original deadlines, then restore the caller's interrupt after cleanup.
 		boolean interrupted = false;
@@ -291,10 +296,31 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			if (!idle) {
 				throw new IllegalStateException("Adjacency workers still own the store after shutdown");
 			}
+			stopped = true;
+			if (releaseFailure instanceof RuntimeException failure) {
+				throw failure;
+			}
+			if (releaseFailure instanceof Error failure) {
+				throw failure;
+			}
 		} finally {
 			if (interrupted) {
 				Thread.currentThread().interrupt();
 			}
+		}
+	}
+
+	boolean stopped() {
+		return stopped;
+	}
+
+	// Written by the loop before joining, then by the exclusive post-close drainer. Report cleanup
+	// failures only once the caller can safely release the backing environments.
+	private void rememberReleaseFailure(Throwable failure) {
+		if (releaseFailure == null) {
+			releaseFailure = failure;
+		} else if (failure != releaseFailure) {
+			releaseFailure.addSuppressed(failure);
 		}
 	}
 
@@ -326,7 +352,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			try {
 				unit.run();
 			} catch (RuntimeException | Error failure) {
-				logger.warn("Adjacency applier unit failed after close", failure);
+				rememberReleaseFailure(failure);
 			}
 		}
 	}
@@ -654,6 +680,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void failLoop(Throwable failure) {
+		if (published.get().status() == Status.CLOSED) {
+			rememberReleaseFailure(failure);
+			signalChanged();
+			return;
+		}
 		logger.error("Adjacency applier failed; the index is unavailable until a rebuild succeeds", failure);
 		try {
 			AdjacencyState<B, O> current = published.get();
@@ -1323,8 +1354,18 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (pending != null) {
 			deferredFold = null;
 			compactionInFlight = false;
-			ops.releaseBase(pending.fold().base());
-			pending.premise().release();
+			// Both references belong to the deferred fold. A failed release must neither strand
+			// its other reference nor bypass log detachment and CLOSED publication.
+			try {
+				ops.releaseBase(pending.fold().base());
+			} catch (RuntimeException | Error failure) {
+				rememberReleaseFailure(failure);
+			}
+			try {
+				pending.premise().release();
+			} catch (RuntimeException | Error failure) {
+				rememberReleaseFailure(failure);
+			}
 		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();

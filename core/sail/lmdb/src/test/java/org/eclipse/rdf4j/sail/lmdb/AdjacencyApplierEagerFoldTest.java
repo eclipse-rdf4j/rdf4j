@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -403,6 +404,29 @@ class AdjacencyApplierEagerFoldTest {
 	}
 
 	@Test
+	void failedDeferredReleaseStillClosesAndReturnsThePremise() {
+		Fixture fixture = new Fixture();
+		fixture.commit();
+		fixture.ops.inlinePrepares = false;
+		fixture.commit();
+		fixture.completeWorker();
+		Base folded = fixture.ops.bases.getLast();
+		var failure = new IllegalStateException("deferred base release failed");
+		fixture.ops.failureAfterRelease = failure;
+
+		fixture.applier.requestClose();
+		fixture.scheduler.drain();
+		assertThat(folded.references).isZero();
+		fixture.completeWorker();
+		assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+		assertThat(fixture.ops.discardedRevisions).containsExactly(2L);
+		assertThat(fixture.ops.bases).allSatisfy(base -> assertThat(base.references).isZero());
+		assertThatThrownBy(fixture.applier::close).isSameAs(failure);
+		assertThat(fixture.scheduler.isShutdown()).isTrue();
+		fixture.close();
+	}
+
+	@Test
 	void closingReleasesADeferredFoldAndItsPreparationPremise() {
 		try (Fixture fixture = new Fixture()) {
 			fixture.commit();
@@ -616,6 +640,7 @@ class AdjacencyApplierEagerFoldTest {
 		final List<Long> discardedRevisions = new ArrayList<>();
 		final List<Long> foldedThrough = new ArrayList<>();
 		final List<Long> mergedThrough = new ArrayList<>();
+		RuntimeException failureAfterRelease;
 		boolean inlinePrepares = true;
 		boolean fitsSecondBase = true;
 		int foldRefusals;
@@ -732,6 +757,11 @@ class AdjacencyApplierEagerFoldTest {
 		public void releaseBase(Base base) {
 			assertThat(base.references).isPositive();
 			base.references--;
+			if (failureAfterRelease != null) {
+				RuntimeException failure = failureAfterRelease;
+				failureAfterRelease = null;
+				throw failure;
+			}
 		}
 
 		@Override

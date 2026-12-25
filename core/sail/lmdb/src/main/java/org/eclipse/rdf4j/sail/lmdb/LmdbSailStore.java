@@ -9727,7 +9727,19 @@ class LmdbSailStore implements SailStore {
 		if (directAdjacency != null) {
 			// Never put this in attemptClose. A late worker can still be using either environment.
 			pendingAdjacencyClose = new PendingAdjacencyClose(failure);
-			directAdjacency.close();
+			try {
+				directAdjacency.close();
+			} catch (RuntimeException | Error releaseFailure) {
+				if (!directAdjacency.stopped()) {
+					throw releaseFailure;
+				}
+				// Every worker retired. Finish native teardown and report the release error to the caller.
+				if (failure == null) {
+					failure = releaseFailure;
+				} else if (failure != releaseFailure) {
+					failure.addSuppressed(releaseFailure);
+				}
+			}
 			pendingAdjacencyClose = null;
 		}
 		failure = attemptClose(failure, this::shutdownAndAwaitIndexPreparationExecutor);
