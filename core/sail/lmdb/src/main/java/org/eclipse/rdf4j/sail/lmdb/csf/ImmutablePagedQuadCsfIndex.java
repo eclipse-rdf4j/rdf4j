@@ -5787,8 +5787,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (origin.owner != owner) {
 					return -1L;
 				}
-				long first = route.domain.contiguousStart(origin.route.domain);
-				return first < 0 ? -1L : first + startRank;
+				return route.domain.contiguousStart(origin.route.domain, startRank, from, to);
 			}
 
 			private KeyDomain keys() {

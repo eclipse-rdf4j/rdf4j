@@ -719,12 +719,39 @@ final class CsfRootDomain {
 	}
 
 	// The low bits of the base also distinguish IRI, blank node and paired resource coordinates.
-	long contiguousStart(CsfRootDomain reference) {
-		if (selectRanges != CONTIGUOUS) {
-			// Only an identical immutable membership makes ranks a common coordinate across holes.
-			return this == reference ? 0L : -1L;
+	long contiguousStart(CsfRootDomain reference, int startRank, long from, long to) {
+		if (selectRanges == CONTIGUOUS) {
+			return reference.selectRanges == CONTIGUOUS && base == reference.base ? (long) ranks[0] + startRank : -1L;
 		}
-		return reference.selectRanges == CONTIGUOUS && base == reference.base ? ranks[0] : -1L;
+		// Dense ranks have a common origin only within the clip. Even two identical domains must use
+		// zero here since a third peer can have a different population before the first shared block.
+		return this == reference || sharesBlocks(reference, from, to) ? 0L : -1L;
+	}
+
+	private boolean sharesBlocks(CsfRootDomain reference, long from, long to) {
+		if (blocks == null || reference.blocks == null || reference.selectRanges == CONTIGUOUS
+				|| base != reference.base || from >= to) {
+			return false;
+		}
+		// Word cursors use two slots per resource ordinal. A homogeneous bitmap packs twice as many
+		// ordinals in one block. Include both partial boundary blocks in the identity proof.
+		int width = (mixedResources() ? 1 : 2) * BLOCK_WORDS * Long.SIZE;
+		long origin = firstWordIndex() * Long.SIZE;
+		if (to <= origin) {
+			return false;
+		}
+		long first = Math.max(0L, from - origin) / width;
+		long last = (to - 1 - origin) / width;
+		// At most three comparisons per star. Bound this work before the next cancellation poll.
+		if (last - first >= 64 || last >= blocks.length || last >= reference.blocks.length) {
+			return false;
+		}
+		for (int i = (int) first; i <= last; i++) {
+			if (blocks[i] != reference.blocks[i]) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	long firstWordIndex() {

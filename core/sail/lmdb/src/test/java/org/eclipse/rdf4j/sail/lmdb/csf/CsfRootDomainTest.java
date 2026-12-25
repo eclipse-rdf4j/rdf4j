@@ -1338,6 +1338,25 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void sharedBlockProofIsBoundedAndCannotMixRankAndSlotOrigins() {
+		var interner = new CsfDomainInterner();
+		long[] bits = new long[66 * 64];
+		Arrays.fill(bits, -1L);
+		var consecutive = new CsfRootDomain(2, bits, interner, null);
+		bits[0] = 1;
+		var first = new CsfRootDomain(2, bits, interner, null);
+		bits[0] = 3;
+		var second = new CsfRootDomain(2, bits, interner, null);
+		long width = 4096L * 2;
+		assertThat(first.blockAt(1)).isSameAs(consecutive.blockAt(1)).isSameAs(second.blockAt(1));
+		assertThat(first.contiguousStart(second, 4096 - 63, width, 65 * width)).isZero();
+		assertThat(second.contiguousStart(first, 4096 - 62, width, 65 * width)).isZero();
+		assertThat(first.contiguousStart(second, 4096 - 63, width, 65 * width + 1)).isNegative();
+		assertThat(first.contiguousStart(consecutive, 4096 - 63, width, 2 * width)).isNegative();
+		assertThat(consecutive.contiguousStart(first, 4096, width, 2 * width)).isNegative();
+	}
+
+	@Test
 	void mixedBlocksMatchAbsoluteCoordinatesAndRejectCollidingWords() {
 		var interner = new CsfDomainInterner();
 		long[] bits = new long[256];

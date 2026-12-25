@@ -149,6 +149,98 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sharedBlocksIgnoreDifferencesBeforeTheClippedRange() {
+		for (boolean mixed : new boolean[] { false, true }) {
+			try (var index = blockIndex(mixed)) {
+				Object first = index.keyDomain(0, 0).directRankIdentity();
+				assertThat(first).isNotNull().isSameAs(index.keyDomain(1, 0).directRankIdentity());
+				assertThat(index.keyDomain(2, 0).directRankIdentity()).isNotNull().isNotSameAs(first);
+				for (var op : new Op[] { Op.JOIN, Op.UNION }) {
+					var plan = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, new Binary(op, B, C)), 3, 0,
+							false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							checkBlockStar(index, plan, kernel, op == Op.UNION, 2);
+							checkBlockStar(index, plan, kernel, op == Op.UNION, 3);
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void sharedBlockProofStopsAtTheExclusiveEnd() {
+		for (boolean mixed : new boolean[] { false, true }) {
+			try (var index = blockIndex(mixed)) {
+				// Predicate 3 differs before the first block and at ordinal 12291 in the next block.
+				for (boolean exclude : new boolean[] { false, true }) {
+					var visits = new AtomicInteger();
+					try (var a = spanInput(index, 0, 8195, 12288, visits);
+							var b = spanInput(index, 3, 8195, 12288, visits)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						long expected = exclude ? 0 : 256 * 15 - 3;
+						assertThat(StructuralCountCursor.countLeftWords(new StructuralCountCursor[] { a, b }, 0, false,
+								exclude)).isEqualTo(BigInteger.valueOf(expected));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(expected);
+						assertThat(visits.get()).as("shared middle block word advances").isZero();
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkBlockStar(ImmutablePagedQuadCsfIndex index, LmdbNativeStructuralKernel plan,
+			StructuralCountKernel kernel, boolean union, int third) {
+		var visits = new AtomicInteger();
+		// A and B are identical. C has fewer keys before the clip and may differ in its last covered block.
+		try (var a = spanInput(index, 0, 8192, 12545, visits);
+				var b = spanInput(index, 1, 8192, 12545, visits);
+				var c = spanInput(index, third, 8192, 12545, visits)) {
+			long roots = 272 * 15 + 1;
+			long common = third == 2 ? roots : roots - 1;
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b, c }, plan::wide))
+					.isEqualTo(BigInteger.valueOf(union ? roots + common : common));
+			assertThat(a.countEntries.rootWordRows).isEqualTo(union ? roots : common);
+			if (third == 2) {
+				assertThat(visits.get()).as("shared block word advances").isZero();
+			} else {
+				assertThat(visits.get()).isPositive();
+			}
+		}
+	}
+
+	private static ImmutablePagedQuadCsfIndex blockIndex(boolean mixed) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(4)) {
+			feedBlocks(sizing, mixed);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedBlocks(builder, mixed);
+				return builder.finishIndex();
+			}
+		}
+	}
+
+	private static void feedBlocks(ImmutablePagedQuadCsfIndex.Builder builder, boolean mixed) {
+		for (int p = 0; p < 4; p++) {
+			for (int i = 1; i <= 8448; i++) {
+				if (i % 16 == 5 || p >= 2 && i < 1024 && i % 4 == 2 || p == 3 && i == 8195) {
+					continue;
+				}
+				builder.beginRow(p, 0, raw(2 * (4096 + i) + (mixed ? i % 2 : 0)));
+				builder.pair(raw(2), 0);
+				builder.endRow();
+			}
+		}
+	}
+
+	@Test
 	void sharedNoncontiguousPairCannotStandInForAThirdDomain() {
 		try (var index = spanIndex()) {
 			// Each interval has 526 full groups of 16 and four common keys. The third predicate
