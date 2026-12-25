@@ -215,41 +215,10 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 	record ContainsPair(Recipe first, Recipe second, boolean conjunction) {
 	}
 
-	/** Two nonempty ASCII needles on the same input. Partial matches survive overlay chunk boundaries. */
+	/** Both nonempty needles consume the same validated input, including across overlay chunk boundaries. */
 	Decision matchPair(LmdbNativeStringMatcher second, boolean conjunction, long address, int length,
 			ValueStoreRecordVisitor.Record record, byte[] scratch) {
-		int left = 0;
-		int right = 0;
-		for (int base = 0; base < length;) {
-			NativeCancellationToken.checkpoint();
-			int count = Math.min(length - base, CHUNK_BYTES);
-			if (record != null) {
-				record.copyLexical(base, scratch, 0, count);
-			}
-			for (int i = 0; i < count; i++) {
-				byte next = readByte(null, 0, address, scratch, base, i);
-				// Even a decided result must validate its suffix. Non-ASCII text requires the ordinary
-				// decoder, including whole-string casing for expansions and context-sensitive mappings.
-				if (next < 0) {
-					return Decision.DECLINE;
-				}
-				if (conjunction ? left == needle.length && right == second.needle.length
-						: left == needle.length || right == second.needle.length) {
-					continue;
-				}
-				next = foldAscii(next);
-				if (left < needle.length) {
-					left = advancePrefix(next, left, needle, prefix);
-				}
-				if (right < second.needle.length) {
-					right = advancePrefix(next, right, second.needle, second.prefix);
-				}
-			}
-			base += count;
-		}
-		boolean found = conjunction ? left == needle.length && right == second.needle.length
-				: left == needle.length || right == second.needle.length;
-		return found ? Decision.TRUE : Decision.FALSE;
+		return scan(null, 0, address, length, record, scratch, 0, -1, 0, false, second, conjunction);
 	}
 
 	private Decision match(ByteBuffer buffer, int offset, long address, int length,
@@ -258,7 +227,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		if (shortNeedle != NO_SHORT_NEEDLE) {
 			return scanShortAscii(buffer, offset, address, length, record, scratch);
 		}
-		return scan(buffer, offset, address, length, record, scratch, 0, -1, 0, needle.length == 0);
+		return scan(buffer, offset, address, length, record, scratch, 0, -1, 0, needle.length == 0, null, false);
 	}
 
 	private Decision scanShortAscii(ByteBuffer buffer, int offset, long address, int length,
@@ -356,7 +325,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				matched = advancePrefix((byte) (previousWord >>> shift), matched, needle, prefix);
 			}
 		}
-		return scan(buffer, offset, address, length, record, scratch, base, from, matched, found);
+		return scan(buffer, offset, address, length, record, scratch, base, from, matched, found, null, false);
 	}
 
 	private static long readWord(ByteBuffer buffer, int offset, long address, byte[] scratch, int base, int index) {
@@ -380,10 +349,12 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	private Decision scan(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record,
-			byte[] scratch, int base, int from, int matched, boolean found) {
-		boolean possible = needle.length <= length;
+			byte[] scratch, int base, int from, int matched, boolean found,
+			LmdbNativeStringMatcher second, boolean conjunction) {
+		int other = 0;
+		boolean possible = second != null || needle.length <= length;
 		int start = kind == Kind.ENDS_WITH ? length - needle.length : 0;
-		boolean lowerSubstring = shortNeedle != NO_SHORT_NEEDLE && mode == CaseMode.LOWER;
+		boolean lowerSubstring = mode == CaseMode.LOWER && (shortNeedle != NO_SHORT_NEEDLE || second != null);
 		int codePoint = 0;
 		int continuations = 0;
 		int minimum = 0x80;
@@ -457,13 +428,28 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 					// Only an ASCII result (e.g. Kelvin sign → k) can extend the ASCII needle.
 					int lower = Character.toLowerCase(codePoint);
 					if (lower >= 0x80) {
-						matched = 0;
+						// Break partial ASCII prefixes without losing a completed conjunct.
+						if (matched < needle.length) {
+							matched = 0;
+						}
+						if (second != null && other < second.needle.length) {
+							other = 0;
+						}
 						continue;
 					}
 					next = (byte) lower;
 				}
 				if (!found && possible) {
-					if (prefix != null) {
+					if (second != null) {
+						if (matched < needle.length) {
+							matched = advancePrefix(next, matched, needle, prefix);
+						}
+						if (other < second.needle.length) {
+							other = advancePrefix(next, other, second.needle, second.prefix);
+						}
+						found = conjunction ? matched == needle.length && other == second.needle.length
+								: matched == needle.length || other == second.needle.length;
+					} else if (prefix != null) {
 						matched = advancePrefix(next, matched, needle, prefix);
 						found = matched == needle.length;
 					} else if (base + i >= start) {

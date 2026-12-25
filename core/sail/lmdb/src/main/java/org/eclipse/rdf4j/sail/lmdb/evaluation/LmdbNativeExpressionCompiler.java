@@ -230,7 +230,12 @@ public final class LmdbNativeExpressionCompiler {
 			return null;
 		}
 		var stored = directString(call.getArgs().getFirst(), slots, Kind.CONTAINS, needle);
-		return stored != null && stored.recipe() != null && stored.recipe().utf8Length() == needle.length()
+		if (stored == null || stored.recipe() == null) {
+			return null;
+		}
+		// Case-sensitive matching compares the original UTF-8 bytes. The streaming case transforms only
+		// produce ASCII for comparison, so other needles need the ordinary whole-string evaluator.
+		return stored.recipe().mode() == CaseMode.NONE || stored.recipe().utf8Length() == needle.length()
 				? stored
 				: null;
 	}

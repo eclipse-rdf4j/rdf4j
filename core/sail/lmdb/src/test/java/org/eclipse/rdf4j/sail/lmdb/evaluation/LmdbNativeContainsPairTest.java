@@ -71,6 +71,8 @@ class LmdbNativeContainsPairTest {
 				for (int i = 0; i < 64; i++) {
 					String label = "Prefix " + i + (i % 2 == 0 ? " BluePlanet" : " Moon");
 					connection.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(label, "en"));
+					connection.add(vf.createIRI("urn:s" + i), vf.createIRI("urn:unicode"),
+							vf.createLiteral("🦆 EKG " + i + (i % 2 == 0 ? " 東京 BluePlanet" : " Moon"), "en"));
 				}
 				connection.add(vf.createIRI("urn:s0"), vf.createIRI("urn:category"), vf.createIRI("urn:a"));
 				var mixed = vf.createIRI("urn:mixed");
@@ -80,26 +82,33 @@ class LmdbNativeContainsPairTest {
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			String first = op.equals("||") ? "absent" : "prefix";
-			String query = "SELECT ?s ?c WHERE { ?s <urn:label> ?o FILTER(CONTAINS(LCASE(STR(?o)), '" + first
-					+ "') " + op + " CONTAINS(LCASE(STR(?o)), 'blueplanet')) OPTIONAL { ?s <urn:category> ?c } }";
-			var request = (SailTupleQuery) actual.prepareTupleQuery(query);
-			request.setForcedLmdbExecutionStrategy(strategy);
-			long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
-			long reads;
-			try (var rows = request.evaluate()) {
-				var bag = QueryResults.asList(rows);
-				reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - before;
-				try (var reference = generic.prepareTupleQuery(query).evaluate()) {
-					assertThat(bag).hasSize(32).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
-				}
+			record Search(String predicate, String input, String first, String second) {
 			}
-			String work = request.explain(Explanation.Level.Telemetry).toString();
-			String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
-			assertThat(work).contains("nativeExecutionPath=" + strategy + ",")
-					.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
-					.doesNotContain("lexicalMembershipPagesActual=", "lexicalCandidateScansActual=");
-			assertThat(reads).as("%s %s raw payload reads", strategy, op).isEqualTo(64);
+			for (var search : List.of(new Search("label", "LCASE(STR(?o))", "prefix", "blueplanet"),
+					new Search("unicode", "LCASE(STR(?o))", "ekg", "blueplanet"),
+					new Search("unicode", "STR(?o)", "🦆", "東京"))) {
+				String first = op.equals("||") ? "absent" : search.first();
+				String query = "SELECT ?s ?c WHERE { ?s <urn:" + search.predicate() + "> ?o FILTER(CONTAINS("
+						+ search.input() + ", '" + first + "') " + op + " CONTAINS(" + search.input() + ", '"
+						+ search.second() + "')) OPTIONAL { ?s <urn:category> ?c } }";
+				var request = (SailTupleQuery) actual.prepareTupleQuery(query);
+				request.setForcedLmdbExecutionStrategy(strategy);
+				long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+				long reads;
+				try (var rows = request.evaluate()) {
+					var bag = QueryResults.asList(rows);
+					reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - before;
+					try (var reference = generic.prepareTupleQuery(query).evaluate()) {
+						assertThat(bag).hasSize(32).containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+					}
+				}
+				String work = request.explain(Explanation.Level.Telemetry).toString();
+				String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				assertThat(work).contains("nativeExecutionPath=" + strategy + ",")
+						.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+						.doesNotContain("lexicalMembershipPagesActual=", "lexicalCandidateScansActual=");
+				assertThat(reads).as("%s %s raw payload reads", strategy, op).isEqualTo(64);
+			}
 
 			// CONTAINS without STR errors on the integer and IRI, even if their string forms match.
 			String pair = "(CONTAINS(?c, 'a') " + op + " CONTAINS(?c, 'b'))";
@@ -159,6 +168,62 @@ class LmdbNativeContainsPairTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	@DefaultLocale("en")
+	void streamsUnicodeBoundaries(boolean overlay, boolean lower, @TempDir File dir) throws Exception {
+		try (var store = new ObservedStore(dir, false); var probe = new Probe(store)) {
+			String prefix = "x".repeat(LmdbNativeStringMatcher.CHUNK_BYTES - 2);
+			var labels = List.of(prefix + "🦆東京e\u0301 EKG BluePlanet", prefix + "EKG🦆東京",
+					"🦆東K京e\u0301 EΩKG BluePlanet", "EKG Ω BluePlan🦆et", "EKG Ω", "é", "🏙", "BluePlanet 🦆 EKG",
+					"EKG Ω BluePlanet");
+			long[] ids = store.insert(labels.stream().map(Values::literal).toList());
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			String a = lower ? "ekg" : "🦆東京";
+			String b = lower ? "blueplanet" : "京e\u0301";
+			var both = probe.compile(new And(contains(a, lower), contains(b, lower)));
+			var either = probe.compile(new Or(contains(b, lower), contains(a, lower)));
+			for (int i = 0; i < labels.size(); i++) {
+				String text = lower ? labels.get(i).toLowerCase(Locale.ROOT) : labels.get(i);
+				probe.expectByteMatch(both, ids[i], text.contains(a) && text.contains(b), overlay);
+				probe.expectByteMatch(either, ids[i], text.contains(a) || text.contains(b), overlay);
+			}
+			probe.assertNoDecodedStrings();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@DefaultLocale("en")
+	void verifiesSuffixEvenAfterBothMatches(boolean overlay, @TempDir File dir) throws Exception {
+		try (var store = new ObservedStore(dir, false); var probe = new Probe(store)) {
+			long[] ids = store.insert(List.of(Values.literal("aba Σ"), Values.literal("aba İ"), Values.literal("aba")));
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var either = probe.compile(new Or(contains("aba"), contains("absent")));
+			var both = probe.compile(new And(contains("a", false), contains("ba", false)));
+			probe.expectFallback(either, ids[0], true);
+			probe.expectFallback(either, ids[1], true);
+			probe.expectFallback(probe.compile(new Or(contains("i\u0307"), contains("absent"))), ids[1], true);
+			for (byte[] record : List.of(new byte[] { 1, 0, 0, 'a', 'b', 'a', (byte) 0xc2 },
+					new byte[] { 1, 0, 0, 'a', 'b', 'a', (byte) 0x80 },
+					new byte[] { 1, 0, 0, 'a', 'b', 'a', (byte) 0xe0, (byte) 0x80, (byte) 0x80 },
+					new byte[] { 1, 0, 0, 'a', 'b', 'a', (byte) 0xed, (byte) 0xa0, (byte) 0x80 },
+					new byte[] { 1, 0, 0, 'a', 'b', 'a', (byte) 0xf4, (byte) 0x90, (byte) 0x80, (byte) 0x80 })) {
+				store.injectRecord(ids[2], record, overlay);
+				probe.expectFallback(either, ids[2], true);
+				probe.expectFallback(both, ids[2], true);
+			}
+		}
+	}
+
 	@Test
 	@DefaultLocale("en")
 	void refusedSecondMatcherUsesSharedFallback(@TempDir File dir) throws Exception {
@@ -183,7 +248,13 @@ class LmdbNativeContainsPairTest {
 	}
 
 	private static FunctionCall contains(String text) {
-		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
-		return new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal(text)));
+		return contains(text, true);
+	}
+
+	private static FunctionCall contains(String text, boolean lower) {
+		var input = new Str(Var.of("o"));
+		return new FunctionCall(FN.CONTAINS.stringValue(),
+				lower ? new FunctionCall(FN.LOWER_CASE.stringValue(), input) : input,
+				new ValueConstant(Values.literal(text)));
 	}
 }
