@@ -19,6 +19,6 @@ import org.junit.jupiter.api.Test;
 class CanonicalIriFormatGateTest {
 	@Test
 	void newStoreRequiresCanonicalFormatNine() {
-		assertEquals(9, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()).getVersion());
+		assertEquals(10, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()).getVersion());
 	}
 }

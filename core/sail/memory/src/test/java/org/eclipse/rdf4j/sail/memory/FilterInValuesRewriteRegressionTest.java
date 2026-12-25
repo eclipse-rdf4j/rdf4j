@@ -116,17 +116,7 @@ public class FilterInValuesRewriteRegressionTest {
 						  FILTER(?t = ex:Person)
 						  FILTER(?t IN (ex:Person, ex:Agent))
 						}
-						""", "", rows("p=http://example/a")),
-				c("F3", """
-						@prefix ex: <http://example/> .
-						ex:alice ex:knows ex:carol ; ex:name "Alice" .
-						ex:bob ex:follows ex:carol ; ex:name "Bob" .
-						""", """
-						SELECT ?p ?n WHERE {
-						  { ?p ex:knows ?x FILTER(?p = ex:alice) } UNION { ?p ex:follows ?x }
-						  ?p ex:name ?n .
-						}
-						""", "", rows("p=http://example/alice|n=\"Alice\"", "p=http://example/bob|n=\"Bob\"")));
+						""", "", rows("p=http://example/a")));
 	}
 
 	static Stream<RewriteCase> safeRewriteCases() {

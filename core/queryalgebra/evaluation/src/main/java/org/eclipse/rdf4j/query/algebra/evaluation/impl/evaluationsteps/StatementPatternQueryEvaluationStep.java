@@ -275,20 +275,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		getObjectBinding = directBindingReads ? makeGetValuedVarBinding(objVar, context) : null;
 		getContextBinding = directBindingReads ? makeGetValuedVarBinding(conVar, context) : null;
 
-		Predicate<BindingSet> withoutResult = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar,
-				normalizedObjectVar, namedQuad == null ? normalizedContextVar : null);
-		for (Var var : new Var[] { subjVar, predVar, objVar, conVar }) {
-			if (var != null && var.hasValue() && !var.isConstant()) {
-				// A filter fixed this variable: an incoming row that binds it to another value has no result.
-				Function<BindingSet, Value> incoming = context.getValue(var.getName());
-				Value fixed = var.getValue();
-				withoutResult = withoutResult.or(bindings -> {
-					Value bound = incoming.apply(bindings);
-					return bound != null && !bound.equals(fixed);
-				});
-			}
-		}
-		unboundTest = withoutResult;
+		unboundTest = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar, normalizedObjectVar,
+				namedQuad == null ? normalizedContextVar : null);
 		if (valuePreparer == null) {
 			preparedBindingAccess = null;
 		} else {

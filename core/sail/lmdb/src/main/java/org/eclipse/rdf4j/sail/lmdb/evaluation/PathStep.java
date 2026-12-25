@@ -921,17 +921,17 @@ final class PathDiscoveredRuns {
 	private long[][] words;
 	private int[] counts;
 
+	// Six datatype bits separate the ordinals of core literals. They are too far apart for a bitmap.
 	private static boolean addressable(long id) {
-		return id > 0 && ValueIds.isReference(id);
+		return id > 0 && ValueIds.isReference(id) && !ValueIds.isCoreLiteralReference(id);
 	}
 
 	private static int family(long id) {
-		// Bit seven of a regular reference is ordinal parity. For a typed literal it belongs to the tag.
-		return (int) id & (ValueIds.isCoreLiteralReference(id) ? 255 : 127);
+		return (int) id & 127;
 	}
 
 	private static long block(long id) {
-		return (ValueIds.referenceOrdinal(id) >>> BLOCK_BITS << 8) | family(id);
+		return (ValueIds.referenceOrdinal(id) >>> BLOCK_BITS << 7) | family(id);
 	}
 
 	private static int slot(long id) {
@@ -939,7 +939,6 @@ final class PathDiscoveredRuns {
 	}
 
 	// Group by the upper bits of the sorted raw IDs first. Each group spans at most one block per family.
-	// A typed literal block can straddle two groups, both of which address the same bitmap.
 	private long[] storeDenseRanges(long[] run) {
 		long[] sparse = null;
 		int size = 0;
@@ -958,7 +957,7 @@ final class PathDiscoveredRuns {
 				continue;
 			}
 			if (counts == null) {
-				counts = new int[256];
+				counts = new int[128];
 			} else {
 				Arrays.fill(counts, 0);
 			}

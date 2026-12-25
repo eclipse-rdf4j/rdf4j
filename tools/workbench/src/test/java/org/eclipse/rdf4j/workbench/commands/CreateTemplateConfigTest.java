@@ -23,10 +23,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.CONFIG;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class CreateTemplateConfigTest {
+	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@TempDir
 	Path tempDir;
@@ -89,8 +94,10 @@ class CreateTemplateConfigTest {
 		assertThat(experimental.getControl()).isEqualTo(CreateTemplateConfig.FieldControl.RADIO);
 		assertThat(experimental.getValues()).containsExactly("false", "true");
 		assertThat(experimental.getDefaultValue()).isEqualTo("false");
-		assertThat(template.render(defaultTemplateValues(template)))
-				.contains("config:sail.experimentalQueryOptimizations false");
+		assertThat(template.bind(defaultTemplateValues(template))
+				.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.experimentalQueryOptimizations"),
+						VF.createLiteral(false)))
+								.isTrue();
 	}
 
 	@Test
@@ -101,11 +108,12 @@ class CreateTemplateConfigTest {
 		values.put("Repository title", "LMDB auto");
 		values.put("Sketch estimator enabled", "__workbench_unset__");
 
-		String rendered = template.render(values);
-
-		assertThat(rendered)
-				.doesNotContain("lmdb:sketchEstimatorEnabled")
-				.contains("lmdb:optimizerSamplingEnabled");
+		Model model = template.bind(values);
+		assertThat(model.contains(null, VF.createIRI("http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled"), null))
+				.isFalse();
+		assertThat(
+				model.contains(null, VF.createIRI("http://rdf4j.org/config/sail/lmdb#optimizerSamplingEnabled"), null))
+						.isTrue();
 	}
 
 	@Test
@@ -340,15 +348,102 @@ class CreateTemplateConfigTest {
 			assertThat(graphJoinOptimization.getDefaultValue()).isEqualTo("AUTO");
 			assertThat(graphJoinOptimization.getValues()).containsExactly("AUTO", "OFF");
 			Map<String, String> values = defaultTemplateValues(template);
-			assertThat(template.render(values)).contains("config:sail.graphJoinOptimization \"AUTO\"");
+			assertThat(template.bind(values)
+					.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.graphJoinOptimization"),
+							VF.createLiteral("AUTO")))
+									.isTrue();
 			values.put("Graph join optimization", "OFF");
-			assertThat(template.render(values)).contains("config:sail.graphJoinOptimization \"OFF\"");
+			assertThat(template.bind(values)
+					.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.graphJoinOptimization"),
+							VF.createLiteral("OFF")))
+									.isTrue();
 		}
+	}
+
+	@Test
+	void bindsRepeatedFieldsAndReadonlyDefaultsWithoutReusingMutations() {
+		CreateTemplateConfig template = parse("typed", String.join("\n",
+				"@prefix ex: <urn:test:> .",
+				"[] ex:plain \"{%Label|initial%}\" ;",
+				"   ex:lang '''{%Label|initial%}'''@en ;",
+				"   ex:locked \"{%Lock|fixed%}\" .",
+				"# @workbench.field readonly=true"));
+
+		String text = "Winter \"quotes\" at C:\\Data\nand a final apostrophe'";
+		Model graph = template.bind(Map.of("Label", text, "Lock", "ignored"));
+		assertThat(graph).hasSize(3);
+		assertThat(graph.contains(null, VF.createIRI("urn:test:plain"), VF.createLiteral(text))).isTrue();
+		assertThat(graph.contains(null, VF.createIRI("urn:test:lang"), VF.createLiteral(text, "en"))).isTrue();
+		assertThat(graph.contains(null, VF.createIRI("urn:test:locked"), VF.createLiteral("fixed"))).isTrue();
+		graph.clear();
+
+		assertThat(template.bind(Map.of())
+				.contains(null, VF.createIRI("urn:test:plain"),
+						VF.createLiteral("initial"))).isTrue();
+	}
+
+	@Test
+	void readonlyOnALaterOccurrenceProtectsTheEntireField() {
+		CreateTemplateConfig template = parse("typed", String.join("\n",
+				"@prefix ex: <urn:test:> .",
+				"[] ex:first \"{%Shared|fixed%}\" ;",
+				"   ex:second \"{%Shared|fixed%}\" .",
+				"# @workbench.field readonly=true"));
+
+		assertThat(field(template, "Shared").isReadonly()).isTrue();
+		assertThat(template.bind(Map.of("Shared", "ignored")).objects()).containsExactly(VF.createLiteral("fixed"));
+	}
+
+	@Test
+	void unsetsTheBoundStatementRatherThanRemovingTheLine() {
+		CreateTemplateConfig template = parse("typed", String.join("\n",
+				"@prefix ex: <urn:test:> .",
+				"[] ex:setting {%Setting|true|false%} ; ex:retained \"kept\" .",
+				"# @workbench.field unset=true"));
+		Model graph = template.bind(Map.of("Setting", CreateTemplateConfig.UNSET_VALUE));
+		assertThat(graph).hasSize(1);
+		assertThat(graph.contains(null, VF.createIRI("urn:test:retained"), VF.createLiteral("kept"))).isTrue();
+	}
+
+	@Test
+	void bindsCompositeRemoteIriAndRejectsMalformedIriAndScalars() throws IOException {
+		CreateTemplateConfig remote = CreateTemplateConfig.load("remote");
+		Model graph = remote.bind(Map.of("RDF4J Server location", "https://example.org/rdf4j",
+				"Remote repository ID", "research-2026"));
+		assertThat(graph.contains(null, CONFIG.Http.url,
+				VF.createIRI("https://example.org/rdf4j/repositories/research-2026"))).isTrue();
+		assertThatThrownBy(() -> remote.bind(Map.of("RDF4J Server location", "not a URL")))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("RDF4J Server location");
+
+		CreateTemplateConfig lmdb = CreateTemplateConfig.load("lmdb");
+		assertThat(lmdb.bind(Map.of("Triple DB size", "+00016"))
+				.contains(null,
+						VF.createIRI("http://rdf4j.org/config/sail/lmdb#tripleDBSize"),
+						VF.createLiteral("+00016", XSD.INTEGER)))
+								.isTrue();
+		assertThatThrownBy(() -> lmdb.bind(Map.of("Triple DB size", "9223372036854775808")))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Triple DB size");
+		assertThatThrownBy(() -> lmdb.bind(Map.of("Auto grow", "maybe")))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Auto grow");
+	}
+
+	@Test
+	void rejectsTrustedTemplatesThatPutParametersOutsideObjectSlots() {
+		assertThatThrownBy(() -> parse("bad", "{%Subject|42%} <urn:test:p> \"fixed\" ."))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("statement objects");
+		assertThatThrownBy(() -> parse("bad", "[] <urn:test:p> \"fixed\"^^<{%Datatype|urn:test:t%}> ."))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("literal datatypes");
 	}
 
 	private static CreateTemplateConfig parse(String type, String templateText) {
 		return (CreateTemplateConfig) invoke("parse", new Class<?>[] { String.class, String.class }, type,
-				templateText);
+				"@prefix config: <" + CONFIG.NAMESPACE + "> .\n"
+						+ "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n" + templateText);
 	}
 
 	@SuppressWarnings("unchecked")

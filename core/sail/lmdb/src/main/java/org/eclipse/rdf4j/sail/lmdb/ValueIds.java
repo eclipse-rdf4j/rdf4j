@@ -56,11 +56,14 @@ public class ValueIds {
 	@Experimental
 	public static final int TERM_KIND_POINTER = 5;
 
-	/** Width of the logical datatype tag in a decoded descriptor. */
+	/** Six low value-field bits retain one of the stable core-datatype tags below. */
 	@Experimental
 	public static final int CORE_LITERAL_DATATYPE_BITS = 6;
 	@Experimental
-	public static final long MAX_CORE_LITERAL_REFERENCE_ORDINAL = (1L << 55) - 1L;
+	public static final long MAX_CORE_LITERAL_REFERENCE_ORDINAL = (1L << (56 - CORE_LITERAL_DATATYPE_BITS)) - 1L;
+	/** Low bits below the ordinal of a core literal reference: the ID type and the datatype tag. */
+	@InternalUseOnly
+	public static final int CORE_LITERAL_ORDINAL_SHIFT = 7 + CORE_LITERAL_DATATYPE_BITS;
 	private static final int CORE_LITERAL_DATATYPE_MASK = (1 << CORE_LITERAL_DATATYPE_BITS) - 1;
 	private static final CoreDatatype[] CORE_DATATYPES_BY_TAG = new CoreDatatype[CORE_LITERAL_DATATYPE_MASK + 1];
 	private static final byte[] XSD_TAGS = new byte[CoreDatatype.XSD.values().length];
@@ -203,16 +206,9 @@ public class ValueIds {
 	// Low byte of the decoded long. Bit seven participates in the payload of the two-alias encodings.
 	// The low signed byte of a descriptor is the logical type, followed by term kind and inline datatype.
 	private static final int UNKNOWN_TYPE = -2;
-	// Indexed by the stable datatype numbers above. Zero is the generic fallback.
-	private static final int[] STORED_CODE = {
-			0, 0x0c, 0x8c, 0x0e, 0x8e, 0x10, 0x90, 0x12, 0x92, 0x14, 0x94,
-			0x16, 0x96, 0x18, 0x98, 0x1a, 0x9a, 0x1c, 0x9c, 0x1e, 0x9e,
-			0x5a, 0xda, 0x5c, 0xdc, 0x5e, 0xde, 0x60, 0xe0, 0x62, 0xe2,
-			0x64, 0xe4, 0x66, 0xe6, 0x68, 0xe8, 0x6a, 0xea, 0x6c, 0xec,
-			0x6e, 0xee, 0x70, 0xf0, 0x72, 0xf2, 0x74, 0xf4, 0x76, 0xf6,
-			0x78, 0xf8, 0x7a
-	};
 	private static final int[] TYPE_INFO = new int[256];
+	// Descriptors of core literal references, indexed by the datatype tag.
+	private static final int[] CORE_LITERAL_INFO = new int[CORE_LITERAL_DATATYPE_MASK + 1];
 	static {
 		for (int code = 0; code < TYPE_INFO.length; code++) {
 			int type = (code & 1) != 0 ? T_DOUBLE : (code >>> 1) & 63;
@@ -221,18 +217,15 @@ public class ValueIds {
 			case T_URI -> TERM_KIND_IRI;
 			case T_BNODE -> TERM_KIND_BNODE;
 			case T_TRIPLE -> TERM_KIND_TRIPLE;
-			case T_LITERAL, T_DOUBLE -> TERM_KIND_LITERAL;
+			case T_LITERAL, T_DOUBLE, T_CORE_LITERAL -> TERM_KIND_LITERAL;
 			default -> type >= T_INTEGER && type <= T_ORD_NON_POSITIVE_INTEGER ? TERM_KIND_LITERAL : TERM_KIND_UNKNOWN;
 			};
 			TYPE_INFO[code] = kind == TERM_KIND_UNKNOWN ? UNKNOWN_TYPE & 255
 					: (type & 255) | (kind << 8) | (inlineTag(type) << 16);
 		}
-		for (int tag = 1; tag < STORED_CODE.length; tag++) {
-			int code = STORED_CODE[tag];
-			if ((byte) TYPE_INFO[code] != UNKNOWN_TYPE || CORE_DATATYPES_BY_TAG[tag] == null) {
-				throw new ExceptionInInitializerError("Invalid stored datatype code " + code);
-			}
-			TYPE_INFO[code] = T_CORE_LITERAL | (TERM_KIND_LITERAL << 8) | (tag << 16);
+		for (int tag = 0; tag < CORE_LITERAL_INFO.length; tag++) {
+			CORE_LITERAL_INFO[tag] = CORE_DATATYPES_BY_TAG[tag] == null ? UNKNOWN_TYPE & 255
+					: T_CORE_LITERAL | (TERM_KIND_LITERAL << 8) | (tag << 16);
 		}
 	}
 
@@ -241,15 +234,13 @@ public class ValueIds {
 			return UNKNOWN_TYPE & 255;
 		}
 		int info = TYPE_INFO[(int) id & 255];
-		// Every valid dictionary ID has a positive ordinal. Only the first 256 IDs and negative
-		// values can violate that invariant. Inline payloads, including zero, have their own codecs.
-		if (id < 256L) {
-			int type = (byte) info;
-			if (type == T_CORE_LITERAL || type >= T_PTR && type <= T_TRIPLE && id < 128L) {
-				return UNKNOWN_TYPE & 255;
-			}
+		int type = (byte) info;
+		// Every valid dictionary ID has a positive ordinal. Inline payloads, including zero, have their own codecs.
+		if (type == T_CORE_LITERAL) {
+			return id < 1L << CORE_LITERAL_ORDINAL_SHIFT ? UNKNOWN_TYPE & 255
+					: CORE_LITERAL_INFO[(int) (id >>> 7) & CORE_LITERAL_DATATYPE_MASK];
 		}
-		return info;
+		return id < 128L && type >= T_PTR && type <= T_TRIPLE ? UNKNOWN_TYPE & 255 : info;
 	}
 
 	/**
@@ -263,8 +254,8 @@ public class ValueIds {
 	}
 
 	/**
-	 * Physical partition paired with {@link #getValue(long)} when rebuilding raw IDs with {@link #createId}. The
-	 * logical core literal type alone loses the datatype. Odd IDs require the separate double path.
+	 * Type bits paired with {@link #getValue(long)} when rebuilding raw IDs with {@link #createId}, whether or not the
+	 * ID is valid. Odd IDs require the separate double path.
 	 */
 	@InternalUseOnly
 	public static int physicalType(long id) {
@@ -294,15 +285,15 @@ public class ValueIds {
 
 	/**
 	 * Creates a stored-literal reference carrying a stable core-datatype tag, or {@code 0} when the datatype is not a
-	 * core datatype or the ordinal does not fit beside the discriminator byte.
+	 * core datatype or the ordinal does not fit beside the six-bit tag.
 	 */
 	@Experimental
 	public static long createCoreLiteralReferenceId(long ordinal, CoreDatatype datatype) {
 		int tag = coreDatatypeTag(datatype);
-		if (tag == 0 || tag >= STORED_CODE.length || ordinal <= 0L || ordinal > MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
+		if (tag == 0 || ordinal <= 0L || ordinal > MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
 			return 0L;
 		}
-		return (ordinal << 8) | STORED_CODE[tag];
+		return createId(T_CORE_LITERAL, ordinal << CORE_LITERAL_DATATYPE_BITS | tag);
 	}
 
 	@Experimental
@@ -321,7 +312,7 @@ public class ValueIds {
 	public static long referenceOrdinal(long id) {
 		int type = getIdType(id);
 		if (type == T_CORE_LITERAL) {
-			return id >>> 8;
+			return id >>> CORE_LITERAL_ORDINAL_SHIFT;
 		}
 		return type >= T_PTR && type <= T_TRIPLE ? id >>> 7 : 0L;
 	}

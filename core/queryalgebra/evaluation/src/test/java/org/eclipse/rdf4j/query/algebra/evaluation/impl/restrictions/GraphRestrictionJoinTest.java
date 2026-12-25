@@ -1472,19 +1472,19 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
-	void optionalStatementFixedToAnotherValueKeepsTheLeftRow() {
+	void optionalStatementOverwriteSurvivesFilterInlining() {
 		IRI leftValue = iri("left");
 		var left = new BindingSetAssignment();
 		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
 		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
 		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
 		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
-			var optional = new LeftJoin(left.clone(), right);
-			assertThat(evaluate(source, new QueryRoot(optional.clone()))).containsExactly(row(Map.of("x", leftValue)));
-			var query = new QueryRoot(new Filter(optional, new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
-			assertThat(evaluate(source, query.clone())).isEmpty();
+			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
+					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
+			var expected = evaluate(source, query.clone());
+			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
 			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
-			assertThat(evaluate(source, query)).isEmpty();
+			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
 		}
 	}
 

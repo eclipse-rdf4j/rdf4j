@@ -80,7 +80,7 @@ There are several independently versioned or marked formats. Each version applie
 
 | Layer | Current marker | Meaning |
 | --- | --- | --- |
-| Store metadata | `LmdbStore.VERSION = 9` in `store.properties` | New stores use format 9. Existing format-2 stores retain their identities and writer rules. Versions 3–8 are unsupported. |
+| Store metadata | `LmdbStore.VERSION = 10` in `store.properties` | New stores use format 10. Existing format-2 stores retain their identities and writer rules. Versions 3–9 are unsupported. |
 | Writer capability flags | `numeric-id-encoding`, `literal-reference-encoding`, `inline-literals`, `canonical-language-tags`, `date-time-id-encoding` | Startup validates writer capabilities against the persistent format. The inline-literal setting affects identity and cannot be switched at reopen. |
 | Compact CSF page | `CompactCsfPageFormat.VERSION = 8` | In-memory derived page representation. It is not a persistent LMDB schema or a repository migration marker. |
 | Adjacency run | `LmdbAdjacencyRunCodec.PERSISTENT_COMPOSITE_VERSION = 2` | Version for run-graph encoding retained between in-memory generations. “Persistent” here does not mean that adjacency bytes are written into the repository files. |
