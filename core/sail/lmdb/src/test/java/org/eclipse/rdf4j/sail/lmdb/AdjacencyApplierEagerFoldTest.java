@@ -13,12 +13,15 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Deterministic publication and retry contracts for folding every available generation in the background. */
 class AdjacencyApplierEagerFoldTest {
@@ -403,6 +406,70 @@ class AdjacencyApplierEagerFoldTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void queuedCloseKeepsFoldResultOwnedWhenEarlierPremiseReleaseFails(boolean closeFirst) {
+		try (Fixture fixture = new Fixture()) {
+			fixture.commit();
+			Overlays premise = fixture.applier.state().overlays();
+			fixture.commit();
+			fixture.finishWithQueuedClose(premise, closeFirst, () -> {
+				assertThat(fixture.ops.foldedThrough).containsExactly(1L);
+				assertThat(fixture.ops.bases).hasSize(2).allSatisfy(base -> assertThat(base.references).isZero());
+			});
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void queuedCloseReportsPremiseReleaseFailureAfterFoldRefusal(boolean closeFirst) {
+		try (Fixture fixture = new Fixture()) {
+			fixture.ops.foldRefusals = 1;
+			fixture.commit();
+			Overlays premise = fixture.applier.state().overlays();
+			fixture.commit();
+			fixture.finishWithQueuedClose(premise, closeFirst, () -> {
+				assertThat(fixture.ops.foldedThrough).containsExactly(1L);
+				assertThat(fixture.ops.bases).hasSize(1).allSatisfy(base -> assertThat(base.references).isZero());
+			});
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void queuedCloseKeepsPreparedGenerationOwnedWhenEarlierPremiseReleaseFails(boolean closeFirst) {
+		try (Fixture fixture = new Fixture(false, true)) {
+			fixture.commit();
+			Overlays premise = fixture.applier.state().overlays();
+			fixture.ops.inlinePrepares = false;
+			fixture.commit();
+			assertThat(fixture.applier.prepareInFlight()).isTrue();
+			fixture.applier.suspend();
+			fixture.scheduler.drain();
+			fixture.finishWithQueuedClose(premise, closeFirst,
+					() -> assertThat(fixture.ops.discardedRevisions).containsExactly(2L));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void queuedCloseKeepsMergedGenerationOwnedWhenEarlierPremiseReleaseFails(boolean closeFirst) {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			Overlays premise = fixture.applier.state().overlays();
+			fixture.commit();
+			fixture.ops.discardFailure = new IllegalStateException("generation release failed");
+			fixture.finishWithQueuedClose(premise, closeFirst, () -> {
+				assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+				assertThat(fixture.ops.discardedRevisions).containsExactly(4L);
+			});
+		}
+	}
+
 	@Test
 	void latePreparationReleasesGenerationWhenPremiseReleaseFails() {
 		try (Fixture fixture = new Fixture()) {
@@ -653,6 +720,31 @@ class AdjacencyApplierEagerFoldTest {
 			scheduler.drain();
 		}
 
+		void finishWithQueuedClose(Overlays premise, boolean closeFirst, Runnable verifyOwnership) {
+			assertThat(premise).isNotNull().isNotSameAs(applier.state().overlays());
+			assertThat(workers.pending()).isOne();
+			var failure = new IllegalStateException("worker premise overlay release failed");
+			ops.failingOverlays = premise;
+			ops.overlayFailure = failure;
+			// Deliver both units before the loop sees either, in both possible FIFO orders.
+			if (closeFirst) {
+				applier.requestClose();
+			}
+			assertThat(workers.runNext()).isTrue();
+			if (!closeFirst) {
+				applier.requestClose();
+			}
+			scheduler.drain();
+			assertThat(applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+			assertThat(ops.overlayFailure).isNull();
+			assertAll(verifyOwnership::run, () -> {
+				assertThatThrownBy(applier::close).isSameAs(failure);
+				if (ops.discardFailure != null) {
+					assertThat(failure.getSuppressed()).containsExactly(ops.discardFailure);
+				}
+			});
+		}
+
 		void finishAfterCloseWithFailedBaseRelease() {
 			applier.requestClose();
 			scheduler.drain();
@@ -732,6 +824,8 @@ class AdjacencyApplierEagerFoldTest {
 		final List<Long> mergedThrough = new ArrayList<>();
 		RuntimeException failureAfterRelease;
 		RuntimeException overlayFailure;
+		RuntimeException discardFailure;
+		Overlays failingOverlays;
 		Overlays replayOverlays;
 		Overlays lastReleasedOverlays;
 		boolean inlinePrepares = true;
@@ -864,7 +958,7 @@ class AdjacencyApplierEagerFoldTest {
 		@Override
 		public void releaseOverlays(Overlays overlays) {
 			lastReleasedOverlays = overlays;
-			if (overlayFailure != null) {
+			if (overlayFailure != null && (failingOverlays == null || failingOverlays == overlays)) {
 				RuntimeException failure = overlayFailure;
 				overlayFailure = null;
 				throw failure;
@@ -874,6 +968,9 @@ class AdjacencyApplierEagerFoldTest {
 		@Override
 		public void releaseGeneration(Generation generation) {
 			discardedRevisions.add(generation.revision);
+			if (discardFailure != null) {
+				throw discardFailure;
+			}
 		}
 
 		@Override

@@ -332,12 +332,28 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 	}
 
-	// A terminal outcome still owns its result even when dropping the worker's premise fails.
-	private void releasePremise(AdjacencyState<B, O> premise) {
+	// Until the premise is dropped, the worker result has no other owner. Even a queued close
+	// still drains the inbox before publishing CLOSED, so failLoop cannot recover that result.
+	private <T> void releasePremise(AdjacencyState<B, O> premise, T result, Consumer<T> discard) {
 		if (closed) {
+			// The terminal path in the caller always discards its result.
 			releaseAfterClose(premise::release);
-		} else {
+			return;
+		}
+		try {
 			premise.release();
+		} catch (RuntimeException | Error failure) {
+			if (result != null) {
+				try {
+					discard.accept(result);
+				} catch (RuntimeException | Error secondary) {
+					if (secondary != failure) {
+						failure.addSuppressed(secondary);
+					}
+				}
+			}
+			rememberReleaseFailure(failure);
+			throw failure;
 		}
 	}
 
@@ -866,8 +882,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (cleanup != null) {
 			rememberReleaseFailure(cleanup);
 		}
-		releasePremise(predecessor);
 		G generation = outcome.succeeded() ? outcome.result() : null;
+		releasePremise(predecessor, generation, ops::releaseGeneration);
 		AdjacencyState<B, O> current = published.get();
 		if (closed || current.status() != Status.SERVING || current.appliedRevision() != first - 1
 				|| current.gapFromRevision() <= revision || current.base() != predecessor.base()
@@ -1208,8 +1224,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void onMerged(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Outcome<G> outcome) {
 		compactionInFlight = false;
-		releasePremise(premise);
 		G merged = outcome.succeeded() ? outcome.result() : null;
+		releasePremise(premise, merged, ops::releaseGeneration);
 		if (merged == null) {
 			if (ops.transientRefusal(outcome.failure())) {
 				logger.debug("Adjacency range merge {} refused by the memory account; the exact overlays stay", plan,
@@ -1249,7 +1265,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		Fold<B> fold = outcome.succeeded() ? outcome.result() : null;
 		if (fold == null) {
 			compactionInFlight = false;
-			premise.release();
+			releasePremise(premise, null, ops::releaseBase);
 			if (closed || suspended) {
 				return;
 			}
@@ -1277,7 +1293,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		AdjacencyState<B, O> current = published.get();
 		boolean valid = !closed && prefixUnchanged(premise, current, plan.prefixCount());
 		compactionInFlight = false;
-		releasePremise(premise);
+		releasePremise(premise, fold.base(), ops::releaseBase);
 		if (!valid) {
 			ops.releaseBase(fold.base());
 			afterPublish();
