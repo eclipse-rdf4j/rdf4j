@@ -709,6 +709,9 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.begin();
 			writer.add(dictionarySubject(0), PREDICATE, before);
 			writer.add(dictionarySubject(1), PREDICATE, before);
+			var tag = VF.createIRI("urn:inventory:tag");
+			writer.add(dictionarySubject(1), tag, VF.createIRI("urn:a"));
+			writer.add(dictionarySubject(1), tag, VF.createIRI("urn:b"));
 			// A complete four-digit list admits this ID, but the original filter must reject it.
 			writer.add(dictionarySubject(2), PREDICATE, VF.createLiteral("inventory-7773x"));
 			for (int i = 3; i <= 262144; i++) {
@@ -754,6 +757,26 @@ class LmdbPairedReadViewAdmissionTest {
 
 	private static void assertDigitRoutes(SailRepositoryConnection reader, String query, List<String> expected) {
 		String wildcard = query.replace("<" + PREDICATE + ">", "?p");
+		String optional = wildcard.replace("SELECT ?s", "SELECT ?s ?tag")
+				.replace(" }", " OPTIONAL { ?s <urn:inventory:tag> ?tag } }");
+		var shared = dictionarySubject(1).stringValue();
+		var untagged = expected.stream().filter(subject -> !shared.equals(subject)).findFirst().orElseThrow();
+		var bindings = List.of(shared + " urn:a", shared + " urn:b", untagged + " -").stream().sorted().toList();
+		for (var strategy : List.of("auto", "irKernelWildcardInterpreted", "irKernelWildcard")) {
+			var joined = (SailTupleQuery) reader.prepareTupleQuery(optional);
+			if (!strategy.equals("auto")) {
+				joined.setForcedLmdbExecutionStrategy(strategy);
+			}
+			try (var rows = joined.evaluate()) {
+				assertEquals(bindings, rows.stream()
+						.map(row -> row.getValue("s").stringValue() + " "
+								+ (row.hasBinding("tag") ? row.getValue("tag").stringValue() : "-"))
+						.sorted()
+						.toList());
+			}
+			String plan = joined.explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.matches("(?s).*lexicalCandidateScansActual=1\\b.*"), plan);
+		}
 		for (var strategy : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
 			var search = (SailTupleQuery) reader.prepareTupleQuery(wildcard);
 			search.setForcedLmdbExecutionStrategy(strategy);
