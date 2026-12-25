@@ -41,9 +41,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -775,6 +777,90 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			logger.setLevel(previous);
 			logger.detachAppender(events);
 			events.stop();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "inline", "missing", "unavailable" })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void mixedDigitPostingsRequireEveryLiteralAndRetainUnclassifiedRoots(String mode) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(domain.keyCount()).thenReturn(2050L);
+		when(domain.quadsBeforeKey(2050L)).thenReturn(2055L);
+		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		when(domain.pageCursor(2, 3)).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true);
+		when(cursor.quads()).thenReturn(7L);
+		when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn(5L);
+		when(cursor.roots()).thenReturn(2);
+		long resource = ValueIds.createId(ValueIds.T_URI, 2049);
+		boolean readable = mode.equals("inline");
+		long mixed = readable ? Values.packLiteral(SimpleValueFactory.getInstance().createLiteral("0824"))
+				: ValueIds.createId(ValueIds.T_LITERAL, 2050);
+		when(cursor.rootAt(0)).thenReturn(resource);
+		when(cursor.rootAt(1)).thenReturn(mixed);
+		var reader = mock(ValueStore.WorkerDictionaryReader.class);
+		if (mode.equals("missing")) {
+			when(reader.readLexical(eq(mixed), any())).thenThrow(ValueStore.MissingRetainedValueException.class);
+		} else if (!readable) {
+			when(reader.readLexical(eq(mixed), any())).thenReturn(null);
+		}
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true));
+		try (var accumulator = new LmdbLexicalAccumulator(reader, format, () -> false);
+				var workers = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 262144L,
+						LmdbLexicalAnchors.ALL, i -> false, 524289);
+				var table = LmdbPageSummaries.create(1, account)) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = 1;
+			assertThat(table.install(slot, 3, 0, words, 0)).isTrue();
+			assertThat(table.install(slot, 3, 1, words, 0)).isTrue();
+			words[1] = 0;
+			words[5] = -1;
+			assertThat(table.install(slot, 3, 2, words, 0)).isTrue();
+			var summary = workers.characters(slot);
+			char[] text = "1234".toCharArray();
+			for (int i = 1; i <= 2048; i++) {
+				summary.add(ValueIds.createId(ValueIds.T_LITERAL, i), text, 4, 4, 1);
+			}
+			assertThat(summary.admitMixedPage(2)).isTrue();
+			assertThat(accumulator.collectMixedLiteral(mixed, 5, summary)).isEqualTo(readable);
+			assertThat(accumulator.missingRecord()).isEqualTo(mode.equals("missing"));
+			assertThat(accumulator.unavailable()).isEqualTo(mode.equals("unavailable"));
+			var plane = table.plane(slot);
+			plane.changes = LmdbLexicalChanges.mixedPages(plane, domain, workers, slot, account);
+			assertThat(plane.characters).isNull();
+			// Neither a candidate posting nor an attempted negative mask certifies a mixed page.
+			table.publishTrigramMatches(slot, 2, 1, new long[1], 2);
+			assertThat(table.trigramDecision(slot, 2, 1, 0)).isZero();
+			assertThat(table.trigramDecision(slot, 2, 1, 1)).isZero();
+			assertThat(table.copyTrigramMatches(slot, 2, 1, new long[1], 2)).isFalse();
+			for (String needle : List.of("0824", "9999")) {
+				boolean hit = needle.equals("0824");
+				var profile = LmdbLexicalChanges.profile(plane, 0, needle, false);
+				var stream = LmdbLexicalChanges.batches(plane, null, PREDICATE, needle, false, null);
+				if (!readable) {
+					assertThat(plane.changes).isNull();
+					assertThat(profile).isNull();
+					assertThat(stream).isNull();
+					continue;
+				}
+				var base = LmdbLexicalChanges.postings(plane);
+				assertThat(base.candidates(needle, false)).containsExactly(hit ? new long[] { mixed } : new long[0]);
+				assertThat(profile.maximumIds()).isEqualTo(hit ? 2 : 1);
+				assertThat(profile.smallListEntries()).isEqualTo(hit ? 1 : 0);
+				assertThat(profile.independentDriver()).isFalse();
+				long[] ids = new long[4096];
+				assertThat(stream.applyAsInt(ids)).isOne();
+				assertThat(ids[0]).isEqualTo(resource);
+				if (hit) {
+					assertThat(stream.applyAsInt(ids)).isOne();
+					assertThat(ids[0]).isEqualTo(mixed);
+				}
+				assertThat(stream.applyAsInt(ids)).isZero();
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
