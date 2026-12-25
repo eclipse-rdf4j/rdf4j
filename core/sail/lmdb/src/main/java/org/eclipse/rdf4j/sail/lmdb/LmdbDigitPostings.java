@@ -555,11 +555,12 @@ final class LmdbDigitPostings implements AutoCloseable {
 		return true;
 	}
 
-	record Probe(int key, int entries) {
+	record Probe(int key, int entries, int otherKey, int otherEntries) {
 	}
 
 	Probe probe(String needle, int width, int limit) {
-		int best = -1;
+		int best = -1, other = -1;
+		int smallest = limit + 1, second = limit + 1;
 		int run = 0;
 		int key = 0;
 		for (int i = 0; i < needle.length(); i++) {
@@ -570,37 +571,69 @@ final class LmdbDigitPostings implements AutoCloseable {
 				continue;
 			}
 			key = (key * 10 + digit) % counts.length;
-			if (++run >= width) {
-				int size = 0;
-				for (var part = this; part != null && size <= limit; part = part.next) {
-					size += part.counts[key];
+			if (++run < width || key == best || key == other) {
+				continue;
+			}
+			int size = 0;
+			for (var part = this; part != null && size < second; part = part.next) {
+				size += part.counts[key];
+			}
+			if (size < smallest) {
+				if (size == 0) {
+					return new Probe(key, 0, -1, 0);
 				}
-				if (size <= limit) {
-					limit = size;
-					best = key;
-					if (size == 0) {
-						break;
-					}
-				}
+				other = best;
+				second = smallest;
+				best = key;
+				smallest = size;
+			} else if (size < second) {
+				other = key;
+				second = size;
 			}
 		}
-		return best < 0 ? null : new Probe(best, limit);
+		if (best < 0) {
+			return null;
+		}
+		// Keep both decodes inside the small-list budget. A much larger second list can
+		// cost more than checking the few surviving values from the first one.
+		return other >= 0 && second <= 2 * smallest && second <= limit - smallest
+				? new Probe(best, smallest, other, second)
+				: new Probe(best, smallest, -1, 0);
 	}
 
 	long[] candidates(Probe probe) {
-		long[] result = new long[probe.entries];
-		int size = 0;
-		for (var part = this; part != null; part = part.next) {
-			size = part.decode(probe.key, result, size);
-		}
-		Arrays.sort(result);
+		long[] result = new long[probe.entries + probe.otherEntries];
+		int split = sorted(probe.key, result, 0);
+		int end = probe.otherEntries == 0 ? split : sorted(probe.otherKey, result, split);
 		int unique = 0;
-		for (long id : result) {
-			if (unique == 0 || result[unique - 1] != id) {
-				result[unique++] = id;
+		for (int i = 0, j = split; i < split; i++) {
+			long id = result[i];
+			if (unique != 0 && result[unique - 1] == id) {
+				continue;
 			}
+			if (probe.otherEntries != 0) {
+				while (j < end && result[j] < id) {
+					j++;
+				}
+				if (j == end) {
+					break;
+				}
+				if (result[j] != id) {
+					continue;
+				}
+			}
+			result[unique++] = id;
 		}
-		return unique == size ? result : Arrays.copyOf(result, unique);
+		return unique == result.length ? result : Arrays.copyOf(result, unique);
+	}
+
+	private int sorted(int key, long[] result, int start) {
+		int end = start;
+		for (var part = this; part != null; part = part.next) {
+			end = part.decode(key, result, end);
+		}
+		Arrays.sort(result, start, end);
+		return end;
 	}
 
 	private int decode(int key, long[] output, int size) {

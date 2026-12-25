@@ -829,7 +829,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var probe = digitProbe(needle, lists);
 		if (probe != null) {
 			int n = probe.entries();
-			return new LexicalPostingProfile(n, 0, n, sortUnits(n), 0);
+			int other = probe.otherEntries();
+			return new LexicalPostingProfile(n, 0, n + other, sortUnits(n) + sortUnits(other), 0);
 		}
 		if (lists != null) {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
