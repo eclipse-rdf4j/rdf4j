@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -68,9 +69,9 @@ final class LmdbQueryResultCache {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
-	/** What makes two evaluations the same query: the algebra, its inputs, the dataset and inferencing. */
+	/** Include the default locale because LCASE and UCASE use it when evaluating strings. */
 	record Key(QuerySnapshot query, Set<Resource> defaultGraphs, Set<Resource> namedGraphs,
-			boolean explicitReadDataset, boolean includeInferred) {
+			boolean explicitReadDataset, boolean includeInferred, Locale locale) {
 
 		/**
 		 * Freeze repeatable VALUES sources on the evaluation's private algebra tree. The key and the execution thus see
@@ -104,7 +105,7 @@ final class LmdbQueryResultCache {
 			return new Key(new QuerySnapshot(bytes.toByteArray()),
 					dataset == null ? null : snapshotGraphs(dataset.getDefaultGraphResources()),
 					dataset == null ? null : snapshotGraphs(dataset.getNamedGraphResources()),
-					dataset != null && dataset.isExplicitReadDataset(), includeInferred);
+					dataset != null && dataset.isExplicitReadDataset(), includeInferred, Locale.getDefault());
 		}
 
 		private static Set<Resource> snapshotGraphs(Set<Resource> graphs) {
@@ -247,8 +248,9 @@ final class LmdbQueryResultCache {
 			}
 			boolean hasNext = source.hasNext();
 			if (!hasNext) {
-				// The caller has seen every row: keep them unless a write happened since the evaluation opened.
-				if (rows != null && currentRevision.getAsLong() == revision) {
+				// Only publish a complete result if the data revision and evaluation locale still match.
+				if (rows != null && currentRevision.getAsLong() == revision
+						&& key.locale().equals(Locale.getDefault())) {
 					store(key, revision, rows);
 				}
 				rows = null;

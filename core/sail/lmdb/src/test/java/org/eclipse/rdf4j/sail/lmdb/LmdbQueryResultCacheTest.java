@@ -19,6 +19,7 @@ import java.io.Serializable;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -47,6 +48,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 
 /** Tuple queries that ask for the result cache are answered from it until the store's next write. */
 class LmdbQueryResultCacheTest {
@@ -165,6 +171,47 @@ class LmdbQueryResultCacheTest {
 			assertThat(rows(query)).isEqualTo(first);
 			assertThat(stats().hits()).isEqualTo(1);
 		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "LCASE, Istanbul, ist", "UCASE, istanbul, IST" })
+	@DefaultLocale("en")
+	@ResourceLock(Resources.LOCALE)
+	void caseConversionFollowsLocaleAcrossCachedEvaluations(String function, String label, String needle) {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(PERSON, PLACE, VF.createLiteral(label));
+			String sparql = "SELECT ?s WHERE { ?s <" + PLACE + "> ?o FILTER(CONTAINS(" + function
+					+ "(STR(?o)), '" + needle + "')) }";
+			SailTupleQuery query = hinted(connection, sparql);
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(stats().hits()).isEqualTo(1);
+
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			assertThat(evaluate(sparql, false)).isEmpty();
+			assertThat(rows(query)).isEmpty();
+			assertThat(stats().hits()).isEqualTo(1);
+
+			Locale.setDefault(Locale.ENGLISH);
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(stats().hits()).isEqualTo(2);
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@ResourceLock(Resources.LOCALE)
+	void doesNotPublishResultsAcrossLocaleChanges() {
+		LmdbQueryResultCache cache = new LmdbQueryResultCache(3, 5);
+		var english = key("changing");
+		try (var result = cache.record(english, 1, () -> 1, rows(2))) {
+			result.next();
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			drain(result);
+		}
+		Locale.setDefault(Locale.ENGLISH);
+		assertThat(cache.lookup(english, 1)).isEmpty();
+		assertThat(cache.stats().stores()).isZero();
 	}
 
 	@Test
