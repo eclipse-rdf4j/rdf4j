@@ -210,27 +210,7 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 					var ranges = scanner.planRanges(plane, LmdbAdjacencyCoverage.full(), new long[] { predicate },
 							target);
 					assertThat(ranges).hasSize(target);
-					List<Integer> sizes = new ArrayList<>();
-					for (var range : ranges) {
-						var counter = new AdjacencySourceScanner.GroupConsumer() {
-							int pairs;
-
-							@Override
-							public void begin(long key, long p, int sourcePlane) {
-							}
-
-							@Override
-							public void pair(long neighbor, long context) {
-								pairs++;
-							}
-
-							@Override
-							public void end() {
-							}
-						};
-						scanner.scanRange(plane, LmdbAdjacencyCoverage.full(), range, counter);
-						sizes.add(counter.pairs);
-					}
+					List<Integer> sizes = rangeSizes(scanner, plane, LmdbAdjacencyCoverage.full(), ranges);
 					assertThat(sizes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(statements);
 					int interval = statements / Integer.highestOneBit(target);
 					assertThat(sizes).as("plane %s, target %s", plane, target)
@@ -238,6 +218,83 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void incomingPredicateCutsBalanceSeparatedObjectIds(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		long predicate = uri(10);
+		int statements = 8192;
+		tripleStore.startTransaction();
+		for (int i = 0; i < statements; i++) {
+			long object = i == statements - 1 ? uri(1L << 34) : uri(10000 + i);
+			tripleStore.storeTriple(uri(1000 + i), predicate, object, 0, true);
+		}
+		tripleStore.commit();
+
+		try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(tripleStore)) {
+			AdjacencySourceScanner scanner = family.primary();
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var coverage = LmdbAdjacencyCoverage.full();
+			var ranges = scanner.planRanges(plane, coverage, new long[] { predicate }, 8);
+			List<Integer> sizes = rangeSizes(scanner, plane, coverage, ranges);
+			assertThat(sizes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(statements);
+			assertThat(sizes).hasSize(8).allMatch(size -> size > 0 && size <= statements / 4);
+		}
+	}
+
+	@Test
+	void selectedIncomingCutsUseOnlyPinnedObjects(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc").setAutoGrow(false), null);
+		long predicate = uri(10);
+		tripleStore.startTransaction();
+		for (int i = 0; i < 8192; i++) {
+			tripleStore.storeTriple(uri(1000 + i), predicate, uri(10000 + i), 0, true);
+		}
+		tripleStore.storeTriple(uri(9), uri(11), uri(10000), 0, true);
+		tripleStore.commit();
+
+		try (var family = new LmdbAdjacencyBuildTxnFamily(tripleStore, 1)) {
+			var scanner = family.primary();
+			var coverage = LmdbAdjacencyCoverage.selected(new long[] { predicate }, Set.of());
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			// Rotate both metadata pages while keeping the original scan pinned.
+			for (int i = 0; i < 3; i++) {
+				tripleStore.startTransaction();
+				tripleStore.storeTriple(uri(i + 1), predicate, uri(10000), 0, true);
+				tripleStore.commit();
+			}
+			var ranges = scanner.planRanges(plane, coverage, new long[] { predicate }, 8);
+			assertThat(ranges).hasSize(8);
+			assertThat(rangeSizes(scanner, plane, coverage, ranges).stream().mapToInt(Integer::intValue).sum())
+					.isEqualTo(8192);
+		}
+	}
+
+	private static List<Integer> rangeSizes(AdjacencySourceScanner scanner, int plane, LmdbAdjacencyCoverage coverage,
+			AdjacencySourceScanner.ScanRange[] ranges) throws Exception {
+		List<Integer> sizes = new ArrayList<>();
+		for (var range : ranges) {
+			var counter = new AdjacencySourceScanner.GroupConsumer() {
+				int pairs;
+
+				@Override
+				public void begin(long key, long p, int sourcePlane) {
+				}
+
+				@Override
+				public void pair(long neighbor, long context) {
+					pairs++;
+				}
+
+				@Override
+				public void end() {
+				}
+			};
+			scanner.scanRange(plane, coverage, range, counter);
+			sizes.add(counter.pairs);
+		}
+		return sizes;
 	}
 
 	@Test
