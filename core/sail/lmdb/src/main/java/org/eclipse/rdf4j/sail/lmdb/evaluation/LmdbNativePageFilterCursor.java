@@ -131,7 +131,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			cursor.probe = row.source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
 			if (recipe != null && cursor.view != null) {
-				cursor.candidates = LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
+				cursor.candidates = LmdbNativeLexicalCandidates.absentLanguage(cursor.view, filter, pattern.o.slot, row)
+						? LmdbNativeLexicalCandidates.empty()
+						: LmdbNativeLexicalCandidates.resolve(cursor.view, recipe, row, null, 0, start);
 			}
 			if (cursor.candidates == null) {
 				if (!canScanPages) {

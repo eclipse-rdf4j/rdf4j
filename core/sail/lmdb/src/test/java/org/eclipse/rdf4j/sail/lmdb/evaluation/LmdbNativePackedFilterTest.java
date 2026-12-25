@@ -51,6 +51,74 @@ class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void skipsPostingsForAbsentLanguage(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var p = VF.createIRI("urn:label");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				connection.add(i == 0 ? p : VF.createIRI("urn:s" + i), VF.createIRI("urn:type"),
+						VF.createIRI("urn:company"));
+			}
+			for (int i = 0; i < 262144; i++) {
+				connection.add(p, p, VF.createLiteral((i == 0 ? "Helmet " : "Other ") + i, "en"));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String search = "CONTAINS(LCASE(STR(?o)), 'helmet')";
+			String tag = "LANG(?o) = 'fr'";
+			String select = "SELECT ?o WHERE { ?s <urn:label> ?o FILTER(" + search + " && " + tag + ") }";
+			String count = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(" + tag + " && " + search + ") }";
+			String joined = count.replace("WHERE {", "WHERE { ?s <urn:type> <urn:company> .");
+			String grouped = select.replace("SELECT ?o", "SELECT ?language (COUNT(*) AS ?n)")
+					+ " GROUP BY (LANG(?o) AS ?language)";
+			for (String query : List.of(select, count, joined, grouped)) {
+				String work = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).as(query)
+						.contains("lexicalAbsentLanguageActual=1")
+						.doesNotContain("lexicalCandidateScansActual=", "lexicalLanguageRejectsActual=");
+			}
+			try (var rows = connection.prepareTupleQuery(select).evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			try (var rows = connection.prepareTupleQuery(count).evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("0");
+			}
+			try (var rows = connection.prepareTupleQuery(grouped).evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			try (var rows = connection.prepareTupleQuery(select.replace(" && ", " || ")).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o").stringValue())).containsExactly("Helmet 0");
+			}
+			try (var rows = connection.prepareTupleQuery(select.replace(tag, "'en' = LANG(?o)")).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o").stringValue())).containsExactly("Helmet 0");
+			}
+			var added = VF.createLiteral("Helmet rouge", "fr");
+			connection.add(p, p, added);
+			try (var rows = connection.prepareTupleQuery(grouped).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("language").stringValue())).containsExactly("fr");
+			}
+			try (var rows = connection.prepareTupleQuery(joined).evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("1");
+			}
+			try (var rows = connection.prepareTupleQuery(select).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(added);
+			}
+			try (var rows = connection.prepareTupleQuery(count).evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("1");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")

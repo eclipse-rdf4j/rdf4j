@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.ToIntFunction;
 
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Str;
@@ -1251,6 +1252,25 @@ final class LmdbNativeLexicalCandidates {
 			key = key << 8 | c;
 		}
 		return key;
+	}
+
+	static boolean absentLanguage(NativeAdjacency view, NativeBooleanFilter filter, int slot, RowState row) {
+		String tag = LmdbNativePagePredicate.requiredLanguage(filter, slot);
+		if (tag == null) {
+			return false;
+		}
+		// Histogram keys retain the stored spelling. A transformed tag may match a different key.
+		var policy = row.source.queryExecutionPolicy();
+		if (policy == null || policy.langTagCase() != LangTagCase.PRESERVE || view.languageCount(tag) != 0) {
+			return false;
+		}
+		row.cursorCancellation().checkpointNow();
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalAbsentLanguageActual", 1);
+		return true;
+	}
+
+	static LmdbNativeLexicalCandidates empty() {
+		return new LmdbNativeLexicalCandidates(new long[0], new long[0], null);
 	}
 
 	static LmdbNativeLexicalCandidates resolve(NativeAdjacency view, Recipe recipe, RowState row) {

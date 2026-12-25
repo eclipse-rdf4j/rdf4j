@@ -190,6 +190,34 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 				: new ResourceFilter(predicate.iriPrefix, 1, -1, 0);
 	}
 
+	// A necessary equality may disprove a FILTER even when other conjuncts can error.
+	// Never descend through a disjunction or a negation.
+	static String requiredLanguage(NativeBooleanFilter filter, int slot) {
+		filter = LmdbNativeStructuralPlan.inspect(filter);
+		if (filter instanceof FragmentTruthFilter fragment) {
+			filter = fragment.exactFilter();
+		}
+		if (filter instanceof BooleanCombinationFilter both && both.conjunction) {
+			String left = requiredLanguage(both.left, slot);
+			return left != null ? left : requiredLanguage(both.right, slot);
+		}
+		if (filter instanceof LmdbNativeCompiledBoolean scalar && scalar.requiredMask() == 1L << slot) {
+			var plan = scalar.scalarPlan();
+			if (plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == scalar.requiredMask()) {
+				return requiredLanguage(plan.expression(), plan.frozenSlotResolver(), slot);
+			}
+		}
+		return null;
+	}
+
+	private static String requiredLanguage(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
+		if (expr instanceof And both) {
+			String left = requiredLanguage(both.getLeftArg(), slots, slot);
+			return left != null ? left : requiredLanguage(both.getRightArg(), slots, slot);
+		}
+		return expr instanceof Compare comparison ? languageTag(comparison, slots, slot) : null;
+	}
+
 	// Only total, pure functions of the tag string can be reduced independently of the row.
 	static Predicate<String> languages(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);

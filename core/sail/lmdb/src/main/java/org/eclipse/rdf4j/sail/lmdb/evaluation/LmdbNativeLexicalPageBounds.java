@@ -277,7 +277,7 @@ final class LmdbNativeLexicalPageBounds {
 					if (!view.visitLanguageCounts(emit) || results.size() > limit) {
 						return null;
 					}
-				} else {
+				} else if (!LmdbNativeLexicalCandidates.absentLanguage(view, filter.filter, slot, row)) {
 					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
 					if (candidates == null || !groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
 						return null;
@@ -456,6 +456,9 @@ final class LmdbNativeLexicalPageBounds {
 							return countFromSubjects(row, start, check, handle, outgoing, hits, memory);
 						}
 					}
+				}
+				if (LmdbNativeLexicalCandidates.absentLanguage(labels, start.filter(), slot, row)) {
+					return BigInteger.ZERO;
 				}
 				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, memory, check.size(handle));
 				if (candidates == null) {
@@ -675,6 +678,9 @@ final class LmdbNativeLexicalPageBounds {
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (view == null) {
 					return null;
+				}
+				if (recipe != null && LmdbNativeLexicalCandidates.absentLanguage(view, input.filter, slot, row)) {
+					return BigInteger.ZERO;
 				}
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
