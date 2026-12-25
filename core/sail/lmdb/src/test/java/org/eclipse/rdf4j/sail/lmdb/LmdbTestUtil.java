@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 public final class LmdbTestUtil {
 	private static final int DELETE_RETRY_ATTEMPTS = 5;
@@ -244,6 +245,25 @@ public final class LmdbTestUtil {
 		try (SailClosable publication = store.getBackingStore().getExplicitSailSource().beginPublication()) {
 			return observation.call();
 		}
+	}
+
+	/**
+	 * Lets a closed store say that its predicate domains are complete and of the given version, as a clean close of a
+	 * build with that version does. The domains stay as they are.
+	 */
+	static void setQualifiedRdfTermDomainsVersion(File directory, LmdbStoreConfig config, String version)
+			throws IOException {
+		StoreProperties properties = new StoreProperties(directory);
+		if (!properties.load()) {
+			throw new IOException("No store properties in " + directory);
+		}
+		PreparedBulkStore.Snapshot closed = PreparedBulkStore.captureDomainQualification(directory.toPath(),
+				properties, config);
+		properties.setRdfTermDomainsVersion(version);
+		properties.setRdfTermDomainQualification(new RdfTermDomainQualification.Witness(version,
+				closed.values().transactionId(), closed.triples().transactionId(), closed.values().generation())
+						.encode());
+		properties.save();
 	}
 
 	/** Reads a predicate guarantee once, as the planner of a query does; a writer at work must not hide it. */

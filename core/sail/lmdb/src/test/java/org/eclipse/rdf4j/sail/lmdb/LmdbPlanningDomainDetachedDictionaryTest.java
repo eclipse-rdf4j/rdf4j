@@ -51,7 +51,7 @@ class LmdbPlanningDomainDetachedDictionaryTest {
 	private static final String NS = "urn:detached-planning:";
 	private static final IRI VALUE = VF.createIRI(NS + "value");
 	private static final IRI OTHER = VF.createIRI(NS + "other");
-	private static final String SERVED = "rdf-term-domain-v6";
+	private static final String SERVED = "rdf-term-domain-v7";
 
 	/** The domain of VALUE (integers from 50 to 99) proves it empty. */
 	private static final String IRI_OBJECTS = "SELECT ?s WHERE { ?s <" + VALUE + "> ?o FILTER(isIRI(?o)) }";

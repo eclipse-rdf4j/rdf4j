@@ -234,7 +234,9 @@ class TripleStore implements Closeable {
 	private static final int FRONTIER_MUTATION_JOURNAL_CAPACITY = 16_384;
 	// v5: RdfTermDomain.Fact.CANONICAL_BOOLEAN appended (shifts the persisted datatype bits; forces a rebuild on open)
 	// v6: qualification covers all committed writers; incomplete historical v5 tables are rebuilt or withheld.
-	private static final String PREDICATE_OBJECT_DOMAINS_VERSION = "rdf-term-domain-v6";
+	// v7: v6 stores may hold an initial run import whose rows are not in the domains, although they were closed as
+	// qualified. Nothing else tells them apart, so every v6 table is rebuilt or withheld.
+	private static final String PREDICATE_OBJECT_DOMAINS_VERSION = "rdf-term-domain-v7";
 	private static final long PREDICATE_OBJECT_DOMAIN_ENCODING_MAGIC = 0x52444654444f4d31L;
 	private static final int PREDICATE_OBJECT_DOMAIN_BYTES = Long.BYTES * 4;
 	private static final int PREDICATE_OBJECT_DOMAIN_DEGRADATION_BYTES = Long.BYTES * 2;

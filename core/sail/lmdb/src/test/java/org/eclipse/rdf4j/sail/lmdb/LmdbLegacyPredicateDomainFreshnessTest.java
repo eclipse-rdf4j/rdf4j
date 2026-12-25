@@ -61,7 +61,7 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String FIXTURE_RESOURCE = "/lmdb-compat/legacy-predicate-domain-freshness-v2.zip";
 	private static final String SCHEMA = "rdf-term-domain-v5";
-	private static final String CURRENT_SCHEMA = "rdf-term-domain-v6";
+	private static final String CURRENT_SCHEMA = "rdf-term-domain-v7";
 	private static final List<String> PROFILE_FILES = List.of("namespaces.dat", "store.properties",
 			"triples/data.mdb", "values/data.mdb");
 	private static final Set<String> COPIED = Set.of("namespaces.dat", "store.properties", "triples/data.mdb",

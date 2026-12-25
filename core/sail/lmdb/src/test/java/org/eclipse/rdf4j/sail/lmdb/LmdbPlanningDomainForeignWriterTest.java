@@ -117,7 +117,7 @@ class LmdbPlanningDomainForeignWriterTest {
 		values = backing.valueStore();
 		predicate = values.getId(VALUE);
 		assertTrue(triples.tracksNativeOwnership(), "a store created here must know each of its native commits");
-		served = "rdf-term-domain-v6";
+		served = "rdf-term-domain-v7";
 		refused = served + "-unreadable";
 		RdfTermDomain domain = LmdbTestUtil.knownRdfTermDomain(store, VALUE).orElseThrow();
 		assertEquals(new RdfTermDomain.IntegerRange(50L, 99L), domain.integerRange().orElseThrow());

@@ -101,7 +101,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 			assertRows(fixture.backing);
 			StoreProperties reopened = new StoreProperties(directory.toFile());
 			assertTrue(reopened.load());
-			assertEquals("rdf-term-domain-v6", reopened.getRdfTermDomainsVersion());
+			assertEquals("rdf-term-domain-v7", reopened.getRdfTermDomainsVersion());
 		}
 		assertReopen(directory, predicateId);
 	}
@@ -197,14 +197,14 @@ class LmdbDeferredDomainDurablePublicationTest {
 					assertTrue(withdrawn.load());
 					assertNull(withdrawn.getRdfTermDomainsVersion(), "the competing withdrawal reached disk");
 					// Exercise the collaborator boundary: the in-memory value alone is not a saved receipt.
-					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v6");
+					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v7");
 				}
 				fixture.completion.get(30, TimeUnit.SECONDS);
 				StoreProperties persisted = new StoreProperties(directory.toFile());
 				assertTrue(persisted.load());
 				Optional<RdfTermDomain> result = pairedDomain(fixture.backing, predicateId);
 				if (result.isPresent()) {
-					assertEquals("rdf-term-domain-v6", persisted.getRdfTermDomainsVersion(),
+					assertEquals("rdf-term-domain-v7", persisted.getRdfTermDomainsVersion(),
 							"qualification must follow a save that actually contains the accepted profile");
 					assertEquals(RdfTermDomain.IRI, result.orElseThrow());
 				} else {
@@ -299,7 +299,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 					StoreProperties moved = new StoreProperties(directory.toFile());
 					assertTrue(moved.load());
 					assertNull(moved.getRdfTermDomainsVersion(), "the replacement has reached the target file");
-					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v6");
+					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v7");
 				}
 				awaitQualificationOrWithdrawal(fixture);
 				assertTrue(pairedDomain(fixture.backing, predicateId).isEmpty(),
@@ -311,7 +311,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 				StoreProperties persisted = new StoreProperties(directory.toFile());
 				assertTrue(persisted.load());
 				if (pairedDomain(fixture.backing, predicateId).isPresent()) {
-					assertEquals("rdf-term-domain-v6", persisted.getRdfTermDomainsVersion());
+					assertEquals("rdf-term-domain-v7", persisted.getRdfTermDomainsVersion());
 				}
 			} finally {
 				files.release.countDown();
@@ -350,13 +350,13 @@ class LmdbDeferredDomainDurablePublicationTest {
 					IllegalStateException saveFailure = assertInstanceOf(IllegalStateException.class,
 							failed.getCause());
 					assertSame(fault, saveFailure.getCause());
-					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v6");
+					fixture.properties.setRdfTermDomainsVersion("rdf-term-domain-v7");
 				}
 				fixture.completion.get(30, TimeUnit.SECONDS);
 				StoreProperties persisted = new StoreProperties(directory.toFile());
 				assertTrue(persisted.load());
 				if (pairedDomain(fixture.backing, predicateId).isPresent()) {
-					assertEquals("rdf-term-domain-v6", persisted.getRdfTermDomainsVersion(),
+					assertEquals("rdf-term-domain-v7", persisted.getRdfTermDomainsVersion(),
 							"an uncertain failed save cannot certify the previous profile");
 				}
 				assertRows(fixture.backing);
@@ -1692,7 +1692,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 				}
 				throw failure;
 			}
-			if ("rdf-term-domain-v6".equals(encoded.getProperty(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY))
+			if ("rdf-term-domain-v7".equals(encoded.getProperty(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY))
 					&& armed.compareAndSet(true, false)) {
 				gatedWriter = Thread.currentThread();
 				forced.complete(null);

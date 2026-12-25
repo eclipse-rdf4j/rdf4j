@@ -33,6 +33,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.io.FileUtils;
@@ -56,6 +57,8 @@ import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.base.SailSink;
+import org.eclipse.rdf4j.sail.lmdb.TripleStore.RdfTermDomainStartup;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -287,6 +290,50 @@ class LmdbLearnedSidecarJournalStampTest {
 	}
 
 	/**
+	 * A store of an earlier domain version is scanned at the same open that finds evidence of a lost commit. The skip
+	 * comes first. Where it fails, the commit that publishes the scanned domains makes it, and neither changes a
+	 * statement that the scan has read.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void theDomainsOfAnOutdatedStoreAreScannedInTheStateThatTheSkipLeaves(boolean skipFails, @TempDir Path directory)
+			throws Exception {
+		File data = directory.resolve("data").toFile();
+		long lost = loseTheLastCommit(data, directory.resolve("earlier").toFile(), false, storeConfig());
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+		LmdbTestUtil.setQualifiedRdfTermDomainsVersion(data, config, "rdf-term-domain-v6");
+		List<DomainScan> scans = new CopyOnWriteArrayList<>();
+		ArrayDeque<Integer> failures = new ArrayDeque<>();
+		LmdbStore store = new LmdbStore(data, config) {
+			@Override
+			LmdbSailStore createBackingStore(File storeDirectory, StoreProperties properties,
+					LmdbStoreConfig storeConfig) throws IOException {
+				return openRecordingScans(storeDirectory, properties, storeConfig, scans, failures, skipFails);
+			}
+		};
+		store.init();
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			assertTrue(failures.isEmpty(), "COVERAGE_PREREQUISITE: the staged failure was met");
+			assertEquals(List.of(RdfTermDomainStartup.REBUILD_ALL),
+					scans.stream().map(DomainScan::startup).distinct().toList());
+			// A commit of the index worker to the dictionary can make the store scan again: the last scan is published.
+			DomainScan scan = scans.get(scans.size() - 1);
+			assertEquals(skipFails ? lost - 1L : lost + 1L, scan.sequence(), "the sequence that the scan has seen");
+			assertEquals(lost + 1L, triples.latestFrontierMutationSequence(), "the lost sequence is skipped");
+			assertEquals(scan.transaction() + 1L, triples.lastTransactionId(),
+					"only the publication may follow the scanned transaction");
+			assertTrue(LmdbTestUtil.knownRdfTermDomain(store, VF.createIRI("urn:test:sidecar-stamp:predicate"))
+					.orElseThrow()
+					.has(RdfTermDomain.Fact.LITERAL));
+		} finally {
+			store.shutDown();
+		}
+		assertNoEvidenceOfLostCommits(data);
+	}
+
+	/**
 	 * The header of a sidecar in its direct place has no checksum. A damaged one must neither exhaust the statement
 	 * sequence nor keep the store from opening.
 	 */
@@ -472,6 +519,42 @@ class LmdbLearnedSidecarJournalStampTest {
 						}
 					};
 					failures.add(skipFailure);
+					return triples;
+				});
+	}
+
+	private record DomainScan(RdfTermDomainStartup startup, long transaction, long sequence) {
+	}
+
+	/** Opens a store that records its domain scans. Its first native triples commit, the skip, can return an error. */
+	private static LmdbSailStore openRecordingScans(File data, StoreProperties storeProperties, LmdbStoreConfig config,
+			List<DomainScan> scans, ArrayDeque<Integer> failures, boolean skipFails) throws IOException {
+		return new LmdbSailStore(data, storeProperties, config, null,
+				(directory, properties, storeConfig, values) -> {
+					TripleStore triples = new TripleStore(directory, properties, storeConfig, values) {
+						@Override
+						int commitWriteTransaction(long transaction) {
+							Integer failure = failures.poll();
+							if (failure == null) {
+								return super.commitWriteTransaction(transaction);
+							}
+							// A failed native commit frees the transaction as well.
+							mdb_txn_abort(transaction);
+							return failure;
+						}
+
+						@Override
+						DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(Txn triplesRead,
+								ValueStore.ReadSnapshot valuesRead) throws IOException {
+							long sequence = latestFrontierMutationSequence();
+							DeferredRdfTermDomainPlan plan = super.scanDeferredRdfTermDomains(triplesRead, valuesRead);
+							scans.add(new DomainScan(plan.startup(), plan.tripleTransaction(), sequence));
+							return plan;
+						}
+					};
+					if (skipFails) {
+						failures.add(IO_ERROR);
+					}
 					return triples;
 				});
 	}
