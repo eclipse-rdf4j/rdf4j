@@ -728,6 +728,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	boolean patternRightActive;
 	LmdbAdaptiveLongArray patternBatchMemory;
 	int patternBatchCapacityRows;
+	int patternPageRows;
 	int patternBatchRows;
 	int patternBatchPosition;
 	int patternScalarRows;
@@ -917,7 +918,11 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 			if (patternBatchMemory != null) {
 				long[] patternBatch = patternBatchMemory.values();
 				if (patternBatchPosition >= patternBatchRows) {
-					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
+					int previousRows = patternBatchRows;
+					patternBatchRows = patternCursor.fill(patternBatch, patternPageRows);
+					if (previousRows > 0 && patternBatchRows > 0) {
+						patternPageRows = JoinCursor.nextPatternPage(patternPageRows, patternBatchCapacityRows);
+					}
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
 						return false;
@@ -955,6 +960,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 		}
 		patternBatchMemory = memory;
 		patternBatchCapacityRows = rows;
+		patternPageRows = JoinCursor.firstPatternPage(row, rows);
 	}
 
 	private boolean bindPattern(long[] quad, int offset) {

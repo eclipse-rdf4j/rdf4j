@@ -3960,6 +3960,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			return new LmdbNativeCostQuote(startup, materialization, rows, false, false,
 					new LmdbNativeCostQuote.ChunkedWork(streaming, rows, fillRows));
 		}
+		if (resumableRows && fillRows > 1 && !ordinaryParallel && row.remainingDemand().bounded() && rows > 0D
+				&& Double.isFinite(rows)) {
+			SlotPlan patterns = patternsBelowConditions(input, row);
+			if (patterns != null) {
+				// The buffer is filled below the conditions too. Which of them the kernel evaluates while it fills and
+				// which the bridge evaluates per consumed row is not known here: only the pattern reads are certain.
+				var split = LmdbNativePlanExecutionProfile.separateStartup(streaming,
+						LmdbNativePlanExecutionProfile.phases(patterns, row, boundMask,
+								LmdbNativePlanExecutionProfile.Mode.KERNEL, rowFeature).streaming());
+				return new LmdbNativeCostQuote(startup, split.streaming().plus(materialization), rows, false, false,
+						new LmdbNativeCostQuote.ChunkedWork(split.startup(), rows, fillRows));
+			}
+		}
 		return new LmdbNativeCostQuote(startup, streaming.plus(materialization), rows, false, false);
 	}
 
@@ -4014,6 +4027,35 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 			}
 		}
 		return multiJoin.children.length > 0;
+	}
+
+	/**
+	 * The pattern joins a kernel runs to fill its buffer, without the conditions on them: the filters of a join and the
+	 * right side of a MINUS. Null for any other input. An OPTIONAL, a UNION, a separate FILTER or a join of several
+	 * patterns inside another operator is left out, because the row cursors that compete with the kernel open such an
+	 * inner join as a factorized one, and their quotes do not say what that reads before the first row.
+	 */
+	private static SlotPlan patternsBelowConditions(SlotPlan plan, RowState row) {
+		if (plan instanceof MultiJoinPlan join) {
+			MultiJoinPlan patterns = new MultiJoinPlan(join.derivedPlan(row).order, new MaskedFilter[0]);
+			return onlyBufferedPatternWork(patterns) ? patterns : null;
+		}
+		return joinedPatterns(plan);
+	}
+
+	private static SlotPlan joinedPatterns(SlotPlan plan) {
+		if (plan instanceof PatternPlan) {
+			return plan;
+		}
+		if (plan instanceof MinusPlan minus) {
+			return joinedPatterns(minus.left);
+		}
+		if (plan instanceof JoinPlan join) {
+			SlotPlan left = joinedPatterns(join.left);
+			SlotPlan right = left == null ? null : joinedPatterns(join.right);
+			return right == null ? null : new JoinPlan(left, right);
+		}
+		return null;
 	}
 
 	private static LmdbNativeStrategyProposal<NativeUnorderedInput> planProposal(

@@ -301,6 +301,10 @@ final class LmdbNativeAccessFacts {
 			if (residualFields == 0 && pattern.range == null) {
 				// the prefix covers every bound field: a direct lookup that visits exactly the matching rows; the
 				// seek is certain, the matches are an estimate that may turn out empty
+				if (!(retainedVisits >= 0d) && Double.isFinite(pattern.staticEstimate)) {
+					// without a fan-out statistic the matches are a fixed guess; they are part of the relation
+					rows = Math.min(rows, Math.max(0D, pattern.staticEstimate) * scans);
+				}
 				scanned = rows;
 				prefixPopulation = rows;
 				lmdbLow = seek;

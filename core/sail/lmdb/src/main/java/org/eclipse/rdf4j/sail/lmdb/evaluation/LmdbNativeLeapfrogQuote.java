@@ -254,7 +254,8 @@ final class LmdbNativeLeapfrogQuote {
 	/**
 	 * The core's levels in the given variable order, entered {@code entries} times from the chain before it. The
 	 * coordinator builds the levels up to the first one that can be shared among workers, even under a LIMIT; the first
-	 * entry's part of that work is startup.
+	 * entry's part of that work is startup. So is, at any level, a frontier that depends on no earlier level: it is
+	 * built completely the first time its level is entered, once for all workers.
 	 */
 	private static Core levels(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask,
 			double entries, int[] order) {
@@ -306,9 +307,11 @@ final class LmdbNativeLeapfrogQuote {
 				// one keyed only by the entry row is recomputed per entry; one keyed by earlier levels is recomputed
 				// once per distinct prefix up to the deepest such level, never when only deeper levels advance
 				double paid = (member.producedMask() & boundMask) == 0L ? 1D : entries;
+				boolean prefixDependent = false;
 				for (int k = 0; k < d; k++) {
 					if ((member.producedMask() & (1L << order[k])) != 0L) {
 						paid = entries * prefixes[k];
+						prefixDependent = true;
 					}
 				}
 				LmdbNativeCostVector frontierCost;
@@ -348,8 +351,9 @@ final class LmdbNativeLeapfrogQuote {
 					}
 					initialized[m] = true;
 				}
-				// The first root's complete frontier must be built before the cursor can produce a row.
-				double first = coordinator ? Math.min(1d, paid) : 0d;
+				// The first root's complete frontier must be built before the cursor can produce a row, and so must
+				// a later level's frontier that every prefix shares.
+				double first = coordinator || !prefixDependent ? Math.min(1d, paid) : 0d;
 				startup = startup.plus(frontierCost.scale(first));
 				LmdbNativeCostVector repeated = frontierCost.scale(paid - first);
 				if (coordinator) {

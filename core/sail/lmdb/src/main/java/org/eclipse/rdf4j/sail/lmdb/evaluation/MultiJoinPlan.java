@@ -1799,6 +1799,7 @@ final class JoinCursor implements FactorizedRowCursor {
 	boolean patternRightActive;
 	LmdbAdaptiveLongArray patternBatchMemory;
 	int patternBatchCapacityRows;
+	int patternPageRows;
 	int patternBatchRows;
 	int patternBatchPosition;
 	int patternScalarRows;
@@ -1993,7 +1994,11 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (patternBatchMemory != null) {
 				long[] patternBatch = patternBatchMemory.values();
 				if (patternBatchPosition >= patternBatchRows) {
-					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
+					int previousRows = patternBatchRows;
+					patternBatchRows = patternCursor.fill(patternBatch, patternPageRows);
+					if (previousRows > 0 && patternBatchRows > 0) {
+						patternPageRows = nextPatternPage(patternPageRows, patternBatchCapacityRows);
+					}
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
 						return false;
@@ -2018,6 +2023,24 @@ final class JoinCursor implements FactorizedRowCursor {
 		}
 	}
 
+	/**
+	 * The rows the first page asks the index for. A consumer that wants a few rows gets a page of that many, so that a
+	 * short LIMIT is not followed by a complete page of the last pattern's run.
+	 */
+	static int firstPatternPage(RowState row, int capacity) {
+		NativeRowDemand demand = row.remainingDemand();
+		return demand.bounded() ? (int) Math.max(1L, Math.min(capacity, demand.rows())) : capacity;
+	}
+
+	/**
+	 * The page after a second page of one run. The consumer has used a whole page and wanted more, because a condition
+	 * above this join rejects rows or because the demand is not met yet, so the page doubles. What is read ahead stays
+	 * below what the consumer has already used. Runs that fit one page leave the size as it is.
+	 */
+	static int nextPatternPage(int page, int capacity) {
+		return Math.min(capacity, page * 2);
+	}
+
 	private void tryEnablePatternBatch() {
 		LmdbAdaptiveLongArray memory = LmdbAdaptiveLongArray.tryCreate(row, PATTERN_BATCH_ROWS * 4);
 		int rows = PATTERN_BATCH_ROWS;
@@ -2031,6 +2054,7 @@ final class JoinCursor implements FactorizedRowCursor {
 		}
 		patternBatchMemory = memory;
 		patternBatchCapacityRows = rows;
+		patternPageRows = firstPatternPage(row, rows);
 	}
 
 	private boolean bindPattern(long[] quad, int offset) {

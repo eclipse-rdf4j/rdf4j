@@ -145,13 +145,7 @@ final class LmdbNativeCostVectors {
 		if (lexical != null && (plan.producedMask() & boundMask) == 0L) {
 			return lexical.rows();
 		}
-		if (plan instanceof PatternPlan pattern) {
-			if (pattern.knownEmpty(row, boundMask)) {
-				return 0D;
-			}
-			double rows = pattern.estimateForBoundMask(boundMask, row == null ? null : row.source);
-			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
-		}
+		// The output estimate that the price of a slice is divided by, so that both count the same rows.
 		return LmdbNativeWork.rowsOut(plan, row, boundMask);
 	}
 
@@ -934,8 +928,9 @@ final class LmdbNativeCostVectors {
 	}
 
 	/**
-	 * Physical cursor work and rows, before root DISTINCT or COUNT replay. The independent phases contain raw branch
-	 * opens and complete ENUM buffers; emittedRowsHigh includes any ordinary-suffix refusal path.
+	 * Physical cursor work and rows, before root DISTINCT or COUNT replay. The independent phases contain the pages of
+	 * the flat prefix, raw branch opens and complete ENUM buffers; emittedRowsHigh includes any ordinary-suffix refusal
+	 * path.
 	 */
 	record FactorizedRowsProfile(LmdbNativeCostVector streaming, double emittedRows,
 			LmdbNativeCostQuote.ChunkedWork existsOpens, double emittedRowsHigh) {
@@ -1002,6 +997,9 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixHigh = 1D;
+		// Kept in the existing independent-phase field so root consumers preserve these phases unchanged.
+		LmdbNativeCostQuote.ChunkedWork existsOpens = null;
+		boolean pagedPrefix = emitRows && readsPrefixInPages(order, prefixLength, depth0Keys);
 		for (int i = 0; i < prefixLength; i++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
 			LmdbNativeCostVector access;
@@ -1021,7 +1019,12 @@ final class LmdbNativeCostVectors {
 				LmdbNativeCostVector ceiling = upperScaled(withAccessHigh(access, rowsHigh, true, true), prefixHigh);
 				expected = withCeilingOf(expected, ceiling);
 			}
-			total = total.plus(expected);
+			LmdbNativeCostQuote.ChunkedWork pages = pagedPrefix ? prefixPages(expected, facts, i, prefixLength) : null;
+			if (pages == null) {
+				total = total.plus(expected);
+			} else {
+				existsOpens = existsOpens == null ? pages : existsOpens.withIndependentPhase(pages);
+			}
 			prefixHigh = LmdbNativeCostVector.upperMultiply(prefixHigh, rowsHigh);
 		}
 		double prefixRows = facts.prefixRowsAfterPrefix();
@@ -1034,8 +1037,6 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeCostVector retryCeiling = LmdbNativeCostVector.zero();
 		double retryVisits = prefixHigh;
-		// Kept in the existing independent-phase field so root consumers preserve these phases unchanged.
-		LmdbNativeCostQuote.ChunkedWork existsOpens = null;
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			BranchRole role = roles[b - prefixLength];
@@ -1130,6 +1131,48 @@ final class LmdbNativeCostVectors {
 					withCeilingOf(perRow(Feature.BATCH_ROW, emitted), upperBound(Feature.BATCH_ROW, consumerHigh)));
 		}
 		return new FactorizedRowsProfile(total, emitted, existsOpens, consumerHigh);
+	}
+
+	/**
+	 * Whether the flat prefix runs on {@link LmdbNativeChunkPipeline}, which returns no row before every one of its
+	 * stages has filled a page or read its input to the end. A keys-only root hands on one key at a time.
+	 */
+	private static boolean readsPrefixInPages(SlotPlan[] order, int prefixLength, double depth0Keys) {
+		if (!LmdbNativeChunkPipeline.enabled() || Double.isFinite(depth0Keys)) {
+			return false;
+		}
+		for (int i = 0; i < prefixLength; i++) {
+			if (!(order[i] instanceof PatternPlan)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * The work of one prefix depth, paid in pages of the rows that leave it. A later depth that keeps fewer rows needs
+	 * a larger share of this depth to fill a page of its own, so the smallest later population sets the demand. Null
+	 * when the rows leaving the depth are unknown.
+	 */
+	private static LmdbNativeCostQuote.ChunkedWork prefixPages(LmdbNativeCostVector work, LmdbNativeFanOutFacts facts,
+			int depth, int prefixLength) {
+		double rows = rowsLeaving(facts, depth, prefixLength);
+		if (!Double.isFinite(rows) || rows < 0D) {
+			return null;
+		}
+		LmdbNativeCostQuote.ChunkedWork pages = new LmdbNativeCostQuote.ChunkedWork(work, rows,
+				LmdbNativeChunkPipeline.BATCH_ROWS);
+		double smallest = rows;
+		for (int later = depth + 1; later < prefixLength; later++) {
+			smallest = Math.min(smallest, rowsLeaving(facts, later, prefixLength));
+		}
+		return smallest > 0D && smallest < rows
+				? pages.withBufferedConsumer(smallest, LmdbNativeChunkPipeline.BATCH_ROWS)
+				: pages;
+	}
+
+	private static double rowsLeaving(LmdbNativeFanOutFacts facts, int depth, int prefixLength) {
+		return depth + 1 < prefixLength ? facts.depth(depth + 1).prefixRows() : facts.prefixRowsAfterPrefix();
 	}
 
 	/** Complete-open output bounds, never sampled estimates; unknown remains the unknown-ceiling sentinel. */

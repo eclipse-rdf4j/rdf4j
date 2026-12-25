@@ -362,6 +362,34 @@ class LmdbNativeAccessFactsTest {
 		}
 	}
 
+	/**
+	 * A predicate without a fan-out statistic gets a fixed guess of rows for each bound subject. A lookup that the
+	 * prefix covers visits only matching rows, so it cannot visit more than the predicate has.
+	 */
+	@Test
+	void coveredLookupVisitsNoMoreRowsThanItsRelationHas() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("small-relation"), "spoc,posc", false)) {
+			long predicate = fixture.source.idOf(fixture.repository.getValueFactory().createIRI(NS + "o0"));
+			assertThat(fixture.source.meanFanOut(predicate, true)).as("no statistic for this predicate").isEmpty();
+			int bound = LmdbNativeAccessFacts.PREDICATE | LmdbNativeAccessFacts.SUBJECT;
+
+			LmdbNativeAccessFacts.Quote one = quote(fixture, predicate, 1D, bound);
+			assertThat(one.scannedRows()).as("a relation of one row: %s", one).isEqualTo(1D);
+			assertThat(one.outputRows()).isEqualTo(1D);
+
+			LmdbNativeAccessFacts.Quote many = quote(fixture, predicate, 300D, bound);
+			assertThat(many.scannedRows()).as("the guess, well below the relation: %s", many).isBetween(2D, 299D);
+		}
+	}
+
+	private static LmdbNativeAccessFacts.Quote quote(Fixture fixture, long predicate, double relationRows,
+			int physicalMask) {
+		PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, relationRows,
+				fixture.source.indexAccessProfile());
+		return LmdbNativeAccessFacts.forPattern(pattern, fixture.source).quote(physicalMask);
+	}
+
 	/** The same pattern on a {@code spoc}-only store must price as a sweep with a finite ceiling, not as unknown. */
 	@Test
 	void missingIndexIsPricedAsSweepNotUnknown() throws IOException {
