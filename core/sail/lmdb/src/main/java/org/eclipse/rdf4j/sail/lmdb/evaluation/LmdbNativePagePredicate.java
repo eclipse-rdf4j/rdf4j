@@ -243,7 +243,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 				: null;
 	}
 
-	private static Predicate<String> languages(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
+	static Predicate<String> languages(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
 		if (expr instanceof And || expr instanceof Or) {
 			var binary = (BinaryValueOperator) expr;
 			return combineTags(languages(binary.getLeftArg(), slots, slot),

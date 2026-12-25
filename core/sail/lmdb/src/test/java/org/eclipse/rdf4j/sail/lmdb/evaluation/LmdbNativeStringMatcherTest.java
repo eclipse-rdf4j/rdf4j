@@ -41,13 +41,18 @@ import java.util.function.Function;
 import java.util.function.IntConsumer;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -66,6 +71,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
@@ -76,6 +82,38 @@ final class LmdbNativeStringMatcherTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String OVERLAY_BUDGET_PROPERTY = "rdf4j.lmdb.valueOverlay.maxBytes";
 	private static volatile LmdbNativeStringMatcher.Decision consumed;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@DefaultLocale("en")
+	void languageAndContainsShareStoredRecord(boolean overlay, @TempDir File directory) throws Exception {
+		try (var store = new ObservedStore(directory, false); var probe = new Probe(store)) {
+			String label = "Helmet" + "x".repeat(4096);
+			long[] ids = store.insert(List.of(VF.createLiteral(label, "nb"), VF.createLiteral(label, "en"),
+					VF.createLiteral(label, "en-US"), VF.createLiteral("other", "en"),
+					VF.createLiteral(label, "en", Literal.BaseDirection.LTR), VF.createLiteral(label)));
+			if (overlay) {
+				store.warmOverlay();
+			} else {
+				store.clearCompressedValueOverlay();
+			}
+			var contains = predicate(FN.CONTAINS, lower(new Str(Var.of("o"))), "helmet");
+			var en = new ValueConstant(VF.createLiteral("en"));
+			var exact = probe.compile(new And(contains, new Compare(new Lang(Var.of("o")), en, Compare.CompareOp.EQ)));
+			var range = probe.compile(new And(new LangMatches(new Lang(Var.of("o")), en.clone()), contains.clone()));
+			var untagged = probe.compile(new And(new Compare(new ValueConstant(VF.createLiteral("")),
+					new Lang(Var.of("o")), Compare.CompareOp.EQ), contains.clone()));
+			for (int i = 0; i < ids.length; i++) {
+				probe.expectByteMatch(exact, ids[i], i == 1 || i == 4, overlay);
+				probe.expectByteMatch(range, ids[i], i == 1 || i == 2 || i == 4, overlay);
+				probe.expectByteMatch(untagged, ids[i], i == 5, overlay);
+			}
+			var plain = probe.compile(contains.clone());
+			assertTrue(probe.accept(plain, ids[0]));
+			assertFalse(probe.accept(exact, ids[0]));
+			assertTrue(probe.accept(plain, ids[0]));
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

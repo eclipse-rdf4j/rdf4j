@@ -181,9 +181,49 @@ public final class LmdbNativeExpressionCompiler {
 			return compiler.finishCompilation(compiler.compileRegex(regex, scalarPlan));
 		}
 		var compiled = compiler.finishCompilation(compiler.compileTruth(ownedExpression, expr, declined));
-		return compiled == null ? null
-				: new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
-						compiled.invocationShared());
+		if (compiled == null) {
+			return null;
+		}
+		if (ownedExpression instanceof And and) {
+			var shared = compiler.languageAndContains(and, compiled, scalarPlan);
+			if (shared != null) {
+				return shared;
+			}
+		}
+		return new LmdbNativeCompiledTruth(compiled.requiredMask, compiled.evaluator, scalarPlan,
+				compiled.invocationShared());
+	}
+
+	// Only a direct, same-slot string search can share the record with LANG. Retain the ordinary
+	// three-valued conjunction for non-literals, incompatible records and unsupported case transforms.
+	private LmdbNativeCompiledTruth languageAndContains(And and, LmdbNativeCompiledTruth fallback,
+			NativeScalarPlan plan) {
+		boolean left = and.getLeftArg() instanceof FunctionCall;
+		ValueExpr search = left ? and.getLeftArg() : and.getRightArg();
+		ValueExpr language = left ? and.getRightArg() : and.getLeftArg();
+		if (!(language instanceof Compare || language instanceof LangMatches)
+				|| !(search instanceof FunctionCall call) || call.getArgs().size() != 2
+				|| !FN.CONTAINS.stringValue().equals(call.getURI()) || LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+		var stored = needle == null ? null : directString(call.getArgs().getFirst(), slots, Kind.CONTAINS, needle);
+		if (stored == null || stored.recipe() == null) {
+			return null;
+		}
+		var tags = LmdbNativePagePredicate.languages(language, slots, stored.slot());
+		if (tags == null) {
+			return null;
+		}
+		var tagCase = source.queryExecutionPolicy().langTagCase();
+		Predicate<String> accepted = tag -> tags.test(tagCase.format(tag));
+		return new LmdbNativeCompiledTruth(fallback.requiredMask, row -> switch (codec.matchStoredLiteral(row,
+				stored.slot(), stored.lexical(), stored.recipe(), accepted)) {
+		case TRUE -> TRUE;
+		case FALSE -> FALSE;
+		case ERROR -> ERROR;
+		case DECLINE -> fallback.evaluator.eval(row);
+		}, plan, true);
 	}
 
 	static LmdbNativeCompiledInlineId compileInlineId(ValueExpr expr, NativeLmdbQuerySource source,

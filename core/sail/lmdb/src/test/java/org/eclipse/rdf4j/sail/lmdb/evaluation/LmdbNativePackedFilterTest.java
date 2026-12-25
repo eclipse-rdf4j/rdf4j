@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -42,11 +43,71 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the Janino compiler properties")
 class LmdbNativePackedFilterTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@DefaultLocale("en")
+	void checksTagBeforeSubstring(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var memory = new MemoryStore();
+		var policy = QueryExecutionPolicy.DEFAULT.withLangTagCase(QueryExecutionPolicy.LangTagCase.LOWERCASE);
+		store.setQueryExecutionPolicy(policy);
+		memory.setQueryExecutionPolicy(policy);
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(memory);
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			var p = VF.createIRI("urn:label");
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 64; i++) {
+					String language = List.of("nb", "en", "en-US", "fr").get(i % 4);
+					con.add(VF.createIRI("urn:s" + i), p,
+							VF.createLiteral((i < 32 ? "Helmet " : "Other ") + i, language));
+				}
+				con.add(p, p, VF.createIRI("urn:helmet"));
+				con.add(p, p, VF.createLiteral("helmet"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String contains = "CONTAINS(LCASE(STR(?o)), 'helmet')";
+			for (String test : List.of(contains + " && LANG(?o) = 'en-us'",
+					"LANGMATCHES(LANG(?o), 'EN') && " + contains,
+					"LANG(?o) = 'nb') FILTER(" + contains)) {
+				for (String route : List.of("irKernel", "irKernelInterpreted", "irAggregate",
+						"irAggregateInterpreted")) {
+					boolean grouped = route.startsWith("irAggregate");
+					String text = "SELECT " + (grouped ? "(COUNT(*) AS ?n)" : "?s ?o")
+							+ " WHERE { ?s <urn:label> ?o FILTER(" + test + ") }";
+					var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+					query.setForcedLmdbExecutionStrategy(route);
+					query.setLmdbResultCacheRequested(false);
+					try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s %s", route, text)
+								.isNotEmpty()
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					String plan = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as(text)
+							.contains("nativeExecutionPath=" + route + ",")
+							.contains("lexicalLanguageRejectsActual=", "lexicalLanguageVerificationsActual=");
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")

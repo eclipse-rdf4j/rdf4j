@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.BNode;
@@ -33,6 +34,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -991,9 +993,23 @@ final class LmdbNativeValueCodec {
 		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0);
 	}
 
+	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe, Predicate<String> language) {
+		if (row.summaryCell(slot) != null || !ValueIds.isLiteralReference(row.id(slot))) {
+			return Decision.DECLINE;
+		}
+		return matchStoredLiteral(row, slot, row.id(slot), strAccess, recipe, null, 0, language);
+	}
+
 	/** A generated filter supplies the current argument directly. Its scratch row holds only the binding context. */
 	Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
 			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site) {
+		return matchStoredLiteral(row, slot, id, strAccess, recipe, prepared, site, null);
+	}
+
+	private Decision matchStoredLiteral(LmdbNativeSlotReader row, int slot, long id, boolean strAccess,
+			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeStringMatcher[] prepared, int site,
+			Predicate<String> language) {
 		if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 			return Decision.ERROR;
 		}
@@ -1058,7 +1074,8 @@ final class LmdbNativeValueCodec {
 		Object matcherKey = matcher.memoKey();
 		if (reader.datatype != null) {
 			reader = new LiteralReader();
-		} else {
+		} else if (language == null) {
+			// The substring memo knows nothing about restrictions on the language.
 			generation = valueStore.valuePayloadGeneration();
 			if (generation != null) {
 				Decision remembered = reader.rememberedDecision(matcherKey, generation, strAccess, id);
@@ -1070,6 +1087,8 @@ final class LmdbNativeValueCodec {
 		}
 		reader.matcher = matcher;
 		reader.program = pageProgram(row);
+		reader.language = language;
+		reader.target = language == null ? null : row.expressionTelemetryTarget();
 		reader.id = id;
 		reader.datatype = datatype;
 		reader.strAccess = strAccess;
@@ -1081,6 +1100,8 @@ final class LmdbNativeValueCodec {
 			}
 			return decision;
 		} finally {
+			reader.language = null;
+			reader.target = null;
 			reader.matcher = null;
 			reader.program = null;
 			reader.datatype = null;
@@ -1099,6 +1120,8 @@ final class LmdbNativeValueCodec {
 		private long[] recentIds;
 		private int nextMatch;
 		private LmdbNativeStringMatcher matcher;
+		private Predicate<String> language;
+		private TupleExpr target;
 		private NativeLexicalOps operation;
 		private NativeLexicalOps.PageReducer folded;
 		private LmdbNativePageProgram program;
@@ -1145,6 +1168,15 @@ final class LmdbNativeValueCodec {
 			entry.decision = decision;
 		}
 
+		private boolean acceptsLanguage(String tag) {
+			boolean accepted = language.test(tag);
+			if (target != null) {
+				LmdbNativeExplain.addRuntimeMetric(target,
+						accepted ? "lexicalLanguageVerificationsActual" : "lexicalLanguageRejectsActual", 1);
+			}
+			return accepted;
+		}
+
 		@Override
 		public Decision read(long address, int length) {
 			if (length == 0) {
@@ -1161,6 +1193,10 @@ final class LmdbNativeValueCodec {
 			}
 			if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
 				return Decision.DECLINE;
+			}
+			if (language != null
+					&& !acceptsLanguage(decodeUtf8(address + header.languageOffset, header.languageLength))) {
+				return Decision.FALSE;
 			}
 			int lexical = header.languageOffset + header.languageLength;
 			int size = length - lexical;
@@ -1195,6 +1231,14 @@ final class LmdbNativeValueCodec {
 					|| !canMatchLiteral(datatype, record.referenceId(), record.direction(), record.languageByteLength(),
 							strAccess)) {
 				return Decision.DECLINE;
+			}
+			if (language != null) {
+				int size = record.languageByteLength();
+				byte[] tag = utf8Scratch(size);
+				record.copyLanguage(tag, 0);
+				if (!acceptsLanguage(new String(tag, 0, size, StandardCharsets.UTF_8))) {
+					return Decision.FALSE;
+				}
 			}
 			int length = record.lexicalByteLength();
 			byte[] scratch = utf8Scratch(Math.min(length, LmdbNativeStringMatcher.CHUNK_BYTES));

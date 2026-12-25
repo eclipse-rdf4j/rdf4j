@@ -2325,9 +2325,16 @@ class LmdbNativeValueRunAggregateTest {
 				try (var rows = actual.prepareTupleQuery(restricted).evaluate()) {
 					assertThat(rows.stream().count()).isEqualTo(tag.equals("en") ? 4 : 0);
 				}
-				assertThat(actual.prepareTupleQuery(restricted).explain(Explanation.Level.Telemetry).toString())
-						.as(restricted)
-						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+				String work = actual.prepareTupleQuery(restricted).explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).as(restricted)
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]", "lexicalCandidateIdsActual=3");
+				if (tag.equals("en")) {
+					assertThat(work).contains("lexicalLanguageVerificationsActual=3")
+							.doesNotContain("lexicalLanguageRejectsActual=");
+				} else {
+					assertThat(work).contains("lexicalLanguageRejectsActual=3")
+							.doesNotContain("lexicalLanguageVerificationsActual=");
+				}
 			}
 			String unicode = select.replace("'helmet'", "'loǥhg'");
 			try (var rows = actual.prepareTupleQuery(unicode).evaluate()) {
