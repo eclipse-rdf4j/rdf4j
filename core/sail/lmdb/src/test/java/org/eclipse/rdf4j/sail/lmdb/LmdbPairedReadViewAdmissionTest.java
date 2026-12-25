@@ -714,6 +714,12 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.add(dictionarySubject(1), tag, VF.createIRI("urn:b"));
 			// A complete four-digit list admits this ID, but the original filter must reject it.
 			writer.add(dictionarySubject(2), PREDICATE, VF.createLiteral("inventory-7773x"));
+			var graph = VF.createIRI("urn:inventory:graph");
+			writer.add(dictionarySubject(4), PREDICATE, VF.createLiteral("Æ🐟-8987-8987"), graph);
+			writer.add(dictionarySubject(5), PREDICATE, VF.createLiteral("æ🐟-8987-8987"), graph);
+			writer.add(dictionarySubject(6), PREDICATE, VF.createLiteral("Æ🐟-８９８７-8987"), graph);
+			writer.add(dictionarySubject(7), tag, VF.createBNode(), graph);
+			writer.add(dictionarySubject(8), PREDICATE, VF.createLiteral("Æ🐟-89-87"), graph);
 			for (int i = 3; i <= 262144; i++) {
 				writer.add(dictionarySubject(i), PREDICATE,
 						VF.createLiteral("inventory-0000-" + Integer.toString(i, 36)));
@@ -727,6 +733,7 @@ class LmdbPairedReadViewAdmissionTest {
 			String plan = reader.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
 			assertTrue(plan.matches("(?s).*lexicalCandidateIdsActual=2\\b.*"), plan);
+			assertUnicodeDigitSearch(reader);
 
 			writer.begin();
 			writer.remove(dictionarySubject(0), PREDICATE, before);
@@ -753,6 +760,23 @@ class LmdbPairedReadViewAdmissionTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static void assertUnicodeDigitSearch(SailRepositoryConnection reader) {
+		String pattern = "SELECT ?s WHERE { GRAPH <urn:inventory:graph> { ?s <" + PREDICATE
+				+ "> ?v } FILTER(CONTAINS(%s, '%s')) }";
+		assertEquals(List.of(), digitSubjects(reader, pattern.formatted("STR(?v)", "8987")
+				.replace("<" + PREDICATE + ">", "<urn:inventory:tag>")));
+		String upper = dictionarySubject(4).stringValue();
+		String lower = dictionarySubject(5).stringValue();
+		assertEquals(List.of(upper), digitSubjects(reader, pattern.formatted("STR(?v)", "Æ🐟-8987")));
+		assertEquals(List.of(upper, lower),
+				digitSubjects(reader, pattern.formatted("LCASE(STR(?v))", "æ🐟-8987-8987")));
+		assertEquals(List.of(dictionarySubject(6).stringValue()),
+				digitSubjects(reader, pattern.formatted("STR(?v)", "８９８７-8987")));
+		assertEquals(List.of(dictionarySubject(8).stringValue()),
+				digitSubjects(reader, pattern.formatted("STR(?v)", "89-87")));
+		assertEquals(List.of(), digitSubjects(reader, pattern.formatted("STR(?v)", "Ω🐟-8987")));
 	}
 
 	private static void assertDigitRoutes(SailRepositoryConnection reader, String query, List<String> expected) {
