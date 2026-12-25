@@ -96,8 +96,15 @@ final class LmdbNativeKernelExecution {
 
 	/** Limit single-scan read-ahead without imposing a semantic limit on a worker or a residual filter. */
 	static int boundedScanFill(SlotPlan plan, RowState row, int capacity) {
+		return boundedFill(row, capacity, !hasFusionOpportunity(plan));
+	}
+
+	private static int boundedFill(RowState row, int capacity, boolean followDemand) {
+		if (!followDemand) {
+			return capacity;
+		}
 		NativeRowDemand demand = row.remainingDemand();
-		return demand.bounded() && demand.rows() < capacity && !hasFusionOpportunity(plan)
+		return demand.bounded() && demand.rows() < capacity
 				? (int) Math.max(1L, demand.rows())
 				: capacity;
 	}
@@ -2240,7 +2247,12 @@ final class LmdbNativeKernelExecution {
 			}
 			// Preserve the bound kernel's query/private-probe control before publishing a buffered row owner.
 			KernelRuntime.checkCancelled(kernelContext.cancellation);
-			int fillRows = boundedScanFill(arg, row, rowFillSize(SlotPlan.encounterOrderReplaySafe(arg)));
+			// Fully fused filters emit accepted rows. A short slice need not keep probing the join
+			// to fill a whole page. The buffer size is a request, never a stop condition.
+			boolean followDemand = !hasFusionOpportunity(arg)
+					|| (arg instanceof MultiJoinPlan join && join.filters.length > 0 && hashReservation == null
+							&& distinctSlots == null && ordered == null && lowered.bindings.residualFilters.isEmpty());
+			int fillRows = boundedFill(row, rowFillSize(SlotPlan.encounterOrderReplaySafe(arg)), followDemand);
 			boolean dictionaryInput = lowered.bindings.mayReadDictionary();
 			long[] initialBuffer = null;
 			int initialRows = 0;
@@ -2262,7 +2274,8 @@ final class LmdbNativeKernelExecution {
 				activateKernel(row, arg, lowered, ordered == null ? route : route + "TopK", pathTag);
 			}
 
-			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row, arg,
+			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,
+					followDemand,
 					lowered.bindings.columnEngineSlots, lowered.bindings.residualFilters, hashReservation, route,
 					fillRows, dictionaryInput && fillRows > 1, initialBuffer, initialRows);
 			// Ownership has moved to the cursor. Null every local so the finally block cannot double-close it.
@@ -2911,7 +2924,7 @@ final class LmdbNativeKernelExecution {
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final LmdbNativeKernelScanner scanner;
 		private final RowState row;
-		private final SlotPlan plan;
+		private final boolean followDemand;
 		private final LmdbNativeKernelHooks hooks;
 		private final NativeLmdbQuerySource.NativeAdjacency[] views;
 		private final int[] columnSlots;
@@ -2932,7 +2945,7 @@ final class LmdbNativeKernelExecution {
 
 		KernelRowCursor(JaninoKernel kernel, LmdbNativeKernelIr.Kernel program, NativeLmdbQuerySource.NativeProbe probe,
 				LmdbNativeKernelScanner scanner, LmdbNativeKernelHooks hooks,
-				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, SlotPlan plan, int[] columnSlots,
+				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, boolean followDemand, int[] columnSlots,
 				List<MaskedFilter> residualFilters,
 				org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation hashReservation, String route,
 				int fillRows, boolean dictionaryFills, long[] initialBuffer, int initialRows) {
@@ -2944,7 +2957,7 @@ final class LmdbNativeKernelExecution {
 			this.hooks = hooks;
 			this.views = views;
 			this.row = row;
-			this.plan = plan;
+			this.followDemand = followDemand;
 			this.columnSlots = columnSlots;
 			this.residualFilters = residualFilters;
 			this.terminalRow = residualFilters.isEmpty() ? TerminalPackedRow.prove(row, columnSlots) : null;
@@ -3023,7 +3036,7 @@ final class LmdbNativeKernelExecution {
 			try (var dictionaryReader = dictionaryFills ? row.source.openWorkerDictionaryReader() : null) {
 				// The consumer accounts for accepted and offset rows. Residual rejections leave demand intact,
 				// and a subsequent request may still make progress after a planning target has been met.
-				int requested = boundedScanFill(plan, row, fillRows);
+				int requested = boundedFill(row, fillRows, followDemand);
 				int budget = Math.min(skipBudget, requested);
 				int filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, requested, route, budget);
 				if (filled < 0) {

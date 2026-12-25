@@ -2024,7 +2024,46 @@ class LmdbNativeWildcardPredicateBatchTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	void filteredJoinBuffersOnlyTheRequestedSlice(String strategy, @TempDir File dataDir) {
+		checkFilteredJoinSlice(strategy, dataDir, 96, 10);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
+	void filteredJoinTrimsTheLastBufferAfterRefill(String strategy, @TempDir File dataDir) {
+		checkFilteredJoinSlice(strategy, dataDir, 512, 257);
+	}
+
+	private void checkFilteredJoinSlice(String strategy, File dataDir, int size, int limit) {
+		openStringPlanes(dataDir, size);
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			String input = "SELECT ?s WHERE { ?s <" + NS + "p> 'short' ; <" + NS + "q> ?label . "
+					+ "FILTER(CONTAINS(LCASE(STR(?label)), 'dictionary')) }";
+			var full = (SailTupleQuery) connection.prepareTupleQuery(input);
+			full.setForcedLmdbExecutionStrategy(strategy);
+			var rows = QueryResults.asList(full.evaluate());
+			assertThat(rows).hasSize(size);
+			for (int offset : new int[] { 0, 3 }) {
+				var slice = (SailTupleQuery) connection
+						.prepareTupleQuery(input + " LIMIT " + limit + " OFFSET " + offset);
+				slice.setForcedLmdbExecutionStrategy(strategy);
+				assertThat(QueryResults.asList(slice.evaluate()))
+						.containsExactlyElementsOf(rows.subList(offset, offset + limit));
+				assertThat(slice.explain(Explanation.Level.Telemetry).toString())
+						.contains("strategy: " + strategy + "\n")
+						.containsPattern("nativeIrRowsPackedActual=" + (offset + limit) + "(?![0-9])");
+			}
+		}
+	}
+
 	private void openStringPlanes(File dataDir) {
+		openStringPlanes(dataDir, 96);
+	}
+
+	private void openStringPlanes(File dataDir, int size) {
 		openEmpty(dataDir, false);
 		System.setProperty(JANINO_PROPERTY, "true");
 		System.setProperty(JANINO_SYNCHRONOUS_PROPERTY, "true");
@@ -2035,7 +2074,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 		try (RepositoryConnection connection = repository.getConnection()) {
 			var vf = connection.getValueFactory();
 			connection.begin();
-			for (int i = 0; i < 96; i++) {
+			for (int i = 0; i < size; i++) {
 				var s = vf.createIRI(NS, "s" + i);
 				connection.add(s, vf.createIRI(NS, "p"), vf.createLiteral("short"));
 				connection.add(s, vf.createIRI(NS, "q"), vf.createLiteral("a long dictionary string"));
