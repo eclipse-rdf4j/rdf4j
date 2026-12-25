@@ -78,6 +78,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private long firstWork;
 	private long lastWork;
 	private long workerNanos;
+	private long sharedWindows;
+	private long sharedWindowNanos;
 	private long workerCpu;
 	private long refusals;
 	private int peakActive;
@@ -299,7 +301,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long eligible;
 		long roots;
 		long completed;
-		long nanos;
+		long directNanos;
+		int sharedWindowPages;
 		int predicate;
 		int offset;
 
@@ -601,6 +604,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					recordLiteralRows(row);
 				}
 				fragment.completed++;
+				fragment.sharedWindowPages++;
 				fragment.roots += cursor.roots();
 				fragment.dictionary += accumulator.dictionaryReads() - beforeDictionary;
 				fragment.inline += accumulator.inlineReads() - beforeInline;
@@ -907,7 +911,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					synchronized (this) {
 						active--;
 						lastWork = System.nanoTime();
-						workerNanos += lastWork - begin;
+						// A window can span several fragments. Count its duration once, never per lane.
+						long elapsed = lastWork - begin;
+						workerNanos += elapsed;
+						sharedWindows++;
+						sharedWindowNanos += elapsed;
 						notifyAll();
 					}
 					if (!available) {
@@ -970,7 +978,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					eligible += valid;
 					lastWork = System.nanoTime();
 					workerNanos += lastWork - begin;
-					fragment.nanos += lastWork - begin;
+					fragment.directNanos += lastWork - begin;
 					fragment.eligible += valid;
 					fragment.dictionary += acc.dictionaryReads() - beforeDictionary;
 					fragment.inline += acc.inlineReads() - beforeInline;
@@ -1427,9 +1435,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			logger.info(
 					"Adjacency lexical range: ordinal={} plane={} pages={} eligible={} dictionaryReads={} inlineReads={} "
-							+ "continuations={} workerMillis={}",
+							+ "continuations={} sharedWindowPages={} directNanos={} workerMillis={}",
 					i, f.plane, f.completed, f.eligible, f.dictionary, f.inline,
-					continuations, millis(f.nanos));
+					continuations, f.sharedWindowPages, f.directNanos, millis(f.directNanos));
 		}
 		long sharedLiteralPages = table == null ? 0 : table.sharedPages;
 		var summaries = table;
@@ -1443,6 +1451,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ ", lexicalRefusals=" + refusals;
 		logger.info("Adjacency lexical: workers={} pages={} processed={} eligible={} installed={} domains={} keys={} "
 				+ "dictionaryReads={} inlineReads={} repeats={} seeks={} advances={} recordReuses={} sharedIriRows={} firstMillis={} lastMillis={} "
+				+ "workerNanos={} sharedWindows={} sharedWindowNanos={} "
 				+ "workerMillis={} cpuMillis={} scratchBytes={} retainedBytes={} refusals={} discarded={} peakActive={} installedEligible={} "
 				+ "scanPages={} scanBytes={} anchorCoverage={}/{} trigramIndexes={} missingBlocks={} anchorBytes={} "
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
@@ -1455,6 +1464,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				repeated, seeks,
 				advances, recordReuses, sharedIriRows, firstWork == 0 ? 0 : millis(firstWork - start),
 				lastWork == 0 ? 0 : millis(lastWork - start),
+				workerNanos, sharedWindows, sharedWindowNanos,
 				millis(workerNanos), millis(workerCpu), scratch, table == null ? 0 : table.bytes, refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,

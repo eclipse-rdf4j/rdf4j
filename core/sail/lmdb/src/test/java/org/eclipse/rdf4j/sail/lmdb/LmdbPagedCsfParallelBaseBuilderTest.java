@@ -69,8 +69,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	private static final long UNCOVERED_PREDICATE = ValueIds.createId(ValueIds.T_URI, 4);
 
 	@ParameterizedTest
-	@CsvSource({ "1,true", "2,true", "2,false" })
-	void mergesDistantPredicateRunsByDictionaryKey(int roots, boolean roomForLanes) throws Exception {
+	@CsvSource({ "1,true,false", "2,true,false", "2,false,false", "2,true,true" })
+	void mergesDistantPredicateRunsByDictionaryKey(int roots, boolean roomForLanes, boolean singleRootTail)
+			throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(roomForLanes ? 8L << 20 : 400L << 10);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
@@ -80,6 +81,10 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			order.add(ValueIds.getValue(call.getArgument(0)));
 			return true;
 		});
+		var base = mock(LmdbInMemoryAdjacencyIndex.class);
+		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(base.keyDomain(0, 1)).thenReturn(empty);
+		when(base.keyDomain(0, 3)).thenReturn(empty);
 		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 1, System.nanoTime())) {
 			for (int run = 0; run < 2; run++) {
 				long first = 1 + run;
@@ -88,21 +93,22 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				when(fragment.predicateCount()).thenReturn(1);
 				when(fragment.pageCount()).thenReturn(3);
 				when(fragment.keyDomain(0, run * 2)).thenReturn(domain);
+				when(base.keyDomain(0, run * 2)).thenReturn(domain);
 				when(domain.pageCount()).thenReturn(3L);
 				when(domain.pageCursor(anyLong(), anyLong())).thenAnswer(call -> {
 					long[] page = { (long) call.getArgument(0) - 1 };
 					long limit = call.getArgument(1);
 					var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
 					when(cursor.advance()).thenAnswer(next -> ++page[0] < limit);
-					when(cursor.kindQuads(true, ValueIds.TERM_KIND_IRI)).thenReturn((long) roots);
-					when(cursor.quads()).thenReturn((long) roots);
-					when(cursor.roots()).thenReturn(roots);
+					when(cursor.roots()).thenAnswer(row -> singleRootTail && page[0] == 2 ? 1 : roots);
+					when(cursor.kindQuads(true, ValueIds.TERM_KIND_IRI)).thenAnswer(row -> (long) cursor.roots());
+					when(cursor.quads()).thenAnswer(row -> (long) cursor.roots());
 					when(cursor.firstRoot())
 							.thenAnswer(row -> ValueIds.createId(ValueIds.T_URI, first + 20000 * page[0]));
 					when(cursor.rootAt(0)).thenAnswer(row -> cursor.firstRoot());
 					when(cursor.rootAt(1)).thenAnswer(row -> ValueIds.createId(ValueIds.T_URI,
 							first + 10000 + 20000 * page[0]));
-					when(cursor.lastRoot()).thenAnswer(row -> cursor.rootAt(roots - 1));
+					when(cursor.lastRoot()).thenAnswer(row -> cursor.rootAt(cursor.roots() - 1));
 					return cursor;
 				});
 				coordinator.completed(run, run * 2, fragment, 0, System.nanoTime(), 0, 3, 3, 3, PREDICATE, PREDICATE);
@@ -112,7 +118,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			for (long page = 0; page < 3; page++) {
 				long start = 20000 * page;
 				if (roomForLanes) {
-					for (int root = 0; root < roots; root++) {
+					int pageRoots = singleRootTail && page == 2 ? 1 : roots;
+					for (int root = 0; root < pageRoots; root++) {
 						expected.add(1 + start + 10000 * root);
 						expected.add(2 + start + 10000 * root);
 					}
@@ -122,8 +129,49 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				}
 			}
 			assertThat(order).containsExactlyElementsOf(expected);
+			int windows = roomForLanes && roots == 2 ? (singleRootTail ? 2 : 3) : 0;
+			checkWindowAttribution(coordinator, base, windows);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkWindowAttribution(LmdbLexicalBuildCoordinator coordinator,
+			LmdbInMemoryAdjacencyIndex base, int expectedWindows) {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.DEBUG);
+		try {
+			coordinator.install(base, 1);
+			var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
+			verify(base).attachSummaries(attached.capture());
+			attached.getValue().close();
+			var lines = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+			var ranges = lines.stream().filter(line -> line.startsWith("Adjacency lexical range: ")).toList();
+			assertThat(ranges).hasSize(2);
+			long direct = 0;
+			for (var range : ranges) {
+				assertThat(counter(range, "sharedWindowPages")).isEqualTo(expectedWindows);
+				direct += counter(range, "directNanos");
+			}
+			var total = lines.stream().filter(line -> line.startsWith("Adjacency lexical: ")).findFirst().orElseThrow();
+			long windows = counter(total, "sharedWindowNanos");
+			assertThat(counter(total, "sharedWindows")).isEqualTo(expectedWindows);
+			assertThat(counter(total, "workerNanos")).isEqualTo(direct + windows);
+			assertThat(windows > 0).isEqualTo(expectedWindows > 0);
+			assertThat(direct > 0).isEqualTo(expectedWindows < 3);
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+	}
+
+	private static long counter(String line, String name) {
+		assertThat(line).contains(" " + name + "=");
+		return Long.parseLong(line.split(" " + name + "=")[1].split(" ")[0]);
 	}
 
 	@ParameterizedTest
