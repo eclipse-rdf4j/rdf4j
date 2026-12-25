@@ -75,7 +75,7 @@ class LauncherTest(unittest.TestCase):
                         if not vector:
                             env["JDK_JAVA_OPTIONS"] += " --limit-modules=java.base"
                         if WINDOWS:
-                            cmd = [env["ComSpec"], "/d", "/v:off", "/c", f"bin\\{launcher}.bat", *args]
+                            cmd = [env["COMSPEC"], "/d", "/v:off", "/c", f"bin\\{launcher}.bat", *args]
                         else:
                             cmd = ["sh", self.bin / (launcher + ".sh"), *args]
                         run = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
