@@ -2077,7 +2077,7 @@ final class PackedMemo implements AutoCloseable {
 		}
 		share = 1.0d;
 		int operator = physicalExpressions.operatorTag(physicalExpressionId);
-		if (operator == PackedRelOp.JOIN) {
+		if (stopsWithItsConsumer(operator)) {
 			double demand = groupId <= query.relationCount() ? query.rowDemand(groupId) : Double.POSITIVE_INFINITY;
 			if (Math.max(1.0d, demand) < outputRows) {
 				share = Math.max(1.0d, demand) / outputRows;
@@ -2099,6 +2099,14 @@ final class PackedMemo implements AutoCloseable {
 		return readShares == null || groupId >= readShares.length ? 0.0d : readShares[groupId];
 	}
 
+	/** Whether plans of this operator are compared for the rows that a LIMIT lets their consumer read. */
+	private static boolean stopsWithItsConsumer(int operator) {
+		return switch (operator) {
+		case PackedRelOp.JOIN, PackedRelOp.LEFT_JOIN, PackedRelOp.UNION -> true;
+		default -> false;
+		};
+	}
+
 	private static boolean handsRowsOn(int operator) {
 		return switch (operator) {
 		case PackedRelOp.QUERY_ROOT, PackedRelOp.PROJECTION, PackedRelOp.EXTENSION, PackedRelOp.SLICE -> true;
@@ -2108,7 +2116,8 @@ final class PackedMemo implements AutoCloseable {
 
 	/**
 	 * The price of a plan of which only a share of the rows is read: the work that has to end before its first row, in
-	 * full, and that share of the rest. For the whole result this is the total cost.
+	 * full, and that share of the rest. For the whole result this is the total cost. An input that is itself compared
+	 * for a share enters with the price it has there.
 	 */
 	private double priceOfReadShare(double share, int physicalExpressionId, int physicalMetadataId, double totalCost,
 			double comparisonCost, int[] childWinnerIds, int childOffset, int childCount) {
@@ -2116,14 +2125,6 @@ final class PackedMemo implements AutoCloseable {
 			return comparisonCost;
 		}
 		int operator = physicalExpressions.operatorTag(physicalExpressionId);
-		if (childCount == 1 && handsRowsOn(operator)) {
-			int input = pricedChildWinner(physicalExpressionId, physicalMetadataId, childWinnerIds[childOffset]);
-			double inputShare = input == 0 ? 0.0d : decidedReadShare(winners.groupId(input));
-			if (inputShare > 0.0d && inputShare < 1.0d && winners.inputContextId(input) == 0) {
-				return saturatedAdd(winners.comparisonCost(input),
-						share * Math.max(0.0d, comparisonCost - winners.totalCost(input)));
-			}
-		}
 		double blocking = blockingWork(physicalExpressionId, physicalMetadataId, totalCost, childWinnerIds,
 				childOffset, childCount);
 		if (operator == PackedRelOp.SEMI_JOIN || operator == PackedRelOp.ANTI_JOIN) {
@@ -2132,7 +2133,28 @@ final class PackedMemo implements AutoCloseable {
 			return saturatedAdd(share * outer + (1.0d - share) * Math.min(blocking, outer),
 					Math.max(0.0d, comparisonCost - outer));
 		}
-		return saturatedAdd(share * comparisonCost, (1.0d - share) * Math.min(blocking, comparisonCost));
+		double pricedTotals = 0.0d;
+		double pricedInputs = 0.0d;
+		double pricedBlocking = 0.0d;
+		for (int ordinal = 0; ordinal < childCount; ordinal++) {
+			int input = childWinnerIds[childOffset + ordinal];
+			if (childCount == 1) {
+				input = pricedChildWinner(physicalExpressionId, physicalMetadataId, input);
+			}
+			double inputShare = input == 0 || winners.inputContextId(input) != 0 ? 0.0d
+					: decidedReadShare(winners.groupId(input));
+			boolean readInPart = inputShare > 0.0d && inputShare < 1.0d;
+			if (readInPart || operator == PackedRelOp.UNION) {
+				// An input of a UNION that is not compared for a share is paid for in full.
+				pricedTotals = saturatedAdd(pricedTotals, winners.totalCost(input));
+				pricedInputs = saturatedAdd(pricedInputs,
+						readInPart ? winners.comparisonCost(input) : winners.totalCost(input));
+				pricedBlocking = saturatedAdd(pricedBlocking, blockingWork(input));
+			}
+		}
+		double rest = Math.max(0.0d, comparisonCost - pricedTotals);
+		return saturatedAdd(pricedInputs,
+				share * rest + (1.0d - share) * Math.min(Math.max(0.0d, blocking - pricedBlocking), rest));
 	}
 
 	private double blockingWork(int winnerId) {

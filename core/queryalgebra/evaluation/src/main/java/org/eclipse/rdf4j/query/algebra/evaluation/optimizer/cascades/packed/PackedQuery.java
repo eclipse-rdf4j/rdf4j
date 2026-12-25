@@ -825,8 +825,9 @@ final class PackedQuery {
 	/**
 	 * The largest number of this relation's output rows that any consumer reads before it stops, or positive infinity
 	 * when nothing bounds it. A bound starts at an OFFSET/LIMIT window and reaches only the inputs of operators that
-	 * pass rows through one for one; every other operator may read any number of rows for the rows it returns. The
-	 * bound belongs to the relation's group, so a logically equivalent alternative added later has the same one.
+	 * return at least one row for each input row they read; every other operator may read any number of rows for the
+	 * rows it returns. The bound belongs to the relation's group, so a logically equivalent alternative added later has
+	 * the same one.
 	 */
 	double rowDemand(int relationId) {
 		double[] demands = rowDemands;
@@ -877,10 +878,17 @@ final class PackedQuery {
 	}
 
 	private double inputRowDemand(int relId, int childOrdinal, double demand) {
+		if (relOperator(relId) == PackedRelOp.UNION) {
+			// Either input can supply all the rows that are read.
+			return demand;
+		}
 		if (childOrdinal != 0) {
 			return Double.POSITIVE_INFINITY;
 		}
 		switch (relOperator(relId)) {
+		case PackedRelOp.LEFT_JOIN:
+			// Every left row is returned at least once.
+			return demand;
 		case PackedRelOp.QUERY_ROOT:
 		case PackedRelOp.PROJECTION:
 		case PackedRelOp.EXTENSION:

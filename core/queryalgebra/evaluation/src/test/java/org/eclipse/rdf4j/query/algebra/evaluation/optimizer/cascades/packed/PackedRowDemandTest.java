@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -30,13 +31,14 @@ import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
 
 /**
  * The row demand of a relation is the largest number of its output rows a consumer reads before it stops. It is finite
- * only below an OFFSET/LIMIT window that is reached through operators that pass rows through one for one.
+ * only below an OFFSET/LIMIT window that is reached through operators that return a row for every row they read.
  */
 class PackedRowDemandTest {
 
@@ -110,6 +112,26 @@ class PackedRowDemandTest {
 
 		assertEquals(ALL, demand(query, PackedRelOp.FILTER));
 		assertEquals(ALL, demand(query, PackedRelOp.PROJECTION));
+	}
+
+	@Test
+	void anOptionalReadsNoMoreLeftRowsThanItReturns() {
+		PackedQuery query = encode(new QueryRoot(new Slice(
+				projection(new LeftJoin(existsFilter(), new Distinct(pattern("s", "urn:label", "l")))), 0, 10)));
+
+		assertEquals(10.0d, demand(query, PackedRelOp.LEFT_JOIN));
+		assertEquals(10.0d, demand(query, PackedRelOp.FILTER), "every left row is returned at least once");
+		assertEquals(ALL, demand(query, PackedRelOp.DISTINCT), "a left row can have any number of matches");
+	}
+
+	@Test
+	void eitherInputOfAUnionCanSupplyAllRowsRead() {
+		PackedQuery query = encode(new QueryRoot(new Slice(
+				projection(new Union(existsFilter(), new Distinct(pattern("s", "urn:label", "o")))), 0, 10)));
+
+		assertEquals(10.0d, demand(query, PackedRelOp.UNION));
+		assertEquals(10.0d, demand(query, PackedRelOp.FILTER));
+		assertEquals(10.0d, demand(query, PackedRelOp.DISTINCT));
 	}
 
 	private static PackedQuery encode(TupleExpr expression) {
