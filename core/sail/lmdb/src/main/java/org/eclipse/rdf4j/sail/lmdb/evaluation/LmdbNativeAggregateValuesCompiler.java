@@ -1245,8 +1245,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 	 * {@code VALUES ?limit { 55 }} shape).
 	 */
 	SlotPlan compileValuesOrIdentity(BindingSetAssignment values, boolean duplicateInsensitive) {
-		if (duplicateInsensitive && values.hasRepeatableBindingSets()
-				&& java.util.Collections.disjoint(values.getPossibleBindingNames(), requiredAggregateNames)) {
+		if (duplicateInsensitive && isUnobservedIdentity(values, requiredAggregateNames)) {
 			if (!values.getBindingSets().iterator().hasNext()) {
 				return SlotPlan.empty();
 			}
@@ -1257,6 +1256,12 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return guardedValuesFold(SlotPlan.singleton(), values, names);
 		}
 		return compileValues(values);
+	}
+
+	/** Whether a VALUES table can only multiply rows, unless it has no row or a caller binds one of its names. */
+	static boolean isUnobservedIdentity(BindingSetAssignment values, Set<String> required) {
+		return values.hasRepeatableBindingSets()
+				&& java.util.Collections.disjoint(values.getPossibleBindingNames(), required);
 	}
 
 	private static boolean hasOnlyDeclaredColumns(BindingSetAssignment values) {

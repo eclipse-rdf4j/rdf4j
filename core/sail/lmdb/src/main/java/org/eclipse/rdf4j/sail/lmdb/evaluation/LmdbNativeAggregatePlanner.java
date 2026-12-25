@@ -2171,6 +2171,73 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 	}
 
+	/**
+	 * The operands of {@code body} that leave no trace for a consumer which reads only {@code observed} and does not
+	 * tell duplicate rows apart: an OPTIONAL that its left operand can stand for, and a VALUES table that the empty
+	 * group can stand for. The distinct rows and the order of their first occurrences are the same without them. These
+	 * are the tests that {@link #compileTuple} applies for such a consumer, for a caller that must know the answer
+	 * before it compiles, and that never runs the plan with a caller's bindings. The operands of a nested unit (a
+	 * sub-select, a GRAPH, a LATERAL) are not entered.
+	 */
+	Set<TupleExpr> unobservedOperands(TupleExpr body, Set<String> observed) {
+		if (!QueryEvaluationUtility.isRepeatableWithinPreparation(body)) {
+			return Set.of();
+		}
+		Set<TupleExpr> unobserved = Collections.newSetFromMap(new IdentityHashMap<>());
+		if (wellDesignedOptionalOnlyNames(body) == null) {
+			forcedIslandLeftJoins = nonWellDesignedLeftJoins(body);
+		}
+		QueryAlgebraBindingAnalysis input = QueryAlgebraBindingAnalysis.withBindingValues(body,
+				EmptyBindingSet.getInstance());
+		lexicalBindingAnalysis = QueryAlgebraBindingAnalysis.withInputContextAndPossibleInputs(body,
+				input.rootContext(), inheritedFrameInputNames);
+		collectUnobservedOperands(body, observed, unobserved);
+		return unobserved;
+	}
+
+	private void collectUnobservedOperands(TupleExpr expr, Set<String> required, Set<TupleExpr> unobserved) {
+		if (expr instanceof LeftJoin leftJoin) {
+			requiredAggregateNames = required;
+			if (!forcedIslandLeftJoins.contains(leftJoin) && canPruneDuplicateInsensitiveOptional(leftJoin)) {
+				unobserved.add(leftJoin);
+				collectUnobservedOperands(leftJoin.getLeftArg(), required, unobserved);
+				return;
+			}
+			Set<String> operands = withRequired(required,
+					observedAcrossNames(leftJoin.getLeftArg(), leftJoin.getRightArg()));
+			if (leftJoin.hasCondition()) {
+				operands = withRequired(operands, VarNameCollector.process(leftJoin.getCondition()));
+			}
+			collectUnobservedOperands(leftJoin.getLeftArg(), operands, unobserved);
+			collectUnobservedOperands(leftJoin.getRightArg(), operands, unobserved);
+		} else if (expr instanceof Join join) {
+			Set<String> operands = withRequired(required, observedAcrossNames(join.getLeftArg(), join.getRightArg()));
+			collectUnobservedOperands(join.getLeftArg(), operands, unobserved);
+			collectUnobservedOperands(join.getRightArg(), operands, unobserved);
+		} else if (expr instanceof Union union) {
+			collectUnobservedOperands(union.getLeftArg(), required, unobserved);
+			collectUnobservedOperands(union.getRightArg(), required, unobserved);
+		} else if (expr instanceof Difference difference) {
+			Set<String> operands = withRequired(required,
+					observedAcrossNames(difference.getLeftArg(), difference.getRightArg()));
+			operands = withRequired(operands, MinusQueryEvaluationStep
+					.comparisonBindingNames(difference.getLeftArg(), difference.getRightArg()));
+			collectUnobservedOperands(difference.getLeftArg(), operands, unobserved);
+		} else if (expr instanceof Filter filter) {
+			collectUnobservedOperands(filter.getArg(), withRequired(required, filterConditionInputNames(filter)),
+					unobserved);
+		} else if (expr instanceof Extension extension) {
+			Set<String> operands = required;
+			for (ExtensionElem element : extension.getElements()) {
+				operands = withRequired(operands, VarNameCollector.process(element.getExpr()));
+			}
+			collectUnobservedOperands(extension.getArg(), operands, unobserved);
+		} else if (expr instanceof BindingSetAssignment values && isUnobservedIdentity(values, required)
+				&& values.getBindingSets().iterator().hasNext()) {
+			unobserved.add(values);
+		}
+	}
+
 	private boolean canPruneDuplicateInsensitiveOptional(LeftJoin leftJoin) {
 		return canSkipOptionalEvaluation(leftJoin)
 				&& optionalPreservesBindings(leftJoin, leftJoin.getRightArg(), requiredAggregateNames);

@@ -180,6 +180,8 @@ final class NativeSealedProjection {
 	private static final class Why {
 		private Refusal reason;
 		private String detail;
+		/** Whether the refused body was compiled without its unobserved operands. */
+		private boolean reduced;
 
 		<T> T no(Refusal reason) {
 			return no(reason, null);
@@ -322,6 +324,27 @@ final class NativeSealedProjection {
 	private static QueryEvaluationStep compile(TupleExpr expression, Projection projection,
 			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
 			QueryEvaluationStep semantic, List<TupleExpr> absorbed, Why why) {
+		// The consumer of the projection may ignore duplicate rows. The private copy of the body stands alone, so its
+		// compiler cannot see that: an operand whose only trace would be duplicates is left out of the proof and of
+		// the copy. Such an operand can be what tells the rows of one branch apart, so the whole body has its turn too.
+		Why first = new Why();
+		QueryEvaluationStep sealed = compile(expression, projection, context, strategy, source, semantic, absorbed,
+				ignoresDuplicates(projection), first);
+		if (sealed != null) {
+			return sealed;
+		}
+		if (first.reduced) {
+			return compile(expression, projection, context, strategy, source, semantic, absorbed, false, why);
+		}
+		why.reason = first.reason;
+		why.detail = first.detail;
+		return null;
+	}
+
+	/** @param reduce whether operands that could only be seen in the number of equal rows are left out */
+	private static QueryEvaluationStep compile(TupleExpr expression, Projection projection,
+			QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
+			QueryEvaluationStep semantic, List<TupleExpr> absorbed, boolean reduce, Why why) {
 		if (expression.getParentNode() != null)
 			return why.no(Refusal.NOT_ROOT);
 		// Every term of a real dictionary with canonical IRI encoding and canonical language tags has exactly one id,
@@ -385,7 +408,12 @@ final class NativeSealedProjection {
 		if (!GenericSubplanDescriptor.createWhole(withoutServices(bodyArg), strategy).shareableAcrossEvaluations()) {
 			return why.no(Refusal.EVALUATION_SCOPED);
 		}
-		BodyProof proof = plainBody(bodyArg, observed, storeIds, Set.of(), identityUnit, why);
+		// A slice below the projection counts the rows of the body, equal ones included.
+		Set<TupleExpr> unobserved = reduce && innerSlice == null
+				? new LmdbNativeAggregatePlanner(context, strategy, source).unobservedOperands(bodyArg, observed)
+				: Set.of();
+		why.reduced = !unobserved.isEmpty();
+		BodyProof proof = plainBody(bodyArg, observed, storeIds, Set.of(), identityUnit, unobserved, why);
 		if (proof == null) {
 			return null;
 		}
@@ -433,6 +461,8 @@ final class NativeSealedProjection {
 		// metrics of an inner operator are reported on the node the explanation shows.
 		NativeGraphFusion.linkLogicalOrigins(bodyArg, copy.getArg());
 		NativeValuePositionAnalysis positions = strategy.copyValuePositions(bodyArg, copy.getArg());
+		if (!unobserved.isEmpty())
+			removeOperands(bodyArg, copy.getArg(), unobserved);
 		// Modifiers the row step runs itself: the ORDER BY directly above the projection, keyed by projected
 		// variables, and a slice directly above it, or the ones below the projection. The demand copy has no alias, so
 		// a key is its source name.
@@ -575,6 +605,45 @@ final class NativeSealedProjection {
 		return node instanceof Distinct || node instanceof Reduced || node instanceof Slice || node instanceof Group
 				? null
 				: node;
+	}
+
+	/**
+	 * Whether a DISTINCT or REDUCED reads the rows of this projection, with nothing in between that could tell two
+	 * equal rows apart. A sort is no such observer: equal rows have equal keys, provided that a key is computed the
+	 * same way twice.
+	 */
+	private static boolean ignoresDuplicates(Projection projection) {
+		QueryModelNode consumer = projection.getParentNode();
+		while (consumer != null && consumer.getClass() == Order.class) {
+			for (var key : ((Order) consumer).getElements())
+				if (!QueryEvaluationUtility.isRepeatableWithinPreparation(key.getExpr()))
+					return false;
+			consumer = consumer.getParentNode();
+		}
+		return consumer instanceof Distinct || consumer instanceof Reduced;
+	}
+
+	/**
+	 * Takes the given operands of {@code original} out of its copy: the left operand stands for an OPTIONAL, and the
+	 * empty group for a VALUES table.
+	 */
+	private static void removeOperands(TupleExpr original, TupleExpr copy, Set<TupleExpr> removed) {
+		TupleExpr node = original, copied = copy;
+		while (node instanceof LeftJoin optional && removed.contains(optional)) {
+			TupleExpr left = ((LeftJoin) copied).getLeftArg();
+			copied.replaceWith(left);
+			node = optional.getLeftArg();
+			copied = left;
+		}
+		if (node instanceof BindingSetAssignment && removed.contains(node)) {
+			TupleExpr empty = new SingletonSet();
+			LmdbNativeExplain.bindLogicalOrigin(empty, node);
+			copied.replaceWith(empty);
+			return;
+		}
+		List<TupleExpr> children = TupleExprs.getChildren(node), copies = TupleExprs.getChildren(copied);
+		for (int i = 0; i < children.size(); i++)
+			removeOperands(children.get(i), copies.get(i), removed);
 	}
 
 	private static String[] namesFor(NativeRowsStep rows) {
@@ -1058,6 +1127,15 @@ final class NativeSealedProjection {
 	 */
 	private static BodyProof plainBody(TupleExpr body, Set<String> observed, boolean storeIds, Set<String> inherited,
 			boolean scopedRoot, Why why) {
+		return plainBody(body, observed, storeIds, inherited, scopedRoot, Set.of(), why);
+	}
+
+	/**
+	 * @param unobserved the operands that are not in the plan: an OPTIONAL is proved as its left operand, a VALUES
+	 *                   table as the empty group
+	 */
+	private static BodyProof plainBody(TupleExpr body, Set<String> observed, boolean storeIds, Set<String> inherited,
+			boolean scopedRoot, Set<TupleExpr> unobserved, Why why) {
 		ArrayDeque<Visit> pending = new ArrayDeque<>();
 		IdentityHashMap<TupleExpr, Domain> domains = new IdentityHashMap<>();
 		IdentityHashMap<TupleExpr, Boolean> entered = new IdentityHashMap<>();
@@ -1323,6 +1401,10 @@ final class NativeSealedProjection {
 				BindingSetAssignment values = (BindingSetAssignment) node;
 				if (!NativeProjectionAuthorityProof.plainRows(values))
 					return why.no(Refusal.NODE_CLASS, node);
+				if (unobserved.contains(node)) {
+					domains.put(node, new Domain(0L, 0L, 0L));
+					continue;
+				}
 				long possible = 0L, assured;
 				Map<Integer, List<Long>> valueRules = new HashMap<>();
 				for (String name : values.getPossibleBindingNames()) {
@@ -1618,6 +1700,28 @@ final class NativeSealedProjection {
 				computedMasks.put(node, computedMasks.getOrDefault(minus.getLeftArg(), 0L));
 				localRules.put(node, localRules.getOrDefault(minus.getLeftArg(), Map.of()));
 				domains.put(node, domains.get(minus.getLeftArg()));
+				continue;
+			}
+			if (type == LeftJoin.class && unobserved.contains(node)) {
+				LeftJoin optional = (LeftJoin) node;
+				TupleExpr kept = optional.getLeftArg();
+				if (!visit.after) {
+					pending.push(new Visit(node, true));
+					pending.push(new Visit(kept, false));
+					continue;
+				}
+				// The targets stay known: the input semantics of the projection cover every assignment of the body.
+				targets.addAll(NativePrimitiveInputSemantics.assignedNames(optional.getRightArg()));
+				if (optional.hasCondition())
+					targets.addAll(NativePrimitiveInputSemantics.assignedNames(optional.getCondition()));
+				if (!localRules.getOrDefault(kept, Map.of()).isEmpty()
+						&& emptyRows.getOrDefault(kept, domains.get(kept).assured == 0L))
+					return why.no(Refusal.EMPTY_ROW_RULE); // The query itself joins this row with the right operand.
+				computedMasks.put(node, computedMasks.getOrDefault(kept, 0L));
+				localRules.put(node, localRules.getOrDefault(kept, Map.of()));
+				if (emptyRows.containsKey(kept))
+					emptyRows.put(node, emptyRows.get(kept));
+				domains.put(node, domains.get(kept));
 				continue;
 			}
 			TupleExpr left, right;

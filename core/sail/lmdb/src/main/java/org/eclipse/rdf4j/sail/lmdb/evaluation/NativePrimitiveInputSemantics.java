@@ -454,9 +454,18 @@ final class NativePrimitiveInputSemantics {
 		return false;
 	}
 
+	/** The names that the assignments below one node of a unit write, by the same rule as for the whole unit. */
+	static Set<String> assignedNames(QueryModelNode operand) {
+		Set<String> names = new HashSet<>();
+		for (Extension extension : primitiveAssignments(operand, false)) {
+			extension.getElements().forEach(assignment -> names.add(assignment.getName()));
+		}
+		return names;
+	}
+
 	/** Each lexical unit is classified by its owner; nested Group/SELECT/SERVICE bodies are not scanned again. */
-	private static List<Extension> primitiveAssignments(TupleExpr root, boolean allowOuterProjection) {
-		TupleExpr outer = root instanceof QueryRoot query ? query.getArg() : root;
+	private static List<Extension> primitiveAssignments(QueryModelNode root, boolean allowOuterProjection) {
+		QueryModelNode outer = root instanceof QueryRoot query ? query.getArg() : root;
 		List<Extension> result = new ArrayList<>();
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
