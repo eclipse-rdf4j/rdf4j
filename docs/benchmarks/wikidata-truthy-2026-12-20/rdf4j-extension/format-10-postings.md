@@ -188,6 +188,47 @@ in a full build. The later coordinator change in `c66175d769` checks the
 forecast for other eligible domains before admitting optional digits.
 The table predates that change.
 
+## Replaying the admission decision
+
+At `57bd7b2e8a`, the coordinator protected the label index in all four
+constrained cases. The cost was more verification for searches on P528.
+The table sums IDs to verify across 19 label searches and 17 catalogue
+searches. Each row compares enabling digit postings unconditionally with
+following the coordinator’s decision. An ID can appear in multiple searches.
+
+| Sample | Logical workers | Shared space | Digit decision | Label checks saved | Extra P528 checks |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 1% | 1 | 43,351,802 B | Decline | 20,854,409 | 2,013,490 |
+| 1% | 4 | 45,866,018 B | Decline | 97,317,303 | 2,013,490 |
+| 10% | 1 | 269,400,662 B | Decline | 973,179,238 | 20,139,757 |
+| 10% | 4 | 263,995,174 B | Decline | 973,179,238 | 20,139,757 |
+| 1% | 1 and 4 | 1 GiB each | Admit | 0 | 0 |
+| 10% | 1 and 4 | 1 GiB each | Decline | 0 | 20,139,757 |
+
+At 10% under pressure, the policy brought `helmet` down from 69,515,500 IDs
+to 3,272 for either worker count. It raised `08020` from 331 to 2,877,440.
+With 1 GiB available the 10% decision was too conservative for this replay.
+Both indexes fit at 295,523,894 bytes peak with one worker and 299,185,702
+with four. The coordinator forecasts 64 bytes for each competing key before
+sampling, so 69,515,500 label keys alone put that estimate above 4 GiB.
+The replay sampled fingerprints at the fixed rates described above.
+
+The admission probes ran the real coordinator on small physical fixtures
+with the sampled populations supplied as domain sizes. The probes tested
+the digit switch both ways, a standalone domain, and competition. A separate
+worker replay used the actual sampled IDs, kept the earlier memory limits
+and applied each decision. All 24 cells checked both panels against their
+oracles, including multiplicities, for 864 query checks. The policy arm
+matched its corresponding digits-on or digits-off replay exactly. All
+charges returned to zero. The comparison used Temurin 25.0.1, four visible
+processors, 4 GiB heap and 6 GiB direct memory. The LMDB jar SHA-256 was
+`66f473174a99a70400f946a75b3ed6a8b12c48b90d5c1b86786d89e026863eee`.
+
+The work counts depend on search frequency and which predicates compete.
+They cannot predict elapsed time, physical reads or how much memory a full
+parallel coordinator build will retain. The original default keeps optional
+digit postings disabled.
+
 ## Build identity and interpretation
 
 The measured intersection baseline was `tested277.jar` at `850685a646`.
