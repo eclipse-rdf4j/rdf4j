@@ -149,6 +149,19 @@ final class LmdbAdjacencyMemoryAccount {
 			return adjustTo(targetBytes, 0);
 		}
 
+		synchronized boolean tryGrowSearchHeap(long growth) {
+			ensureOpen();
+			if (kind != MemoryKind.LEXICAL_SEARCH || growth < 0) {
+				throw new IllegalArgumentException("Expected lexical search heap growth");
+			}
+			long target = Math.addExact(bytes, growth);
+			if (!account.tryReserveSearch(growth, growth)) {
+				return false;
+			}
+			bytes = target;
+			return true;
+		}
+
 		synchronized boolean adjustTo(long targetBytes, long headroom) {
 			ensureOpen();
 			requireKindAndNonNegative(kind, targetBytes);
@@ -312,21 +325,22 @@ final class LmdbAdjacencyMemoryAccount {
 		return tryChargeSearch(bytes, 0);
 	}
 
-	synchronized Charge tryChargeSearch(long heapBytes, long nativeBytes) {
+	Charge tryChargeSearch(long heapBytes, long nativeBytes) {
 		if (heapBytes < 0 || nativeBytes < 0) {
 			throw new IllegalArgumentException("Negative lexical allocation");
 		}
 		long bytes = Math.addExact(heapBytes, nativeBytes);
-		long publication = chargedBytes(MemoryKind.BUILD_COUNTERS);
-		if (!fitsHeap(publication + heapBytes)) {
+		return tryReserveSearch(bytes, heapBytes) ? new Charge(this, MemoryKind.LEXICAL_SEARCH, bytes) : null;
+	}
+
+	private synchronized boolean tryReserveSearch(long bytes, long heapBytes) {
+		var result = reserve(MemoryKind.LEXICAL_SEARCH, bytes, 0, heapBytes);
+		if (result == Admission.HEAP) {
 			searchHeapRefusals++;
-			return null;
-		}
-		Charge charge = tryChargeKeepingHeadroom(MemoryKind.LEXICAL_SEARCH, bytes, publication);
-		if (charge == null) {
+		} else if (result != Admission.GRANTED) {
 			searchBudgetRefusals++;
 		}
-		return charge;
+		return result == Admission.GRANTED;
 	}
 
 	synchronized long searchHeapRefusals() {
@@ -347,26 +361,49 @@ final class LmdbAdjacencyMemoryAccount {
 		return parent == null ? local : Math.min(local, parent.availableBytes());
 	}
 
-	private synchronized boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
+	private enum Admission {
+		GRANTED,
+		LIMIT,
+		PUBLICATION,
+		HEAP
+	}
+
+	private boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
+		return reserve(kind, bytes, headroom, -1) == Admission.GRANTED;
+	}
+
+	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
 		requireKindAndNonNegative(kind, bytes);
+		if (searchHeapBytes >= 0) {
+			// Each ancestor also sees its other builders. Only the root sees all pending heap copies.
+			headroom = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+			if (parent == null && !fitsHeap(headroom + searchHeapBytes)) {
+				return Admission.HEAP;
+			}
+		}
 		if (headroom > 0 && maxBytes - totalChargedBytes - retiringDeltaBytes - bytes < headroom) {
-			return false;
+			return Admission.PUBLICATION;
 		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
 			refusedBytes += bytes;
 			refusedCount++;
-			return false;
+			return Admission.LIMIT;
 		}
 		long newTotal = Math.addExact(totalChargedBytes, bytes);
 		if (newTotal > maxBytes - retiringDeltaBytes) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
-			return false;
+			return Admission.LIMIT;
 		}
-		if (parent != null && !parent.tryReserve(kind, bytes, headroom)) {
-			refusedBytes = Math.addExact(refusedBytes, bytes);
-			refusedCount++;
-			return false;
+		if (parent != null) {
+			var result = parent.reserve(kind, bytes, headroom, searchHeapBytes);
+			if (result != Admission.GRANTED) {
+				if (result == Admission.LIMIT || searchHeapBytes < 0) {
+					refusedBytes = Math.addExact(refusedBytes, bytes);
+					refusedCount++;
+				}
+				return result;
+			}
 		}
 		totalChargedBytes = newTotal;
 		chargedByKind[kind.ordinal()] = Math.addExact(chargedByKind[kind.ordinal()], bytes);
@@ -375,7 +412,7 @@ final class LmdbAdjacencyMemoryAccount {
 			highWaterBytes = newTotal;
 		}
 		logMilestoneIfNeeded(kind, bytes, newTotal);
-		return true;
+		return Admission.GRANTED;
 	}
 
 	void release(MemoryKind kind, long bytes) {

@@ -16,7 +16,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.Nativ
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
-import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
  * FILTER acceptance for complete pages of one immutable incoming block. The owning block serializes lookup and
@@ -161,18 +160,15 @@ final class LmdbLexicalMembership {
 		long bytes = 96L + (sparse ? exceptions * Short.BYTES : words * Long.BYTES);
 		long previous = entry == null ? 0 : entry.charge.bytes();
 		long growth = bytes + (entry == null ? DIRECTORY : 0);
-		if (!LmdbAdjacencyMemoryAccount.fitsHeap(growth)) {
-			return head;
-		}
 		Charge charge;
 		if (entry == null) {
-			charge = account.tryCharge(MemoryKind.LEXICAL_SEARCH, growth);
+			charge = account.tryChargeSearch(growth);
 			if (charge == null) {
 				return head;
 			}
 		} else {
 			charge = entry.charge;
-			if (!charge.adjustTo(previous + growth)) {
+			if (!charge.tryGrowSearchHeap(growth)) {
 				return head;
 			}
 		}

@@ -40,6 +40,68 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbAdjacencyMemoryAccountTest {
 
 	@Test
+	void childSearchLeavesPublicationSpaceForSiblingBuilders() {
+		var repository = new LmdbAdjacencyMemoryAccount(4096);
+		var builder = repository.childBudget(2048);
+		var worker = repository.childBudget(2048).childBudget(2048);
+		try (var counters = builder.tryCharge(MemoryKind.BUILD_COUNTERS, 1536)) {
+			assertThat(repository.tryChargeSearch(1, 1024)).isNull();
+			try (var refused = worker.tryChargeSearch(1, 1024)) {
+				assertThat(refused).isNull();
+			}
+			assertThat(worker.totalChargedBytes()).isZero();
+			assertThat(worker.searchBudgetRefusals()).isOne();
+			assertThat(worker.refusedCount()).isZero();
+			assertThat(repository.refusedCount()).isZero();
+			try (var exact = worker.tryChargeSearch(1, 1023);
+					var publication = repository.tryCharge(MemoryKind.BASE, 1536)) {
+				assertThat(exact).isNotNull();
+				assertThat(publication).isNotNull();
+				assertThat(repository.availableBytes()).isZero();
+			}
+		}
+		assertThat(repository.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void learnedMembershipLeavesPublicationSpaceOnFirstPage() {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		try (var counters = account.tryCharge(MemoryKind.BUILD_COUNTERS, 2048)) {
+			var entry = LmdbLexicalMembership.learn(account, null, 0, 1, new long[] { 7 }, 4, true);
+			if (entry != null) {
+				entry.close();
+			}
+			assertThat(entry).isNull();
+			assertThat(account.searchBudgetRefusals()).isOne();
+			assertThat(account.refusedCount()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void learnedMembershipLeavesPublicationSpaceOnGrowth() {
+		var account = new LmdbAdjacencyMemoryAccount(4096);
+		long[] mask = { 7 };
+		var head = LmdbLexicalMembership.learn(account, null, 0, 1, mask, 4, true);
+		try {
+			long before = account.totalChargedBytes();
+			try (var counters = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.availableBytes() / 2)) {
+				LmdbLexicalMembership.learn(account, head, 1, 1, mask, 4, true);
+				assertThat(LmdbLexicalMembership.find(head, 1, 1, false)).isNull();
+				assertThat(LmdbLexicalMembership.find(head, 0, 1, false)).isNotNull();
+				assertThat(account.searchBudgetRefusals()).isOne();
+				assertThat(account.refusedCount()).isZero();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(before);
+			LmdbLexicalMembership.learn(account, head, 1, 1, mask, 4, true);
+			assertThat(LmdbLexicalMembership.find(head, 1, 1, false)).isNotNull();
+		} finally {
+			head.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void retiringLexicalBlocksDoesNotAllocatePerRefund() {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);
