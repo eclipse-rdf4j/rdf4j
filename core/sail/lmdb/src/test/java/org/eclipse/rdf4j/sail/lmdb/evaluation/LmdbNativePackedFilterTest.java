@@ -18,6 +18,7 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -544,6 +545,32 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
 	void comparesCertifiedStringLengths(@TempDir File directory) {
+		var comparisons = new ArrayList<String>();
+		for (var op : CompareOp.values()) {
+			comparisons.add("STRLEN(?x) " + op.getSymbol() + " STRLEN(?y)");
+			comparisons.add("STRLEN(STR(?y)) " + op.getSymbol() + " STRLEN(?x)");
+		}
+		checkCertifiedStringPairs(directory, comparisons, "STRLEN(?x) < STRLEN(?y)",
+				"STRLEN(?x) = STRLEN(?y)", "STRLEN(?z) < STRLEN(?y)");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "STRSTARTS", "STRENDS", "CONTAINS" })
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	void matchesCertifiedStringNeedles(String function, @TempDir File directory) {
+		String forward = function + "(?x, ?y)";
+		String reverse = function + "(?y, ?x)";
+		checkCertifiedStringPairs(directory,
+				List.of(forward, reverse, function + "(STR(?x), ?y)", function + "(?x, STR(?y))",
+						function + "(STR(?y), STR(?x))"),
+				reverse, forward, function + "(?z, ?y)");
+	}
+
+	private static void checkCertifiedStringPairs(File directory, List<String> comparisons, String directFilter,
+			String sharedFilter, String thirdFilter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -560,7 +587,8 @@ class LmdbNativePackedFilterTest {
 			for (var con : List.of(actual, generic)) {
 				con.begin();
 				for (var p : List.of(left, right)) {
-					var labels = List.of("", "a", "é", "😀", "a\0", "e\u0301", "東京", "abc123");
+					var labels = List.of("", "a", "é", "😀", "a\0", "e\u0301", "東京", "abc123",
+							"\0", "\0a", "a😀b", "ab", "b", "京", "23");
 					for (String label : labels) {
 						con.add(subject, p, VF.createLiteral(label));
 					}
@@ -574,31 +602,29 @@ class LmdbNativePackedFilterTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String prefix = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (";
-			for (var op : CompareOp.values()) {
-				for (String comparison : List.of("STRLEN(?x) " + op.getSymbol() + " STRLEN(?y)",
-						"STRLEN(STR(?y)) " + op.getSymbol() + " STRLEN(?x)")) {
-					String body = prefix + comparison + ") }";
-					try (var a = actual.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate();
-							var b = generic.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate()) {
-						assertThat(QueryResults.asList(a)).as(body)
-								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
-					}
-					for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
-						checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
-					}
-					for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
-						checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
-						checkPair(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", route, true);
-					}
+			for (String comparison : comparisons) {
+				String body = prefix + comparison + ") }";
+				try (var a = actual.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate();
+						var b = generic.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate()) {
+					assertThat(QueryResults.asList(a)).as(body)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
+					checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+				}
+				for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+					checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+					checkPair(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", route, true);
 				}
 			}
 			String joined = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?z "
-					+ "FILTER (?x = ?z || STRLEN(?z) < STRLEN(?y)) }";
+					+ "FILTER (?x = ?z || " + thirdFilter + ") }";
 			String shared = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?x "
-					+ "FILTER (STRLEN(?x) = STRLEN(?y)) }";
-			// A non-string makes STRLEN fail. A long string is valid but lacks the packed representation.
-			// Both invalidate a possible first binder even if the join would eliminate its exceptional row.
-			for (var exception : List.of(VF.createLiteral(12), VF.createLiteral("dictionary"))) {
+					+ "FILTER (" + sharedFilter + ") }";
+			// Preserve type errors and language compatibility. Long strings are valid but not packed.
+			// Any of these invalidates a possible first binder even when the join eliminates the row.
+			for (var exception : List.of(VF.createLiteral(12), VF.createLiteral("dictionary"),
+					VF.createLiteral("a", "fr"))) {
 				for (boolean add : List.of(true, false)) {
 					for (var con : List.of(actual, generic)) {
 						if (add) {
@@ -609,8 +635,10 @@ class LmdbNativePackedFilterTest {
 					}
 					AdjacencyEngagementTestAccess.foldHead(store);
 					String direct = " WHERE { ?s <urn:left> ?x . ?s <urn:third> ?y "
-							+ "FILTER (STRLEN(?x) < STRLEN(?y)) }";
-					for (String body : List.of(direct, shared, joined)) {
+							+ "FILTER (" + directFilter + ") }";
+					String opposite = " WHERE { ?s <urn:third> ?x . ?s <urn:right> ?y "
+							+ "FILTER (" + directFilter + ") }";
+					for (String body : List.of(direct, opposite, shared, joined)) {
 						for (String route : List.of("irKernelInterpreted", "irKernel")) {
 							checkPair(actual, generic, "SELECT *" + body, route, !add);
 						}

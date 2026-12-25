@@ -639,6 +639,40 @@ final class KernelScalar {
 		}
 	}
 
+	/** Both operands are entire validated UTF-8 strings. A match cannot start inside a code point. */
+	record StringPair(Kind kind, int textArg, int needleArg) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long needle = argument(needleArg, first, second, third);
+			return PackedString.matches(kind, (int) (needle >>> 7) & 255, needle >>> 15,
+					argument(textArg, first, second, third));
+		}
+
+		@Override
+		public String javaExpression() {
+			String width = "((int)(a" + needleArg + " >>> 7) & 255)";
+			String mask = "((1L << (8 * " + width + ")) - 1L)";
+			// The first position includes the empty needle. A nonempty one has at most six positions.
+			return PackedString.expression(kind, "a" + textArg, width, "(a" + needleArg + " >>> 15)", mask, 5);
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("stringPair(")
+					.append(kind)
+					.append(',')
+					.append(textArg)
+					.append(',')
+					.append(needleArg)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
 	/** A complete inline string is at most six big-endian UTF-8 bytes above the length byte and ID tag. */
 	record PackedString(Kind kind, int width, int index) implements PackedExpression {
 		@Override
@@ -670,13 +704,19 @@ final class KernelScalar {
 			if (width == 0 || width > 6) {
 				return width == 0 ? "true" : "false";
 			}
+			long mask = (1L << (8 * width)) - 1;
+			return expression(kind, id, Integer.toString(width), "c" + index, mask + "L", 6 - width);
+		}
+
+		private static String expression(Kind kind, String id, String width, String needle, String mask, int last) {
 			String size = "((int)(" + id + " >>> 7) & 255)";
 			if (kind == Kind.STARTS) {
 				return "(" + size + " >= " + width + " && (" + id + " >>> (15 + ("
-						+ size + " - " + width + ") * 8)) == c" + index + ")";
+						+ size + " - " + width + ") * 8)) == " + needle + ")";
 			}
-			long mask = (1L << (8 * width)) - 1;
-			int last = kind == Kind.ENDS ? 0 : 6 - width;
+			if (kind == Kind.ENDS) {
+				last = 0;
+			}
 			StringBuilder expression = new StringBuilder("(");
 			for (int i = 0; i <= last; i++) {
 				if (i > 0) {
@@ -686,13 +726,15 @@ final class KernelScalar {
 				expression.append('(')
 						.append(size)
 						.append(" >= ")
-						.append(i + width)
+						.append(i)
+						.append(" + ")
+						.append(width)
 						.append(" && ((" + id + " >>> ")
 						.append(15 + 8 * i)
 						.append(") & ")
 						.append(mask)
-						.append("L) == c")
-						.append(index)
+						.append(") == ")
+						.append(needle)
 						.append(')');
 			}
 			return expression.append(')').toString();

@@ -1088,17 +1088,31 @@ final class LmdbNativePredicateProof {
 			var prior = operands.putIfAbsent(node, test);
 			return prior == null || prior.equals(test);
 		}
-		return node instanceof OrderedSlotCompareFilter || lengthComparison(node) != null
+		return node instanceof OrderedSlotCompareFilter || stringPair(node, mask, null) != null
 				|| depth > 0 && node instanceof BooleanCombinationFilter branch
 						&& certifyOperands(branch.left, mask, slot, view, operands, depth - 1)
 						&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
 	}
 
-	private static CompareOp lengthComparison(NativeBooleanFilter node) {
+	// First recognize the shape before acquiring any views. Only issue an instruction after both
+	// argument positions have a certified short-string domain across every possible first binder.
+	private static KernelScalar.PackedInstruction stringPair(NativeBooleanFilter node, long mask,
+			PairDomain[] domains) {
 		var exact = node instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : node;
-		return exact instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null
-				? compiled.scalarPlan().stringLengthPair(node.batchReadMask())
-				: null;
+		if (!(exact instanceof LmdbNativeCompiledBoolean compiled) || compiled.scalarPlan() == null) {
+			return null;
+		}
+		long reads = node.batchReadMask();
+		if (Long.bitCount(reads) != 2 || (reads & ~mask) != 0) {
+			return null;
+		}
+		int first = argumentIndex(mask, Long.numberOfTrailingZeros(reads));
+		int second = argumentIndex(mask, Long.numberOfTrailingZeros(reads & (reads - 1)));
+		if (domains != null && (domains[first].type != ValueIds.T_SHORTSTRING
+				|| domains[second].type != ValueIds.T_SHORTSTRING)) {
+			return null;
+		}
+		return compiled.scalarPlan().stringPair(reads, first, second);
 	}
 
 	private static int argumentIndex(long mask, int slot) {
@@ -1118,16 +1132,8 @@ final class LmdbNativePredicateProof {
 			return left == null || right == null ? null : new PairBranch(branch.conjunction, left, right);
 		}
 		if (!(node instanceof OrderedSlotCompareFilter pair)) {
-			var op = lengthComparison(node);
-			if (op == null) {
-				return null;
-			}
-			long reads = node.batchReadMask();
-			int first = argumentIndex(mask, Long.numberOfTrailingZeros(reads));
-			int second = argumentIndex(mask, Long.numberOfTrailingZeros(reads & (reads - 1)));
-			return domains[first].type == ValueIds.T_SHORTSTRING && domains[second].type == ValueIds.T_SHORTSTRING
-					? new PairComparison(new KernelScalar.LengthPair(op, first, second))
-					: null;
+			var instruction = stringPair(node, mask, domains);
+			return instruction == null ? null : new PairComparison(instruction);
 		}
 		int first = argumentIndex(mask, Math.min(pair.leftSlot, pair.rightSlot));
 		int second = argumentIndex(mask, Math.max(pair.leftSlot, pair.rightSlot));
@@ -1146,7 +1152,7 @@ final class LmdbNativePredicateProof {
 			NativeBooleanFilter original, long mask) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
 		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter
-				|| lengthComparison(root) != null)
+				|| stringPair(root, mask, null) != null)
 				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
 			return null;
 		}

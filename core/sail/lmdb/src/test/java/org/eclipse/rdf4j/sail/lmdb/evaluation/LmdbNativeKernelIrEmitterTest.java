@@ -752,6 +752,48 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void variableStringNeedlesRespectBothLengthsWithoutScalarHooks() throws Exception {
+		var labels = List.of("", "\0", "a", "b", "a\0", "\0a", "a\0b", "abcdef", "f", "😀", "a😀b", "東京", "京");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var kind : List.of(NativeLexicalOps.Kind.STARTS, NativeLexicalOps.Kind.ENDS,
+				NativeLexicalOps.Kind.CONTAINS)) {
+			for (int text = 0; text <= 1; text++) {
+				var test = new KernelScalar.StringPair(kind, text, 1 - text);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+						test);
+				var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter),
+						emit(0, 1));
+				assertTrue(keys.add(ir.shapeKey()));
+				assertFalse(LmdbNativeKernelEmitter.emit(ir).contains("hooks.testScalar("));
+				var expected = new ArrayList<long[]>();
+				for (int x = 0; x < ids.length; x++) {
+					for (int y = 0; y < ids.length; y++) {
+						String label = labels.get(text == 0 ? x : y);
+						String needle = labels.get(text == 0 ? y : x);
+						boolean match = switch (kind) {
+						case STARTS -> label.startsWith(needle);
+						case ENDS -> label.endsWith(needle);
+						case CONTAINS -> label.contains(needle);
+						default -> throw new AssertionError(kind);
+						};
+						if (match) {
+							expected.add(new long[] { ids[x], ids[y] });
+						}
+					}
+				}
+				long[][] rows = expected.toArray(long[][]::new);
+				assertRows(run(ir, context().domains(ids, ids).hooks(null)), rows, "generated " + test);
+				assertRows(runInterpreted(ir, context().domains(ids, ids).hooks(null), 1), rows, "interpreted " + test);
+			}
+		}
+	}
+
+	@Test
 	void packedStringOperationsRebindBytesWithoutTestingPadding() throws Exception {
 		var labels = List.of("", "a", "b", "\0", "\0a", "a\0", "a\0b", "abcdef", "éa", "😀");
 		long[] ids = labels.stream().mapToLong(label -> {

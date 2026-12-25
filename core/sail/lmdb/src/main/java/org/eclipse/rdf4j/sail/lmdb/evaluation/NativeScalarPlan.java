@@ -360,29 +360,12 @@ final class NativeScalarPlan {
 		}
 		if (value instanceof FunctionCall call && call.getArgs().size() == 2
 				&& LmdbNativeFunctionLibrary.entry(call) != null) {
-			var arg = call.getArgs().getFirst();
-			if (arg instanceof Str str) {
-				arg = str.getArg();
-			}
-			if (!(arg instanceof Var variable) || variable.hasValue()
-					|| slotMapping.getOrDefault(variable.getName(), -1) != slot) {
+			if (!stringSlot(call.getArgs().getFirst(), slot)) {
 				return null;
 			}
 			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
-			if (needle == null) {
-				return null;
-			}
-			String uri = call.getURI();
-			if (FN.STARTS_WITH.stringValue().equals(uri)) {
-				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.STARTS, needle);
-			}
-			if (FN.ENDS_WITH.stringValue().equals(uri)) {
-				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.ENDS, needle);
-			}
-			if (FN.CONTAINS.stringValue().equals(uri)) {
-				return LmdbNativePredicateProof.textProof(NativeLexicalOps.Kind.CONTAINS, needle);
-			}
-			return null;
+			var kind = stringPredicate(call.getURI());
+			return needle == null || kind == null ? null : LmdbNativePredicateProof.textProof(kind, needle);
 		}
 		if (value instanceof ListMemberOperator list) {
 			var args = list.getArguments();
@@ -469,18 +452,46 @@ final class NativeScalarPlan {
 						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
 	}
 
-	/** Orient the comparison in ascending slot order, just like the packed hook arguments. */
-	CompareOp stringLengthPair(long mask) {
-		if (!(expression instanceof Compare compare) || dependencyMask != mask || Long.bitCount(mask) != 2) {
+	private static NativeLexicalOps.Kind stringPredicate(String uri) {
+		if (FN.STARTS_WITH.stringValue().equals(uri)) {
+			return NativeLexicalOps.Kind.STARTS;
+		}
+		if (FN.ENDS_WITH.stringValue().equals(uri)) {
+			return NativeLexicalOps.Kind.ENDS;
+		}
+		return FN.CONTAINS.stringValue().equals(uri) ? NativeLexicalOps.Kind.CONTAINS : null;
+	}
+
+	/** Hook arguments follow ascending slot order. String predicates must retain the original needle side. */
+	KernelScalar.PackedInstruction stringPair(long mask, int firstArg, int secondArg) {
+		if (dependencyMask != mask || Long.bitCount(mask) != 2) {
 			return null;
 		}
 		int first = Long.numberOfTrailingZeros(mask);
 		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
-		if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
-			return compare.getOperator();
+		if (expression instanceof Compare compare) {
+			if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
+				return new KernelScalar.LengthPair(compare.getOperator(), firstArg, secondArg);
+			}
+			return stringLength(compare.getLeftArg(), second) && stringLength(compare.getRightArg(), first)
+					? new KernelScalar.LengthPair(compare.getOperator(), secondArg, firstArg)
+					: null;
 		}
-		return stringLength(compare.getLeftArg(), second) && stringLength(compare.getRightArg(), first)
-				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 2
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		var kind = stringPredicate(call.getURI());
+		if (kind == null) {
+			return null;
+		}
+		var text = call.getArgs().getFirst();
+		var needle = call.getArgs().get(1);
+		if (stringSlot(text, first) && stringSlot(needle, second)) {
+			return new KernelScalar.StringPair(kind, firstArg, secondArg);
+		}
+		return stringSlot(text, second) && stringSlot(needle, first)
+				? new KernelScalar.StringPair(kind, secondArg, firstArg)
 				: null;
 	}
 
@@ -491,12 +502,11 @@ final class NativeScalarPlan {
 				|| LmdbNativeFunctionLibrary.entry(call) == null) {
 			return false;
 		}
-		var input = call.getArgs().getFirst();
-		if (input instanceof Str str) {
-			input = str.getArg();
-		}
-		return input instanceof Var variable && !variable.hasValue()
-				&& slotMapping.getOrDefault(variable.getName(), -1) == slot;
+		return stringSlot(call.getArgs().getFirst(), slot);
+	}
+
+	private boolean stringSlot(ValueExpr input, int slot) {
+		return readsSlot(input instanceof Str str ? str.getArg() : input, slot);
 	}
 
 	// All attainable lengths fit in seven bits. Reuse the integer comparison's promotion rules.
