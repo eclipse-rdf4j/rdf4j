@@ -1342,7 +1342,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
 
-		void collect(int key, long[] bits) {
+		boolean collect(int key, long[] bits) {
+			boolean accepted = false;
 			int required = key & MASK;
 			key &= ~MASK;
 			int from = 0;
@@ -1369,11 +1370,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				if ((offset & ~MASK) == 0) {
 					if (required == 0 || successors == null || successors.allows(i, required)) {
 						bits[offset >>> 6] |= 1L << offset;
+						accepted = true;
 					}
 				} else if (sealed) {
 					break;
 				}
 			}
+			return accepted;
 		}
 	}
 
@@ -1652,6 +1655,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					word = 0;
 					for (int i = 0; i < keys.length; i++) {
 						long[] target = i == 0 ? bits : other;
+						// A transposed run can supply IDs even if every residual segment is empty.
+						boolean possible = probes != null;
 						// Union worker and delta witnesses before intersecting features.
 						for (var probe = probes == null ? null : probes[i]; probe != null; probe = probe.next) {
 							if (!probe.collect(base, target, checkpoint)) {
@@ -1664,7 +1669,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							} else if (Thread.currentThread().isInterrupted()) {
 								return -1;
 							}
-							part.collect(keys[i], target);
+							possible |= part.collect(keys[i], target);
+						}
+						if (i == 0 && !possible) {
+							word = bits.length;
+							break;
 						}
 						if (i > 0) {
 							for (int j = 0; j < bits.length; j++) {

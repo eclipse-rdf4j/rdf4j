@@ -593,6 +593,23 @@ class LmdbNativePackedFtreeTest {
 	}
 
 	@Test
+	void selectorResetReplacesDirtyPrefixesAndTails() {
+		var state = new LmdbNativePackedFtree.PackedState(1);
+		for (int size : new int[] { 0, 1, 63, 64, 65, 16384, 0, 129, 64, 7, 16385, 16383 }) {
+			Arrays.fill(state.selector, 0x5555555555555555L);
+			state.reset(size);
+			assertEquals(size, state.cardinality(0, size));
+			for (int word = 0; word < state.selector.length; word++) {
+				int live = Math.clamp(size - word * 64, 0, 64);
+				assertEquals(live == 0 ? 0L : -1L >>> (64 - live), state.selector[word]);
+			}
+			if (size > 0) {
+				assertTrue(state.clear(size - 1));
+			}
+		}
+	}
+
+	@Test
 	void bitmapOperationsAreCorrectAcrossWordBoundaries() {
 		LmdbNativePackedFtree.PackedState state = new LmdbNativePackedFtree.PackedState(192);
 		state.reset(192);

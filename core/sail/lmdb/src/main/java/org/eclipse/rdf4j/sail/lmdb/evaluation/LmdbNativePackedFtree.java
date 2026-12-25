@@ -5901,9 +5901,9 @@ final class LmdbNativePackedFtree {
 
 		void reset(int size) {
 			ensureCapacity(size);
-			Arrays.fill(selector, 0L);
 			int words = (int) (((long) size + 63L) >>> 6);
 			Arrays.fill(selector, 0, words, -1L);
+			Arrays.fill(selector, words, selector.length, 0L);
 			if (size > 0) {
 				selector[words - 1] &= lowMaskExclusive(size);
 			}
