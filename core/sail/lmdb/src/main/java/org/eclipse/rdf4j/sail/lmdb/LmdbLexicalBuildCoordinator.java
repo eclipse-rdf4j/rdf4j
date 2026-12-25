@@ -653,7 +653,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private final class Window implements AutoCloseable {
-		private int claims;
+		private boolean claimed;
 		private boolean retired;
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
@@ -785,12 +785,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private synchronized Chunk claim(Window window) throws InterruptedException {
 		while (!stop) {
 			// A requested reader can be refused. Retire only with a peer actively processing pages.
-			// Poll after the first chunk and periodically thereafter, outside the per-value loop.
-			if (transferred && limit > 1 && (window.claims++ & 31) == 1 && active > 0
+			// Budget the next growth of each parallel writer before refusing any of its features.
+			// Use the mean search allocation so far as a conservative allowance per additional
+			// writer. As workers retire the allowance falls, leaving the last reader to drain.
+			if (transferred && limit > 1 && window.claimed && active > 0
 					&& processed + plannedSharedPages < pages) {
-				long workspace = limit * LmdbLexicalAccumulator.WORKER_BYTES;
-				if (account.availableBytes() - account.lexicalPublicationBytes() < workspace
-						|| !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(workspace)) {
+				long perWriter = account.chargedBytes(MemoryKind.LEXICAL_SEARCH) / launched;
+				long forecast = Math.max(limit * LmdbLexicalAccumulator.WORKER_BYTES, perWriter * (limit - 1));
+				if (!account.fitsSearchGrowth(forecast)) {
+					logger.info("Adjacency lexical retirement: workers={} remaining={} processed={} forecastBytes={} "
+							+ "heapRefusals={} budgetRefusals={}", launched, limit - 1, processed, forecast,
+							account.searchHeapRefusals() - initialSearchHeapRefusals,
+							account.searchBudgetRefusals() - initialSearchBudgetRefusals);
 					limit--;
 					window.retired = true;
 					return null;
@@ -801,6 +807,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
 				Chunk next = window.collect(nextQueue());
 				if (next != null) {
+					window.claimed = true;
 					active++;
 					peakActive = Math.max(peakActive, active);
 					if (firstWork == 0) {

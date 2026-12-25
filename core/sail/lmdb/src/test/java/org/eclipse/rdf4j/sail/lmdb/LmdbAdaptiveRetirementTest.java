@@ -106,12 +106,22 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	private static void checkRetirement(int readers) throws Exception {
+		checkRetirement(readers, false);
+	}
+
+	@Test
+	void retireBeforeNextGrowthWhenPublicationConsumesHeap() throws Exception {
+		checkRetirement(2, true);
+	}
+
+	private static void checkRetirement(int readers, boolean heapPressure) throws Exception {
 		int width = Math.min(readers, LmdbLexicalBuildCoordinator.workerLimit());
 		assumeTrue(width >= 2, "needs two permitted lexical workers");
 		int survivors = Math.min(2, width - 1);
 		int retiring = width - survivors;
 		int pages = width + survivors;
-		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		long counters = Runtime.getRuntime().maxMemory() / 2 + 1;
+		var account = new LmdbAdjacencyMemoryAccount((128L << 20) + (heapPressure ? 2 * counters : 0));
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(readers);
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
@@ -219,16 +229,20 @@ class LmdbAdaptiveRetirementTest {
 				// publication plus two and a half worker allowances on a four-worker fork.
 				long allowance = (2L * survivors + 1) * LmdbLexicalAccumulator.WORKER_BYTES / 2;
 				long margin = account.lexicalPublicationBytes();
-				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - margin - allowance)) {
+				try (var hold = heapPressure ? account.tryCharge(MemoryKind.BUILD_COUNTERS, counters)
+						: account.tryCharge(MemoryKind.BASE, account.availableBytes() - margin - allowance)) {
 					assertThat(hold).isNotNull();
 					for (int i = 0; i < retiring; i++) {
 						releases[i].countDown();
 						// Both a wrong re-claim and a correct retirement signal immediately.
 						assertThat(decisions.poll(15, TimeUnit.SECONDS)).isEqualTo("closed " + i);
-						assertTail(summaries[i], 0);
+						assertTail(summaries[i], heapPressure ? (1024 - ROWS) * Integer.BYTES : 0);
 					}
 					assertThat(reductions.get()).isZero();
 					assertThat(attached.get()).isNull();
+					if (heapPressure) {
+						hold.close();
+					}
 					releaseSurvivors.countDown();
 					await(secondWave);
 					assertThat(visited.get()).isEqualTo(pages * ROWS);

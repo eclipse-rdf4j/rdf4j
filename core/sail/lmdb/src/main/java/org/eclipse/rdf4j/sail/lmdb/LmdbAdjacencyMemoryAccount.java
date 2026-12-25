@@ -517,8 +517,14 @@ final class LmdbAdjacencyMemoryAccount {
 		return reserve(kind, bytes, headroom, -1) == Admission.GRANTED;
 	}
 
-	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
-		requireKindAndNonNegative(kind, bytes);
+	// Check every ancestor exactly as a new posting would, without charging or recording a refusal.
+	synchronized boolean fitsSearchGrowth(long bytes) {
+		return bytes >= 0 && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
+				&& pressure(bytes, 0, bytes) == Admission.GRANTED
+				&& (parent == null || parent.fitsSearchGrowth(bytes));
+	}
+
+	private Admission pressure(long bytes, long headroom, long searchHeapBytes) {
 		long required = headroom;
 		if (searchHeapBytes >= 0) {
 			// Each ancestor already includes its children. Add its publication space only once.
@@ -533,6 +539,15 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 		if (required > 0 && maxBytes - totalChargedBytes - retiringDeltaBytes - bytes < required) {
 			return Admission.PUBLICATION;
+		}
+		return Admission.GRANTED;
+	}
+
+	private synchronized Admission reserve(MemoryKind kind, long bytes, long headroom, long searchHeapBytes) {
+		requireKindAndNonNegative(kind, bytes);
+		Admission admission = pressure(bytes, headroom, searchHeapBytes);
+		if (admission != Admission.GRANTED) {
+			return admission;
 		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
 			refusedBytes += bytes;
