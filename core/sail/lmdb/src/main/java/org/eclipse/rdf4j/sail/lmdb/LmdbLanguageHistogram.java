@@ -23,6 +23,13 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 
 /** Worker-local during construction. Only complete, immutable quad histograms reach readers. */
 final class LmdbLanguageHistogram implements AutoCloseable {
+	// LmdbLexicalAccumulator.write packs four 22-bit counts with 10-bit two-letter codes.
+	private static final int PAGE_TAGS = 4;
+	private static final int TAG_BITS = 10;
+	private static final int TAG_MASK = (1 << TAG_BITS) - 1;
+	private static final int SATURATED = -1 >>> TAG_BITS;
+	private static final int SMALL_POPULATION = 4096;
+
 	private final Charge charge;
 	private final LmdbAdjacencySharedCharge owners;
 	private byte[][] keys = new byte[4][];
@@ -176,7 +183,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 	// Small populations can be split across many build fragments. Avoid retaining a second
 	// index if the page tables have room for every tag plus a spare slot to prove absence.
 	boolean coveredByPageTags() {
-		if (size >= 4 || total > 4096) {
+		if (size >= PAGE_TAGS || total > SMALL_POPULATION) {
 			return false;
 		}
 		for (var key : keys) {
@@ -213,6 +220,86 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			i = (i + 1) & mask;
 		}
 		return 0;
+	}
+
+	// Folded pages already describe the new revision. Never resolve removed keys through a
+	// newer dictionary. The four unsaturated entries per page are lower bounds whose sum must
+	// account for every quad. Counts alone cannot establish language-ordered extrema.
+	static LmdbLanguageHistogram fromPageTags(LmdbAdjacencyMemoryAccount account, LmdbPageSummaries.Plane plane,
+			long quads, long[] scratch) {
+		var block = plane.block(0);
+		if (block == null || block.literals != plane.pages || block.literalWidth() < LmdbPageSummaries.LITERAL_WORDS
+				|| !completePageTags(block, quads, scratch)) {
+			return null;
+		}
+		var result = create(account, MemoryKind.JAVA_METADATA);
+		if (result == null) {
+			return null;
+		}
+		boolean retain = false;
+		try {
+			byte[] tag = new byte[2];
+			for (int page = 0; page < block.literals; page++) {
+				int at = block.offset(page);
+				for (int i = 0; i < PAGE_TAGS; i++) {
+					int entry = pageTag(block.data, at, i);
+					if (entry == 0) {
+						break;
+					}
+					int code = entry & TAG_MASK;
+					tag[0] = (byte) ('a' + code / 26);
+					tag[1] = (byte) ('a' + code % 26);
+					result.add(tag, tag.length, entry >>> TAG_BITS);
+				}
+			}
+			retain = result.covers(quads);
+			return retain ? result : null;
+		} finally {
+			if (!retain) {
+				result.close();
+			}
+		}
+	}
+
+	private static int pageTag(long[] data, int at, int i) {
+		return (int) (data[at + 10 + i / 2] >>> ((1 - i % 2) * Integer.SIZE));
+	}
+
+	// Check coverage and the small-population policy before reserving any memory. Only the
+	// first four distinct codes matter, so the fold's existing endpoint scratch suffices.
+	private static boolean completePageTags(LmdbPageSummaries.Block block, long quads, long[] scratch) {
+		long weight = 0;
+		int distinct = 0;
+		for (int page = 0; page < block.literals; page++) {
+			int at = block.offset(page);
+			// The sign bit certifies weighted tags. A page winner additionally requires every
+			// literal to carry an ordinary (non-directional) language tag.
+			if (block.data[at + 6] >= 0 || block.data[at + 8] == 0) {
+				return false;
+			}
+			for (int i = 0; i < PAGE_TAGS; i++) {
+				int entry = pageTag(block.data, at, i);
+				if (entry == 0) {
+					break;
+				}
+				int count = entry >>> TAG_BITS;
+				if (count == SATURATED) {
+					return false;
+				}
+				weight += count;
+				if (quads <= SMALL_POPULATION && distinct < PAGE_TAGS) {
+					int code = entry & TAG_MASK;
+					int k = 0;
+					while (k < distinct && scratch[k] != code) {
+						k++;
+					}
+					if (k == distinct) {
+						scratch[distinct++] = code;
+					}
+				}
+			}
+		}
+		return weight == quads && (quads > SMALL_POPULATION || distinct == PAGE_TAGS);
 	}
 
 	// The tag byte arrays are immutable. Charge their full size to each snapshot so either

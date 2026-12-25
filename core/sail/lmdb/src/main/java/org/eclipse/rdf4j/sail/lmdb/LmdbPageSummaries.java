@@ -649,6 +649,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
+				// Limit recovery to one metadata block, independent of the size of the old domain.
+				if (target.languages == null && target.pages <= GROUP && target.literals == target.pages
+						&& !worker.unavailable() && !worker.stopped()) {
+					long quads = domain.quadsBeforeKey(domain.keyCount());
+					target.languages = LmdbLanguageHistogram.fromPageTags(account, target, quads, endpoints);
+					if (target.languages != null) {
+						target.bytes += target.languages.bytes();
+						bytes += target.languages.bytes();
+					}
+				}
 				target.repairExtrema(worker, endpoints);
 				incomingFoldReads += worker.dictionaryReads() - reads;
 			}
