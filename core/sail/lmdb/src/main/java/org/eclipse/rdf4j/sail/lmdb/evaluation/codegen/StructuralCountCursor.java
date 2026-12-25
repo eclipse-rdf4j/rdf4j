@@ -436,6 +436,15 @@ public final class StructuralCountCursor implements AutoCloseable {
 					}
 					return BigInteger.valueOf(matched);
 				}
+				var span = r.countAligned(w, null, false);
+				if (span != null) {
+					driver.checkCancelled();
+					long matched = exclude ? r.exactKeyCount() - span.matches() : span.matches();
+					if (inputs[0].countEntries != null) {
+						inputs[0].countEntries.rootWordRows += matched;
+					}
+					return BigInteger.valueOf(matched);
+				}
 			}
 			// For sparse witnesses, count one copy of the left bag first. Only overlapping
 			// lanes can add OPTIONAL copies or remove anti-join copies.
@@ -527,7 +536,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 			boolean allUnit = unitRoot && unitA && unitB;
 			if (allUnit && root instanceof RootWordCursor.Ranked r && a instanceof RootWordCursor.Ranked x
 					&& b instanceof RootWordCursor.Ranked y) {
-				var count = countContiguous(driver, inputs[0].countEntries, r, x, y, union);
+				var count = countAligned(driver, inputs[0].countEntries, r, x, y, union);
 				if (count != null) {
 					return count;
 				}
@@ -608,13 +617,21 @@ public final class StructuralCountCursor implements AutoCloseable {
 		}
 	}
 
-	private static BigInteger countContiguous(StructuralCountCursor driver, CountEntries entries,
+	private static BigInteger countAligned(StructuralCountCursor driver, CountEntries entries,
 			RootWordCursor.Ranked root, RootWordCursor.Ranked a, RootWordCursor.Ranked b, boolean union) {
 		long start = root.contiguousStart(a);
 		long left = start < 0 ? -1 : a.contiguousStart(root);
 		long right = left < 0 ? -1 : b.contiguousStart(root);
 		if (right < 0) {
-			return null;
+			var span = root.countAligned(a, b, union);
+			if (span == null) {
+				return null;
+			}
+			driver.checkCancelled();
+			if (entries != null) {
+				entries.rootWordRows += span.matches();
+			}
+			return BigInteger.valueOf(span.matches() + span.duplicates());
 		}
 		driver.checkCancelled();
 		long end = start + root.exactKeyCount();

@@ -5769,10 +5769,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			@Override
 			public int exactKeyCount() {
 				ensureOpen();
-				if (poll != null) {
-					poll.run();
-					ensureOpen();
-				}
+				pollSpan();
 				return Math.toIntExact(route.domain.lowerBound(upper, rows) - startRank);
 			}
 
@@ -5788,6 +5785,70 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					return -1L;
 				}
 				return route.domain.contiguousStart(origin.route.domain, startRank, from, to);
+			}
+
+			@Override
+			public SpanCount countAligned(RootWordCursor.Ranked first, RootWordCursor.Ranked second,
+					boolean alternatives) {
+				ensureOpen();
+				if (!(first instanceof Words a) || !aligned(a)
+						|| second != null && (!(second instanceof Words b) || !aligned(b))) {
+					return null;
+				}
+				var root = route.domain;
+				long start = root.bitmapCut(from);
+				long end = root.bitmapCut(to);
+				long firstWord = start >>> 6;
+				long limitWord = (end + 63) >>> 6;
+				// At most one block of work between cancellation polls, including both partial words.
+				if (limitWord - firstWord > 64) {
+					return null;
+				}
+				pollSpan();
+				a.pollSpan();
+				if (second != null) {
+					((Words) second).pollSpan();
+				}
+				var left = a.keys().route.domain;
+				var right = second == null ? null : ((Words) second).keys().route.domain;
+				int matched = 0;
+				int duplicates = 0;
+				for (long i = firstWord; i < limitWord; i++) {
+					long bits = root.spanWord(i);
+					if (i == firstWord) {
+						bits &= -1L << start;
+					}
+					if (i == limitWord - 1) {
+						bits &= -1L >>> -end;
+					}
+					if (bits == 0) {
+						continue;
+					}
+					long x = left.spanWord(i);
+					if (right == null) {
+						matched += Long.bitCount(bits & x);
+					} else {
+						long y = right.spanWord(i);
+						matched += Long.bitCount(bits & (alternatives ? x | y : x & y));
+						if (alternatives) {
+							duplicates += Long.bitCount(bits & x & y);
+						}
+					}
+				}
+				return new SpanCount(matched, duplicates);
+			}
+
+			private boolean aligned(Words other) {
+				other.ensureOpen();
+				return other.keys().owner == owner && from == other.from && to == other.to
+						&& route.domain.alignedWith(other.keys().route.domain);
+			}
+
+			private void pollSpan() {
+				if (poll != null) {
+					poll.run();
+					ensureOpen();
+				}
 			}
 
 			private KeyDomain keys() {

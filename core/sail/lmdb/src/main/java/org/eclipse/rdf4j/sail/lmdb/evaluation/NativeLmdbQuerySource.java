@@ -3129,6 +3129,20 @@ public interface NativeLmdbQuerySource {
 				 * instead. The exclusive end is the start plus exactKeyCount(). Neither cursor is advanced.
 				 */
 				long contiguousStart(Ranked reference);
+
+				/** Counts over clipped keys only. An overlapping pair of alternatives contributes one extra copy. */
+				@InternalUseOnly
+				record SpanCount(int matches, int duplicates) {
+				}
+
+				/**
+				 * Count this membership intersected with the first and optionally second membership, without advancing
+				 * any cursor. Alternatives combine the two peers by bag union. Return null unless every participant
+				 * shares the snapshot, encoding, origin and bounded clip.
+				 */
+				default SpanCount countAligned(Ranked first, Ranked second, boolean alternatives) {
+					return null;
+				}
 			}
 
 			/** Emit one complete nonzero mask per strictly increasing absolute index. False only at exhaustion. */

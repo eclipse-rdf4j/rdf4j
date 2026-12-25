@@ -264,6 +264,127 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void differentMembershipCountsBoundedSpans() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.JOIN, Op.UNION, Op.EXISTS, Op.NOT_EXISTS }) {
+				boolean star = op == Op.JOIN || op == Op.UNION;
+				for (int driver = 0; driver < (star ? 3 : 2); driver++) {
+					var expr = star
+							? new Binary(Op.JOIN,
+									new Binary(op, new Input((driver + 1) % 3), new Input((driver + 2) % 3)),
+									new Input(driver))
+							: new Binary(op, new Input(driver), new Input(1 - driver));
+					var plan = new LmdbNativeStructuralKernel(expr, star ? 3 : 2, driver, false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							for (int[] clip : new int[][] { { 29, 4096 }, { 63, 65 }, { 102, 104 }, { 8177, 8601 } }) {
+								checkDifferent(index, plan, kernel, op, driver, clip[0], clip[1], 11);
+								if (!star) {
+									checkDifferent(index, plan, kernel, op, driver, clip[0], clip[1], 3);
+								}
+							}
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkDifferent(ImmutablePagedQuadCsfIndex index, LmdbNativeStructuralKernel plan,
+			StructuralCountKernel kernel, Op op, int driver, int from, int to, int peer) {
+		boolean star = op == Op.JOIN || op == Op.UNION;
+		var visits = new AtomicInteger();
+		try (var root = spanInput(index, 7, from, to, visits);
+				var a = spanInput(index, peer, from, to, visits);
+				var b = star ? spanInput(index, 4, from, to, visits) : null) {
+			var inputs = new StructuralCountCursor[star ? 3 : 2];
+			inputs[driver] = root;
+			inputs[(driver + 1) % inputs.length] = a;
+			if (star) {
+				inputs[(driver + 2) % 3] = b;
+			}
+			inputs[0].countEntries = new StructuralCountCursor.CountEntries();
+			long count = 0;
+			long matched = 0;
+			for (int i = from; i < Math.min(to, 8449); i++) {
+				if (i % 16 == 5) {
+					continue;
+				}
+				int x = peer == 11 && i % 16 == 6 ? 0 : 1;
+				int y = i == 103 ? 0 : 1;
+				int copies = switch (op) {
+				case JOIN -> x * y;
+				case UNION -> x + y;
+				case EXISTS -> x;
+				case NOT_EXISTS -> 1 - x;
+				default -> throw new AssertionError(op);
+				};
+				count += copies;
+				matched += Integer.signum(copies);
+			}
+			assertThat(kernel.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(count));
+			assertThat(inputs[0].countEntries.rootWordRows).isEqualTo(matched);
+			assertThat(visits.get()).as("%s bounded word advances", op).isZero();
+		}
+	}
+
+	@Test
+	void alignedSpansClipResourceTagsAndRespectTheWordBudget() {
+		try (var index = blockIndex(true); var other = blockIndex(true)) {
+			// Mixed resource bitmap. The blank node at ordinal 12291 exists only in the driver.
+			int lane = 2 * 12291 + 1;
+			for (int from = lane - 2; from <= lane + 1; from++) {
+				for (int to = from; to <= lane + 3; to++) {
+					try (var root = ranked(index, 0, from, to, null);
+							var peer = ranked(index, 3, from, to, null)) {
+						int missing = from <= lane && lane < to ? 1 : 0;
+						assertThat(root.countAligned(peer, null, false).matches())
+								.isEqualTo(root.exactKeyCount() - missing);
+					}
+				}
+			}
+			int low = 2 * 8192;
+			int high = low + 4097;
+			var cancelled = new IllegalStateException("cancelled");
+			try (var root = ranked(index, 0, low, high, null);
+					var peer = ranked(index, 3, low, high, null);
+					var shortClip = ranked(index, 0, low, high - 1, null);
+					var shifted = ranked(index, 3, low + 1, high - 1, null);
+					var foreign = ranked(other, 3, low, high - 1, null);
+					var interrupted = ranked(index, 3, low, high - 1, () -> {
+						throw cancelled;
+					})) {
+				assertThat(root.countAligned(peer, null, false)).isNull();
+				assertThat(shortClip.countAligned(shifted, null, false)).isNull();
+				assertThat(shortClip.countAligned(foreign, null, false)).isNull();
+				assertThatThrownBy(() -> shortClip.countAligned(interrupted, null, false)).isSameAs(cancelled);
+			}
+		}
+		try (var index = spanIndex();
+				var root = ranked(index, 11, 59, 8192, null);
+				var weighted = ranked(index, 10, 59, 8192, null);
+				var blank = ranked(index, 5, 59, 8192, null);
+				var shiftedBase = ranked(index, 6, 59, 8192, null)) {
+			assertThat(root.countAligned(blank, null, false)).isNull();
+			assertThat(root.countAligned(weighted, shiftedBase, true)).isNull();
+			// The lower blank-node cut excludes the IRI at 29. Each 16-key group loses lanes 5 and 6.
+			assertThat(root.countAligned(weighted, null, false).matches()).isEqualTo(256 * 14 - 26);
+		}
+	}
+
+	private static NativeAdjacency.RootWordCursor.Ranked ranked(ImmutablePagedQuadCsfIndex index, int predicate,
+			int from, int to, Runnable poll) {
+		return (NativeAdjacency.RootWordCursor.Ranked) index.keyDomain(predicate, 0)
+				.openRootWordCursor(raw(from), raw(to), poll);
+	}
+
+	@Test
 	void incompatibleIntervalsKeepExactWordTraversal() {
 		try (var index = spanIndex(); var other = spanIndex()) {
 			checkWordFallback(index, other, 0, 29, 8420); // Another snapshot with identical keys
@@ -337,7 +458,7 @@ class LmdbNativeStructuralKernelTest {
 		int[] to = { 8449, 8705, 8601, 8449, 8449, 8449, 12545, 8449, 8449, 8449, 8449, 8449 };
 		for (int p = 0; p < from.length; p++) {
 			for (int i = from[p]; i < to[p]; i++) {
-				if (p == 4 && i == 101 || p >= 7 && i % 16 == (p == 11 ? 6 : 5)) {
+				if (p == 4 && i == 103 || p >= 7 && i % 16 == (p == 11 ? 6 : 5)) {
 					continue;
 				}
 				builder.beginRow(p, 0, raw(2 * i + (p == 5 ? 1 : 0)));

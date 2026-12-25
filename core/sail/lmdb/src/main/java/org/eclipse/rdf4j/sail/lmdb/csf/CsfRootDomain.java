@@ -754,6 +754,30 @@ final class CsfRootDomain {
 		return true;
 	}
 
+	// The cursor clip uses two slots per resource ordinal. A homogeneous bitmap contains only
+	// one parity, so round each exclusive cut to the next slot of that parity.
+	long bitmapCut(long slot) {
+		long relative = Math.max(0L, slot - firstWordIndex() * Long.SIZE);
+		return mixedResources() ? relative : (relative + ((base & 127) == 2 ? 1 : 0)) >>> 1;
+	}
+
+	boolean alignedWith(CsfRootDomain other) {
+		return base == other.base;
+	}
+
+	long spanWord(long word) {
+		if (word >= wordCount) {
+			return 0;
+		}
+		if (selectRanges == CONTIGUOUS) {
+			long start = ranks[0] - word * Long.SIZE;
+			int from = Math.clamp(start, 0, 64);
+			int to = Math.clamp(start + ranks[1], 0, 64);
+			return from == to ? 0 : (-1L << from) & (-1L >>> (64 - to));
+		}
+		return bitmapWord((int) word);
+	}
+
 	long firstWordIndex() {
 		return base >>> 12;
 	}
@@ -767,15 +791,7 @@ final class CsfRootDomain {
 		long relative = index - firstWordIndex();
 		boolean mixed = mixedResources();
 		int word = (int) (mixed ? relative : relative >>> 1);
-		long bits;
-		if (selectRanges == CONTIGUOUS) {
-			long start = ranks[0] - word * 64L;
-			int from = Math.clamp(start, 0, 64);
-			int to = Math.clamp(start + ranks[1], 0, 64);
-			bits = from == to ? 0 : (-1L << from) & (-1L >>> (64 - to));
-		} else {
-			bits = bitmapWord(word);
-		}
+		long bits = spanWord(word);
 		if (mixed) {
 			return bits;
 		}
