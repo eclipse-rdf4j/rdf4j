@@ -10,6 +10,8 @@ including first-use and repeat times. See the [16 GiB heap results](coverage-ce5
 
 See [format-10 label and identifier postings](format-10-postings.md) for
 separate candidate counts and memory measurements on the new import.
+The [dictionary crossover study](lexical-crossover.md) compares direct reads,
+character counts and postings on synthetic values.
 
 These 18 Wikidata Truthy queries measure label search in different SPARQL
 contexts. Score them separately from [SPARQLoscope's 105 queries](../README.md).
