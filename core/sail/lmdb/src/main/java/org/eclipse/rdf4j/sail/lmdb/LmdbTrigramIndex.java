@@ -301,6 +301,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private void addDigits(long id, char[] text, int units) {
+		boolean sampling = sampleRemaining > 0;
+		int width = sampling ? 4 : digitWidth;
 		int keys = digitWidth == 4 ? 10_000 : 100_000;
 		int run = 0;
 		int key = 0;
@@ -313,28 +315,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				continue;
 			}
 			key = (key * 10 + digit) % keys;
-			if (++run >= digitWidth) {
-				if (sampleRemaining > 0) {
-					if (digitSample == null) {
-						digitSample = LmdbDigitPostings.Sample.create(account);
-					}
-					if (digitSample == null || !digitSample.record(key, id, first)) {
-						discardDigits();
-						return;
-					}
-					first = false;
-					if (digitSample.dense()) {
-						digits = LmdbDigitPostings.create(account, keys);
-						if (digits == null || !digitSample.replay(digits, POSTING_LIMIT)) {
-							discardDigits();
-							return;
-						}
-						digitSample.close();
-						digitSample = null;
-						sampleRemaining = 0;
-					}
-					continue;
+			if (++run < width) {
+				continue;
+			}
+			if (sampling) {
+				if (digitSample == null) {
+					digitSample = LmdbDigitPostings.Sample.create(account);
 				}
+				if (digitSample == null || !digitSample.record(key, id, first, run == 4)) {
+					discardDigits();
+					return;
+				}
+				first = false;
+			} else {
 				if (digits == null) {
 					digits = LmdbDigitPostings.create(account, keys);
 				}
@@ -343,6 +336,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					return;
 				}
 			}
+		}
+		// Finish the row before choosing a width. A later run can change the decision.
+		if (sampling && digitSample != null && digitSample.dense()) {
+			digitWidth = digitSample.width(digitWidth);
+			digits = LmdbDigitPostings.create(account, digitWidth == 4 ? 10_000 : 100_000);
+			if (digits == null || !digitSample.replay(digits, POSTING_LIMIT)) {
+				discardDigits();
+				return;
+			}
+			digitSample.close();
+			digitSample = null;
+			sampleRemaining = 0;
 		}
 	}
 
@@ -369,7 +374,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	void adjust(long id, char[] text, int units, long delta, boolean recordId) {
 		if (recordId && digitWidth != 0 && delta != 0) {
-			if (units >= digitWidth) {
+			if (units >= 4) {
 				addDigits(id, text, units);
 			}
 			if (sampleRemaining > 0 && --sampleRemaining == 0) {

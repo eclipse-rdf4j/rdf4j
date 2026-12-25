@@ -67,12 +67,15 @@ final class LmdbDigitPostings implements AutoCloseable {
 		static final int ROWS = 8192;
 		private static final int REQUIRED = ROWS / 4;
 		private static final int WINDOWS = REQUIRED * 8;
-		private static final int KEY_BITS = 17; // 100,000 possible five-digit keys
+		private static final int KEY_BITS = 17;
+		private static final int FIRST_FOUR = 100_000;
 
 		private final Charge charge;
 		private final long[] ids = new long[REQUIRED];
 		private final int[] windows = new int[WINDOWS];
 		private int rows;
+		private int fiveDigitRows;
+		private int lastFiveDigitRow;
 		private int size;
 
 		static Sample create(LmdbAdjacencyMemoryAccount account) {
@@ -92,12 +95,21 @@ final class LmdbDigitPostings implements AutoCloseable {
 			this.charge = charge;
 		}
 
-		boolean record(int key, long id, boolean first) {
+		// Store one entry per four-digit window. The first in each run has no preceding digit.
+		// All later windows also encode that digit, so either width can be recovered without
+		// storing a second list. A leading zero in a five-digit window must remain distinguishable.
+		boolean record(int key, long id, boolean first, boolean startOfRun) {
 			if (size == WINDOWS) {
 				return false;
 			}
 			if (first) {
 				ids[rows++] = id;
+			}
+			if (startOfRun) {
+				key += FIRST_FOUR;
+			} else if (lastFiveDigitRow != rows) {
+				lastFiveDigitRow = rows;
+				fiveDigitRows++;
 			}
 			windows[size++] = ((rows - 1) << KEY_BITS) | key;
 			return true;
@@ -107,10 +119,22 @@ final class LmdbDigitPostings implements AutoCloseable {
 			return rows == REQUIRED;
 		}
 
+		// Prefer longer, more selective windows on large domains only when at least half
+		// the sampled digit-bearing rows can supply them. This never certifies membership.
+		int width(int maximum) {
+			return maximum == 5 && fiveDigitRows >= REQUIRED / 2 ? 5 : 4;
+		}
+
 		boolean replay(LmdbDigitPostings target, int limit) {
 			for (int i = 0; i < size; i++) {
 				int entry = windows[i];
-				if (!target.append(entry & ((1 << KEY_BITS) - 1), ids[entry >>> KEY_BITS], limit)) {
+				int key = entry & ((1 << KEY_BITS) - 1);
+				if (target.counts.length == 10_000) {
+					key %= 10_000;
+				} else if (key >= FIRST_FOUR) {
+					continue;
+				}
+				if (!target.append(key, ids[entry >>> KEY_BITS], limit)) {
 					return false;
 				}
 			}

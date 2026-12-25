@@ -48,6 +48,62 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitSampleDistinguishesLeadingZeroesAndWorkerWidths() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+			index.add(1, "01234".toCharArray(), 5, 1);
+			index.add(2, "1234".toCharArray(), 4, 1);
+			for (int i = 3; i < 2048; i++) {
+				String value = i <= 1024 ? "11111" : "2222";
+				index.add(i, value.toCharArray(), value.length(), 1);
+			}
+			index.add(2048, "3333-00123".toCharArray(), 10, 1);
+			assertArrayEquals(new long[] { 1 }, index.candidates("01234", false));
+			assertArrayEquals(new long[] { 2048 }, index.candidates("00123", true));
+			assertArrayEquals(new long[0], index.candidates("03333", false));
+			assertNull(index.candidates("1234", false));
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+				char[] groups = "1234-5678".toCharArray();
+				for (int i = 0; i < 2048; i++) {
+					other.add(3000 + i, groups, groups.length, 1);
+				}
+				other.sealWorker();
+				assertEquals(2048, other.candidates("1234", false).length);
+				index.absorbWorker(other);
+			}
+			assertNull(index.candidates("01234", false));
+			assertNull(index.candidates("1234", false));
+			assertNull(index.profile("00123", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void largeGroupedIdentifiersUseFourDigitWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+			index.add(1, "0000-7773-012345".toCharArray(), 16, 1);
+			char[] groups = "0000-1111-2222-3333".toCharArray();
+			for (int i = 2; i <= 8192; i++) {
+				index.add(i, groups, groups.length, 1);
+			}
+			index.add(8193, "7773".toCharArray(), 4, 1);
+			assertArrayEquals(new long[] { 1, 8193 }, index.candidates("-7773-", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("0123", true));
+			assertArrayEquals(new long[] { 1 }, index.candidates("1234", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("2345", false));
+			assertArrayEquals(new long[0], index.candidates("3012", false));
+			assertNull(index.candidates("0000", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void denseDigitSampleReplaysEveryWindowAtTheBoundary() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
