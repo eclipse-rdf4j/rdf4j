@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -63,6 +65,7 @@ import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
@@ -690,6 +693,191 @@ class LmdbPairedReadViewAdmissionTest {
 			} finally {
 				restoreProperty(synchronous, previous);
 			}
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void promotedDigitStreamSurvivesSplitMergeAndCorrections(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, dictionaryConfig().setAsyncValueCleanup(false)
+				.setDirectAdjacencyMaxBytes(4L << 30));
+		var repository = new SailRepository(store);
+		var original = VF.createLiteral("inventory-0082-original");
+		var replacement = VF.createLiteral("inventory-0082-new");
+		var graph = VF.createIRI("urn:inventory:extra");
+		String query = "SELECT ?s WHERE { ?s <" + PREDICATE + "> ?v FILTER(CONTAINS(LCASE(STR(?v)), '-0082-')) }";
+		var initial = List.of(dictionarySubject(4096).stringValue(), dictionarySubject(4097).stringValue());
+		var updated = List.of(dictionarySubject(4096).stringValue(), dictionarySubject(4098).stringValue(),
+				dictionarySubject(4099).stringValue());
+		long[] expected = new long[4097];
+		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			writer.begin();
+			// 4096 false positives, one matching ID with two subjects. Every label contributes to
+			// the four-digit sample. The base-36 suffix has at most four characters and no leading zero.
+			for (int i = 0; i < 4096; i++) {
+				writer.add(dictionarySubject(i), PREDICATE, VF.createLiteral("inventory-0082x-" + i));
+			}
+			writer.add(dictionarySubject(4096), PREDICATE, original);
+			writer.add(dictionarySubject(4097), PREDICATE, original);
+			for (int i = 4098; i <= 262144; i++) {
+				writer.add(dictionarySubject(i), PREDICATE,
+						VF.createLiteral("inventory-" + (2000 + i % 1000) + "-" + Integer.toString(i, 36)));
+			}
+			writer.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			assertTrue(direct.rebuildNowForTest());
+			direct.awaitCompactionForTest();
+			direct.eagerFoldingForTest(false);
+			long predicate;
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				predicate = source.idOf(PREDICATE);
+				for (int i = 0; i < 4096; i++) {
+					expected[i] = source.idOf(VF.createLiteral("inventory-0082x-" + i));
+				}
+				expected[4096] = source.idOf(original);
+			}
+			Arrays.sort(expected);
+
+			// 262144 is the smallest eligible medium domain. Its run cache must fit before
+			// the competing builder arrives. Reserve only across the deferred anchor forecast.
+			// Closing this real reservation at worker entry leaves the actual digit build funded.
+			var previous = direct.publishedStateForTest().base();
+			var values = backing.valueStore();
+			try {
+				ApplierStepping.holdBuildAfterScan(direct);
+				try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS, account.availableBytes() * 3 / 4)) {
+					assertNotNull(pressure);
+					values.beforeLexicalWorkerForTest = pressure::close;
+					ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "publish held scan");
+					var published = direct.publishedStateForTest().base();
+					assertNotNull(published);
+					assertNotSame(previous, published);
+					published.awaitLexicalForTest();
+					assertEquals(0, pressure.bytes());
+				}
+			} finally {
+				values.beforeLexicalWorkerForTest = null;
+				direct.pauseApplierForTest(false);
+			}
+
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var old = pin.state().base();
+				long ordinal = old.bindPredicate(predicate);
+				long pages = old.keyDomain(ordinal, in).pageCount();
+				assertPromotedPosting(old.characters(ordinal, in), expected, 262145);
+				reader.begin(IsolationLevels.SNAPSHOT);
+				assertPromotedRows(reader, query, initial, 4097);
+				var decoy = VF.createLiteral("inventory-0082x-0");
+				for (boolean split : List.of(true, false)) {
+					writer.begin();
+					if (split) {
+						for (int i = 1; i <= 80000; i++) {
+							writer.add(dictionarySubject(i), PREDICATE, decoy, graph);
+						}
+					} else {
+						writer.remove((IRI) null, PREDICATE, decoy, graph);
+					}
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					AdjacencyEngagementTestAccess.foldHead(store);
+					var next = direct.publishedStateForTest().base();
+					long current = next.keyDomain(ordinal, in).pageCount();
+					assertTrue(split ? current > pages : current < pages);
+					pages = current;
+					assertEquals(1, next.summaries().reweightedRoots);
+					// The changed root and at most one split page require dictionary work.
+					long reads = next.summaries().incomingFoldReads;
+					assertTrue(reads >= 1 && reads <= (split ? 1025 : 1), () -> "Incoming fold reads " + reads);
+					assertPromotedPosting(next.characters(ordinal, in), expected, 262145 + (split ? 80000 : 0));
+					assertPromotedPosting(old.characters(ordinal, in), expected, 262145);
+					assertPromotedRows(writer, query, initial, 4097);
+				}
+
+				// Reweight a surviving candidate and add a new one. The corrected stream must
+				// suppress the original ID from its base batch and evaluate it once in the prefix.
+				writer.begin();
+				writer.remove(dictionarySubject(4097), PREDICATE, original);
+				writer.add(dictionarySubject(4098), PREDICATE, replacement);
+				writer.add(dictionarySubject(4099), PREDICATE, replacement);
+				writer.commit();
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertPromotedRows(writer, query, updated, 4098);
+				assertEquals(initial, digitSubjects(reader, query));
+				AdjacencyEngagementTestAccess.foldHead(store);
+				assertPromotedRows(writer, query, updated, 4098);
+				assertEquals(initial, digitSubjects(reader, query));
+				assertPromotedPosting(old.characters(ordinal, in), expected, 262145);
+				reader.commit();
+				assertEquals(updated, digitSubjects(reader, query));
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void assertPromotedPosting(LmdbCharacterSummary index, long[] expected, long quads) {
+		assertNotNull(index);
+		assertTrue(index.covers(quads));
+		assertNull(index.candidates("-0082-", true));
+		var profile = index.profile("-0082-", true);
+		assertNotNull(profile);
+		assertEquals(4097, profile.maximumIds());
+		assertEquals(4097, profile.minimumReads());
+		assertEquals(0, profile.smallListEntries());
+		assertFalse(profile.independentDriver());
+		var stream = index.candidateBatches("-0082-", true, null);
+		assertNotNull(stream);
+		long[] batch = new long[4096];
+		assertEquals(4096, stream.applyAsInt(batch));
+		assertArrayEquals(Arrays.copyOf(expected, 4096), batch);
+		assertEquals(1, stream.applyAsInt(batch));
+		assertEquals(expected[4096], batch[0]);
+		assertEquals(0, stream.applyAsInt(batch));
+	}
+
+	private static void assertPromotedRows(SailRepositoryConnection reader, String query, List<String> expected,
+			long candidates) {
+		var execution = reader.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+		String plan = execution.toString();
+		assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+		var root = execution.toGenericPlanNode();
+		assertEquals(1L, root.getLongMetricActual("lexicalDigitPostingOpensActual"), plan);
+		assertEquals(4097L, root.getLongMetricActual("lexicalDigitPostingIdsActual"), plan);
+		assertEquals(0L, root.getLongMetricActual("lexicalDigitPostingEmptyActual"), plan);
+		assertEquals(1L, root.getLongMetricActual("lexicalCandidateScansActual"), plan);
+		assertEquals(candidates, root.getLongMetricActual("lexicalCandidateIdsActual"), plan);
+		assertEquals(expected, digitSubjects(reader, query));
+		String grouped = query.replace("SELECT ?s", "SELECT ?v (COUNT(*) AS ?n)") + " GROUP BY ?v";
+		try (var rows = reader.prepareTupleQuery(grouped).evaluate()) {
+			var groups = rows.stream()
+					.map(row -> row.getValue("v").stringValue() + "="
+							+ row.getValue("n").stringValue())
+					.sorted()
+					.toList();
+			assertEquals(candidates == 4097 ? List.of("inventory-0082-original=2")
+					: List.of("inventory-0082-new=2", "inventory-0082-original=1"), groups);
+		}
+
+		var count = reader.prepareTupleQuery(query.replace("SELECT ?s", "SELECT (COUNT(*) AS ?n)"));
+		var reduction = count.explain(Explanation.Level.Telemetry);
+		assertTrue(reduction.toString().contains("predicatePostingCountsActual=1"), reduction::toString);
+		assertEquals(4097L, reduction.toGenericPlanNode().getLongMetricActual("lexicalDigitPostingIdsActual"),
+				reduction::toString);
+		try (var rows = count.evaluate()) {
+			assertEquals(Integer.toString(expected.size()), rows.next().getValue("n").stringValue());
+			assertFalse(rows.hasNext());
 		}
 	}
 
