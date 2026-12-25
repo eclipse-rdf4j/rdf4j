@@ -82,6 +82,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return trigrams != null;
 	}
 
+	void enableDigits(LmdbAdjacencyMemoryAccount account, long keys, Alphabet alphabet) {
+		if (weight == 0 && trigrams == null) {
+			trigrams = LmdbTrigramIndex.digitsOnly(account, keys, alphabet);
+		}
+	}
+
 	void enableTrigrams(LmdbAdjacencyMemoryAccount account) {
 		enableTrigrams(account, LmdbLexicalAnchors.ALL, 0, Alphabet.of(Alphabet.configuration()));
 	}
@@ -204,7 +210,12 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	void finishPublication() {
 		if (trigrams != null) {
-			trigrams.finishPublication();
+			if (trigrams.hasCoverage()) {
+				trigrams.finishPublication();
+			} else {
+				trigrams.close();
+				trigrams = null;
+			}
 		}
 	}
 

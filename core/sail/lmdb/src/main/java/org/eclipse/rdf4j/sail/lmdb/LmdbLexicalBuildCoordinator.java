@@ -841,13 +841,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return 0;
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
-		return keys >= minimumPostingKeys ? keys : 0;
+		// A bounded digit sample can qualify a medium domain independently of text anchors.
+		return keys >= minimumPostingKeys || keys >= MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()
+				? keys
+				: 0;
 	}
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
 				this::trigramKeys, anchorCoverage, slot -> sealed != null
-						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES);
+						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
+				minimumPostingKeys);
 		return languageWorkers;
 	}
 

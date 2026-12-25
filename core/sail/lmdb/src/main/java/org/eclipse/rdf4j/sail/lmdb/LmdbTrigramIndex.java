@@ -130,7 +130,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
 		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
-		if (index != null && Boolean.getBoolean("rdf4j.lmdb.adjacency.digitPostings")) {
+		return enableDigits(index, keys);
+	}
+
+	static boolean digitsEnabled() {
+		return Boolean.getBoolean("rdf4j.lmdb.adjacency.digitPostings");
+	}
+
+	// No text directory means unknown coverage for every ordinary window, including
+	// absent keys. A zero anchor sampling rate alone still collects short text lists.
+	static LmdbTrigramIndex digitsOnly(LmdbAdjacencyMemoryAccount account, long keys, Alphabet alphabet) {
+		return digitsEnabled() ? enableDigits(allocate(account, alphabet.extra, 0, 0, false), keys) : null;
+	}
+
+	private static LmdbTrigramIndex enableDigits(LmdbTrigramIndex index, long keys) {
+		if (index != null && digitsEnabled()) {
 			index.digitWidth = keys <= 2_097_152 ? 4 : 5;
 			if (keys >= LmdbDigitPostings.Sample.ROWS) {
 				index.sampleRemaining = LmdbDigitPostings.Sample.ROWS;
@@ -139,10 +153,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return index;
 	}
 
+	private boolean hasText() {
+		return blocks.length != 0;
+	}
+
+	boolean hasCoverage() {
+		return compatible && (hasText() || digits != null);
+	}
+
 	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
 	// Start with unrestricted anchors so merge can retain the original coverage and payload directly.
 	LmdbTrigramIndex emptyForFold(LmdbAdjacencyMemoryAccount account) {
-		return compatible ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters) : null;
+		return compatible && hasText() ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters)
+				: null;
 	}
 
 	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
@@ -229,7 +252,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private int index(long key) {
-		if (!compatible) {
+		if (!compatible || !hasText()) {
 			return -1;
 		}
 		// The 0x5 prefix is outside the three-scalar key space and below learned literals.
@@ -381,7 +404,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				discardDigits();
 			}
 		}
-		if (units < 2 || delta == 0) {
+		if (!hasText() || units < 2 || delta == 0) {
 			return;
 		}
 		if (recordId && (units >= 5 || hasHanPair(text, units))) {
@@ -680,7 +703,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
-		if (!compatible || !supported(needle, lower)) {
+		if (!compatible || !hasText() || !supported(needle, lower)) {
 			return null;
 		}
 		Posting[] large = new Posting[4];
@@ -729,6 +752,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Only complete, unsealed lists can be copied. Their raw sizes bound the sorted,
 	// deduplicated output. Reuse one scratch array across all subsequent windows.
 	private SmallLists smallLists(SmallWindows windows) {
+		if (!hasText()) {
+			return null;
+		}
 		int first = 0, scratch = 0;
 		long entries = 0, sorting = 0;
 		int bound = Integer.MAX_VALUE;
@@ -758,6 +784,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (probe != null) {
 			int n = probe.entries();
 			return new LexicalPostingProfile(n, 0, n, sortUnits(n), 0);
+		}
+		if (!hasText()) {
+			return null;
 		}
 		if (lists != null) {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
@@ -1051,7 +1080,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private void merge(LmdbTrigramIndex part, boolean consume) {
-		if (!part.compatible || !Arrays.equals(extra, part.extra)) {
+		if (!part.compatible || hasText() != part.hasText() || !Arrays.equals(extra, part.extra)) {
 			compatible = false;
 			return;
 		}

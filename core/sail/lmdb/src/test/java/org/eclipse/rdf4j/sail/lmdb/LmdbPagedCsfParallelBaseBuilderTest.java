@@ -124,6 +124,117 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "true", "false" })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void mediumDigitWorkersRequireCompleteCoverage(boolean refuse) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> 262144L,
+				LmdbLexicalAnchors.ALL, slot -> false, 524289);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> 262144L,
+				LmdbLexicalAnchors.ALL, slot -> false, 524289);
+				var regular = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+			regular.add(9, "abc".toCharArray(), 3, 1);
+			char[] text = "abc1234".toCharArray();
+			for (var worker : List.of(first, last)) {
+				var writer = worker.characters(1);
+				int offset = worker == first ? 0 : 2048;
+				for (int i = 1; i < 2048; i++) {
+					writer.add(offset + i, text, 7, 7, 1);
+				}
+				if (worker == last && refuse) {
+					try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA,
+							account.availableBytes() - 220_000)) {
+						assertThat(pressure).isNotNull();
+						writer.add(offset + 2048, "abc9876".toCharArray(), 7, 7, 1);
+						assertThat(account.searchBudgetRefusals()).isPositive();
+					}
+				} else {
+					writer.add(offset + 2048, "abc9876".toCharArray(), 7, 7, 1);
+				}
+			}
+			try (var result = last.combineCharacters(1, 4096);
+					var folded = result.copyForFold(account)) {
+				if (refuse) {
+					assertThat(result.hasTrigrams()).isFalse();
+					assertThat(result.candidates("9876", false)).isNull();
+				} else {
+					assertThat(result.candidates("9876", false)).containsExactly(2048L, 4096L);
+					assertThat(result.profile("9876", false).maximumIds()).isEqualTo(2);
+					assertThat(result.candidates("0000", true)).isEmpty();
+				}
+				assertThat(result.candidates("abc", false)).isNull();
+				assertThat(folded.candidates("9876", false)).isNull();
+				assertThat(folded.candidates("abc", true)).isNull();
+				assertThat(regular.candidates("abc", false)).containsExactly(9L);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void mediumDomainSamplesDigitsWithoutClaimingTextCoverage() throws Exception {
+		// A 512 MiB budget can cache at most 524288 keys in runs. The competing
+		// predicate exceeds the shared posting forecast and takes priority for text.
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
+		when(snapshot.openWorker(any())).thenReturn(worker);
+		var index = mock(ImmutablePagedQuadCsfIndex.class);
+		var medium = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var priority = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
+		when(index.predicateCount()).thenReturn(2);
+		when(index.keyDomain(0, 1)).thenReturn(medium);
+		when(index.keyDomain(1, 1)).thenReturn(priority);
+		when(index.keyDomain(0, 3)).thenReturn(empty);
+		when(index.keyDomain(1, 3)).thenReturn(empty);
+		when(medium.keyCount()).thenReturn(262144L);
+		when(priority.keyCount()).thenReturn(8_000_000L);
+
+		// Capture the writer selected for one incoming page and feed its bounded sample.
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		var cursor = mock(ImmutablePagedQuadCsfIndex.PageCursor.class);
+		when(fragment.predicateCount()).thenReturn(1);
+		when(fragment.pageCount()).thenReturn(1);
+		when(fragment.keyDomain(0, 1)).thenReturn(medium);
+		when(fragment.keyDomain(1, 1)).thenReturn(empty);
+		when(medium.pageCount()).thenReturn(1L);
+		when(medium.pageCursor(0, 1)).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true, false);
+		when(cursor.roots()).thenReturn(1);
+		when(cursor.quads()).thenReturn(1L);
+		when(cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL)).thenReturn(1L);
+		when(cursor.rootAt(0)).thenReturn(ValueIds.createId(ValueIds.T_LITERAL, 1));
+		when(cursor.rootQuadCount(0)).thenReturn(1L);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 2, System.nanoTime())) {
+			coordinator.completed(0, 1, fragment, 0, System.nanoTime(), 0, 1, 1, 1, PREDICATE, PREDICATE);
+			coordinator.finish(index);
+			var captured = ArgumentCaptor.forClass(LmdbCharacterSummary.class);
+			verify(worker, times(2)).collectCharacters(captured.capture());
+			assertThat(captured.getValue()).isNull();
+			var summary = captured.getAllValues().getFirst();
+			assertThat(summary).isNotNull();
+			char[] ordinary = "alpha-1111".toCharArray();
+			summary.add(1, "alpha-7773".toCharArray(), 10, 10, 1);
+			for (int i = 2; i <= 2048; i++) {
+				summary.add(i, ordinary, ordinary.length, ordinary.length, 1);
+			}
+			assertThat(summary.candidates("alpha-7773", true)).containsExactly(1L);
+			assertThat(summary.candidates("alpha", false)).isNull();
+			assertThat(summary.profile("missing", true)).isNull();
+			assertThat(summary.candidateBatches("alpha", true, () -> {
+			})).isNull();
+			long key = ((long) 'a' << 42 | (long) 'l' << 21 | 'p') + 1;
+			assertThat(summary.trigram(key)).isEqualTo(-1);
+			assertThat(summary.candidates(key, new long[8])).isEqualTo(-1);
+			assertThat(summary.anchorBytes()).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	void parallelFanoutReservesPrivateWorkerCounters() throws IOException {
