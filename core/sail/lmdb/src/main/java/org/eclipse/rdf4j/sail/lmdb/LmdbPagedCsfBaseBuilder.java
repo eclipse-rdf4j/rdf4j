@@ -185,7 +185,7 @@ final class LmdbPagedCsfBaseBuilder {
 				sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes,
 				extraWorkerBytes);
-		scanPlan = coalesceRanges(scanPlan, workspace.workerCount);
+		scanPlan = coalesceRanges(scanPlan, workspace);
 		workspace = planWorkspace(account, sourceFamily, sortedPredicates.length, sortedContexts.length,
 				scanPlan, workspace.workerCount, fixedOutputBytes, extraWorkerBytes);
 		int effectiveBuildThreads = workspace.workerCount;
@@ -694,15 +694,22 @@ final class LmdbPagedCsfBaseBuilder {
 				&& Arrays.equals(left.keyRange().highKeyExclusive(), right.keyRange().lowKey());
 	}
 
-	private static ScanPlan coalesceRanges(ScanPlan plan, int workers) {
+	private static ScanPlan coalesceRanges(ScanPlan plan, StreamingWorkspace workspace) {
 		List<ScanRange> merged = new ArrayList<>(plan.ranges.length);
 		for (int first = 0; first < plan.ranges.length;) {
 			int plane = plan.ranges[first].plane;
 			int end = first;
 			long pairs = 0;
 			boolean known = true;
+			// RangeClaims restricts interleaved work to general workers. Extra cuts there flush
+			// partially filled pages for every open predicate without adding concurrency.
+			int workers = workspace.generalWorkers;
 			while (end < plan.ranges.length && plan.ranges[end].plane == plane) {
-				long estimate = plan.ranges[end++].estimatedPairs;
+				ScanRange range = plan.ranges[end++];
+				if (range.predicateFirst()) {
+					workers = workspace.workerCount;
+				}
+				long estimate = range.estimatedPairs;
 				known &= estimate > 0;
 				pairs = Math.addExact(pairs, estimate);
 			}
