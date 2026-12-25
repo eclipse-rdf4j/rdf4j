@@ -57,6 +57,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private long bytes;
 	private boolean compatible = true;
 	private LmdbLexicalAnchors anchors;
+	private LmdbDigitPostings digits;
+	private int digitWidth;
 
 	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size) {
 		this.account = account;
@@ -125,7 +127,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
-		return allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
+		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
+		if (index != null && Boolean.getBoolean("rdf4j.lmdb.adjacency.digitPostings")) {
+			index.digitWidth = keys <= 2_097_152 ? 4 : 5;
+		}
+		return index;
 	}
 
 	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
@@ -173,7 +179,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long bytes() {
-		long retained = bytes + anchors.bytes();
+		long retained = bytes + anchors.bytes() + (digits == null ? 0 : digits.bytes());
 		for (Block block : blocks) {
 			if (block != null) {
 				retained += block.postingBytes;
@@ -286,9 +292,52 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		adjust(id, text, units, delta, delta > 0);
 	}
 
+	private void addDigits(long id, char[] text, int units) {
+		int keys = digitWidth == 4 ? 10_000 : 100_000;
+		int run = 0;
+		int key = 0;
+		for (int i = 0; i < units; i++) {
+			int digit = text[i] - '0';
+			if (digit < 0 || digit > 9) {
+				run = 0;
+				key = 0;
+				continue;
+			}
+			key = (key * 10 + digit) % keys;
+			if (++run >= digitWidth) {
+				if (digits == null) {
+					digits = LmdbDigitPostings.create(account, keys);
+				}
+				if (digits == null || !digits.append(key, id, POSTING_LIMIT)) {
+					discardDigits();
+					return;
+				}
+			}
+		}
+	}
+
+	private void discardDigits() {
+		digitWidth = 0;
+		if (digits != null) {
+			digits.close();
+			digits = null;
+		}
+	}
+
+	private LmdbDigitPostings.Probe digitProbe(String needle, SmallLists lists) {
+		if (digits == null || !compatible || lists != null && lists.bound == 0) {
+			return null;
+		}
+		int limit = lists == null ? POSTING_LIMIT : Math.min(POSTING_LIMIT, lists.bound - 1);
+		return digits.probe(needle, digitWidth, limit);
+	}
+
 	void adjust(long id, char[] text, int units, long delta, boolean recordId) {
 		if (units < 2 || delta == 0) {
 			return;
+		}
+		if (recordId && digitWidth != 0 && units >= digitWidth) {
+			addDigits(id, text, units);
 		}
 		if (recordId && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
@@ -538,6 +587,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// proves absence. Incomplete lists still impose no constraint on the candidates.
 		var windows = new SmallWindows(needle);
 		var lists = smallLists(windows);
+		var probe = digitProbe(needle, lists);
+		if (probe != null) {
+			return digits.candidates(probe);
+		}
 		if (lists == null) {
 			return null;
 		}
@@ -656,6 +709,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var lists = smallLists(new SmallWindows(needle));
+		var probe = digitProbe(needle, lists);
+		if (probe != null) {
+			int n = probe.entries();
+			return new LexicalPostingProfile(n, 0, n, sortUnits(n), 0);
+		}
 		if (lists != null) {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
 		}
@@ -949,6 +1007,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			compatible = false;
 			return;
 		}
+		// Only an exclusive worker transfer preserves the complete digit stream.
+		// A fold that borrows its input must decline until it has its own coverage proof.
+		if (!consume || digitWidth != part.digitWidth) {
+			discardDigits();
+		} else if (part.digits != null) {
+			if (digits == null) {
+				digits = part.digits;
+			} else {
+				digits.absorb(part.digits);
+			}
+			part.digits = null;
+		}
 		batchLimit = Math.min(batchLimit, part.batchLimit);
 		outsideLetters &= part.outsideLetters;
 		if (consume) {
@@ -990,6 +1060,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				block.release();
 			}
 		}
+		discardDigits();
 		anchors.close();
 		directory.close();
 	}

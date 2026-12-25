@@ -26,6 +26,7 @@ import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,6 +45,101 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitWindowsRetainCompleteWorkerIds() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(257, "x08240824".toCharArray(), 9, 1);
+			index.add(258, "082-4".toCharArray(), 5, 1);
+			index.add(259, "08240".toCharArray(), 5, 1);
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account)) {
+				other.add(1, "08241".toCharArray(), 5, 1);
+				other.add(257, "0824".toCharArray(), 4, 1);
+				other.sealWorker();
+				index.absorbWorker(other);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 257, 259 }, index.candidates("0824", false));
+			assertEquals(4, index.profile("0824", true).smallListEntries());
+			assertArrayEquals(new long[] { 1 }, index.candidates("08241", true));
+			assertArrayEquals(new long[0], index.candidates("08242", false));
+			assertNull(index.candidates("082", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitGrowthRefusalDiscardsPartialWorkerOnly() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(1, "abc".toCharArray(), 3, 1);
+			index.add(2, "0000".toCharArray(), 4, 1);
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account)) {
+				long before = account.totalChargedBytes();
+				other.add(3, "0000".toCharArray(), 4, 1);
+				assertArrayEquals(new long[] { 3 }, other.candidates("0000", false));
+				try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())) {
+					assertNotNull(held);
+					for (int i = 1000; i < 2100; i++) {
+						other.add(i, Integer.toString(i).toCharArray(), 4, 1);
+					}
+					assertTrue(account.searchBudgetRefusals() > 0);
+					assertNull(other.candidates("0000", false));
+				}
+				assertEquals(before, account.totalChargedBytes());
+				other.sealWorker();
+				index.absorbWorker(other);
+			}
+			assertNull(index.candidates("0000", false));
+			assertNull(index.profile("0000", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void fiveDigitChainsCrossSlabsAndDeclineOversizedLists() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 28_774_662)) {
+			long[] ids = new long[4096];
+			var random = new Random(6662);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = switch (i) {
+				case 0 -> Long.MIN_VALUE;
+				case 1 -> Long.MAX_VALUE;
+				case 2 -> -1;
+				case 3 -> 0;
+				case 4 -> 1L << 56;
+				default -> random.nextLong();
+				};
+				index.add(ids[i], "08020".toCharArray(), 5, 1);
+				index.add(ids[i], "99999".toCharArray(), 5, 1);
+			}
+			Arrays.sort(ids);
+			assertArrayEquals(ids, index.candidates("08020", false));
+			assertArrayEquals(ids, index.candidates("99999", false));
+			assertNull(index.candidates("0802", false));
+			index.add(42, "08020".toCharArray(), 5, 1);
+			assertNull(index.candidates("08020", false));
+			assertArrayEquals(ids, index.candidates("99999", false));
+			try (var folded = index.emptyForFold(account)) {
+				folded.merge(index);
+				assertNull(folded.candidates("99999", false));
+			}
+			assertArrayEquals(ids, index.candidates("99999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void repeatedWindowsSharePostingWork() {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
