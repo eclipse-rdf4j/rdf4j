@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.Chunks.compareTuples;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -46,6 +47,8 @@ import org.eclipse.rdf4j.sail.lmdb.Varint;
 public final class ChunkInput {
 	private static final ByteBuffer EMPTY_READ_ONLY_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
 	private static final int MAX_ELEMENTS = 4;
+	/** Distance between the tuples that {@link #readAll} writes, whatever their number of elements. */
+	private static final int TUPLE_STRIDE = 4;
 
 	/** Number of tuples read one by one after a reset, seek or rewind before the rest of the chunk is unpacked. */
 	private static final int DIRECT_ROWS = 2;
@@ -253,6 +256,44 @@ public final class ChunkInput {
 		return minimums[e] + ((bits & masks[e]) << shifts[e]);
 	}
 
+	/**
+	 * Decodes the whole chunk, whatever was read from it before, into {@code target}. This is cheaper than iterating
+	 * when every tuple is kept, because each column is unpacked straight to its place. Afterwards the chunk is
+	 * consumed: {@link #next()} returns {@code null} until the next {@link #rewind()} or
+	 * {@link #reset(ByteBuffer, ByteBuffer, int, int)}. Public only for the chunk writers in the parent package.
+	 *
+	 * @param target receives the tuples in ascending order, one every {@value #TUPLE_STRIDE} longs; if tuples have
+	 *               fewer elements, the longs after them are left unchanged
+	 * @param offset index in {@code target} of the first element of the first tuple
+	 * @return the number of tuples
+	 * @throws IndexOutOfBoundsException if the tuples do not fit into {@code target}, which is then left unchanged
+	 */
+	@InternalUseOnly
+	public int readAll(long[] target, int offset) {
+		if (!initialised) {
+			init();
+		}
+		if (empty) {
+			return 0;
+		}
+		final int count = valueCount;
+		final int rows = count + 1;
+		Objects.checkFromIndexSize(offset, rows * TUPLE_STRIDE, target.length);
+		for (int e = 0; e < splitPoint; e++) {
+			final long shared = keyTuple[e];
+			for (int i = 0; i < rows; i++) {
+				target[offset + i * TUPLE_STRIDE + e] = shared;
+			}
+		}
+		for (int e = splitPoint; e < elements; e++) {
+			unpackColumn(e, 0, target, offset + e, TUPLE_STRIDE);
+			target[offset + count * TUPLE_STRIDE + e] = keyTuple[e];
+		}
+		position = rows;
+		pending = false;
+		return rows;
+	}
+
 	/** Fills in and returns the current tuple with the suffix of tuple {@code index}, read directly. */
 	private long[] emit(int index) {
 		final long[] result = tuple;
@@ -276,14 +317,13 @@ public final class ChunkInput {
 			unpacked = new long[MAX_ELEMENTS * unpackedStride];
 		}
 		for (int e = splitPoint; e < elements; e++) {
-			unpackColumn(e, from);
+			unpackColumn(e, from, unpacked, e * unpackedStride, 1);
 		}
 		unpackedFrom = from;
 	}
 
-	private void unpackColumn(int e, int from) {
-		final long[] target = unpacked;
-		final int offset = e * unpackedStride;
+	/** Writes element {@code e} of every value tuple {@code i} from {@code from} on to {@code offset + i * stride}. */
+	private void unpackColumn(int e, int from, long[] target, int offset, int stride) {
 		final int count = valueCount;
 		final int width = bitWidths[e];
 		final long minimum = minimums[e];
@@ -297,17 +337,17 @@ public final class ChunkInput {
 			final int end = width == 0 ? 0 : Math.min(count, ((lastLoadPosition - start) << 3) / width);
 			for (; i < end; i++) {
 				final int bit = i * width;
-				target[offset + i] = minimum
+				target[offset + i * stride] = minimum
 						+ (((vb.getLong(start + (bit >>> 3)) >>> (bit & 7)) & mask) << shift);
 			}
 		}
 		if (width == 0) {
 			for (; i < count; i++) {
-				target[offset + i] = minimum;
+				target[offset + i * stride] = minimum;
 			}
 		}
 		for (; i < count; i++) {
-			target[offset + i] = read(e, i);
+			target[offset + i * stride] = read(e, i);
 		}
 	}
 

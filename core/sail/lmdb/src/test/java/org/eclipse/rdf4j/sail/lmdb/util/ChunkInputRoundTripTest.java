@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
@@ -35,6 +36,8 @@ class ChunkInputRoundTripTest {
 
 	private static final int ELEMENTS = 4;
 	private static final int MAX_UNCACHED_TUPLES = 70;
+	/** Marks elements of a target array that must not be written; elements of tuples are never negative. */
+	private static final long UNTOUCHED = -1;
 	private static final ByteOrder[] ORDERS = { ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN };
 
 	@Test
@@ -301,6 +304,67 @@ class ChunkInputRoundTripTest {
 			}
 		}
 		assertTrue(matched > 1000, "patterns must match some rows: " + matched);
+	}
+
+	@Test
+	void readsAllTuplesLikeIteration() {
+		SplittableRandom random = new SplittableRandom(2315);
+		ChunkInput input = new ChunkInput();
+		for (int round = 0; round < 400; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				int size = 1 + random.nextInt(MAX_UNCACHED_TUPLES);
+				long[][] tuples = random.nextBoolean() ? generate(random, size, splitPoint)
+						: generateClustered(random, size, splitPoint);
+				for (ByteOrder order : ORDERS) {
+					for (boolean direct : new boolean[] { false, true }) {
+						ByteBuffer[] encoded = encode(tuples, splitPoint, order, direct);
+						int bufferOffset = random.nextInt(64);
+						input.reset(embedded(encoded[0], order, bufferOffset),
+								embedded(encoded[1], order, bufferOffset), ELEMENTS, splitPoint);
+						if (random.nextInt(4) == 0) {
+							// the position left by earlier reads must not matter
+							for (int i = random.nextInt(tuples.length + 1); i > 0; i--) {
+								input.next();
+							}
+						} else if (random.nextInt(4) == 0) {
+							input.seek(randomTarget(random, tuples));
+						}
+						int before = random.nextInt(3) * ELEMENTS;
+						int after = random.nextInt(3) * ELEMENTS;
+						long[] expected = new long[before + tuples.length * ELEMENTS + after];
+						Arrays.fill(expected, UNTOUCHED);
+						long[] target = expected.clone();
+						for (int i = 0; i < tuples.length; i++) {
+							System.arraycopy(tuples[i], 0, expected, before + i * ELEMENTS, ELEMENTS);
+						}
+
+						assertEquals(tuples.length, input.readAll(target, before));
+
+						assertArrayEquals(expected, target);
+						assertNull(input.next(), "readAll consumes the chunk");
+						input.rewind();
+						verifyIteration(input, tuples);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void readAllRejectsATargetThatIsTooSmall() {
+		long[][] tuples = { { 1, 2, 3, 4 }, { 1, 2, 3, 5 }, { 1, 2, 4, 1 } };
+		ByteBuffer[] encoded = encode(tuples, 1, ByteOrder.LITTLE_ENDIAN, true);
+		ChunkInput input = new ChunkInput(encoded[0], encoded[1], ELEMENTS, 1);
+		long[] target = new long[tuples.length * ELEMENTS];
+
+		assertThrows(IndexOutOfBoundsException.class, () -> input.readAll(target, 1));
+
+		assertArrayEquals(new long[target.length], target, "nothing may be written if the tuples do not fit");
+	}
+
+	@Test
+	void readAllOfAnEmptyChunkReadsNothing() {
+		assertEquals(0, new ChunkInput().readAll(new long[0], 0));
 	}
 
 	/** Binds each field with probability 1/2, mostly to a value of a random tuple and sometimes to an absent one. */

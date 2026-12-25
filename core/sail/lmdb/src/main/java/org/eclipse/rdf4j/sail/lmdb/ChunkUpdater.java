@@ -593,12 +593,7 @@ public final class ChunkUpdater {
 				target = anchor.existingTuples = new long[Chunks.MAX_CHUNK_SIZE * TUPLE_STRIDE];
 			}
 			chunkInput.reset(keyVal.mv_data(), dataVal.mv_data(), tupleLength, splitPoint);
-			int count = 0;
-			long[] existing;
-			while ((existing = chunkInput.next()) != null) {
-				System.arraycopy(existing, 0, target, count++ * TUPLE_STRIDE, tupleLength);
-			}
-			anchor.existingCount = count;
+			anchor.existingCount = chunkInput.readAll(target, 0);
 			System.arraycopy(target, 0, anchor.lower, 0, tupleLength);
 		} else {
 			System.arraycopy(lowerScratch, 0, anchor.lower, 0, tupleLength);

@@ -271,15 +271,14 @@ final class ChunkRemover implements AutoCloseable {
 
 	private void decodeInto(ByteBuffer key, ByteBuffer value) throws IOException {
 		chunkLoads++;
-		chunkInput.reset(key, value, tupleLength, splitPoint);
-		long[] tuple;
-		while ((tuple = chunkInput.next()) != null) {
-			if (rowCount == ROW_CAPACITY) {
-				throw new IOException("Chunk range exceeds " + ROW_CAPACITY + " tuples");
-			}
-			System.arraycopy(tuple, 0, rows, rowCount * 4, tupleLength);
-			removed[rowCount++] = false;
+		int count = Chunks.tupleCount(value, tupleLength, splitPoint);
+		if (count > ROW_CAPACITY - rowCount) {
+			throw new IOException("Chunk range exceeds " + ROW_CAPACITY + " tuples");
 		}
+		chunkInput.reset(key, value, tupleLength, splitPoint);
+		chunkInput.readAll(rows, rowCount * 4);
+		Arrays.fill(removed, rowCount, rowCount + count, false);
+		rowCount += count;
 	}
 
 	/** Drops removed rows, keeping the survivors in order. */
