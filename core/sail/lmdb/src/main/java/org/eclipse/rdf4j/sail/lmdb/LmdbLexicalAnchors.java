@@ -56,11 +56,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// an admission counter since promotion, never a cardinality or a truth guarantee.
 	private static final int BUCKETS = 1 << (Integer.SIZE - SHIFT);
 	private static final long TRACKING_BYTES = 256L + BUCKETS * Integer.BYTES;
+	private static final long REFUSAL_BYTES = 256L + BUCKETS / Byte.SIZE;
 	// Complete counters occupy the low 18 bits. Higher bits retain the reasons a worker skipped a posting.
 	private static final int SATURATED = 1 << 18;
 	private static final int REFUSED = 1 << 19;
 	private Charge tracking;
 	private int[] frequencies;
+	// A populated worker may lose a group before it can afford the frequency directory.
+	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
+	private int refusedBucket = -1;
+	private long[] refusals;
 
 	LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account) {
 		this.account = account;
@@ -80,6 +85,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private void recordCoverage(Layout layout) {
 		if (missing) {
 			layout.discardedBuckets += BUCKETS;
+		} else if (refusedBucket >= 0) {
+			layout.refusedBuckets++;
+		} else if (refusals != null) {
+			for (long word : refusals) {
+				layout.refusedBuckets += Long.bitCount(word);
+			}
 		} else if (frequencies != null) {
 			for (int frequency : frequencies) {
 				if (frequency >= SATURATED) {
@@ -163,7 +174,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	boolean empty() {
-		return !missing && frequencies == null && coverage == ALL && runs == null && groups.isEmpty();
+		return !missing && tracking == null && refusedBucket < 0 && coverage == ALL && runs == null && groups.isEmpty();
 	}
 
 	LmdbLexicalAnchors retain() {
@@ -411,8 +422,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 					seen = match == Segment.NEW_SUCCESSOR;
 				}
-				if (frequencies != null && (frequencies[bucket] >= SATURATED
-						|| (!seen && ++frequencies[bucket] == SATURATED))) {
+				if (frequencies == null ? refused(bucket)
+						: frequencies[bucket] >= SATURATED || !seen && ++frequencies[bucket] == SATURATED) {
 					continue;
 				}
 				if (segment == null) {
@@ -423,15 +434,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					return;
 				}
 				if (segment == null || segment.sealed || segment.size == segment.ids.length) {
-					if (frequencies == null && bytes + packedSavings >= TRACKING_BYTES && !track()) {
-						discard();
-						return;
-					}
-					Segment grown = grow(base, segment);
+					Segment grown = admitGrowth() ? grow(base, segment) : null;
 					if (grown == null) {
 						allocationRefused = true;
-						if (frequencies != null) {
-							frequencies[bucket] = REFUSED;
+						if ((tracking != null || !groups.isEmpty() || runs != null) && refuse(bucket)) {
 							continue;
 						}
 						discard();
@@ -557,15 +563,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	private boolean admitGrowth() {
+		// The bitmap records holes only. Keep the original promotion threshold and
+		// require counters to enforce saturation before admitting further growth.
+		long population = bytes + packedSavings - (refusals == null ? 0 : REFUSAL_BYTES);
+		return frequencies != null || population < TRACKING_BYTES || track();
+	}
+
 	private boolean track() {
 		var charge = LmdbTrigramIndex.reserve(account, TRACKING_BYTES);
 		if (charge == null) {
 			return false;
 		}
 		try {
-			frequencies = new int[BUCKETS];
-			tracking = charge;
-			bytes += charge.bytes();
+			int[] directory = new int[BUCKETS];
+			installTracking(charge, directory, null);
 			return true;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
@@ -573,23 +585,92 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private boolean mergeCoverage(LmdbLexicalAnchors part, boolean consume) {
-		if (part.frequencies == null) {
-			return true;
-		}
-		if (frequencies == null) {
-			if (consume) {
-				tracking = part.tracking;
-				frequencies = part.frequencies;
-				bytes += tracking.bytes();
-				part.bytes -= tracking.bytes();
-				part.tracking = null;
-				part.frequencies = null;
-				return true;
-			}
-			if (!track()) {
+	private boolean refused(int bucket) {
+		return bucket == refusedBucket || refusals != null && (refusals[bucket >>> 6] & (1L << bucket)) != 0;
+	}
+
+	private boolean refuse(int bucket) {
+		if (frequencies != null) {
+			frequencies[bucket] = (frequencies[bucket] & SATURATED) | REFUSED;
+		} else if (refusals == null && (refusedBucket < 0 || refusedBucket == bucket)) {
+			refusedBucket = bucket;
+		} else {
+			if (refusals == null && !trackRefusals()) {
 				return false;
 			}
+			refusals[bucket >>> 6] |= 1L << bucket;
+		}
+		return true;
+	}
+
+	private boolean trackRefusals() {
+		var charge = LmdbTrigramIndex.reserve(account, REFUSAL_BYTES);
+		if (charge == null) {
+			return false;
+		}
+		try {
+			installTracking(charge, null, new long[BUCKETS / Long.SIZE]);
+			return true;
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+	}
+
+	// The target directory is either new or transferred by an exclusive worker. A fold
+	// borrows only posting payloads, never the mutable refusal state.
+	private void installTracking(Charge charge, int[] counters, long[] bitmap) {
+		if (refusals != null) {
+			mergeRefusals(counters, refusals);
+			bytes -= tracking.bytes();
+			tracking.close();
+		}
+		tracking = charge;
+		bytes += charge.bytes();
+		frequencies = counters;
+		refusals = bitmap;
+		if (refusedBucket >= 0) {
+			refuse(refusedBucket);
+			refusedBucket = -1;
+		}
+	}
+
+	private static void mergeRefusals(int[] counters, long[] bitmap) {
+		for (int i = 0; i < bitmap.length; i++) {
+			for (long word = bitmap[i]; word != 0; word &= word - 1) {
+				int bucket = i * Long.SIZE + Long.numberOfTrailingZeros(word);
+				counters[bucket] = (counters[bucket] & SATURATED) | REFUSED;
+			}
+		}
+	}
+
+	private boolean mergeCoverage(LmdbLexicalAnchors part, boolean consume) {
+		if (part.tracking == null) {
+			return part.refusedBucket < 0 || refuse(part.refusedBucket);
+		}
+		if (consume && (tracking == null || refusals != null && part.frequencies != null)) {
+			installTracking(part.tracking, part.frequencies, part.refusals);
+			part.bytes -= part.tracking.bytes();
+			part.tracking = null;
+			part.frequencies = null;
+			part.refusals = null;
+			return true;
+		}
+		if (part.refusals != null) {
+			if (frequencies != null) {
+				mergeRefusals(frequencies, part.refusals);
+			} else {
+				if (refusals == null && !trackRefusals()) {
+					return false;
+				}
+				for (int i = 0; i < refusals.length; i++) {
+					refusals[i] |= part.refusals[i];
+				}
+			}
+			return true;
+		}
+		if (frequencies == null && !track()) {
+			return false;
 		}
 		for (int i = 0; i < BUCKETS; i++) {
 			// Merging keeps every posting. Only a writer that skipped an ID can invalidate coverage.
@@ -1164,7 +1245,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private int frequency(int key) {
-		return frequencies == null ? 0 : frequencies[key >>> SHIFT];
+		int bucket = key >>> SHIFT;
+		return frequencies != null ? frequencies[bucket] : refused(bucket) ? REFUSED : 0;
 	}
 
 	private void discard() {
@@ -1203,7 +1285,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			tracking.close();
 			tracking = null;
 			frequencies = null;
+			refusals = null;
 		}
+		refusedBucket = -1;
 		bytes = 0;
 		packedSavings = 0;
 	}
