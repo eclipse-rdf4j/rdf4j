@@ -257,6 +257,13 @@ final class LmdbDigitPostings implements AutoCloseable {
 		counts[key]++;
 		long gap = id - previous[key];
 		long value = counts[key] == 1 || (gap & 255) != 0 ? 0 : gap >>> 8;
+		if (value != 0 && ValueIds.physicalType(previous[key]) == ValueIds.T_CORE_LITERAL) {
+			// A shared low byte need not imply a shared datatype. Even codes carry ordinal
+			// gaps, odd codes retain every bit above the common byte. Zero stays a restart.
+			value = (gap & ((1L << ValueIds.CORE_LITERAL_ORDINAL_SHIFT) - 1)) == 0
+					? (gap >>> ValueIds.CORE_LITERAL_ORDINAL_SHIFT) << 1
+					: (value << 1) | 1;
+		}
 		previous[key] = id;
 		if (value == 0) {
 			if (!write(key, 0)) {
@@ -624,7 +631,11 @@ final class LmdbDigitPostings implements AutoCloseable {
 					if (b >= 128) {
 						continue;
 					}
-					id += gap << 8;
+					if (ValueIds.physicalType(id) == ValueIds.T_CORE_LITERAL) {
+						id += (gap >>> 1) << ((gap & 1) == 0 ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 8);
+					} else {
+						id += gap << 8;
+					}
 					shift = 0;
 					gap = 0;
 				}
