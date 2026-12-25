@@ -45,7 +45,8 @@ import com.sun.management.ThreadMXBean;
  * posting domain needs 262144 distinct object IDs. Reweight two existing literals in one named graph without changing
  * that domain. Each pair of updates restores the original data. The ordinary commit includes synchronous application.
  * The paused treatment exposes pending visibility and measures resume through applied head separately. These short
- * same-process samples are diagnostic only.
+ * same-process samples are diagnostic only. Release measures the last direct view after the snapshot and the other view
+ * have closed. The append and fold worker counters exclude subsequent publication of their results.
  */
 @Isolated
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
@@ -196,7 +197,13 @@ class LmdbLexicalMaintenanceDiagnostic {
 			connection.begin(IsolationLevels.SNAPSHOT);
 			checkRows(connection, version);
 			long revision = direct.publishedStateForTest().baseRevision();
-			return new Pin(connection, direct.acquire(revision), version);
+			var view = direct.acquire(revision);
+			try {
+				return new Pin(connection, view, direct.acquire(revision), version);
+			} catch (RuntimeException | Error failure) {
+				view.close();
+				throw failure;
+			}
 		} catch (RuntimeException | Error e) {
 			connection.close();
 			throw e;
@@ -206,16 +213,22 @@ class LmdbLexicalMaintenanceDiagnostic {
 	private final class Pin implements AutoCloseable {
 		private final RepositoryConnection connection;
 		private final LmdbAdjacencyReadView view;
+		private final LmdbAdjacencyReadView twin;
 		private final int version;
 
-		private Pin(RepositoryConnection connection, LmdbAdjacencyReadView view, int version) {
+		private Pin(RepositoryConnection connection, LmdbAdjacencyReadView view, LmdbAdjacencyReadView twin,
+				int version) {
 			this.connection = connection;
 			this.view = view;
+			this.twin = twin;
 			this.version = version;
 		}
 
 		private void check() {
 			assertThat(view.isExact()).isTrue();
+			assertThat(twin).isNotSameAs(view);
+			assertThat(twin.fullyApplied()).isTrue();
+			assertThat(twin.base()).isSameAs(view.base());
 			checkBase(view.state().base(), version);
 			checkRows(connection, version);
 			checkAggregates(connection, version);
@@ -223,16 +236,38 @@ class LmdbLexicalMaintenanceDiagnostic {
 
 		@Override
 		public void close() {
-			measure("release" + version, () -> {
-				try (view; connection) {
-					connection.rollback();
+			long held;
+			long search;
+			try {
+				// Release the repository snapshot before isolating the two direct acquisitions.
+				try (twin) {
+					try (connection) {
+						connection.rollback();
+					}
+					held = account.totalChargedBytes();
+					search = account.chargedBytes(LEXICAL_SEARCH);
 				}
-			});
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+				assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(search);
+				checkBase(view.base(), version);
+			} finally {
+				measure("release" + version, view::close);
+			}
+			long refund = held - account.totalChargedBytes();
+			long searchRefund = search - account.chargedBytes(LEXICAL_SEARCH);
+			assertThat(refund).isPositive();
+			if (mode == Mode.HEAP || mode == Mode.NATIVE) {
+				assertThat(searchRefund).isPositive();
+			} else {
+				assertThat(searchRefund).isZero();
+			}
+			records.add("retired" + version + " refund=" + refund + " searchRefund=" + searchRefund);
 		}
 	}
 
 	private void update(RepositoryConnection writer, boolean pending, int version) {
 		long revision = direct.publishedStateForTest().baseRevision() + 1;
+		var before = direct.phaseTimings();
 		if (pending) {
 			direct.pauseApplierForTest(true);
 		}
@@ -244,7 +279,9 @@ class LmdbLexicalMaintenanceDiagnostic {
 			if (pending) {
 				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
 				assertThat(direct.applierStateForTest().appliedRevision()).isEqualTo(revision - 1);
+				assertThat(direct.phaseTimings()).isEqualTo(before);
 				measure("pending", () -> checkRows(writer, version));
+				assertThat(direct.phaseTimings()).isEqualTo(before);
 			}
 		} finally {
 			if (pending) {
@@ -252,11 +289,27 @@ class LmdbLexicalMaintenanceDiagnostic {
 			}
 		}
 		var state = direct.publishedStateForTest();
+		assertThat(state.baseRevision()).isEqualTo(revision - 1);
 		assertThat(state.appliedRevision()).isEqualTo(revision);
 		assertThat(state.overlays().generationCount()).isOne();
+		var applied = direct.phaseTimings();
+		assertThat(applied.preparationCount() - before.preparationCount()).isOne();
+		assertThat(applied.publicationCount() - before.publicationCount()).isOne();
+		assertThat(applied.compactionCount()).isEqualTo(before.compactionCount());
 		measure("applied", () -> checkRows(writer, version));
 		measure("repeat", () -> checkRows(writer, version));
+		assertThat(direct.phaseTimings()).isEqualTo(applied);
 		measure("fold", direct::consolidateNowForTest);
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(direct.publishedStateForTest().overlays()).isNull();
+		var folded = direct.phaseTimings();
+		assertThat(folded.compactionCount() - applied.compactionCount()).isOne();
+		assertThat(folded.preparationCount()).isEqualTo(applied.preparationCount());
+		assertThat(folded.publicationCount()).isEqualTo(applied.publicationCount());
+		records.add("phases revision=" + revision
+				+ " prepareNs=" + (applied.preparationNanos() - before.preparationNanos())
+				+ " appendNs=" + (applied.publicationNanos() - before.publicationNanos())
+				+ " foldWorkerNs=" + (folded.compactionNanos() - applied.compactionNanos()));
 		var base = direct.publishedStateForTest().base();
 		assertThat(base.baseRevision()).isEqualTo(revision);
 		measure("folded", () -> checkRows(writer, version));
