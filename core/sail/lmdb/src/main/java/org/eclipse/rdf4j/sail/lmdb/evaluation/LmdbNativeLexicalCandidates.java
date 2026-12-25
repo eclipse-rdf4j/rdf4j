@@ -851,7 +851,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			var posting = metadata == null || metadata.scope() == null ? null
-					: choices.choose(metadata, labels.p.constant, profile -> true);
+					: choices.forRows(metadata, labels.p.constant, row);
 			if (posting == null) {
 				return null;
 			}
@@ -955,7 +955,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			var posting = metadata == null || metadata.scope() == null ? null
-					: choices.choose(metadata, labels.p.constant, profile -> true);
+					: choices.forRows(metadata, labels.p.constant, row);
 			if (posting == null) {
 				LmdbNativeStrategyPreview.runtime("lexical access",
 						List.of("LEXICAL_CANDIDATES", "ordinary row offers"),
@@ -1122,6 +1122,15 @@ final class LmdbNativeLexicalCandidates {
 		// No probe or posting reads during selection. Profile the same bounded set
 		// on each incoming plane, including planes with different coverage.
 		Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible) {
+			return choose(metadata, predicate, eligible, false);
+		}
+
+		private Posting forRows(AccessMetadata metadata, long predicate, RowState row) {
+			return choose(metadata, predicate, profile -> true, size > 1 && row.remainingDemand().bounded());
+		}
+
+		private Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible,
+				boolean preferSmall) {
 			Posting best = null;
 			double price = Double.POSITIVE_INFINITY;
 			for (int i = 0; i < size; i++) {
@@ -1131,7 +1140,13 @@ final class LmdbNativeLexicalCandidates {
 					continue;
 				}
 				double cost = size == 1 ? 0 : price(profile);
-				if (best == null || cost < price || cost == price && earlier(search, best.recipe)) {
+				boolean cheaper = best == null || cost < price || cost == price && earlier(search, best.recipe);
+				// Bounded VALUES only prices small lists. Keep the same priority when opening a
+				// fixed predicate, without disabling streaming for ordinary rows lacking a small list.
+				if (preferSmall && best != null && smallPosting(profile) != smallPosting(best.profile)) {
+					cheaper = smallPosting(profile);
+				}
+				if (cheaper) {
 					best = new Posting(search, profile);
 					price = cost;
 				}
@@ -1168,7 +1183,7 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 		var metadata = choices.size == 1 ? null : row.source.accessMetadata();
-		var best = metadata == null ? null : choices.choose(metadata, predicate, profile -> true);
+		var best = metadata == null ? null : choices.forRows(metadata, predicate, row);
 		// Unknown metadata is not a negative. Keep the ordinary runtime attempt.
 		return best == null ? choices.options[0] : best.recipe;
 	}

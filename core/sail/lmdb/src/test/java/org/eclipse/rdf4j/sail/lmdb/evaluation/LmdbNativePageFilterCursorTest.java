@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -828,6 +829,45 @@ final class LmdbNativePageFilterCursorTest {
 		verify(view, never()).lexicalCandidates("widget", false);
 		verify(view, never()).neighborAt(anyLong(), anyLong());
 		assertThat(tested).containsExactly(32L);
+	}
+
+	@Test
+	void boundedValuesOpensTheSmallPostingItPriced() throws Exception {
+		long predicate = ValueIds.createId(ValueIds.T_URI, 41);
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.adjacencyKeyDomainCardinality(predicate, false)).thenReturn(OptionalLong.of(1000));
+		when(source.newProbe(any())).thenReturn(probe);
+		when(probe.adjacency(predicate, false)).thenReturn(view);
+		// A stream is cheaper for a complete traversal, but the bounded VALUES quote admits only small lists.
+		when(metadata.lexicalPostings(predicate, "widget", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 1, 0, 0, 0));
+		when(metadata.lexicalPostings(predicate, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenReturn(ids -> 0);
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[0]);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1, "p", 2), null);
+		layout.freeze(List.of("s", "o", "p"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = NativeRowDemand.FIRST;
+		var pattern = new PatternPlan(Term.slot(0), Term.slot(2), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1000D);
+		var values = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 2 }, new long[] { predicate }) });
+		var both = new BooleanCombinationFilter(containsFilter("widget"), containsFilter("helmet"), true);
+		var join = new MultiJoinPlan(new SlotPlan[] { values, pattern },
+				new MaskedFilter[] { new MaskedFilter(both, 2L) });
+		try (var cursor = LmdbNativeLexicalCandidates.PredicateValues.match(join, row)) {
+			assertThat(cursor).isNotNull();
+			verify(source, never()).newProbe(any());
+			assertThat(cursor.next()).isFalse();
+		}
+		verify(view).lexicalCandidates("helmet", false);
+		verify(view, never()).lexicalCandidates("widget", false);
 	}
 
 	@Test
