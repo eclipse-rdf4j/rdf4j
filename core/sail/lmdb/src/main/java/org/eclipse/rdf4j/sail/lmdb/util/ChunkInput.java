@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.util;
 
 import static org.eclipse.rdf4j.sail.lmdb.Chunks.compareTuples;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Objects;
@@ -171,7 +172,12 @@ public final class ChunkInput {
 			pending = false;
 			return tuple;
 		}
-		return advance();
+		try {
+			return advance();
+		} finally {
+			// Raw addresses do not keep the direct buffers (or our copies of heap buffers) alive.
+			Reference.reachabilityFence(this);
+		}
 	}
 
 	// Keep buffer decoding separate so the pending path in next() can inline into callers.
@@ -351,6 +357,14 @@ public final class ChunkInput {
 	 */
 	@InternalUseOnly
 	public int readAll(long[] target, int offset) {
+		try {
+			return readAllTuples(target, offset);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int readAllTuples(long[] target, int offset) {
 		if (!initialised) {
 			init();
 		}
@@ -442,6 +456,14 @@ public final class ChunkInput {
 	 * @throws IllegalStateException if tuples were already read since the last reset
 	 */
 	public long countMatchingRows(long[] pattern) {
+		try {
+			return countMatches(pattern);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private long countMatches(long[] pattern) {
 		if (position != 0 || pending) {
 			throw new IllegalStateException("countMatchingRows must directly follow reset");
 		}
@@ -500,6 +522,14 @@ public final class ChunkInput {
 	 * @return the result of comparing the current tuple with {@code targetTuple}, or {@code -1} if no such tuple exists
 	 */
 	public int seek(long[] targetTuple, Consumer<long[]> output) {
+		try {
+			return seekToTuple(targetTuple, output);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int seekToTuple(long[] targetTuple, Consumer<long[]> output) {
 		if (!initialised) {
 			init();
 		}
@@ -563,6 +593,14 @@ public final class ChunkInput {
 	 */
 	@InternalUseOnly
 	public int compareFirstTo(long[] targetTuple) {
+		try {
+			return compareFirstTuple(targetTuple);
+		} finally {
+			Reference.reachabilityFence(this);
+		}
+	}
+
+	private int compareFirstTuple(long[] targetTuple) {
 		if (valueCount == 0) {
 			return compareKeyTo(targetTuple);
 		}
