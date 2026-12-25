@@ -102,7 +102,7 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 		// If we are willing to peek in a Pattern object we could be sure
 		// this seems a valid start with no regexes marked as simple strings
 		private boolean plain(String potential) {
-			for (int not : new char[] { '?', '*', '+', '{', '|', '\\', '.', '[', ']', '&', '(', ')' }) {
+			for (int not : new char[] { '^', '$', '?', '*', '+', '{', '|', '\\', '.', '[', ']', '&', '(', ')' }) {
 				if (potential.indexOf(not) != -1) {
 					return false;
 				}

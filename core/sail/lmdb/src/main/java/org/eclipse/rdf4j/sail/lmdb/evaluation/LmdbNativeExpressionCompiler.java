@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -69,7 +68,9 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonExists;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.Levenshtein;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -1263,14 +1264,10 @@ public final class LmdbNativeExpressionCompiler {
 		if (patternText == null || flagsText == null) {
 			return null;
 		}
-		Integer flags = regexFlags(flagsText);
-		if (flags == null) {
-			return invalidRegex(regex, plan);
-		}
 		Pattern pattern;
 		try {
-			pattern = Pattern.compile(patternText, flags);
-		} catch (PatternSyntaxException e) {
+			pattern = RegexCache.compileSparqlRegex(patternText, flagsText);
+		} catch (ValueExprEvaluationException e) {
 			return invalidRegex(regex, plan);
 		}
 		return bindRegex(regex, pattern, plan == null ? null : plan.withPreparedRegex(pattern));
@@ -1300,39 +1297,6 @@ public final class LmdbNativeExpressionCompiler {
 		LmdbNativeCompiledString input = invocationCompiler == null ? compileString(regex.getArg())
 				: invocationCompiler.probe(() -> compileString(regex.getArg()));
 		return input == null ? null : new LmdbNativeCompiledTruth(input.requiredMask, row -> ERROR, plan);
-	}
-
-	/** Mirrors the generic flag parsing exactly; {@code null} marks an unknown flag (a SPARQL type error). */
-	private Integer regexFlags(String flags) {
-		int patternFlags = 0;
-		for (int i = 0; i < flags.length(); i++) {
-			switch (flags.charAt(i)) {
-			case 'i':
-				patternFlags |= Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
-				break;
-			case 'm':
-				patternFlags |= Pattern.MULTILINE;
-				break;
-			case 's':
-				patternFlags |= Pattern.DOTALL;
-				break;
-			case 'x':
-				patternFlags |= Pattern.COMMENTS;
-				break;
-			case 'd':
-				patternFlags |= Pattern.UNIX_LINES;
-				break;
-			case 'u':
-				patternFlags |= Pattern.UNICODE_CASE;
-				break;
-			case 'q':
-				patternFlags |= Pattern.LITERAL;
-				break;
-			default:
-				return null;
-			}
-		}
-		return patternFlags;
 	}
 
 	private LmdbNativeCompiledTruth compileTypeTest(ValueExpr expr) {
