@@ -366,7 +366,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				first = false;
 			} else {
 				if (digits == null) {
-					digits = LmdbDigitPostings.create(account, keys);
+					digits = LmdbDigitPostings.create(account, keys, !hasText());
 				}
 				if (digits == null || !digits.append(key, id, POSTING_LIMIT)) {
 					discardDigits();
@@ -377,7 +377,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Finish the row before choosing a width. A later run can change the decision.
 		if (sampling && digitSample != null && digitSample.dense()) {
 			digitWidth = digitSample.width(digitWidth);
-			digits = LmdbDigitPostings.create(account, digitWidth == 4 ? 10_000 : 100_000);
+			digits = LmdbDigitPostings.create(account, digitWidth == 4 ? 10_000 : 100_000, !hasText());
 			if (digits == null || !digitSample.replay(digits, POSTING_LIMIT)) {
 				discardDigits();
 				return;
@@ -738,8 +738,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
-		if (!compatible || !hasText() || !supported(needle, lower)) {
+		if (!compatible || !supported(needle, lower)) {
 			return null;
+		}
+		if (!hasText()) {
+			// Prefer the exact empty proof or a complete small list, just like profile().
+			if (digits == null || excludesFiveDigitRun(needle) || digitProbe(needle, null) != null) {
+				return null;
+			}
+			var posting = digits.large(needle);
+			return posting == null ? null : posting.open(checkpoint);
 		}
 		Posting[] large = new Posting[4];
 		int anchors = sealedAnchors(needle, large);
@@ -827,7 +835,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
 		}
 		if (!hasText()) {
-			return null;
+			var posting = digits == null ? null : digits.large(needle);
+			return posting == null ? null : posting.profile();
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.

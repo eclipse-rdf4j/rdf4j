@@ -38,6 +38,10 @@ final class LmdbDigitPostings implements AutoCloseable {
 	private int chunks;
 	private long bytes;
 	private LmdbDigitPostings next;
+	// Only the opt-in four-digit, digit-only index can fund large postings.
+	private boolean recoverOverflow;
+	private LmdbDigitRegions tails;
+	private LmdbDigitRegions published;
 	// Only the head of a transferred chain owns the directory and slabs of every member.
 	private int owners = 1;
 
@@ -56,6 +60,14 @@ final class LmdbDigitPostings implements AutoCloseable {
 			charge.close();
 			throw failure;
 		}
+	}
+
+	static LmdbDigitPostings create(LmdbAdjacencyMemoryAccount account, int keys, boolean digitOnly) {
+		var postings = create(account, keys);
+		if (postings != null) {
+			postings.recoverOverflow = digitOnly && keys == 10_000;
+		}
+		return postings;
 	}
 
 	private LmdbDigitPostings(LmdbAdjacencyMemoryAccount account, Charge directory, int keys) {
@@ -225,12 +237,24 @@ final class LmdbDigitPostings implements AutoCloseable {
 		if (end == null) {
 			return false;
 		}
-		if (counts[key] > limit || counts[key] != 0 && previous[key] == id) {
+		if (counts[key] != 0 && previous[key] == id) {
 			return true;
 		}
-		if (++counts[key] > limit) {
+		if (counts[key] >= limit) {
+			boolean crossing = counts[key] == limit;
+			counts[key] = limit + 1;
+			if (recoverOverflow) {
+				if (crossing && tails == null) {
+					tails = LmdbDigitRegions.create(account, counts.length);
+				}
+				if (tails != null) {
+					tails.append(key, id, crossing, limit);
+				}
+				previous[key] = id;
+			}
 			return true;
 		}
+		counts[key]++;
 		long gap = id - previous[key];
 		long value = counts[key] == 1 || (gap & 255) != 0 ? 0 : gap >>> 8;
 		previous[key] = id;
@@ -281,6 +305,13 @@ final class LmdbDigitPostings implements AutoCloseable {
 	}
 
 	void absorb(LmdbDigitPostings other) {
+		// A prepublished worker can still contribute small lists. Its overflow no longer has a
+		// recoverable writer head, and its sealed reader cannot certify the combined snapshot.
+		if (end == null || other.end == null || !other.recoverOverflow) {
+			recoverOverflow = false;
+			releasePublished();
+			other.releasePublished();
+		}
 		var tail = this;
 		while (tail.next != null) {
 			tail = tail.next;
@@ -289,11 +320,113 @@ final class LmdbDigitPostings implements AutoCloseable {
 	}
 
 	LmdbDigitPostings finishPublication(int limit) {
-		var result = compact(limit);
-		for (var part = result; part != null; part = part.next) {
-			part.retireWriter();
+		if (end == null && recoverOverflow) {
+			return this;
 		}
-		return result;
+		var complete = recoverOverflow ? prepareOverflow(limit) : null;
+		try {
+			var result = compact(limit);
+			for (var part = result; part != null; part = part.next) {
+				part.retireWriter();
+			}
+			result.recoverOverflow = recoverOverflow;
+			result.published = complete;
+			complete = null;
+			return result;
+		} finally {
+			if (complete != null) {
+				complete.close();
+			}
+		}
+	}
+
+	private LmdbDigitRegions prepareOverflow(int limit) {
+		LmdbDigitRegions output = null;
+		try {
+			for (int key = 0; key < counts.length; key++) {
+				if ((key & 255) == 0) {
+					LmdbDigitRegions.checkpoint();
+				}
+				int entries = completeEntries(key, limit);
+				if (entries <= limit) {
+					continue;
+				}
+				if (output == null) {
+					output = LmdbDigitRegions.create(account, counts.length);
+					if (output == null) {
+						return null;
+					}
+				}
+				// At most one key at a time. Include sorting workspace while workers and output are live.
+				try (var scratch = account.tryChargeSearch(LmdbDigitRegions.scratchBytes(entries))) {
+					if (scratch == null) {
+						continue;
+					}
+					long[] ids = new long[entries];
+					int at = 0;
+					for (var part = this; part != null; part = part.next) {
+						LmdbDigitRegions.checkpoint();
+						at = part.decode(key, ids, at);
+						if (part.counts[key] > limit) {
+							at = part.tails.copyTail(key, ids, at);
+						}
+					}
+					if (at != entries) {
+						throw new IllegalStateException("Incomplete digit posting merge");
+					}
+					output.publish(key, ids);
+				}
+			}
+			if (output != null && output.empty()) {
+				output.close();
+				return null;
+			}
+			return output;
+		} catch (RuntimeException | Error failure) {
+			if (output != null) {
+				output.close();
+			}
+			throw failure;
+		}
+	}
+
+	// The small-list sentinel is not a count. Refuse the entire key if any contribution is missing.
+	private int completeEntries(int key, int limit) {
+		int entries = 0;
+		for (var part = this; part != null; part = part.next) {
+			LmdbDigitRegions.checkpoint();
+			int size = part.counts[key];
+			if (size > limit) {
+				int extra = part.tails == null ? -1 : part.tails.tailSize(key);
+				if (extra <= 0) {
+					return -1;
+				}
+				size = limit + extra;
+			}
+			if (size > LmdbDigitRegions.MAX_INPUTS - entries) {
+				return -1;
+			}
+			entries += size;
+		}
+		return entries;
+	}
+
+	LmdbDigitRegions.Posting large(String needle) {
+		return published == null ? null : published.probe(needle);
+	}
+
+	private void releaseTails() {
+		if (tails != null) {
+			tails.close();
+			tails = null;
+		}
+	}
+
+	private void releasePublished() {
+		if (published != null) {
+			published.close();
+			published = null;
+		}
 	}
 
 	private void retireWriter() {
@@ -305,6 +438,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 		for (int key = 0; key < first.length; key++) {
 			first[key] |= end[key] & (CHUNK - 1);
 		}
+		releaseTails();
 		long released = (long) first.length * (Integer.BYTES + Long.BYTES);
 		end = null;
 		previous = null;
@@ -356,6 +490,9 @@ final class LmdbDigitPostings implements AutoCloseable {
 		boolean complete = false;
 		try {
 			for (int key = 0; key < counts.length; key++) {
+				if (recoverOverflow && (key & 255) == 0) {
+					LmdbDigitRegions.checkpoint();
+				}
 				int entries = 0;
 				for (var part = this; part != null && entries <= limit; part = part.next) {
 					entries += part.counts[key];
@@ -372,6 +509,9 @@ final class LmdbDigitPostings implements AutoCloseable {
 					}
 				}
 			}
+			if (recoverOverflow) {
+				LmdbDigitRegions.checkpoint();
+			}
 			complete = true;
 		} finally {
 			if (!complete) {
@@ -386,6 +526,9 @@ final class LmdbDigitPostings implements AutoCloseable {
 	// including duplicates, so the probe bound and the decoder's signed-ID sort remain unchanged.
 	private boolean copyList(LmdbDigitPostings source, int key) {
 		for (int offset = source.first[key]; offset != 0;) {
+			if (source.recoverOverflow) {
+				LmdbDigitRegions.checkpoint();
+			}
 			var from = source.slab(offset);
 			int nextChunk = from.links[offset % SLAB / CHUNK];
 			int length = nextChunk == 0 ? source.end[key] - offset : CHUNK;
@@ -496,6 +639,12 @@ final class LmdbDigitPostings implements AutoCloseable {
 		long total = 0;
 		for (var part = this; part != null; part = part.next) {
 			total += part.bytes;
+			if (part.tails != null) {
+				total += part.tails.bytes();
+			}
+			if (part.published != null) {
+				total += part.published.bytes();
+			}
 		}
 		return total;
 	}
@@ -518,6 +667,8 @@ final class LmdbDigitPostings implements AutoCloseable {
 					}
 				}
 			}
+			part.releaseTails();
+			part.releasePublished();
 			part.directory.close();
 		}
 	}
