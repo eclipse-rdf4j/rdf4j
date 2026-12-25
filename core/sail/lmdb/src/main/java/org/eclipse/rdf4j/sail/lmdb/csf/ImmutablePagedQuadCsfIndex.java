@@ -6508,6 +6508,55 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return copyRow(rowIndex, fromQuad, length, neighbors, 0, contexts, 0);
 		}
 
+		private boolean continuesOnNextPage() {
+			return localPage < current.pageCount() ? current.pageIsContinuation(localPage)
+					: shardIndex + 1 < shardEnd && owner.shardAt(shardIndex + 1).pageIsContinuation(0);
+		}
+
+		/** Reduce the two degree columns only when every physical rank denotes the same complete root. */
+		@InternalUseOnly
+		public long alignedDegreeProduct(PageCursor other, long[] left, long[] right) {
+			int rows = roots();
+			if (owner != other.owner || rows != other.roots() || left == right || left.length < rows
+					|| right.length < rows || current.pageIsContinuation(page)
+					|| other.current.pageIsContinuation(other.page)
+					|| continuesOnNextPage() || other.continuesOnNextPage()) {
+				return -1;
+			}
+			long a = current.validatedPageAddress(page);
+			var domain = current.domainFor(a);
+			if (domain == null) {
+				return -1;
+			}
+			long b = other.current.validatedPageAddress(other.page);
+			if (domain != other.current.domainFor(b)
+					|| CsfPayloadLocator.firstRank(a) != CsfPayloadLocator.firstRank(b)) {
+				return -1;
+			}
+			long first = quads();
+			long second = other.quads();
+			// The product of two positive int totals bounds the dot product and fits a signed long.
+			if (first <= 0 || second <= 0 || first > Integer.MAX_VALUE || second > Integer.MAX_VALUE) {
+				return -1;
+			}
+			int min = current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);
+			if (min == current.summaryInt(page, CsfShard.MAX_ROW_DEGREE)) {
+				return min * second;
+			}
+			int peerMin = other.current.summaryInt(other.page, CsfShard.MIN_ROW_DEGREE);
+			if (peerMin == other.current.summaryInt(other.page, CsfShard.MAX_ROW_DEGREE)) {
+				return peerMin * first;
+			}
+			copyDegrees(a, current.summaryInt(page, 0), rows, fibers(), Math.toIntExact(first), 0, rows, left, 0);
+			copyDegrees(b, other.current.summaryInt(other.page, 0), rows, other.fibers(), Math.toIntExact(second),
+					0, rows, right, 0);
+			long sum = 0;
+			for (int i = 0; i < rows; i++) {
+				sum += left[i] * right[i];
+			}
+			return sum;
+		}
+
 		/** Copy the complete low-width degree planes without binding or exposing the page payload. */
 		@InternalUseOnly
 		public int copyRootDegreePlanes(long[] roots, long[] planes) {
@@ -6516,8 +6565,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			// A page can end with the first fragment of a root continued on the next page or shard.
-			if (localPage < current.pageCount() ? current.pageIsContinuation(localPage)
-					: shardIndex + 1 < shardEnd && owner.shardAt(shardIndex + 1).pageIsContinuation(0)) {
+			if (continuesOnNextPage()) {
 				return 0;
 			}
 			long header = current.validatedPageAddress(page);

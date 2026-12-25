@@ -1581,6 +1581,14 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 
 		@Override
+		public long alignedDegreeProduct(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor other,
+				long[] left, long[] right) {
+			return overlay == null && other instanceof DirectPageCursor peer && peer.overlay == null
+					? delegate.alignedDegreeProduct(peer.delegate, left, right)
+					: -1;
+		}
+
+		@Override
 		public int copyRootDegreePlanes(long[] roots, long[] planes) {
 			return overlay == null ? delegate.copyRootDegreePlanes(roots, planes) : 0;
 		}

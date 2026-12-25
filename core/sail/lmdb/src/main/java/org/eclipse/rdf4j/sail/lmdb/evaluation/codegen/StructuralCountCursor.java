@@ -312,8 +312,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 		return keys[lane] == key ? (unit ? 1L : counts[lane]) : 0L;
 	}
 
-	private boolean canReadPlanes() {
-		return weightedWords && pages != null && !diagonal && filter == null && graph == null
+	private boolean canReadWholePages() {
+		return pages != null && !diagonal && !complement && filter == null && graph == null
 				&& lower == 0L && upper == -1L && !exhausted && rows == 0 && limit == 0;
 	}
 
@@ -323,16 +323,27 @@ public final class StructuralCountCursor implements AutoCloseable {
 	 */
 	@InternalUseOnly
 	public static long degreePlaneProduct(StructuralCountCursor a, StructuralCountCursor b) {
-		if (!a.canReadPlanes() || !b.canReadPlanes()) {
+		if (!a.canReadWholePages() || !b.canReadWholePages()) {
 			return 0;
 		}
 		long total = 0;
-		// Each degree is at most four. Leave the rest to the ordinary wide accumulator near overflow.
+		// Reserve enough space for a low-width plane product. Shared ranks check the actual product below.
 		while (total <= Long.MAX_VALUE - 16L * CAPACITY) {
 			a.advancePage();
 			b.advancePage();
 			if (a.exhausted || b.exhausted || a.rows != b.rows || a.rows < Long.SIZE || a.rows > CAPACITY) {
 				break;
+			}
+			if (!a.weightedWords || !b.weightedWords) {
+				long product = a.pages.alignedDegreeProduct(b.pages, a.counts, b.counts);
+				if (product <= 0 || product > Long.MAX_VALUE - total) {
+					break;
+				}
+				total += product;
+				a.alignedBatches++;
+				a.row = a.rows;
+				b.row = b.rows;
+				continue;
 			}
 			int left = a.pages.copyRootDegreePlanes(a.keys, a.counts);
 			if (left < 1 || left > 2) {

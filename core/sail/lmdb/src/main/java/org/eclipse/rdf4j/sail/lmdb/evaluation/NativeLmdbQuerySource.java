@@ -2161,6 +2161,15 @@ public interface NativeLmdbQuerySource {
 			}
 
 			/**
+			 * Exact dot product of two complete pages with provably identical ordered roots. Neither cursor advances.
+			 * The two distinct scratch arrays may be overwritten. Return -1 when alignment cannot be established.
+			 */
+			@InternalUseOnly
+			default long alignedDegreeProduct(AdjacencyPageCursor other, long[] left, long[] right) {
+				return -1;
+			}
+
+			/**
 			 * Copies all ordered root IDs and complete physical quad degrees minus one in groups of 64 ranks. Each
 			 * group stores the low plane first, with rank zero in the least significant bit. Ignore tail padding.
 			 * Returns one or two planes per group, or zero to decline without advancing. A fragmented root must

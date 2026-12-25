@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
@@ -129,6 +130,61 @@ class CsfRootDomainTest {
 			}
 		}
 		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void alignedJoinConsumesSharedRanksWithoutCopyingRootKeys() {
+		try (var index = build()) {
+			assertThat(index.rootDomain(0, 0)).isNotNull().isSameAs(index.rootDomain(1, 0));
+			for (int left : new int[] { 0, 1 }) {
+				try (var a = directCursor(index, left, 0); var b = directCursor(index, 1 - left, 0)) {
+					var first = a.observePageCopies();
+					var second = b.observePageCopies();
+					assertThat(StructuralCountCursor.degreePlaneProduct(a, b)).isEqualTo(index.quadCount(1, 0));
+					assertThat(a.refill()).isFalse();
+					assertThat(b.refill()).isFalse();
+					assertThat(first.copiedRows).isZero();
+					assertThat(second.copiedRows).isZero();
+					assertThat(a.alignedBatches).isPositive();
+				}
+			}
+		}
+	}
+
+	@Test
+	void alignedReductionRejectsMismatchedOffsetsDomainsAndClips() {
+		try (var index = build()) {
+			var a = index.keyDomain(0, 0).pageCursor();
+			var b = index.keyDomain(1, 0).pageCursor();
+			var c = index.keyDomain(2, 0).pageCursor();
+			assertThat(a.advance()).isTrue();
+			assertThat(b.advance()).isTrue();
+			assertThat(c.advance()).isTrue();
+			long[] left = new long[1024];
+			long[] right = new long[1024];
+			// The missing key is later in the partition. Even matching bounds do not certify the domain.
+			assertThat(c.firstRoot()).isEqualTo(a.firstRoot());
+			assertThat(c.lastRoot()).isEqualTo(a.lastRoot());
+			assertThat(a.alignedDegreeProduct(c, left, right)).isNegative();
+			assertThat(b.advance()).isTrue();
+			assertThat(a.alignedDegreeProduct(b, left, right)).isNegative();
+			assertThat(a.advance()).isTrue();
+			assertThat(a.alignedDegreeProduct(b, left, right)).isEqualTo(b.quads());
+			try (var full = directCursor(index, 0, 0); var clipped = directCursor(index, 1, key(4))) {
+				assertThat(StructuralCountCursor.degreePlaneProduct(full, clipped)).isZero();
+				assertThat(full.refill()).isTrue();
+				assertThat(clipped.refill()).isTrue();
+				assertThat(full.keys[0]).isEqualTo(key(1));
+				assertThat(clipped.keys[0]).isEqualTo(key(4));
+			}
+		}
+	}
+
+	private static StructuralCountCursor directCursor(ImmutablePagedQuadCsfIndex index, int predicate, long lower) {
+		var view = mock(NativeAdjacency.class);
+		when(view.openPageCursor()).thenReturn(AdjacencyEngagementTestAccess.directPage(
+				index.keyDomain(predicate, 0).pageCursor()));
+		return StructuralCountCursor.open(view, lower, -1L, false, null);
 	}
 
 	@Test
@@ -736,6 +792,13 @@ class CsfRootDomainTest {
 		}), (nativeBytes, javaBytes) -> () -> {
 		}); var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor(true)) {
 			assertThat(index.rootDomain(0, 0)).isNotNull();
+			var first = index.keyDomain(0, 0).pageCursor();
+			var second = index.keyDomain(0, 0).pageCursor();
+			for (int i = 0; i < 2; i++) {
+				assertThat(first.advance()).isTrue();
+				assertThat(second.advance()).isTrue();
+				assertThat(first.alignedDegreeProduct(second, new long[256], new long[256])).isNegative();
+			}
 			var polls = new AtomicInteger();
 			long ref = index.findLocalReference(0, 0, key(256), lookup);
 			assertThat(ref).isPositive();

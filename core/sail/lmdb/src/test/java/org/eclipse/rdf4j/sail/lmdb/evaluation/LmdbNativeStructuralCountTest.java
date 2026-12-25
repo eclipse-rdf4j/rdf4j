@@ -835,6 +835,79 @@ class LmdbNativeStructuralCountTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void sharedRanksRespectPinnedWeightsRollbackAndRebuild() {
+		try (var reader = repository.getConnection(); var writer = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var a = vf.createIRI("urn:ex:rankA");
+			var b = vf.createIRI("urn:ex:rankB");
+			var x = vf.createIRI("urn:ex:one");
+			var y = vf.createIRI("urn:ex:two");
+			var graph = vf.createIRI("urn:ex:g2");
+			var edited = vf.createIRI("urn:ex:shared0");
+			writer.begin();
+			int expected = 0;
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:ex:shared" + i);
+				writer.add(subject, a, x);
+				writer.add(subject, b, y);
+				if (i % 2 == 0) {
+					writer.add(subject, a, y);
+				}
+				if (i % 3 == 0) {
+					writer.add(subject, b, y, graph);
+				}
+				expected += (i % 2 == 0 ? 2 : 1) * (i % 3 == 0 ? 2 : 1);
+			}
+			writer.commit();
+			var store = (LmdbStore) repository.getSail();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s :rankA ?x ; :rankB ?y";
+			assertThat(count(body, "nestedLoop")).isEqualTo(expected);
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkSharedRanks(reader, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.rollback();
+			checkSharedRanks(writer, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.commit();
+			checkSharedRanks(reader, body, expected, false);
+			checkSharedRanks(writer, body, expected - 2, false);
+			reader.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			checkSharedRanks(writer, body, expected - 2, true);
+		}
+	}
+
+	private static void checkSharedRanks(SailRepositoryConnection connection, String body, int expected,
+			boolean shared) {
+		for (boolean compiled : new boolean[] { false, true }) {
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + LmdbNativeStructuralCount.SERIAL)
+					.contains("structuralCount" + (compiled ? "Generated" : "Interpreted") + "EntriesActual=1");
+			if (shared) {
+				assertThat(plan).contains("structuralCountCopiedRowsActual=0")
+						.containsPattern("structuralCountAlignedBatchesActual=[1-9]");
+			}
+		}
+	}
+
 	// Processor-dependent build cuts can split the 257 roots into fragments too small for degree planes.
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
