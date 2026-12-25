@@ -373,7 +373,8 @@ final class NativeScalarCosts {
 		}
 		if (plan instanceof MaterializedMinusPlan minus) {
 			if (!MaterializedMinusPlan.eligibleAt(row, mask)) {
-				return LmdbNativeCostVector.zero();
+				return minus.fallback instanceof GenericEvalPlan ? LmdbNativeCostVector.zero()
+						: additionalForPlan(minus.fallback, row, mask, execution);
 			}
 			// Row cursors own both children. The first left row drains the right side into the membership table.
 			return additionalForPlan(minus.left, row, mask, Execution.ALL)

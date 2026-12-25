@@ -17,6 +17,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
@@ -35,13 +37,21 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
  * per set of names a left row was seen to bind: the right operand is read once for the group, and every right row adds
  * the values it has for those names. The probes of a left row are as many as the different sets of names the right rows
  * shared with it, which is one unless the right operand leaves names unbound.
+ * <p>
+ * The planner writes the same operator as a {@code Difference} or as the anti-join of a {@code FILTER NOT EXISTS} that
+ * stands for a MINUS. The fallback runs the entries the membership cannot serve: the ordinary MINUS of a
+ * {@code Difference}, the ordinary filter of an anti-join.
  */
 final class MaterializedMinusPlan implements SlotPlan {
 	final SlotPlan left;
 	final SlotPlan right;
-	final GenericEvalPlan compatibility;
+	final SlotPlan fallback;
 	final int[] keys;
+	/** The algebra operator that owns the execution records. */
+	private final TupleExpr operator;
 	private final boolean assuredKeys;
+	/** Counts the kept and the removed left rows for the planner; null for an operator that is no filter. */
+	private final NativeBooleanFilter outcomes;
 	private final RuntimeFeedbackTarget rightRowCount;
 	/** The target is not thread-safe and is published once, but workers may each build the set. */
 	private final AtomicBoolean rightRowsReported = new AtomicBoolean();
@@ -52,12 +62,44 @@ final class MaterializedMinusPlan implements SlotPlan {
 	 */
 	MaterializedMinusPlan(SlotPlan left, SlotPlan right, GenericEvalPlan compatibility, long sharedMask,
 			boolean assuredKeys, RuntimeFeedbackTarget rightRowCount) {
+		this(left, right, compatibility, compatibility.materializedDifference, null, sharedMask, assuredKeys,
+				rightRowCount);
+	}
+
+	private MaterializedMinusPlan(SlotPlan left, SlotPlan right, SlotPlan fallback, TupleExpr operator,
+			NativeBooleanFilter outcomes, long sharedMask, boolean assuredKeys, RuntimeFeedbackTarget rightRowCount) {
 		this.left = left;
 		this.right = right;
-		this.compatibility = compatibility;
+		this.fallback = fallback;
+		this.operator = operator;
+		this.outcomes = outcomes;
 		this.rightRowCount = rightRowCount;
 		keys = LmdbNativeAggregateCompiler.slotsOf(sharedMask);
 		this.assuredKeys = assuredKeys;
+	}
+
+	/**
+	 * The hash of an anti-join that stands for a MINUS. Both operands bind every slot of the nonempty mask on every
+	 * row; {@code ordinary} is the plan of the filter itself, and {@code outcomes} its condition. The rows of the body
+	 * are not reported: the planner estimates them per left row.
+	 */
+	static MaterializedMinusPlan antiJoin(SlotPlan left, SlotPlan right, SlotPlan ordinary, Filter filter,
+			NativeBooleanFilter outcomes, long sharedMask) {
+		return new MaterializedMinusPlan(left, right, ordinary, filter, outcomes, sharedMask, true,
+				RuntimeFeedbackTarget.NO_OP);
+	}
+
+	/** The same plan with the filters of one execution attempt. A MINUS that is no filter keeps its operands. */
+	SlotPlan withFilterAttempt(NativeFilterLease lease) {
+		if (outcomes == null) {
+			return this;
+		}
+		long sharedMask = 0L;
+		for (int key : keys) {
+			sharedMask |= 1L << key;
+		}
+		return new MaterializedMinusPlan(lease.borrow(left), lease.borrow(right), lease.borrow(fallback), operator,
+				lease.borrow(outcomes), sharedMask, assuredKeys, rightRowCount);
 	}
 
 	/** The name of the primitive path in plans and in execution records. */
@@ -82,7 +124,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return compatibility.estimateRows(row, boundMask);
+		return fallback.estimateRows(row, boundMask);
 	}
 
 	static boolean eligibleAt(RowState row, long boundMask) {
@@ -97,10 +139,10 @@ final class MaterializedMinusPlan implements SlotPlan {
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
-		// The compatibility owner projects arbitrary caller and lexical bindings into its operands. The primitive
-		// path starts both children at the same empty entry and uses one canonical RDF-term key authority.
+		// The fallback projects arbitrary caller and lexical bindings into its operands. The primitive path starts
+		// both children at the same empty entry and uses one canonical RDF-term key authority.
 		if (!eligibleAt(row, row.boundMask())) {
-			return compatibility.open(row);
+			return fallback.open(row);
 		}
 		AggContext terms = new AggContext(row.source, false);
 		NativeBoundedDistinct membership;
@@ -111,9 +153,8 @@ final class MaterializedMinusPlan implements SlotPlan {
 		} catch (KernelRuntime.AllocationDeniedException refusal) {
 			terms.close();
 			// Neither operand has been opened. The ordinary bounded MINUS can still honor the same selection.
-			LmdbNativeExplain.recordStrategyDecline(compatibility.materializedDifference, algorithm(),
-					"workspace");
-			return compatibility.open(row);
+			LmdbNativeExplain.recordStrategyDecline(operator, algorithm(), "workspace");
+			return fallback.open(row);
 		} catch (RuntimeException | Error failure) {
 			terms.close();
 			throw failure;
@@ -121,13 +162,13 @@ final class MaterializedMinusPlan implements SlotPlan {
 		RowState rightRow = null;
 		try {
 			rightRow = row.fork();
-			LmdbNativeExplain.recordExecutionPath(compatibility.materializedDifference,
-					"materialized-minus/" + algorithm());
-			return new Cursor(row, rightRow, terms, membership, left.open(row));
+			LmdbNativeExplain.recordExecutionPath(operator, "materialized-minus/" + algorithm());
+			RowCursor leftRows = left.open(row);
+			return new Cursor(row, rightRow, terms, membership, leftRows,
+					outcomes == null ? null : NativeFilterLease.openInput(outcomes, row, leftRows));
 		} catch (IOException | RuntimeException | Error failure) {
 			try (membership) {
-				LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership, 0L,
-						0L);
+				LmdbNativeExplain.recordMaterializedMinusBuild(operator, membership, 0L, 0L);
 				if (rightRow != null) {
 					rightRow.closeDecodedInputs();
 				}
@@ -144,6 +185,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 		private final AggContext terms;
 		private final NativeBoundedDistinct membership;
 		private final RowCursor leftRows;
+		private final NativeBooleanFilter outcomes;
 		private long hashInputRows;
 		private long completedBuilds;
 		/** Per set of bound left keys: the sets of names the right rows share with it. Bits are key positions. */
@@ -153,21 +195,32 @@ final class MaterializedMinusPlan implements SlotPlan {
 		private boolean closed;
 
 		Cursor(RowState row, RowState rightRow, AggContext terms, NativeBoundedDistinct membership,
-				RowCursor leftRows) {
+				RowCursor leftRows, NativeBooleanFilter outcomes) {
 			this.row = row;
 			this.rightRow = rightRow;
 			this.terms = terms;
 			this.membership = membership;
 			this.leftRows = leftRows;
+			this.outcomes = outcomes;
 		}
 
 		@Override
 		public boolean next() throws IOException {
 			try {
 				while (!closed && leftRows.next()) {
-					if (!(assuredKeys ? hasEqualKeys() : hasCompatibleKeys())) {
+					boolean kept = !(assuredKeys ? hasEqualKeys() : hasCompatibleKeys());
+					if (outcomes != null) {
+						if (multiplicity() != 1L) {
+							outcomes.incompleteInput();
+						}
+						outcomes.recordDecision(kept);
+					}
+					if (kept) {
 						return true;
 					}
+				}
+				if (outcomes != null && !closed && !row.cancellation.isCancellationRequested()) {
+					outcomes.inputExhausted();
 				}
 				close();
 				return false;
@@ -290,11 +343,17 @@ final class MaterializedMinusPlan implements SlotPlan {
 			if (!closed) {
 				closed = true;
 				try (leftRows; membership) {
-					LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership,
-							completedBuilds, hashInputRows);
+					LmdbNativeExplain.recordMaterializedMinusBuild(operator, membership, completedBuilds,
+							hashInputRows);
 					rightRow.closeDecodedInputs();
 				} finally {
-					terms.close();
+					try {
+						terms.close();
+					} finally {
+						if (outcomes != null) {
+							outcomes.close();
+						}
+					}
 				}
 			}
 		}

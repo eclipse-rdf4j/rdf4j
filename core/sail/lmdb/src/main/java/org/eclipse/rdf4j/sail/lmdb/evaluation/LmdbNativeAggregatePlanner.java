@@ -2485,6 +2485,93 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						MinusQueryEvaluationStep.comparisonBindingNames(difference.getLeftArg(), right));
 	}
 
+	/**
+	 * The hash the planner selected for the anti-join it wrote in place of a MINUS, or null when the ordinary filter
+	 * runs. The planner writes such a MINUS as a {@link Difference} or as a filter and prices the one hash in both, so
+	 * the filter must not run as one probe per row, which is another algorithm with another price.
+	 */
+	private SlotPlan compileSelectedAntiJoinHash(Filter filter, SlotPlan left, NativeBooleanFilter outcomes,
+			SlotPlan ordinary) {
+		// The filter of a joined operand stays a filter: it is opened with the rows of its sibling, which no
+		// independent hash can serve, and the join planner places it.
+		if (compilingLexicalExistsWitness || replayableGroupInputRequested || left == EmptyPlan.INSTANCE
+				|| !"minus-assured-shared".equals(filter.getStringMetricPlanned("optimizer.semiAntiKind"))
+				|| !"materialized-hash".equals(filter.getStringMetricPlanned("optimizer.semiAntiAlgorithm"))
+				|| !(filter.getCondition() instanceof Not not) || !(not.getArg() instanceof Exists exists)
+				|| !opensWithTheRoot(filter)) {
+			return null;
+		}
+		TupleExpr body = exists.getSubQuery();
+		if (!QueryEvaluationUtility.isRepeatable(body)
+				|| QueryEvaluationUtility.usesMappingParameterizedEvaluation(body)) {
+			return null;
+		}
+		Set<String> keys = antiJoinKeys(filter, body);
+		if (keys.isEmpty() || keys.size() >= Long.SIZE) {
+			return null;
+		}
+		Set<String> previousRequired = requiredAggregateNames;
+		boolean previousValueGuardsSupported = valueGuardsSupported;
+		SlotPlan right;
+		try {
+			requiredAggregateNames = withRequired(previousRequired, keys);
+			valueGuardsSupported = false;
+			right = compileTuple(body, false);
+		} finally {
+			valueGuardsSupported = previousValueGuardsSupported;
+			requiredAggregateNames = previousRequired;
+		}
+		if (right == null) {
+			return null;
+		}
+		long keyMask = 0L;
+		for (String name : keys) {
+			keyMask |= 1L << slot(name);
+		}
+		if ((keyMask & ~(left.producedMask() & right.producedMask())) != 0L || SlotPlan.requiresPhysicalCells(left)
+				|| SlotPlan.requiresPhysicalCells(right)) {
+			return null;
+		}
+		requiresExecutionContext = true;
+		return MaterializedMinusPlan.antiJoin(left, right, ordinary, filter, outcomes, keyMask);
+	}
+
+	/**
+	 * The names a hash of the anti-join compares, or no name when the filter is not provably the MINUS of its two
+	 * operands: both must bind every shared name on every row, and the body must mention no other name of the left
+	 * rows. Such a name is a variable of its own in a MINUS and the value of the row in a NOT EXISTS.
+	 */
+	private Set<String> antiJoinKeys(Filter filter, TupleExpr body) {
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(filter,
+				EmptyBindingSet.getInstance(), context.getDataset());
+		var left = analysis.outputFacts(filter.getArg(), analysis.rootContext());
+		var right = analysis.outputFacts(body, analysis.rootContext());
+		if (!left.possibleOutputsKnown() || !right.possibleOutputsKnown() || !left.guaranteedOutputsKnown()
+				|| !right.guaranteedOutputsKnown()) {
+			return Set.of();
+		}
+		Set<String> keys = new HashSet<>(MinusQueryEvaluationStep.comparisonBindingNames(filter.getArg(), body));
+		keys.retainAll(left.possibleOutputs());
+		keys.retainAll(right.possibleOutputs());
+		Set<String> mentioned = new HashSet<>(VarNameCollector.process(body));
+		mentioned.addAll(body.getBindingNames());
+		mentioned.retainAll(left.possibleOutputs());
+		return left.guaranteedOutputs().containsAll(keys) && right.guaranteedOutputs().containsAll(keys)
+				&& keys.containsAll(mentioned) ? keys : Set.of();
+	}
+
+	/** Whether only operators with a single operand stand between the expression and the root of the query. */
+	private static boolean opensWithTheRoot(TupleExpr expression) {
+		QueryModelNode child = expression;
+		for (QueryModelNode parent = child.getParentNode(); parent != null; parent = child.getParentNode()) {
+			if (!(parent instanceof UnaryTupleOperator operator) || operator.getArg() != child) {
+				return false;
+			}
+			child = parent;
+		}
+		return true;
+	}
+
 	private SlotPlan compileTupleUncached(TupleExpr expr, boolean duplicateInsensitive) {
 		Set<String> demotedVisible = demotedIslands.get(expr);
 		if (demotedVisible != null) {
@@ -2995,8 +3082,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				// both the condition and its scope
 				return island(filter);
 			}
-			return SlotPlan.filter(arg, recordFilterOutcomes(filter, condition),
-					placeableFilterMask(filter), termKindFilter(filter.getCondition()));
+			NativeBooleanFilter recorded = recordFilterOutcomes(filter, condition);
+			SlotPlan ordinary = SlotPlan.filter(arg, recorded, placeableFilterMask(filter),
+					termKindFilter(filter.getCondition()));
+			SlotPlan hashed = compileSelectedAntiJoinHash(filter, arg, recorded, ordinary);
+			return hashed == null ? ordinary : hashed;
 		}
 		if (expr instanceof Extension) {
 			Extension extension = (Extension) expr;

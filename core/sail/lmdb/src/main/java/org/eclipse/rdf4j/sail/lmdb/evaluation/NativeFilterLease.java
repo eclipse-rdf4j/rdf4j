@@ -424,6 +424,9 @@ final class NativeFilterLease {
 		if (plan instanceof MinusPlan minus) {
 			return new MinusPlan(borrow(minus.left), borrow(minus.right), minus.sharedMask);
 		}
+		if (plan instanceof MaterializedMinusPlan minus) {
+			return minus.withFilterAttempt(this);
+		}
 		if (plan instanceof ExtensionPlan extension) {
 			return new ExtensionPlan(borrow(extension.arg), extension.copies);
 		}

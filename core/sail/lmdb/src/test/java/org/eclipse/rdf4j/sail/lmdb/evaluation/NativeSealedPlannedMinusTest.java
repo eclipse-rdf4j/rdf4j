@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -28,6 +29,8 @@ import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPageSizeTestSupport;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -36,8 +39,8 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -120,11 +123,20 @@ class NativeSealedPlannedMinusTest {
 	/**
 	 * The shape of the theme query MEDICAL_RECORDS 9: the optional name is not shared, and both sides bind the one
 	 * shared name on every row. Such a MINUS compares whole keys and reads its right side once, in the plan of the
-	 * default search and in that of the complete one.
+	 * default search and in that of the complete one. The size of the pages, which is that of the machine for a new
+	 * store, decides where the default search stops: at a {@code Difference} with small pages, at the anti-join of a
+	 * {@code FILTER NOT EXISTS} with large ones. Both plans select the hash.
 	 */
-	@ParameterizedTest
-	@ValueSource(strings = { "auto", "exact" })
-	void anOptionalNameTheSidesDoNotShareKeepsTheHashOfAnAssuredKey(String plannerMode) {
+	@ParameterizedTest(name = "{0}, pages of {1} bytes")
+	@CsvSource({ "auto, 4096", "auto, 16384", "exact, 4096", "exact, 16384" })
+	void anOptionalNameTheSidesDoNotShareKeepsTheHashOfAnAssuredKey(String plannerMode, int pageSize)
+			throws Exception {
+		fixture.close();
+		File sized = Files.createDirectory(directory.toPath().resolve("pages")).toFile();
+		LmdbPageSizeTestSupport.createEmptyStore(new File(sized, "local"),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true), pageSize);
+		fixture = new SealedDifferentialFixture(sized);
+		assertTrue(LmdbFrontierTestAccess.settle(fixture.store(), 60, TimeUnit.SECONDS), "no statistics");
 		String previousMode = System.setProperty(PLANNER_MODE, plannerMode);
 		try {
 			assertTheAssuredKeyIsHashedOnce();

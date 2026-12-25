@@ -18,8 +18,10 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -32,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
@@ -45,6 +48,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
@@ -93,6 +97,13 @@ class NativeSealedDistinctOptionalTest {
 		VALUES_WITHOUT_DISTINCT("SELECT ?e ?v { " + NULLABLE + "VALUES ?z { 1 2 3 } }", 1, 1),
 		VALUES_READ_BY_A_FILTER("SELECT DISTINCT ?e ?v { " + NULLABLE
 				+ "VALUES ?z { 1 2 3 } FILTER(!BOUND(?v) || ?v < ?z) }", 1, 1),
+		VALUES_READ_BY_AN_ASSIGNMENT("SELECT DISTINCT ?e ?v ?t { " + NULLABLE
+				+ "VALUES ?z { 1 2 3 } BIND(STR(?z) AS ?t) }", 1, 1),
+		VALUES_READ_BY_A_SORT_KEY("SELECT DISTINCT ?e ?v ?z { " + NULLABLE
+				+ "VALUES ?z { 1 2 3 } } ORDER BY DESC(?z) ?e ?v", 1, 1),
+		/** A subject with one of the two values keeps its row for the other one; without the table it has none. */
+		VALUES_READ_BY_A_MINUS("SELECT DISTINCT ?e ?v { " + NULLABLE + "VALUES ?z { 1 2 } MINUS { ?e ex:p ?z } }",
+				1, 1),
 		/** Only the table tells a row of the OPTIONAL, on which ?x is a local name, from the others. */
 		VALUES_THAT_MARK_A_BRANCH("SELECT DISTINCT ?e ?x { ?e a ex:C "
 				+ "OPTIONAL { ?e ex:r ex:Z VALUES ?z { 1 2 } BIND(STRLEN(STR(?e)) AS ?x) } }", 1, 1);
@@ -173,6 +184,75 @@ class NativeSealedDistinctOptionalTest {
 		}
 	}
 
+	/**
+	 * Only a frame without bindings runs the plan without the table: a caller may bind a name that the table has, to a
+	 * value of the table or to another one.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "VALUES, 2, 8", "VALUES, 7, 0", "VALUES_IN_AN_OPTIONAL, 2, 8", "VALUES_IN_AN_OPTIONAL, 7, 6" })
+	void aCallerThatBindsANameOfARemovedTableIsJoinedWithIt(Shape shape, String value, int rows) {
+		assertThat(callerRows(shape, store.getValueFactory().createLiteral(value, XSD.INTEGER))).hasSize(rows);
+	}
+
+	/**
+	 * A row of the removed OPTIONAL has to agree with the value of the caller, so a value that no subject has leaves
+	 * only the subjects without such a row: s4, and in the nested shape also s3 and s6, whose OPTIONAL is empty.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "DISTINCT, 1, 8", "DISTINCT, 99, 1", "NESTED, 1, 8", "NESTED, 99, 3" })
+	void aCallerThatBindsANameOfARemovedOptionalIsJoinedWithIt(Shape shape, int value, int rows) {
+		assertThat(callerRows(shape, store.getValueFactory().createLiteral(value))).hasSize(rows);
+	}
+
+	/** One prepared query, without bindings, with one and without again. Returns the rows for the caller's binding. */
+	private static List<BindingSet> callerRows(Shape shape, Literal value) {
+		MapBindingSet caller = new MapBindingSet();
+		caller.setBinding("unused", value);
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			TupleExpr root = parse(shape.query);
+			QueryEvaluationStep actual = prepare(root, dataset, true);
+			QueryEvaluationStep expected = prepare(parse(shape.query), dataset, false);
+			SealedBoundaryTestSupport.assertRows(rows(expected), rows(actual));
+			String plan = sealedPlan(root);
+			assertThat(plan).startsWith("SealedProjection(NativeRows(").doesNotContain("Values(");
+			assertThat(operators(plan, OPTIONAL_OPERATOR)).as(plan).isEqualTo(shape.optionals);
+
+			List<BindingSet> bound = rows(actual, caller);
+			SealedBoundaryTestSupport.assertRows(rows(expected, caller), bound);
+			SealedBoundaryTestSupport.assertRows(rows(expected), rows(actual));
+			return bound;
+		}
+	}
+
+	/** A table without a row is no multiplier: nothing joins with it. */
+	@Test
+	void aTableWithoutARowKeepsItsEffect() {
+		String empty = "VALUES ?unused { } ";
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			for (String modifier : new String[] { "DISTINCT", "REDUCED" }) {
+				String query = "SELECT " + modifier + " ?e ?v { " + NULLABLE + empty + "}";
+				assertThat(rows(prepare(parse(query), dataset, false))).isEmpty();
+				assertThat(rows(prepare(parse(query), dataset, true))).isEmpty();
+			}
+			String inner = "SELECT DISTINCT ?e ?v { ?e a ex:C OPTIONAL { ?e ex:p ?v " + empty + "} }";
+			List<BindingSet> actual = rows(prepare(parse(inner), dataset, true));
+			SealedBoundaryTestSupport.assertRows(rows(prepare(parse(inner), dataset, false)), actual);
+			assertThat(actual).hasSize(6).noneMatch(row -> row.hasBinding("v"));
+		}
+	}
+
+	/** The rows are sorted before the projection drops ?z: without the table every key would be an error. */
+	@Test
+	void aTableThatOnlyASortKeyReadsKeepsItsEffect() {
+		String body = "SELECT DISTINCT ?e ?v { " + NULLABLE + "VALUES ?z { -1 } } ORDER BY ";
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			List<BindingSet> expected = rows(prepare(parse(body + "(?v * ?z) ?e"), dataset, false));
+			assertThat(expected).hasSize(8).isNotEqualTo(rows(prepare(parse(body + "?e"), dataset, false)));
+			SealedBoundaryTestSupport.assertSequence(expected,
+					rows(prepare(parse(body + "(?v * ?z) ?e"), dataset, true)));
+		}
+	}
+
 	/** The LIMIT of the sub-select counts the rows that the OPTIONAL multiplied: three of them are two distinct. */
 	@Test
 	void aLimitBelowTheDistinctCountsTheRowsOfTheOptional() {
@@ -237,7 +317,11 @@ class NativeSealedDistinctOptionalTest {
 	}
 
 	private static List<BindingSet> rows(QueryEvaluationStep step) {
-		try (CloseableIteration<BindingSet> rows = step.evaluate(EmptyBindingSet.getInstance())) {
+		return rows(step, EmptyBindingSet.getInstance());
+	}
+
+	private static List<BindingSet> rows(QueryEvaluationStep step, BindingSet caller) {
+		try (CloseableIteration<BindingSet> rows = step.evaluate(caller)) {
 			return QueryResults.asList(rows);
 		}
 	}

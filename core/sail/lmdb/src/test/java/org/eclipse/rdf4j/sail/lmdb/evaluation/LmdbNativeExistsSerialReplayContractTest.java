@@ -285,9 +285,11 @@ class LmdbNativeExistsSerialReplayContractTest {
 		System.out.println("RDF4J_EXISTS_REPLAY_OWNER input=" + owner.arg.getClass().getName()
 				+ " physicalSource=" + source.getClass().getName() + " sameCompilerSource="
 				+ (compiler.source == source));
-		assertTrue(owner.arg instanceof FilterPlan,
+		// The planner may select the hash of the MINUS; the filter then serves the entries the hash cannot.
+		SlotPlan input = owner.arg instanceof MaterializedMinusPlan hash ? hash.fallback : owner.arg;
+		assertTrue(input instanceof FilterPlan,
 				"SETUP: this owning control requires the actual lexical anti-witness filter");
-		NativeBooleanFilter predicate = ((FilterPlan) owner.arg).filter;
+		NativeBooleanFilter predicate = ((FilterPlan) input).filter;
 		NativeBooleanFilter leaf = predicate;
 		while (leaf instanceof RecordingNativeBooleanFilter recording)
 			leaf = recording.delegate;

@@ -314,7 +314,8 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof MaterializedMinusPlan minus) {
 			if (!MaterializedMinusPlan.eligibleAt(row, mask)) {
-				return LmdbNativeCostVector.zero();
+				return minus.fallback instanceof GenericEvalPlan ? LmdbNativeCostVector.zero()
+						: beforeFirstOutput(minus.fallback, mask, assuredMask, openOnly);
 			}
 			if (mode != Mode.SEQUENTIAL) {
 				var nativeProfile = new LmdbNativePlanExecutionProfile(row, Mode.SEQUENTIAL, Execution.ALL, true);
@@ -680,7 +681,8 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (plan instanceof MaterializedMinusPlan minus) {
 			if (!MaterializedMinusPlan.eligibleAt(row, mask)) {
-				return island(minus.compatibility, mask);
+				return minus.fallback instanceof GenericEvalPlan ? island(minus.fallback, mask)
+						: price(minus.fallback, mask, assuredMask);
 			}
 			double outputRows = rows(minus, mask);
 			double leftRows = rows(minus.left, mask);
