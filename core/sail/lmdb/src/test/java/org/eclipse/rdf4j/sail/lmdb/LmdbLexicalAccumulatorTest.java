@@ -293,6 +293,60 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitSampleDeclinesOneWindowBeyondCapacity() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (int extra = 0; extra <= 1; extra++) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				char[] label = "9".repeat(19).toCharArray();
+				for (int i = 1; i < 2048; i++) {
+					index.add(i, label, label.length, 1);
+				}
+				String last = "9".repeat(14 + extra) + "08020";
+				index.add(2048, last.toCharArray(), last.length(), 1);
+				index.sealWorker();
+				index.finishPublication();
+				if (extra == 0) {
+					assertArrayEquals(new long[] { 2048 }, index.candidates("08020", false));
+				} else {
+					assertNull(index.candidates("08020", false));
+					assertNull(index.candidates("99999", false));
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void denseCatalogNumbersCompleteTheBoundedDigitSample() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			// Nine windows per label. The old sample ran out after 1,820 complete labels.
+			for (int i = 0; i < 2048; i++) {
+				String text = i == 0 ? "012345678900" : i == 2047 ? "888888808020" : "999999999999";
+				index.add(i + 1, text.toCharArray(), text.length(), 1);
+				if (i == 2046) {
+					assertNull(index.candidates("01234", false));
+					assertTrue(account.totalChargedBytes() <= base + 256 + 2048 * 8 + 16384 * 4);
+				}
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1 }, index.candidates("01234", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("78900", true));
+			assertArrayEquals(new long[] { 2048 }, index.candidates("08020", false));
+			assertEquals(2046, index.candidates("99999", false).length);
+			assertArrayEquals(new long[0], index.candidates("01230", false));
+			assertNull(index.candidates("0802", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void aLongDigitRunDoesNotQualifyAnEntirePredicate() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		try (var index = LmdbTrigramIndex.create(account, 0, 1_528_985)) {

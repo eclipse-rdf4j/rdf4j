@@ -67,20 +67,22 @@ final class LmdbDigitPostings implements AutoCloseable {
 	static final class Sample implements AutoCloseable {
 		static final int ROWS = 8192;
 		private static final int REQUIRED = ROWS / 4;
-		private static final int WINDOWS = REQUIRED * 8;
-		private static final int KEY_BITS = 17;
-		private static final int FIRST_FOUR = 100_000;
+		private static final int WINDOWS = REQUIRED * 16;
+		private static final int MAX_ROW_WINDOWS = 16_384;
+		private static final int FIRST_IN_ROW = 1 << 15;
+		private static final int CONTINUATION = 10_000;
 
 		private final Charge charge;
 		private final long[] ids = new long[REQUIRED];
-		private final int[] windows = new int[WINDOWS];
+		private final short[] windows = new short[WINDOWS];
+		private int rowStart;
 		private int rows;
 		private int fiveDigitRows;
 		private int lastFiveDigitRow;
 		private int size;
 
 		static Sample create(LmdbAdjacencyMemoryAccount account) {
-			var charge = account.tryChargeSearch(256L + REQUIRED * Long.BYTES + WINDOWS * Integer.BYTES);
+			var charge = account.tryChargeSearch(256L + REQUIRED * Long.BYTES + WINDOWS * Short.BYTES);
 			if (charge == null) {
 				return null;
 			}
@@ -96,23 +98,22 @@ final class LmdbDigitPostings implements AutoCloseable {
 			this.charge = charge;
 		}
 
-		// Store one entry per four-digit window. The first in each run has no preceding digit.
-		// All later windows also encode that digit, so either width can be recovered without
-		// storing a second list. A leading zero in a five-digit window must remain distinguishable.
+		// Start each run with four digits, then retain only the new digit of each overlapping window.
+		// Row markers select the ID. A run marker resets the rolling key even after leading zeroes.
 		boolean record(int key, long id, boolean first, boolean startOfRun) {
-			if (size == WINDOWS) {
+			if (size == WINDOWS || (!first && size - rowStart >= MAX_ROW_WINDOWS)) {
 				return false;
 			}
 			if (first) {
+				rowStart = size;
 				ids[rows++] = id;
 			}
-			if (startOfRun) {
-				key += FIRST_FOUR;
-			} else if (lastFiveDigitRow != rows) {
+			if (!startOfRun && lastFiveDigitRow != rows) {
 				lastFiveDigitRow = rows;
 				fiveDigitRows++;
 			}
-			windows[size++] = ((rows - 1) << KEY_BITS) | key;
+			int code = startOfRun ? key : CONTINUATION + key % 10;
+			windows[size++] = (short) ((first ? FIRST_IN_ROW : 0) | code);
 			return true;
 		}
 
@@ -127,15 +128,23 @@ final class LmdbDigitPostings implements AutoCloseable {
 		}
 
 		boolean replay(LmdbDigitPostings target, int limit) {
+			int row = -1;
+			int key = 0;
 			for (int i = 0; i < size; i++) {
-				int entry = windows[i];
-				int key = entry & ((1 << KEY_BITS) - 1);
-				if (target.counts.length == 10_000) {
-					key %= 10_000;
-				} else if (key >= FIRST_FOUR) {
-					continue;
+				int entry = Short.toUnsignedInt(windows[i]);
+				if ((entry & FIRST_IN_ROW) != 0) {
+					row++;
 				}
-				if (!target.append(key, ids[entry >>> KEY_BITS], limit)) {
+				int code = entry & (FIRST_IN_ROW - 1);
+				if (code < CONTINUATION) {
+					key = code;
+					if (target.counts.length != 10_000) {
+						continue;
+					}
+				} else {
+					key = (key * 10 + code - CONTINUATION) % target.counts.length;
+				}
+				if (!target.append(key, ids[row], limit)) {
 					return false;
 				}
 			}
