@@ -3029,6 +3029,54 @@ class LmdbLexicalAccumulatorTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void nativePackedPairResumesAfterEveryBatchCut() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] left = "東京".toCharArray();
+			char[] right = "京都".toCharArray();
+			char[] both = "東京都".toCharArray();
+			for (int i = 0; i < 4097; i++) {
+				long id = ((3L * i) << 8) | 9;
+				reader.add(id, left, 2);
+				reader.add(id + 256, right, 2);
+				reader.add(id + 512, both, 3);
+				reader.add(id + 512, both, 3);
+			}
+			// Keep group zero inside the packed block and amortize its feature directory.
+			for (int group = 1; group < 1024; group++) {
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 4097; i++) {
+					reader.add(((long) group << 22) | ((long) i << 8) | 9, other, 2);
+				}
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			reader.recordLayout(layout);
+			assertTrue(layout.nativeBytes > 0);
+			assertEquals(0, layout.packedSegments);
+			assertNotNull(reader.packedProfile("東京都"));
+			for (int size : new int[] { 1, 17, 4096 }) {
+				var cursor = reader.candidates("東京都", null);
+				long[] ids = new long[size];
+				int seen = 0;
+				int count;
+				while ((count = cursor.applyAsInt(ids)) > 0) {
+					for (int i = 0; i < count; i++, seen++) {
+						assertEquals(((3L * seen + 2) << 8) | 9, ids[i]);
+					}
+				}
+				assertEquals(0, count);
+				assertEquals(4097, seen);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
 	void selectiveFeatureSkipsUnrelatedPostingGroups() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
