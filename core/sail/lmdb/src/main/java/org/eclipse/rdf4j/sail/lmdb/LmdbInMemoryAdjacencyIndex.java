@@ -753,9 +753,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		int slot = iriPrefixSlot(ordinal, plane);
 		long pages = domain.pageCount();
 		final int limit = 8;
-		// A continuation contributes zero heads, so this density proves no page is a continuation.
-		// Price whole membership blocks under the same lock budget as individual page samples.
-		if (pages >= LEXICAL_GROUP_PAGES && keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS) {
+		// A continuation contributes zero heads. Full density rules it out, as does one quad per key.
+		// Range cuts can leave several short pages. Count every covered block when it fits the lock budget,
+		// but keep the density requirement for extrapolating from sampled blocks.
+		if (pages >= LEXICAL_GROUP_PAGES && (keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS
+				|| pages <= (long) limit * LEXICAL_GROUP_PAGES && domain.quadsBeforeKey(keys) == keys)) {
 			return denseTrigramWork(current, slot, key, pages, keys, limit);
 		}
 		var sample = new LmdbLexicalMembership.Sample();

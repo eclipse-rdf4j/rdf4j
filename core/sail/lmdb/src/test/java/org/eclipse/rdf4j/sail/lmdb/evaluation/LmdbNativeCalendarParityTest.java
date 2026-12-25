@@ -51,6 +51,8 @@ class LmdbNativeCalendarParityTest {
 	private static final IRI SECOND = VF.createIRI("urn:calendar:second");
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 
+	// Keep both bounds on a mixed page so these checks exercise the residual primitive comparison.
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
@@ -186,6 +188,47 @@ class LmdbNativeCalendarParityTest {
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void calendarPageProofsAvoidResidualComparisons(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var graph = VF.createIRI("urn:g");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			// Keep the higher packed fields fixed so each page lies entirely on one side of 2024.
+			for (int year = 1000; year < 3048; year++) {
+				var value = VF.createLiteral(year + "-01-01T00:00:00+05:30", XSD.DATETIME);
+				connection.add(FIRST, PREDICATE, value);
+				connection.add(FIRST, PREDICATE, value, graph);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					SELECT ?s ?o WHERE {
+					  ?s <urn:calendar:value> ?o
+					  FILTER (?o < "2024-01-01T00:00:00+05:30"^^xsd:dateTime)
+					}
+					""");
+			query.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = query.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(2048)
+						.allMatch(row -> row.getValue("o").stringValue().compareTo("2024-01-01") < 0);
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("calendarFusedFiltersActual=1", "lexicalPagesAcceptedActual=1",
+							"lexicalPagesRejectedActual=1", "nativeExecutionPath=nestedLoop")
+					.doesNotContain("calendarFusedValuesActual=");
+		} finally {
+			repo.shutDown();
 		}
 	}
 
