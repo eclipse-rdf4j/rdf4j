@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -182,23 +184,41 @@ class LmdbLexicalReadinessTest {
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(1, directory, false);
+		assertReplacementIsSummarized(1, directory, Replacement.LENGTH);
 	}
 
 	/** The rewritten row spans whole pages, whose raw IDs all stay the same. */
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementOfWholePagesCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(12_000, directory, false);
+		assertReplacementIsSummarized(12_000, directory, Replacement.LENGTH);
 	}
 
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void recycledLanguageWinnerMovesFromMaximumToMinimum(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(1, directory, true);
+		assertReplacementIsSummarized(1, directory, Replacement.LANGUAGE);
 	}
 
-	private static void assertReplacementIsSummarized(int subjects, File directory, boolean language) throws Exception {
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void recycledDigitIdCannotHideANewMatch(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, Replacement.DIGITS);
+	}
+
+	private enum Replacement {
+		LENGTH,
+		LANGUAGE,
+		DIGITS
+	}
+
+	private static void assertReplacementIsSummarized(int subjects, File directory, Replacement kind) throws Exception {
+		boolean language = kind == Replacement.LANGUAGE;
+		boolean digits = kind == Replacement.DIGITS;
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
@@ -206,7 +226,7 @@ class LmdbLexicalReadinessTest {
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
-				.setDirectAdjacencyMaxBytes(256L << 20);
+				.setDirectAdjacencyMaxBytes((digits ? 512L : 256L) << 20);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -214,15 +234,16 @@ class LmdbLexicalReadinessTest {
 			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			var vf = connection.getValueFactory();
 			var property = vf.createIRI("urn:p");
-			var original = language ? vf.createLiteral("original label", "en") : vf.createLiteral("original label");
+			var original = language ? vf.createLiteral("original label", "en")
+					: vf.createLiteral(digits ? "inventory-8884-old" : "original label");
 			var replacement = language ? vf.createLiteral("!replacement", "en")
-					: vf.createLiteral("!replacement, this is a longer label");
+					: vf.createLiteral(digits ? "inventory-7773-new" : "!replacement, this is a longer label");
 			int expected = subjects * replacement.getLabel().length();
 			connection.begin();
-			int labels = language ? 65_536 : 32;
+			int labels = digits ? 262_144 : language ? 65_536 : 32;
 			for (int i = 1; i <= labels; i++) {
 				var label = language ? vf.createLiteral("initial label " + i, "en")
-						: vf.createLiteral("initial label " + i);
+						: vf.createLiteral(digits ? "inventory-0000-" + Integer.toString(i, 36) : "initial label " + i);
 				connection.add(vf.createIRI("urn:s:" + i), property, label);
 				expected += label.getLabel().length();
 			}
@@ -235,7 +256,9 @@ class LmdbLexicalReadinessTest {
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
 			assertThat(direct.rebuildNowForTest()).isTrue();
-			if (language) {
+			if (digits) {
+				assertDigitReplacement(connection, false);
+			} else if (language) {
 				assertLanguageWinners(connection, vf.createLiteral("initial label 1", "en"), original, true);
 			}
 			long id = values.getId(original);
@@ -272,7 +295,9 @@ class LmdbLexicalReadinessTest {
 					direct.consolidateNowForTest();
 					assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
 				}
-				if (language) {
+				if (digits) {
+					assertDigitReplacement(connection, true);
+				} else if (language) {
 					assertLanguageWinners(connection, replacement, vf.createLiteral("initial label 9999", "en"), false);
 				} else {
 					assertReplacementFacts(connection, expected, subjects);
@@ -280,6 +305,23 @@ class LmdbLexicalReadinessTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static void assertDigitReplacement(SailRepositoryConnection connection, boolean replaced) {
+		for (String token : List.of("8884", "7773")) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s WHERE { ?s <urn:p> ?v "
+					+ "FILTER(CONTAINS(LCASE(STR(?v)), '-" + token + "-')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			if (!replaced && token.equals("8884")) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
+			}
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("s").stringValue()).toList())
+						.isEqualTo(replaced == token.equals("7773") ? List.of("urn:same:0") : List.of());
+			}
 		}
 	}
 
