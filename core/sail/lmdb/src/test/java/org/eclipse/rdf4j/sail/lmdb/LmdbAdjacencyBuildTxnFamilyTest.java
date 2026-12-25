@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.LongAdder;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +33,63 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 	void tearDown() throws Exception {
 		if (tripleStore != null) {
 			tripleStore.close();
+		}
+	}
+
+	@Test
+	void scannerBatchesProgressAndFlushesPartialFailures(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		tripleStore.startTransaction();
+		for (int i = 0; i < 4097; i++) {
+			tripleStore.storeTriple(uri(1), uri(2), uri(3 + i), 0, true);
+		}
+		tripleStore.commit();
+
+		Progress incoming = new Progress();
+		Progress outgoing = new Progress();
+		try (TxnManager.Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbAdjacencyTripleStoreScanner scanner = new LmdbAdjacencyTripleStoreScanner(tripleStore, txn,
+					txn.snapshotRevision(), false, incoming, outgoing);
+			assertPlanes(scanner, true, true, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
+			assertThat(outgoing.sum()).isEqualTo(4097);
+			assertThat(incoming.sum()).isZero();
+			assertPlanes(scanner, false, true, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(incoming.sum()).isEqualTo(4097);
+
+			RuntimeException stop = new RuntimeException("stop inside second batch");
+			AdjacencySourceScanner.GroupConsumer stopping = new AdjacencySourceScanner.GroupConsumer() {
+				int pairs;
+
+				@Override
+				public void begin(long key, long predicate, int plane) {
+				}
+
+				@Override
+				public void pair(long neighbor, long context) {
+					if (++pairs == 2050) {
+						throw stop;
+					}
+				}
+
+				@Override
+				public void end() {
+				}
+			};
+			assertThatThrownBy(() -> scanner.scanOutgoing(true, stopping)).isSameAs(stop);
+			assertThat(outgoing.sum()).isEqualTo(4097 + 2050);
+			assertThat(incoming.updates).containsExactly(2048L, 2048L, 1L);
+			assertThat(outgoing.updates).containsExactly(2048L, 2048L, 1L, 2048L, 2L);
+		}
+	}
+
+	private static final class Progress extends LongAdder {
+		private static final long serialVersionUID = 1L;
+		final List<Long> updates = new ArrayList<>();
+
+		@Override
+		public void add(long value) {
+			updates.add(value);
+			super.add(value);
 		}
 	}
 

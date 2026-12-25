@@ -704,46 +704,56 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		}
 	}
 
-	long scanned = 0;
+	private long scanned;
 
 	private void scanBatched(RecordIterator it, boolean outgoing, boolean explicit, GroupConsumer consumer) {
 		long[] batch = quadBatch();
 		boolean inGroup = false;
 		long groupKey = 0;
 		long groupPredicate = 0;
+		LongAdder progress = outgoing ? scannedOut : scannedIn;
 		int rows;
 		while ((rows = it.fill(batch, BATCH_ROWS)) > 0) {
 			cursorRowsScanned += rows;
 			cursorRowsMatched += rows;
-			for (int row = 0; row < rows; row++) {
-				if (outgoing) {
-					scannedOut.increment();
-				} else {
-					scannedIn.increment();
-				}
-				int offset = row * 4;
-				if (++scanned % 10_000_000 == 0 && logger.isInfoEnabled()) {
-					if (Thread.currentThread().isInterrupted())
-						throw new SailException("Adjacency index building was interrupted");
-					logger.info(
-							outgoing ? "scanOutgoing: repository={}, scanned={}"
-									: "scanIncoming: repository={}, scanned={}",
-							tripleStore.repositoryId(), outgoing ? scannedOut.sum() : scannedIn.sum());
-				}
-				long key = batch[offset + (outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX)];
-				long predicate = batch[offset + TripleIndex.PRED_IDX];
-				if (!inGroup || key != groupKey || predicate != groupPredicate) {
-					if (inGroup) {
-						consumer.end();
+			// A fill spans at most one log checkpoint. Count only rows reached if a consumer stops early.
+			int checkpoint = (int) (10_000_000L - scanned % 10_000_000L);
+			int visited = 0;
+			int reported = 0;
+			try {
+				while (visited < rows) {
+					int offset = visited++ * 4;
+					if (visited == checkpoint && logger.isInfoEnabled()) {
+						progress.add(visited);
+						reported = visited;
+						if (Thread.currentThread().isInterrupted()) {
+							throw new SailException("Adjacency index building was interrupted");
+						}
+						logger.info(
+								outgoing ? "scanOutgoing: repository={}, scanned={}"
+										: "scanIncoming: repository={}, scanned={}",
+								tripleStore.repositoryId(), progress.sum());
 					}
-					consumer.begin(key, predicate, plane(outgoing, explicit));
-					groupKey = key;
-					groupPredicate = predicate;
-					inGroup = true;
+					long key = batch[offset + (outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX)];
+					long predicate = batch[offset + TripleIndex.PRED_IDX];
+					if (!inGroup || key != groupKey || predicate != groupPredicate) {
+						if (inGroup) {
+							consumer.end();
+						}
+						consumer.begin(key, predicate, plane(outgoing, explicit));
+						groupKey = key;
+						groupPredicate = predicate;
+						inGroup = true;
+					}
+					int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+					consumer.pair(batch[offset + neighborField],
+							Math.max(0, batch[offset + TripleIndex.CONTEXT_IDX]));
 				}
-				int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
-				consumer.pair(batch[offset + neighborField],
-						Math.max(0, batch[offset + TripleIndex.CONTEXT_IDX]));
+			} finally {
+				scanned += visited;
+				if (visited > reported) {
+					progress.add(visited - reported);
+				}
 			}
 		}
 		if (inGroup) {
