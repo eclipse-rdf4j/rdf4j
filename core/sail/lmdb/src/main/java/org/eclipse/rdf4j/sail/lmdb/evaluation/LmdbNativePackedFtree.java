@@ -673,6 +673,14 @@ final class LmdbNativePackedFtree {
 		}
 	}
 
+	/** The price of the region that {@link #openLeaf} builds for {@code input}, or null when it has no packed plan. */
+	static LmdbNativeCostQuote leafQuote(MultiJoinPlan input, RowState row) {
+		MultiJoinPlan join = specializeEntry(input.withValueDomainsAsFilters(), row);
+		Plan plan = join == null ? null
+				: Planner.plan(join, row, LmdbNativeAggregateCompiler.slotsOf(join.producedMask()));
+		return plan == null ? null : rowQuote(plan, join, row);
+	}
+
 	static MultiJoinPlan specializeEntry(MultiJoinPlan input, RowState row) {
 		if ((input.producedMask() & row.boundMask()) == 0L)
 			return input;

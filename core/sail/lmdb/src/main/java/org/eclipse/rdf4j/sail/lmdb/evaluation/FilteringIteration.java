@@ -3048,10 +3048,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 							? LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct, originalExpr,
 									arm.id(),
 									LmdbNativeFactorAlgebra::flatUnion)
-							: LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct, originalExpr);
+							: groupedInput(LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct,
+									originalExpr), row);
 			case PACKED_ROOT_RUNS -> program != null && program.union != null && LmdbNativeFactorAlgebra.enabled()
-					? () -> LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct, originalExpr, arm.id(),
-							LmdbNativeFactorAlgebra::open)
+					? () -> groupedInput(LmdbNativePackedFtree.proposeRows(arg, row, retainedSlots, distinct,
+							originalExpr, arm.id(), LmdbNativeFactorAlgebra::open), row)
 					: null;
 			case PACKED_PARALLEL -> factors
 					? () -> LmdbNativePackedFtree.proposeParallelRows(arg, row, retainedSlots, distinct, originalExpr,
@@ -3129,24 +3130,47 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 					: planProposal(filters -> acceptAdaptive(row,
 							LmdbNativeAdaptiveFilterPlacement.tryOpen(withArg(filters.borrow(arg)), row), multiJoin),
 							arm.id(), arg, row);
-			case NESTED -> () -> withOrdinaryRootDistinctTracker(directQuote(planProposal(filters -> {
-				SlotPlan execution = filters.borrow(serialInput);
-				if (program != null && program.union != null) {
-					return acceptNested(row,
-							LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.flatUnion(execution, row), row), null);
-				}
-				LmdbNativeInteriorPlans.Selection input = consumerInput == null ? null : consumerInput.borrow(filters);
-				return acceptNested(row, input == null ? execution.open(row) : input.open(row, execution), multiJoin);
-			}, arm.id(), serialInput, row), direct, row), row);
+			case NESTED -> () -> proposeNested(row, serialInput, direct, multiJoin,
+					program != null && program.union != null);
 			case EXPRESSION_HASH ->
 				NativeExpressionDomainPolicy.hasCarrier(arg) && SlotPlan.encounterOrderReplaySafe(arg)
-						? () -> proposeExpressionHash(row, multiJoin)
+						? () -> groupedInput(proposeExpressionHash(row, multiJoin), row)
 						: null;
 			};
 			if (proposer != null) {
 				offers.offer(arm.id(), proposer);
 			}
 		}
+	}
+
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeNested(RowState row, SlotPlan input,
+			SlotPlan direct, MultiJoinPlan multiJoin, boolean flatUnion) {
+		// The joins below the operators of a limited consumer are chosen here, so that the quote names what will run.
+		LmdbNativeLimitedInput limited = flatUnion ? null
+				: LmdbNativeLimitedInput.of(input, row, distinct || consumerDistinct);
+		LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = directQuote(planProposal(filters -> {
+			SlotPlan execution = filters.borrow(input);
+			if (flatUnion) {
+				return acceptNested(row,
+						LmdbNativeFactorRows.asRows(LmdbNativeFactorAlgebra.flatUnion(execution, row), row), null);
+			}
+			LmdbNativeInteriorPlans.Selection selected = consumerInput == null ? null : consumerInput.borrow(filters);
+			if (selected != null) {
+				selected.validate(row, execution);
+			}
+			RowCursor rows = limited == null ? execution.open(row) : limited.open(execution, row);
+			return acceptNested(row, selected == null ? rows : selected.observed(row, execution, rows), multiJoin);
+		}, LmdbNativeRowArm.NESTED.id(), input, row), direct, row);
+		return withOrdinaryRootDistinctTracker(
+				limited == null ? proposal : proposal.withCostQuote(limited.price(proposal.costQuote())), row);
+	}
+
+	/** Charges a strategy that opens every join of its input as a packed f-tree with what that builds first. */
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> groupedInput(
+			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal, RowState row) {
+		LmdbNativeLimitedInput limited = proposal == null ? null
+				: LmdbNativeLimitedInput.of(arg, row, distinct || consumerDistinct);
+		return limited == null ? proposal : proposal.withCostQuote(limited.grouped(proposal.costQuote()));
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeOrderedDistinct(RowState row,
@@ -4030,17 +4054,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	}
 
 	/**
-	 * The pattern joins a kernel runs to fill its buffer, without the conditions on them: the filters of a join and the
-	 * right side of a MINUS. Null for any other input. An OPTIONAL, a UNION, a separate FILTER or a join of several
-	 * patterns inside another operator is left out, because the row cursors that compete with the kernel open such an
-	 * inner join as a factorized one, and their quotes do not say what that reads before the first row.
+	 * The pattern joins a kernel runs to fill its buffer, without the conditions on them: the filters of a join, the
+	 * right side of a MINUS, and what stands above the joins of {@link LmdbNativeLimitedInput}. Null for any other
+	 * input. A join of several patterns inside a MINUS or another join is left out, because the row cursors that
+	 * compete with the kernel can open such an inner join as a factorized one, and their quotes do not say what that
+	 * reads before the first row.
 	 */
 	private static SlotPlan patternsBelowConditions(SlotPlan plan, RowState row) {
 		if (plan instanceof MultiJoinPlan join) {
 			MultiJoinPlan patterns = new MultiJoinPlan(join.derivedPlan(row).order, new MaskedFilter[0]);
 			return onlyBufferedPatternWork(patterns) ? patterns : null;
 		}
-		return joinedPatterns(plan);
+		SlotPlan joined = joinedPatterns(plan);
+		return joined != null ? joined : LmdbNativeLimitedInput.patterns(plan, row);
 	}
 
 	private static SlotPlan joinedPatterns(SlotPlan plan) {

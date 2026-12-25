@@ -1581,7 +1581,8 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
-			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings,
+					demand.ofDistinctRows());
 			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate), producedNames,
 					collectionFactory.get());
 		}
@@ -1593,7 +1594,7 @@ final class NativeRootPipeline {
 
 		@Override
 		public void explainStrategies(NativeRowDemand demand) {
-			LmdbNativeStrategyPreview.inspect(arg, demand);
+			LmdbNativeStrategyPreview.inspect(arg, demand.ofDistinctRows());
 		}
 
 		@Override

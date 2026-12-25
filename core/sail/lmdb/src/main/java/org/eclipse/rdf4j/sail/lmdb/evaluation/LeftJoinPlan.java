@@ -190,6 +190,11 @@ final class LeftJoinPlan implements SlotPlan {
 		if (lexicalSharedSlots != null) {
 			return new LexicalLeftJoinCursor(left, right, lexicalSharedSlots, lexicalCondition, row);
 		}
+		return openRows(left, row);
+	}
+
+	/** The row cursor of an OPTIONAL without a lexical boundary, over {@code left} opened as it opens itself. */
+	RowCursor openRows(SlotPlan left, RowState row) throws IOException {
 		JoinSweepEstimates estimates = JoinSweepEstimates.forPlans(left, right, row);
 		RowCursor leftCursor = left.open(row);
 		try {

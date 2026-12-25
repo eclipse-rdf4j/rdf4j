@@ -555,7 +555,7 @@ final class RowState implements LmdbNativeSlotReader {
 		if (remaining <= 1L && demand.allowGroupPrefixTrial()) {
 			return NativeRowDemand.FIRST;
 		}
-		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial());
+		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial(), demand.distinctRows());
 	}
 
 	void consumedDemandRow() {
