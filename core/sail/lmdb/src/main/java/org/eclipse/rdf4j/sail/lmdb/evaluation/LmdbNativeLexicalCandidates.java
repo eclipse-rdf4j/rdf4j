@@ -117,19 +117,30 @@ final class LmdbNativeLexicalCandidates {
 
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first)
 				throws IOException {
+			return open(pattern, filter, row, first, null, 0);
+		}
+
+		static PostingFilter openNested(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				Anchors choices, double probes) throws IOException {
+			return open(pattern, filter, row, null, choices, probes);
+		}
+
+		private static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				NativeBatch first, Anchors nested, double probes) throws IOException {
 			if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
 					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}
-			var choices = anchors(filter, pattern.o.slot);
+			var choices = nested == null ? anchors(filter, pattern.o.slot) : nested;
 			var metadata = row.source.accessMetadata();
 			if (choices == null || metadata == null || metadata.scope() == null) {
 				return null;
 			}
 			long predicate = pattern.p.constant;
 			var posting = choices.choose(metadata, predicate, PostingFilter::bounded);
-			if (posting == null) {
+			if (posting == null || nested != null
+					&& !worthOpeningNested(pattern, row, filter, posting.profile.maximumIds(), probes)) {
 				return null;
 			}
 			var search = posting.recipe;
@@ -161,6 +172,20 @@ final class LmdbNativeLexicalCandidates {
 					memory.close();
 				}
 			}
+		}
+
+		private static boolean worthOpeningNested(PatternPlan pattern, RowState row, NativeBooleanFilter filter,
+				long ids, double probes) {
+			long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(0);
+			if (keys <= ids) {
+				return false;
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double test = prior.coefficient(Feature.MEMBERSHIP_TEST);
+			double setup = prior.coefficient(Feature.OPEN) + ids * (prior.coefficient(Feature.SCANNED_ROW) + test);
+			double evaluation = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return setup + probes * test < probes * evaluation * (1D - (double) ids / keys);
 		}
 
 		// Price one complete driver against just the first joined batch. Sampling distinct IDs

@@ -332,6 +332,7 @@ final class FilterCursor implements FactorizedRowCursor {
 	final NativeBooleanFilter filter;
 	final RowState row;
 	final NativeScalarFilterAttempt scalarFilterAttempt;
+	JoinedPosting joinedPosting;
 	boolean closed;
 	long scalarFilterCalls;
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
@@ -351,6 +352,10 @@ final class FilterCursor implements FactorizedRowCursor {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
+			}
+			if (joinedPosting != null && joinedPosting.rejects(row, filter, arg)) {
+				filter.recordPageOutcome(false, 1);
+				continue;
 			}
 			RowCursor previous = row == null ? null : row.expressionProducer;
 			if (row != null) {
@@ -381,6 +386,10 @@ final class FilterCursor implements FactorizedRowCursor {
 		Throwable failure = null;
 		failure = KernelRuntime.closeResource(arg, failure);
 		failure = KernelRuntime.closeResource(filter::close, failure);
+		if (joinedPosting != null) {
+			failure = KernelRuntime.closeResource(joinedPosting.posting, failure);
+			joinedPosting = null;
+		}
 		if (scalarFilterAttempt != null && scalarFilterCalls != 0L) {
 			long calls = scalarFilterCalls;
 			failure = KernelRuntime.closeResource(() -> scalarFilterAttempt.record(calls), failure);
@@ -400,6 +409,86 @@ final class FilterCursor implements FactorizedRowCursor {
 	public NativeExpressionDomainPolicy.Input expressionInput() {
 		// Removing rows preserves dependency-prefix order; this does not assert exact post-filter N/D.
 		return arg.expressionInput();
+	}
+
+	/** A necessary test for an already bound object, never a replacement for the original FILTER. */
+	static final class JoinedPosting {
+		private static final int SAMPLE = 64;
+		private final PatternPlan labels;
+		private final long driverRows;
+		private final LmdbNativeLexicalCandidates.Anchors choices;
+		private int remaining = SAMPLE;
+		private long occupied;
+		private long previous;
+		private boolean rejected;
+		private LmdbNativeLexicalCandidates.PostingFilter posting;
+
+		private JoinedPosting(PatternPlan labels, long driverRows, LmdbNativeLexicalCandidates.Anchors choices) {
+			this.labels = labels;
+			this.driverRows = driverRows;
+			this.choices = choices;
+		}
+
+		static JoinedPosting prepare(MultiJoinPlan join, MultiJoinPlan.OrderedPlan plan, RowState row) {
+			if (join.children.length != 2 || join.filters.length != 1 || plan.filterDepth[0] != 1
+					|| row.encounterOrderRequired || row.directLmdbSweep || row.hashedExpressionDomains
+					|| row.remainingDemand().bounded() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return null;
+			}
+			var start = LmdbNativeLexicalCandidates.Start.match(join);
+			if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
+					|| start.check() != plan.order[0] || start.labels() != plan.order[1]
+					|| (start.mask() & start.check().producedMask()) != 0
+					|| start.filter().batchReadMask() != start.mask() || !start.filter().capabilities().replaySafe()
+					|| start.check().population.objectDegree() <= SAMPLE) {
+				return null;
+			}
+			var choices = LmdbNativeLexicalCandidates.anchors(start.filter(), start.labels().o.slot);
+			return choices == null ? null
+					: new JoinedPosting(start.labels(), start.check().population.objectDegree(), choices);
+		}
+
+		boolean rejects(RowState row, NativeBooleanFilter filter, RowCursor input) throws IOException {
+			long id = row.slots[labels.o.slot];
+			if (remaining > 0) {
+				// Count occupied buckets as a conservative distinct-ID sample, not a membership proof.
+				if (id > 0) {
+					occupied |= 1L << ((id * 0x9e3779b97f4a7c15L) >>> 58);
+				}
+				if (--remaining == 0 && input instanceof JoinCursor join
+						&& join.leftCursor instanceof PatternRowCursor left) {
+					posting = open(row, filter, left.rawPulls);
+					if (posting != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalNestedPostingFiltersActual", 1);
+					}
+				}
+				return false;
+			}
+			if (posting == null || id <= 0) {
+				return false;
+			}
+			if (id != previous) {
+				previous = id;
+				rejected = posting.rejects(id);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingProbesActual", 1);
+			}
+			if (rejected) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
+			}
+			return rejected;
+		}
+
+		private LmdbNativeLexicalCandidates.PostingFilter open(RowState row, NativeBooleanFilter filter,
+				long consumed) throws IOException {
+			if (consumed <= 0 || consumed >= driverRows || occupied == 0) {
+				return null;
+			}
+			// Estimate distinct probes per raw driver row, including misses. Cap at one per row
+			// so a single unusually productive first subject cannot inflate the remaining work.
+			double probesPerRow = Long.bitCount(occupied) / (double) Math.max(SAMPLE, consumed);
+			double probes = (driverRows - consumed) * probesPerRow;
+			return LmdbNativeLexicalCandidates.PostingFilter.openNested(labels, filter, row, choices, probes);
+		}
 	}
 }
 

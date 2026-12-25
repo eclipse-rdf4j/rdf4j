@@ -1028,7 +1028,8 @@ final class PatternRowCursor implements RowCursor {
 	final PatternCursor cursor;
 	private NativeLmdbQuerySource.CursorCancellation cancellation;
 	int activeMark = -1;
-	int cancellationPollTick;
+	// Count raw pulls before binding. A successful current row includes its own pull.
+	long rawPulls;
 
 	PatternRowCursor(PatternPlan pattern, RowState row, PatternCursor cursor) {
 		this.pattern = pattern;
@@ -1040,11 +1041,11 @@ final class PatternRowCursor implements RowCursor {
 	@Override
 	public boolean next() throws IOException {
 		release();
-		if (cancellationPollTick == 0) {
+		if (rawPulls == 0) {
 			checkpointCancellation();
 		}
 		while (true) {
-			if ((++cancellationPollTick & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+			if ((++rawPulls & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 				row.cancellation.check();
 				cancellation.checkpointProbeDeadline();
 			}

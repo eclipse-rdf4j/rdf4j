@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -37,18 +38,27 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @DefaultLocale("en")
-@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
-@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
-@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
-@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
-@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 class LmdbNativeHashPostingTest {
 	private static final String SELECT = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . "
 			+ "?item <urn:label> ?label FILTER(CONTAINS(LCASE(STR(?label)), 'helmet')) }";
 
 	@Test
+	void recordsAutomaticJoinedLabels(@TempDir File directory, TestReporter reporter) {
+		checkJoinedLabels(directory, reporter);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void screensJoinedLabelsOnceAcrossBatches(@TempDir File directory) {
+		checkJoinedLabels(directory, null);
+	}
+
+	private static void checkJoinedLabels(File directory, TestReporter automatic) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -100,6 +110,23 @@ class LmdbNativeHashPostingTest {
 			var expected = reference(generic, SELECT);
 			assertThat(expected).hasSize(514);
 			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i128")).hasSize(4);
+			if (automatic != null) {
+				var query = actual.prepareTupleQuery(SELECT);
+				long builds = LmdbNativeHashJoin.BUILDS.get();
+				long batches = LmdbNativeHashJoin.PROBE_BATCHES.get();
+				long merges = LmdbNativeMergeJoin.JOINS.get();
+				try (var rows = query.evaluate()) {
+					assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+				}
+				long hash = LmdbNativeHashJoin.BUILDS.get() - builds;
+				long output = LmdbNativeHashJoin.PROBE_BATCHES.get() - batches;
+				long merge = LmdbNativeMergeJoin.JOINS.get() - merges;
+				var telemetry = query.explain(Explanation.Level.Telemetry);
+				automatic.publishEntry("automatic", "hashBuilds=" + hash + " hashBatches=" + output
+						+ " mergeJoins=" + merge + " " + telemetry.toJson());
+				assertThat(telemetry.toString()).contains("nativeExecutionPath=");
+				return;
+			}
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			String work = verifyHash(actual, SELECT, expected);

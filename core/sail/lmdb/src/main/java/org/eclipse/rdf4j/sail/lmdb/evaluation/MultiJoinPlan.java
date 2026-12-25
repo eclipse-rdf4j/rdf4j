@@ -127,7 +127,15 @@ final class MultiJoinPlan implements SlotPlan {
 			}
 			return cursor;
 		}
-		return openChain(derivedPlan(row), children.length, row);
+		OrderedPlan plan = derivedPlan(row);
+		// Only the complete serial chain owns this screen. Suffix probes and worker
+		// partitions would otherwise reopen a whole posting for each prefix.
+		var screen = FilterCursor.JoinedPosting.prepare(this, plan, row);
+		RowCursor result = openChain(plan, children.length, row);
+		if (screen != null && result instanceof FilterCursor terminal) {
+			terminal.joinedPosting = screen;
+		}
+		return result;
 	}
 
 	@Override
