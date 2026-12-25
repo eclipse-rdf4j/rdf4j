@@ -14,12 +14,23 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -28,6 +39,10 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -42,6 +57,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The first NONE import into an empty store writes its statements in one merge, without a mutation journal row for each
@@ -262,6 +278,331 @@ class LmdbFrontierInitialImportCoverageTest {
 		assertStatisticsDescribeTheStore(data, 10);
 	}
 
+	/**
+	 * The statistics directory may refuse the removal. The commits after the loss are chosen to leave nothing that
+	 * tells the two histories apart later: the same sequence, a later epoch and the same number of statements.
+	 */
+	@ParameterizedTest
+	@EnumSource(value = FrontierEstimatorMode.class, names = { "OFF", "AUTHORITATIVE" })
+	@Timeout(180)
+	void statisticsThatCannotBeRemovedAreNotServedAfterOtherCommitsTookTheirPlace(FrontierEstimatorMode mode)
+			throws Exception {
+		assumeTrue(Files.getFileStore(directory).supportsFileAttributeView(PosixFileAttributeView.class),
+				"the fixture needs enforceable directory permissions");
+		Path data = directory.resolve("data");
+		Path earlier = directory.resolve("earlier");
+		FrontierStatisticsStatus kept = importAndRebuild(data, 10);
+		for (String environment : NATIVE_DIRECTORIES) {
+			replace(data.resolve(environment), earlier.resolve(environment));
+		}
+		FrontierStatisticsStatus lost;
+		LmdbStore store = open(data);
+		try {
+			addRows(store, 10, 15, IsolationLevels.READ_COMMITTED);
+			lost = store.rebuildFrontierStatistics();
+		} finally {
+			store.shutDown();
+		}
+		assertEquals(kept.coveredSequence() + 5L, lost.coveredSequence(),
+				"COVERAGE_PREREQUISITE: five commits of one statement take the lost sequences again");
+		for (String environment : NATIVE_DIRECTORIES) {
+			replace(earlier.resolve(environment), data.resolve(environment));
+		}
+
+		Path statistics = data.resolve(STATISTICS_DIRECTORY);
+		var permissions = Files.getPosixFilePermissions(statistics);
+		var readOnly = EnumSet.copyOf(permissions);
+		readOnly.removeAll(EnumSet.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_WRITE,
+				PosixFilePermission.OTHERS_WRITE));
+		try {
+			Files.setPosixFilePermissions(statistics, readOnly);
+			assumeFalse(Files.isWritable(statistics), "the process must be subject to directory permissions");
+			try (LmdbSailStore backing = new LmdbSailStore(data.toFile(), new StoreProperties(data.toFile()),
+					new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(mode))) {
+				TripleStore triples = backing.getTripleStore();
+				long opened = triples.latestFrontierMutationSequence();
+				addOtherRows(backing, 5);
+				assertEquals(opened + 5L, triples.latestFrontierMutationSequence(),
+						"COVERAGE_PREREQUISITE: without a skip these commits end at the lost sequence");
+				for (int commit = 0; triples.snapshotCoordinates()[0] <= lost.coveredEpoch(); commit++) {
+					triples.commitNamespaceSnapshot(Map.of("n" + commit, NS + commit));
+				}
+			}
+		} finally {
+			Files.setPosixFilePermissions(statistics, permissions);
+		}
+
+		assertStatisticsDescribeTheStore(data, 10);
+	}
+
+	/**
+	 * What the planner is told while statistics of lost commits are still there and cannot be removed: they count three
+	 * thousand rows where the store holds ten.
+	 */
+	@Test
+	@Timeout(180)
+	void statisticsThatCannotBeRemovedAreNotToldToThePlanner() throws Exception {
+		Path data = directory.resolve("data");
+		loseCommits(data, ROWS, 0);
+		Path statistics = data.resolve(STATISTICS_DIRECTORY);
+		Set<PosixFilePermission> permissions = refuseChanges(statistics);
+		try {
+			LmdbStore store = new LmdbStore(data.toFile(), new LmdbStoreConfig("spoc,posc")
+					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE));
+			SailRepository repository = new SailRepository(store);
+			repository.init();
+			try {
+				LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
+				assertTrue(LmdbStatisticsService.publishedSequence(statistics) > 0L,
+						"COVERAGE_PREREQUISITE: the statistics of the lost commits are still published");
+				assertDescribes(estimate(store), 10, store.getBackingStore());
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					GenericPlanNode plan = connection
+							.prepareTupleQuery("SELECT * WHERE { ?person <" + NAME + "> ?name }")
+							.explain(Explanation.Level.Optimized)
+							.toGenericPlanNode();
+					double planned = largestRowEstimate(plan);
+					assertTrue(planned > 0.0d, () -> "COVERAGE_PREREQUISITE: the plan has a row estimate: " + plan);
+					assertTrue(planned <= 100.0d, () -> "the store holds ten rows of the pattern: " + plan);
+				}
+			} finally {
+				repository.shutDown();
+			}
+		} finally {
+			Files.setPosixFilePermissions(statistics, permissions);
+		}
+	}
+
+	/**
+	 * A build without this protection may already have used the lost sequences again. Only the epoch of the statistics
+	 * is then ahead of the store. Where they cannot be removed, neither this session nor a later one may use them.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 5, 6 })
+	@Timeout(180)
+	void statisticsThatAreAheadByTheirEpochOnlyAndCannotBeRemovedAreNotServed(int reused) throws Exception {
+		Path data = directory.resolve("data");
+		FrontierStatisticsStatus lost = loseCommits(data, 15, reused);
+		Path statistics = data.resolve(STATISTICS_DIRECTORY);
+		Set<PosixFilePermission> permissions = refuseChanges(statistics);
+		try {
+			LmdbStore store = open(data);
+			try {
+				TripleStore triples = store.getBackingStore().getTripleStore();
+				assertDescribes(estimate(store), 10, store.getBackingStore());
+				for (int commit = 0; triples.snapshotCoordinates()[0] <= lost.coveredEpoch(); commit++) {
+					commitNamespace(store, commit);
+				}
+			} finally {
+				store.shutDown();
+			}
+		} finally {
+			Files.setPosixFilePermissions(statistics, permissions);
+		}
+
+		assertStatisticsDescribeTheStore(data, 10);
+	}
+
+	/**
+	 * Neither the removal nor the skip succeeds, and only the epoch of the statistics is ahead. Nothing in the store
+	 * then tells that they are not its own, so the session has to remember it.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 5, 6 })
+	@Timeout(180)
+	void statisticsThatCanNeitherBeRemovedNorSkippedAreNotServed(int reused) throws Exception {
+		Path data = directory.resolve("data");
+		loseCommits(data, 15, reused);
+		Path statistics = data.resolve(STATISTICS_DIRECTORY);
+		Set<PosixFilePermission> permissions = refuseChanges(statistics);
+		AtomicBoolean failing = new AtomicBoolean();
+		try (LmdbSailStore backing = new LmdbSailStore(data.toFile(), new StoreProperties(data.toFile()),
+				new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE), null,
+				(triplesDirectory, properties, config, values) -> {
+					TripleStore triples = new TripleStore(triplesDirectory, properties, config, values) {
+						@Override
+						int commitWriteTransaction(long transaction) {
+							if (!failing.getAndSet(false)) {
+								return super.commitWriteTransaction(transaction);
+							}
+							// A failed native commit frees the transaction as well.
+							mdb_txn_abort(transaction);
+							return 5;
+						}
+					};
+					failing.set(true);
+					return triples;
+				})) {
+			assertFalse(failing.get(), "COVERAGE_PREREQUISITE: the open tried to skip and failed");
+			backing.startBackgroundMaintenanceAfterInitialization();
+			backing.awaitPostReadyInitialization(60, TimeUnit.SECONDS);
+			assertDescribes(estimate(backing), 10, backing);
+			addOtherRows(backing, 1);
+			assertDescribes(estimate(backing), 10, backing);
+		} finally {
+			Files.setPosixFilePermissions(statistics, permissions);
+		}
+
+		assertStatisticsDescribeTheStore(data, 10);
+	}
+
+	/** An error while a directory is read can arrive unchecked. It is a failed removal and must not stop the open. */
+	@Test
+	@Timeout(180)
+	void aDirectoryThatCannotBeReadDuringTheRemovalDoesNotKeepTheStoreFromOpening() throws Exception {
+		Path data = directory.resolve("data");
+		FrontierStatisticsStatus lost = loseCommits(data, 15, 0);
+		Path unreadable = Files.createDirectories(
+				data.resolve(STATISTICS_DIRECTORY).resolve("omni-sort-interrupted").resolve("unreadable"));
+		Files.writeString(unreadable.resolve("run"), "run");
+		Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(unreadable);
+		try {
+			Files.setPosixFilePermissions(unreadable, EnumSet.noneOf(PosixFilePermission.class));
+			assumeFalse(Files.isReadable(unreadable), "the process must be subject to directory permissions");
+			LmdbStore store = open(data);
+			try {
+				assertTrue(store.getBackingStore()
+						.getTripleStore()
+						.latestFrontierMutationSequence() > lost.coveredSequence(),
+						"statistics that were not removed completely must be skipped");
+				assertDescribes(estimate(store), 10, store.getBackingStore());
+			} finally {
+				store.shutDown();
+			}
+		} finally {
+			Files.setPosixFilePermissions(unreadable, permissions);
+		}
+
+		assertStatisticsDescribeTheStore(data, 10);
+	}
+
+	/**
+	 * A compacting copy starts its transaction ids again, so the statistics copied beside it cover a later epoch than
+	 * it has. They are replaced once; later opens keep the replacement.
+	 */
+	@Test
+	@Timeout(180)
+	void statisticsBesideACompactedCopyAreReplacedOnlyOnce() throws Exception {
+		Path data = directory.resolve("data");
+		Path compacted = directory.resolve("compacted");
+		importAndRebuild(data, 10);
+		long epoch;
+		LmdbStore store = open(data);
+		try {
+			for (int commit = 0; commit < 20; commit++) {
+				commitNamespace(store, commit);
+			}
+			addRows(store, 10, 11, IsolationLevels.READ_COMMITTED);
+			epoch = store.rebuildFrontierStatistics().coveredEpoch();
+			store.getBackingStore().getTripleStore().copyEnvironment(compacted, true);
+		} finally {
+			store.shutDown();
+		}
+		replace(compacted, data.resolve("triples"));
+
+		FrontierStatisticsStatus replaced;
+		store = open(data);
+		try {
+			assertTrue(store.getBackingStore().getTripleStore().snapshotCoordinates()[0] < epoch,
+					"COVERAGE_PREREQUISITE: the copy has an earlier epoch than the statistics cover");
+			replaced = store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, replaced.availability());
+		} finally {
+			store.shutDown();
+		}
+		for (int open = 0; open < 2; open++) {
+			store = open(data);
+			try {
+				FrontierStatisticsStatus status = store.getBackingStore().frontierStatisticsStatus();
+				assertEquals(replaced.generationId(), status.generationId(), "a later open keeps the replacement");
+				assertEquals(FrontierLeafEstimate.Guarantee.EXACT, estimate(store).guarantee());
+				assertDescribes(estimate(store), 11, store.getBackingStore());
+			} finally {
+				store.shutDown();
+			}
+		}
+	}
+
+	/**
+	 * Leaves a store of ten rows beside statistics of commits that it lost, which count {@code lostRows} rows and cover
+	 * a much later epoch.
+	 *
+	 * @param reused how many commits of one other statement a build without protection made after the loss
+	 */
+	private FrontierStatisticsStatus loseCommits(Path data, int lostRows, int reused) throws Exception {
+		assumeTrue(Files.getFileStore(directory).supportsFileAttributeView(PosixFileAttributeView.class),
+				"the fixture needs enforceable directory permissions");
+		Path earlier = directory.resolve("earlier");
+		FrontierStatisticsStatus kept = importAndRebuild(data, 10);
+		for (String environment : NATIVE_DIRECTORIES) {
+			replace(data.resolve(environment), earlier.resolve(environment));
+		}
+		FrontierStatisticsStatus lost;
+		LmdbStore store = open(data);
+		try {
+			addRows(store, 10, lostRows, IsolationLevels.READ_COMMITTED);
+			for (int commit = 0; commit < 40; commit++) {
+				commitNamespace(store, commit);
+			}
+			lost = store.rebuildFrontierStatistics();
+			assertEquals(FrontierStatisticsAvailability.READY, lost.availability());
+		} finally {
+			store.shutDown();
+		}
+		assertEquals(kept.coveredSequence() + lostRows - 10L, lost.coveredSequence(),
+				"COVERAGE_PREREQUISITE: a lost sequence for every lost row");
+		for (String environment : NATIVE_DIRECTORIES) {
+			replace(earlier.resolve(environment), data.resolve(environment));
+		}
+		if (reused > 0) {
+			// Without the statistics beside it this open has nothing to protect the store from.
+			Path aside = directory.resolve("aside");
+			replace(data.resolve(STATISTICS_DIRECTORY), aside);
+			FileUtils.deleteDirectory(data.resolve(STATISTICS_DIRECTORY).toFile());
+			try (LmdbSailStore backing = new LmdbSailStore(data.toFile(), new StoreProperties(data.toFile()),
+					new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE))) {
+				addOtherRows(backing, reused);
+				long[] snapshot = backing.getTripleStore().snapshotCoordinates();
+				assertEquals(kept.coveredSequence() + reused, snapshot[1],
+						"COVERAGE_PREREQUISITE: these commits took lost sequences");
+				assertTrue(snapshot[0] < lost.coveredEpoch(), "COVERAGE_PREREQUISITE: only the epoch is ahead");
+			}
+			replace(aside, data.resolve(STATISTICS_DIRECTORY));
+		}
+		return lost;
+	}
+
+	private static Set<PosixFilePermission> refuseChanges(Path statistics) throws IOException {
+		Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(statistics);
+		Set<PosixFilePermission> readOnly = EnumSet.copyOf(permissions);
+		readOnly.removeAll(EnumSet.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_WRITE,
+				PosixFilePermission.OTHERS_WRITE));
+		Files.setPosixFilePermissions(statistics, readOnly);
+		assumeFalse(Files.isWritable(statistics), "the process must be subject to directory permissions");
+		return permissions;
+	}
+
+	private static double largestRowEstimate(GenericPlanNode node) {
+		double largest = node.getResultSizeEstimate() == null ? 0.0d : node.getResultSizeEstimate();
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				largest = Math.max(largest, largestRowEstimate(child));
+			}
+		}
+		return largest;
+	}
+
+	/** Commits one statement of another predicate at a time. */
+	private static void addOtherRows(LmdbSailStore backing, int rows) throws Exception {
+		for (int row = 0; row < rows; row++) {
+			try (SailSink writer = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+				writer.approve(VF.createIRI(NS + "other/" + row), VF.createIRI(NS + "other"),
+						VF.createLiteral("Other " + row), null);
+				writer.flush();
+			}
+		}
+	}
+
 	private static void assertStatisticsDescribeTheStore(Path target, int rows) throws Exception {
 		LmdbStore store = open(target);
 		try {
@@ -280,7 +621,10 @@ class LmdbFrontierInitialImportCoverageTest {
 	}
 
 	private static FrontierLeafEstimate estimate(LmdbStore store) throws Exception {
-		LmdbSailStore backing = store.getBackingStore();
+		return estimate(store.getBackingStore());
+	}
+
+	private static FrontierLeafEstimate estimate(LmdbSailStore backing) throws Exception {
 		long predicateId = ((ValueStore) backing.getValueFactory()).getId(NAME);
 		return ((LmdbEstimatorRuntimeProvider) backing.getEvaluationStatistics())
 				.estimatorRuntime()

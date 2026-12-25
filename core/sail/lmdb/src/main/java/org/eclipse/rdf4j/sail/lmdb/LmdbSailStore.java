@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_id;
 
 import java.io.Closeable;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -3017,6 +3018,11 @@ class LmdbSailStore implements SailStore {
 	private static final int EXACT_STATEMENT_COUNT_CACHE_MAX_ENTRIES = 65_536;
 	private static final int EXACT_STATEMENT_LOOKUP_CACHE_MAX_ENTRIES = 65_536;
 	private static final int FRONTIER_DELTA_BATCH_MUTATIONS = 16_384;
+	/**
+	 * More statement changes than a power failure can take back, and few enough that damaged files cannot exhaust the
+	 * sequence: that would take eight million opens, each beside another damaged file.
+	 */
+	private static final long MAXIMUM_SKIPPED_SEQUENCES = 1L << 40;
 	private static final double FRONTIER_DELETE_REBUILD_THRESHOLD = 0.10d;
 	/** Fraction of the persistent delta envelope after which signed deltas are folded into a fresh base. */
 	private static final double FRONTIER_DELTA_TIER_REBUILD_FRACTION = 0.75d;
@@ -3139,6 +3145,8 @@ class LmdbSailStore implements SailStore {
 	private final int bulkOperationSize;
 	private final LmdbFrontierPlannerSettings frontierPlannerSettings;
 	private final boolean legacyPlanningEvidenceRequiresFreshOwner;
+	/** Statistics of commits that the store lost could not be removed at this open. */
+	private boolean statisticsOfLostCommitsRemain;
 	private final Path frontierStatisticsDirectory;
 
 	private final ExecutorService tripleStoreExecutor = createTripleStoreExecutor();
@@ -8015,7 +8023,7 @@ class LmdbSailStore implements SailStore {
 				properties.deferRdfTermDomainInitialization = previouslyDeferred;
 			}
 			// Also with the estimator off: its commits advance the sequence that a later session compares.
-			discardStatisticsOfLostCommits();
+			separateFromLostCommits(properties, durableStoreId);
 			// Repair must reconstruct the original owner graph before normal startup can migrate its aliases.
 			if (!offlineReferenceCountMaintenance) {
 				// Statistics services need to see the merged statements when they open.
@@ -8120,17 +8128,87 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private void discardStatisticsOfLostCommits() throws IOException {
+	/**
+	 * Keeps files that describe lost commits from describing the commits that take their place. A store that does not
+	 * sync every commit can lose its last ones in a power failure, while statistics and learned evidence, which are
+	 * files of their own, survive. New commits then take the lost sequences again, and nothing tells the two histories
+	 * apart any more.
+	 * <p>
+	 * The statistics are removed. Where that fails, and for learned evidence, the store skips the sequences that the
+	 * files cover. The skip is a commit of the store itself. A store that cannot make it, for example because its map
+	 * is full, opens all the same and makes the skip with its first later commit; one that loses it finds the files
+	 * ahead again at its next open.
+	 */
+	private void separateFromLostCommits(StoreProperties properties, UUID storeId) throws IOException {
 		long[] opened = tripleStore.snapshotCoordinates();
+		long skipThrough = Math.max(skippableSequence(learnedEvidenceSequence(Channel.FILTER, storeId), opened[1]),
+				skippableSequence(learnedEvidenceSequence(Channel.OPERATOR, storeId), opened[1]));
+		long publishedSequence = LmdbStatisticsService.publishedSequence(frontierStatisticsDirectory);
 		try {
 			if (LmdbStatisticsService.discardStatisticsOfLostCommits(frontierStatisticsDirectory, opened[0],
 					opened[1])) {
 				logger.warn("Discarded Frontier statistics of commits that the LMDB store no longer holds");
 			}
 		} catch (IOException failure) {
-			logger.warn("Could not discard Frontier statistics of commits that the LMDB store no longer holds",
+			logger.warn("Could not remove Frontier statistics of commits that the LMDB store no longer holds",
 					failure);
+			statisticsOfLostCommitsRemain = true;
+			// Also when only their epoch is ahead: the gap that the skip leaves in the journal is what outdates them.
+			skipThrough = Math.max(skipThrough, Math.max(opened[1], skippableSequence(publishedSequence, opened[1])));
 		}
+		if (skipThrough < 0L) {
+			return;
+		}
+		boolean prepared = properties.preparedBulkStore != null
+				&& tripleStore.trustedTransactionId() == properties.verifiedTripleTransactionId;
+		try {
+			tripleStore.skipFrontierMutationsThrough(skipThrough);
+			logger.warn("Skipped the statement sequences {} to {}, which files of lost LMDB commits still describe",
+					opened[1] + 1L, skipThrough + 1L);
+		} catch (IOException failure) {
+			logger.warn("Files of lost LMDB commits still describe the statement sequences up to {}, and the commit "
+					+ "that skips these sequences failed. The store opens without using the files, and its next "
+					+ "commit skips the sequences. If the triples map is full, enable autoGrow or set a larger "
+					+ "tripleDBSize; if the disk is full, free some space", skipThrough, failure);
+		}
+		if (prepared) {
+			// The skip is this owner's own commit, not a change of the prepared generation.
+			properties.verifiedTripleTransactionId = tripleStore.trustedTransactionId();
+		}
+	}
+
+	/**
+	 * Returns {@code described}, or -1 when the store needs no skip for it: it is not ahead, or it is so far ahead that
+	 * it must come from a damaged file. A file is used only at exactly the sequence that it describes, so one that is
+	 * left out here can do no harm before the store has changed {@link #MAXIMUM_SKIPPED_SEQUENCES} statements, and any
+	 * open that comes closer to its sequence skips it.
+	 */
+	private static long skippableSequence(long described, long current) {
+		return described > current && described - current <= MAXIMUM_SKIPPED_SEQUENCES ? described : -1L;
+	}
+
+	/** The statement sequence that the persisted evidence of this store describes, or -1 without such evidence. */
+	private long learnedEvidenceSequence(Channel channel, UUID owner) {
+		if (owner == null) {
+			return -1L;
+		}
+		try {
+			return estimatorPersistenceLocation.readHeader(channel, input -> ownsLearnedSidecar(input, channel, owner),
+					input -> switch (channel) {
+					case FILTER -> LmdbFilterSelectivityStats.restorableMutationStamp(input, owner);
+					case OPERATOR -> LmdbOperatorFeedbackStats.restorableMutationStamp(input, owner);
+					}, -1L);
+		} catch (IOException unreadable) {
+			logger.debug("{} sidecar has no readable learned evidence", channel, unreadable);
+			return -1L;
+		}
+	}
+
+	private static boolean ownsLearnedSidecar(DataInputStream input, Channel channel, UUID owner) throws IOException {
+		return switch (channel) {
+		case FILTER -> LmdbFilterSelectivityStats.hasSidecarOwner(input, owner);
+		case OPERATOR -> LmdbOperatorFeedbackStats.hasSidecarOwner(input, owner);
+		};
 	}
 
 	/** Opens the readiness gate only after the complete repository owner has published its initialized state. */
@@ -8779,10 +8857,8 @@ class LmdbSailStore implements SailStore {
 
 	private EstimatorPersistenceLocation.Resolved resolveLearnedSidecar(Channel channel, UUID owner) {
 		try {
-			return estimatorPersistenceLocation.resolve(true, channel, input -> owner != null && switch (channel) {
-			case FILTER -> LmdbFilterSelectivityStats.hasSidecarOwner(input, owner);
-			case OPERATOR -> LmdbOperatorFeedbackStats.hasSidecarOwner(input, owner);
-			});
+			return estimatorPersistenceLocation.resolve(true, channel,
+					input -> owner != null && ownsLearnedSidecar(input, channel, owner));
 		} catch (IOException unavailable) {
 			logger.warn("{} sidecar persistence is unavailable; observations remain in memory", channel, unavailable);
 			return new EstimatorPersistenceLocation.Resolved(null, false);
@@ -9040,7 +9116,7 @@ class LmdbSailStore implements SailStore {
 			logger.warn("Frontier Statistics V2 cannot open; conventional estimates remain available", failure);
 			return;
 		}
-		if (legacyPlanningEvidenceRequiresFreshOwner) {
+		if (legacyPlanningEvidenceRequiresFreshOwner || statisticsOfLostCommitsRemain) {
 			opened.requireCurrentOwnerBase();
 		}
 		boolean published = false;

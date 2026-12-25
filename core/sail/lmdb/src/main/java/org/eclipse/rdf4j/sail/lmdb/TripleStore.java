@@ -697,6 +697,11 @@ class TripleStore implements Closeable {
 	private boolean frontierJournalMetadataDirty;
 	private boolean frontierJournalDisabledMutationRecorded;
 	/**
+	 * The last journal sequence that files of lost commits may still describe, or -1. No commit may take a sequence up
+	 * to it. It needs no reset: once a commit has passed it, the persisted sequence is larger.
+	 */
+	private volatile long reservedFrontierSequence = -1L;
+	/**
 	 * Serialises independent Frontier acknowledgements against native map resizing. Replay aborts the writer before
 	 * growing the map, so an acknowledgement waiting on the native writer mutex can finish before the resizer takes
 	 * this gate. Every reopened writer reloads the persisted journal coordinates before replaying its mutations.
@@ -5021,6 +5026,9 @@ class TripleStore implements Closeable {
 					}
 				}
 				writeIndexBuildAuthority(writeTxn);
+				if (passReservedFrontierSequences()) {
+					flushFrontierJournalMetadata();
+				}
 				if (!commitReindexTransaction(publish)) {
 					throw new MapFullException();
 				}
@@ -9681,6 +9689,11 @@ class TripleStore implements Closeable {
 		if (writeTxn == 0L) {
 			throw new IOException("Frontier mutation must be recorded in an active LMDB write transaction");
 		}
+		passReservedFrontierSequences();
+		advanceFrontierJournalWithoutRows();
+	}
+
+	private void advanceFrontierJournalWithoutRows() throws IOException {
 		try {
 			frontierJournalSequence = Math.incrementExact(frontierJournalSequence);
 		} catch (ArithmeticException overflow) {
@@ -9692,11 +9705,52 @@ class TripleStore implements Closeable {
 		frontierJournalMetadataDirty = true;
 	}
 
+	/**
+	 * Advances the journal sequence past {@code reserved} without changing a statement, and marks the journal as
+	 * incomplete up to the new sequence. Whatever describes the statements of a sequence up to {@code reserved} is then
+	 * never taken for current again, neither now nor after later commits.
+	 * <p>
+	 * When this commit fails, the store stays usable and the first later commit makes the skip.
+	 */
+	void skipFrontierMutationsThrough(long reserved) throws IOException {
+		reservedFrontierSequence = Math.max(reservedFrontierSequence, reserved);
+		reserveWriteCapacity(FRONTIER_MUTATION_JOURNAL_METADATA_BYTES);
+		boolean committed = false;
+		startTransaction();
+		try {
+			passReservedFrontierSequences();
+			endTransaction(true);
+			committed = true;
+		} finally {
+			if (!committed) {
+				endTransaction(false);
+			}
+		}
+	}
+
+	/**
+	 * Moves the active writer past the reserved sequences if the store is not past them yet. Every writer calls this
+	 * before it takes a sequence and before it commits. A writer that is replayed into a larger map starts from the
+	 * persisted sequence again, and so does the next one after a rollback. Only an acknowledgement commits without
+	 * this: it leaves the sequence as it is.
+	 *
+	 * @return {@code true} when the journal metadata of this writer changed
+	 */
+	private boolean passReservedFrontierSequences() throws IOException {
+		if (frontierJournalSequence > reservedFrontierSequence) {
+			return false;
+		}
+		frontierJournalSequence = reservedFrontierSequence;
+		advanceFrontierJournalWithoutRows();
+		return true;
+	}
+
 	private void appendFrontierMutation(boolean insertion, boolean explicit, long subject, long predicate, long object,
 			long context) throws IOException {
 		if (writeTxn == 0L || subject <= 0L || predicate <= 0L || object <= 0L || context < 0L) {
 			throw new IOException("Frontier mutation must be recorded in an active LMDB write transaction");
 		}
+		passReservedFrontierSequences();
 		long sequence;
 		try {
 			sequence = Math.incrementExact(frontierJournalSequence);
@@ -12874,6 +12928,7 @@ class TripleStore implements Closeable {
 							try {
 								closeAlignedWriteCursors();
 								flushPendingRdfTermDomains();
+								passReservedFrontierSequences();
 								flushFrontierJournalMetadata();
 								// Incremental updates only weaken guarantees, so publish them before the rows become
 								// visible. Rebuilt stronger guarantees become visible only after the native commit.

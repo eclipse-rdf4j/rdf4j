@@ -1378,6 +1378,16 @@ class LmdbFilterSelectivityStats
 				&& input.readLong() == owner.getLeastSignificantBits() && input.readLong() >= 0L;
 	}
 
+	/** The statement mutation stamp of evidence that {@code owner} can restore, or -1 for any other sidecar. */
+	static long restorableMutationStamp(DataInputStream input, UUID owner) throws IOException {
+		if (input.readInt() != PERSIST_VERSION || input.readLong() != owner.getMostSignificantBits()
+				|| input.readLong() != owner.getLeastSignificantBits()) {
+			return -1L;
+		}
+		long mutationVersion = input.readLong();
+		return input.readLong() == mutationVersion || !sidecarDataStampCheckEnabled() ? mutationVersion : -1L;
+	}
+
 	private void writeFilterPayload(DataOutputStream out, SketchSnapshotIdentity snapshotIdentity) throws IOException {
 		out.writeInt(PERSIST_VERSION);
 		snapshotIdentity.writeTo(out);

@@ -3103,6 +3103,16 @@ final class LmdbOperatorFeedbackStats {
 				&& input.readLong() == owner.getLeastSignificantBits() && input.readLong() >= 0L;
 	}
 
+	/** The statement mutation stamp of evidence that {@code owner} can restore, or -1 for any other sidecar. */
+	static long restorableMutationStamp(DataInputStream input, UUID owner) throws IOException {
+		if (!isSupportedSchema(input.readInt()) || input.readLong() != owner.getMostSignificantBits()
+				|| input.readLong() != owner.getLeastSignificantBits()) {
+			return -1L;
+		}
+		long mutationVersion = input.readLong();
+		return input.readLong() == mutationVersion || !sidecarDataStampCheckEnabled() ? mutationVersion : -1L;
+	}
+
 	private static boolean isSupportedSchema(int schema) {
 		return schema == UNTAGGED_PHYSICAL_PERSIST_SCHEMA || schema == PHYSICAL_EVENT_PERSIST_SCHEMA;
 	}

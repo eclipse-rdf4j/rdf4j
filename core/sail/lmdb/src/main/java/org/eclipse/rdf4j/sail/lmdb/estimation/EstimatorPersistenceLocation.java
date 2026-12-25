@@ -60,6 +60,11 @@ public final class EstimatorPersistenceLocation {
 		boolean owns(DataInputStream input) throws IOException;
 	}
 
+	@FunctionalInterface
+	public interface SidecarHeaderReader {
+		long read(DataInputStream input) throws IOException;
+	}
+
 	/** An existing path could not be proved to belong to this persistence authority. */
 	public static final class UnavailableException extends IOException {
 		private static final long serialVersionUID = 1L;
@@ -170,6 +175,27 @@ public final class EstimatorPersistenceLocation {
 			throw new UnavailableException("Estimator alternate owner was not recorded: " + alternate);
 		}
 		return new Resolved(alternateAnchor, true);
+	}
+
+	/** Reads the start of the sidecar that {@link #resolve} selects, or returns {@code absent} when there is none. */
+	public synchronized long readHeader(EstimatorSidecar.Channel channel, DirectSidecarOwnership ownership,
+			SidecarHeaderReader reader, long absent) throws IOException {
+		Resolved slot = resolve(false, channel, ownership);
+		if (slot.directory() == null) {
+			return absent;
+		}
+		if (slot.alternate()) {
+			try (EstimatorSidecar.Payload payload = new EstimatorSidecar(this, slot.directory(), channel).open()) {
+				return payload == null ? absent : reader.read(payload.input());
+			}
+		}
+		Path direct = channel.pathAt(logical);
+		if (attributes(direct) == null) {
+			return absent;
+		}
+		try (DataInputStream input = new DataInputStream(Files.newInputStream(direct, LinkOption.NOFOLLOW_LINKS))) {
+			return reader.read(input);
+		}
 	}
 
 	private static DirectSlot directSlot(Path slot, DirectSidecarOwnership ownership) throws IOException {

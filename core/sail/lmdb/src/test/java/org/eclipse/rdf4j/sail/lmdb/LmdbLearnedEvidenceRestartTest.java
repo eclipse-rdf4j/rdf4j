@@ -17,11 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -31,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
@@ -186,6 +189,81 @@ class LmdbLearnedEvidenceRestartTest {
 		} finally {
 			second.shutDown();
 		}
+	}
+
+	/**
+	 * A power failure can take the last commits of a store that does not sync each of them, but not the row counts that
+	 * were learned on those statements. The commits that follow take the lost sequences again.
+	 */
+	@Test
+	void rowCountsOfLostCommitsDoNotDescribeTheCommitsThatTookTheirPlace(@TempDir Path directory) throws Exception {
+		Path data = directory.resolve("data");
+		Path earlier = directory.resolve("earlier");
+		long kept;
+		SailRepository first = open(data);
+		try {
+			add(first, 0, ROWS);
+			kept = sequence(((LmdbStore) first.getSail()).getBackingStore());
+		} finally {
+			first.shutDown();
+		}
+		for (String environment : List.of("triples", "values")) {
+			FileUtils.copyDirectory(data.resolve(environment).toFile(), earlier.resolve(environment).toFile());
+		}
+		TupleExpr lostPlan;
+		SailRepository losing = open(data);
+		try {
+			LmdbStore store = (LmdbStore) losing.getSail();
+			add(losing, ROWS, 1);
+			assertEquals(kept + 2L, sequence(store.getBackingStore()),
+					"COVERAGE_PREREQUISITE: the lost commit held two statements");
+			assertTrue(LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS));
+			for (int run = 0; run < RUNS; run++) {
+				assertEquals(ROWS + 1, rows(losing));
+			}
+			lostPlan = plan(losing);
+			assertFalse(learnedRowCounts(store, lostPlan).isEmpty(),
+					"COVERAGE_PREREQUISITE: the runs must teach a row count");
+		} finally {
+			losing.shutDown();
+		}
+		for (String environment : List.of("triples", "values")) {
+			FileUtils.deleteDirectory(data.resolve(environment).toFile());
+			FileUtils.copyDirectory(earlier.resolve(environment).toFile(), data.resolve(environment).toFile());
+		}
+
+		// With the estimator off, every commit advances the sequence by one.
+		try (LmdbSailStore backing = new LmdbSailStore(data.toFile(), new StoreProperties(data.toFile()),
+				new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.OFF))) {
+			ValueFactory vf = backing.getValueFactory();
+			long opened = sequence(backing);
+			for (int commit = 0; commit < 2; commit++) {
+				try (SailSink writer = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+					writer.approve(vf.createIRI("urn:learned:other:" + commit), vf.createIRI("urn:learned:other"),
+							vf.createLiteral(commit), null);
+					writer.flush();
+				}
+			}
+			assertEquals(opened + 2L, sequence(backing),
+					"COVERAGE_PREREQUISITE: without a skip these commits take the lost sequences");
+		}
+
+		SailRepository reopened = open(data);
+		try {
+			LmdbStore store = (LmdbStore) reopened.getSail();
+			// A new plan has the lost keys only when it also meets the lost statistics generation, so ask for them.
+			assertEquals(Map.of(), learnedRowCounts(store, lostPlan), "row counts of lost statements must be gone");
+			assertTrue(LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS));
+			assertEquals(Map.of(), learnedRowCounts(store, plan(reopened)),
+					"row counts of lost statements must not describe the statements that took their place");
+			assertEquals(ROWS, rows(reopened));
+		} finally {
+			reopened.shutDown();
+		}
+	}
+
+	private static long sequence(LmdbSailStore backing) throws Exception {
+		return backing.getTripleStore().latestFrontierMutationSequence();
 	}
 
 	/** The observations behind each operator's learned row count, by "logical digest|applicability digest". */

@@ -124,14 +124,17 @@ public final class LmdbStatisticsService implements AutoCloseable {
 				maximumLagMillis, Clock.systemUTC(), retirementExecutor);
 	}
 
-	/** Owning legacy startup calls this before exposing the service; old files remain manifest predecessors only. */
+	/**
+	 * An owner that cannot trust the published files calls this before exposing the service: at a legacy startup, or
+	 * beside statistics of lost commits that could not be removed. The files remain manifest predecessors only.
+	 */
 	@org.eclipse.rdf4j.common.annotation.InternalUseOnly
 	public synchronized void requireCurrentOwnerBase() {
 		requireOpen();
 		ownerFreshness = new OwnerFreshness(true, -1L);
 		mutationTail = FrontierMutationTail.EMPTY;
 		rebuildRequired = true;
-		lastFailure = "A complete current-owner base is required for legacy native data";
+		lastFailure = "A complete current-owner base is required before statistics are used";
 		FrontierStatisticsGeneration fenced = current;
 		if (fenced != null) {
 			// Nothing may be served from it until a complete base replaces it, so the service gives up its mapping
@@ -753,17 +756,28 @@ public final class LmdbStatisticsService implements AutoCloseable {
 			throws IOException {
 		FrontierStatisticsManifestStore manifests = new FrontierStatisticsManifestStore(directory,
 				NioFrontierFileOps.INSTANCE);
-		FrontierStatisticsManifest published;
-		try {
-			published = manifests.loadCurrent();
-		} catch (IOException | RuntimeException unreadable) {
-			// Opening the service replaces statistics that cannot be read.
-			return false;
-		}
+		FrontierStatisticsManifest published = readablePublication(manifests);
 		if (published == null || published.coveredEpoch() <= epoch && published.coveredSequence() <= sequence) {
 			return false;
 		}
 		return manifests.resetOwnedArtifacts();
+	}
+
+	/** The journal sequence that the statistics published in {@code directory} cover, or -1 when none can be read. */
+	@InternalUseOnly
+	public static long publishedSequence(Path directory) {
+		FrontierStatisticsManifest published = readablePublication(
+				new FrontierStatisticsManifestStore(directory, NioFrontierFileOps.INSTANCE));
+		return published == null ? -1L : published.coveredSequence();
+	}
+
+	private static FrontierStatisticsManifest readablePublication(FrontierStatisticsManifestStore manifests) {
+		try {
+			return manifests.loadCurrent();
+		} catch (IOException | RuntimeException unreadable) {
+			// Opening the service replaces statistics that cannot be read.
+			return null;
+		}
 	}
 
 	private FrontierLeafEstimate planeTotal(FrontierStatisticsLease lease, int plane) {

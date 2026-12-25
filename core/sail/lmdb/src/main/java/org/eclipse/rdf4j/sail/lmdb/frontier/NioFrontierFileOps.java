@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.frontier;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -118,6 +119,9 @@ final class NioFrontierFileOps implements FrontierFileOps {
 	public List<Path> list(Path directory) throws IOException {
 		try (var paths = Files.list(directory)) {
 			return paths.toList();
+		} catch (UncheckedIOException failure) {
+			// The stream reports an error during the iteration unchecked.
+			throw failure.getCause();
 		}
 	}
 
@@ -139,6 +143,9 @@ final class NioFrontierFileOps implements FrontierFileOps {
 			for (Path current : paths.sorted(Comparator.reverseOrder()).toList()) {
 				Files.deleteIfExists(current);
 			}
+		} catch (UncheckedIOException failure) {
+			// The stream reports an error during the iteration unchecked.
+			throw failure.getCause();
 		}
 	}
 

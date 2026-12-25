@@ -17,15 +17,25 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
+import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -45,16 +55,24 @@ import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLearnedSidecarJournalStampTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI P1 = VF.createIRI("urn:test:sidecar-stamp:p1");
 	private static final IRI P2 = VF.createIRI("urn:test:sidecar-stamp:p2");
+	private static final String FILTER_SIDECAR = "join-estimator.rjes.filters";
+	private static final String OPERATOR_SIDECAR = "join-estimator.rjes.operators";
+	/** The error number of a failed write on every supported platform. */
+	private static final int IO_ERROR = 5;
 	private static final String FILTER_QUERY = """
 			SELECT * WHERE {
 				?person <urn:test:sidecar-stamp:memberOf> ?organization .
@@ -132,6 +150,213 @@ class LmdbLearnedSidecarJournalStampTest {
 		}
 	}
 
+	/**
+	 * A store that does not sync every commit can lose its last ones in a power failure, while the sidecars that
+	 * describe them survive. The next commits take the lost sequences again, and the session that makes them may end
+	 * before it looks at a sidecar.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "OFF, false", "OFF, true", "AUTHORITATIVE, false", "AUTHORITATIVE, true" })
+	void evidenceOfLostCommitsIsNotRestoredAfterOtherCommitsTookTheirPlace(FrontierEstimatorMode mode,
+			boolean alternate, @TempDir Path directory) throws Exception {
+		File data = directory.resolve("data").toFile();
+		loseTheLastCommit(data, directory.resolve("earlier").toFile(), alternate, storeConfig());
+
+		try (LmdbSailStore backing = new LmdbSailStore(data, new StoreProperties(data),
+				new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(mode))) {
+			long opened = backing.getTripleStore().latestFrontierMutationSequence();
+			addOtherStatement(backing);
+			assertEquals(opened + 1L, backing.getTripleStore().latestFrontierMutationSequence(),
+					"COVERAGE_PREREQUISITE: without a skip this one commit takes the lost sequence");
+		}
+
+		assertNoEvidenceOfLostCommits(data);
+	}
+
+	/**
+	 * A full triples map that may not grow has no room for the skip. The store must open all the same, and must not use
+	 * the evidence of the lost commit meanwhile. The predicate guarantee index is off, because its own maintenance
+	 * after the loss would need room in the map as well.
+	 */
+	@Test
+	void aFullMapDoesNotKeepTheStoreFromOpening(@TempDir Path directory) throws Exception {
+		File data = directory.resolve("data").toFile();
+		LmdbStoreConfig growing = storeConfig().setPredicateGuaranteeIndexEnabled(false);
+		long lost = loseTheLastCommit(data, directory.resolve("earlier").toFile(), false, growing);
+		fillTheTriplesMap(data, directory.resolve("aside"), directory.resolve("compacted"));
+
+		LmdbStoreConfig fixedSize = storeConfig().setPredicateGuaranteeIndexEnabled(false)
+				.setAutoGrow(false)
+				.setTripleDBSize(4096L);
+		for (int open = 0; open < 2; open++) {
+			LmdbStore store = openStore(data, fixedSize);
+			try {
+				TripleStore triples = store.getBackingStore().getTripleStore();
+				assertEquals(lost - 1L, triples.latestFrontierMutationSequence(),
+						"COVERAGE_PREREQUISITE: the map has no room for the skip");
+				assertNull(operatorStats(store).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d));
+				assertThrows(IOException.class, () -> triples.commitNamespaceSnapshot(Map.of("full", "urn:full")),
+						"COVERAGE_PREREQUISITE: the map is full");
+				try (SailConnection connection = store.getConnection()) {
+					assertEquals(1L, connection.size(), "the statements must stay readable");
+				}
+			} finally {
+				store.shutDown();
+			}
+		}
+
+		LmdbStore grown = openStore(data, growing);
+		try {
+			assertEquals(lost + 1L, grown.getBackingStore().getTripleStore().latestFrontierMutationSequence(),
+					"the first open that has room makes the skip");
+		} finally {
+			grown.shutDown();
+		}
+		assertNoEvidenceOfLostCommits(data);
+	}
+
+	/**
+	 * Where the open cannot commit the skip, no later commit may take a lost sequence either: the first one that
+	 * succeeds makes the skip, also after another failed commit or a replay into a larger map.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "OFF, false, false", "OFF, false, true", "OFF, true, false", "AUTHORITATIVE, false, false",
+			"AUTHORITATIVE, false, true", "AUTHORITATIVE, true, false" })
+	void theFirstCommitMakesASkipThatTheOpenCouldNot(FrontierEstimatorMode mode, boolean autoGrow,
+			boolean namespacesFirst, @TempDir Path directory) throws Exception {
+		File data = directory.resolve("data").toFile();
+		long lost = loseTheLastCommit(data, directory.resolve("earlier").toFile(), false, storeConfig());
+		ArrayDeque<Integer> failures = new ArrayDeque<>();
+
+		try (LmdbSailStore backing = openWithFailingCommits(data,
+				new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(mode).setAutoGrow(autoGrow), failures,
+				IO_ERROR)) {
+			TripleStore triples = backing.getTripleStore();
+			assertEquals(lost - 1L, triples.latestFrontierMutationSequence(), "the skip of the open failed");
+			failures.add(IO_ERROR);
+			assertThrows(IOException.class, () -> triples.commitNamespaceSnapshot(Map.of("failed", "urn:failed")));
+			assertEquals(lost - 1L, triples.latestFrontierMutationSequence());
+			if (namespacesFirst) {
+				triples.commitNamespaceSnapshot(Map.of("first", "urn:first"));
+				assertEquals(lost + 1L, triples.latestFrontierMutationSequence(),
+						"the first commit must skip the lost sequence even without a statement");
+			}
+			if (autoGrow) {
+				failures.add(MDB_MAP_FULL);
+			}
+			addOtherStatement(backing);
+			assertTrue(failures.isEmpty(), "COVERAGE_PREREQUISITE: every staged failure was met");
+			assertEquals(lost + 2L, triples.latestFrontierMutationSequence(),
+					"the statement must be counted after the skipped sequence");
+			assertTrue(triples.frontierMutationJournalState().requiresBaseRebuildAfter(lost),
+					"what covers the lost sequence must not be continued from the journal");
+			addOtherStatement(backing, "another");
+			assertEquals(lost + 3L, triples.latestFrontierMutationSequence(), "the skip is made once");
+		}
+
+		assertNoEvidenceOfLostCommits(data);
+	}
+
+	/** The skip is a commit like any other: a session can end without it, and a power failure can take it back. */
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void aSkipThatIsMissingIsMadeByTheNextOpen(boolean committedOnce, @TempDir Path directory) throws Exception {
+		File data = directory.resolve("data").toFile();
+		File earlier = directory.resolve("earlier").toFile();
+		long lost = loseTheLastCommit(data, earlier, false, storeConfig());
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+		if (committedOnce) {
+			try (LmdbSailStore backing = new LmdbSailStore(data, new StoreProperties(data), config)) {
+				assertEquals(lost + 1L, backing.getTripleStore().latestFrontierMutationSequence());
+			}
+			restore(earlier, data);
+		} else {
+			try (LmdbSailStore backing = openWithFailingCommits(data, config, new ArrayDeque<>(), IO_ERROR)) {
+				assertEquals(lost - 1L, backing.getTripleStore().latestFrontierMutationSequence());
+			}
+		}
+		assertEquals(lost, persistedStamp(data, OPERATOR_SIDECAR), "COVERAGE_PREREQUISITE: the old evidence is there");
+
+		LmdbStore store = openStore(data);
+		try {
+			assertEquals(lost + 1L, store.getBackingStore().getTripleStore().latestFrontierMutationSequence());
+		} finally {
+			store.shutDown();
+		}
+		assertNoEvidenceOfLostCommits(data);
+	}
+
+	/**
+	 * The header of a sidecar in its direct place has no checksum. A damaged one must neither exhaust the statement
+	 * sequence nor keep the store from opening.
+	 */
+	@ParameterizedTest
+	@CsvSource({ FILTER_SIDECAR + ", 9223372036854775807", OPERATOR_SIDECAR + ", 9223372036854775807",
+			OPERATOR_SIDECAR + ", 9223372036854775806", FILTER_SIDECAR + ", 4611686018427387904" })
+	void anAbsurdSequenceInASidecarIsNotSkipped(String sidecar, long stamp, @TempDir Path directory) throws Exception {
+		File data = directory.toFile();
+		long sequence;
+		LmdbStore writer = openStore(data);
+		try {
+			addStatement(writer, "first");
+			trainAndPersistLearnedSurfaces(writer);
+			sequence = writer.getBackingStore().getTripleStore().latestFrontierMutationSequence();
+		} finally {
+			writer.shutDown();
+		}
+		assertEquals(sequence, persistedStamp(data, sidecar), "COVERAGE_PREREQUISITE: the place of the stamp");
+		Path file = directory.resolve(sidecar);
+		byte[] bytes = Files.readAllBytes(file);
+		ByteBuffer.wrap(bytes).putLong(20, stamp).putLong(28, stamp);
+		Files.write(file, bytes);
+
+		LmdbStore reader = openStore(data);
+		try {
+			TripleStore triples = reader.getBackingStore().getTripleStore();
+			assertEquals(sequence, triples.latestFrontierMutationSequence());
+			addStatement(reader, "second");
+			assertEquals(sequence + 1L, triples.latestFrontierMutationSequence());
+		} finally {
+			reader.shutDown();
+		}
+	}
+
+	/**
+	 * Without the predicate guarantee index nothing of the store needs maintenance after the loss. It is then opened as
+	 * a prepared store, which must not find its triple transaction id changed.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void theSequencesOfLostCommitsAreSkippedOnce(boolean predicateGuarantees, @TempDir Path directory)
+			throws Exception {
+		File data = directory.resolve("data").toFile();
+		LmdbStoreConfig config = storeConfig().setPredicateGuaranteeIndexEnabled(predicateGuarantees);
+		long lost = loseTheLastCommit(data, directory.resolve("earlier").toFile(), false, config);
+		StoreProperties properties = new StoreProperties(data);
+		properties.load();
+		assertEquals(!predicateGuarantees, PreparedBulkStore.read(data.toPath(), properties, config) != null,
+				"COVERAGE_PREREQUISITE: whether the store is opened as a prepared one");
+
+		long skipped;
+		LmdbStore first = openStore(data, config);
+		try {
+			skipped = first.getBackingStore().getTripleStore().latestFrontierMutationSequence();
+			assertTrue(skipped > lost, () -> "the store must leave the lost sequences behind: " + lost);
+			assertNull(operatorStats(first).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d));
+		} finally {
+			first.shutDown();
+		}
+		assertEquals(lost, persistedStamp(data, OPERATOR_SIDECAR),
+				"COVERAGE_PREREQUISITE: the evidence of the lost commit is still there");
+		LmdbStore second = openStore(data, config);
+		try {
+			assertEquals(skipped, second.getBackingStore().getTripleStore().latestFrontierMutationSequence(),
+					"a later open has nothing left to skip");
+		} finally {
+			second.shutDown();
+		}
+	}
+
 	@Test
 	void sidecarsDeclareStatementMutationStampFormats(@TempDir File dataDir) throws Exception {
 		LmdbStore store = openStore(dataDir);
@@ -185,15 +410,151 @@ class LmdbLearnedSidecarJournalStampTest {
 		}
 	}
 
+	/**
+	 * Leaves a store without its last commit next to learned evidence that describes it, as a power failure can.
+	 *
+	 * @return the statement sequence of the lost commit
+	 */
+	private static long loseTheLastCommit(File data, File earlier, boolean alternate, LmdbStoreConfig config)
+			throws Exception {
+		long kept;
+		LmdbStore first = openStore(data, config);
+		try {
+			addStatement(first, "first");
+			kept = first.getBackingStore().getTripleStore().latestFrontierMutationSequence();
+		} finally {
+			first.shutDown();
+		}
+		for (String environment : List.of("triples", "values")) {
+			FileUtils.copyDirectory(new File(data, environment), new File(earlier, environment));
+		}
+		if (alternate) {
+			// Files of another owner in the direct places send both sidecars to the alternate directory.
+			Files.writeString(data.toPath().resolve("join-estimator.rjes.filters"), "foreign");
+			Files.writeString(data.toPath().resolve("join-estimator.rjes.operators"), "foreign");
+		}
+		long lost;
+		LmdbStore losing = openStore(data, config);
+		try {
+			addStatement(losing, "lost");
+			lost = losing.getBackingStore().getTripleStore().latestFrontierMutationSequence();
+			assertEquals(kept + 1L, lost, "COVERAGE_PREREQUISITE: one commit takes the lost sequence again");
+			trainAndPersistLearnedSurfaces(losing);
+		} finally {
+			losing.shutDown();
+		}
+		restore(earlier, data);
+		return lost;
+	}
+
+	private static void restore(File earlier, File data) throws IOException {
+		for (String environment : List.of("triples", "values")) {
+			FileUtils.deleteDirectory(new File(data, environment));
+			FileUtils.copyDirectory(new File(earlier, environment), new File(data, environment));
+		}
+	}
+
+	/** Opens a store whose first native statement commit after the triples opened, the skip, returns an error. */
+	private static LmdbSailStore openWithFailingCommits(File data, LmdbStoreConfig config,
+			ArrayDeque<Integer> failures, int skipFailure) throws Exception {
+		return new LmdbSailStore(data, new StoreProperties(data), config, null,
+				(directory, properties, storeConfig, values) -> {
+					TripleStore triples = new TripleStore(directory, properties, storeConfig, values) {
+						@Override
+						int commitWriteTransaction(long transaction) {
+							Integer failure = failures.poll();
+							if (failure == null) {
+								return super.commitWriteTransaction(transaction);
+							}
+							// A failed native commit frees the transaction as well.
+							mdb_txn_abort(transaction);
+							return failure;
+						}
+					};
+					failures.add(skipFailure);
+					return triples;
+				});
+	}
+
+	/** Leaves the triples without a free page in a map of exactly their size. */
+	private static void fillTheTriplesMap(File data, Path aside, Path compacted) throws Exception {
+		Files.createDirectories(aside);
+		for (String sidecar : List.of(FILTER_SIDECAR, OPERATOR_SIDECAR)) {
+			// Without the evidence of the lost commit this open has nothing to skip.
+			Files.move(data.toPath().resolve(sidecar), aside.resolve(sidecar));
+		}
+		try (LmdbSailStore backing = new LmdbSailStore(data, new StoreProperties(data),
+				new LmdbStoreConfig("spoc,posc").setPredicateGuaranteeIndexEnabled(false))) {
+			backing.getTripleStore().copyEnvironment(compacted, true);
+		}
+		for (String sidecar : List.of(FILTER_SIDECAR, OPERATOR_SIDECAR)) {
+			Files.move(aside.resolve(sidecar), data.toPath().resolve(sidecar), StandardCopyOption.REPLACE_EXISTING);
+		}
+		Path environment = compacted.resolve("data.mdb");
+		byte[] bytes = Files.readAllBytes(environment);
+		ByteBuffer pages = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder());
+		// The first two pages hold the meta data: after a page header of 16 bytes the magic number, the version, the
+		// address and the size of the map. The first one's free-space database starts with the page size.
+		int pageSize = pages.getInt(40);
+		for (int meta = 0; meta < 2; meta++) {
+			int start = meta * pageSize + 16;
+			assertEquals(0xBEEFC0DE, pages.getInt(start), "COVERAGE_PREREQUISITE: the layout of an LMDB meta page");
+			assertTrue(pages.getLong(start + 16) >= bytes.length, "COVERAGE_PREREQUISITE: the place of the map size");
+			pages.putLong(start + 16, bytes.length);
+		}
+		Files.write(environment, bytes);
+		File triples = new File(data, "triples");
+		FileUtils.deleteDirectory(triples);
+		FileUtils.copyDirectory(compacted.toFile(), triples);
+	}
+
+	private static void addOtherStatement(LmdbSailStore backing) throws Exception {
+		addOtherStatement(backing, "other");
+	}
+
+	private static void addOtherStatement(LmdbSailStore backing, String suffix) throws Exception {
+		try (SailSink writer = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+			writer.approve(VF.createIRI("urn:test:sidecar-stamp:subject:" + suffix),
+					VF.createIRI("urn:test:sidecar-stamp:predicate"), VF.createLiteral(suffix), null);
+			writer.flush();
+		}
+	}
+
+	private static void assertNoEvidenceOfLostCommits(File data) throws Exception {
+		LmdbStore reader = openStore(data);
+		try {
+			try (PlanningStatisticsRead read = openPlanningStatistics(reader)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				assertAll(
+						() -> assertNoLearnedFilterEvidence(statistics, filter("5"),
+								"evidence of lost statements must not restore its exact filter surface"),
+						() -> assertNoLearnedFilterEvidence(statistics, filter("6"),
+								"evidence of lost statements must not restore its generalized filter surface"),
+						() -> assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d),
+								"evidence of lost statements must not correct an operator"));
+			}
+		} finally {
+			reader.shutDown();
+		}
+	}
+
 	private static LmdbStore openStore(File dataDir) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
-				.setFrontierSynopsisBudgetBytes(1024L * 1024L);
-		config.setExperimentalQueryOptimizations(true);
+		return openStore(dataDir, storeConfig());
+	}
+
+	private static LmdbStore openStore(File dataDir, LmdbStoreConfig config) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, config);
 		store.init();
 		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 		return store;
+	}
+
+	private static LmdbStoreConfig storeConfig() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
+				.setFrontierSynopsisBudgetBytes(1024L * 1024L);
+		config.setExperimentalQueryOptimizations(true);
+		return config;
 	}
 
 	private static void addStatement(LmdbStore store, String suffix) {
@@ -352,6 +713,11 @@ class LmdbLearnedSidecarJournalStampTest {
 		node.setLongMetricActual(TelemetryMetricNames.EXHAUSTED_CLOSE_COUNT_ACTUAL, 1L);
 		node.setHasNextCallCountActual(actualRows + 1L);
 		node.setHasNextTrueCountActual(actualRows);
+	}
+
+	/** Both sidecars start with the version, two numbers of the owner and the statement sequence, stored twice. */
+	private static long persistedStamp(File data, String sidecar) throws Exception {
+		return ByteBuffer.wrap(Files.readAllBytes(data.toPath().resolve(sidecar))).getLong(20);
 	}
 
 	private static int persistedVersion(File sidecar) throws Exception {
