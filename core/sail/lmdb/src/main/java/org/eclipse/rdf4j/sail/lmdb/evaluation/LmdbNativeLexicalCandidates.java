@@ -1043,7 +1043,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var metadata = row.source.accessMetadata();
 			var posting = metadata == null || metadata.scope() == null ? null
-					: choices.forRows(metadata, labels.p.constant, row);
+					: choices.forRows(metadata, labels.p.constant, row, filter);
 			return posting == null ? null : posting.profile;
 		}
 
@@ -1237,15 +1237,21 @@ final class LmdbNativeLexicalCandidates {
 		// No probe or posting reads during selection. Profile the same bounded set
 		// on each incoming plane, including planes with different coverage.
 		Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible) {
-			return choose(metadata, predicate, eligible, false);
+			return choose(metadata, predicate, eligible, false, 0D);
 		}
 
-		private Posting forRows(AccessMetadata metadata, long predicate, RowState row) {
-			return choose(metadata, predicate, profile -> true, size > 1 && row.remainingDemand().bounded());
+		private Posting forRows(AccessMetadata metadata, long predicate, RowState row, NativeBooleanFilter residual) {
+			boolean preferSmall = size > 1 && row.remainingDemand().bounded();
+			// A row driver pays the full residual once per visible candidate, including false positives.
+			// Use the same per-ID estimate as Start.offer. Bounded VALUES keeps its small-list priority.
+			double additional = size > 1 && !preferSmall && residual != null
+					? LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(residual))
+					: 0D;
+			return choose(metadata, predicate, profile -> true, preferSmall, additional);
 		}
 
 		private Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible,
-				boolean preferSmall) {
+				boolean preferSmall, double additional) {
 			Posting best = null;
 			double price = Double.POSITIVE_INFINITY;
 			for (int i = 0; i < size; i++) {
@@ -1254,7 +1260,7 @@ final class LmdbNativeLexicalCandidates {
 				if (profile == null || !eligible.test(profile)) {
 					continue;
 				}
-				double cost = size == 1 ? 0 : price(profile);
+				double cost = size == 1 ? 0 : price(profile, additional);
 				boolean cheaper = best == null || cost < price || cost == price && earlier(search, best.recipe);
 				// Bounded VALUES only prices small lists. Keep the same priority when opening a
 				// fixed predicate, without disabling streaming for ordinary rows lacking a small list.
@@ -1274,16 +1280,15 @@ final class LmdbNativeLexicalCandidates {
 			return order < 0 || order == 0 && candidate.mode().compareTo(incumbent.mode()) < 0;
 		}
 
-		// Only costs which differ between drivers. Every visible candidate must still
-		// pass the very same residual, and both drivers produce the same result rows.
-		private static double price(LexicalPostingProfile profile) {
+		// Drivers produce the same result rows but can visit different numbers of candidates.
+		private static double price(LexicalPostingProfile profile, double additional) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			return (profile.minimumReads() + (double) profile.smallListEntries())
 					* prior.coefficient(Feature.SCANNED_ROW)
 					+ profile.sortUnits() * prior.coefficient(Feature.SORT_N_LOG2_N)
 					+ profile.searchSteps() * prior.coefficient(Feature.MEMBERSHIP_TEST)
 					+ profile.maximumIds() * (prior.coefficient(Feature.ADJACENCY_PROBE)
-							+ prior.coefficient(Feature.INTERPRETED_ROW));
+							+ prior.coefficient(Feature.INTERPRETED_ROW) + additional);
 		}
 	}
 
@@ -1293,12 +1298,16 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static Recipe recipe(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+		return recipe(filter, slot, row, predicate, false);
+	}
+
+	static Recipe recipe(NativeBooleanFilter filter, int slot, RowState row, long predicate, boolean rowDriver) {
 		var choices = anchors(filter, slot);
 		if (choices == null) {
 			return null;
 		}
 		var metadata = choices.size == 1 ? null : row.source.accessMetadata();
-		var best = metadata == null ? null : choices.forRows(metadata, predicate, row);
+		var best = metadata == null ? null : choices.forRows(metadata, predicate, row, rowDriver ? filter : null);
 		// Unknown metadata is not a negative. Keep the ordinary runtime attempt.
 		return best == null ? choices.options[0] : best.recipe;
 	}
