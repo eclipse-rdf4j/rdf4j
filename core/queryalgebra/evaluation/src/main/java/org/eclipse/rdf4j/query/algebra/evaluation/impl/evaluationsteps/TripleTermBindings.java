@@ -12,51 +12,101 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.Arrays;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionFrame;
+
+import com.google.common.base.Suppliers;
 
 /** Restore optimizer-fixed variables as input bindings for both triple term representations. */
 final class TripleTermBindings {
 
-	private TripleTermBindings() {
+	private record Fixed(String name, Value value, Consumer<MutableBindingSet> add) {
 	}
 
-	static Var[] fixedVariables(Var... variables) {
+	private static final TripleTermBindings NONE = new TripleTermBindings(new Fixed[0]);
+	private static final TripleTermBindings CONFLICT = new TripleTermBindings(new Fixed[0]);
+	private final Fixed[] fixed;
+
+	private TripleTermBindings(Fixed[] fixed) {
+		this.fixed = fixed;
+	}
+
+	static TripleTermBindings prepare(QueryEvaluationContext context, TripleSource source, Var... variables) {
+		Fixed[] fixed = null;
+		Function<Value, Value> capturer = null;
 		int count = 0;
-		for (Var var : variables) {
-			if (var != null && var.hasValue() && !var.isConstant() && var.getName() != null) {
-				variables[count++] = var;
+		next: for (Var var : variables) {
+			if (var == null || !var.hasValue() || var.isConstant() || var.getName() == null) {
+				continue;
 			}
+			if (fixed == null) {
+				fixed = new Fixed[variables.length];
+				capturer = source.getValueCapturer();
+			}
+			String name = var.getName();
+			Value value = var.getValue();
+			for (int i = 0; i < count; i++) {
+				if (fixed[i].name.equals(name)) {
+					if (!RestrictionFrame.sameTerm(fixed[i].value, value)) {
+						return CONFLICT;
+					}
+					continue next;
+				}
+			}
+			fixed[count++] = new Fixed(name, value, prepareAdd(context, name, value, capturer));
 		}
-		return count == 0 ? null : Arrays.copyOf(variables, count);
+		return count == 0 ? NONE : new TripleTermBindings(count == fixed.length ? fixed : Arrays.copyOf(fixed, count));
+	}
+
+	private static Consumer<MutableBindingSet> prepareAdd(QueryEvaluationContext context, String name, Value value,
+			Function<Value, Value> capturer) {
+		var add = context.addBinding(name);
+		if (capturer == null) {
+			return row -> add.accept(value, row);
+		}
+		// Capture a demanded constant once; still run the context's writer for each row that actually lacks it.
+		var owned = Suppliers.memoize(() -> context.captureConstant(value, capturer));
+		return row -> add.accept(owned.get(), row);
 	}
 
 	/** Return null for an incompatible row. Never mutate the caller's bindings. */
-	static BindingSet merge(BindingSet input, Var[] fixed, QueryEvaluationContext context) {
-		if (fixed == null) {
+	BindingSet merge(BindingSet input, QueryEvaluationContext context) {
+		if (this == NONE) {
 			return input;
 		}
-		MutableBindingSet copy = null;
-		for (Var var : fixed) {
-			String name = var.getName();
-			BindingSet row = copy == null ? input : copy;
-			if (row.hasBinding(name)) {
-				Value incoming = row.getValue(name);
-				if (incoming == null || !RestrictionFrame.sameTerm(var.getValue(), incoming)) {
+		if (this == CONFLICT) {
+			return null;
+		}
+		// A layout change during copying may discard present-null slots. Check the original row before copying.
+		// TripleRef has at most four positions, so a mask records exactly which missing names to write.
+		int missing = 0;
+		for (int i = 0; i < fixed.length; i++) {
+			Fixed binding = fixed[i];
+			if (!input.hasBinding(binding.name)) {
+				missing |= 1 << i;
+			} else {
+				Value incoming = input.getValue(binding.name);
+				if (incoming == null || !RestrictionFrame.sameTerm(binding.value, incoming)) {
 					return null;
 				}
-			} else {
-				if (copy == null) {
-					copy = context.createBindingSet(input);
-				}
-				copy.addBinding(name, var.getValue());
 			}
 		}
-		return copy == null ? input : copy;
+		if (missing == 0) {
+			return input;
+		}
+		MutableBindingSet copy = context.createBindingSet(input);
+		while (missing != 0) {
+			fixed[Integer.numberOfTrailingZeros(missing)].add.accept(copy);
+			missing &= missing - 1;
+		}
+		return copy;
 	}
 }

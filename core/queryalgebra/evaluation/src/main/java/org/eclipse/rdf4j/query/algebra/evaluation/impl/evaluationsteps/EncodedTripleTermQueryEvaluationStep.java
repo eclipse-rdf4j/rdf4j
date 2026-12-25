@@ -37,7 +37,7 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 	private final Var predVar;
 	private final TripleSource tripleSource;
 	private final QueryEvaluationContext context;
-	private final Var[] fixedVariables;
+	private final TripleTermBindings fixedBindings;
 
 	public EncodedTripleTermQueryEvaluationStep(Var subjVar, Var predVar, Var objVar, Var extVar,
 			TripleSource tripleSource, QueryEvaluationContext context) {
@@ -47,12 +47,12 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		this.predVar = predVar;
 		this.tripleSource = tripleSource;
 		this.context = context;
-		this.fixedVariables = TripleTermBindings.fixedVariables(subjVar, predVar, objVar, extVar);
+		this.fixedBindings = TripleTermBindings.prepare(context, tripleSource, subjVar, predVar, objVar, extVar);
 	}
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet input) {
-		BindingSet bindings = TripleTermBindings.merge(input, fixedVariables, context);
+		BindingSet bindings = fixedBindings.merge(input, context);
 		if (bindings == null) {
 			return EMPTY_ITERATION;
 		}
@@ -60,6 +60,12 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
 		final Value extValue = StrictEvaluationStrategy.getVarValue(extVar, bindings);
+		if ((subjValue != null && !(subjValue instanceof Resource))
+				|| (predValue != null && !(predValue instanceof IRI))
+				|| (extValue != null && !(extValue instanceof Resource))) {
+			return EMPTY_ITERATION;
+		}
+
 		// standard reification iteration
 		// 1. walk over resources used as subjects of (x rdf:type rdf:PROPOSITION_FORM)
 		final CloseableIteration<? extends Resource> iter = new ConvertingIteration<Statement, Resource>(

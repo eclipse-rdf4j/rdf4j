@@ -12,12 +12,18 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -28,6 +34,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.base.AbstractIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -343,12 +350,21 @@ public class EvaluationStrategyWithTripleTermsTest {
 	 * @param nativeSupport
 	 */
 	private TripleSource createSource(boolean nativeSupport) {
+		return createSource(nativeSupport, null);
+	}
+
+	private TripleSource createSource(boolean nativeSupport, Function<Value, Value> capturer) {
 		if (nativeSupport) {
 			return new NativeTripleTermSource() {
 
 				@Override
 				public ValueFactory getValueFactory() {
 					return vf;
+				}
+
+				@Override
+				public Function<Value, Value> getValueCapturer() {
+					return capturer;
 				}
 
 				@Override
@@ -370,6 +386,11 @@ public class EvaluationStrategyWithTripleTermsTest {
 				@Override
 				public ValueFactory getValueFactory() {
 					return vf;
+				}
+
+				@Override
+				public Function<Value, Value> getValueCapturer() {
+					return capturer;
 				}
 
 				@Override
@@ -431,6 +452,124 @@ public class EvaluationStrategyWithTripleTermsTest {
 				assertThat(row.getValue("p")).isEqualTo(p);
 			});
 		}
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void repeatedFixedObjectMustFitEveryPositionBeforeLookup(boolean nativeSupport) {
+		baseSource = mock(CommonBaseSource.class);
+		var strategy = new StrictEvaluationStrategy(createSource(nativeSupport), null);
+		Value literal = vf.createLiteral("v");
+		Value blank = vf.createBNode();
+		assertAll(
+				() -> assertNoMatch(strategy, new TripleRef(Var.of("x"), Var.of("p"), Var.of("x", literal), null)),
+				() -> assertNoMatch(strategy, new TripleRef(Var.of("s"), Var.of("x"), Var.of("x", literal), null)),
+				() -> assertNoMatch(strategy, new TripleRef(Var.of("s"), Var.of("x"), Var.of("x", blank), null)),
+				() -> assertNoMatch(strategy,
+						new TripleRef(Var.of("s"), Var.of("p"), Var.of("x", literal), Var.of("x"))));
+		verifyNoInteractions(baseSource);
+	}
+
+	private void assertNoMatch(EvaluationStrategy strategy, TripleRef ref) {
+		try (var rows = strategy.precompile(ref).evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(rows.hasNext()).isFalse();
+		}
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void compatibleRepeatedFixedNamesAndSameSpellingConstant(boolean nativeSupport) {
+		var strategy = new StrictEvaluationStrategy(createSource(nativeSupport), null);
+		IRI p = vf.createIRI("urn:p");
+		IRI a = vf.createIRI("urn:a");
+		triples.put(vf.createIRI("urn:match"), vf.createTripleTerm(a, p, p));
+		var ref = new TripleRef(Var.of("x", a, true, true), Var.of("x"), Var.of("x", p), null);
+		try (var rows = strategy.precompile(ref).evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(rows.stream().toList()).singleElement().satisfies(row -> {
+				assertThat(row.getBindingNames()).containsExactly("x");
+				assertThat(row.getValue("x")).isEqualTo(p);
+			});
+		}
+		var unbound = new TripleRef(Var.of("x", a, true, true), Var.of("x"), Var.of("o"), null);
+		try (var rows = strategy.precompile(unbound).evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(rows.stream().map(row -> row.getValue("x")).toList())
+					.containsExactlyInAnyOrder(p, p, vf.createIRI("urn:q"));
+		}
+		assertNoMatch(strategy, new TripleRef(Var.of("x", a), Var.of("p"), Var.of("x", p), null));
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void presentNullFixedBindingConflictsRegardlessOfOrderOrLayout(boolean nativeSupport) {
+		var strategy = new StrictEvaluationStrategy(createSource(nativeSupport), null);
+		var minimal = new QueryEvaluationContext.Minimal(null);
+		var array = new ArrayBindingBasedQueryEvaluationContext(minimal, new String[] { "s", "p", "o", "e" }, null);
+		var ref = new TripleRef(Var.of("s", vf.createIRI("urn:a")), Var.of("p", vf.createIRI("urn:p")), Var.of("o"),
+				Var.of("e"));
+		for (var context : List.of(minimal, array)) {
+			var step = strategy.precompile(ref, context);
+			for (String name : List.of("s", "p")) {
+				var input = new QueryBindingSet();
+				input.setBinding(name, null);
+				try (var rows = step.evaluate(input)) {
+					assertThat(rows.hasNext()).as("%s, present-null %s", context.getClass().getSimpleName(), name)
+							.isFalse();
+				}
+				assertThat(input.getBindingNames()).containsExactly(name);
+				assertThat(input.hasBinding(name)).isTrue();
+				assertThat(input.getValue(name)).isNull();
+			}
+		}
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void captureMissingFixedBindingButKeepEqualIncomingRepresentative(boolean nativeSupport) {
+		class BorrowedIRI extends AbstractIRI {
+			boolean live = true;
+
+			@Override
+			public String getNamespace() {
+				return "urn:";
+			}
+
+			@Override
+			public String getLocalName() {
+				if (!live) {
+					throw new IllegalStateException("read view is closed");
+				}
+				return "p";
+			}
+		}
+
+		var borrowed = new BorrowedIRI();
+		var captures = new AtomicInteger();
+		var source = createSource(nativeSupport, value -> {
+			if (value == borrowed) {
+				captures.incrementAndGet();
+				return vf.createIRI(value.stringValue());
+			}
+			return value;
+		});
+		var ref = new TripleRef(Var.of("s"), Var.of("p", borrowed), Var.of("o"), null);
+		var step = new StrictEvaluationStrategy(source, null).precompile(ref);
+		IRI equalIncoming = vf.createIRI("urn:p");
+		try (var rows = step.evaluate(createWithVarValue(ref.getPredicateVar(), equalIncoming))) {
+			assertThat(rows.stream().toList()).hasSize(2)
+					.allSatisfy(row -> assertThat(row.getValue("p")).isSameAs(equalIncoming));
+		}
+		assertThat(captures).hasValue(0);
+		List<BindingSet> results;
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			results = rows.stream().toList();
+		}
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(rows.stream().count()).isEqualTo(2);
+		}
+		borrowed.live = false;
+		assertThat(results).hasSize(2)
+				.allSatisfy(row -> assertThat(row.getValue("p").stringValue()).isEqualTo("urn:p"));
+		assertThat(captures).hasValue(1);
 	}
 
 	@ParameterizedTest(name = "nativeSupport={0}")

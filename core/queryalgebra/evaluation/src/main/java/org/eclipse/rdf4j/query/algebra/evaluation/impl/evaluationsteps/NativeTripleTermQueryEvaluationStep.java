@@ -34,7 +34,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final Var subjVar;
 	private final NativeTripleTermSource tripleSource;
 	private final QueryEvaluationContext context;
-	private final Var[] fixedVariables;
+	private final TripleTermBindings fixedBindings;
 
 	public NativeTripleTermQueryEvaluationStep(Var subjVar, Var predVar, Var objVar, Var extVar,
 			NativeTripleTermSource tripleSource, QueryEvaluationContext context) {
@@ -44,12 +44,12 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.subjVar = subjVar;
 		this.tripleSource = tripleSource;
 		this.context = context;
-		this.fixedVariables = TripleTermBindings.fixedVariables(subjVar, predVar, objVar, extVar);
+		this.fixedBindings = TripleTermBindings.prepare(context, tripleSource, subjVar, predVar, objVar, extVar);
 	}
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet input) {
-		BindingSet bindings = TripleTermBindings.merge(input, fixedVariables, context);
+		BindingSet bindings = fixedBindings.merge(input, context);
 		if (bindings == null) {
 			return EMPTY_ITERATION;
 		}
@@ -82,7 +82,9 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		// The extVar can be bound to:
 		// - TripleTerm values: For direct triple term object/subject usage
 		// - Resource reifiers: For reification statement patterns
-		if (extValue != null && !(extValue instanceof Resource) && !(extValue instanceof TripleTerm)) {
+		if ((subjValue != null && !(subjValue instanceof Resource))
+				|| (predValue != null && !(predValue instanceof IRI))
+				|| (extValue != null && !(extValue instanceof Resource) && !(extValue instanceof TripleTerm))) {
 			return EMPTY_ITERATION;
 		}
 
