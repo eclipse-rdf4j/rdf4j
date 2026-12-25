@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32C;
 
 import org.eclipse.rdf4j.sail.lmdb.util.UninterruptibleFileAccess;
@@ -101,7 +102,8 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 			long directoryLength;
 			long declaredFileLength;
 			int directoryChecksum;
-			try (MappedRegion mappedHeader = MappedRegion.map(channel, 0L, HEADER_BYTES)) {
+			MappedBlockRegistry mappedDataBlocks = new MappedBlockRegistry();
+			try (MappedRegion mappedHeader = MappedRegion.map(channel, mappedDataBlocks, 0L, HEADER_BYTES)) {
 				ByteBuffer mapped = mappedHeader.buffer();
 				byte[] headerBytes = new byte[HEADER_BYTES];
 				mapped.duplicate().get(headerBytes);
@@ -131,12 +133,12 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 			validateHeader(generationId, shardId, snapshotEpoch, maximumTermId, rowCount, columnCount,
 					directoryOffset, directoryLength, declaredFileLength, actualLength);
 
-			MappedBlockRegistry mappedDataBlocks = new MappedBlockRegistry();
 			RegionTracker occupiedRegions = new RegionTracker();
 			occupiedRegions.add(0L, HEADER_BYTES);
 			occupiedRegions.add(directoryOffset, declaredFileLength);
 			ColumnReader[] columns;
-			try (MappedRegion mappedDirectory = MappedRegion.map(channel, directoryOffset, directoryLength)) {
+			try (MappedRegion mappedDirectory = MappedRegion.map(channel, mappedDataBlocks, directoryOffset,
+					directoryLength)) {
 				ByteBuffer directory = mappedDirectory.buffer();
 				if (directoryChecksum != checksum(directory.duplicate())) {
 					throw new IOException("Frontier statistics shard directory checksum mismatch");
@@ -190,6 +192,16 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 
 	public int mappedDataBlockCount() {
 		return mappedDataBlocks.count();
+	}
+
+	/**
+	 * Returns how many native mappings this shard has made since the start of {@link #open(Path)} and not unmapped,
+	 * whether or not it still uses them. Unlike {@link #mappedDataBlockCount()} it counts a mapping that several blocks
+	 * share once. {@link #close()} leaves the mappings of the data blocks to the garbage collector, so the number has a
+	 * meaning only while the shard is open.
+	 */
+	int nativeMappingCount() {
+		return mappedDataBlocks.nativeMappingCount();
 	}
 
 	public ColumnReader column(int columnId) {
@@ -385,8 +397,8 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 			}
 			occupiedRegions.ensureAdditionalCapacity(blockCount + (blockCount == 0 ? 0 : 1));
 			BlockReader[] blocks;
-			try (MappedRegion mappedBlockDirectory = MappedRegion.map(channel, blockDirectoryOffset,
-					blockDirectoryLength)) {
+			try (MappedRegion mappedBlockDirectory = MappedRegion.map(channel, mappedDataBlocks,
+					blockDirectoryOffset, blockDirectoryLength)) {
 				ByteBuffer blockDirectory = mappedBlockDirectory.buffer();
 				if (blockDirectoryChecksum != checksum(blockDirectory.duplicate())) {
 					throw new IOException(
@@ -650,9 +662,9 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 	 * Every query thread that reads this shard maps through the same channel, and an interrupted thread that used the
 	 * channel itself would close it for all of them.
 	 */
-	private static MappedByteBuffer mapUninterruptibly(FileChannel channel, long offset, long length)
-			throws IOException {
-		return UninterruptibleFileAccess.call(() -> channel.map(FileChannel.MapMode.READ_ONLY, offset, length));
+	private static MappedByteBuffer mapUninterruptibly(FileChannel channel, MappedBlockRegistry registry, long offset,
+			long length) throws IOException {
+		return UninterruptibleFileAccess.call(() -> registry.map(channel, offset, length));
 	}
 
 	private static final class BlockReader implements MappingReference {
@@ -712,7 +724,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 				 * valueMask.
 				 */
 				int mappedLength = Math.addExact(dataLength, DATA_READ_AHEAD_BYTES);
-				dedicated = mapUninterruptibly(context.channel, dataOffset, mappedLength);
+				dedicated = mapUninterruptibly(context.channel, context.registry, dataOffset, mappedLength);
 				current = dedicated.order(ByteOrder.LITTLE_ENDIAN);
 			} else {
 				ByteBuffer window = shared.mappedData().duplicate();
@@ -740,7 +752,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 				return current;
 			} finally {
 				if (!retained && dedicated != null) {
-					BufferCleaner.clean(dedicated);
+					context.registry.unmap(dedicated);
 				}
 			}
 		}
@@ -833,7 +845,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 		private synchronized ByteBuffer mapData() throws IOException {
 			ByteBuffer current = data;
 			if (current == null) {
-				MappedByteBuffer mapped = mapUninterruptibly(channel, dataOffset, mappedLength);
+				MappedByteBuffer mapped = mapUninterruptibly(channel, registry, dataOffset, mappedLength);
 				current = mapped.order(ByteOrder.LITTLE_ENDIAN);
 				if (registry.registerMapping(this)) {
 					data = current;
@@ -854,6 +866,25 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 		private int size;
 		private volatile int mappedCount;
 		private boolean sealed;
+		private final AtomicInteger nativeMappings = new AtomicInteger();
+
+		/** The only place where a shard maps a part of its file. */
+		private MappedByteBuffer map(FileChannel channel, long offset, long length) throws IOException {
+			MappedByteBuffer mapping = channel.map(FileChannel.MapMode.READ_ONLY, offset, length);
+			nativeMappings.incrementAndGet();
+			return mapping;
+		}
+
+		/** The only place where a shard unmaps a part of its file; to be called once per mapping. */
+		private void unmap(MappedByteBuffer mapping) {
+			if (BufferCleaner.clean(mapping)) {
+				nativeMappings.decrementAndGet();
+			}
+		}
+
+		private int nativeMappingCount() {
+			return nativeMappings.get();
+		}
 
 		private synchronized boolean registerBlock(BlockReader reader) {
 			if (!register(reader)) {
@@ -908,16 +939,19 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 
 		private static final int HEAP_READ_LIMIT = DATA_BLOCK_BYTES;
 
+		private final MappedBlockRegistry registry;
 		private final MappedByteBuffer mapping;
 		private final ByteBuffer buffer;
 		private boolean closed;
 
-		private MappedRegion(MappedByteBuffer mapping, ByteBuffer buffer) {
+		private MappedRegion(MappedBlockRegistry registry, MappedByteBuffer mapping, ByteBuffer buffer) {
+			this.registry = registry;
 			this.mapping = mapping;
 			this.buffer = buffer;
 		}
 
-		private static MappedRegion map(FileChannel channel, long offset, long length) throws IOException {
+		private static MappedRegion map(FileChannel channel, MappedBlockRegistry registry, long offset, long length)
+				throws IOException {
 			int size = Math.toIntExact(length);
 			if (size <= HEAP_READ_LIMIT) {
 				ByteBuffer buffer = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN);
@@ -934,10 +968,10 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 					position += read;
 				}
 				buffer.flip();
-				return new MappedRegion(null, buffer);
+				return new MappedRegion(registry, null, buffer);
 			}
-			MappedByteBuffer mapped = channel.map(FileChannel.MapMode.READ_ONLY, offset, length);
-			return new MappedRegion(mapped, mapped.order(ByteOrder.BIG_ENDIAN));
+			MappedByteBuffer mapped = registry.map(channel, offset, length);
+			return new MappedRegion(registry, mapped, mapped.order(ByteOrder.BIG_ENDIAN));
 		}
 
 		private ByteBuffer buffer() {
@@ -949,7 +983,7 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 			if (!closed) {
 				closed = true;
 				if (mapping != null) {
-					BufferCleaner.clean(mapping);
+					registry.unmap(mapping);
 				}
 			}
 		}
@@ -977,16 +1011,19 @@ public final class FrontierStatisticsShard implements AutoCloseable {
 			}
 		}
 
-		private static void clean(ByteBuffer buffer) {
+		/** Returns whether the buffer was unmapped; without the entry point that is left to the garbage collector. */
+		private static boolean clean(ByteBuffer buffer) {
 			MethodHandle cleaner = INVOKE_CLEANER;
-			if (cleaner != null) {
-				try {
-					cleaner.invokeExact(buffer);
-				} catch (RuntimeException | Error failure) {
-					throw failure;
-				} catch (Throwable failure) {
-					throw new IllegalStateException("unable to unmap Frontier statistics metadata", failure);
-				}
+			if (cleaner == null) {
+				return false;
+			}
+			try {
+				cleaner.invokeExact(buffer);
+				return true;
+			} catch (RuntimeException | Error failure) {
+				throw failure;
+			} catch (Throwable failure) {
+				throw new IllegalStateException("unable to unmap Frontier statistics metadata", failure);
 			}
 		}
 	}
