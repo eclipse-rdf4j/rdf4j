@@ -200,16 +200,21 @@ final class LmdbDigitRegions implements AutoCloseable {
 		checkpoint();
 		sort(ids);
 		int unique = 0;
+		long differences = 0;
 		for (int i = 0; i < ids.length; i++) {
 			if ((i & 1023) == 0) {
 				checkpoint();
 			}
 			long id = ids[i];
 			if (unique == 0 || id != ids[unique - 1]) {
+				differences |= id ^ ids[0];
 				ids[unique++] = id;
 			}
 		}
-		long span = ids[unique - 1] - ids[0];
+		// Prove the alignment across the entire list. Even equal endpoint tags can enclose
+		// differently encoded values. Subtract before shifting to preserve unsigned spans.
+		int shift = differences == 0 ? 0 : Long.numberOfTrailingZeros(differences);
+		long span = (ids[unique - 1] - ids[0]) >>> shift;
 		int width = Math.max(1, (Long.SIZE - Long.numberOfLeadingZeros(span) + 7) / 8);
 		int length = Math.multiplyExact(width, unique);
 		var reservation = account.tryChargeSearch(256L + length);
@@ -222,13 +227,13 @@ final class LmdbDigitRegions implements AutoCloseable {
 				if ((i & 1023) == 0) {
 					checkpoint();
 				}
-				long offset = ids[i] - ids[0];
+				long offset = (ids[i] - ids[0]) >>> shift;
 				for (int j = 0; j < width; j++) {
 					data[at++] = (byte) offset;
 					offset >>>= 8;
 				}
 			}
-			replace(key, new Posting(reservation, ids[0], width, data));
+			replace(key, new Posting(reservation, ids[0], shift, width, data));
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
@@ -256,13 +261,15 @@ final class LmdbDigitRegions implements AutoCloseable {
 
 	static final class Posting extends Entry {
 		private final long first;
+		private final int shift;
 		private final int width;
 		private final byte[] data;
 		private final int size;
 
-		private Posting(Charge charge, long first, int width, byte[] data) {
+		private Posting(Charge charge, long first, int shift, int width, byte[] data) {
 			super(charge);
 			this.first = first;
+			this.shift = shift;
 			this.width = width;
 			this.data = data;
 			size = data.length / width;
@@ -299,7 +306,7 @@ final class LmdbDigitRegions implements AutoCloseable {
 						for (int j = 0; j < width; j++) {
 							offset = offset << 8 | (data[--at] & 255L);
 						}
-						batch[i] = first + offset;
+						batch[i] = first + (offset << shift);
 					}
 					// A failed checkpoint cannot consume an unreturned prefix.
 					if (position == 0 && count != 0) {

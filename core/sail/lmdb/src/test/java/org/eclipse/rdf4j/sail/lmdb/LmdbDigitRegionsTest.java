@@ -33,6 +33,61 @@ class LmdbDigitRegionsTest {
 	private static final char[] HOT = "0082-0082".toCharArray();
 	private static final char[] SIBLING = "7773".toCharArray();
 
+	@Test
+	void alignedOffsetsFitTwoBytesAcrossZero() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long[] sorted = LongStream.rangeClosed(-2048, 2048).map(i -> (i << 14) + 9).toArray();
+		try (var regions = LmdbDigitRegions.create(account, 10_000);
+				var scratch = account.tryChargeSearch(LmdbDigitRegions.scratchBytes(sorted.length + 1))) {
+			assertNotNull(regions);
+			assertNotNull(scratch);
+			long[] input = LongStream.rangeClosed(0, sorted.length)
+					.map(i -> sorted[(int) ((i * 7) % sorted.length)])
+					.toArray();
+			long allowance = 256L + 2L * sorted.length;
+			try (var pressure = account.tryCharge(MemoryKind.BASE, account.availableBytes() - allowance)) {
+				assertNotNull(pressure);
+				regions.publish(82, input);
+				var posting = regions.probe("0082");
+				assertNotNull(posting);
+				long[] result = new long[sorted.length];
+				var cursor = posting.open(null);
+				assertEquals(sorted.length, cursor.applyAsInt(result));
+				assertArrayEquals(sorted, result);
+				assertEquals(0, cursor.applyAsInt(result));
+				assertEquals(0, account.searchBudgetRefusals());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void matchingEndpointsDoNotHideUnalignedInteriorIds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var regions = LmdbDigitRegions.create(account, 10_000)) {
+			assertNotNull(regions);
+			long[] expected = { Long.MIN_VALUE + 9, -7, 9, 10, Long.MAX_VALUE - 16_374 };
+			regions.publish(82, expected.clone());
+			regions.publish(83, new long[] { 9, 9, Long.MIN_VALUE + 9 });
+			regions.publish(84, new long[] { 9, 9 });
+			for (var key : new String[] { "0082", "0083", "0084" }) {
+				long[] ids = switch (key) {
+				case "0082" -> expected;
+				case "0083" -> new long[] { Long.MIN_VALUE + 9, 9 };
+				default -> new long[] { 9 };
+				};
+				var cursor = regions.probe(key).open(null);
+				long[] batch = new long[1];
+				for (long id : ids) {
+					assertEquals(1, cursor.applyAsInt(batch));
+					assertEquals(id, batch[0]);
+				}
+				assertEquals(0, cursor.applyAsInt(batch));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static LmdbTrigramIndex index(LmdbAdjacencyMemoryAccount account) {
 		var result = LmdbTrigramIndex.digitsOnly(account, 65_536, LmdbTrigramIndex.Alphabet.of(""));
 		assertNotNull(result);
