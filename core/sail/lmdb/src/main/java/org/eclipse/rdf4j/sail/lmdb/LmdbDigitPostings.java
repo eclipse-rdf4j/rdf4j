@@ -59,6 +59,74 @@ final class LmdbDigitPostings implements AutoCloseable {
 		previous = new long[keys];
 	}
 
+	/**
+	 * Admission counts rows containing a window, not occurrences in a long label. Retain every window until promotion.
+	 * If the bounded sample fills, the caller must abandon this index.
+	 */
+	static final class Sample implements AutoCloseable {
+		static final int ROWS = 8192;
+		private static final int REQUIRED = ROWS / 4;
+		private static final int WINDOWS = REQUIRED * 8;
+		private static final int KEY_BITS = 17; // 100,000 possible five-digit keys
+
+		private final Charge charge;
+		private final long[] ids = new long[REQUIRED];
+		private final int[] windows = new int[WINDOWS];
+		private int rows;
+		private int size;
+
+		static Sample create(LmdbAdjacencyMemoryAccount account) {
+			var charge = account.tryChargeSearch(256L + REQUIRED * Long.BYTES + WINDOWS * Integer.BYTES);
+			if (charge == null) {
+				return null;
+			}
+			try {
+				return new Sample(charge);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+
+		private Sample(Charge charge) {
+			this.charge = charge;
+		}
+
+		boolean record(int key, long id, boolean first) {
+			if (size == WINDOWS) {
+				return false;
+			}
+			if (first) {
+				ids[rows++] = id;
+			}
+			windows[size++] = ((rows - 1) << KEY_BITS) | key;
+			return true;
+		}
+
+		boolean dense() {
+			return rows == REQUIRED;
+		}
+
+		boolean replay(LmdbDigitPostings target, int limit) {
+			for (int i = 0; i < size; i++) {
+				int entry = windows[i];
+				if (!target.append(entry & ((1 << KEY_BITS) - 1), ids[entry >>> KEY_BITS], limit)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		long bytes() {
+			return charge.bytes();
+		}
+
+		@Override
+		public void close() {
+			charge.close();
+		}
+	}
+
 	private static final class Slab {
 		final Charge charge;
 		final byte[] data = new byte[SLAB];

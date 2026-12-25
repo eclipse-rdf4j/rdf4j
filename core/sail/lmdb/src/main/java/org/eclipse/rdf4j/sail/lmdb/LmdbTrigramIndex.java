@@ -59,6 +59,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private LmdbLexicalAnchors anchors;
 	private LmdbDigitPostings digits;
 	private int digitWidth;
+	private int sampleRemaining;
+	private LmdbDigitPostings.Sample digitSample;
 
 	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size) {
 		this.account = account;
@@ -130,6 +132,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
 		if (index != null && Boolean.getBoolean("rdf4j.lmdb.adjacency.digitPostings")) {
 			index.digitWidth = keys <= 2_097_152 ? 4 : 5;
+			if (keys >= LmdbDigitPostings.Sample.ROWS) {
+				index.sampleRemaining = LmdbDigitPostings.Sample.ROWS;
+			}
 		}
 		return index;
 	}
@@ -180,6 +185,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	long bytes() {
 		long retained = bytes + anchors.bytes() + (digits == null ? 0 : digits.bytes());
+		if (digitSample != null) {
+			retained += digitSample.bytes();
+		}
 		for (Block block : blocks) {
 			if (block != null) {
 				retained += block.postingBytes;
@@ -296,6 +304,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int keys = digitWidth == 4 ? 10_000 : 100_000;
 		int run = 0;
 		int key = 0;
+		boolean first = true;
 		for (int i = 0; i < units; i++) {
 			int digit = text[i] - '0';
 			if (digit < 0 || digit > 9) {
@@ -305,6 +314,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			key = (key * 10 + digit) % keys;
 			if (++run >= digitWidth) {
+				if (sampleRemaining > 0) {
+					if (digitSample == null) {
+						digitSample = LmdbDigitPostings.Sample.create(account);
+					}
+					if (digitSample == null || !digitSample.record(key, id, first)) {
+						discardDigits();
+						return;
+					}
+					first = false;
+					if (digitSample.dense()) {
+						digits = LmdbDigitPostings.create(account, keys);
+						if (digits == null || !digitSample.replay(digits, POSTING_LIMIT)) {
+							discardDigits();
+							return;
+						}
+						digitSample.close();
+						digitSample = null;
+						sampleRemaining = 0;
+					}
+					continue;
+				}
 				if (digits == null) {
 					digits = LmdbDigitPostings.create(account, keys);
 				}
@@ -318,6 +348,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private void discardDigits() {
 		digitWidth = 0;
+		sampleRemaining = 0;
+		if (digitSample != null) {
+			digitSample.close();
+			digitSample = null;
+		}
 		if (digits != null) {
 			digits.close();
 			digits = null;
@@ -333,11 +368,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void adjust(long id, char[] text, int units, long delta, boolean recordId) {
+		if (recordId && digitWidth != 0 && delta != 0) {
+			if (units >= digitWidth) {
+				addDigits(id, text, units);
+			}
+			if (sampleRemaining > 0 && --sampleRemaining == 0) {
+				discardDigits();
+			}
+		}
 		if (units < 2 || delta == 0) {
 			return;
-		}
-		if (recordId && digitWidth != 0 && units >= digitWidth) {
-			addDigits(id, text, units);
 		}
 		if (recordId && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
@@ -990,6 +1030,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void sealWorker() {
+		if (digitSample != null) {
+			discardDigits();
+		}
 		anchors.sealWorker();
 	}
 
@@ -1009,9 +1052,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		// Only an exclusive worker transfer preserves the complete digit stream.
 		// A fold that borrows its input must decline until it has its own coverage proof.
-		if (!consume || digitWidth != part.digitWidth) {
+		if (!consume || digitWidth != part.digitWidth || digitSample != null || part.digitSample != null) {
 			discardDigits();
 		} else if (part.digits != null) {
+			sampleRemaining = 0;
 			if (digits == null) {
 				digits = part.digits;
 			} else {

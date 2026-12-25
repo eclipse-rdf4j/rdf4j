@@ -48,6 +48,97 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void denseDigitSampleReplaysEveryWindowAtTheBoundary() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			index.add(1, "01234-5678".toCharArray(), 10, 1);
+			for (int i = 2; i <= 6145; i++) {
+				index.add(i, "a".toCharArray(), 1, 1);
+			}
+			for (int i = 6146; i < 8192; i++) {
+				index.add(i, "3333".toCharArray(), 4, 1);
+			}
+			assertNull(index.candidates("0123", false));
+			assertEquals(account.totalChargedBytes(), index.bytes());
+			index.add(8192, "09876-5678".toCharArray(), 10, 1);
+			assertArrayEquals(new long[] { 1 }, index.candidates("0123", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("1234", false));
+			assertArrayEquals(new long[] { 8192 }, index.candidates("0987", false));
+			assertArrayEquals(new long[] { 8192 }, index.candidates("9876", false));
+			assertArrayEquals(new long[] { 1, 8192 }, index.candidates("5678", false));
+			assertArrayEquals(new long[0], index.candidates("4567", false));
+			assertEquals(account.totalChargedBytes(), index.bytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void refusedDigitPromotionCannotPublishAnEmptyList() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			long base = account.totalChargedBytes();
+			for (int i = 0; i < 2047; i++) {
+				index.add(i, "0000".toCharArray(), 4, 1);
+			}
+			assertTrue(account.totalChargedBytes() > base);
+			try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - 220_000)) {
+				assertNotNull(held);
+				index.add(2047, "8888".toCharArray(), 4, 1);
+				assertTrue(account.searchBudgetRefusals() > 0);
+			}
+			assertEquals(base, account.totalChargedBytes());
+			index.add(2048, "9999".toCharArray(), 4, 1);
+			index.sealWorker();
+			assertNull(index.candidates("0000", false));
+			assertNull(index.candidates("8888", false));
+			assertNull(index.candidates("9999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void aLongDigitRunDoesNotQualifyAnEntirePredicate() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, 0, 1_528_985)) {
+			char[] longRun = "0123456789".repeat(2000).toCharArray();
+			index.add(1, longRun, longRun.length, 1);
+			for (int i = 2; i < 4096; i++) {
+				index.add(i, "5678".toCharArray(), 4, 1);
+			}
+			assertNull(index.candidates("0123", false));
+			assertNull(index.profile("5678", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void sparseDigitSamplesReleaseStorageWithoutClaimingAbsence() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			index.add(1, "abc".toCharArray(), 3, 1);
+			long alphabet = account.totalChargedBytes();
+			index.add(2, "0824".toCharArray(), 4, 1);
+			for (int i = 3; i <= 8192; i++) {
+				index.add(i, "a".toCharArray(), 1, 1);
+			}
+			assertEquals(alphabet, account.totalChargedBytes());
+			index.add(8193, "0824".toCharArray(), 4, 1);
+			assertNull(index.candidates("0824", false));
+			assertNull(index.profile("0000", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void digitWindowsRetainCompleteWorkerIds() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		try (var index = LmdbTrigramIndex.create(account)) {
