@@ -470,6 +470,20 @@ final class NativeScalarPlan {
 		int first = Long.numberOfTrailingZeros(mask);
 		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
 		if (expression instanceof Compare compare) {
+			// The caller certifies both producers as packed xsd:string before installing the instruction.
+			// Only then is STR the identity, including for equality, prefixes and UTF-16 ordering.
+			var left = compare.getLeftArg();
+			var right = compare.getRightArg();
+			if (left instanceof Str || right instanceof Str) {
+				boolean forward = stringSlot(left, first) && stringSlot(right, second);
+				if (!forward && !(stringSlot(left, second) && stringSlot(right, first))) {
+					return null;
+				}
+				var op = forward ? compare.getOperator()
+						: LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator());
+				return new KernelScalar.OrderedPair(op, ValueIds.T_SHORTSTRING, ValueIds.T_SHORTSTRING, 0, false,
+						firstArg, secondArg);
+			}
 			if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
 				return new KernelScalar.LengthPair(compare.getOperator(), firstArg, secondArg);
 			}

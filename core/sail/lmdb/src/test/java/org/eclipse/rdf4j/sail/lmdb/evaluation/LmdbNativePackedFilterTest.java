@@ -615,6 +615,22 @@ class LmdbNativePackedFilterTest {
 				"STRLEN(?x) = STRLEN(?y)", "STRLEN(?z) < STRLEN(?y)");
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	void comparesCertifiedStringConversions(@TempDir File directory) {
+		var comparisons = new ArrayList<String>();
+		for (var op : CompareOp.values()) {
+			comparisons.add("STR(?x) " + op.getSymbol() + " ?y");
+			comparisons.add("?y " + op.getSymbol() + " STR(?x)");
+			comparisons.add("STR(?y) " + op.getSymbol() + " STR(?x)");
+		}
+		checkCertifiedStringPairs(directory, comparisons, "STR(?x) < ?y",
+				"STR(?x) = STR(?y)", "?z < STR(?y)");
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "STRSTARTS", "STRENDS", "CONTAINS" })
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -649,7 +665,7 @@ class LmdbNativePackedFilterTest {
 				con.begin();
 				for (var p : List.of(left, right)) {
 					var labels = List.of("", "a", "é", "😀", "a\0", "e\u0301", "東京", "abc123",
-							"\0", "\0a", "a😀b", "ab", "b", "京", "23");
+							"\0", "\0a", "a😀b", "ab", "b", "京", "23", "\uE000");
 					for (String label : labels) {
 						con.add(subject, p, VF.createLiteral(label));
 					}
@@ -671,7 +687,9 @@ class LmdbNativePackedFilterTest {
 							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 				}
 				for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
-					checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+					String work = checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+					assertThat(work).as("%s %s", route, comparison)
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 				}
 				for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
 					checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
@@ -715,7 +733,8 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
-	private static void checkPair(RepositoryConnection actual, RepositoryConnection generic, String text, String route,
+	private static String checkPair(RepositoryConnection actual, RepositoryConnection generic, String text,
+			String route,
 			boolean packed) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setForcedLmdbExecutionStrategy(route);
@@ -739,6 +758,7 @@ class LmdbNativePackedFilterTest {
 		if (route.startsWith("irAggregateParallel")) {
 			assertThat(plan).containsPattern("nativeIrParallelWorkersStartedActual=[2-4]\\b");
 		}
+		return plan;
 	}
 
 	@Test
