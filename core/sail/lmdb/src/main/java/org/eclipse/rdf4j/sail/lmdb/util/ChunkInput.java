@@ -62,8 +62,10 @@ public final class ChunkInput {
 	private static final int MAX_SINGLE_LOAD_BIT_WIDTH = 57;
 	private static final boolean NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
-	private ByteBuffer keyBuffer;
-	private ByteBuffer valueBuffer;
+	private long keyAddress;
+	private int keyLength;
+	private long valueAddress;
+	private int valueLength;
 	private int elements;
 	private int splitPoint;
 
@@ -90,9 +92,11 @@ public final class ChunkInput {
 	private final int[] searchColumns = new int[MAX_ELEMENTS];
 	private final long[] searchBounds = new long[MAX_ELEMENTS];
 
-	private ByteBuffer nativeKey; // native copies of the current sections if they are on the heap, allocated on first
-									// use
-	private ByteBuffer nativeValue;
+	// The buffers behind the addresses, so that they stay allocated: the caller's, or native copies of heap buffers.
+	private ByteBuffer keyBuffer;
+	private ByteBuffer valueBuffer;
+	private ByteBuffer keyCopy; // allocated on first use
+	private ByteBuffer valueCopy;
 
 	private long[] unpacked; // unpacked[element * unpackedStride + index], allocated on first use
 	private int unpackedStride;
@@ -129,8 +133,39 @@ public final class ChunkInput {
 	 * @param splitPoint  index at which the tuple is split between key and value storage
 	 */
 	public void reset(ByteBuffer keyBuffer, ByteBuffer valueBuffer, int elements, int splitPoint) {
+		if (!keyBuffer.isDirect()) {
+			keyBuffer = keyCopy = copyToNative(keyBuffer, keyCopy);
+		}
+		if (!valueBuffer.isDirect()) {
+			valueBuffer = valueCopy = copyToNative(valueBuffer, valueCopy);
+		}
+		reset(MemoryUtil.memAddress(keyBuffer), keyBuffer.remaining(), MemoryUtil.memAddress(valueBuffer),
+				valueBuffer.remaining(), elements, splitPoint);
 		this.keyBuffer = keyBuffer;
 		this.valueBuffer = valueBuffer;
+	}
+
+	/**
+	 * Resets this decoder so it can read a new chunk that lies in native memory, without the need for buffer objects.
+	 * The memory must stay valid while the chunk is read. Public only for the record iterators in the parent package,
+	 * which do this for every chunk they visit.
+	 *
+	 * @param keyAddress   native address of the chunk's last tuple
+	 * @param keyLength    length of the chunk's last tuple in bytes; 0 for a chunk without tuples
+	 * @param valueAddress native address of the encoded suffix columns of the other tuples
+	 * @param valueLength  length of the encoded suffix columns in bytes; 0 if there are no other tuples
+	 * @param elements     number of elements in each tuple
+	 * @param splitPoint   index at which the tuple is split between key and value storage
+	 */
+	@InternalUseOnly
+	public void reset(long keyAddress, int keyLength, long valueAddress, int valueLength, int elements,
+			int splitPoint) {
+		this.keyAddress = keyAddress;
+		this.keyLength = keyLength;
+		this.valueAddress = valueAddress;
+		this.valueLength = valueLength;
+		keyBuffer = null;
+		valueBuffer = null;
 		this.elements = elements;
 		this.splitPoint = splitPoint;
 		initialised = false;
@@ -208,14 +243,12 @@ public final class ChunkInput {
 		initialised = true;
 		final int n = elements;
 		final int sp = splitPoint;
-		final ByteBuffer kb = keyBuffer;
-		if (!kb.hasRemaining()) {
+		if (keyLength == 0) {
 			empty = true;
 			return;
 		}
 		final long[] key = keyTuple;
-		nativeKey = toNative(kb, nativeKey);
-		long address = MemoryUtil.memAddress(kb.isDirect() ? kb : nativeKey);
+		long address = keyAddress;
 		for (int e = 0; e < n; e++) {
 			final int first = MemoryUtil.memGetByte(address) & 0xFF;
 			key[e] = Varint.readUnsigned(address, first);
@@ -223,13 +256,11 @@ public final class ChunkInput {
 			tuple[e] = key[e];
 		}
 
-		final ByteBuffer vb = valueBuffer;
-		if (!vb.hasRemaining()) {
+		if (valueLength == 0) {
 			return;
 		}
-		nativeValue = toNative(vb, nativeValue);
-		address = MemoryUtil.memAddress(vb.isDirect() ? vb : nativeValue);
-		final long end = address + vb.remaining();
+		address = valueAddress;
+		final long end = address + valueLength;
 		lastLoadAddress = end - Long.BYTES;
 		final int firstOfCount = MemoryUtil.memGetByte(address) & 0xFF;
 		final int count = (int) Varint.readUnsigned(address, firstOfCount);
@@ -250,21 +281,19 @@ public final class ChunkInput {
 			columnAddresses[e] = address;
 			address += ((long) bitWidths[e] * count + 7) >>> 3;
 		}
-		if (count < 0 || address > end || vb.remaining() < ChunkOutput.MIN_VALUE_LENGTH) {
+		if (count < 0 || address > end || valueLength < ChunkOutput.MIN_VALUE_LENGTH) {
 			initialised = false;
-			throw new IllegalStateException("Corrupt chunk: its value section has " + vb.remaining()
-					+ " bytes, but its columns end at byte " + (address - end + vb.remaining()));
+			throw new IllegalStateException("Corrupt chunk: its value section has " + valueLength
+					+ " bytes, but its columns end at byte " + (address - valueAddress));
 		}
 		valueCount = count;
 	}
 
-	/** Returns {@code copy}, grown if necessary, which holds the content of {@code source} if that is a heap buffer. */
-	private static ByteBuffer toNative(ByteBuffer source, ByteBuffer copy) {
-		if (source.isDirect()) {
-			return copy;
-		}
+	/** Copies a heap buffer to native memory, reusing {@code copy} if it is large enough. */
+	private static ByteBuffer copyToNative(ByteBuffer source, ByteBuffer copy) {
 		final int length = source.remaining();
 		final ByteBuffer target = copy == null || copy.capacity() < length ? ByteBuffer.allocateDirect(length) : copy;
+		target.clear().limit(length);
 		target.put(0, source, source.position(), length);
 		return target;
 	}
