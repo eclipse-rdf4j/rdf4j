@@ -880,6 +880,56 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void emptyBlocksNeedOnlyDescriptors() {
+		long[] bits = new long[7 * 64];
+		Arrays.fill(bits, 0, 64, -1L);
+		Arrays.fill(bits, 6 * 64, bits.length, -1L);
+		var domain = new CsfRootDomain(2, bits);
+		long before = CsfAdaptiveMemory.claimedBytes();
+		long routeBytes = CsfRootDomain.Route.REGULAR_BYTES;
+		assertThat(CsfAdaptiveMemory.tryClaim(CsfRootDomain.membershipBytes(bits.length) + routeBytes)).isPositive();
+		var route = new CsfRootDomain.Route(domain, 0);
+		try {
+			// Seven descriptors, directory and eight sampled rank intervals.
+			assertThat(CsfAdaptiveMemory.claimedBytes() - before).isLessThanOrEqualTo(7 * 48L + 200 + 80 + routeBytes);
+			assertThat(domain.select(4096)).isEqualTo(key(6 * 4096));
+			assertThat(domain.rank(key(3 * 4096))).isEqualTo(-1);
+			long[] changed = bits.clone();
+			changed[3 * 64] = 1;
+			var edited = new CsfRootDomain(2, changed, null, domain);
+			assertThat(edited.blockAt(2)).isSameAs(domain.blockAt(2));
+			assertThat(edited.blockAt(3)).isNotSameAs(domain.blockAt(3));
+			assertThat(edited.select(4096)).isEqualTo(key(3 * 4096));
+			assertThat(edited.select(4097)).isEqualTo(domain.select(4096));
+		} finally {
+			route.release();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void selectCrossesRepeatedBlockPrefixesAndUnsampledTail() {
+		for (long base : new long[] { 0, 2, 6 }) {
+			for (int length : new int[] { 449, 1025 }) {
+				long[] bits = new long[length];
+				Arrays.fill(bits, 0, 33, -1L);
+				Arrays.fill(bits, length - 65, length - 1, 0x5555555555555555L);
+				bits[length - 1] = Long.MIN_VALUE;
+				var domain = new CsfRootDomain(base, bits);
+				int rank = 0;
+				for (int word = 0; word < length; word++) {
+					for (long rest = bits[word]; rest != 0; rest &= rest - 1) {
+						int slot = 64 * word + Long.numberOfTrailingZeros(rest);
+						long expected = base == 0 ? key(slot / 2) + 4 * (slot & 1) : base + 128L * slot;
+						assertThat(domain.select(rank)).isEqualTo(expected);
+						assertThat(domain.rank(expected)).isEqualTo(rank++);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	void fullBlocksNeedOnlyDescriptors() {
 		for (int blocks : new int[] { 1, 2, 16 }) {
 			for (long base : new long[] { 0, 2 }) {

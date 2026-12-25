@@ -228,7 +228,7 @@ final class CsfRootDomain {
 			Change replacement = null;
 			for (int i = 0; i < BLOCK_WORDS; i++) {
 				if (bits[i] != (initial != null && i < initial.prefix.length ? initial.word(i) : 0)) {
-					var block = Block.full(bits, 0, BLOCK_WORDS) ? new Block(first)
+					var block = Block.uniform(bits, 0, BLOCK_WORDS, -1L) ? new Block(first)
 							: new Block(first, bits, 0, BLOCK_WORDS);
 					replacement = new Change(address, (int) source.lowerBound(address, sourceRows),
 							block.count - (initial == null ? 0 : initial.count), block);
@@ -387,7 +387,7 @@ final class CsfRootDomain {
 		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
 		long spare = 0;
-		if (wordCount < BLOCK_WORDS || wordCount == BLOCK_WORDS && !Block.full(bits, 0, wordCount)) {
+		if (wordCount < BLOCK_WORDS || wordCount == BLOCK_WORDS && !Block.uniform(bits, 0, wordCount, -1L)) {
 			words = bits;
 			blocks = null;
 			ranks = new int[wordCount];
@@ -407,7 +407,7 @@ final class CsfRootDomain {
 				int end = Math.min(wordCount, from + BLOCK_WORDS);
 				Block block = previous == null ? null : previous.match(first, wordShift, bits, from, end);
 				if (block == null) {
-					block = Block.full(bits, from, end) ? new Block(first)
+					block = Block.uniform(bits, from, end, -1L) ? new Block(first)
 							: new Block(first, bits, from, end);
 					if (interner != null) {
 						block = interner.internBlock(block);
@@ -537,6 +537,8 @@ final class CsfRootDomain {
 
 	static final class Block {
 		// Complete blocks share one word and the same local ranks regardless of resource kind or base.
+		private static final long[] EMPTY_WORD = { 0L };
+		private static final short[] EMPTY_PREFIX = new short[BLOCK_WORDS];
 		private static final long[] FULL_WORD = { -1L };
 		private static final short[] FULL_PREFIX = new short[BLOCK_WORDS];
 		static {
@@ -552,12 +554,12 @@ final class CsfRootDomain {
 		private final int hash;
 		private int owners;
 
-		private static boolean full(long[] source, int from, int end) {
+		private static boolean uniform(long[] source, int from, int end, long value) {
 			if (end - from != BLOCK_WORDS) {
 				return false;
 			}
 			for (int i = from; i < end; i++) {
-				if (source[i] != -1L) {
+				if (source[i] != value) {
 					return false;
 				}
 			}
@@ -575,6 +577,13 @@ final class CsfRootDomain {
 		private Block(long first, long[] source, int from, int end) {
 			this.first = first;
 			int length = end - from;
+			if (uniform(source, from, end, 0L)) {
+				bits = EMPTY_WORD;
+				prefix = EMPTY_PREFIX;
+				count = 0;
+				hash = 31 * Long.hashCode(first);
+				return;
+			}
 			// At most 4032 keys precede the last word. The top four bits can encode its selector.
 			prefix = new short[length];
 			long[] values = length > DICTIONARY_SIZE ? dictionary(source, from, end) : null;
@@ -604,7 +613,7 @@ final class CsfRootDomain {
 		}
 
 		private long retainedBytes() {
-			if (bits == FULL_WORD) {
+			if (bits == FULL_WORD || bits == EMPTY_WORD) {
 				return 48L;
 			}
 			return (80L + 8L * bits.length + 2L * prefix.length + 7L) & ~7L;
@@ -807,34 +816,64 @@ final class CsfRootDomain {
 	}
 
 	private long selectFromBitmap(int rank) {
-		// Predict a word for regularly spaced roots, then use exact prefixes even across empty blocks.
 		int group = (rank >>> RANGE_SHIFT) * 2;
 		int word;
 		if (selectRanges != null && group < selectRanges.length) {
 			int start = selectRanges[group];
 			long span = selectRanges[group + 1] - start + 1L;
-			long slot = start + ((span * (rank & RANGE_MASK)) >>> RANGE_SHIFT);
-			word = (int) (slot >>> 6);
+			word = (int) ((start + ((span * (rank & RANGE_MASK)) >>> RANGE_SHIFT)) >>> 6);
 		} else {
 			word = (int) (rank * wordsPerRow);
 		}
+		// Keep the one-probe path for regularly spaced roots.
+		int local = rank - beforeWord(word);
+		if (local >= 0) {
+			long bits = bitmapWord(word);
+			if (local < Long.bitCount(bits)) {
+				return keyAtSlot((long) word * 64 + (bits == -1L ? local : selectBit(bits, local)));
+			}
+		}
 		int low = rank >>> 6;
 		int high = wordCount;
-		while (low < high) {
-			int local = rank - beforeWord(word);
-			if (local < 0) {
-				high = word;
+		if (selectRanges != null) {
+			if (group < selectRanges.length) {
+				low = selectRanges[group] >>> 6;
+				high = (selectRanges[group + 1] >>> 6) + 1;
 			} else {
-				long bits = bitmapWord(word);
-				if (local < Long.bitCount(bits)) {
-					int bit = bits == -1L ? local : selectBit(bits, local);
-					return keyAtSlot((long) word * 64 + bit);
-				}
-				low = word + 1;
+				// The unsampled tail can start in the last sampled word.
+				low = selectRanges[selectRanges.length - 1] >>> 6;
 			}
-			word = (low + high) >>> 1;
 		}
-		throw new IllegalStateException("row rank outside root domain");
+		if (local < 0) {
+			high = word;
+		} else {
+			low = Math.max(low, word + 1);
+		}
+		if (blocks != null && words == null) {
+			// Find the last block starting at or before this rank. Empty blocks repeat prefixes.
+			int first = low / BLOCK_WORDS;
+			int last = (high - 1) / BLOCK_WORDS;
+			while (first < last) {
+				int mid = (first + last + 1) >>> 1;
+				if (ranks[mid] <= rank) {
+					first = mid;
+				} else {
+					last = mid - 1;
+				}
+			}
+			low = Math.max(low, first * BLOCK_WORDS);
+			high = Math.min(high, (first + 1) * BLOCK_WORDS);
+		}
+		// Flat and packed domains already have a direct per-word directory.
+		while (low + 1 < high) {
+			int mid = (low + high) >>> 1;
+			if (beforeWord(mid) <= rank) {
+				low = mid;
+			} else {
+				high = mid;
+			}
+		}
+		return keyAtSlot((long) low * 64 + selectBit(bitmapWord(low), rank - beforeWord(low)));
 	}
 
 	private long keyAtSlot(long position) {
