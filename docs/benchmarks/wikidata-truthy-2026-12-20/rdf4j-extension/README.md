@@ -1,6 +1,7 @@
 # RDF4J extension
 
-See [lexical search and reader reuse](native-a3fa0917.md) for the latest results,
+See [Truthy readiness and search](native-69e07545.md) for the latest results,
+[lexical search and reader reuse](native-a3fa0917.md),
 [search under memory pressure](native-df269441.md),
 [repeated catalogue searches](native-326c890b.md)
 and [native postings and identifiers](native-c786ac98.md) for all 141 queries,
