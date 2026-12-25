@@ -26,7 +26,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
-import static org.lwjgl.util.lmdb.LMDB.MDB_SET;
+import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
@@ -68,6 +68,7 @@ import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -638,7 +639,12 @@ class ValueStoreTermIndexRecoveryTest {
 			key.mv_size(keyBytes.remaining());
 			key.mv_data(keyBytes);
 			MDBVal value = MDBVal.calloc(stack);
-			assertEquals(MDB_SUCCESS, mdb_cursor_get(cursor, key, value, MDB_SET),
+			// A chunk's key is its last tuple: the first chunk whose key is at or above the tuple must hold it.
+			assertEquals(MDB_SUCCESS, mdb_cursor_get(cursor, key, value, MDB_SET_RANGE),
+					"the reindexed " + indexSpec + " index must hold a chunk at or above the term key");
+			int splitPoint = indexSpec.startsWith("c") ? 1 : 0;
+			assertEquals(0,
+					new ChunkInput(key.mv_data(), value.mv_data(), keyValues.length, splitPoint).seek(keyValues),
 					"the reindexed " + indexSpec + " key must retain its exact variable-length encoding");
 		} finally {
 			if (cursor != NULL) {

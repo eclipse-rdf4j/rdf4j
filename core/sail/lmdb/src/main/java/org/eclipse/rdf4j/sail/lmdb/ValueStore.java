@@ -690,15 +690,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final int TERM_INDEX_REBUILD_BATCH_SIZE = 2_048;
 	/** A key holds four varints, so this is the longest varint. */
 	private static final long MAX_VARINT_BYTES = TripleIndex.MAX_KEY_LENGTH / 4;
-	/** Largest chunk footer: a length varint and a flag byte per column, the tuple-count varint and the length byte. */
-	private static final long CHUNK_FOOTER_MAX_BYTES = 4L * (MAX_VARINT_BYTES + 1L) + MAX_VARINT_BYTES + 1L;
+	/** Bound on a chunk header: the tuple-count varint and a length varint and flag byte per column, plus one byte. */
+	private static final long CHUNK_HEADER_MAX_BYTES = 4L * (MAX_VARINT_BYTES + 1L) + MAX_VARINT_BYTES + 1L;
 	/**
 	 * Worst-case map growth for writing one record into one chunked term index: the tuple's suffix in a chunk value (at
 	 * most one full key plus its sign bits), at most one new chunk when the insert splits a full chunk (an anchor key
-	 * plus a footer), and the LMDB node and page overhead allowance used for unchunked keys.
+	 * plus a header), and the LMDB node and page overhead allowance used for unchunked keys.
 	 */
 	private static final long TERM_INDEX_REBUILD_BYTES_PER_RECORD = TripleIndex.MAX_KEY_LENGTH + 1L
-			+ TripleIndex.MAX_KEY_LENGTH + CHUNK_FOOTER_MAX_BYTES + 64L;
+			+ TripleIndex.MAX_KEY_LENGTH + CHUNK_HEADER_MAX_BYTES + 64L;
 	private static final Set<String> ALL_TERM_INDEX_SPECS = allTermIndexSpecs();
 
 	private static final byte URI_VALUE = ValueStoreRecordCodec.URI_VALUE;
@@ -3534,15 +3534,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				Varint.writeUnsigned(keyBytes, minimum[i]);
 			}
 			key.mv_data(keyBytes.flip());
+			// A chunk's key is its last tuple: the first chunk whose key is at or above the minimum holds the first
+			// candidate.
 			int rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
-			if (rc == MDB_SUCCESS) {
-				rc = E(mdb_cursor_get(cursor, key, data, MDB_PREV));
-				if (rc == MDB_NOTFOUND) {
-					rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
-				}
-			} else {
-				rc = E(mdb_cursor_get(cursor, key, data, MDB_LAST));
-			}
 			while (rc == MDB_SUCCESS) {
 				ChunkInput input = termChunk(index, key, data);
 				if (input.seek(minimum) >= 0) {
@@ -3573,7 +3567,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Logical rows of one active triple-term index. LMDB entry statistics count chunks, so this decodes each chunk's
-	 * footer instead.
+	 * header instead.
 	 */
 	long termIndexRowCount(String spec) throws IOException {
 		TripleIndex index = tripleTermIndexes.stream()
@@ -4829,15 +4823,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					ByteBuffer seekKey = stack.malloc(afterSourceKey.length);
 					seekKey.put(afterSourceKey).flip();
 					key.mv_data(seekKey);
+					// A chunk's key is its last tuple: the first chunk whose key is at or above the resume key holds
+					// the next tuples to copy.
 					rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
-					if (rc == MDB_SUCCESS) {
-						rc = E(mdb_cursor_get(cursor, key, value, MDB_PREV));
-						if (rc == MDB_NOTFOUND) {
-							rc = E(mdb_cursor_get(cursor, key, value, MDB_FIRST));
-						}
-					} else if (rc == MDB_NOTFOUND) {
-						rc = E(mdb_cursor_get(cursor, key, value, MDB_LAST));
-					}
 				}
 				if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
 					E(rc);

@@ -18,11 +18,8 @@ import static org.eclipse.rdf4j.sail.lmdb.RecordCursorCancellation.CANCELLED;
 import static org.eclipse.rdf4j.sail.lmdb.RecordCursorCancellation.STATE_MASK;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CURRENT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
-import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
-import static org.lwjgl.util.lmdb.LMDB.MDB_SET_KEY;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
@@ -35,6 +32,7 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
@@ -75,17 +73,52 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		private final MDBVal keyData = MDBVal.malloc();
 		private final MDBVal valueData = MDBVal.malloc();
 		private final ChunkInput chunkInput = new ChunkInput();
-		private final ByteBuffer minKeyBuf = MemoryUtil.memAlloc((Long.BYTES + 1) * 4);
+		// Big-endian like the encoded keys, so writing one does not switch the byte order for every value.
+		private final ByteBuffer minKeyBuf = MemoryUtil.memAlloc((Long.BYTES + 1) * 4).order(ByteOrder.BIG_ENDIAN);
 		private final long[] minTuple = new long[4];
 		private final long[] maxTuple = new long[4];
 		private final long[] quad = new long[4];
 		private final long[] patternTuple = new long[4];
 		private int indexScore;
+		// Set while the cursor is on the chunk held by chunkInput and a seek to chunkLow has landed there: every target
+		// from chunkLow up to the chunk's key then lies in the same chunk. Only used in read-only transactions.
+		private boolean chunkReusable;
+		private final long[] chunkLow = new long[4];
 		private ChunkOutput chunkOutput;
 		private ChunkOutput chunkOutputCached;
 		private ByteBuffer chunkKeyBuffer;
 		private ByteBuffer chunkValueBuffer;
-		private boolean removeAnchor;
+
+		/**
+		 * Whether a seek to {@code target} would land in the chunk the cursor is on, so that it needs no LMDB lookup.
+		 * That holds from the smaller of {@link #chunkLow} and the chunk's first tuple up to the chunk's key.
+		 */
+		private boolean covers(long[] target) {
+			return chunkReusable && chunkInput.compareKeyTo(target) >= 0
+					&& (Chunks.compareTuples(target, chunkLow) >= 0 || chunkInput.compareFirstTo(target) <= 0);
+		}
+
+		/** Whether {@link #covers} holds for a lookup in {@code dbi} that reads the given version of the snapshot. */
+		boolean covers(int dbi, long txnRefVersion, long[] target) {
+			return this.dbi == dbi && this.txnRefVersion == txnRefVersion && covers(target);
+		}
+
+		/** Whether the state is worth parking: its cursor is on a decoded chunk of the current snapshot. */
+		boolean isParkable(long txnRefVersion) {
+			return cursor != 0 && chunkReusable && this.txnRefVersion == txnRefVersion;
+		}
+
+		int dbi() {
+			return dbi;
+		}
+
+		/** Gives up the cursor, which the caller must return or close. The decoded chunk can no longer be used. */
+		long takeCursor() {
+			long taken = cursor;
+			cursor = 0;
+			chunkReusable = false;
+			return taken;
+		}
 
 		void close() {
 			if (cursor != 0) {
@@ -134,7 +167,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	private static final int SKIP_MIN_RUN = 4;
 	/** Eager trailing-context seeks granted after two dense statement runs before the density is sampled again. */
 	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
-	private final boolean skipScanEnabled = !"false".equals(System.getProperty("rdf4j.lmdb.skipScan.enabled"));
+	private static final boolean SKIP_SCAN_ENABLED = !"false"
+			.equals(System.getProperty("rdf4j.lmdb.skipScan.enabled"));
 	private final long[] skipTarget = new long[4];
 	private int rangePrefixLength;
 	private int consecutiveFiltered;
@@ -184,13 +218,16 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 					this.cancellation.poll();
 				}
 				this.txnLease = txnRef.lease();
-				this.state = txnRef.getValuePool().getState();
+				index.getMinEntry(startTuple, bound(subj), bound(pred), bound(obj), boundContext(context));
+				this.state = txnRef.takeState(index.getDB(explicit), startTuple);
 				try {
 					initialize(index, indexScore, subj, pred, obj, context, explicit, range);
 					state.txn = txnRef.get();
 					state.txnRef = txnRef;
 					state.txnRefVersion = txnRef.version();
-					acquireCursor();
+					if (state.cursor == 0) {
+						acquireCursor();
+					}
 				} catch (IOException | RuntimeException | Error failure) {
 					freeResources();
 					throw failure;
@@ -221,17 +258,25 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		}
 	}
 
+	/** Subject, predicate and object ids are positive, so non-positive values are wildcards. */
+	private static long bound(long id) {
+		return id > 0 ? id : -1;
+	}
+
+	/** Context 0 is the default graph and stays bound. */
+	private static long boundContext(long context) {
+		return context >= 0 ? context : -1;
+	}
+
 	private void initialize(TripleIndex index, int indexScore, long subj, long pred, long obj, long context,
 			boolean explicit, LmdbKeyRange range) {
 		if (range != null && !index.toString().equals(range.indexFieldSeq())) {
 			throw new IllegalArgumentException("Key range belongs to a different index");
 		}
-		// Subject, predicate and object ids are positive, so non-positive values are wildcards; context 0 is the
-		// default graph and stays bound.
-		subj = subj > 0 ? subj : -1;
-		pred = pred > 0 ? pred : -1;
-		obj = obj > 0 ? obj : -1;
-		context = context >= 0 ? context : -1;
+		subj = bound(subj);
+		pred = bound(pred);
+		obj = bound(obj);
+		context = boundContext(context);
 		this.index = index;
 		this.useIndex = indexScore > 0;
 		this.range = range;
@@ -242,18 +287,11 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		state.quad[2] = obj;
 		state.quad[3] = context;
 		index.toEntry(state.patternTuple, subj, pred, obj, context);
-		index.getMinEntry(state.minTuple, subj, pred, obj, context);
-		index.getMaxEntry(state.maxTuple, subj, pred, obj, context);
-		if (context == ValueIds.NULL_CONTEXT) {
-			int[] indexMap = index.getIndexMap();
-			for (int i = 0; i < indexMap.length; i++) {
-				if (indexMap[i] == TripleIndex.CONTEXT_IDX) {
-					state.maxTuple[i] = ValueIds.NULL_CONTEXT;
-					break;
-				}
-			}
+		for (int i = 0; i < 4; i++) {
+			long value = state.patternTuple[i];
+			state.minTuple[i] = startTuple[i] = value == -1 ? 0 : value;
+			state.maxTuple[i] = value == -1 ? Long.MAX_VALUE : value;
 		}
-		System.arraycopy(state.minTuple, 0, startTuple, 0, 4);
 		rangePrefixLength = 0;
 		while (rangePrefixLength < 4 && state.patternTuple[rangePrefixLength] != -1) {
 			rangePrefixLength++;
@@ -271,12 +309,19 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private void acquireCursor() throws IOException {
+		state.chunkReusable = false;
 		state.cursor = txnRef.getCursor(state.dbi);
 	}
 
 	private void releaseCursor() {
+		state.chunkReusable = false;
 		if (state.cursor != 0) {
-			txnRef.returnCursor(state.dbi, state.cursor);
+			if (state.txnRefVersion == txnRef.version()) {
+				txnRef.returnCursor(state.dbi, state.cursor);
+			} else {
+				// The reader moved to another snapshot under this cursor, which still points to pages of the old one.
+				mdb_cursor_close(state.cursor);
+			}
 			state.cursor = 0;
 		}
 	}
@@ -422,6 +467,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				index.toEntry(startTuple, state.quad[0], state.quad[1], state.quad[2], state.quad[3]);
 				resumeExclusive = state.quad.clone();
 			}
+			state.chunkReusable = false;
 			state.txn = txnRef.get();
 			E(mdb_cursor_renew(state.txn, state.cursor));
 			state.txnRefVersion = txnRef.version();
@@ -439,7 +485,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			long[] current = state.chunkInput.next();
 			if (current == null) {
 				// A seek may skip a whole chunk without emitting a candidate, so empty transitions
-				// also consume budget. position() itself makes at most four native cursor calls.
+				// also consume budget. position() itself makes one native cursor call.
 				pollCandidate();
 				flush();
 				result = cursorGet(MDB_NEXT);
@@ -566,10 +612,11 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	 * checkpoint; writers must see every tuple to rebuild chunks.
 	 */
 	private boolean canSkip() {
-		return skipScanEnabled && state.chunkOutput == null && resumeExclusive == null;
+		return SKIP_SCAN_ENABLED && state.chunkOutput == null && resumeExclusive == null;
 	}
 
 	private int cursorGet(int operation) throws IOException {
+		state.chunkReusable = false;
 		int result = mdb_cursor_get(state.cursor, state.keyData, state.valueData, operation);
 		if (result != MDB_SUCCESS && result != MDB_NOTFOUND) {
 			E(result);
@@ -583,32 +630,30 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				|| range != null && range.lowKey() != null;
 		long[] chunkTarget = startTuple;
 		if (seek) {
-			state.minKeyBuf.clear();
-			for (long value : startTuple) {
-				Varint.writeUnsigned(state.minKeyBuf, value);
-			}
-			state.minKeyBuf.flip();
-			if (range != null && range.lowKey() != null
-					&& compareKeyBuffer(range.lowKey()) < 0) {
-				state.minKeyBuf.clear();
-				state.minKeyBuf.put(range.lowKey()).flip();
-				// A partition can start inside a chunk: skip its rows below the low key without scanning them.
-				chunkTarget = decodeLowTuple(range.lowKey());
-			}
-			state.keyData.mv_data(state.minKeyBuf);
-			result = cursorGet(MDB_SET_KEY);
-			if (result != MDB_SUCCESS) {
-				result = cursorGet(MDB_SET_RANGE);
-				if (result == MDB_SUCCESS) {
-					// The predecessor's value chunk can contain the requested tuple. If no predecessor exists,
-					// SET_RANGE's first key is already the inclusive successor and must not be skipped.
-					if (cursorGet(MDB_PREV) != MDB_SUCCESS) {
-						result = cursorGet(MDB_FIRST);
-					}
-				} else {
-					result = cursorGet(MDB_LAST);
+			boolean keyEncoded = false;
+			if (range != null && range.lowKey() != null) {
+				encodeMinKey(startTuple);
+				keyEncoded = true;
+				if (compareKeyBuffer(range.lowKey()) < 0) {
+					state.minKeyBuf.clear();
+					state.minKeyBuf.put(range.lowKey()).flip();
+					// A partition can start inside a chunk: skip its rows below the low key without scanning them.
+					chunkTarget = decodeLowTuple(range.lowKey());
 				}
 			}
+			if (state.covers(chunkTarget)) {
+				// consecutive lookups of a join often hit the same chunk: search it again without moving the cursor
+				state.chunkInput.rewind();
+				state.chunkInput.seek(chunkTarget);
+				return MDB_SUCCESS;
+			}
+			if (!keyEncoded) {
+				encodeMinKey(startTuple);
+			}
+			state.keyData.mv_data(state.minKeyBuf);
+			// A chunk's key is its last tuple, so the first chunk whose key is at or above the target holds the first
+			// tuple at or above it; if there is none, every stored tuple is smaller.
+			result = cursorGet(MDB_SET_RANGE);
 		} else {
 			// A pooled cursor may still point at an earlier iterator's last key.
 			result = cursorGet(MDB_FIRST);
@@ -617,6 +662,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			resetChunk();
 			if (seek) {
 				state.chunkInput.seek(chunkTarget);
+				if (txnRef.isReadOnly()) {
+					System.arraycopy(chunkTarget, 0, state.chunkLow, 0, chunkTarget.length);
+					state.chunkReusable = true;
+				}
 			}
 		}
 		return result;
@@ -635,12 +684,16 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 	}
 
 	private int compareEntryToKey(long[] entry, byte[] key) {
+		encodeMinKey(entry);
+		return compareKeyBuffer(key);
+	}
+
+	private void encodeMinKey(long[] entry) {
 		state.minKeyBuf.clear();
 		for (long value : entry) {
 			Varint.writeUnsigned(state.minKeyBuf, value);
 		}
 		state.minKeyBuf.flip();
-		return compareKeyBuffer(key);
 	}
 
 	private int compareKeyBuffer(byte[] key) {
@@ -863,6 +916,9 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			return;
 		}
 		resourcesFreed = true;
+		if (txnRef.parkState(state)) {
+			return; // the next lookup may find its rows in the same chunk
+		}
 		try {
 			releaseCursor();
 		} finally {
@@ -873,7 +929,6 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				state.chunkValueBuffer = null;
 			}
 			state.chunkOutput = null;
-			state.removeAnchor = false;
 			state.txnRef = null;
 			txnRef.getValuePool().free(state);
 		}
@@ -920,19 +975,23 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				state.chunkValueBuffer.clear();
 			}
 			state.chunkOutput.write(state.chunkKeyBuffer, state.chunkValueBuffer);
-			state.keyData.mv_data(state.chunkKeyBuffer.flip());
+			state.chunkKeyBuffer.flip();
+			// The key is the chunk's last tuple: it changes exactly when that tuple was removed. The cursor is still on
+			// the old chunk, and nothing lies between the new key and the old one, so the scan continues correctly
+			// from either.
+			boolean sameKey = state.keyData.mv_data().equals(state.chunkKeyBuffer);
+			state.keyData.mv_data(state.chunkKeyBuffer);
 			state.valueData.mv_data(state.chunkValueBuffer.flip());
-			if (state.removeAnchor) {
+			if (sameKey) {
+				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, MDB_CURRENT));
+			} else {
 				E(mdb_cursor_del(state.cursor, 0));
 				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, 0));
-			} else {
-				E(mdb_cursor_put(state.cursor, state.keyData, state.valueData, MDB_CURRENT));
 			}
 		} else {
 			E(mdb_cursor_del(state.cursor, 0));
 		}
 		state.chunkOutput = null;
-		state.removeAnchor = false;
 		return true;
 	}
 
@@ -958,7 +1017,6 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 					index.toEntry(entry, state.quad[0], state.quad[1], state.quad[2], state.quad[3]);
 					state.chunkInput.seek(entry, state.chunkOutput::addTuple);
 					state.chunkInput.next();
-					state.removeAnchor = state.chunkOutput.size() == 0;
 				}
 				remove = true;
 			}

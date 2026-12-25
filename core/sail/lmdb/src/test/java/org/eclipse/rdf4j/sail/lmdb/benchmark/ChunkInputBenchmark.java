@@ -54,8 +54,8 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
  * <li>{@code seekLastReused}: {@link ChunkInput#seek(long[])} to the last tuple of every chunk.</li>
  * </ul>
  * <p>
- * {@code distribution=dense} produces small deltas in the last column and constant earlier suffix columns (bit-packed
- * and constant sections); {@code sparse} produces random suffix values with large gaps (wide packed/varint sections).
+ * {@code distribution=dense} produces small steps in the last column and constant earlier suffix columns (narrow and
+ * zero-width columns); {@code sparse} produces random suffix values with large gaps (wide columns).
  * </p>
  */
 @State(Scope.Benchmark)

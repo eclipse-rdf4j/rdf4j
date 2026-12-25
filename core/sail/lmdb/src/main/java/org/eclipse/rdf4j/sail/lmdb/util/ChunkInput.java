@@ -17,95 +17,79 @@ import static org.eclipse.rdf4j.sail.lmdb.Chunks.compareTuples;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.Chunks;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 
 /**
- * Decodes tuples from the split key/value chunk representation written by {@link ChunkOutput}.
+ * Decodes tuples from the split key/value chunk representation written by {@link ChunkOutput}, which describes the
+ * layout.
  * <p>
- * The first tuple is read from the key buffer and later tuples are reconstructed from delta-encoded suffix elements in
- * the value buffer. All tuples are handed out through one reusable array: the array returned by {@link #next()} or
- * {@link #current()} is overwritten by the next call, so callers that keep a tuple must copy it.
+ * The key buffer holds the chunk's last (greatest) tuple, the value buffer the other tuples in ascending order; tuples
+ * are handed out in ascending order, the key tuple last. All tuples are handed out through one reusable array: the
+ * array returned by {@link #next()} or {@link #current()} is overwritten by the next call, so callers that keep a tuple
+ * must copy it.
  * </p>
  * <p>
- * The value section is stored column by column, so it is decoded column-wise in blocks of {@link #BLOCK_SIZE} tuples
- * into a small scratch array. Tuples are then assembled from that scratch array one at a time. A block covers a whole
- * chunk, so every chunk is decoded in a single pass, and the decoded block doubles as a cache: {@link #rewind()}
- * replays the chunk from the cached key tuple and block without decoding again.
+ * Every element of a column has the same bit width, so any tuple can be read directly from its index. {@link #seek}
+ * uses that to binary-search one column after the other, reading only the elements it compares. A run of
+ * {@link #next()} calls reads its first {@link #DIRECT_ROWS} tuples directly, which is all a point lookup needs, and
+ * then unpacks the remaining tuples column by column into a scratch array. That array stays valid until the next
+ * {@link #reset}, so {@link #rewind()} replays it.
  * </p>
  * <p>
- * All value section reads use absolute positions held in locals, so decoding never moves the value buffer's position.
- * Sign bits are loaded once per column and block and applied without branching.
+ * All reads use absolute positions, so decoding never moves the position of either buffer.
  * </p>
  */
 public final class ChunkInput {
 	private static final ByteBuffer EMPTY_READ_ONLY_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
 	private static final int MAX_ELEMENTS = 4;
 
-	/**
-	 * Number of value tuples decoded per block. A chunk holds at most {@code MAX_CHUNK_SIZE - 1} value tuples, so one
-	 * block decodes a whole chunk. Chunks with more tuples are still decoded correctly in several blocks. The value
-	 * must be a multiple of 8 (sign bytes are loaded per block) and at most 64 (sign bits are held in a long).
-	 */
-	private static final int BLOCK_SIZE = Chunks.MAX_CHUNK_SIZE;
-
-	// Mode flags matching ChunkOutput's footer encoding
-	private static final int MODE_VARINT = 0;
-	private static final int MODE_PACKED = 1;
-	private static final int MODE_CONSTANT = 2;
-
-	private static final int FLAG_PACKED = 0x80;
-	private static final int FLAG_HAS_SIGNS = 0x40;
-	private static final int BIT_WIDTH_MASK = 0x3F;
-
-	// Per-column state is kept in one int[] with a fixed stride instead of seven separate arrays.
-	private static final int STATE_SHIFT = 3; // stride of 8 ints per column
-	private static final int F_MODE = 0; // MODE_*
-	private static final int F_POS = 1; // next byte position of this column's data
-	private static final int F_BIT = 2; // bit offset within F_POS (packed mode only)
-	private static final int F_WIDTH = 3; // bit width (packed mode only)
-	private static final int F_SIGN = 4; // absolute position of the sign bytes, or -1 if the column has no signs
-	private static final int F_LEN = 5; // section length (only needed while initialising)
+	/** Number of tuples read one by one after a reset, seek or rewind before the rest of the chunk is unpacked. */
+	private static final int DIRECT_ROWS = 2;
+	/** Widest element that fits into one 8-byte load at any bit offset. */
+	private static final int MAX_SINGLE_LOAD_BIT_WIDTH = 57;
 
 	private ByteBuffer keyBuffer;
 	private ByteBuffer valueBuffer;
-	private int splitPoint;
 	private int elements;
-	private boolean readKey = true; // the next tuple to hand out is the key tuple
-	private boolean keyDecoded; // keyTuple holds the decoded key tuple of the current chunk
+	private int splitPoint;
+
+	private boolean initialised; // the key tuple and the header of the current chunk are decoded
+	private boolean empty; // the key buffer holds no tuple
 	private final long[] keyTuple = new long[MAX_ELEMENTS];
 	private final long[] tuple = new long[MAX_ELEMENTS]; // the tuple handed out to callers
-	private boolean hasNext;
-	private int valueElements;
 
-	// Value section state, allocated lazily on first use of a chunk with a value buffer
-	private int[] colState;
-	private long[] block; // column-major scratch: block[column * BLOCK_SIZE + indexInBlock]
-	private long[] running; // last decoded absolute value per value column
-	private int valueLimit; // cached valueBuffer.limit()
-	private boolean bigEndian; // packed reads must byte-swap if true, varint word reads if false
-	private int valueTuplesIndex = -1; // index of the next value tuple to decode into the block, -1 = not initialised
-	private int valueTuplesCount;
-	private int blockCount; // number of valid tuples in block
-	private int blockPos; // number of tuples already handed out from block
+	private int valueCount; // number of tuples in the value section; the key tuple has this index
+	private int position; // index of the tuple after the current one
+	private boolean pending; // a seek positioned on the current tuple, which next() has yet to return
+	private int directRows; // number of tuples read directly since the last reset, seek or rewind
+
+	// Layout of the value columns, indexed by element
+	private final int[] columnPositions = new int[MAX_ELEMENTS]; // absolute position of the first byte
+	private final int[] bitWidths = new int[MAX_ELEMENTS];
+	private final int[] shifts = new int[MAX_ELEMENTS];
+	private final long[] masks = new long[MAX_ELEMENTS]; // the lowest bitWidth bits
+	private final long[] minimums = new long[MAX_ELEMENTS];
+	private int lastLoadPosition; // last position in the value section from which 8 bytes can be read
+	private boolean bigEndian;
+
+	private long[] unpacked; // unpacked[element * unpackedStride + index], allocated on first use
+	private int unpackedStride;
+	private int unpackedFrom; // index of the first tuple held in unpacked; MAX_VALUE if there is none
 
 	/**
 	 * Creates a chunk decoder for the supplied buffers.
 	 *
-	 * @param keyBuffer   buffer containing the anchor tuple
-	 * @param valueBuffer buffer containing the encoded suffix tuples
+	 * @param keyBuffer   buffer containing the chunk's last tuple
+	 * @param valueBuffer buffer containing the encoded suffix columns of the other tuples
 	 * @param elements    number of elements in each tuple
 	 * @param splitPoint  index at which the tuple is split between key and value storage
 	 */
 	public ChunkInput(ByteBuffer keyBuffer, ByteBuffer valueBuffer, int elements, int splitPoint) {
-		this.keyBuffer = keyBuffer;
-		this.valueBuffer = valueBuffer;
-		this.elements = elements;
-		this.splitPoint = splitPoint;
-		this.valueElements = elements - splitPoint;
+		reset(keyBuffer, valueBuffer, elements, splitPoint);
 	}
 
 	/**
@@ -116,6 +100,36 @@ public final class ChunkInput {
 	 */
 	public ChunkInput() {
 		this(EMPTY_READ_ONLY_BUFFER, EMPTY_READ_ONLY_BUFFER, 0, 0);
+	}
+
+	/**
+	 * Resets this decoder so it can read a new chunk.
+	 *
+	 * @param keyBuffer   buffer containing the chunk's last tuple
+	 * @param valueBuffer buffer containing the encoded suffix columns of the other tuples
+	 * @param elements    number of elements in each tuple
+	 * @param splitPoint  index at which the tuple is split between key and value storage
+	 */
+	public void reset(ByteBuffer keyBuffer, ByteBuffer valueBuffer, int elements, int splitPoint) {
+		this.keyBuffer = keyBuffer;
+		this.valueBuffer = valueBuffer;
+		this.elements = elements;
+		this.splitPoint = splitPoint;
+		initialised = false;
+		empty = false;
+		valueCount = 0;
+		unpackedFrom = Integer.MAX_VALUE;
+		rewind();
+	}
+
+	/**
+	 * Rewinds this decoder to the start of the current chunk. Tuples that were already unpacked are replayed without
+	 * decoding them again.
+	 */
+	public void rewind() {
+		position = 0;
+		pending = false;
+		directRows = 0;
 	}
 
 	/**
@@ -134,306 +148,173 @@ public final class ChunkInput {
 	 * @return the next tuple, or {@code null} when the chunk is exhausted; the array is reused for later tuples
 	 */
 	public long[] next() {
-		if (hasNext) {
-			hasNext = false;
+		if (pending) {
+			pending = false;
 			return tuple;
 		}
-		return decodeNext();
+		return advance();
 	}
 
-	// Keep buffer decoding separate so the hasNext path in next() can inline into callers.
-	private long[] decodeNext() {
-		if (readKey) {
-			return decodeKey();
+	// Keep buffer decoding separate so the pending path in next() can inline into callers.
+	private long[] advance() {
+		if (!initialised) {
+			init();
 		}
-		if (blockPos >= blockCount) {
-			if (valueTuplesIndex == -1 && !initValues()) {
-				return null;
-			}
-			if (valueTuplesIndex >= valueTuplesCount) {
-				return null;
-			}
-			decodeBlock();
+		if (empty || position > valueCount) {
+			return null;
 		}
-		return emitFromBlock();
+		final int index = position++;
+		if (index >= valueCount) {
+			return emit(index);
+		}
+		if (index < unpackedFrom) {
+			if (++directRows <= DIRECT_ROWS) {
+				return emit(index);
+			}
+			unpack(index);
+		}
+		final long[] source = unpacked;
+		final int stride = unpackedStride;
+		final long[] result = tuple;
+		for (int e = splitPoint, n = elements; e < n; e++) {
+			result[e] = source[e * stride + index];
+		}
+		return result;
 	}
 
 	/**
-	 * Hands out the key tuple. It is decoded from the key buffer only once per chunk; after {@link #rewind()} it is
-	 * copied from {@link #keyTuple}.
+	 * Decodes the key tuple and the header of the value section. The shared prefix is copied into {@link #tuple} once:
+	 * every tuple of the chunk has it, so handing out a tuple only fills in the suffix elements.
 	 */
-	private long[] decodeKey() {
-		final long[] k = keyTuple;
+	private void init() {
+		initialised = true;
 		final int n = elements;
-		if (!keyDecoded) {
-			final ByteBuffer buf = keyBuffer;
-			if (!buf.hasRemaining()) {
-				return null;
-			}
-			for (int i = 0; i < n; i++) {
-				if (!buf.hasRemaining()) {
-					throw new NoSuchElementException("No more elements in key buffer");
-				}
-				k[i] = Varint.readUnsigned(buf);
-			}
-			keyDecoded = true;
-		}
-		final long[] result = tuple;
-		// at most MAX_ELEMENTS longs: a plain loop beats System.arraycopy call overhead
-		for (int i = 0; i < n; i++) {
-			result[i] = k[i];
-		}
-		readKey = false;
-		return result;
-	}
-
-	/**
-	 * Assembles the next tuple from the decoded block. Only the suffix columns are taken from the block; the prefix
-	 * columns never change after the key tuple, so they are already in place.
-	 */
-	private long[] emitFromBlock() {
-		final int i = blockPos++;
 		final int sp = splitPoint;
+		final ByteBuffer kb = keyBuffer;
+		if (!kb.hasRemaining()) {
+			empty = true;
+			return;
+		}
+		final long[] key = keyTuple;
+		int pos = kb.position();
+		for (int e = 0; e < n; e++) {
+			key[e] = Varint.readUnsigned(kb, pos);
+			pos += Varint.firstToLength(kb.get(pos));
+			tuple[e] = key[e];
+		}
+
+		final ByteBuffer vb = valueBuffer;
+		if (!vb.hasRemaining()) {
+			return;
+		}
+		bigEndian = vb.order() == ByteOrder.BIG_ENDIAN;
+		lastLoadPosition = vb.limit() - Long.BYTES;
+		pos = vb.position();
+		final int count = (int) Varint.readUnsigned(vb, pos);
+		pos += Varint.firstToLength(vb.get(pos));
+		valueCount = count;
+		for (int e = sp; e < n; e++) {
+			final int width = vb.get(pos++);
+			final int flags = vb.get(pos++);
+			final long keyDistance = Varint.readUnsigned(vb, pos);
+			pos += Varint.firstToLength(vb.get(pos));
+			bitWidths[e] = width;
+			masks[e] = width == 0 ? 0 : -1L >>> (Long.SIZE - width);
+			shifts[e] = flags & ChunkOutput.SHIFT_MASK;
+			minimums[e] = (flags & ChunkOutput.FLAG_MINIMUM_BELOW_KEY) != 0 ? key[e] - keyDistance
+					: key[e] + keyDistance;
+		}
+		for (int e = sp; e < n; e++) {
+			columnPositions[e] = pos;
+			pos += (bitWidths[e] * count + 7) >>> 3;
+		}
+	}
+
+	/** Reads element {@code e} of value tuple {@code index}; packed bits are little-endian in any buffer. */
+	private long read(int e, int index) {
+		final int width = bitWidths[e];
+		if (width == 0) {
+			return minimums[e];
+		}
+		final int bit = index * width;
+		final int pos = columnPositions[e] + (bit >>> 3);
+		// Near the end of the section, load its last 8 bytes instead and shift out the bytes before the element.
+		final int loadPos = Math.min(pos, lastLoadPosition);
+		final int bitOffset = (bit & 7) + ((pos - loadPos) << 3);
+		long bits = valueBuffer.getLong(loadPos);
+		if (bigEndian) {
+			bits = Long.reverseBytes(bits);
+		}
+		bits >>>= bitOffset;
+		if (bitOffset + width > Long.SIZE) {
+			// a wide element continues in a ninth byte; the bits it does not need are masked off
+			bits |= (long) valueBuffer.get(loadPos + Long.BYTES) << (Long.SIZE - bitOffset);
+		}
+		return minimums[e] + ((bits & masks[e]) << shifts[e]);
+	}
+
+	/** Fills in and returns the current tuple with the suffix of tuple {@code index}, read directly. */
+	private long[] emit(int index) {
 		final long[] result = tuple;
-		final long[] b = block;
-		for (int e = 0, n = valueElements; e < n; e++) {
-			result[sp + e] = b[e * BLOCK_SIZE + i];
+		if (index < valueCount) {
+			for (int e = splitPoint, n = elements; e < n; e++) {
+				result[e] = read(e, index);
+			}
+		} else {
+			// a plain loop beats System.arraycopy call overhead for at most MAX_ELEMENTS longs
+			for (int e = splitPoint, n = elements; e < n; e++) {
+				result[e] = keyTuple[e];
+			}
 		}
 		return result;
 	}
 
-	private boolean initValues() {
-		final ByteBuffer buf = valueBuffer;
-		if (!buf.hasRemaining()) {
-			return false;
+	/** Unpacks the value tuples from index {@code from} on. */
+	private void unpack(int from) {
+		if (unpacked == null || unpackedStride < valueCount) {
+			unpackedStride = Math.max(valueCount, Chunks.MAX_CHUNK_SIZE);
+			unpacked = new long[MAX_ELEMENTS * unpackedStride];
 		}
-		if (colState == null) {
-			colState = new int[MAX_ELEMENTS << STATE_SHIFT];
-			block = new long[MAX_ELEMENTS * BLOCK_SIZE];
-			running = new long[MAX_ELEMENTS];
+		for (int e = splitPoint; e < elements; e++) {
+			unpackColumn(e, from);
 		}
-		final int[] st = colState;
-
-		final int startPos = buf.position();
-		final int footerEnd = startPos + buf.remaining() - 1;
-		final int footerLength = buf.get(footerEnd) & 0xFF;
-		final int footerStart = footerEnd - footerLength;
-		buf.position(footerStart);
-
-		for (int i = 0; i < valueElements; i++) {
-			final int s = i << STATE_SHIFT;
-			final int sectionLength = (int) Varint.readUnsigned(buf);
-			final int flagByte = buf.get() & 0xFF;
-			final boolean packed = (flagByte & FLAG_PACKED) != 0;
-			final boolean signsPresent = (flagByte & FLAG_HAS_SIGNS) != 0;
-
-			st[s + F_LEN] = sectionLength;
-			st[s + F_BIT] = 0;
-			if (sectionLength == 0) {
-				// A zero-length section is constant; all-positive varint sections also use flag 0x00.
-				st[s + F_MODE] = MODE_CONSTANT;
-				st[s + F_WIDTH] = 0;
-				st[s + F_SIGN] = -1;
-			} else if (packed) {
-				st[s + F_MODE] = MODE_PACKED;
-				st[s + F_WIDTH] = flagByte & BIT_WIDTH_MASK;
-				st[s + F_SIGN] = signsPresent ? 0 : -1; // placeholder, position computed below
-			} else {
-				st[s + F_MODE] = MODE_VARINT;
-				st[s + F_WIDTH] = 0;
-				st[s + F_SIGN] = signsPresent ? 0 : -1; // placeholder, position computed below
-			}
-		}
-
-		valueTuplesCount = (int) Varint.readUnsigned(buf);
-		final int signBytes = (valueTuplesCount + 7) >>> 3;
-		int sectionPosition = 0;
-		for (int i = 0; i < valueElements; i++) {
-			final int s = i << STATE_SHIFT;
-			final int base = startPos + sectionPosition;
-			final int len = st[s + F_LEN];
-			st[s + F_POS] = base;
-			if (st[s + F_SIGN] >= 0) {
-				// sign bits are stored after the data bytes of the section
-				st[s + F_SIGN] = base + len - signBytes;
-			}
-			sectionPosition += len;
-		}
-		buf.position(startPos);
-
-		valueLimit = buf.limit();
-		bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
-
-		// Deltas of the first value tuple are relative to the key tuple.
-		final long[] keyTuple = this.keyTuple;
-		for (int e = 0; e < valueElements; e++) {
-			running[e] = keyTuple[splitPoint + e];
-		}
-
-		blockPos = 0;
-		blockCount = 0;
-		valueTuplesIndex = 0;
-		return true;
+		unpackedFrom = from;
 	}
 
-	/**
-	 * Decodes the next block of value tuples column by column into {@link #block}. Each column is processed in a tight
-	 * loop with its position held in a local. Sign bits are applied branch-free: {@code (d ^ -s) + s} negates {@code d}
-	 * if {@code s == 1} and leaves it unchanged if {@code s == 0}; columns without signs use {@code s == 0}.
-	 */
-	private void decodeBlock() {
-		final int start = valueTuplesIndex;
-		final int n = Math.min(BLOCK_SIZE, valueTuplesCount - start);
-		for (int e = 0; e < valueElements; e++) {
-			decodeColumn(e, start, n);
-		}
-		finishBlock(start, n);
-	}
-
-	private void finishBlock(int start, int n) {
-		valueTuplesIndex = start + n;
-		blockCount = n;
-		blockPos = 0;
-	}
-
-	/**
-	 * Decodes value tuples {@code start .. start + n - 1} of column {@code e} into {@link #block} and advances that
-	 * column's state. Columns are independent, so they can be decoded in any order, or skipped once the chunk is known
-	 * to be exhausted.
-	 */
-	private void decodeColumn(final int e, final int start, final int n) {
-		final ByteBuffer buf = valueBuffer;
-		final int[] st = colState;
-		final long[] out = block;
-		final boolean bigEndian = this.bigEndian;
-		final int limit = valueLimit;
-		final int s = e << STATE_SHIFT;
-		final int off = e * BLOCK_SIZE;
-		long v = running[e];
-
-		switch (st[s + F_MODE]) {
-		case MODE_CONSTANT:
-			// Delta is always zero, value stays unchanged
-			for (int i = 0; i < n; i++) {
-				out[off + i] = v;
+	private void unpackColumn(int e, int from) {
+		final long[] target = unpacked;
+		final int offset = e * unpackedStride;
+		final int count = valueCount;
+		final int width = bitWidths[e];
+		final long minimum = minimums[e];
+		int i = from;
+		if (width <= MAX_SINGLE_LOAD_BIT_WIDTH && !bigEndian) {
+			final ByteBuffer vb = valueBuffer;
+			final int start = columnPositions[e];
+			final long mask = masks[e];
+			final int shift = shifts[e];
+			// Every element that starts before lastLoadPosition can be loaded in place; read() handles the others.
+			final int end = width == 0 ? 0 : Math.min(count, ((lastLoadPosition - start) << 3) / width);
+			for (; i < end; i++) {
+				final int bit = i * width;
+				target[offset + i] = minimum
+						+ (((vb.getLong(start + (bit >>> 3)) >>> (bit & 7)) & mask) << shift);
 			}
-			break;
-
-		case MODE_PACKED: {
-			final long signs = readSigns(buf, st[s + F_SIGN], start, n);
-			final int pos0 = st[s + F_POS];
-			final int bit0 = st[s + F_BIT];
-			final int width = st[s + F_WIDTH];
-			final long mask = (1L << width) - 1;
-			// The bit offset of every value is known up front, so there is no loop-carried position dependency.
-			final int lastPos = pos0 + ((bit0 + (n - 1) * width) >>> 3);
-			if (lastPos + Long.BYTES < limit) {
-				// Every value, including the straddle byte for widths > 56 bits, lies within the buffer.
-				for (int i = 0; i < n; i++) {
-					final int bitIdx = bit0 + i * width;
-					final int p = pos0 + (bitIdx >>> 3);
-					final int b = bitIdx & 7;
-					long w = buf.getLong(p);
-					if (bigEndian) {
-						w = Long.reverseBytes(w);
-					}
-					long d = w >>> b;
-					if (b + width > Long.SIZE) {
-						d |= (buf.get(p + Long.BYTES) & 0xFFL) << (Long.SIZE - b);
-					}
-					d &= mask;
-					final long sign = (signs >>> i) & 1;
-					v += (d ^ -sign) + sign;
-					out[off + i] = v;
-				}
-			} else {
-				final int fastLimit = limit - Long.BYTES;
-				for (int i = 0; i < n; i++) {
-					final int bitIdx = bit0 + i * width;
-					final long d = readPacked(buf, bigEndian, pos0 + (bitIdx >>> 3), bitIdx & 7, width, mask,
-							fastLimit);
-					final long sign = (signs >>> i) & 1;
-					v += (d ^ -sign) + sign;
-					out[off + i] = v;
-				}
+		}
+		if (width == 0) {
+			for (; i < count; i++) {
+				target[offset + i] = minimum;
 			}
-			final int endBit = bit0 + n * width;
-			st[s + F_POS] = pos0 + (endBit >>> 3);
-			st[s + F_BIT] = endBit & 7;
-			break;
 		}
-
-		default: { // MODE_VARINT
-			final long signs = readSigns(buf, st[s + F_SIGN], start, n);
-			final int fastLimit = limit - Long.BYTES;
-			int pos = st[s + F_POS];
-			for (int i = 0; i < n; i++) {
-				final long d;
-				if (pos <= fastLimit) {
-					// One 8-byte load covers every varint except the 9-byte form (lead byte 255).
-					long w = buf.getLong(pos);
-					if (!bigEndian) {
-						w = Long.reverseBytes(w);
-					}
-					final int a0 = (int) (w >>> 56);
-					if (a0 <= 240) {
-						d = a0;
-						pos += 1;
-					} else if (a0 <= 248) {
-						d = 240L + ((long) (a0 - 241) << 8) + ((w >>> 48) & 0xFF);
-						pos += 2;
-					} else if (a0 == 249) {
-						d = 2288L + ((w >>> 40) & 0xFFFF);
-						pos += 3;
-					} else if (a0 < 255) {
-						// 250..254: (a0 - 247) big-endian payload bytes follow the lead byte
-						final int bytes = a0 - 247;
-						d = (w << 8) >>> (Long.SIZE - (bytes << 3));
-						pos += bytes + 1;
-					} else {
-						d = Varint.readUnsigned(buf, pos);
-						pos += 9;
-					}
-				} else {
-					d = Varint.readUnsigned(buf, pos);
-					pos += Varint.firstToLength(buf.get(pos));
-				}
-				final long sign = (signs >>> i) & 1;
-				v += (d ^ -sign) + sign;
-				out[off + i] = v;
-			}
-			st[s + F_POS] = pos;
-			break;
+		for (; i < count; i++) {
+			target[offset + i] = read(e, i);
 		}
-		}
-		running[e] = v;
-	}
-
-	/**
-	 * Loads the sign bits of value tuples {@code start .. start + n - 1} into a long, bit {@code i} holding the sign of
-	 * tuple {@code start + i}. Returns 0 if the column has no sign bytes.
-	 *
-	 * @param signPos absolute position of the column's sign bytes, or -1
-	 * @param start   index of the first tuple, a multiple of 8
-	 */
-	private static long readSigns(ByteBuffer buf, int signPos, int start, int n) {
-		if (signPos < 0) {
-			return 0;
-		}
-		final int first = signPos + (start >>> 3);
-		final int bytes = (n + 7) >>> 3;
-		long signs = 0;
-		for (int k = 0; k < bytes; k++) {
-			signs |= (buf.get(first + k) & 0xFFL) << (k << 3);
-		}
-		return signs;
 	}
 
 	/**
 	 * Counts the tuples of the chunk and those matching {@code pattern} without materialising any tuple. The tuple
-	 * count comes from the value footer; only the value columns that {@code pattern} binds are decoded, a constant
-	 * column is compared once, and a chunk whose shared prefix does not match decodes no column at all. Afterwards the
-	 * chunk is consumed: {@link #next()} returns {@code null} until the next
+	 * count comes from the value header, and only the elements that {@code pattern} binds are read. Afterwards the
+	 * chunk is consumed: {@link #next()} returns {@code null} until the next {@link #rewind()} or
 	 * {@link #reset(ByteBuffer, ByteBuffer, int, int)}.
 	 *
 	 * @param pattern one value per element; a negative value leaves the element unbound
@@ -441,78 +322,39 @@ public final class ChunkInput {
 	 * @throws IllegalStateException if tuples were already read since the last reset
 	 */
 	public long countMatchingRows(long[] pattern) {
-		if (!readKey || hasNext || valueTuplesIndex != -1) {
+		if (position != 0 || pending) {
 			throw new IllegalStateException("countMatchingRows must directly follow reset");
 		}
-		if (decodeKey() == null) {
-			exhaust();
+		if (!initialised) {
+			init();
+		}
+		if (empty) {
 			return 0L;
 		}
-		final long[] k = keyTuple;
-		final int sp = splitPoint;
-		boolean prefixMatches = true;
-		for (int i = 0; i < sp; i++) {
-			prefixMatches &= pattern[i] < 0 || k[i] == pattern[i];
-		}
-		boolean keyMatches = prefixMatches;
-		for (int i = sp, n = elements; i < n; i++) {
-			keyMatches &= pattern[i] < 0 || k[i] == pattern[i];
-		}
-		long rows = 1L;
-		long matching = keyMatches ? 1L : 0L;
-		if (initValues()) {
-			rows += valueTuplesCount;
-			if (prefixMatches) {
-				matching += countMatchingValueTuples(pattern);
+		final int count = valueCount;
+		position = count + 1;
+		final long rows = count + 1L;
+		for (int e = 0; e < splitPoint; e++) {
+			if (pattern[e] >= 0 && pattern[e] != keyTuple[e]) {
+				return rows << 32;
 			}
 		}
-		exhaust();
+		long matching = 0;
+		for (int i = 0; i <= count; i++) {
+			if (matchesSuffix(pattern, i)) {
+				matching++;
+			}
+		}
 		return rows << 32 | matching;
 	}
 
-	/**
-	 * Counts the value tuples matching the bound suffix elements of {@code pattern}, block by block, as a bit mask per
-	 * block (bit {@code i} for tuple {@code start + i}). Decoding of the remaining columns stops once no tuple of the
-	 * last block can match; earlier blocks decode every bound column, because a column's position only advances when it
-	 * is decoded.
-	 */
-	private int countMatchingValueTuples(long[] pattern) {
-		final int sp = splitPoint;
-		final int ve = valueElements;
-		final int[] st = colState;
-		final long[] b = block;
-		final int count = valueTuplesCount;
-		int matching = 0;
-		for (int start = 0; start < count; start += BLOCK_SIZE) {
-			final int cnt = Math.min(BLOCK_SIZE, count - start);
-			final boolean lastBlock = start + cnt >= count;
-			long mask = cnt == Long.SIZE ? -1L : (1L << cnt) - 1;
-			for (int e = 0; e < ve; e++) {
-				final long target = pattern[sp + e];
-				if (target < 0) {
-					continue;
-				}
-				if (mask == 0L && lastBlock) {
-					break;
-				}
-				if (st[(e << STATE_SHIFT) + F_MODE] == MODE_CONSTANT) {
-					// every tuple repeats the key tuple's value
-					if (running[e] != target) {
-						mask = 0L;
-					}
-					continue;
-				}
-				decodeColumn(e, start, cnt);
-				final int off = e * BLOCK_SIZE;
-				long equal = 0L;
-				for (int i = 0; i < cnt; i++) {
-					equal |= (b[off + i] == target ? 1L : 0L) << i;
-				}
-				mask &= equal;
+	private boolean matchesSuffix(long[] pattern, int index) {
+		for (int e = splitPoint, n = elements; e < n; e++) {
+			if (pattern[e] >= 0 && pattern[e] != (index < valueCount ? read(e, index) : keyTuple[e])) {
+				return false;
 			}
-			matching += Long.bitCount(mask);
 		}
-		return matching;
+		return true;
 	}
 
 	/**
@@ -528,10 +370,8 @@ public final class ChunkInput {
 	/**
 	 * Advances until the current tuple is greater than or equal to the target tuple.
 	 * <p>
-	 * The search runs directly on the column-major block. All tuples of a chunk share the same prefix
-	 * ({@code 0 .. splitPoint - 1}), so the prefix is compared once and only the suffix is compared per tuple. Without
-	 * a consumer, skipped tuples are never materialised and a chunk whose prefix is smaller than the target's is
-	 * skipped without decoding its value section at all.
+	 * The key tuple is the chunk's greatest tuple, so a target above it lies beyond the chunk. Otherwise the remaining
+	 * value tuples are binary-searched. Without a consumer, skipped tuples are never materialised.
 	 * </p>
 	 *
 	 * @param targetTuple tuple to search for
@@ -540,239 +380,153 @@ public final class ChunkInput {
 	 * @return the result of comparing the current tuple with {@code targetTuple}, or {@code -1} if no such tuple exists
 	 */
 	public int seek(long[] targetTuple, Consumer<long[]> output) {
-		final long[] target = targetTuple;
-		final long[] t = tuple;
-		final int n = elements;
-		if (hasNext) {
-			hasNext = false;
-			final int cmp = compareTuples(t, target, n);
-			if (cmp >= 0) {
-				hasNext = true;
-				return cmp;
-			}
-			if (output != null) {
-				output.accept(t);
-			}
-		} else if (readKey) {
-			if (decodeKey() == null) {
-				return -1;
-			}
-			final int cmp = compareTuples(t, target, n);
-			if (cmp >= 0) {
-				hasNext = true;
-				return cmp;
-			}
-			if (output != null) {
-				output.accept(t);
-			}
+		if (!initialised) {
+			init();
 		}
-
-		// t holds the chunk's prefix (key tuple or a later tuple, the prefix is the same)
-		final int sp = splitPoint;
-		final int pc = comparePrefix(t, target, sp);
-		if (pc < 0) {
-			// every remaining tuple of the chunk is smaller than the target
-			if (output == null) {
-				exhaust();
-			} else {
-				long[] r;
-				while ((r = decodeNext()) != null) {
-					output.accept(r);
-				}
-			}
+		if (empty) {
 			return -1;
 		}
-		if (pc > 0) {
-			// only reachable if the caller already moved past the target with next(): the next tuple is the answer
-			if (decodeNext() == null) {
-				return -1;
-			}
-			hasNext = true;
-			return compareTuples(t, target, n);
+		final int from = pending ? position - 1 : position;
+		pending = false;
+		if (from > valueCount) {
+			return -1;
 		}
 
-		final int ve = valueElements;
-		if (ve == 0) {
-			return -1; // the key tuple was the only tuple and it was smaller
-		}
-		final long t0 = target[sp];
-		while (true) {
-			if (blockPos >= blockCount) {
-				if (valueTuplesIndex == -1 && !initValues()) {
-					return -1;
-				}
-				final int start = valueTuplesIndex;
-				if (start >= valueTuplesCount) {
-					return -1;
-				}
-				final int cnt = Math.min(BLOCK_SIZE, valueTuplesCount - start);
-				// The first suffix column is non-decreasing within a chunk, so its last value decides whether the
-				// block can contain the target. Decode it first and only decode the other columns if needed.
-				decodeColumn(0, start, cnt);
-				final boolean blockTooSmall = block[cnt - 1] < t0;
-				if (blockTooSmall && output == null && start + cnt >= valueTuplesCount) {
-					exhaust(); // last block: the other columns never need decoding
-					return -1;
-				}
-				for (int e = 1; e < ve; e++) {
-					decodeColumn(e, start, cnt);
-				}
-				finishBlock(start, cnt);
-				if (blockTooSmall) {
-					skipInBlock(cnt, output);
-					continue;
-				}
-			}
-
-			final long[] blk = block;
-			final int cnt = blockCount;
-			// branch-free count of the entries whose first suffix column is below the target (column is sorted)
-			int i = blockPos;
-			for (int j = blockPos; j < cnt; j++) {
-				i += blk[j] < t0 ? 1 : 0;
-			}
-			for (; i < cnt; i++) {
-				if (blk[i] != t0 || compareBlockRest(blk, i, target, sp, ve) >= 0) {
-					skipInBlock(i, output);
-					emitFromBlock();
-					hasNext = true;
-					return compareTuples(t, target, n);
-				}
-			}
-			skipInBlock(cnt, output);
-		}
-	}
-
-	/**
-	 * Skips block entries up to (excluding) {@code to}, handing each one to {@code output} if it is not {@code null}.
-	 */
-	private void skipInBlock(int to, Consumer<long[]> output) {
-		if (output == null) {
-			blockPos = to;
+		final int low;
+		if (compareKeyTo(targetTuple) < 0) {
+			low = valueCount + 1;
 		} else {
-			while (blockPos < to) {
-				output.accept(emitFromBlock());
+			low = lowerBound(from, targetTuple);
+		}
+
+		if (output != null) {
+			for (int i = from; i < low; i++) {
+				output.accept(emit(i));
 			}
 		}
+		if (low > valueCount) {
+			position = low;
+			return -1;
+		}
+		emit(low);
+		position = low + 1;
+		pending = true;
+		directRows = 0;
+		return compareTuples(tuple, targetTuple, elements);
 	}
 
-	/** Compares suffix columns {@code 1 .. ve - 1} of block entry {@code i} with the target. */
-	private static int compareBlockRest(long[] blk, int i, long[] target, int sp, int ve) {
-		for (int e = 1; e < ve; e++) {
-			final int c = Long.compare(blk[e * BLOCK_SIZE + i], target[sp + e]);
-			if (c != 0) {
-				return c;
+	/**
+	 * Compares the key tuple, the greatest tuple of the current chunk, with {@code targetTuple}. It must follow a call
+	 * that read from the chunk, such as {@link #seek(long[])}. Public only for the record iterators in the parent
+	 * package, which use it to tell whether a later target still lies in the chunk they already decoded.
+	 *
+	 * @param targetTuple tuple to compare with
+	 * @return a negative number, zero or a positive number as the key tuple is less than, equal to or greater than
+	 *         {@code targetTuple}
+	 */
+	@InternalUseOnly
+	public int compareKeyTo(long[] targetTuple) {
+		return compareTuples(keyTuple, targetTuple, elements);
+	}
+
+	/**
+	 * Compares the first, smallest tuple of the current chunk with {@code targetTuple}. The counterpart of
+	 * {@link #compareKeyTo(long[])}: it has the same precondition and is public for the same callers.
+	 *
+	 * @param targetTuple tuple to compare with
+	 * @return a negative number, zero or a positive number as the first tuple is less than, equal to or greater than
+	 *         {@code targetTuple}
+	 */
+	@InternalUseOnly
+	public int compareFirstTo(long[] targetTuple) {
+		if (valueCount == 0) {
+			return compareKeyTo(targetTuple);
+		}
+		for (int e = 0, n = elements; e < n; e++) {
+			final int comparison = Long.compare(e < splitPoint ? keyTuple[e] : read(e, 0), targetTuple[e]);
+			if (comparison != 0) {
+				return comparison;
 			}
 		}
 		return 0;
 	}
 
-	private static int comparePrefix(long[] a, long[] b, int sp) {
-		for (int k = 0; k < sp; k++) {
-			final int c = Long.compare(a[k], b[k]);
-			if (c != 0) {
-				return c;
+	/**
+	 * Returns the index of the first value tuple from {@code from} on that is not smaller than the target, or
+	 * {@link #valueCount} if there is none.
+	 */
+	private int lowerBound(int from, long[] target) {
+		// Elements are never negative, so trailing zeros of the target, which stand for the unbound fields of a lookup,
+		// make no tuple smaller than it: only the columns before them need to be searched.
+		int columns = elements;
+		while (columns > 0 && target[columns - 1] == 0) {
+			columns--;
+		}
+		for (int e = 0; e < splitPoint; e++) {
+			if (keyTuple[e] != target[e]) {
+				return keyTuple[e] < target[e] ? valueCount : from;
 			}
 		}
-		return 0;
+		// Invariant: the tuples from low to high - 1 equal the target in the columns searched so far, so the next
+		// column
+		// ascends among them. Tuples before low are smaller than the target, tuples from high on are greater.
+		int low = from;
+		int high = valueCount;
+		for (int e = splitPoint; e < columns && low < high; e++) {
+			low = lowerBound(e, target[e], low, high);
+			if (e + 1 < columns && target[e] != Long.MAX_VALUE) {
+				high = lowerBound(e, target[e] + 1, low, high);
+			}
+		}
+		return low;
 	}
 
 	/**
-	 * Marks the chunk as fully consumed without decoding its remaining tuples. The key tuple stays cached; a later
-	 * {@link #rewind()} re-initialises the value section.
+	 * Returns the first index from {@code low} to {@code high - 1} at which column {@code e} is not smaller than
+	 * {@code value}, or {@code high} if there is none. The column must ascend in that range.
 	 */
-	private void exhaust() {
-		readKey = false;
-		valueTuplesIndex = 0;
-		valueTuplesCount = 0;
-		blockPos = 0;
-		blockCount = 0;
-	}
-
-	/**
-	 * Resets this decoder so it can read a new chunk.
-	 *
-	 * @param keyBuffer   buffer containing the anchor tuple
-	 * @param valueBuffer buffer containing the encoded suffix tuples
-	 * @param elements    number of elements in each tuple
-	 * @param splitPoint  index at which the tuple is split between key and value storage
-	 */
-	public void reset(ByteBuffer keyBuffer, ByteBuffer valueBuffer, int elements, int splitPoint) {
-		this.keyBuffer = keyBuffer;
-		this.valueBuffer = valueBuffer;
-		this.elements = elements;
-		this.splitPoint = splitPoint;
-		this.valueElements = elements - splitPoint;
-		readKey = true;
-		keyDecoded = false;
-		valueTuplesIndex = -1;
-		blockPos = 0;
-		blockCount = 0;
-		hasNext = false;
-	}
-
-	/**
-	 * Rewinds this decoder to the start of the current chunk.
-	 * <p>
-	 * The key tuple is replayed from its cached copy. If the decoded block holds the chunk's value tuples from the
-	 * first one on (always the case for chunks of at most {@link Chunks#MAX_CHUNK_SIZE} tuples), it is replayed as
-	 * well; otherwise the value section is decoded again on demand.
-	 * </p>
-	 */
-	public void rewind() {
-		hasNext = false;
-		readKey = true;
-		blockPos = 0;
-		if (valueTuplesIndex <= 0 || valueTuplesIndex != blockCount) {
-			// not initialised, exhausted without decoding, or the block does not start at value tuple 0
-			valueTuplesIndex = -1;
-			blockCount = 0;
+	private int lowerBound(int e, long value, int low, int high) {
+		final long distance = value - minimums[e];
+		if (distance <= 0) {
+			return low;
 		}
-	}
-
-	/**
-	 * Reads one bit-packed unsigned value. Packed bits are little-endian independently of the buffer's byte order.
-	 * <p>
-	 * Fast path: one 64-bit load, plus one extra byte when the value straddles the 64-bit window (widths up to 63 bits
-	 * at any bit offset). Falls back to a byte-wise loop only near the end of the buffer.
-	 * </p>
-	 *
-	 * @param fastLimit {@code buffer.limit() - Long.BYTES}
-	 */
-	private static long readPacked(ByteBuffer buffer, boolean swap, int bytePos, int bitOffset, int bitWidth,
-			long mask, int fastLimit) {
-		if (bytePos <= fastLimit) {
-			long packed = buffer.getLong(bytePos);
-			if (swap) {
-				packed = Long.reverseBytes(packed);
-			}
-			if (bitOffset + bitWidth <= Long.SIZE) {
-				return (packed >>> bitOffset) & mask;
-			}
-			if (bytePos < fastLimit) {
-				// bitOffset > 0 here, so the shift below is in [1, 63]; extra high bits are masked off
-				long hi = buffer.get(bytePos + Long.BYTES) & 0xFFL;
-				return ((packed >>> bitOffset) | (hi << (Long.SIZE - bitOffset))) & mask;
-			}
+		// Compare packed offsets: the smallest one that is not below value is its distance, rounded up to a multiple of
+		// 1 << shift. The sum may exceed 63 bits, which the unsigned shift takes into account.
+		final int shift = shifts[e];
+		final long bound = (distance + ((1L << shift) - 1)) >>> shift;
+		final long mask = masks[e];
+		if (bound > mask) {
+			return high; // no offset of this width reaches it; always the case for a constant column
 		}
-		return readPackedSlow(buffer, bytePos, bitOffset, bitWidth);
-	}
-
-	private static long readPackedSlow(ByteBuffer buffer, int bytePos, int bitOffset, int bitWidth) {
-		long value = 0;
-		int shift = 0;
-		while (bitWidth > 0) {
-			int currentByte = buffer.get(bytePos++) & 0xFF;
-			int availableBits = 8 - bitOffset;
-			int bitsToRead = Math.min(bitWidth, availableBits);
-
-			long chunk = (currentByte >>> bitOffset) & ((1L << bitsToRead) - 1);
-			value |= chunk << shift;
-
-			shift += bitsToRead;
-			bitWidth -= bitsToRead;
-			bitOffset = 0;
+		final int width = bitWidths[e];
+		if (width > MAX_SINGLE_LOAD_BIT_WIDTH || bigEndian) {
+			while (low < high) {
+				final int middle = (low + high) >>> 1;
+				if (read(e, middle) < value) {
+					low = middle + 1;
+				} else {
+					high = middle;
+				}
+			}
+			return low;
 		}
-		return value;
+		final ByteBuffer vb = valueBuffer;
+		final int start = columnPositions[e];
+		final int lastLoad = lastLoadPosition;
+		// Halve the range without branching on the comparison, whose outcome is unpredictable: the number of rounds
+		// then
+		// depends only on the size of the range.
+		int remaining = high - low;
+		while (remaining > 0) {
+			final int half = (remaining + 1) >>> 1;
+			final int bit = (low + half - 1) * width;
+			final int pos = start + (bit >>> 3);
+			final int loadPos = Math.min(pos, lastLoad); // see read()
+			final long offset = (vb.getLong(loadPos) >>> ((bit & 7) + ((pos - loadPos) << 3))) & mask;
+			// all ones if offset < bound; neither exceeds 63 bits, so the difference cannot overflow
+			low += half & (int) ((offset - bound) >> 63);
+			remaining -= half;
+		}
+		return low;
 	}
 }

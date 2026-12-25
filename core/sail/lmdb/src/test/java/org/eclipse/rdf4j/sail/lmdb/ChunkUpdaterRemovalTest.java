@@ -33,6 +33,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_begin;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -163,6 +164,24 @@ class ChunkUpdaterRemovalTest {
 		assertThat(firstKey()).containsExactly(first.get(1));
 		TreeSet<long[]> expected = model(first);
 		expected.remove(first.get(0));
+		expected.add(added);
+		assertThat(stored()).containsExactlyElementsOf(new ArrayList<>(expected));
+	}
+
+	@Test
+	void removingTheLastRowRekeysTheChunk() throws Exception {
+		List<long[]> first = fill(1, 20, 2);
+		long[] added = { 1, 7, 11, 0 };
+
+		assertThat(remove(first.get(19), added)).isEqualTo(MDB_SUCCESS);
+		assertThat(add(added)).isEqualTo(MDB_SUCCESS);
+		flush();
+
+		// a chunk is keyed by its last row, so removing that row gives the chunk the next smaller row as key
+		assertThat(chunkSizes()).containsExactly(20);
+		assertThat(firstChunkKey()).containsExactly(first.get(18));
+		TreeSet<long[]> expected = model(first);
+		expected.remove(first.get(19));
 		expected.add(added);
 		assertThat(stored()).containsExactlyElementsOf(new ArrayList<>(expected));
 	}
@@ -519,6 +538,17 @@ class ChunkUpdaterRemovalTest {
 		while (mdb_cursor_get(cursor, keyVal, dataVal, MDB_FIRST) == MDB_SUCCESS) {
 			E(mdb_cursor_del(cursor, 0));
 		}
+	}
+
+	/** The raw LMDB key of the first chunk, decoded: the chunk's last tuple. */
+	private long[] firstChunkKey() throws Exception {
+		E(mdb_cursor_get(cursor, keyVal, dataVal, MDB_FIRST));
+		ByteBuffer key = keyVal.mv_data().duplicate();
+		long[] tuple = new long[4];
+		for (int i = 0; i < 4; i++) {
+			tuple[i] = Varint.readUnsigned(key);
+		}
+		return tuple;
 	}
 
 	private long[] firstKey() throws Exception {

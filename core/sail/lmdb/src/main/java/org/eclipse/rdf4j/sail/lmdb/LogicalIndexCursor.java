@@ -25,6 +25,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+import org.eclipse.rdf4j.sail.lmdb.estimate.ChunkRowMeasure;
 import org.eclipse.rdf4j.sail.lmdb.util.ChunkInput;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -33,10 +34,10 @@ import org.lwjgl.util.lmdb.MDBVal;
 /**
  * Walks the logical tuples of one chunked statement index in index order.
  * <p>
- * Every LMDB key of a chunked index is the first tuple of a chunk whose value holds the following tuples. A key-only
- * cursor therefore sees one entry per chunk, and a range seek misses the tuples of the chunk that starts before the
- * seek key. This cursor decodes chunks so that callers observe exactly one element per stored statement, which is the
- * sequence an unchunked index exposed as keys.
+ * Every LMDB key of a chunked index is the last tuple of a chunk whose value holds the preceding tuples. A key-only
+ * cursor therefore sees one entry per chunk. A range seek lands on the chunk that holds the first tuple at or above the
+ * seek key, but that tuple is usually not the key itself. This cursor decodes chunks so that callers observe exactly
+ * one element per stored statement, which is the sequence an unchunked index exposed as keys.
  * </p>
  * <p>
  * Returned tuples are views into a reused array and are overwritten by the next call; callers must copy tuples they
@@ -74,28 +75,16 @@ final class LogicalIndexCursor implements AutoCloseable {
 	 */
 	long[] seekCeiling(long[] target) throws IOException {
 		encodeSeekKey(target);
-		int rc = getChecked(MDB_SET_RANGE);
-		int predecessor = rc == MDB_SUCCESS ? getChecked(MDB_PREV) : getChecked(MDB_LAST);
-		if (predecessor == MDB_SUCCESS) {
-			// The tuples of the chunk starting before the seek key may still reach it.
-			loadChunk();
-			if (chunk.seek(target) >= 0) {
-				// seek leaves the found tuple pending; consume it so that next() continues after it
-				return chunk.next();
-			}
-			return nextChunkFirstTuple();
-		}
-		if (rc != MDB_SUCCESS) {
-			chunkLoaded = false;
-			return null;
-		}
-		// The seek key sorts before every chunk; restore the position that the failed step back left undefined.
-		keyVal.mv_data(seekKey);
+		// The first chunk whose key, its last tuple, is at or above the target holds the answer.
 		if (getChecked(MDB_SET_RANGE) != MDB_SUCCESS) {
 			chunkLoaded = false;
 			return null;
 		}
 		loadChunk();
+		if (chunk.seek(target) < 0) {
+			throw new IllegalStateException("A chunk holds no tuple at or above a seek key below its own key");
+		}
+		// seek leaves the found tuple pending; consume it so that next() continues after it
 		return chunk.next();
 	}
 
@@ -109,21 +98,46 @@ final class LogicalIndexCursor implements AutoCloseable {
 	long[] floorBelow(long[] target) throws IOException {
 		encodeSeekKey(target);
 		int rc = getChecked(MDB_SET_RANGE);
-		int predecessor = rc == MDB_SUCCESS ? getChecked(MDB_PREV) : getChecked(MDB_LAST);
-		if (predecessor != MDB_SUCCESS) {
-			chunkLoaded = false;
-			return null;
-		}
-		// The chunk key sorts below the target, so this chunk holds the answer; later chunks start at or above it.
-		loadChunk();
-		long[] tuple;
 		boolean found = false;
-		while ((tuple = chunk.next()) != null && compare(tuple, target) < 0) {
-			System.arraycopy(tuple, 0, lastTuple, 0, TUPLE_LENGTH);
-			found = true;
+		if (rc == MDB_SUCCESS) {
+			// The ceiling chunk holds every stored tuple between its predecessor's key and the target.
+			loadChunk();
+			long[] tuple;
+			while ((tuple = chunk.next()) != null && compare(tuple, target) < 0) {
+				System.arraycopy(tuple, 0, lastTuple, 0, TUPLE_LENGTH);
+				found = true;
+			}
+		}
+		if (!found) {
+			// Every smaller tuple lies in an earlier chunk, and the greatest of them is that chunk's key.
+			int predecessor = rc == MDB_SUCCESS ? getChecked(MDB_PREV) : getChecked(MDB_LAST);
+			if (predecessor == MDB_SUCCESS) {
+				readKey(keyVal.mv_data(), lastTuple);
+				found = true;
+			}
 		}
 		chunkLoaded = false;
 		return found ? lastTuple : null;
+	}
+
+	/**
+	 * Counts the tuples matching {@code pattern} in the first chunk whose key is greater than {@code upper}. That chunk
+	 * is the only one that can hold tuples up to {@code upper} without having its key among them. The cursor position
+	 * afterwards is unspecified; seek again before calling {@link #next()}.
+	 *
+	 * @param upper   greatest tuple of a range; every tuple matching {@code pattern} must lie at or below it
+	 * @param pattern one value per element in index order; a negative value leaves the element unbound
+	 * @return the matching tuples, 0 when {@code upper} is itself a chunk's key or no chunk ends after it
+	 */
+	long countRowsOfChunkEndingAfter(long[] upper, long[] pattern) throws IOException {
+		chunkLoaded = false;
+		encodeSeekKey(upper);
+		if (getChecked(MDB_SET_RANGE) != MDB_SUCCESS || keyVal.mv_data().equals(seekKey)) {
+			return 0;
+		}
+		loadChunk();
+		chunkLoaded = false;
+		return ChunkRowMeasure.matchingRows(chunk.countMatchingRows(pattern));
 	}
 
 	/** Returns the tuple following the current one, or {@code null} at the end of the index. */
@@ -141,14 +155,18 @@ final class LogicalIndexCursor implements AutoCloseable {
 			chunkLoaded = false;
 			return null;
 		}
-		loadChunk();
-		long[] tuple;
-		boolean found = false;
-		while ((tuple = chunk.next()) != null) {
-			System.arraycopy(tuple, 0, lastTuple, 0, TUPLE_LENGTH);
-			found = true;
+		// The key of the last chunk is the index's greatest tuple; the chunk counts as read to its end.
+		readKey(keyVal.mv_data(), lastTuple);
+		chunkLoaded = false;
+		return lastTuple;
+	}
+
+	private static void readKey(ByteBuffer key, long[] target) {
+		int position = key.position();
+		for (int i = 0; i < TUPLE_LENGTH; i++) {
+			target[i] = Varint.readUnsigned(key, position);
+			position += Varint.calcLengthUnsigned(target[i]);
 		}
-		return found ? lastTuple : null;
 	}
 
 	/** Number of chunks decoded so far; each costs one LMDB cursor step and one value decode. */

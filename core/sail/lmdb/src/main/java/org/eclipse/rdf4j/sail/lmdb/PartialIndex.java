@@ -17,10 +17,8 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.openDatabaseWithTxn;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.util.lmdb.LMDB.MDB_CREATE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
-import static org.lwjgl.util.lmdb.LMDB.MDB_LAST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
-import static org.lwjgl.util.lmdb.LMDB.MDB_PREV;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
@@ -48,9 +46,9 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
 
 /**
- * Auxiliary distinct SP, OP or CS pairs, stored in two-field chunks with an ordered-varint anchor key and delta-encoded
- * values. Complete statements live exclusively in full indexes. Explicit and inferred support are independent. Legacy
- * empty-value pair records are valid singleton chunks.
+ * Auxiliary distinct SP, OP or CS pairs, stored in two-field chunks keyed by their last pair (ordered varints) with
+ * bit-packed values. Complete statements live exclusively in full indexes. Explicit and inferred support are
+ * independent. Legacy empty-value pair records are valid singleton chunks.
  */
 final class PartialIndex {
 
@@ -226,18 +224,12 @@ final class PartialIndex {
 				}
 				MDBVal key = MDBVal.malloc(stack).mv_data(bytes.flip());
 				MDBVal data = MDBVal.malloc(stack);
+				// A chunk's key is its last tuple: the first chunk whose key is at or above the minimum holds the
+				// first candidate.
 				int rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
-				if (rc == MDB_SUCCESS) {
-					rc = E(mdb_cursor_get(cursor, key, data, MDB_PREV));
-					if (rc != MDB_SUCCESS) {
-						rc = E(mdb_cursor_get(cursor, key, data, MDB_FIRST));
-					}
-				} else {
-					rc = E(mdb_cursor_get(cursor, key, data, MDB_LAST));
-				}
 				while (rc == MDB_SUCCESS) {
 					// This is a forward-only probe: streaming decoding retains the shared key prefix
-					// for every tuple, including non-anchor supporters in context-first chunks.
+					// for every tuple, including supporters other than the key in context-first chunks.
 					ChunkInput input = new ChunkInput(key.mv_data(), data.mv_data(), 4,
 							supportIndex.getIndexSplitPosition());
 					input.seek(min);
@@ -619,16 +611,9 @@ final class PartialIndex {
 					long[] min = { lowerFirst, lowerSecond };
 					MDBVal key = key(stack, lowerFirst, lowerSecond);
 					MDBVal data = MDBVal.malloc(stack);
+					// A chunk's key is its last pair: the first chunk whose key is at or above the lower bound holds
+					// the first candidate.
 					int rc = readPairChunk(cursor, key, data, MDB_SET_RANGE);
-					// The lower bound may be inside the preceding chunk rather than at an anchor.
-					if (rc == MDB_SUCCESS) {
-						rc = readPairChunk(cursor, key, data, MDB_PREV);
-						if (rc != MDB_SUCCESS) {
-							rc = readPairChunk(cursor, key, data, MDB_FIRST);
-						}
-					} else {
-						rc = readPairChunk(cursor, key, data, MDB_LAST);
-					}
 					while (rc == MDB_SUCCESS) {
 						chunkInput.reset(key.mv_data(), data.mv_data(), PAIR_LENGTH, SPLIT_POINT);
 						chunkInput.seek(min);

@@ -98,8 +98,8 @@ public class CardinalityTest {
 	}
 
 	/**
-	 * Every statement below merges into one chunk per index, keyed by its first tuple {@code (1, 2, 3, 0)}. The
-	 * {@code (?, 5, ?, ?)} statements live inside a chunk that starts before the pattern's range.
+	 * Every statement below merges into one chunk per index, keyed by its last tuple. The {@code (?, 5, ?, ?)}
+	 * statements live inside a chunk that starts before the pattern's range.
 	 */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -121,6 +121,29 @@ public class CardinalityTest {
 		if (pageEstimator) {
 			// The RDF4J 5.3.2 sampler treats its maximum key as exclusive and so reports 0 for any fully bound pattern.
 			assertEquals(1.0, tripleStore.cardinality(1, 5, 7, 0), 0.0);
+		}
+	}
+
+	/**
+	 * Neighbouring predicates share the chunk at their border, whose key belongs to only one of them. Each range spans
+	 * more chunks than are counted by decoding them all, so its estimate comes from the page walker, which finds chunks
+	 * by their keys.
+	 */
+	@Test
+	void cardinalityCountsRowsOfTheChunkThatReachesBeyondTheRange() throws Exception {
+		int[] rows = { 1200, 1200, 805, 1201, 990 };
+		tripleStore.startTransaction();
+		for (int predicate = 0; predicate < rows.length; predicate++) {
+			for (int row = 0; row < rows[predicate]; row++) {
+				tripleStore.storeTriple(1 + row, 10 + predicate, 5_000 + row, 0, true);
+			}
+		}
+		tripleStore.commit();
+
+		long unknown = LmdbValue.UNKNOWN_ID;
+		for (int predicate = 0; predicate < rows.length; predicate++) {
+			assertEquals("rows of predicate " + predicate, rows[predicate],
+					tripleStore.cardinality(unknown, 10 + predicate, unknown, unknown), 0.0);
 		}
 	}
 
