@@ -208,6 +208,55 @@ class ChunkInputRoundTripTest {
 		}
 	}
 
+	/**
+	 * Reads go to native memory without a bounds check of their own, so a section that is too short must be found
+	 * first.
+	 */
+	@Test
+	void rejectsAValueSectionThatIsCutOff() {
+		SplittableRandom random = new SplittableRandom(2316);
+		for (int round = 0; round < 200; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, 2 + random.nextInt(Chunks.MAX_CHUNK_SIZE), splitPoint);
+				for (boolean direct : new boolean[] { false, true }) {
+					ByteBuffer[] encoded = encode(tuples, splitPoint, ByteOrder.LITTLE_ENDIAN, direct);
+					ByteBuffer value = encoded[1].duplicate();
+					if (value.remaining() <= ChunkOutput.MIN_VALUE_LENGTH) {
+						continue; // may end in padding
+					}
+					value.limit(value.limit() - 1);
+					ChunkInput input = new ChunkInput(encoded[0], value, ELEMENTS, splitPoint);
+
+					assertThrows(IllegalStateException.class, input::next);
+					assertThrows(IllegalStateException.class, input::next, "the chunk must stay unusable");
+				}
+			}
+		}
+	}
+
+	/** Rows after a seek are first read directly and then unpacked; both must agree wherever the seek lands. */
+	@Test
+	void readsEveryTupleAfterASeekToAnyRow() {
+		SplittableRandom random = new SplittableRandom(2317);
+		ChunkInput input = new ChunkInput();
+		for (int round = 0; round < 20; round++) {
+			for (int splitPoint = 0; splitPoint < ELEMENTS; splitPoint++) {
+				long[][] tuples = generate(random, Chunks.MAX_CHUNK_SIZE, splitPoint);
+				ByteBuffer[] encoded = encode(tuples, splitPoint, ByteOrder.LITTLE_ENDIAN, true);
+				input.reset(encoded[0], encoded[1], ELEMENTS, splitPoint);
+				for (int i = 0; i < 2 * tuples.length; i++) {
+					int row = random.nextInt(tuples.length);
+					input.rewind();
+					assertEquals(0, input.seek(tuples[row]));
+					int end = row + random.nextInt(tuples.length - row + 1);
+					for (int r = row; r < end; r++) {
+						assertArrayEquals(tuples[r], Arrays.copyOf(input.next(), ELEMENTS));
+					}
+				}
+			}
+		}
+	}
+
 	/** Tuples whose suffix columns mostly take one of a few small values, with rare large outliers. */
 	private static long[][] generateClustered(SplittableRandom random, int size, int splitPoint) {
 		long[] prefix = new long[splitPoint];
