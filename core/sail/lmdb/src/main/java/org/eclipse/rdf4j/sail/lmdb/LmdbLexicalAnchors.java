@@ -388,7 +388,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int shift = offsetShift(id);
 		long base = id & ~((long) MASK << shift);
 		int offset = (int) (id >>> shift) & MASK;
-		int previous = -1;
+		// Reuse the current ID's unsorted segment entries. A mask collision only triggers a
+		// bounded lookup. On rollover or after 32 events, count any further repeats conservatively.
+		long recent = 0;
+		int start = 0;
 		Segment segment = null;
 		for (int i = 0; i < units;) {
 			int cp = Character.codePointAt(text, i, units);
@@ -397,13 +400,19 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				int context = successorBits != 0 && writer.sampled && i < units
 						? Successors.code(Character.codePointAt(text, i, units))
 						: 0;
-				if (key == previous && (segment.successors == null
-						|| segment.successors.allows(segment.size - 1, context))) {
-					continue;
-				}
-				previous = -1;
 				int bucket = key >>> SHIFT;
-				if (frequencies != null && (frequencies[bucket] >= SATURATED || ++frequencies[bucket] == SATURATED)) {
+				long bit = 1L << (bucket & 63);
+				int entry = key | offset;
+				boolean seen = false;
+				if ((recent & bit) != 0) {
+					int match = segment.match(start, entry, context);
+					if (match == Segment.COVERED) {
+						continue;
+					}
+					seen = match == Segment.NEW_SUCCESSOR;
+				}
+				if (frequencies != null && (frequencies[bucket] >= SATURATED
+						|| (!seen && ++frequencies[bucket] == SATURATED))) {
 					continue;
 				}
 				if (segment == null) {
@@ -418,8 +427,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						discard();
 						return;
 					}
-					segment = grow(base, segment);
-					if (segment == null) {
+					Segment grown = grow(base, segment);
+					if (grown == null) {
 						allocationRefused = true;
 						if (frequencies != null) {
 							frequencies[bucket] = REFUSED;
@@ -428,12 +437,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						discard();
 						return;
 					}
+					segment = grown;
 				}
-				previous = key;
+				if (recent == 0 || segment.size == 0 || segment.size - start >= 32) {
+					start = segment.size;
+					recent = 0;
+				}
+				recent |= bit;
 				if (segment.successors != null) {
 					segment.successors.put(segment.size, context);
 				}
-				segment.ids[segment.size++] = key | offset;
+				segment.ids[segment.size++] = entry;
 			}
 		}
 	}
@@ -1267,6 +1281,23 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private static final class Segment {
+		private static final int ABSENT = 0;
+		private static final int NEW_SUCCESSOR = 1;
+		private static final int COVERED = 2;
+
+		private int match(int start, int entry, int context) {
+			int result = ABSENT;
+			for (int i = size - 1; i >= start; i--) {
+				if (ids[i] == entry) {
+					if (successors == null || successors.allows(i, context)) {
+						return COVERED;
+					}
+					result = NEW_SUCCESSOR;
+				}
+			}
+			return result;
+		}
+
 		private static final int DIRECTORY = 256 * Short.BYTES;
 		private static final int PACKED_BYTES = DIRECTORY + 3 * CAPACITY;
 		final LmdbAdjacencySharedCharge charge;

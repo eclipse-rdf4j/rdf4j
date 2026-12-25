@@ -1307,6 +1307,84 @@ class LmdbLexicalAccumulatorTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void repeatedWindowsPreserveDistinctSuccessorsWithoutDuplicateEvents() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			char[] label = "helmet helmer HELMET helmer".toCharArray();
+			worker.add(9, label, label.length);
+			char[] pair = "東京東京東京".toCharArray();
+			worker.add(265, pair, pair.length);
+			worker.sealWorker();
+			assertSuccessorIds(worker, "helmet", 9);
+			assertSuccessorIds(worker, "helmer", 9);
+			assertSuccessorIds(worker, "東京", 265);
+			assertSuccessorIds(worker, "京東", 265);
+			// Two successor variants for helme, two distinct Han pairs.
+			assertEquals(4, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void cyclicSuccessorsKeepOneEventPerVariant() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			char[] text = "helmea!helmeb!helmec!".repeat(700).toCharArray();
+			worker.add(9, text, text.length);
+			worker.sealWorker();
+			for (String needle : List.of("helmea", "helmeb", "helmec")) {
+				assertSuccessorIds(worker, needle, 9);
+			}
+			assertEquals(3, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void separatedPairsCountOncePerLabel() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			char[] text = "東京中東京".toCharArray();
+			for (long id : new long[] { 9, 265 }) {
+				worker.add(id, text, text.length);
+			}
+			worker.sealWorker();
+			assertSuccessorIds(worker, "東京", 9, 265);
+			assertEquals(6, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void repeatedPairKeepsItsLastEntryWhenNextGrowthIsRefused() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			// Enable per-bucket refusal and leave exactly one free position in a new group.
+			char[] filler = "quiet".toCharArray();
+			for (int group = 1; group <= 3584; group++) {
+				worker.add(((long) group << 22) | 9, filler, filler.length);
+			}
+			for (int i = 1; i <= 15; i++) {
+				worker.add(((long) i << 8) | 9, filler, filler.length);
+			}
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				worker.add(9, "東京東京".toCharArray(), 4);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertNull(worker.candidates("京東", null));
+			assertSuccessorIds(worker, "東京", 9);
+			assertEquals(1, anchorLayout(worker).refusedBuckets);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static void assertSuccessorIds(LmdbLexicalAnchors source, String needle, long... expected) {
 		var batch = source.candidates(needle, null);
 		assertNotNull(batch);
