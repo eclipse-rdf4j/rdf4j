@@ -404,6 +404,59 @@ class AdjacencyApplierEagerFoldTest {
 	}
 
 	@Test
+	void latePreparationReleasesGenerationWhenPremiseReleaseFails() {
+		try (Fixture fixture = new Fixture()) {
+			fixture.commit();
+			fixture.ops.inlinePrepares = false;
+			fixture.commit();
+			fixture.completeWorker();
+			fixture.finishAfterCloseWithFailedBaseRelease();
+			assertThat(fixture.ops.discardedRevisions).containsExactly(2L);
+		}
+	}
+
+	@Test
+	void lateMergeReleasesGenerationWhenPremiseReleaseFails() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			fixture.finishAfterCloseWithFailedBaseRelease();
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.ops.discardedRevisions).containsExactly(4L);
+		}
+	}
+
+	@Test
+	void lateFoldReleasesBothBasesAndPreservesOverlayFailure() {
+		try (Fixture fixture = new Fixture()) {
+			fixture.commit();
+			fixture.applier.requestClose();
+			fixture.scheduler.drain();
+			var first = new IllegalStateException("overlay release failed");
+			var second = new IllegalStateException("base release failed");
+			fixture.ops.overlayFailure = first;
+			fixture.ops.failureAfterRelease = second;
+			fixture.completeWorker();
+			assertThatThrownBy(fixture.applier::close).isSameAs(first).hasSuppressedException(second);
+			assertThat(fixture.ops.bases).hasSize(2);
+		}
+	}
+
+	@Test
+	void lateBuildReleasesOverlaysWhenBaseReleaseFails() {
+		try (Fixture fixture = new Fixture()) {
+			fixture.ops.replayOverlays = new Overlays(List.of(new Generation(1)));
+			fixture.applier.requestRebuild();
+			fixture.scheduler.drain();
+			fixture.finishAfterCloseWithFailedBaseRelease();
+			assertThat(fixture.ops.lastReleasedOverlays).isSameAs(fixture.ops.replayOverlays);
+		}
+	}
+
+	@Test
 	void failedDeferredReleaseStillClosesAndReturnsThePremise() {
 		Fixture fixture = new Fixture();
 		fixture.commit();
@@ -573,6 +626,16 @@ class AdjacencyApplierEagerFoldTest {
 			scheduler.drain();
 		}
 
+		void finishAfterCloseWithFailedBaseRelease() {
+			applier.requestClose();
+			scheduler.drain();
+			assertThat(applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+			var failure = new IllegalStateException("base release failed");
+			ops.failureAfterRelease = failure;
+			completeWorker();
+			assertThatThrownBy(applier::close).isSameAs(failure);
+		}
+
 		List<Long> visibleGenerationRevisions() {
 			Overlays overlays = applier.state().overlays();
 			return overlays == null ? List.of() : overlays.generations.stream().map(Generation::revision).toList();
@@ -641,6 +704,9 @@ class AdjacencyApplierEagerFoldTest {
 		final List<Long> foldedThrough = new ArrayList<>();
 		final List<Long> mergedThrough = new ArrayList<>();
 		RuntimeException failureAfterRelease;
+		RuntimeException overlayFailure;
+		Overlays replayOverlays;
+		Overlays lastReleasedOverlays;
 		boolean inlinePrepares = true;
 		boolean fitsSecondBase = true;
 		int foldRefusals;
@@ -660,7 +726,7 @@ class AdjacencyApplierEagerFoldTest {
 		@Override
 		public Candidate<Base, Overlays> build(AdjacencyRetentionHold hold) {
 			long revision = log.headRevision();
-			return new Candidate<>(base(revision), null, revision, revision);
+			return new Candidate<>(base(revision), replayOverlays, revision, revision);
 		}
 
 		@Override
@@ -770,6 +836,12 @@ class AdjacencyApplierEagerFoldTest {
 
 		@Override
 		public void releaseOverlays(Overlays overlays) {
+			lastReleasedOverlays = overlays;
+			if (overlayFailure != null) {
+				RuntimeException failure = overlayFailure;
+				overlayFailure = null;
+				throw failure;
+			}
 		}
 
 		@Override

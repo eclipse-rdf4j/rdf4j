@@ -324,6 +324,23 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		}
 	}
 
+	private void releaseAfterClose(Runnable release) {
+		try {
+			release.run();
+		} catch (RuntimeException | Error failure) {
+			rememberReleaseFailure(failure);
+		}
+	}
+
+	// A terminal outcome still owns its result even when dropping the worker's premise fails.
+	private void releasePremise(AdjacencyState<B, O> premise) {
+		if (closed) {
+			releaseAfterClose(premise::release);
+		} else {
+			premise.release();
+		}
+	}
+
 	private void enqueueOutcome(Runnable unit) {
 		enqueue(unit);
 		if (retireLateOutcomes) {
@@ -830,7 +847,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	 */
 	private void onPrepared(long first, long revision, AdjacencyState<B, O> predecessor, Outcome<G> outcome) {
 		prepareInFlight = -1;
-		predecessor.release();
+		releasePremise(predecessor);
 		G generation = outcome.succeeded() ? outcome.result() : null;
 		AdjacencyState<B, O> current = published.get();
 		if (closed || current.status() != Status.SERVING || current.appliedRevision() != first - 1
@@ -1045,7 +1062,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 							candidate.overlays() == null ? 0 : ops.generationCount(candidate.overlays())));
 			candidate = null;
 		} finally {
-			if (candidate != null) {
+			if (closed && candidate != null) {
+				Candidate<B, O> discarded = candidate;
+				releaseAfterClose(() -> ops.releaseBase(discarded.base()));
+				if (discarded.overlays() != null) {
+					releaseAfterClose(() -> ops.releaseOverlays(discarded.overlays()));
+				}
+			} else if (candidate != null) {
 				ops.releaseBase(candidate.base());
 				if (candidate.overlays() != null) {
 					ops.releaseOverlays(candidate.overlays());
@@ -1166,7 +1189,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void onMerged(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Outcome<G> outcome) {
 		compactionInFlight = false;
-		premise.release();
+		releasePremise(premise);
 		G merged = outcome.succeeded() ? outcome.result() : null;
 		if (merged == null) {
 			if (ops.transientRefusal(outcome.failure())) {
@@ -1235,7 +1258,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		AdjacencyState<B, O> current = published.get();
 		boolean valid = !closed && prefixUnchanged(premise, current, plan.prefixCount());
 		compactionInFlight = false;
-		premise.release();
+		releasePremise(premise);
 		if (!valid) {
 			ops.releaseBase(fold.base());
 			afterPublish();
@@ -1334,7 +1357,22 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private void onStateReleased(AdjacencyState<B, O> state) {
 		liveStates.remove(state);
 		if (state.overlays() != null) {
-			ops.releaseOverlays(state.overlays());
+			try {
+				ops.releaseOverlays(state.overlays());
+			} catch (RuntimeException | Error failure) {
+				// The last reader can run this callback outside the applier. Preserve its original
+				// exception on that thread, without writing the applier's release-failure state.
+				if (published.get().status() == Status.CLOSED && state.base() != null) {
+					try {
+						ops.releaseBase(state.base());
+					} catch (RuntimeException | Error secondary) {
+						if (secondary != failure) {
+							failure.addSuppressed(secondary);
+						}
+					}
+				}
+				throw failure;
+			}
 		}
 		if (state.base() != null) {
 			ops.releaseBase(state.base());
@@ -1356,16 +1394,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			compactionInFlight = false;
 			// Both references belong to the deferred fold. A failed release must neither strand
 			// its other reference nor bypass log detachment and CLOSED publication.
-			try {
-				ops.releaseBase(pending.fold().base());
-			} catch (RuntimeException | Error failure) {
-				rememberReleaseFailure(failure);
-			}
-			try {
-				pending.premise().release();
-			} catch (RuntimeException | Error failure) {
-				rememberReleaseFailure(failure);
-			}
+			releaseAfterClose(() -> ops.releaseBase(pending.fold().base()));
+			releaseAfterClose(pending.premise()::release);
 		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();
