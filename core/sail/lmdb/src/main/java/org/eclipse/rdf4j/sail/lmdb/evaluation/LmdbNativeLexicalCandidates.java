@@ -95,8 +95,12 @@ final class LmdbNativeLexicalCandidates {
 		private final long[] bits = new long[WORDS];
 		private final Reservation memory;
 
-		private PostingFilter(Reservation memory) {
+		private static final int WINDOW = 1024;
+		private final long[] memo;
+
+		private PostingFilter(Reservation memory, long[] memo) {
 			this.memory = memory;
+			this.memo = memo;
 		}
 
 		private static boolean bounded(NativeLmdbQuerySource.LexicalPostingProfile profile) {
@@ -106,6 +110,11 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row) throws IOException {
+			return open(pattern, filter, row, null);
+		}
+
+		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first)
+				throws IOException {
 			if (!LmdbNativeValueRunExtrema.unrestricted(pattern) || !filter.capabilities().replaySafe()
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source) || row.remainingDemand().bounded()
 					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
@@ -122,13 +131,18 @@ final class LmdbNativeLexicalCandidates {
 				return null;
 			}
 			var search = posting.recipe;
-			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
+			long bytes = 65536L + (first == null ? 0 : 32 + 2L * WINDOW * Long.BYTES);
+			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
 			}
 			boolean retained = false;
 			try {
-				var result = new PostingFilter(memory);
+				long[] memo = first == null ? null : new long[2 * WINDOW];
+				if (first != null && !worthOpening(first, pattern, row, filter, posting.profile.maximumIds(), memo)) {
+					return null;
+				}
+				var result = new PostingFilter(memory, memo);
 				// The caller's outgoing probe can still have an open iterator. Borrow an independent view.
 				try (var lookup = row.source.newProbe(row.cursorCancellation());
 						var view = lookup.adjacency(predicate, false)) {
@@ -144,6 +158,77 @@ final class LmdbNativeLexicalCandidates {
 				if (!retained) {
 					memory.close();
 				}
+			}
+		}
+
+		// Price one complete driver against just the first joined batch. Sampling distinct IDs
+		// avoids mistaking high fanout for equivalent savings in grouped residual evaluations.
+		private static boolean worthOpening(NativeBatch first, PatternPlan pattern, RowState row,
+				NativeBooleanFilter filter, long ids, long[] memo) throws IOException {
+			long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(0);
+			if (keys <= ids) {
+				return false;
+			}
+			int sample = Math.min(WINDOW, first.selectedCount);
+			int distinct = 0;
+			for (int i = 0; i < sample; i++) {
+				row.cancellation.poll(i);
+				long id = first.get(pattern.o.slot, first.selection[i]);
+				if (id > 0) {
+					int slot = find(memo, id);
+					if (memo[slot] == 0) {
+						memo[slot] = id;
+						distinct++;
+					}
+				}
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double test = prior.coefficient(Feature.MEMBERSHIP_TEST);
+			double cost = prior.coefficient(Feature.OPEN) + ids * (prior.coefficient(Feature.SCANNED_ROW) + test)
+					+ (sample + 2D * first.selectedCount) * test;
+			double residual = prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return cost < residual * distinct * first.selectedCount / sample * (1D - (double) ids / keys);
+		}
+
+		// A window fills at most half the slots. Signed full keys memoize only the posting
+		// decision. Every possible match still goes through the original lexical expression.
+		private static int find(long[] memo, long id) {
+			int slot = (int) (hash(id) >>> 32) & (memo.length - 1);
+			while (memo[slot] != 0 && Math.abs(memo[slot]) != id) {
+				slot = (slot + 1) & (memo.length - 1);
+			}
+			return slot;
+		}
+
+		void screen(NativeBatch batch, int slot, RowState row, NativeBooleanFilter filter) {
+			int kept = 0;
+			int probes = 0;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				if ((i & (WINDOW - 1)) == 0) {
+					Arrays.fill(memo, 0);
+				}
+				row.cancellation.poll(i);
+				int physical = batch.selection[i];
+				long id = batch.get(slot, physical);
+				if (id > 0) {
+					int index = find(memo, id);
+					if (memo[index] == 0) {
+						memo[index] = rejects(id) ? -id : id;
+						probes++;
+					}
+					if (memo[index] < 0) {
+						continue;
+					}
+				}
+				batch.selection[kept++] = physical;
+			}
+			int rejected = batch.selectedCount - kept;
+			batch.selectedCount = kept;
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingProbesActual", probes);
+			if (rejected > 0) {
+				filter.recordPageOutcome(false, rejected);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejected);
 			}
 		}
 

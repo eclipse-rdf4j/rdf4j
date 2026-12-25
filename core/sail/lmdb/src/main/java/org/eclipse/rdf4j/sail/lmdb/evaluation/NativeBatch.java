@@ -433,12 +433,19 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	final long readMask;
 	long observedRows;
 	boolean closed;
+	private final PatternPlan labels;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row) {
 		this(arg, filter, row, LmdbNativeSpecialization.allSlotsMask(row.slots.length));
 	}
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask) {
+		this(arg, filter, row, readMask, null);
+	}
+
+	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask, PatternPlan labels) {
+		this.labels = labels;
 		this.arg = arg;
 		this.filter = filter;
 		this.row = row;
@@ -462,7 +469,20 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
+			if (observedRows == 0 && labels != null && arg instanceof HashJoinBatchCursor hash
+					&& hash.fallback == null) {
+				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
+				if (posting != null) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				}
+			}
 			observedRows += batch.selectedCount;
+			if (posting != null) {
+				posting.screen(batch, labels.o.slot, row, filter);
+				if (batch.selectedCount == 0) {
+					continue;
+				}
+			}
 			int accepted = LmdbNativeSpecialization.applyFilter(batch, row, filter, observedRows, readMask, threshold);
 			NativeBatch.FILTER_BATCHES.incrementAndGet();
 			if (accepted > 0) {
@@ -501,6 +521,9 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		} finally {
 			System.arraycopy(entrySlots, 0, row.slots, 0, entrySlots.length);
 			row.recomputeBoundMask();
+			if (posting != null) {
+				posting.close();
+			}
 		}
 		if (failure instanceof RuntimeException runtimeException) {
 			throw runtimeException;

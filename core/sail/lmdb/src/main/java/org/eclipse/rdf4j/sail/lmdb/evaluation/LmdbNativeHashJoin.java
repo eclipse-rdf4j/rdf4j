@@ -855,6 +855,21 @@ final class LmdbNativeHashJoin {
 		BatchCursor open(MultiJoinPlan plan, RowState row, int capacity) {
 			BatchCursor cursor = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
 					probe, build, row, keySlots, capacity, maxBuildRows, buildRowsEstimate);
+			// Only one mandatory producer may supply the filtered object. Never infer its plane
+			// from a shared hash key, a pre-bound slot or a composite build.
+			if (plan.filters.length == 1 && build instanceof PatternPlan other && !row.encounterOrderRequired
+					&& !row.hashedExpressionDomains && !row.remainingDemand().bounded()
+					&& LmdbNativeStructuralPlan.cleanInput(row)) {
+				var condition = plan.filters[0];
+				long mask = condition.mask;
+				if (Long.bitCount(mask) == 1 && ((probe.producedMask() ^ other.producedMask()) & mask) != 0
+						&& condition.filter.batchReadMask() == mask) {
+					PatternPlan labels = (probe.producedMask() & mask) != 0 ? probe : other;
+					if (labels.o.slot == Long.numberOfTrailingZeros(mask)) {
+						return new FilterBatchCursor(cursor, condition.filter, row, mask, labels);
+					}
+				}
+			}
 			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 		}
 
