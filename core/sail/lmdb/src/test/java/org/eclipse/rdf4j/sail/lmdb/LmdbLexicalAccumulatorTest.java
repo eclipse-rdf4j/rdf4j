@@ -2994,6 +2994,42 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void skewedPackedIntersectionChecksCancellationDuringEmptySearch() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] first = "東京".toCharArray();
+			char[] second = "京都".toCharArray();
+			// Each sparse position falls in a hole in the dense list. No output can trigger a batch cut.
+			for (int i = 0; i < 160 * 64; i++) {
+				reader.add(((long) i << 8) | 9, i % 64 == 32 ? first : second, 2);
+			}
+			for (int group = 0; group < 1024; group++) {
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(((long) group << 22) | ((long) i << 8) | 9, other, 2);
+				}
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			assertNotNull(reader.packedProfile("東京都"));
+			long[] ids = new long[1];
+			assertEquals(0, reader.candidates("東京都", null).applyAsInt(ids));
+			int[] checks = { 0 };
+			var cursor = reader.candidates("東京都", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertThrows(CancellationException.class, () -> cursor.applyAsInt(ids));
+			assertEquals(2, checks[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
 	void selectiveFeatureSkipsUnrelatedPostingGroups() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {

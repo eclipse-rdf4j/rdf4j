@@ -1535,11 +1535,77 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return lo;
 		}
 
+		// Untagged positions are unique. Keep the leading head across gaps and consume
+		// both on equality, so a full batch never leaves a decoded head behind.
+		private int readPair(long[] ids, int used, boolean opening) {
+			int left = block.read(at[0]);
+			int right = block.read(at[1]);
+			if (opening && left != right) {
+				int lag = left < right ? 0 : 1;
+				if (block.read(ends[lag] - 1) < Math.max(left, right)) {
+					block = block.next;
+					initialized = false;
+					return used;
+				}
+			}
+			while (true) {
+				if (work >= 512) {
+					work = 0;
+					if (!proceed()) {
+						return -1;
+					}
+				}
+				work += 2;
+				if (left == right) {
+					ids[used++] = block.bases[left >>> SHIFT] | ((long) (left & MASK) << 8);
+					at[0]++;
+					at[1]++;
+					if (at[0] == ends[0] || at[1] == ends[1]) {
+						break;
+					}
+					if (used == ids.length) {
+						return used;
+					}
+					left = block.read(at[0]);
+					right = block.read(at[1]);
+					continue;
+				}
+				int lag = left < right ? 0 : 1;
+				int target = Math.max(left, right);
+				int end = ends[lag];
+				int pos = at[lag] + 1;
+				if (pos == end) {
+					break;
+				}
+				int value = block.read(pos);
+				if (value < target) {
+					int landing = seek(pos + 1, end, target);
+					if (landing == end) {
+						break;
+					}
+					// Include exponential and binary probes even when no IDs are emitted.
+					work += 2 * (Integer.SIZE - Integer.numberOfLeadingZeros(landing - pos));
+					pos = landing;
+					value = block.read(pos);
+				}
+				at[lag] = pos;
+				if (lag == 0) {
+					left = value;
+				} else {
+					right = value;
+				}
+			}
+			block = block.next;
+			initialized = false;
+			return used;
+		}
+
 		@Override
 		int readBatch(long[] ids) {
 			int used = 0;
 			outer: while (block != null && used < ids.length) {
-				if (!initialized) {
+				boolean opening = !initialized;
+				if (opening) {
 					if (!proceed()) {
 						return -1;
 					}
@@ -1561,6 +1627,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (at[0] == ends[0]) {
 						block = block.next;
 						initialized = false;
+					}
+					continue;
+				}
+				if (keys.length == 2 && block.successors == null) {
+					used = readPair(ids, used, opening);
+					if (used < 0) {
+						return -1;
 					}
 					continue;
 				}
