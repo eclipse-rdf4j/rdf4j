@@ -1911,6 +1911,8 @@ final class PackedJoinEnumerator {
 	private final PackedQuery query;
 	private final PackedMemo memo;
 	private final double[] selectedRowsByGroup;
+	/** Set while the search emits orders without optional hash joins. */
+	private boolean streamingOrdersOnly;
 	private final PackedSearchBudget budget;
 	private final PackedCostSession costSession;
 	/** One for the whole query: the enumerators of nested subqueries and OPTIONAL sides ask the same patterns. */
@@ -2251,6 +2253,7 @@ final class PackedJoinEnumerator {
 			// Before any derivation can spend the provider's exact-surface budget, which is shared by the whole query.
 			wholeSetRows(rootRelationId, factors);
 		}
+		int streamingWork = readsFewRows(rootRelationId) ? optimizeStreamingSeeds(rootRelationId, factors) : 0;
 		if (factorCount == 2) {
 			if (costSession == null) {
 				return 0;
@@ -2262,7 +2265,7 @@ final class PackedJoinEnumerator {
 			 * that proven access-enabling orientation first; an unbounded search still costs both orientations.
 			 */
 			orderBinaryAccessEnablingFactor(factors);
-			return optimizeDense(rootRelationId, factors);
+			return saturatedInt((long) streamingWork + optimizeDense(rootRelationId, factors));
 		}
 		int subsetKernel = subsetKernelForFactorCount(factorCount);
 		/*
@@ -2275,13 +2278,35 @@ final class PackedJoinEnumerator {
 		 */
 		boolean denseExactSeedFits = subsetKernel == DENSE_SUBSETS && costSession != null
 				&& budget.remainingWorkUnits() >= denseCostedIncumbentWork(factorCount, -1);
-		int workUnits = budget.isBounded() && !denseExactSeedFits ? optimizeGreedySeeds(rootRelationId, factors) : 0;
+		int workUnits = streamingWork
+				+ (budget.isBounded() && !denseExactSeedFits ? optimizeGreedySeeds(rootRelationId, factors) : 0);
 		return workUnits + switch (subsetKernel) {
 		case DENSE_SUBSETS -> optimizeDense(rootRelationId, factors);
 		case SPARSE_LONG_SUBSETS -> optimizeSparseLong(rootRelationId, factors);
 		case INTERNED_MULTIWORD_SUBSETS -> optimizeInternedMultiword(rootRelationId, factors);
 		default -> throw new AssertionError("unknown packed join subset kernel");
 		};
+	}
+
+	/** Whether a LIMIT above the region stops it before its last row. */
+	private boolean readsFewRows(int rootRelationId) {
+		double demand = query.rowDemand(rootRelationId);
+		return costSession != null && demand != Double.POSITIVE_INFINITY
+				&& !(demand >= selectedRowsByGroup[memo.logicalGroupId(rootRelationId)]);
+	}
+
+	/**
+	 * Offers orders without a hash join that the runtime does not require. The general search ranks its states by the
+	 * price of the whole result and publishes the cheapest, so under a LIMIT the plans that return their first rows
+	 * without building a table first would never reach the memo, which compares them for the rows that are read.
+	 */
+	private int optimizeStreamingSeeds(int rootRelationId, int[] factors) {
+		streamingOrdersOnly = true;
+		try {
+			return optimizeGreedySeeds(rootRelationId, factors);
+		} finally {
+			streamingOrdersOnly = false;
+		}
 	}
 
 	int optimizeWithInheritedPrefix(int rootRelationId, int[] prefixRelations, int prefixCount, double prefixRows) {
@@ -11400,6 +11425,8 @@ final class PackedJoinEnumerator {
 					factorRelationId);
 			boolean requiresHash = runtimeImplementation == PackedPhysicalJoinCosting.INDEPENDENT_HASH;
 			currentWinnerId = 0;
+			// The cheapest winner of a prefix group can build a table, which would end a streaming order here.
+			boolean exactOrder = rootJoin || streamingOrdersOnly;
 			boolean dependentAllowed = !requiresHash
 					&& PackedInputFrameScheduling.dependent(query, costPrefix, costPrefixCount, factorRelationId);
 			if (dependentAllowed) {
@@ -11415,7 +11442,7 @@ final class PackedJoinEnumerator {
 					childWinners[0] = emittedPrefixWinnerId;
 					childWinners[1] = factorWinnerId;
 					int joinMetadataId = memo.addPhysicalMetadata(physicalJoinEstimate, outputRows, totalCost);
-					currentWinnerId = rootJoin
+					currentWinnerId = exactOrder
 							? memo.materializeWinnerWithMetadata(targetGroupId, anyPropertyId, 0, 0, 0,
 									physicalExpressionId, joinMetadataId, tieBreakRank, outputRows, totalCost,
 									totalCost,
@@ -11435,7 +11462,7 @@ final class PackedJoinEnumerator {
 				childWinners[1] = defaultFactorWinnerId;
 				int hashMetadataId = memo.addPhysicalMetadata(independentPhysicalJoinEstimate, hashOutputRows,
 						hashCost);
-				currentWinnerId = rootJoin
+				currentWinnerId = exactOrder
 						? memo.materializeWinnerWithMetadata(targetGroupId, anyPropertyId, 0, 0, 0,
 								hashPhysicalExpressionId, hashMetadataId, tieBreakRank, hashOutputRows, hashCost,
 								hashCost, childWinners, 0, 2)
@@ -13038,6 +13065,9 @@ final class PackedJoinEnumerator {
 			return Double.POSITIVE_INFINITY;
 		}
 		boolean runtimeRequired = runtimeRequiresIndependentHashJoin(prefixRelations, prefixCount, factorRelationId);
+		if (streamingOrdersOnly && !runtimeRequired) {
+			return Double.POSITIVE_INFINITY;
+		}
 		if (prefixRelations == null || prefixCount <= 0
 				|| !finiteNonNegative(leftRows) || !finiteNonNegative(leftWork)
 				|| !finiteNonNegative(rightRows) || !finiteNonNegative(rightWork)

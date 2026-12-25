@@ -204,6 +204,8 @@ final class PackedMemo implements AutoCloseable {
 	private int[] physicalMetadataCostVectorIds;
 	private int[] physicalMetadataCostCompletionIds;
 	private int[] costInputFrameScratch = EMPTY_IDS;
+	/** The share of its rows that the consumers of a group read: 0 while not decided, 1 when they read all of them. */
+	private double[] readShares;
 	private int activeCostInputFrame;
 	private int activeCostInputFrameSize;
 	private int[] candidateIdsByWinner;
@@ -1136,8 +1138,14 @@ final class PackedMemo implements AutoCloseable {
 		double lifecycleComparisonCost = lifecycleComparisonCost(physicalExpressionId, physicalMetadataId, totalCost,
 				comparisonCost,
 				childWinnerIds, childOffset, childCount);
-		boolean robustComparisonPrimary = physicalMetadataId != 0
-				&& physicalMetadata.lifecycleEnforced(physicalMetadataId);
+		double readShare = readShare(groupId, semanticRowGoalId, inputContextId, costPolicyId, physicalExpressionId,
+				startupCost, totalCost, childWinnerIds, childOffset, childCount);
+		if (readShare < 1.0d) {
+			lifecycleComparisonCost = priceOfReadShare(readShare, physicalExpressionId, physicalMetadataId, totalCost,
+					lifecycleComparisonCost, childWinnerIds, childOffset, childCount);
+		}
+		boolean robustComparisonPrimary = readShare < 1.0d
+				|| physicalMetadataId != 0 && physicalMetadata.lifecycleEnforced(physicalMetadataId);
 		boolean lifecycleExcluded = lifecycleExcluded(physicalMetadataId)
 				|| (childCount == 1
 						? winnerUsesExecutableFallback(pricedChildWinner(physicalExpressionId, physicalMetadataId,
@@ -1248,8 +1256,14 @@ final class PackedMemo implements AutoCloseable {
 		double lifecycleComparisonCost = lifecycleComparisonCost(physicalExpressionId, physicalMetadataId, totalCost,
 				comparisonCost,
 				childWinnerIds, childOffset, childCount);
-		boolean robustComparisonPrimary = physicalMetadataId != 0
-				&& physicalMetadata.lifecycleEnforced(physicalMetadataId);
+		double readShare = readShare(groupId, semanticRowGoalId, inputContextId, costPolicyId, physicalExpressionId,
+				startupCost, totalCost, childWinnerIds, childOffset, childCount);
+		if (readShare < 1.0d) {
+			lifecycleComparisonCost = priceOfReadShare(readShare, physicalExpressionId, physicalMetadataId, totalCost,
+					lifecycleComparisonCost, childWinnerIds, childOffset, childCount);
+		}
+		boolean robustComparisonPrimary = readShare < 1.0d
+				|| physicalMetadataId != 0 && physicalMetadata.lifecycleEnforced(physicalMetadataId);
 		boolean lifecycleExcluded = lifecycleExcluded(physicalMetadataId);
 		boolean verifiedLastGood = physicalMetadataId != 0
 				&& physicalMetadata.lifecycleEnforced(physicalMetadataId)
@@ -2046,6 +2060,200 @@ final class PackedMemo implements AutoCloseable {
 		return comparisonCost;
 	}
 
+	/**
+	 * The share of the rows of a group that a LIMIT above it lets its consumers read. It is decided once, with the
+	 * first priced plan of the group, so that all plans of the group are compared for the same share and none gains
+	 * from a larger row estimate of its own. A unary operator that hands on row by row reads the share of its input.
+	 */
+	private double readShare(int groupId, int semanticRowGoalId, int inputContextId, int costPolicyId,
+			int physicalExpressionId, double outputRows, double totalCost, int[] childWinnerIds, int childOffset,
+			int childCount) {
+		if (semanticRowGoalId != 0 || inputContextId != 0 || costPolicyId != 0) {
+			return 1.0d;
+		}
+		double share = decidedReadShare(groupId);
+		if (share != 0.0d || !Double.isFinite(totalCost)) {
+			return share == 0.0d ? 1.0d : share;
+		}
+		share = 1.0d;
+		int operator = physicalExpressions.operatorTag(physicalExpressionId);
+		if (operator == PackedRelOp.JOIN) {
+			double demand = groupId <= query.relationCount() ? query.rowDemand(groupId) : Double.POSITIVE_INFINITY;
+			if (Math.max(1.0d, demand) < outputRows) {
+				share = Math.max(1.0d, demand) / outputRows;
+			}
+		} else if (childCount == 1 && handsRowsOn(operator)) {
+			double inputShare = decidedReadShare(winners.groupId(childWinnerIds[childOffset]));
+			share = inputShare == 0.0d ? 1.0d : inputShare;
+		}
+		if (readShares == null) {
+			readShares = new double[groupCount + 1];
+		} else if (groupId >= readShares.length) {
+			readShares = Arrays.copyOf(readShares, Math.max(groupCount + 1, readShares.length << 1));
+		}
+		readShares[groupId] = share;
+		return share;
+	}
+
+	private double decidedReadShare(int groupId) {
+		return readShares == null || groupId >= readShares.length ? 0.0d : readShares[groupId];
+	}
+
+	private static boolean handsRowsOn(int operator) {
+		return switch (operator) {
+		case PackedRelOp.QUERY_ROOT, PackedRelOp.PROJECTION, PackedRelOp.EXTENSION, PackedRelOp.SLICE -> true;
+		default -> false;
+		};
+	}
+
+	/**
+	 * The price of a plan of which only a share of the rows is read: the work that has to end before its first row, in
+	 * full, and that share of the rest. For the whole result this is the total cost.
+	 */
+	private double priceOfReadShare(double share, int physicalExpressionId, int physicalMetadataId, double totalCost,
+			double comparisonCost, int[] childWinnerIds, int childOffset, int childCount) {
+		if (!Double.isFinite(totalCost) || !Double.isFinite(comparisonCost) || comparisonCost == Double.MAX_VALUE) {
+			return comparisonCost;
+		}
+		int operator = physicalExpressions.operatorTag(physicalExpressionId);
+		if (childCount == 1 && handsRowsOn(operator)) {
+			int input = pricedChildWinner(physicalExpressionId, physicalMetadataId, childWinnerIds[childOffset]);
+			double inputShare = input == 0 ? 0.0d : decidedReadShare(winners.groupId(input));
+			if (inputShare > 0.0d && inputShare < 1.0d && winners.inputContextId(input) == 0) {
+				return saturatedAdd(winners.comparisonCost(input),
+						share * Math.max(0.0d, comparisonCost - winners.totalCost(input)));
+			}
+		}
+		double blocking = blockingWork(physicalExpressionId, physicalMetadataId, totalCost, childWinnerIds,
+				childOffset, childCount);
+		if (operator == PackedRelOp.SEMI_JOIN || operator == PackedRelOp.ANTI_JOIN) {
+			// Their own work is priced for the rows that are read already. The price of the outer input is not.
+			double outer = winners.totalCost(childWinnerIds[childOffset]);
+			return saturatedAdd(share * outer + (1.0d - share) * Math.min(blocking, outer),
+					Math.max(0.0d, comparisonCost - outer));
+		}
+		return saturatedAdd(share * comparisonCost, (1.0d - share) * Math.min(blocking, comparisonCost));
+	}
+
+	private double blockingWork(int winnerId) {
+		int childCount = winners.childCount(winnerId);
+		int[] children = new int[childCount];
+		for (int ordinal = 0; ordinal < childCount; ordinal++) {
+			children[ordinal] = winners.childWinnerId(winnerId, ordinal);
+		}
+		return blockingWork(winners.physicalExpressionId(winnerId), winners.physicalMetadataId(winnerId),
+				winners.totalCost(winnerId), children, 0, childCount);
+	}
+
+	/** The work a plan does before its first row: the tables it builds and the inputs it sorts or groups. */
+	private double blockingWork(int physicalExpressionId, int physicalMetadataId, double totalCost,
+			int[] childWinnerIds, int childOffset, int childCount) {
+		if (childCount == 0) {
+			return 0.0d;
+		}
+		int first = childWinnerIds[childOffset];
+		int operator = physicalExpressions.operatorTag(physicalExpressionId);
+		switch (operator) {
+		case PackedRelOp.JOIN:
+		case PackedRelOp.LEFT_JOIN:
+		case PackedRelOp.LATERAL:
+			assert childCount == 2 : "operator " + operator + " with " + childCount + " inputs";
+			int second = childWinnerIds[childOffset + 1];
+			if (physicalImplementationForm(physicalExpressionId) == PackedJoinEnumerator.HASH_JOIN_IMPLEMENTATION) {
+				boolean buildsFirst = buildsFirstInput(physicalExpressionId, physicalMetadataId, first, second);
+				return saturatedAdd(tableWork(buildsFirst ? first : second),
+						blockingWork(buildsFirst ? second : first));
+			}
+			double repeated = blockingWork(second);
+			if (winners.inputContextId(second) != 0) {
+				// The price of a contextual input covers all its evaluations. The first row needs one of them.
+				repeated /= Math.max(1.0d, winnerOutputRows(first));
+			}
+			return saturatedAdd(blockingWork(first), repeated);
+		case PackedRelOp.DIFFERENCE:
+			// The right side is an input and is always read into a table.
+			assert childCount == 2 : "operator " + operator + " with " + childCount + " inputs";
+			return saturatedAdd(blockingWork(first), tableWork(childWinnerIds[childOffset + 1]));
+		case PackedRelOp.SEMI_JOIN:
+		case PackedRelOp.ANTI_JOIN:
+			// The subquery is part of the operator and not an input. Only one of its algorithms builds a table.
+			assert childCount == 1 : "operator " + operator + " with " + childCount + " inputs";
+			boolean buildsTable = query.payloadFlags(
+					physicalExpressions.payloadId(physicalExpressionId)) == PackedQueryView.SEMI_ANTI_MATERIALIZED;
+			return saturatedAdd(blockingWork(first),
+					buildsTable ? subqueryTableWork(physicalMetadataId, totalCost, first) : 0.0d);
+		case PackedRelOp.UNION:
+			assert childCount == 2 : "operator " + operator + " with " + childCount + " inputs";
+			return blockingWork(first);
+		case PackedRelOp.QUERY_ROOT:
+		case PackedRelOp.PROJECTION:
+		case PackedRelOp.MULTI_PROJECTION:
+		case PackedRelOp.EXTENSION:
+		case PackedRelOp.SLICE:
+		case PackedRelOp.FILTER:
+		case PackedRelOp.DISTINCT:
+		case PackedRelOp.REDUCED:
+		case PackedRelOp.GRAPH:
+			assert childCount == 1 : "operator " + operator + " with " + childCount + " inputs";
+			return blockingWork(first);
+		case PackedRelOp.ARBITRARY_LENGTH_PATH:
+			// The input is the expression of one step. The path returns the ends of a step before it takes the next.
+			assert childCount == 1 : "operator " + operator + " with " + childCount + " inputs";
+			return 0.0d;
+		default:
+			double inputs = 0.0d;
+			for (int ordinal = 0; ordinal < childCount; ordinal++) {
+				inputs = saturatedAdd(inputs, winners.totalCost(childWinnerIds[childOffset + ordinal]));
+			}
+			return inputs;
+		}
+	}
+
+	private double tableWork(int inputWinnerId) {
+		return saturatedAdd(winners.totalCost(inputWinnerId), winnerOutputRows(inputWinnerId));
+	}
+
+	/**
+	 * The own work of a semi join or an anti join that ends before its first row. Its probes, at most one per outer
+	 * row, and the rows it returns come later. Work that the provider does not count as one of these is taken to come
+	 * first.
+	 */
+	private double subqueryTableWork(int physicalMetadataId, double totalCost, int outerWinnerId) {
+		double ownWork = Math.max(0.0d, totalCost - winners.totalCost(outerWinnerId));
+		if (physicalMetadataId == 0) {
+			return ownWork;
+		}
+		int outerMetadataId = winners.physicalMetadataId(outerWinnerId);
+		// An inclusive cost contains the counts of the outer input.
+		boolean inclusive = outerMetadataId != 0
+				&& physicalMetadata.costScope(physicalMetadataId) == PackedCostEstimate.CostScope.INCLUSIVE;
+		double probes = physicalMetadata.hashProbeRows(physicalMetadataId)
+				- (inclusive ? physicalMetadata.hashProbeRows(outerMetadataId) : 0.0d);
+		double returned = physicalMetadata.resultRows(physicalMetadataId)
+				- (inclusive ? physicalMetadata.resultRows(outerMetadataId) : 0.0d);
+		double later = countedUpTo(probes, winnerOutputRows(outerWinnerId))
+				+ countedUpTo(returned, physicalMetadata.outputRows(physicalMetadataId));
+		return Math.max(0.0d, ownWork - later);
+	}
+
+	private static double countedUpTo(double count, double limit) {
+		return Double.isNaN(count) || Double.isNaN(limit) ? 0.0d : Math.max(0.0d, Math.min(count, limit));
+	}
+
+	private boolean buildsFirstInput(int physicalExpressionId, int physicalMetadataId, int first, int second) {
+		if (physicalExpressions.operatorTag(physicalExpressionId) != PackedRelOp.JOIN) {
+			return false;
+		}
+		int metrics = physicalMetadataId == 0 ? 0 : physicalMetadata.plannedStringMetricCount(physicalMetadataId);
+		for (int ordinal = 0; ordinal < metrics; ordinal++) {
+			if (PackedPhysicalJoinCosting.HASH_JOIN_BUILD_SIDE_METRIC
+					.equals(physicalMetadata.plannedStringMetricName(physicalMetadataId, ordinal))) {
+				return "left".equals(physicalMetadata.plannedStringMetricValue(physicalMetadataId, ordinal));
+			}
+		}
+		return winnerOutputRows(first) <= winnerOutputRows(second);
+	}
+
 	private void checkPhysicalChildCount(int physicalExpressionId, int selectedChildCount) {
 		int physicalChildCount = physicalExpressions.childCount(physicalExpressionId);
 		if (selectedChildCount != physicalChildCount) {
@@ -2106,7 +2314,8 @@ final class PackedMemo implements AutoCloseable {
 	}
 
 	boolean winnerEnforcesLifecycle(int winnerId) {
-		return winners.robustComparisonPrimary(winnerId);
+		int metadataId = winners.physicalMetadataId(winnerId);
+		return metadataId != 0 && physicalMetadata.lifecycleEnforced(metadataId);
 	}
 
 	boolean winnerUsesExecutableFallback(int winnerId) {
@@ -3096,7 +3305,8 @@ final class PackedMemo implements AutoCloseable {
 				decisionTrace.comparisonTier(traceIndex), decisionTrace.physicalExpressionId(traceIndex), metadataId,
 				decisionTrace.tieBreakRank(traceIndex), decisionTrace.startupCost(traceIndex),
 				decisionTrace.candidateCost(traceIndex), decisionTrace.lowerBound(traceIndex),
-				physicalMetadata.peakMemoryRows(metadataId), physicalMetadata.lifecycleEnforced(metadataId),
+				physicalMetadata.peakMemoryRows(metadataId),
+				physicalMetadata.lifecycleEnforced(metadataId) || comparedForReadShare(traceIndex),
 				childWinnerIds, 0, childCount);
 		markExactContinuation(winnerId);
 		int candidateId = decisionTrace.candidateId(traceIndex);
@@ -3104,6 +3314,12 @@ final class PackedMemo implements AutoCloseable {
 			associateWinnerCandidate(winnerId, candidateId);
 		}
 		return winnerId;
+	}
+
+	private boolean comparedForReadShare(int traceIndex) {
+		double share = decidedReadShare(decisionTrace.groupId(traceIndex));
+		return share > 0.0d && share < 1.0d && decisionTrace.semanticRowGoalId(traceIndex) == 0
+				&& decisionTrace.inputContextId(traceIndex) == 0 && decisionTrace.costPolicyId(traceIndex) == 0;
 	}
 
 	private long planQualityStratum(int traceIndex) {

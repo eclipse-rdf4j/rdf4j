@@ -316,8 +316,8 @@ final class PackedDecisionTraceArena {
 		return winners.matchesCandidate(winnerId, Byte.toUnsignedInt(comparisonTiers[index]),
 				physicalExpressionIds[index], metadataIds[index], tieBreakRanks[index], startupCosts[index],
 				candidateCosts[index], lowerBounds[index], physicalMetadata.peakMemoryRows(metadataIds[index]),
-				physicalMetadata.lifecycleEnforced(metadataIds[index]), childWinnerIds, childStarts[index],
-				childCounts[index]);
+				// Which of the two costs decides belongs to the goal, not to the candidate.
+				winners.robustComparisonPrimary(winnerId), childWinnerIds, childStarts[index], childCounts[index]);
 	}
 
 	private void ensureCapacity(int required) {
