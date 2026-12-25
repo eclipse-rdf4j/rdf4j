@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -274,7 +275,11 @@ final class LmdbNativeLexicalPageBounds {
 					}
 				};
 				if (filter == null) {
-					if (!view.visitLanguageCounts(emit) || results.size() > limit) {
+					// Lexical snapshots require canonical lowercase tag bytes. BCP 47 formatting
+					// changes only case, so two distinct histogram keys cannot merge here.
+					var casing = row.source.queryExecutionPolicy().langTagCase();
+					if (!view.visitLanguageCounts((tag, weight) -> emit.accept(casing.format(tag), weight))
+							|| results.size() > limit) {
 						return null;
 					}
 				} else if (!LmdbNativeLexicalCandidates.absentLanguage(view, filter.filter, slot, row)) {
@@ -633,6 +638,17 @@ final class LmdbNativeLexicalPageBounds {
 		return total;
 	}
 
+	// LANG equality compares the formatted result case-sensitively. A lowercase lookup alone
+	// would accept "zh-hans" even when the query sees "zh-Hans". Preserve unknown coverage.
+	private static long languageCount(NativeAdjacency view, String expected, LangTagCase casing) {
+		if (casing != LangTagCase.BCP47) {
+			return view.languageCount(expected);
+		}
+		String stored = LangTagCase.LOWERCASE.format(expected);
+		long count = view.languageCount(stored);
+		return count > 0 && !casing.format(stored).equals(expected) ? 0 : count;
+	}
+
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		var pattern = countPattern(input, aggregates, row);
 		if (pattern == null) {
@@ -728,14 +744,15 @@ final class LmdbNativeLexicalPageBounds {
 				var exact = predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag
 						: null;
 				if (languages != null || exact != null) {
+					var casing = row.source.queryExecutionPolicy().langTagCase();
 					long hits;
 					if (languages instanceof LmdbNativePagePredicate.TagEquality equality) {
-						hits = view.languageCount(equality.tag());
+						hits = languageCount(view, equality.tag(), casing);
 					} else if (languages != null) {
 						long[] countByTag = new long[1];
 						if (!view.visitLanguageCounts((tag, weight) -> {
 							row.cancellation.check();
-							if (languages.test(tag)) {
+							if (languages.test(casing.format(tag))) {
 								countByTag[0] = Math.addExact(countByTag[0], weight);
 							}
 						})) {
@@ -743,7 +760,7 @@ final class LmdbNativeLexicalPageBounds {
 						}
 						hits = countByTag[0];
 					} else {
-						hits = view.languageCount(exact.tag());
+						hits = languageCount(view, exact.tag(), casing);
 					}
 					long quads = hits >= 0 ? view.quadCount() : -1;
 					if (hits >= 0 && quads >= hits) {
