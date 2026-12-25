@@ -16,9 +16,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbPagedCsfBaseBuilderTest {
 
@@ -545,7 +550,81 @@ class LmdbPagedCsfBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static final class SyntheticScanner implements AdjacencySourceScanner {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void dictionaryCapacityStaysReservedUntilReaped(boolean failScan) throws Exception {
+		long limit = 1L << 28;
+		var repository = new LmdbAdjacencyMemoryAccount(limit);
+		var account = repository.childBudget(limit);
+		MemorySegment dictionary = null;
+		// The reserved null word, one predicate and one named context.
+		long capacity = 3L * Long.BYTES;
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyArenaReaper.holdForTest(true);
+		try {
+			// Absorb a poll already past the hold check.
+			new LmdbAdjacencyArena(4096).close();
+			if (failScan) {
+				var failing = new SyntheticScanner() {
+					@Override
+					public void scanOutgoing(boolean explicit, GroupConsumer consumer) {
+						throw new IllegalStateException("failed after dictionary allocation");
+					}
+				};
+				assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(failing, LmdbAdjacencyCoverage.full(),
+						account, 1L << 20, 1L << 16)).hasMessage("failed after dictionary allocation");
+			} else {
+				try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+						account, 1L << 20, 1L << 16)) {
+					var arena = base.arenaCatalog().arena(0);
+					assertThat(arena.capacityBytes()).isEqualTo(capacity);
+					dictionary = arena.slice(1, Long.BYTES);
+				}
+				assertThat(dictionary.scope().isAlive()).isTrue();
+			}
+			for (var budget : new LmdbAdjacencyMemoryAccount[] { account, repository }) {
+				assertThat(budget.totalChargedBytes()).isZero();
+				try (var replacement = budget.tryCharge(MemoryKind.BASE, limit)) {
+					assertThat(replacement).as("the dictionary is still physically allocated").isNull();
+				}
+				assertThat(budget.availableBytes()).isEqualTo(limit - capacity);
+			}
+		} finally {
+			LmdbAdjacencyArenaReaper.holdForTest(false);
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+		if (dictionary != null) {
+			assertThat(dictionary.scope().isAlive()).isFalse();
+		}
+		assertThat(account.availableBytes()).isEqualTo(limit);
+		assertThat(repository.availableBytes()).isEqualTo(limit);
+	}
+
+	@Test
+	void retainedDictionaryOutlivesItsBaseAndSharedCharge() throws Exception {
+		long limit = 1L << 28;
+		var account = new LmdbAdjacencyMemoryAccount(limit);
+		LmdbAdjacencySharedCharge shared;
+		LmdbAdjacencyArena raw;
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			shared = base.retainSharedBaseCharge();
+			raw = base.arenaCatalog().arena(0);
+			raw.retainOwner();
+		}
+		try (raw) {
+			try (shared) {
+				assertThat(account.totalChargedBytes()).isEqualTo(raw.capacityBytes()).isPositive();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.availableBytes()).isEqualTo(limit - raw.capacityBytes());
+			assertThat(raw.slice(1, Long.BYTES).get(LmdbAdjacencyArena.U64_LE, 0)).isEqualTo(id(1, 5));
+		}
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		assertThat(account.availableBytes()).isEqualTo(limit);
+	}
+
+	private static class SyntheticScanner implements AdjacencySourceScanner {
 		@Override
 		public void scanPredicates(PredicateConsumer consumer) {
 			consumer.predicate(id(1, 5));

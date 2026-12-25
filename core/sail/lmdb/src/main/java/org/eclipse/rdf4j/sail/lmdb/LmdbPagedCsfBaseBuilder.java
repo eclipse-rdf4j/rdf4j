@@ -279,7 +279,8 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 				validateSourceFamily(sourceFamily);
 				catalog = LmdbAdjacencyArenaCatalog.of(dictionaryArena, csf);
-				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge.transfer());
+				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge, dictionaryArena);
+				dictionaryArena = null;
 				persistentWrapperMetadata = wrapperMetadataCharge.transfer();
 				long statements = Math.addExact(emittedTotals.pairs[0], emittedTotals.pairs[2]);
 				long incidences = emittedTotals.totalPairs();
@@ -293,8 +294,6 @@ final class LmdbPagedCsfBaseBuilder {
 				sharedDictionaryCharge = null;
 				persistentWrapperMetadata = null;
 				// The catalog owns the primary CSF; the base owns the subject projection.
-				dictionaryArena.close();
-				dictionaryArena = null;
 				csf.close();
 				csf = null;
 				try {
@@ -334,7 +333,7 @@ final class LmdbPagedCsfBaseBuilder {
 						persistentWrapperMetadata.close();
 					}
 					if (dictionaryArena != null) {
-						dictionaryArena.close();
+						dictionaryArena.retireDelta(dictionaryCharge);
 					}
 					if (csf != null) {
 						csf.close();
