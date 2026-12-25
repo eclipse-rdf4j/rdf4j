@@ -1362,7 +1362,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			} catch (RuntimeException | Error failure) {
 				// The last reader can run this callback outside the applier. Preserve its original
 				// exception on that thread, without writing the applier's release-failure state.
-				if (published.get().status() == Status.CLOSED && state.base() != null) {
+				if (state.base() != null) {
 					try {
 						ops.releaseBase(state.base());
 					} catch (RuntimeException | Error secondary) {

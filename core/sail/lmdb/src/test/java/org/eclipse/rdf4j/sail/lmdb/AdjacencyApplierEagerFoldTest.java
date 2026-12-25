@@ -457,6 +457,33 @@ class AdjacencyApplierEagerFoldTest {
 	}
 
 	@Test
+	void failedOverlayReleaseOnDeferredPremiseStillReleasesBaseBeforeClosedPublication() {
+		try (Fixture fixture = new Fixture()) {
+			fixture.commit();
+			fixture.commit();
+			fixture.ops.inlinePrepares = false;
+			fixture.commit();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L);
+			assertThat(fixture.applier.prepareInFlight()).isTrue();
+			Base original = fixture.ops.bases.getFirst();
+			assertThat(original.references).isEqualTo(2);
+
+			var failure = new IllegalStateException("earlier premise overlay release failed");
+			fixture.ops.overlayFailure = failure;
+			fixture.applier.requestClose();
+			fixture.scheduler.drain();
+			assertThat(fixture.applier.state().status()).isEqualTo(AdjacencyState.Status.CLOSED);
+			assertThat(original.references).as("only the outstanding preparation still owns the original base")
+					.isEqualTo(1);
+			fixture.completeWorker();
+			assertThat(fixture.ops.discardedRevisions).containsExactly(3L);
+			assertThatThrownBy(fixture.applier::close).isSameAs(failure);
+			assertThat(fixture.ops.bases).allSatisfy(base -> assertThat(base.references).isZero());
+		}
+	}
+
+	@Test
 	void failedDeferredReleaseStillClosesAndReturnsThePremise() {
 		Fixture fixture = new Fixture();
 		fixture.commit();
