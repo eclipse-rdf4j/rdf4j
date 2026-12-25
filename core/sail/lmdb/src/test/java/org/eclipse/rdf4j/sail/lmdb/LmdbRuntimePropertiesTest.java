@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIrTestAccess;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbRuntimePropertiesTest {
@@ -139,6 +140,35 @@ class LmdbRuntimePropertiesTest {
 		} finally {
 			restore(key, previous);
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void workerReportsOnlyMaterializedDigitListsToItsActiveEvaluation() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var opened = new ArrayList<Integer>();
+		var owner = new LmdbRuntimeProperties(opened::add);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1000, LmdbTrigramIndex.Alphabet.of(""));
+				var executor = Executors.newSingleThreadExecutor()) {
+			index.add(9, "1234".toCharArray(), 4, 1);
+			index.sealWorker();
+			index.finishPublication();
+			executor.submit(() -> {
+				try (var worker = owner.activateNative()) {
+					assertThat(index.profile("1234", false)).isNotNull();
+					assertThat(index.candidates("123", false)).isNull();
+					try (var nested = new LmdbRuntimeProperties().activateSail()) {
+						assertThat(index.candidates("1234", false)).containsExactly(9L);
+					}
+					assertThat(index.candidates("4321", false)).isEmpty();
+					assertThat(index.candidates("1234", false)).containsExactly(9L);
+				}
+				assertThat(LmdbRuntimeProperties.current()).isNull();
+				assertThat(index.candidates("1234", false)).containsExactly(9L);
+			}).get();
+			assertThat(opened).containsExactly(0, 1);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

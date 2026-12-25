@@ -666,7 +666,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		var lists = smallLists(windows);
 		var probe = digitProbe(needle, lists);
 		if (probe != null) {
-			return digits.candidates(probe);
+			long[] ids = digits.candidates(probe);
+			// Only materialization counts. The planner probes the same directory for a price.
+			LmdbRuntimeProperties.active().digitPostingOpened(ids.length);
+			return ids;
 		}
 		if (lists == null) {
 			return null;

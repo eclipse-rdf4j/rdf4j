@@ -802,9 +802,25 @@ class LmdbPairedReadViewAdmissionTest {
 			reader.begin(IsolationLevels.SNAPSHOT);
 			var old = List.of(dictionarySubject(0).stringValue(), dictionarySubject(1).stringValue());
 			assertEquals(old, digitSubjects(reader, query));
-			String plan = reader.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
-			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
-			assertTrue(plan.matches("(?s).*lexicalCandidateIdsActual=2\\b.*"), plan);
+			var select = reader.prepareTupleQuery(query);
+			assertFalse(select.explain(Explanation.Level.Optimized).toString().contains("lexicalDigitPosting"));
+			var outer = new LmdbRuntimeProperties();
+			try (var ignored = outer.activateSail()) {
+				var execution = select.explain(Explanation.Level.Telemetry);
+				String plan = execution.toString();
+				assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+				assertTrue(plan.matches("(?s).*lexicalCandidateIdsActual=2\\b.*"), plan);
+				assertDigitAccess(execution, 2);
+				assertSame(outer, LmdbRuntimeProperties.current());
+			}
+			assertNull(LmdbRuntimeProperties.current());
+			String absent = query.replace("-7773-", "-9999-");
+			assertEquals(List.of(), digitSubjects(reader, absent));
+			assertDigitAccess(reader.prepareTupleQuery(absent).explain(Explanation.Level.Telemetry), 0);
+			// The numeric window is saturated. A digit in a needle is no evidence of posting access.
+			String text = query.replace("-7773-", "original-0000");
+			var other = reader.prepareTupleQuery(text).explain(Explanation.Level.Telemetry);
+			assertFalse(other.toString().contains("lexicalDigitPosting"), other::toString);
 			assertUnicodeDigitSearch(reader);
 
 			writer.begin();
@@ -815,6 +831,7 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.begin();
 			writer.remove(dictionarySubject(0), PREDICATE, before);
 			writer.add(dictionarySubject(3), PREDICATE, after);
+			writer.add(dictionarySubject(9), PREDICATE, VF.createLiteral("inventory-9999-new"));
 			writer.commit();
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			var fresh = List.of(dictionarySubject(1).stringValue(), dictionarySubject(3).stringValue());
@@ -825,12 +842,26 @@ class LmdbPairedReadViewAdmissionTest {
 			assertEquals(old, digitSubjects(reader, query));
 			String folded = writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 			assertTrue(folded.contains("LEXICAL_CANDIDATES"), folded);
+			// Empty describes the base posting. A corrected stream can still return matching rows.
+			assertEquals(List.of(dictionarySubject(9).stringValue()), digitSubjects(writer, absent));
+			assertDigitAccess(writer.prepareTupleQuery(absent).explain(Explanation.Level.Telemetry), 0);
 			assertDigitRoutes(reader, query, old);
 			assertDigitRoutes(writer, query, fresh);
 			reader.commit();
 			assertEquals(fresh, digitSubjects(reader, query));
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static void assertDigitAccess(Explanation execution, long ids) {
+		String plan = execution.toString();
+		var root = execution.toGenericPlanNode();
+		for (var metric : Map.of("lexicalDigitPostingOpensActual", 1L,
+				"lexicalDigitPostingIdsActual", ids, "lexicalDigitPostingEmptyActual", ids == 0 ? 1L : 0L)
+				.entrySet()) {
+			assertEquals(metric.getValue(), root.getLongMetricActual(metric.getKey()), plan);
+			assertTrue(plan.matches("(?s).*" + metric.getKey() + "=" + metric.getValue() + "\\b.*"), plan);
 		}
 	}
 
@@ -870,7 +901,9 @@ class LmdbPairedReadViewAdmissionTest {
 						.sorted()
 						.toList());
 			}
-			String plan = joined.explain(Explanation.Level.Telemetry).toString();
+			var execution = joined.explain(Explanation.Level.Telemetry);
+			assertDigitAccess(execution, 2);
+			String plan = execution.toString();
 			assertTrue(plan.matches("(?s).*lexicalCandidateScansActual=1\\b.*"), plan);
 		}
 		for (var strategy : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
@@ -879,10 +912,16 @@ class LmdbPairedReadViewAdmissionTest {
 			try (var rows = search.evaluate()) {
 				assertEquals(expected, rows.stream().map(row -> row.getValue("s").stringValue()).sorted().toList());
 			}
-			String plan = search.explain(Explanation.Level.Telemetry).toString();
+			var execution = search.explain(Explanation.Level.Telemetry);
+			assertDigitAccess(execution, 2);
+			String plan = execution.toString();
 			assertTrue(plan.matches("(?s).*lexicalCandidateScansActual=1\\b.*"), plan);
 		}
-		try (var rows = reader.prepareTupleQuery(query.replace("SELECT ?s", "SELECT (COUNT(*) AS ?n)")).evaluate()) {
+		var count = reader.prepareTupleQuery(query.replace("SELECT ?s", "SELECT (COUNT(*) AS ?n)"));
+		var execution = count.explain(Explanation.Level.Telemetry);
+		assertTrue(execution.toString().contains("predicatePostingCountsActual=1"), execution::toString);
+		assertDigitAccess(execution, 2);
+		try (var rows = count.evaluate()) {
 			assertEquals(Integer.toString(expected.size()), rows.next().getValue("n").stringValue());
 			assertFalse(rows.hasNext());
 		}
@@ -914,6 +953,7 @@ class LmdbPairedReadViewAdmissionTest {
 			String plan = query.explain(Explanation.Level.Telemetry).toString();
 			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
 			assertTrue(plan.contains("lexicalCandidateIdsActual=5.0K"), plan);
+			assertFalse(plan.contains("lexicalDigitPosting"), plan);
 			var dictionary = store.getBackingStore().valueStore().getTxnManager();
 			var admissions = new AtomicInteger();
 			Map<TxnManager.Txn, Long> admitted = new ConcurrentHashMap<>();
