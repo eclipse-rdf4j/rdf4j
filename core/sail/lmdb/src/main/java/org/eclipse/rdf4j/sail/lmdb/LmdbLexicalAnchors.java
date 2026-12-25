@@ -39,7 +39,6 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private int coverage = ALL;
 	private static final int SHIFT = 14;
 	private static final int MASK = (1 << SHIFT) - 1;
-	private static final long OFFSET = (long) MASK << 8;
 	private static final int CAPACITY = 2048;
 	private final TreeMap<Long, Segment> groups = new TreeMap<>();
 	private final LmdbAdjacencyMemoryAccount account;
@@ -370,15 +369,25 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	// Strip the ordinal bits only. The complete high part and low eight type bits are retained
-	// even for mixed ID encodings. No assumption about the order of a worker's input is needed.
+	// Keep the low byte for ordinary and synthetic IDs. Core references also need all six datatype
+	// bits. Use the physical type because stripping the ordinal can leave a zero-ordinal base,
+	// which is no longer a valid dictionary reference. The low seven bits survive both layouts.
+	private static int offsetShift(long id) {
+		return ValueIds.physicalType(id) == ValueIds.T_CORE_LITERAL ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 8;
+	}
+
+	private static long restoreId(long base, int offset) {
+		return base | ((long) offset << offsetShift(base));
+	}
+
 	void add(long id, char[] text, int units) {
 		if (missing || units < 2 || coverage == 0) {
 			return;
 		}
 		writer.reset();
-		long base = id & ~OFFSET;
-		int offset = (int) (id >>> 8) & MASK;
+		int shift = offsetShift(id);
+		long base = id & ~((long) MASK << shift);
+		int offset = (int) (id >>> shift) & MASK;
 		int previous = -1;
 		Segment segment = null;
 		for (int i = 0; i < units;) {
@@ -650,6 +659,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (charge.releaseLast() && nativeOffsets != null) {
 				nativeOffsets.release();
 			}
+		}
+
+		long restoreId(int position) {
+			return LmdbLexicalAnchors.restoreId(bases[position >>> SHIFT], position & MASK);
 		}
 
 		int read(int index) {
@@ -1124,7 +1137,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 									checkpoint.run();
 								}
 								int position = block.read(i);
-								visitor.accept(block.bases[position >>> SHIFT] | ((long) (position & MASK) << 8));
+								visitor.accept(block.restoreId(position));
 							}
 						}
 						return true;
@@ -1557,7 +1570,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				work += 2;
 				if (left == right) {
-					ids[used++] = block.bases[left >>> SHIFT] | ((long) (left & MASK) << 8);
+					ids[used++] = block.restoreId(left);
 					at[0]++;
 					at[1]++;
 					if (at[0] == ends[0] || at[1] == ends[1]) {
@@ -1622,7 +1635,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						if ((++work & 511) == 0 && !proceed()) {
 							return -1;
 						}
-						ids[used++] = block.bases[position >>> SHIFT] | ((long) (position & MASK) << 8);
+						ids[used++] = block.restoreId(position);
 					}
 					if (at[0] == ends[0]) {
 						block = block.next;
@@ -1665,7 +1678,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						return -1;
 					}
 				}
-				ids[used++] = block.bases[target >>> SHIFT] | ((long) (target & MASK) << 8);
+				ids[used++] = block.restoreId(target);
 				// One physical ID can carry several distinct successor tags (at most 32).
 				do {
 					at[0]++;
@@ -1707,7 +1720,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (pending == null && groups.hasNext()) {
 						pending = groups.next();
 					}
-					// OFFSET bits are always clear, so Long.MAX_VALUE cannot be a group.
+					// Offset bits are always clear, so Long.MAX_VALUE cannot be a group.
 					base = pending == null ? Long.MAX_VALUE : pending.getKey();
 					for (var probe = probes == null ? null : probes[0]; probe != null; probe = probe.next) {
 						if (!probe.seek(Long.MIN_VALUE, checkpoint)) {
@@ -1767,7 +1780,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				if (word < bits.length) {
 					int offset = word * Long.SIZE + Long.numberOfTrailingZeros(bits[word]);
 					bits[word] &= bits[word] - 1;
-					ids[used++] = base | ((long) offset << 8);
+					ids[used++] = restoreId(base, offset);
 				}
 			}
 			return used;
