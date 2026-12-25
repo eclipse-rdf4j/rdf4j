@@ -134,6 +134,12 @@ final class NativeLexicalOps {
 		return (((long) needle[start] << 42) | ((long) needle[start + 1] << 21) | needle[start + 2]) + 1;
 	}
 
+	// Small interior predicates can lack a weighted count summary. Allow a complete reduction
+	// to learn the same exact positions as enumeration, bounded to one physical page.
+	static boolean learnRowKeyOnReduction(NativeLmdbQuerySource.NativeAdjacency view) {
+		return view != null && view.pageCount() == 1;
+	}
+
 	// Row enumeration still needs positions when a weighted count is available. The count key
 	// packs 4–10 ASCII letters or digits in 60 bits. Tag 7 is disjoint from punctuation (6)
 	// and the shorter scalar keys below. Keep the high bit for STR coercion.

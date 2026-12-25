@@ -864,7 +864,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					}
 					var filter = leaf.filter();
 					if (filter != null && filters[i] == null) {
-						filters[i] = filter.bind(owner, source, cancellation);
+						filters[i] = filter.bind(owner, source, cancellation, views[i]);
 						if (filters[i] == null) {
 							return null;
 						}

@@ -270,6 +270,11 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 	}
 
 	Bound bind(RowState owner, NativeLmdbQuerySource source, NativeCancellationToken stop) {
+		return bind(owner, source, stop, null);
+	}
+
+	Bound bind(RowState owner, NativeLmdbQuerySource source, NativeCancellationToken stop,
+			NativeLmdbQuerySource.NativeAdjacency view) {
 		var context = NativeScalarPlan.WorkerContext.forSource(source, null);
 		var exact = plan.bindBoolean(context);
 		if (exact == null) {
@@ -279,7 +284,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		scratch.memoryScope = owner.memoryScope;
 		Arrays.fill(scratch.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		scratch.enableDecodedInputAccounting();
-		return new Bound(scratch, exact, context.codec());
+		return new Bound(scratch, exact, context.codec(), view);
 	}
 
 	final class Bound implements StructuralCountCursor.PageFilter, AutoCloseable {
@@ -386,10 +391,13 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		private final LmdbNativeValueCodec codec;
 		private final LmdbNativeStringMatcher[] prepared = new LmdbNativeStringMatcher[1];
 
-		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec) {
+		private Bound(RowState scratch, LmdbNativeCompiledBoolean exact, LmdbNativeValueCodec codec,
+				NativeLmdbQuerySource.NativeAdjacency view) {
 			var operation = pageOperation();
 			reducer = operation == null ? null : operation.pageReducer();
-			trigram = operation == null ? 0 : operation.membershipKey(str);
+			trigram = operation == null ? 0
+					: NativeLexicalOps.learnRowKeyOnReduction(view) ? operation.rowMembershipKey(str)
+							: operation.membershipKey(str);
 			var store = reducer == null || codec == null ? null : codec.storeForSource(scratch.source);
 			dictionary = store != null && !store.getFormat().isLegacy()
 					&& scratch.termAuthority() instanceof LmdbNativeTermAuthority owned && owned.ownsStoreIds(store)

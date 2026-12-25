@@ -514,8 +514,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		} else if (program != null && scan != null) {
 			if (rowKey != 0 || filter >= 0 && !adjacencyRequests[adjacency].bySubject
 					&& scan.hasMandatoryTriples() && !scratch.remainingDemand().bounded()) {
-				if (membershipKey != 0) {
-					program.membership(membershipKey, matchingRows());
+				// Keep the original membership key for deciding whether to offer posting candidates below.
+				if (membershipKey != 0 || rowKey != 0 && NativeLexicalOps.learnRowKeyOnReduction(view)) {
+					program.membership(rowKey, matchingRows());
 				} else {
 					program.rowMembership(rowKey, matchingRows());
 				}
