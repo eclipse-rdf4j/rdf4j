@@ -449,7 +449,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "COMPLETE", "MIXED", "CANCELLED" })
+	@CsvSource({ "COMPLETE", "SHIFTED_WEIGHT", "MIXED", "CANCELLED" })
 	void sharedLiteralPagesRequireAlignedContinuationWeights(ContinuationCase scenario, @TempDir File directory)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false);
@@ -465,8 +465,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 						: store.createLiteral("v" + (1000 + i)));
 			}
 			store.commit();
-			try (var first = literalFragment(labels, false);
-					var second = literalFragment(labels, true);
+			boolean shift = scenario == ContinuationCase.SHIFTED_WEIGHT;
+			try (var first = literalFragment(labels, false, shift);
+					var second = literalFragment(labels, true, shift);
 					var index = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(
 							new ImmutablePagedQuadCsfIndex[] { first, second },
 							LmdbAdjacencyCsfMemoryBudget.incremental(account));
@@ -519,6 +520,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	private enum ContinuationCase {
 		COMPLETE,
+		SHIFTED_WEIGHT,
 		MIXED,
 		CANCELLED
 	}
@@ -537,6 +539,15 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(table.plane(1)).isNotNull().isSameAs(table.plane(5)).isNotSameAs(table.plane(9));
 			assertThat(table.sharedPages).isEqualTo(3);
 			assertThat(table.plane(1).lexicalRuns(0)).isNotNull().isSameAs(table.plane(5).lexicalRuns(0));
+			assertThat(table.plane(9).lexicalRuns(0)).isNotSameAs(table.plane(1).lexicalRuns(0));
+			assertThat(table.plane(1).characters).isNotNull();
+			assertThat(table.plane(9).characters).isNotNull();
+			if (scenario == ContinuationCase.SHIFTED_WEIGHT) {
+				assertThat(table.plane(9).characters).isNotSameAs(table.plane(1).characters);
+			} else {
+				assertThat(table.plane(9).characters).as("same weighted objects despite different continuation cuts")
+						.isSameAs(table.plane(1).characters);
+			}
 			for (int p = 0; p < 3; p++) {
 				var plane = table.plane(p * 4 + 1);
 				assertThat(plane.known).isEqualTo(3);
@@ -551,19 +562,20 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static ImmutablePagedQuadCsfIndex literalFragment(long[] labels, boolean tail) {
+	private static ImmutablePagedQuadCsfIndex literalFragment(long[] labels, boolean tail, boolean shift) {
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
-			appendLiteralFragment(builder, labels, tail);
+			appendLiteralFragment(builder, labels, tail, shift);
 			plan = builder.finishPlan();
 		}
 		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
-			appendLiteralFragment(builder, labels, tail);
+			appendLiteralFragment(builder, labels, tail, shift);
 			return builder.finishIndex();
 		}
 	}
 
-	private static void appendLiteralFragment(ImmutablePagedQuadCsfIndex.Builder builder, long[] labels, boolean tail) {
+	private static void appendLiteralFragment(ImmutablePagedQuadCsfIndex.Builder builder, long[] labels, boolean tail,
+			boolean shift) {
 		// Split the same three-subject object 1+2, 1+2 and 2+1 across independently sealed fragments.
 		int boundary = labels.length / 2;
 		for (int p = 0; p < 3; p++) {
@@ -576,12 +588,53 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				}
 				int from = i == boundary && tail ? cut : 0;
 				int end = i == boundary ? (tail ? 3 : cut) : 1;
+				// Preserve every page's row and quad totals while changing two logical object weights.
+				if (shift && p == 2 && !tail) {
+					if (i == 0) {
+						end++;
+					} else if (i == boundary) {
+						end--;
+					}
+				}
 				for (int j = from; j < end; j++) {
 					builder.pair(ValueIds.createId(ValueIds.T_URI, 1 + p * 3 + j), 0);
 				}
 				builder.endRow();
 			}
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "1")
+	void temporaryFragmentLeavesThePublicationMarginButDoesNotConsumePostingCapacity() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		var fragment = mock(ImmutablePagedQuadCsfIndex.class);
+		when(fragment.pageCount()).thenReturn(128);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 2, 1, 1, System.nanoTime())) {
+			assertThat(coordinator.enabled()).isTrue();
+			long before = account.availableBytes();
+			long publication = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+			coordinator.completed(0, 1, fragment, 0, System.nanoTime(), 0, 128, 128, 128, PREDICATE, PREDICATE);
+			verify(fragment).retain();
+			assertThat(account.availableBytes()).as("temporary page words").isEqualTo(before);
+			try (var over = account.tryChargeSearch(1, before - publication - 1)) {
+				assertThat(over).as("preserve space for final page metadata").isNull();
+			}
+		}
+		verify(fragment).close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "2147483647")
+	void configuredHeapWarningPreventsLexicalWorkspaceAdmission() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
+		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 2, 1, 1, System.nanoTime())) {
+			assertThat(coordinator.enabled()).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

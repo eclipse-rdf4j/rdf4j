@@ -25,6 +25,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbNodePredicateIndexTest {
 
@@ -34,6 +41,39 @@ class LmdbNodePredicateIndexTest {
 	private static final long S10 = id(1, 10);
 	private static final long S11 = id(1, 11);
 	private static final long S12 = id(1, 12);
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nodePredicateProgressRows", value = "2")
+	void reportsCompletedNodeRowsAcrossPlanesRatherThanIncidences() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new ProjectionScanner(),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16)) {
+			var logger = (Logger) LoggerFactory.getLogger(LmdbNodePredicateIndex.class);
+			var appender = new ListAppender<ILoggingEvent>();
+			var previous = logger.getLevel();
+			appender.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(appender);
+			try (var index = LmdbNodePredicateIndex.build(base.csfBase(), base.predicateCatalog(), account,
+					LmdbNodePredicateOptions.OUTGOING)) {
+				assertThat(index.rowCount(0) + index.rowCount(2)).isEqualTo(4);
+				assertThat(index.incidenceCount(0) + index.incidenceCount(2)).isEqualTo(6);
+				assertThat(appender.list.stream()
+						.map(ILoggingEvent::getFormattedMessage)
+						.filter(message -> message.startsWith("LMDB node-predicate progress:")))
+								.satisfiesExactly(
+										message -> assertThat(message).contains("repository=", "rows=2,",
+												"elapsedMillis="),
+										message -> assertThat(message).contains("repository=", "rows=4,",
+												"elapsedMillis="));
+			} finally {
+				logger.detachAppender(appender);
+				logger.setLevel(previous);
+				appender.stop();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void streamsEachSelectedPredicateDomainOnce() throws IOException {

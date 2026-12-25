@@ -158,8 +158,9 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 			try (Charge temporary = scratch(account, beforeReservation, workers * workerBytes)) {
 				long[] rawPredicates = predicates.sortedRawIdsCopy();
 				ProjectionBudget output = new ProjectionBudget(account, beforeReservation);
+				Progress progress = new Progress(account.repositoryId(), startedNanos);
 				ImmutablePagedQuadCsfIndex index = project(domains, rawPredicates, incidences, workers, stageBytes,
-						output);
+						output, progress);
 				boolean transferred = false;
 				try {
 					LmdbNodePredicateIndex result = new LmdbNodePredicateIndex(index, planeMask,
@@ -241,10 +242,33 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		return charge;
 	}
 
+	private static final class Progress {
+		private final String repository;
+		private final long startedNanos;
+		private final long interval = Long.getLong("rdf4j.lmdb.adjacency.nodePredicateProgressRows", 100_000_000L);
+		private final int batch = interval > 0 && logger.isInfoEnabled() ? (int) Math.min(interval, 1 << 16) : 0;
+		private long rows;
+
+		private Progress(String repository, long startedNanos) {
+			this.repository = repository;
+			this.startedNanos = startedNanos;
+		}
+
+		// Each worker flushes at most one interval. Serialize the log with the count across all ranges and planes.
+		private synchronized void completed(int pending) {
+			long previous = rows;
+			rows += pending;
+			if (previous / interval != rows / interval) {
+				logger.info("LMDB node-predicate progress: repository={}, rows={}, elapsedMillis={}",
+						repository, rows - rows % interval, elapsedMillis(startedNanos));
+			}
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex project(KeyDomain[][] domains, long[] predicates, long incidences,
-			int workers, int stageBytes, MemoryBudget output) {
+			int workers, int stageBytes, MemoryBudget output, Progress progress) {
 		if (workers == 1) {
-			return emit(domains, predicates, new long[0], 0, stageBytes, output);
+			return emit(domains, predicates, new long[0], 0, stageBytes, output, progress);
 		}
 		long[] cuts = splitKeys(domains, incidences, workers);
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[workers];
@@ -257,7 +281,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 					for (int i = 0; i < workers; i++) {
 						int range = i;
 						completion.submit(() -> {
-							fragments[range] = emit(domains, predicates, cuts, range, stageBytes, output);
+							fragments[range] = emit(domains, predicates, cuts, range, stageBytes, output, progress);
 							return null;
 						});
 					}
@@ -415,13 +439,13 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	}
 
 	private static ImmutablePagedQuadCsfIndex emit(KeyDomain[][] domains, long[] predicates, long[] cuts, int range,
-			int stageBytes, MemoryBudget output) {
+			int stageBytes, MemoryBudget output, Progress progress) {
 		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
 				PRECHARGED_STAGE, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
 			MergeScratch scratch = new MergeScratch(predicates);
 			for (int plane = 0; plane < domains.length; plane++) {
 				if (domains[plane] != null) {
-					emitPlane(domains[plane], cuts, range, plane, builder, scratch);
+					emitPlane(domains[plane], cuts, range, plane, builder, scratch, progress);
 				}
 			}
 			return builder.finishIndex();
@@ -435,7 +459,7 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	}
 
 	private static void emitPlane(KeyDomain[] domains, long[] cuts, int range, int plane,
-			ImmutablePagedQuadCsfIndex.Builder builder, MergeScratch scratch) {
+			ImmutablePagedQuadCsfIndex.Builder builder, MergeScratch scratch, Progress progress) {
 		int heapSize = 0;
 		for (int ordinal = 0; ordinal < domains.length; ordinal++) {
 			checkCancelled();
@@ -460,6 +484,8 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		// wins, including the final single-source tail. Equal keys still compare unsigned raw predicates.
 		int competitor = competitor(scratch, heapSize);
 		int visited = 0;
+		int pending = 0;
+		int batch = progress.batch;
 		long[] corruption = corruptionForTest;
 		while (heapSize > 0) {
 			long subject = scratch.keys[scratch.heap[0]];
@@ -488,6 +514,13 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 				builder.pair(corruption[2], 0);
 			}
 			builder.endRow();
+			if (batch > 0 && ++pending == batch) {
+				progress.completed(pending);
+				pending = 0;
+			}
+		}
+		if (pending > 0) {
+			progress.completed(pending);
 		}
 		builder.finishPlane(plane);
 	}

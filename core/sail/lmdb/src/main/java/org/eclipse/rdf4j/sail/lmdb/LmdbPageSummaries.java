@@ -176,6 +176,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	static final class Plane {
 		private int firstSlot = -1;
+		private int characterSource = -1;
+
+		void retainCharacters(Plane source, int slot) {
+			characters = source.characters.retain();
+			characterSource = slot;
+			bytes += characters.bytes();
+		}
+
+		boolean sharesCharacters() {
+			return characterSource >= 0;
+		}
+
+		private int postingOrigin() {
+			return sharesCharacters() ? characterSource : firstSlot;
+		}
+
 		LmdbLanguageHistogram languages;
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
@@ -579,7 +595,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			if (stable) {
-				retainPredicateFacts(source, target);
+				retainPredicateFacts(slot, source, target);
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
@@ -644,8 +660,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 				target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account);
 				if (target.changes != null) {
+					target.characterSource = source.postingOrigin();
 					target.bytes += target.changes.bytes();
-					bytes += target.changes.bytes();
+					bytes += target.changes.bytes() - sharedCharacterBytes(slot, target);
 				}
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
@@ -726,7 +743,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	// Repartitioning unchanged weighted roots or filling missing pages changes only physical facts.
-	private void retainPredicateFacts(Plane source, Plane target) {
+	private void retainPredicateFacts(int slot, Plane source, Plane target) {
 		target.min = source.min;
 		target.max = source.max;
 		long retained = 0;
@@ -742,8 +759,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			target.changes = source.changes.retain();
 			retained += target.changes.bytes();
 		}
+		target.characterSource = source.postingOrigin();
 		target.bytes += retained;
-		bytes += retained;
+		bytes += retained - sharedCharacterBytes(slot, target);
 	}
 
 	private void complete(LmdbInMemoryAdjacencyIndex base, LmdbPageSummaries old, LmdbLexicalAccumulator worker) {
@@ -764,7 +782,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			if (source != null) {
-				retainPredicateFacts(source, target);
+				retainPredicateFacts(slot, source, target);
 			}
 			var merger = new Merger(target, domain, worker, scratch);
 			for (int page = 0; page < target.pages;) {
@@ -797,6 +815,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 		share(slot, source);
 	}
 
+	// A correction owns its keys but retains the same posting index as an unchanged sibling.
+	// Compare the actual payload because the first slot may itself have changed since publication.
+	private long sharedCharacterBytes(int slot, Plane source) {
+		var postings = LmdbLexicalChanges.postings(source);
+		if (postings == null) {
+			return 0;
+		}
+		for (int i = source.postingOrigin(); i >= 0 && i < slot; i += 4) {
+			if (planes[i] != null && LmdbLexicalChanges.postings(planes[i]) == postings) {
+				return postings.bytes();
+			}
+		}
+		return 0;
+	}
+
 	private void share(int slot, Plane source) {
 		source.refs.incrementAndGet();
 		planes[slot] = source;
@@ -808,7 +841,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return;
 			}
 		}
-		bytes += source.bytes;
+		bytes += source.bytes - sharedCharacterBytes(slot, source);
 		runBytes += source.runBytes;
 		runPages += source.runPages;
 	}

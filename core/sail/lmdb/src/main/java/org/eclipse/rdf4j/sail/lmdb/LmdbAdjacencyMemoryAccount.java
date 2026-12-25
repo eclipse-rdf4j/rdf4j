@@ -30,6 +30,11 @@ final class LmdbAdjacencyMemoryAccount {
 	private static final long PROGRESS_LOG_INTERVAL_BYTES = 128L << 20;
 	private static final Logger logger = LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
 
+	// Independent repositories share a heap. Acquire this monitor only after the account hierarchy.
+	private static final Object LEXICAL_HEAP = new Object();
+	private static long pendingFragmentBytes;
+	private static long fragmentPublicationBytes;
+
 	enum MemoryKind {
 		BASE,
 		DELTA,
@@ -71,6 +76,7 @@ final class LmdbAdjacencyMemoryAccount {
 	private final long[] chargedByKind = new long[MemoryKind.values().length];
 
 	private long totalChargedBytes;
+	private long lexicalFragmentBytes;
 	// Logical owners have gone, but these bytes still occupy native memory until physical close succeeds.
 	private long retiringDeltaBytes;
 
@@ -109,6 +115,134 @@ final class LmdbAdjacencyMemoryAccount {
 	static boolean fitsHeap(long bytes) {
 		Runtime runtime = Runtime.getRuntime();
 		return bytes >= 0 && bytes <= (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) / 2;
+	}
+
+	static long lexicalHeapReserve(long maxHeapBytes, String warnFreeMb) {
+		long quarter = Math.ceilDiv(maxHeapBytes, 4L);
+		// Mirror QueryCircuitBreaker.Configuration without introducing an HTTP client dependency.
+		if (warnFreeMb != null && !warnFreeMb.isBlank()) {
+			try {
+				return Math.max(quarter, Integer.parseInt(warnFreeMb.trim()) * BYTES_PER_MIB);
+			} catch (NumberFormatException invalid) {
+				// The breaker uses its default for malformed values.
+			}
+		}
+		long defaultMiB = Math.max(256L, Math.ceilDiv(maxHeapBytes, 50 * BYTES_PER_MIB));
+		return Math.max(quarter, defaultMiB * BYTES_PER_MIB);
+	}
+
+	static boolean fitsLexicalHeap(long maxHeapBytes, long usedHeapBytes, long outstandingBytes,
+			long publicationBytes, long newBytes, String warnFreeMb) {
+		if (maxHeapBytes < 0 || usedHeapBytes < 0 || outstandingBytes < 0 || publicationBytes < 0 || newBytes < 0) {
+			return false;
+		}
+		long room = maxHeapBytes - lexicalHeapReserve(maxHeapBytes, warnFreeMb);
+		return usedHeapBytes <= room && outstandingBytes <= room - usedHeapBytes
+				&& publicationBytes <= room - usedHeapBytes - outstandingBytes
+				&& newBytes <= room - usedHeapBytes - outstandingBytes - publicationBytes;
+	}
+
+	static boolean fitsLexicalHeap(long bytes) {
+		synchronized (LEXICAL_HEAP) {
+			return fitsLexicalHeapLocked(bytes, 0);
+		}
+	}
+
+	private boolean fitsSearchHeap(long bytes) {
+		// Any store can be building fragments on this heap. Keep the ordinary search policy once all are gone.
+		synchronized (LEXICAL_HEAP) {
+			return fragmentPublicationBytes == 0
+					|| fitsLexicalHeapLocked(bytes, chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()]);
+		}
+	}
+
+	private static boolean fitsLexicalHeapLocked(long bytes, long additionalPublication) {
+		Runtime vm = Runtime.getRuntime();
+		return additionalPublication <= Long.MAX_VALUE - fragmentPublicationBytes
+				&& fitsLexicalHeap(vm.maxMemory(), vm.totalMemory() - vm.freeMemory(), pendingFragmentBytes,
+						fragmentPublicationBytes + additionalPublication, bytes,
+						System.getProperty("rdf4j.query.breaker.warn.free.mb"));
+	}
+
+	// Raw page arrays are temporary. Their compact replacements still need room in the adjacency account.
+	synchronized long lexicalPublicationBytes() {
+		long counters = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+		return counters + Math.min(lexicalFragmentBytes, Long.MAX_VALUE - counters);
+	}
+
+	LexicalFragmentCharge tryReserveLexicalFragment(long bytes, long headroom) {
+		requireKindAndNonNegative(MemoryKind.BUILD_COUNTERS, bytes);
+		var charge = new LexicalFragmentCharge(this, bytes);
+		return reserveFragment(bytes, headroom) ? charge : null;
+	}
+
+	private synchronized boolean reserveFragment(long bytes, long headroom) {
+		long remaining = maxBytes - totalChargedBytes - retiringDeltaBytes;
+		// The coordinator's headroom already includes this fragment. Also protect sibling builders.
+		if (headroom < 0 || headroom > remaining || bytes > remaining - lexicalPublicationBytes()) {
+			return false;
+		}
+		if (refusedKindForTest == MemoryKind.BUILD_COUNTERS) {
+			refusedBytes += bytes;
+			refusedCount++;
+			return false;
+		}
+		if (parent == null) {
+			synchronized (LEXICAL_HEAP) {
+				long counters = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+				if (!fitsLexicalHeapLocked(bytes, counters + bytes)) {
+					return false;
+				}
+				pendingFragmentBytes += bytes;
+				fragmentPublicationBytes += bytes;
+			}
+		} else if (!parent.reserveFragment(bytes, headroom)) {
+			return false;
+		}
+		lexicalFragmentBytes += bytes;
+		return true;
+	}
+
+	private synchronized void releaseFragment(long bytes) {
+		lexicalFragmentBytes -= bytes;
+		if (parent == null) {
+			synchronized (LEXICAL_HEAP) {
+				fragmentPublicationBytes -= bytes;
+			}
+		} else {
+			parent.releaseFragment(bytes);
+		}
+	}
+
+	static final class LexicalFragmentCharge implements AutoCloseable {
+		private final LmdbAdjacencyMemoryAccount account;
+		private final long bytes;
+		private boolean pending = true;
+		private boolean closed;
+
+		private LexicalFragmentCharge(LmdbAdjacencyMemoryAccount account, long bytes) {
+			this.account = account;
+			this.bytes = bytes;
+		}
+
+		// The next heap sample includes the materialized arrays. Keep only their publication allowance.
+		synchronized void allocated() {
+			if (pending) {
+				synchronized (LEXICAL_HEAP) {
+					pendingFragmentBytes -= bytes;
+				}
+				pending = false;
+			}
+		}
+
+		@Override
+		public synchronized void close() {
+			if (!closed) {
+				allocated();
+				account.releaseFragment(bytes);
+				closed = true;
+			}
+		}
 	}
 
 	/**
@@ -388,12 +522,12 @@ final class LmdbAdjacencyMemoryAccount {
 		long required = headroom;
 		if (searchHeapBytes >= 0) {
 			// Each ancestor already includes its children. Add its publication space only once.
-			long publication = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
+			long publication = lexicalPublicationBytes();
 			if (publication > Long.MAX_VALUE - headroom) {
 				return Admission.PUBLICATION;
 			}
 			required += publication;
-			if (parent == null && !fitsHeap(publication + searchHeapBytes)) {
+			if (parent == null && (!fitsHeap(publication + searchHeapBytes) || !fitsSearchHeap(searchHeapBytes))) {
 				return Admission.HEAP;
 			}
 		}

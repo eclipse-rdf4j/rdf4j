@@ -450,6 +450,16 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			return characters[slot];
 		}
 
+		void sealPostings() {
+			if (characters != null) {
+				for (var summary : characters) {
+					if (summary != null) {
+						summary.sealPostings();
+					}
+				}
+			}
+		}
+
 		// Publication is terminal for this slot. Check the complete population before taking
 		// any worker index. An incomplete attempt leaves the builders intact.
 		LmdbCharacterSummary combineCharacters(int slot, long quads) {

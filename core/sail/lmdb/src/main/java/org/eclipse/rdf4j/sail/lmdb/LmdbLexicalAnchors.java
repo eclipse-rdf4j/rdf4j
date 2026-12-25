@@ -39,6 +39,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private int coverage = ALL;
 	private static final int SHIFT = 14;
 	private static final int MASK = (1 << SHIFT) - 1;
+	private static final int INITIAL_CAPACITY = 16;
 	private static final int CAPACITY = 2048;
 	private final TreeMap<Long, Segment> groups = new TreeMap<>();
 	private final LmdbAdjacencyMemoryAccount account;
@@ -48,6 +49,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private long packedSavings;
 	private boolean missing;
 	private boolean allocationRefused;
+	private boolean usedSmallRollover;
 	private boolean nativePostings = Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
 	private final int successorBits;
 	private final Charge regionOwner;
@@ -508,30 +510,36 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private Segment grow(long base, Segment old) {
 		boolean resize = old != null && !old.sealed;
-		if (resize && old.size == CAPACITY) {
+		boolean rollover = resize && old.size == CAPACITY;
+		if (rollover) {
 			// Only large builders amortize a shared slab. Never require one to preserve coverage.
 			if (nativePostings && frequencies != null && packNative(base, old)) {
 				return old;
 			}
 			// The exclusive writer can reuse its buffer. Charge only the immutable packed copy.
 			var reservation = reserveSegment(256L + Segment.PACKED_BYTES, CAPACITY, old.bits());
-			if (reservation == null) {
+			if (reservation != null) {
+				try {
+					old.next = old.pack(reservation, null);
+					old.size = 0;
+					bytes += reservation.bytes();
+					packedSavings += CAPACITY * Integer.BYTES - Segment.PACKED_BYTES;
+					return old;
+				} catch (RuntimeException | Error failure) {
+					reservation.close();
+					throw failure;
+				}
+			}
+			// Keep the full writer as a sealed segment if a small successor still fits.
+			// Bound the extra uncompressed storage to one rollover per writer.
+			if (usedSmallRollover || account.availableBytes() < 256L + INITIAL_CAPACITY * Integer.BYTES) {
 				return null;
 			}
-			try {
-				old.next = old.pack(reservation, null);
-				old.size = 0;
-				bytes += reservation.bytes();
-				packedSavings += CAPACITY * Integer.BYTES - Segment.PACKED_BYTES;
-				return old;
-			} catch (RuntimeException | Error failure) {
-				reservation.close();
-				throw failure;
-			}
+			resize = false;
 		}
-		int capacity = resize ? old.size * 2 : 16;
+		int capacity = resize ? old.size * 2 : INITIAL_CAPACITY;
 		long baseBytes = 256L + (long) capacity * Integer.BYTES;
-		int bits = resize ? old.bits() : successorBits;
+		int bits = rollover ? 0 : resize ? old.bits() : successorBits;
 		var charge = reserveSegment(baseBytes, capacity, bits);
 		if (charge == null) {
 			return null;
@@ -545,6 +553,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (resize) {
 				System.arraycopy(old.ids, 0, next.ids, 0, old.size);
 				next.size = old.size;
+			} else if (rollover) {
+				old.sort();
+				old.sealed = true;
+				usedSmallRollover = true;
 			}
 			groups.put(base, next);
 		} catch (RuntimeException | Error e) {
@@ -723,42 +735,56 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	void sealWorker() {
 		writerSlab = null;
+		// A small replacement can release an entire rollover buffer. Bootstrap with
+		// the cheapest eligible head. Respect a prior refusal on this writer.
+		Map.Entry<Long, Segment> cheapest = null;
+		long minimum = Long.MAX_VALUE;
 		for (var entry : groups.entrySet()) {
+			checkBuild();
 			Segment head = entry.getValue();
-			if (head.sealed) {
-				continue;
+			if (!head.sealed && head.slack() >= 256 && head.trimBytes() < minimum) {
+				cheapest = entry;
+				minimum = head.trimBytes();
 			}
-			head.sort();
-			head.sealed = true;
-			// A full segment leaves its 2048-slot writer behind for the next event.
-			// Avoid copying for less than a segment header's worth of savings.
-			long slack = (long) (head.ids.length - head.size) * Integer.BYTES;
-			if (allocationRefused || slack < 256) {
-				continue;
-			}
-			long baseBytes = 256L + (long) head.size * Integer.BYTES;
-			var charge = reserveSegment(baseBytes, head.size, head.bits());
-			if (charge == null) {
-				// Optional shrinking must not keep retrying under pressure.
-				allocationRefused = true;
-				continue;
-			}
-			try {
-				var trimmed = new Segment(charge, Arrays.copyOf(head.ids, head.size), null, head.next);
-				if (charge.bytes() > baseBytes) {
-					trimmed.successors = head.successors.resize(head.size);
-				}
-				trimmed.size = head.size;
-				trimmed.sealed = true;
-				entry.setValue(trimmed);
-			} catch (RuntimeException | Error failure) {
-				charge.close();
-				throw failure;
-			}
-			bytes -= head.charge.bytes() - charge.bytes();
-			packedSavings += slack;
-			head.charge.close();
 		}
+		boolean trim = !allocationRefused && cheapest != null && sealHead(cheapest, true);
+		for (var entry : groups.entrySet()) {
+			checkBuild();
+			if (!entry.getValue().sealed) {
+				trim = sealHead(entry, trim);
+			}
+		}
+	}
+
+	// Always seal in place before attempting the optional copy. Stop trying to
+	// shrink after a refusal, but keep sorting all remaining writers.
+	private boolean sealHead(Map.Entry<Long, Segment> entry, boolean trim) {
+		Segment head = entry.getValue();
+		head.sort();
+		head.sealed = true;
+		if (!trim || head.slack() < 256) {
+			return trim;
+		}
+		var charge = LmdbTrigramIndex.reserve(account, head.trimBytes());
+		if (charge == null) {
+			return false;
+		}
+		try {
+			var trimmed = new Segment(charge, Arrays.copyOf(head.ids, head.size), null, head.next);
+			if (head.successors != null) {
+				trimmed.successors = head.successors.resize(head.size);
+			}
+			trimmed.size = head.size;
+			trimmed.sealed = true;
+			entry.setValue(trimmed);
+		} catch (RuntimeException | Error failure) {
+			charge.close();
+			throw failure;
+		}
+		bytes -= head.charge.bytes() - charge.bytes();
+		packedSavings += head.slack();
+		head.charge.close();
+		return true;
 	}
 
 	// Each run is sorted by signed group base. A folded copy shares the immutable arrays.
@@ -1434,6 +1460,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		int bits() {
 			return successors == null ? 0 : successors.bits;
+		}
+
+		private int slack() {
+			return (ids.length - size) * Integer.BYTES;
+		}
+
+		private long trimBytes() {
+			return 256L + (long) size * Integer.BYTES + Successors.bytes(bits(), size);
 		}
 
 		void sort() {

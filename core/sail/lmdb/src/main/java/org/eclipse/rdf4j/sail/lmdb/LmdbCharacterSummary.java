@@ -205,6 +205,13 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
+	// No subsequent writes by this worker. Other workers still own independent lists.
+	void sealPostings() {
+		if (trigrams != null) {
+			trigrams.sealWorker();
+		}
+	}
+
 	// Called only after all lexical builders have joined. Fold copies still borrow
 	// immutable blocks through merge and cannot consume a published generation.
 	void takePostings(LmdbCharacterSummary worker) {

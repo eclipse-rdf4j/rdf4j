@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalFragmentCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.slf4j.Logger;
@@ -117,7 +118,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		limit = Math.min(requestedWorkers, Math.max(1, workers - 1));
 		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
 				+ limit * LmdbLexicalAccumulator.WORKER_BYTES;
-		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsHeap(scratch) ? null
+		overhead = snapshot == null || limit == 0 || !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(scratch) ? null
 				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, scratch, scratch);
 		discarded = overhead == null;
 		fragments = new Fragment[discarded ? 0 : ranges];
@@ -191,8 +192,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		long bytes = 96L + (long) index.pageCount() * (WORDS * Long.BYTES + Long.BYTES);
-		Charge charge = !LmdbAdjacencyMemoryAccount.fitsHeap(bytes) ? null
-				: account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, scratch + bytes);
+		var charge = account.tryReserveLexicalFragment(bytes, scratch + bytes);
 		if (charge == null) {
 			// Never compact away a gap in the physical ordinal map.
 			mapIncomplete = true;
@@ -203,6 +203,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		try {
 			Fragment fragment = new Fragment(index, plane, charge);
+			charge.allocated();
 			index.retain();
 			fragments[ordinal] = fragment;
 			scratch += bytes;
@@ -236,7 +237,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		while (target > limit) {
 			long extra = (target - limit) * LmdbLexicalAccumulator.WORKER_BYTES;
 			long total = overhead.bytes() + extra;
-			if (LmdbAdjacencyMemoryAccount.fitsHeap(total) && overhead.adjustTo(total, total)) {
+			if (LmdbAdjacencyMemoryAccount.fitsLexicalHeap(extra) && overhead.adjustTo(total, total)) {
 				scratch += extra;
 				break;
 			}
@@ -296,7 +297,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final class Fragment {
 		final ImmutablePagedQuadCsfIndex index;
 		final int plane;
-		final Charge charge;
+		final LexicalFragmentCharge charge;
 		final long[] data;
 		final LmdbLexicalRuns[] runs;
 		long dictionary;
@@ -311,7 +312,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 		long page;
 
-		Fragment(ImmutablePagedQuadCsfIndex index, int plane, Charge charge) {
+		Fragment(ImmutablePagedQuadCsfIndex index, int plane, LexicalFragmentCharge charge) {
 			this.index = index;
 			this.plane = plane;
 			this.charge = charge;
@@ -392,6 +393,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private PriorityQueue<Head> subjectHeads;
 	private Charge headCharge;
 	private int[] literalSources;
+	// Same logical objects with different page cuts can share postings but not page summaries.
+	private int[] characterSources;
 	private long plannedSharedPages;
 
 	private int literalSource(int predicate, int plane) {
@@ -407,13 +410,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		int count = winners.length / 4;
-		long bytes = 1024L + 8L * count;
+		long bytes = 1024L + 12L * count;
 		if (count < 2 || !LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
 				|| !headCharge.adjustTo(headCharge.bytes() + bytes, bytes)) {
 			return;
 		}
 		scratch += bytes;
 		literalSources = new int[count];
+		characterSources = new int[count];
 		int[] candidates = new int[count];
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		for (int p = 0; p < count && !stop; p++) {
@@ -428,10 +432,37 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					&& sameLiteralPages(sealed.keyDomain(slot / 4, plane), domain)) {
 				literalSources[p] = slot;
 				plannedSharedPages += domain.pageCount();
+			} else if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
+					&& sameWeightedLiterals(sealed.keyDomain(slot / 4, plane), domain)) {
+				characterSources[p] = slot;
 			} else {
 				candidates[bucket] = p * 4 + plane;
 			}
 		}
+	}
+
+	private boolean sameWeightedLiterals(ImmutablePagedQuadCsfIndex.KeyDomain a,
+			ImmutablePagedQuadCsfIndex.KeyDomain b) {
+		if (a.keyCount() != b.keyCount()) {
+			return false;
+		}
+		// Logical cursors coalesce continuation fragments before reporting edgeCount.
+		var left = a.cursor();
+		var right = b.cursor();
+		while (left.advance()) {
+			if (stop || Thread.currentThread().isInterrupted() || !right.advance()
+					|| left.key() != right.key() || left.edgeCount() != right.edgeCount()
+					|| ValueIds.termKind(left.key()) != ValueIds.TERM_KIND_LITERAL) {
+				return false;
+			}
+		}
+		return !right.advance();
+	}
+
+	private int characterSource(int predicate, int plane) {
+		return characterSources != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				? characterSources[predicate]
+				: 0;
 	}
 
 	private boolean sameLiteralPages(ImmutablePagedQuadCsfIndex.KeyDomain a, ImmutablePagedQuadCsfIndex.KeyDomain b) {
@@ -622,6 +653,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private final class Window implements AutoCloseable {
+		private int claims;
+		private boolean retired;
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
 		private final Lane[] heap = new Lane[MAX_LANES];
@@ -751,6 +784,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private synchronized Chunk claim(Window window) throws InterruptedException {
 		while (!stop) {
+			// A requested reader can be refused. Retire only with a peer actively processing pages.
+			// Poll after the first chunk and periodically thereafter, outside the per-value loop.
+			if (transferred && limit > 1 && (window.claims++ & 31) == 1 && active > 0
+					&& processed + plannedSharedPages < pages) {
+				long workspace = limit * LmdbLexicalAccumulator.WORKER_BYTES;
+				if (account.availableBytes() - account.lexicalPublicationBytes() < workspace
+						|| !LmdbAdjacencyMemoryAccount.fitsLexicalHeap(workspace)) {
+					limit--;
+					window.retired = true;
+					return null;
+				}
+			}
 			int capacity = transferred ? limit : Math.min(limit, idle);
 			if (active < (transferred ? capacity
 					: controller.target(System.nanoTime(), keys, capacity, account.availableBytes()))) {
@@ -798,7 +843,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		long priorityKeys = 0;
 		for (int p = 0; p < index.predicateCount(); p++) {
 			for (int plane = 1; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
-				if (literalSource(p, plane) != 0) {
+				if (literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
 					continue;
 				}
 				long count = index.keyDomain(p, plane).keyCount();
@@ -812,7 +857,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		Runtime vm = Runtime.getRuntime();
 		long available = searchHeadroom(account.availableBytes(),
-				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.chargedBytes(MemoryKind.BUILD_COUNTERS));
+				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.lexicalPublicationBytes());
 		// Optional digits must not compete with another domain whose unsampled forecast
 		// already exceeds headroom. Sum the other physical domains before text sampling
 		// drops any of them. Testing slotKeys >= keys - capacity avoids a second pass.
@@ -853,7 +898,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private long trigramKeys(int slot) {
-		if (sealed == null) {
+		if (sealed == null || characterSource(slot / 4, slot % 4) != 0) {
 			return 0;
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
@@ -1002,6 +1047,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (acc.unavailable()) {
 					break;
 				}
+			}
+			if (window.retired) {
+				languages.sealPostings();
 			}
 			boolean reduce;
 			synchronized (this) {
@@ -1197,6 +1245,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		} finally {
 			if (snapshot != null) {
 				snapshot.close();
+				if (logger.isInfoEnabled()) {
+					logger.info("Adjacency lexical memory: repository={}, {}", account.repositoryId(),
+							account.memoryUsageSummary());
+				}
 			}
 			base.lexicalFinished(result);
 		}
@@ -1383,10 +1435,16 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						&& domain != null && domain.literals == expected && expected > 0) {
 					long quads = base.csfBase().quadCount(p, plane);
 					domain.languages = languageWorkers.combine(slot, quads, expected);
-					domain.characters = languageWorkers.combineCharacters(slot, quads);
-					if (domain.characters != null) {
-						domain.bytes += domain.characters.bytes();
-						table.bytes += domain.characters.bytes();
+					int representative = characterSource(p, plane);
+					var original = representative == 0 ? null : table.plane(representative);
+					if (original != null && original.characters != null && original.characters.covers(quads)) {
+						domain.retainCharacters(original, representative);
+					} else {
+						domain.characters = languageWorkers.combineCharacters(slot, quads);
+						if (domain.characters != null) {
+							domain.bytes += domain.characters.bytes();
+							table.bytes += domain.characters.bytes();
+						}
 					}
 					if (domain.languages != null && domain.languages.coveredByPageTags()) {
 						domain.languages.close();
@@ -1409,7 +1467,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				// Mixed domains retain postings for candidate verification only. Count their
 				// physical layout without publishing the partial character totals as exact.
 				var postings = domain == null ? null : LmdbLexicalChanges.postings(domain);
-				if (postings != null && postings.hasTrigrams()) {
+				if (postings != null && postings.hasTrigrams() && !domain.sharesCharacters()) {
 					trigramIndexes++;
 					missingBlocks += postings.missingBlocks();
 					anchorBytes += postings.anchorBytes();
@@ -1522,6 +1580,29 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	private static Throwable close(Throwable failure, Runnable resource) {
+		try {
+			resource.run();
+		} catch (RuntimeException | Error cleanup) {
+			if (failure == null) {
+				return cleanup;
+			}
+			if (failure != cleanup) {
+				failure.addSuppressed(cleanup);
+			}
+		}
+		return failure;
+	}
+
+	private static void throwFailure(Throwable failure) {
+		if (failure instanceof RuntimeException exception) {
+			throw exception;
+		}
+		if (failure instanceof Error error) {
+			throw error;
+		}
+	}
+
 	private void discard() {
 		synchronized (draining) {
 			synchronized (this) {
@@ -1533,6 +1614,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				notifyAll();
 			}
 			drain();
+			Throwable cleanup = null;
 			for (int i = 0; i < fragments.length; i++) {
 				Fragment f = fragments[i];
 				if (f != null) {
@@ -1540,12 +1622,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					if (f.runs != null) {
 						for (var runs : f.runs) {
 							if (runs != null) {
-								runs.charge.close();
+								cleanup = close(cleanup, runs.charge::close);
 							}
 						}
 					}
-					f.index.close();
-					f.charge.close();
+					cleanup = close(cleanup, f.index::close);
+					cleanup = close(cleanup, f.charge::close);
 				}
 			}
 			if (headCharge != null) {
@@ -1553,13 +1635,14 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				sparseHeads = null;
 				subjectHeads = null;
 				literalSources = null;
-				headCharge.close();
+				characterSources = null;
+				cleanup = close(cleanup, headCharge::close);
 			}
 			if (languageWorkers != null) {
-				languageWorkers.close();
+				cleanup = close(cleanup, languageWorkers::close);
 				languageWorkers = null;
 			}
-			overhead.close();
+			throwFailure(close(cleanup, overhead::close));
 		}
 	}
 

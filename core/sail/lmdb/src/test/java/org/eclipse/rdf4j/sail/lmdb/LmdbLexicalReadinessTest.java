@@ -116,13 +116,11 @@ class LmdbLexicalReadinessTest {
 	}
 
 	private void checkProgress(File directory, boolean enabled) throws Exception {
-		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
-		Level previous = logger.getLevel();
-		var events = new ListAppender<ILoggingEvent>();
-		var store = gatedStore(directory);
-		release.countDown();
-		var repository = new SailRepository(store);
-		try (var connection = repository.getConnection()) {
+		// A live seed commit can start another build and retain an earlier snapshot
+		// while the lexical worker logs the repository's shared memory account.
+		var seed = new SailRepository(new LmdbStore(directory,
+				new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false)));
+		try (var connection = seed.getConnection()) {
 			var vf = connection.getValueFactory();
 			connection.begin();
 			for (int i = 0; i < 3000; i++) {
@@ -132,10 +130,27 @@ class LmdbLexicalReadinessTest {
 				connection.add(subject, RDF.VALUE, vf.createLiteral("label-" + i, "en"), RDF.BAG);
 			}
 			connection.commit();
+		} finally {
+			seed.shutDown();
+		}
+
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var store = gatedStore(directory);
+		var repository = new SailRepository(store);
+		try {
 			events.start();
 			logger.setLevel(Level.INFO);
 			logger.addAppender(events);
-			assertThat(store.getBackingStore().directAdjacencyStore().rebuildNowForTest()).isTrue();
+			repository.init();
+			assertThat(store.awaitDirectAdjacencyReady(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+			var base = direct.applierStateForTest().base();
+			release.countDown();
+			base.awaitLexicalForTest();
 			var messages = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
 			var progress = messages.stream()
 					.filter(line -> line.startsWith("Adjacency lexical progress: "))
@@ -166,6 +181,14 @@ class LmdbLexicalReadinessTest {
 			assertThat(wasted).isBetween(misses, 16 * misses);
 			assertThat(metric(summary, "advances") - wasted).isBetween(hits, 16 * hits);
 			assertThat(metric(summary, "namespaceReads")).isPositive();
+			var status = store.getStatus().directAdjacency().orElseThrow();
+			assertThat(messages.subList(messages.indexOf(summary) + 1, messages.size()))
+					.anySatisfy(line -> {
+						assertThat(line).startsWith("Adjacency lexical memory: ").contains("repository=", "byKind=");
+						assertThat(metric(line, "memoryUsedBytes")).isEqualTo(status.totalChargedBytes());
+						assertThat(metric(line, "highWaterBytes")).isEqualTo(status.highWaterBytes());
+						assertThat(metric(line, "maxBytes")).isEqualTo(status.effectiveMaxBytes());
+					});
 			assertThat(messages)
 					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
 							&& line.contains(" trigramIndexes=0 missingBlocks=0 anchorBytes=0 ")
@@ -175,6 +198,7 @@ class LmdbLexicalReadinessTest {
 							&& line.contains(" saturatedBuckets=0 refusedBuckets=0 bothCauses=0 discardedBuckets=0 ")
 							&& line.endsWith(" literalRows=3000"));
 		} finally {
+			release.countDown();
 			logger.detachAppender(events);
 			logger.setLevel(previous);
 			events.stop();
@@ -631,10 +655,13 @@ class LmdbLexicalReadinessTest {
 				long ordinal = base.bindPredicate(values.getId(vf.createIRI("urn:p:" + predicate)));
 				String prefix = "☃🌳" + "x".repeat(predicate) + "-";
 				long[] winners = new long[2];
-				assertThat(base.lexicalBounds(ordinal, in, 1, -1, winners, false)).isTrue();
+				// Parallel range boundaries can split even a small predicate across physical pages.
+				long pages = base.keyDomain(ordinal, in).pageCount();
+				assertThat(pages).isPositive();
+				assertThat(base.lexicalBounds(ordinal, in, pages, -1, winners, false)).isTrue();
 				assertThat(winners).containsExactly(values.getId(vf.createLiteral(prefix + 100)),
 						values.getId(vf.createLiteral(prefix + 131)));
-				assertThat(base.lexicalLengthSum(ordinal, in, 1, -1)).isEqualTo(33L * (6 + predicate));
+				assertThat(base.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(33L * (6 + predicate));
 			}
 		} finally {
 			repository.shutDown();
