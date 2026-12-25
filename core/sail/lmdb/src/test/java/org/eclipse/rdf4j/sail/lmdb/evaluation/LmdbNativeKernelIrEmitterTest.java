@@ -718,6 +718,40 @@ class LmdbNativeKernelIrEmitterTest {
 	}
 
 	@Test
+	void comparesCodePointLengthsWithoutScalarHooks() throws Exception {
+		var labels = List.of("", "a", "a\0", "é", "e\u0301", "😀", "界界", "abcdef");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		int[] lengths = labels.stream().mapToInt(label -> label.codePointCount(0, label.length())).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var op : CompareOp.values()) {
+			var comparison = new KernelScalar.LengthPair(op, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					comparison);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertTrue(keys.add(ir.shapeKey()));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("Long.bitCount((a0 >>> 15)"));
+			assertTrue(source.contains("Long.bitCount((a1 >>> 15)"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var expected = new ArrayList<long[]>();
+			for (int x = 0; x < ids.length; x++) {
+				for (int y = 0; y < ids.length; y++) {
+					if (LmdbNativeExpressionOps.compareOrdering(Integer.compare(lengths[x], lengths[y]), op)) {
+						expected.add(new long[] { ids[x], ids[y] });
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(ids, ids).hooks(null)), rows, "generated " + op);
+			assertRows(runInterpreted(ir, context().domains(ids, ids).hooks(null), 1), rows, "interpreted " + op);
+		}
+	}
+
+	@Test
 	void packedStringOperationsRebindBytesWithoutTestingPadding() throws Exception {
 		var labels = List.of("", "a", "b", "\0", "\0a", "a\0", "a\0b", "abcdef", "éa", "😀");
 		long[] ids = labels.stream().mapToLong(label -> {
@@ -989,6 +1023,8 @@ class LmdbNativeKernelIrEmitterTest {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var keys = new LinkedHashSet<String>();
 		for (var pair : List.of(new KernelScalar.OrderedPair(CompareOp.LE),
+				new KernelScalar.LengthPair(CompareOp.LE, 0, 1),
+				new KernelScalar.LengthPair(CompareOp.LE, 1, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_BOOLEAN, ValueIds.T_BOOLEAN, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_DECIMAL, 31),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_ORD_INTEGER, 31),

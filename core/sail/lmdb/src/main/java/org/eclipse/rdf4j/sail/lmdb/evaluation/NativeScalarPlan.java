@@ -469,6 +469,21 @@ final class NativeScalarPlan {
 						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
 	}
 
+	/** Orient the comparison in ascending slot order, just like the packed hook arguments. */
+	CompareOp stringLengthPair(long mask) {
+		if (!(expression instanceof Compare compare) || dependencyMask != mask || Long.bitCount(mask) != 2) {
+			return null;
+		}
+		int first = Long.numberOfTrailingZeros(mask);
+		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
+		if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
+			return compare.getOperator();
+		}
+		return stringLength(compare.getLeftArg(), second) && stringLength(compare.getRightArg(), first)
+				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: null;
+	}
+
 	private boolean stringLength(ValueExpr expression, int slot) {
 		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
 				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI())

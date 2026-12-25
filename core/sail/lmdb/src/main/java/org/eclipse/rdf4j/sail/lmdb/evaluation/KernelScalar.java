@@ -571,11 +571,14 @@ final class KernelScalar {
 	record PackedLength(int index) implements PackedExpression {
 		private static final long HIGH = 0x808080808080L;
 
-		static boolean matches(long id, long accepted) {
+		private static int length(long id) {
 			int size = (int) (id >>> 7) & 255;
 			long bytes = id >>> 15;
-			int length = size - Long.bitCount(bytes & ~(bytes << 1) & HIGH);
-			return (accepted & (1L << length)) != 0;
+			return size - Long.bitCount(bytes & ~(bytes << 1) & HIGH);
+		}
+
+		static boolean matches(long id, long accepted) {
+			return (accepted & (1L << length(id))) != 0;
 		}
 
 		@Override
@@ -583,11 +586,14 @@ final class KernelScalar {
 			return matches(id, constants[index]);
 		}
 
+		private static String lengthExpression(String id) {
+			return "(((int)(" + id + " >>> 7) & 255) - Long.bitCount((" + id + " >>> 15) & ~(" + id
+					+ " >>> 14) & " + HIGH + "L))";
+		}
+
 		@Override
 		public String javaExpression(String id) {
-			String length = "(((int)(" + id + " >>> 7) & 255) - Long.bitCount((" + id + " >>> 15) & ~(" + id
-					+ " >>> 14) & " + HIGH + "L))";
-			return "((c" + index + " & (1L << " + length + ")) != 0L)";
+			return "((c" + index + " & (1L << " + lengthExpression(id) + ")) != 0L)";
 		}
 
 		@Override
@@ -598,6 +604,38 @@ final class KernelScalar {
 		@Override
 		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
 			requirements.constantIndex(index);
+		}
+	}
+
+	record LengthPair(CompareOp op, int firstArg, int secondArg) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			int left = PackedLength.length(argument(firstArg, first, second, third));
+			int right = PackedLength.length(argument(secondArg, first, second, third));
+			return LmdbNativeExpressionOps.compareOrdering(Integer.compare(left, right), op);
+		}
+
+		@Override
+		public String javaExpression() {
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			return "(" + PackedLength.lengthExpression("a" + firstArg) + " " + symbol + " "
+					+ PackedLength.lengthExpression("a" + secondArg) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("lengthPair(")
+					.append(op.name())
+					.append(',')
+					.append(firstArg)
+					.append(',')
+					.append(secondArg)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
 		}
 	}
 

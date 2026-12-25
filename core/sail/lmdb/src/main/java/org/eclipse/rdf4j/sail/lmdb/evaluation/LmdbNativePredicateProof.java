@@ -1029,7 +1029,7 @@ final class LmdbNativePredicateProof {
 		KernelScalar.PackedInstruction lower(LongToIntFunction constants);
 	}
 
-	private record PairComparison(KernelScalar.OrderedPair instruction) implements PairCondition {
+	private record PairComparison(KernelScalar.PackedInstruction instruction) implements PairCondition {
 		@Override
 		public boolean matches(long first, long second, long third) {
 			return instruction.test(first, second, third, null);
@@ -1088,9 +1088,17 @@ final class LmdbNativePredicateProof {
 			var prior = operands.putIfAbsent(node, test);
 			return prior == null || prior.equals(test);
 		}
-		return node instanceof OrderedSlotCompareFilter || depth > 0 && node instanceof BooleanCombinationFilter branch
-				&& certifyOperands(branch.left, mask, slot, view, operands, depth - 1)
-				&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
+		return node instanceof OrderedSlotCompareFilter || lengthComparison(node) != null
+				|| depth > 0 && node instanceof BooleanCombinationFilter branch
+						&& certifyOperands(branch.left, mask, slot, view, operands, depth - 1)
+						&& certifyOperands(branch.right, mask, slot, view, operands, depth - 1);
+	}
+
+	private static CompareOp lengthComparison(NativeBooleanFilter node) {
+		var exact = node instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : node;
+		return exact instanceof LmdbNativeCompiledBoolean compiled && compiled.scalarPlan() != null
+				? compiled.scalarPlan().stringLengthPair(node.batchReadMask())
+				: null;
 	}
 
 	private static int argumentIndex(long mask, int slot) {
@@ -1110,7 +1118,16 @@ final class LmdbNativePredicateProof {
 			return left == null || right == null ? null : new PairBranch(branch.conjunction, left, right);
 		}
 		if (!(node instanceof OrderedSlotCompareFilter pair)) {
-			return null;
+			var op = lengthComparison(node);
+			if (op == null) {
+				return null;
+			}
+			long reads = node.batchReadMask();
+			int first = argumentIndex(mask, Long.numberOfTrailingZeros(reads));
+			int second = argumentIndex(mask, Long.numberOfTrailingZeros(reads & (reads - 1)));
+			return domains[first].type == ValueIds.T_SHORTSTRING && domains[second].type == ValueIds.T_SHORTSTRING
+					? new PairComparison(new KernelScalar.LengthPair(op, first, second))
+					: null;
 		}
 		int first = argumentIndex(mask, Math.min(pair.leftSlot, pair.rightSlot));
 		int second = argumentIndex(mask, Math.max(pair.leftSlot, pair.rightSlot));
@@ -1128,7 +1145,8 @@ final class LmdbNativePredicateProof {
 	private static OrderedPairFilter provePair(MultiJoinPlan join, RowState row,
 			NativeBooleanFilter original, long mask) throws IOException {
 		var root = LmdbNativeStructuralPlan.inspect(original);
-		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter)
+		if (!(root instanceof OrderedSlotCompareFilter || root instanceof BooleanCombinationFilter
+				|| lengthComparison(root) != null)
 				|| root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask) {
 			return null;
 		}

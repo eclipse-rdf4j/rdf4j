@@ -538,6 +538,94 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	void comparesCertifiedStringLengths(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		var subject = VF.createIRI("urn:s");
+		var graph = VF.createIRI("urn:g");
+		var third = VF.createIRI("urn:third");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (var p : List.of(left, right)) {
+					var labels = List.of("", "a", "é", "😀", "a\0", "e\u0301", "東京", "abc123");
+					for (String label : labels) {
+						con.add(subject, p, VF.createLiteral(label));
+					}
+					con.add(subject, p, VF.createLiteral("😀"), graph);
+					for (int i = 0; i < 256; i++) {
+						con.add(VF.createIRI("urn:row" + i), p, VF.createLiteral(labels.get(i % labels.size())));
+					}
+				}
+				con.add(subject, third, VF.createLiteral("a"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String prefix = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER (";
+			for (var op : CompareOp.values()) {
+				for (String comparison : List.of("STRLEN(?x) " + op.getSymbol() + " STRLEN(?y)",
+						"STRLEN(STR(?y)) " + op.getSymbol() + " STRLEN(?x)")) {
+					String body = prefix + comparison + ") }";
+					try (var a = actual.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate();
+							var b = generic.prepareTupleQuery("SELECT ?s ?x ?y" + body).evaluate()) {
+						assertThat(QueryResults.asList(a)).as(body)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					for (String route : List.of("irKernelInterpreted", "irKernel", "nestedLoop", "batch")) {
+						checkPair(actual, generic, "SELECT ?s ?x ?y" + body, route, true);
+					}
+					for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+						checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, true);
+						checkPair(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", route, true);
+					}
+				}
+			}
+			String joined = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?z "
+					+ "FILTER (?x = ?z || STRLEN(?z) < STRLEN(?y)) }";
+			String shared = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y . ?s <urn:third> ?x "
+					+ "FILTER (STRLEN(?x) = STRLEN(?y)) }";
+			// A non-string makes STRLEN fail. A long string is valid but lacks the packed representation.
+			// Both invalidate a possible first binder even if the join would eliminate its exceptional row.
+			for (var exception : List.of(VF.createLiteral(12), VF.createLiteral("dictionary"))) {
+				for (boolean add : List.of(true, false)) {
+					for (var con : List.of(actual, generic)) {
+						if (add) {
+							con.add(subject, third, exception);
+						} else {
+							con.remove(subject, third, exception);
+						}
+					}
+					AdjacencyEngagementTestAccess.foldHead(store);
+					String direct = " WHERE { ?s <urn:left> ?x . ?s <urn:third> ?y "
+							+ "FILTER (STRLEN(?x) < STRLEN(?y)) }";
+					for (String body : List.of(direct, shared, joined)) {
+						for (String route : List.of("irKernelInterpreted", "irKernel")) {
+							checkPair(actual, generic, "SELECT *" + body, route, !add);
+						}
+						for (String route : List.of("irAggregateInterpreted", "irAggregate")) {
+							checkPair(actual, generic, "SELECT (COUNT(*) AS ?n)" + body, route, !add);
+						}
+					}
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	private static void checkPair(RepositoryConnection actual, RepositoryConnection generic, String text, String route,
 			boolean packed) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
