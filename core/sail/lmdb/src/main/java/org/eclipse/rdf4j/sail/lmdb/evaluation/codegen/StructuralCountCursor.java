@@ -431,6 +431,25 @@ public final class StructuralCountCursor implements AutoCloseable {
 				if (adjust) {
 					mask = unit && !optional ? 0 : original & right;
 				}
+				if (mask == 0) {
+					continue;
+				}
+				int weightPerRoot = unit ? 1 : root.uniformDegree();
+				if (weightPerRoot > 0) {
+					long overlap = optional ? mask & right : 0;
+					int copies = overlap == 0 ? 1 : witness.uniformDegree();
+					if (copies > 0) {
+						// Sparse adjustments already include one copy of the left bag.
+						long lanes = adjust && optional ? 0 : Long.bitCount(mask);
+						long factors = lanes + (copies - 1L) * Long.bitCount(overlap);
+						try {
+							total = Math.addExact(total, Math.multiplyExact(weightPerRoot, factors));
+							continue;
+						} catch (ArithmeticException overflow) {
+							// The scalar loop below handles wide products without advancing either cursor.
+						}
+					}
+				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
 					mask ^= bit;
@@ -503,6 +522,25 @@ public final class StructuralCountCursor implements AutoCloseable {
 						duplicates += Long.bitCount(mask & x & y);
 					}
 					continue;
+				}
+				if (mask == 0) {
+					continue;
+				}
+				int commonDegree = unitRoot ? 1 : root.uniformDegree();
+				if (commonDegree > 0) {
+					int first = unitA || (mask & x) == 0 ? 1 : a.uniformDegree();
+					int second = unitB || (mask & y) == 0 ? 1 : b.uniformDegree();
+					if (first > 0 && second > 0) {
+						try {
+							long factors = union
+									? (long) first * Long.bitCount(mask & x) + (long) second * Long.bitCount(mask & y)
+									: Math.multiplyExact((long) first * second, Long.bitCount(mask));
+							total = Math.addExact(total, Math.multiplyExact(commonDegree, factors));
+							continue;
+						} catch (ArithmeticException overflow) {
+							// Retain the original mask and total for the wide scalar reduction.
+						}
+					}
 				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);

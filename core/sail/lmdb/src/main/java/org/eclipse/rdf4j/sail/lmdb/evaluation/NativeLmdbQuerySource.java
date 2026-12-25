@@ -3118,6 +3118,11 @@ public interface NativeLmdbQuerySource {
 			/** Partition rank of the lowest set bit in this clipped word. */
 			long firstRank();
 
+			/** Positive quad degree shared by every member of the current word, or zero without proof. */
+			default int uniformDegree() {
+				return 0;
+			}
+
 			/** Exact quad count at a partition rank belonging to the current word. */
 			long degree(long rank);
 

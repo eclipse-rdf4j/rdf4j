@@ -337,6 +337,32 @@ class LmdbNativeStructuralKernelTest {
 		}
 	}
 
+	@Test
+	void uniformDegreeOverflowRetainsEveryLane() {
+		var degree = BigInteger.valueOf(Integer.MAX_VALUE);
+		for (boolean union : new boolean[] { false, true }) {
+			try (var a = largeUniformWord(); var b = largeUniformWord(); var c = largeUniformWord()) {
+				var expected = union ? degree.pow(2).multiply(BigInteger.valueOf(6))
+						: degree.pow(3).multiply(BigInteger.valueOf(3));
+				assertThat(StructuralCountCursor.countRootWords(new StructuralCountCursor[] { a, b, c }, 0, union))
+						.isEqualTo(expected);
+			}
+		}
+		try (var a = largeUniformWord(); var b = largeUniformWord()) {
+			assertThat(StructuralCountCursor.countLeftWords(new StructuralCountCursor[] { a, b }, 0, true, false))
+					.isEqualTo(degree.pow(2).multiply(BigInteger.valueOf(3)));
+		}
+	}
+
+	private static StructuralCountCursor largeUniformWord() {
+		var word = mock(NativeAdjacency.RootWordCursor.class);
+		when(word.uniformDegree()).thenReturn(Integer.MAX_VALUE);
+		for (long rank = 3; rank < 6; rank++) {
+			when(word.degree(rank)).thenReturn((long) Integer.MAX_VALUE);
+		}
+		return starWord(word, 0b1110, true, 8, 8L * Integer.MAX_VALUE);
+	}
+
 	private static StructuralCountCursor starWord(long mask, boolean nonempty, long keys, long quads) {
 		var word = mock(NativeAdjacency.RootWordCursor.class);
 		if (nonempty && keys > 0 && keys == quads) {

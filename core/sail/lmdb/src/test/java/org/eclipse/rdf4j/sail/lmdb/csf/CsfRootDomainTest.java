@@ -14,20 +14,27 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atMostOnce;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -125,6 +132,134 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void weightedPairsUseUniformPageDegreesWithoutPerRootReads() {
+		checkUniformWords(false);
+	}
+
+	@Test
+	void weightedStarsUseUniformPageDegreesWithoutPerRootReads() {
+		checkUniformWords(true);
+	}
+
+	private static void checkUniformWords(boolean star) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
+			feedUniformWords(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedUniformWords(builder);
+				try (var index = builder.finishIndex()) {
+					for (int mode = 0; mode < (star ? 2 : 3); mode++) {
+						checkUniformReduction(index, star, mode);
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedUniformWords(ImmutablePagedQuadCsfIndex.Builder builder) {
+		for (int p = 0; p < 3; p++) {
+			for (int i = 1; i <= 8192; i++) {
+				if (p == 1 && i % 4 == 0 || p == 2 && i % 3 == 0) {
+					continue;
+				}
+				builder.beginRow(p, 0, key(i));
+				for (int context = 1; context <= p + 2; context++) {
+					builder.pair(key(1), key(context));
+				}
+				builder.endRow();
+			}
+		}
+	}
+
+	private static void checkUniformReduction(ImmutablePagedQuadCsfIndex index, boolean star, int mode) {
+		long expected = 0;
+		long matched = 0;
+		for (int i = 29; i < 191; i++) {
+			int b = i % 4 == 0 ? 0 : 3;
+			int c = i % 3 == 0 ? 0 : 4;
+			int factor = star ? (mode == 0 ? b * c : b + c)
+					: mode == 0 ? Math.max(1, b) : (mode == 1) == (b != 0) ? 1 : 0;
+			expected += 2L * factor;
+			if (factor != 0) {
+				matched++;
+			}
+		}
+		var words = new NativeAdjacency.RootWordCursor[star ? 3 : 2];
+		var inputs = new StructuralCountCursor[words.length];
+		try {
+			for (int p = 0; p < words.length; p++) {
+				var view = mock(NativeAdjacency.class);
+				var domain = index.keyDomain(p, 0);
+				words[p] = spy(domain.openRootWordCursor(key(29), key(191), null));
+				when(view.openPageCursor()).thenReturn(mock(NativeAdjacency.AdjacencyPageCursor.class));
+				when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+				when(view.keyCount()).thenReturn(domain.keyCount());
+				when(view.quadCount()).thenReturn(index.quadCount(p, 0));
+				when(view.openRootWordCursor(key(29), key(191), null)).thenReturn(words[p]);
+				inputs[p] = StructuralCountCursor.open(view, key(29), key(191), false, null);
+			}
+			inputs[0].countEntries = new StructuralCountCursor.CountEntries();
+			var actual = star ? StructuralCountCursor.countRootWords(inputs, 0, mode == 1)
+					: StructuralCountCursor.countLeftWords(inputs, 0, mode == 0, mode == 2);
+			assertThat(actual).isEqualTo(BigInteger.valueOf(expected));
+			assertThat(inputs[0].countEntries.rootWordRows).isEqualTo(matched);
+			for (var word : words) {
+				verify(word, never()).degree(anyLong());
+			}
+		} finally {
+			for (var input : inputs) {
+				if (input != null) {
+					input.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	void uniformWordProofStopsAtThePhysicalPageBoundary() {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+			feedDegreeBoundary(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedDegreeBoundary(builder);
+				try (var index = builder.finishIndex()) {
+					var domain = index.keyDomain(0, 0);
+					var pages = domain.pageCursor();
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.roots()).isEqualTo(1024);
+					try (var words = domain.openRootWordCursor(key(1024), key(1056), null)) {
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.advance()).isTrue();
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.degree(1023)).isEqualTo(2);
+						assertThat(words.degree(1024)).isEqualTo(3);
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.advance()).isFalse();
+						assertThat(words.uniformDegree()).isZero();
+					}
+					for (int start : new int[] { 1024, 1025 }) {
+						int end = start == 1024 ? 1025 : 1056;
+						try (var words = domain.openRootWordCursor(key(start), key(end), null)) {
+							assertThat(words.advance()).isTrue();
+							assertThat(words.uniformDegree()).isEqualTo(start == 1024 ? 2 : 3);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedDegreeBoundary(ImmutablePagedQuadCsfIndex.Builder builder) {
+		for (int row = 1; row <= 8192; row++) {
+			builder.beginRow(0, 0, key(row));
+			builder.pair(key(1), 0);
+			builder.pair(key(2), 0);
+			if (row > 1024) {
+				builder.pair(key(3), 0);
+			}
+			builder.endRow();
+		}
+	}
+
+	@Test
 	void clippedWordTotalsArePartitionRelativeAcrossPagesAndContexts() {
 		try (var index = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
 			feedContexts(index);
@@ -142,6 +277,7 @@ class CsfRootDomainTest {
 								assertThat(words.exactQuadCount()).isEqualTo(expected);
 								long observed = 0;
 								while (words.advance()) {
+									assertThat(words.uniformDegree()).isZero();
 									for (int i = 0; i < Long.bitCount(words.membership()); i++) {
 										observed += words.degree(words.firstRank() + i);
 									}

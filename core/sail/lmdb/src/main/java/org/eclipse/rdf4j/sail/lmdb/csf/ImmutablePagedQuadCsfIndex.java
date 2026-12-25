@@ -5776,6 +5776,23 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				if (bits == 0 || ordinal < rank || ordinal >= endRank) {
 					throw new IllegalArgumentException("rank outside current root word");
 				}
+				locatePage(ordinal);
+				return address == 0 ? uniform
+						: CompactCsfPageReader.trustedRowQuadCount(address, (int) ordinal - pageStartRank);
+			}
+
+			@Override
+			public int uniformDegree() {
+				ensureOpen();
+				if (bits == 0) {
+					return 0;
+				}
+				// Clipping changes both ranks. Adjacent set bits can straddle a physical page boundary.
+				locatePage(rank);
+				return address == 0 && endRank <= pageEndRank ? uniform : 0;
+			}
+
+			private void locatePage(long ordinal) {
 				if (ordinal < pageStartRank || ordinal >= pageEndRank) {
 					long reference = route.reference((int) ordinal) + routeShift;
 					int page = unpackPageId(reference);
@@ -5790,8 +5807,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					pageStartRank = (int) ordinal - unpackLocalRow(reference);
 					pageEndRank = pageStartRank + source.pageUniqueRows(local);
 				}
-				return address == 0 ? uniform
-						: CompactCsfPageReader.trustedRowQuadCount(address, (int) ordinal - pageStartRank);
 			}
 
 			private void ensureOpen() {
