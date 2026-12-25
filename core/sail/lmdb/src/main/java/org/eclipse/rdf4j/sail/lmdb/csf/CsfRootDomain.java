@@ -718,6 +718,13 @@ final class CsfRootDomain {
 		return selectFromBitmap(rank);
 	}
 
+	// The low bits of the base also distinguish IRI, blank node and paired resource coordinates.
+	long contiguousStart(CsfRootDomain reference) {
+		return selectRanges == CONTIGUOUS && reference.selectRanges == CONTIGUOUS && base == reference.base
+				? ranks[0]
+				: -1L;
+	}
+
 	long firstWordIndex() {
 		return base >>> 12;
 	}

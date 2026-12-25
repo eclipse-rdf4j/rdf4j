@@ -3116,6 +3116,20 @@ public interface NativeLmdbQuerySource {
 		/** Ordered, absolute membership coordinates with dense ranks local to this predicate and direction. */
 		@InternalUseOnly
 		interface RootWordCursor extends AutoCloseable {
+			/** Optional exact rank bounds for borrowed immutable word ranges, independent of traversal state. */
+			@InternalUseOnly
+			interface Ranked extends RootWordCursor {
+				/** Number of distinct keys in the entire clipped range. */
+				int exactKeyCount();
+
+				/**
+				 * First clipped slot in the common coordinate system, or -1 unless both ranges are consecutive and
+				 * share one snapshot, resource encoding, base and clip. The exclusive end is the start plus
+				 * exactKeyCount(), including for an empty interval. Neither cursor is advanced.
+				 */
+				long contiguousStart(Ranked reference);
+			}
+
 			/** Emit one complete nonzero mask per strictly increasing absolute index. False only at exhaustion. */
 			boolean advance();
 

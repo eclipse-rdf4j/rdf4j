@@ -407,18 +407,38 @@ public final class StructuralCountCursor implements AutoCloseable {
 					var entries = inputs[0].countEntries;
 					if (entries != null) {
 						long rows = 0;
-						while (root.advance()) {
-							driver.checkCancelled();
-							rows += Long.bitCount(root.membership());
+						if (root instanceof RootWordCursor.Ranked ranked) {
+							rows = ranked.exactKeyCount();
+						} else {
+							while (root.advance()) {
+								driver.checkCancelled();
+								rows += Long.bitCount(root.membership());
+							}
 						}
 						entries.rootWordRows += rows;
 					}
 					return BigInteger.valueOf(clipped);
 				}
 			}
+			// EXISTS and anti only need the presence of a witness, regardless of its weight.
+			boolean unit = driver.hasUnitDegrees();
+			if (unit && !optional && root instanceof RootWordCursor.Ranked r
+					&& witness instanceof RootWordCursor.Ranked w) {
+				long start = r.contiguousStart(w);
+				long other = start < 0 ? -1 : w.contiguousStart(r);
+				if (other >= 0) {
+					driver.checkCancelled();
+					long size = r.exactKeyCount();
+					long common = overlap(start, start + size, other, other + w.exactKeyCount());
+					long matched = exclude ? size - common : common;
+					if (inputs[0].countEntries != null) {
+						inputs[0].countEntries.rootWordRows += matched;
+					}
+					return BigInteger.valueOf(matched);
+				}
+			}
 			// For sparse witnesses, count one copy of the left bag first. Only overlapping
 			// lanes can add OPTIONAL copies or remove anti-join copies.
-			boolean unit = driver.hasUnitDegrees();
 			long leftKeys = !unit && !unchanged && (optional || exclude) ? driver.adjacency.keyCount() : -1;
 			long rightKeys = leftKeys > 0 ? inputs[1 - left].adjacency.keyCount() : -1;
 			boolean sparse = rightKeys >= 0 && rightKeys <= leftKeys / 2;
@@ -505,6 +525,13 @@ public final class StructuralCountCursor implements AutoCloseable {
 			boolean unitA = inputA.hasUnitDegrees();
 			boolean unitB = inputB.hasUnitDegrees();
 			boolean allUnit = unitRoot && unitA && unitB;
+			if (allUnit && root instanceof RootWordCursor.Ranked r && a instanceof RootWordCursor.Ranked x
+					&& b instanceof RootWordCursor.Ranked y) {
+				var count = countContiguous(driver, inputs[0].countEntries, r, x, y, union);
+				if (count != null) {
+					return count;
+				}
+			}
 			long duplicates = 0;
 			long total = 0;
 			BigInteger high = BigInteger.ZERO;
@@ -579,6 +606,31 @@ public final class StructuralCountCursor implements AutoCloseable {
 			}
 			return high.add(BigInteger.valueOf(total));
 		}
+	}
+
+	private static BigInteger countContiguous(StructuralCountCursor driver, CountEntries entries,
+			RootWordCursor.Ranked root, RootWordCursor.Ranked a, RootWordCursor.Ranked b, boolean union) {
+		long start = root.contiguousStart(a);
+		long left = start < 0 ? -1 : a.contiguousStart(root);
+		long right = left < 0 ? -1 : b.contiguousStart(root);
+		if (right < 0) {
+			return null;
+		}
+		driver.checkCancelled();
+		long end = start + root.exactKeyCount();
+		long leftEnd = left + a.exactKeyCount();
+		long rightEnd = right + b.exactKeyCount();
+		long both = overlap(start, end, Math.max(left, right), Math.min(leftEnd, rightEnd));
+		// A key in both branches contributes twice to the UNION bag, but only once to telemetry.
+		long count = union ? overlap(start, end, left, leftEnd) + overlap(start, end, right, rightEnd) : both;
+		if (entries != null) {
+			entries.rootWordRows += union ? count - both : count;
+		}
+		return BigInteger.valueOf(count);
+	}
+
+	private static long overlap(long start, long end, long other, long otherEnd) {
+		return Math.max(0L, Math.min(end, otherEnd) - Math.max(start, other));
 	}
 
 	// Only after word admission. Equal complete plane totals prove unit degrees even for a clipped range.

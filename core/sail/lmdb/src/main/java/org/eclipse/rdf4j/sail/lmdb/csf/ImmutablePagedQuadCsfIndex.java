@@ -5691,7 +5691,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return new Words(lower, upper, poll);
 		}
 
-		private final class Words implements RootWordCursor {
+		private final class Words implements RootWordCursor.Ranked {
 			private final int startRank;
 			private final long upper;
 			private final Runnable poll;
@@ -5717,6 +5717,35 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				startRank = (int) route.domain.lowerBound(lower, rows);
 				endRank = startRank;
 				this.upper = upper;
+			}
+
+			@Override
+			public int exactKeyCount() {
+				ensureOpen();
+				if (poll != null) {
+					poll.run();
+					ensureOpen();
+				}
+				return Math.toIntExact(route.domain.lowerBound(upper, rows) - startRank);
+			}
+
+			@Override
+			public long contiguousStart(RootWordCursor.Ranked reference) {
+				ensureOpen();
+				if (!(reference instanceof Words other) || other.from != from || other.to != to) {
+					return -1L;
+				}
+				other.ensureOpen();
+				var origin = other.keys();
+				if (origin.owner != owner) {
+					return -1L;
+				}
+				long first = route.domain.contiguousStart(origin.route.domain);
+				return first < 0 ? -1L : first + startRank;
+			}
+
+			private KeyDomain keys() {
+				return KeyDomain.this;
 			}
 
 			@Override
