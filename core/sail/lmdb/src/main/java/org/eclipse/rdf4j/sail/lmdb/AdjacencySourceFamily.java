@@ -35,6 +35,11 @@ interface AdjacencySourceFamily extends AutoCloseable {
 		return scanner(worker);
 	}
 
+	/** Exact number of statements in this pinned plane, or -1 when only estimates are available. */
+	default long planeStatementCount(int plane) {
+		return -1;
+	}
+
 	/** Whether a logical plane contains source rows at this pinned snapshot. */
 	default boolean isPlaneActive(int plane) {
 		if (plane < 0 || plane >= LmdbAdjacencyPlane.PLANE_COUNT) {

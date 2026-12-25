@@ -181,11 +181,12 @@ final class LmdbPagedCsfBaseBuilder {
 			extraWorkerBytes = Math.addExact(columnBytes, arrayBytes(1, REFERENCE_BYTES));
 		}
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
-		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
+		StreamingWorkspace workspace = planWorkspace(account, sourceFamily, sortedPredicates.length,
+				sortedContexts.length,
 				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes,
 				extraWorkerBytes);
 		scanPlan = coalesceRanges(scanPlan, workspace.workerCount);
-		workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
+		workspace = planWorkspace(account, sourceFamily, sortedPredicates.length, sortedContexts.length,
 				scanPlan, workspace.workerCount, fixedOutputBytes, extraWorkerBytes);
 		int effectiveBuildThreads = workspace.workerCount;
 		if (metrics != null) {
@@ -742,7 +743,8 @@ final class LmdbPagedCsfBaseBuilder {
 				source, left.estimatedPairs + right.estimatedPairs);
 	}
 
-	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account, int predicateCount,
+	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account,
+			AdjacencySourceFamily sourceFamily, int predicateCount,
 			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes, long extraWorkerBytes) {
 		long rootFloor = Math.multiplyExact(1L + scanPlan.ranges.length,
 				ImmutablePagedQuadCsfIndex.modeledStreamingRootFloorBytes(predicateCount));
@@ -756,7 +758,7 @@ final class LmdbPagedCsfBaseBuilder {
 		int orderedRanges = 0;
 		long orderedCost = 0;
 		for (ScanRange range : scanPlan.ranges) {
-			long cost = range.scratchBytes(predicateCount);
+			long cost = range.scratchBytes(predicateCount, sourceFamily.planeStatementCount(range.plane));
 			costs[range.ordinal] = cost;
 			if (range.predicateFirst()) {
 				orderedRanges++;
@@ -1204,10 +1206,20 @@ final class LmdbPagedCsfBaseBuilder {
 			return sourceRange != null && sourceRange.keyRange().indexFieldSeq().startsWith("p");
 		}
 
-		private long scratchBytes(int predicateCount) {
+		private long scratchBytes(int predicateCount, long planeStatements) {
 			int predicates = sourceRange != null && sourceRange.predicateConstrained() ? 1
 					: predicateTo - predicateFrom;
 			long general = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, predicates);
+			// One range reads at most the entire pinned plane. For each predicate its lifetime pair count
+			// bounds all three CsfPageData high waters (rows, fibers, contexts), even across page resets.
+			// Allow 16 KiB for the accumulator, initial arrays, growth slack and one open row. Per pair,
+			// two copies of 44 bytes at 1.5x growth plus the doubling unit-pair buffer fit in 256 bytes.
+			// Keep the full catalog arrays and the separate worker, staging and seal reservations.
+			if (planeStatements >= 0 && planeStatements < general / 256) {
+				long sparse = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, 0)
+						+ (16L << 10) * predicates + 256L * planeStatements;
+				general = Math.min(general, sparse);
+			}
 			if (!predicateFirst() || predicates <= 1) {
 				return general;
 			}
