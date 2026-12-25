@@ -9,6 +9,7 @@
 @rem SPDX-License-Identifier: BSD-3-Clause
 @rem ***************************************************************************
 @echo off
+setlocal DisableDelayedExpansion
 
 set "LIB_DIR=%~dp0\..\lib"
 set "JAVA=java"
@@ -16,8 +17,11 @@ if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" (
 	set "JAVA=%JAVA_HOME%\bin\java.exe"
 )
 
+set "VECTOR_OPTION="
+"%JAVA%" --describe-module jdk.incubator.vector >nul 2>&1 && set "VECTOR_OPTION=--add-modules=jdk.incubator.vector"
+
 if "%~1"=="" (
-	"%JAVA%" --enable-native-access=ALL-UNNAMED -cp "%LIB_DIR%\*" org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad --interactive
+	"%JAVA%" %VECTOR_OPTION% --enable-native-access=ALL-UNNAMED -cp "%LIB_DIR%\*" org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad --interactive
 ) else (
-	"%JAVA%" --enable-native-access=ALL-UNNAMED -cp "%LIB_DIR%\*" org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad %*
+	"%JAVA%" %VECTOR_OPTION% --enable-native-access=ALL-UNNAMED -cp "%LIB_DIR%\*" org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad %*
 )

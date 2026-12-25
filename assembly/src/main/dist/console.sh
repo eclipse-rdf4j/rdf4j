@@ -7,7 +7,12 @@
 # http://www.eclipse.org/org/documents/edl-v10.php.
 #*******************************************************************************
 
-JAVA_OPT=-mx512m
+set -eu
 
-lib="$(dirname "${0}")/../lib"
-java $JAVA_OPT -cp "$lib/$(ls "$lib"|xargs |sed "s; ;:$lib/;g")" org.eclipse.rdf4j.console.Console $*
+lib_directory=$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)
+set -- -mx512m -cp "$lib_directory/*" org.eclipse.rdf4j.console.Console "$@"
+if java --describe-module jdk.incubator.vector >/dev/null 2>&1; then
+	set -- --add-modules=jdk.incubator.vector "$@"
+fi
+
+exec java "$@"
