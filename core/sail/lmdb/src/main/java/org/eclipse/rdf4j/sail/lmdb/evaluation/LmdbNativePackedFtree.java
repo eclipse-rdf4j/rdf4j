@@ -162,8 +162,14 @@ final class LmdbNativePackedFtree {
 
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
+		return proposeRows(input, row, retainedSlots, distinct, explainTarget, null);
+	}
+
+	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
+			int[] retainedSlots, boolean distinct, TupleExpr explainTarget,
+			LmdbNativeJoinPrefix.Sample sample) {
 		if (input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input))
-			return proposeRows(multi, row, retainedSlots, distinct, explainTarget);
+			return proposeRows(multi, row, retainedSlots, distinct, explainTarget, sample);
 		if (!LmdbNativeFactorAlgebra.candidate(input)) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, ROWS_SERIAL, "unsupported-shape");
 			return null;
@@ -216,6 +222,12 @@ final class LmdbNativePackedFtree {
 	 */
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(MultiJoinPlan multiJoin, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
+		return proposeRows(multiJoin, row, retainedSlots, distinct, explainTarget, null);
+	}
+
+	private static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(MultiJoinPlan multiJoin, RowState row,
+			int[] retainedSlots, boolean distinct, TupleExpr explainTarget,
+			LmdbNativeJoinPrefix.Sample sample) {
 		if (!row.properties().packedFtreeEnabled()) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, ROWS_SERIAL, "disabled");
 			return null;
@@ -236,6 +248,10 @@ final class LmdbNativePackedFtree {
 			return null;
 		}
 		LmdbNativeWork work = plan.estimateRowWork(row.source);
+		var quote = rowQuote(plan, multiJoin, row);
+		if (sample != null && LmdbNativePackedFtreeQuote.streamsDriver(plan, row, multiJoin.children[0])) {
+			quote = sample.packed(quote);
+		}
 		return new LmdbNativeStrategyProposal<>(() -> {
 			FactorizedRowCursor cursor = PackedRowCursor.open(plan, row);
 			if (cursor == null) {
@@ -249,7 +265,7 @@ final class LmdbNativePackedFtree {
 			LmdbNativeExplain.recordExecutionPath(explainTarget, ROWS_SERIAL);
 			return NativeUnorderedInput.rows(row, cursor);
 		}, work, ROWS_SERIAL, () -> {
-		}).withCostQuote(rowQuote(plan, multiJoin, row));
+		}).withCostQuote(quote);
 	}
 
 	/** The parallel opener is independent of the serial candidate and must bind the worker group it quotes. */

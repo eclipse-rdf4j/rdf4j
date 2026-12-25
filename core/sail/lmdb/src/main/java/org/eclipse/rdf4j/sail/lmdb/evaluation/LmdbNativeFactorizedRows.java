@@ -128,6 +128,7 @@ final class LmdbNativeFactorizedRows {
 	int mergeStages;
 	boolean engagementRecorded;
 	boolean prefixOnlyTailFiltersClosed;
+	LmdbNativeJoinPrefix prefixObservation;
 
 	private LmdbNativeFactorizedRows(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
 			PrefixDepth[] prefixDepths, TailBranch[] branches, NativeBooleanFilter[] prefixOnlyTailFilters) {
@@ -977,6 +978,9 @@ final class LmdbNativeFactorizedRows {
 							throw failure;
 						}
 						continue nextLoop;
+					}
+					if (owner.prefixObservation != null && !sawRefusal) {
+						owner.prefixObservation.counted(result.count);
 					}
 					if (result.count == 0L) {
 						clearEnumSlots();

@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
@@ -2083,12 +2084,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
 			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
 		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter);
-		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW,
-				scan == null ? null
-						: proposal -> LmdbNativeLexicalCandidates.Offer.TAG.equals(proposal.tag)
-								? proposal
-								: scan.price(proposal))
-										.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
+		var prefix = scan == null ? LmdbNativeJoinPrefix.prepare(this, multiJoin, row) : null;
+		var sample = prefix == null ? null : prefix.sample();
+		UnaryOperator<LmdbNativeStrategyProposal<NativeUnorderedInput>> price = null;
+		if (scan != null) {
+			price = proposal -> LmdbNativeLexicalCandidates.Offer.TAG.equals(proposal.tag)
+					? proposal
+					: scan.price(proposal);
+		} else if (sample != null) {
+			price = sample::priceSerial;
+		}
+		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW, price)
+				.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		if (lexical != null) {
 			arbiter.offer(() -> inputProposal(() -> openLexicalStart(row, lexical.start()),
 					LmdbNativeLexicalCandidates.Offer.TAG, LmdbNativeWork.UNKNOWN, lexical.quote().outputRows())
@@ -2126,8 +2133,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		// when the caller explicitly forces packedFtree, but otherwise falls through to the ordinary native/IR ladder.
 		if (multiJoin != null) {
 			arbiter.offer(LmdbNativePackedFtree.ROWS_SERIAL,
-					() -> LmdbNativePackedFtree.proposeRows((SlotPlan) multiJoin, row, retainedSlots, distinct,
-							originalExpr));
+					() -> LmdbNativePackedFtree.proposeRows(multiJoin, row, retainedSlots, distinct,
+							originalExpr, sample));
 			arbiter.offer(LmdbNativePackedFtree.ROWS_PARALLEL,
 					() -> LmdbNativePackedFtree.proposeParallelRows(multiJoin, row, retainedSlots, distinct,
 							originalExpr));
@@ -2138,7 +2145,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					() -> LmdbNativePackedFtree.proposeParallelRows(arg, row, retainedSlots, distinct,
 							originalExpr));
 		}
-		arbiter.offer(() -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots));
+		arbiter.offer(() -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots, prefix, sample));
 		var direction = scan == null ? null : scan.direction;
 		arbiter.offer(() -> proposeBatch(row, multiJoin, correlatedEntry, direction));
 		if (!row.encounterOrderRequired) {
@@ -2364,7 +2371,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeFactorized(RowState row,
-			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots) {
+			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots, LmdbNativeJoinPrefix prefix,
+			LmdbNativeJoinPrefix.Sample sample) {
 		if (multiJoin == null) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS,
 					"not-multi-join");
@@ -2387,15 +2395,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					"No factorized split preserves the retained variables and join filters");
 			return null;
 		}
+		if (prefix != null && derived.order[0] == multiJoin.children[0] && factorized.branches.length == 1
+				&& factorized.branches[0].role == LmdbNativeFactorizedRows.ROLE_COUNT) {
+			factorized.prefixObservation = prefix;
+		}
 		double cost = factorized.proposalCost(row);
 		LmdbNativeCostVectors.FactorizedRowsProfile physical = factorized.physicalProfile(row);
 		LmdbNativeCostQuote quote = new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), physical.streaming(),
 				estimatedRows(row), false, false, physical.existsOpens());
 		quote = unorderedRootConsumerQuote(quote, physical.emittedRows(), factorized.derived.order, row, 1,
 				physical.emittedRowsHigh());
-		return inputProposal(() -> acceptFactorized(row, factorized, metrics),
+		var proposal = inputProposal(() -> acceptFactorized(row, factorized, metrics),
 				LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS, workEstimate(cost), estimatedRows(row))
 						.withCostQuote(quote);
+		return factorized.prefixObservation != null && sample != null ? sample.price(proposal) : proposal;
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeBatch(RowState row, MultiJoinPlan multiJoin,
