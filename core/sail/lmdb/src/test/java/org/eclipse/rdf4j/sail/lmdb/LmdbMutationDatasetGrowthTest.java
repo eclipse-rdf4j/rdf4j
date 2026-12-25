@@ -292,7 +292,10 @@ class LmdbMutationDatasetGrowthTest {
 		try (NotifyingSailConnection writer = store.getConnection()) {
 			writer.begin(level);
 			for (int i = 0; i < GROWTH_STATEMENTS; i++) {
-				writer.addStatement(VF.createIRI("urn:growth:" + i), PREDICATE, VF.createLiteral("value " + i));
+				// A constant context compresses these ascending rows below 1 MiB with fixed-width chunks.
+				// Reuse the subject as its graph to force TripleStore growth without extra dictionary values.
+				IRI subject = VF.createIRI("urn:growth:" + i);
+				writer.addStatement(subject, PREDICATE, VF.createLiteral("value " + i), subject);
 			}
 			assertDoesNotThrow(writer::commit, "an idle write transaction must not fail another commit's map growth");
 			assertEquals(1L + GROWTH_STATEMENTS, writer.size());
