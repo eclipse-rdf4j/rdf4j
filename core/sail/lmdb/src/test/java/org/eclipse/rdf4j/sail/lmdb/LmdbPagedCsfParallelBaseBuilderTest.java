@@ -869,9 +869,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			words[5] = -1;
 			assertThat(table.install(slot, 3, 2, words, 0)).isTrue();
 			var summary = workers.characters(slot);
-			char[] text = "1234".toCharArray();
+			char[] text = "0000-0001".toCharArray();
 			for (int i = 1; i <= 2048; i++) {
-				summary.add(ValueIds.createId(ValueIds.T_LITERAL, i), text, 4, 4, 1);
+				summary.add(ValueIds.createId(ValueIds.T_LITERAL, i), text, text.length, text.length, 1);
 			}
 			assertThat(summary.admitMixedPage(2)).isTrue();
 			assertThat(accumulator.collectMixedLiteral(mixed, 5, summary)).isEqualTo(readable);
@@ -885,7 +885,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(table.trigramDecision(slot, 2, 1, 0)).isZero();
 			assertThat(table.trigramDecision(slot, 2, 1, 1)).isZero();
 			assertThat(table.copyTrigramMatches(slot, 2, 1, new long[1], 2)).isFalse();
-			for (String needle : List.of("0824", "9999")) {
+			for (String needle : List.of("0824", "9999", "00001")) {
 				boolean hit = needle.equals("0824");
 				var profile = LmdbLexicalChanges.profile(plane, 0, needle, false);
 				var stream = LmdbLexicalChanges.batches(plane, null, PREDICATE, needle, false, null);

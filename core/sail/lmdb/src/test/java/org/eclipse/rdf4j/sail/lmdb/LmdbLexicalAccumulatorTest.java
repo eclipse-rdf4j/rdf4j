@@ -357,6 +357,66 @@ class LmdbLexicalAccumulatorTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void incompatibleWorkersCannotExcludeDigits() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet);
+				var part = LmdbTrigramIndex.create(account, 0, 8192, alphabet)) {
+			char[] separated = "0000-0001".toCharArray();
+			for (int i = 1; i <= 2048; i++) {
+				index.add(i, separated, separated.length, 1);
+			}
+			index.sealWorker();
+			part.add(2049, "00001".toCharArray(), 5, 1);
+			part.sealWorker();
+			index.absorbWorker(part);
+			assertNull(index.profile("00001", false));
+			assertNull(index.candidates("00001", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void separateFourDigitWindowsCannotProveAFiveDigitRun() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet)) {
+			// All four-digit windows of 00001 exist. No five consecutive ASCII digits do.
+			for (int i = 1; i <= 2048; i++) {
+				char[] text = (i == 1 ? "0000-0001" : "0000").toCharArray();
+				index.add(i, text, text.length, 1);
+			}
+			long id = 2048;
+			for (String separator : List.of("🐟", "９", "٠", "—")) {
+				char[] text = ("0000" + separator + "1").toCharArray();
+				index.add(++id, text, text.length, 1);
+			}
+			assertArrayEquals(new long[] { 1 }, index.candidates("0000-0001", false));
+			assertArrayEquals(new long[0], index.candidates("00001", false));
+			assertEquals(0, index.profile("🐟-00001-", false).maximumIds());
+			index.sealWorker();
+			try (var part = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet)) {
+				for (int i = 1; i <= 2048; i++) {
+					char[] text = (i == 2048 ? "9999-00001" : "8888").toCharArray();
+					part.add(3000 + i, text, text.length, 1);
+				}
+				part.sealWorker();
+				index.absorbWorker(part);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 5048 }, index.candidates("00001", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			try (var copy = index.emptyForFold(account)) {
+				copy.retainReweightedDigits(index);
+				assertArrayEquals(new long[] { 1, 5048 }, copy.candidates("00001", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void largeGroupedIdentifiersUseFourDigitWindows() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);

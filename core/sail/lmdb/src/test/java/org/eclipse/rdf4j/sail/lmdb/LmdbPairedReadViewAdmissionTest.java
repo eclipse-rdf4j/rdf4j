@@ -792,6 +792,14 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.add(dictionarySubject(6), PREDICATE, VF.createLiteral("Æ🐟-８９８７-8987"), graph);
 			writer.add(dictionarySubject(7), tag, VF.createBNode(), graph);
 			writer.add(dictionarySubject(8), PREDICATE, VF.createLiteral("Æ🐟-89-87"), graph);
+			writer.add(dictionarySubject(10), PREDICATE, VF.createLiteral("inventory-0000-0001-"));
+			writer.add(dictionarySubject(11), PREDICATE, VF.createLiteral("inventory-0000🐟0001-"));
+			writer.add(dictionarySubject(12), PREDICATE, VF.createLiteral("inventory-0000１0001-"));
+			writer.add(dictionarySubject(13), PREDICATE, VF.createLiteral("90-02"));
+			writer.add(dictionarySubject(14), PREDICATE, VF.createLiteral("0090-02"));
+			writer.add(dictionarySubject(15), PREDICATE, VF.createLiteral("90-0200"));
+			writer.add(dictionarySubject(16), PREDICATE, VF.createLiteral("0090-0200"));
+			writer.add(dictionarySubject(17), PREDICATE, VF.createLiteral("0090/0200"));
 			for (int i = 3; i <= 262144; i++) {
 				writer.add(dictionarySubject(i), PREDICATE,
 						VF.createLiteral("inventory-0000-" + Integer.toString(i, 36)));
@@ -822,6 +830,27 @@ class LmdbPairedReadViewAdmissionTest {
 			var other = reader.prepareTupleQuery(text).explain(Explanation.Level.Telemetry);
 			assertFalse(other.toString().contains("lexicalDigitPosting"), other::toString);
 			assertUnicodeDigitSearch(reader);
+			String five = query.replace("-7773-", "-00001-");
+			assertEquals(List.of(), digitSubjects(reader, five));
+			String plan = reader.prepareTupleQuery(five).explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+			assertTrue(plan.contains("lexicalCandidateScansActual=1"), plan);
+			assertFalse(plan.contains("lexicalDigitPostingOpensActual"), plan);
+			assertFalse(plan.contains("lexicalCandidateIdsActual"), plan);
+			String separated = query.replace("-7773-", "-0000-0001-");
+			assertEquals(List.of(dictionarySubject(10).stringValue()), digitSubjects(reader, separated));
+			assertDigitAccess(reader.prepareTupleQuery(separated).explain(Explanation.Level.Telemetry), 3);
+			for (var entry : Map.of("0000🐟0001", 11, "0000１0001", 12).entrySet()) {
+				String mixed = query.replace("-7773-", entry.getKey());
+				assertEquals(List.of(dictionarySubject(entry.getValue()).stringValue()), digitSubjects(reader, mixed));
+				assertDigitAccess(reader.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry), 3);
+			}
+			var punctuated = List.of(13, 14, 15, 16)
+					.stream()
+					.map(i -> dictionarySubject(i).stringValue())
+					.sorted()
+					.toList();
+			assertEquals(punctuated, digitSubjects(reader, query.replace("-7773-", "90-02")));
 
 			writer.begin();
 			writer.remove(dictionarySubject(0), PREDICATE, before);
@@ -832,9 +861,13 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.remove(dictionarySubject(0), PREDICATE, before);
 			writer.add(dictionarySubject(3), PREDICATE, after);
 			writer.add(dictionarySubject(9), PREDICATE, VF.createLiteral("inventory-9999-new"));
+			writer.add(dictionarySubject(18), PREDICATE, VF.createLiteral("inventory-00001-new"));
 			writer.commit();
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			var fresh = List.of(dictionarySubject(1).stringValue(), dictionarySubject(3).stringValue());
+			var added = List.of(dictionarySubject(18).stringValue());
+			assertEquals(added, digitSubjects(writer, five));
+			assertEquals(List.of(), digitSubjects(reader, five));
 			assertEquals(fresh, digitSubjects(writer, query));
 			assertEquals(old, digitSubjects(reader, query));
 			AdjacencyEngagementTestAccess.foldHead(store);
@@ -845,6 +878,8 @@ class LmdbPairedReadViewAdmissionTest {
 			// Empty describes the base posting. A corrected stream can still return matching rows.
 			assertEquals(List.of(dictionarySubject(9).stringValue()), digitSubjects(writer, absent));
 			assertDigitAccess(writer.prepareTupleQuery(absent).explain(Explanation.Level.Telemetry), 0);
+			assertEquals(added, digitSubjects(writer, five));
+			assertEquals(List.of(), digitSubjects(reader, five));
 			assertDigitRoutes(reader, query, old);
 			assertDigitRoutes(writer, query, fresh);
 			reader.commit();

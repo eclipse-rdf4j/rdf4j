@@ -59,6 +59,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private LmdbLexicalAnchors anchors;
 	private LmdbDigitPostings digits;
 	private int digitWidth;
+	private boolean sawFiveDigits;
 	private int sampleRemaining;
 	private LmdbDigitPostings.Sample digitSample;
 
@@ -173,6 +174,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (compatible && source.compatible && digits == null && source.digits != null
 				&& source.digits.retainSealed()) {
 			digitWidth = source.digitWidth;
+			sawFiveDigits = source.sawFiveDigits;
 			digits = source.digits;
 		}
 	}
@@ -350,6 +352,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (++run < width) {
 				continue;
 			}
+			if (run == 5) {
+				sawFiveDigits = true;
+			}
 			if (sampling) {
 				if (digitSample == null) {
 					digitSample = LmdbDigitPostings.Sample.create(account);
@@ -394,6 +399,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			digits.close();
 			digits = null;
 		}
+	}
+
+	// A negative covers only classified base IDs. The normal correction stream still supplies
+	// mixed-page unknowns and newly visible IDs. Separators break a run, including non-ASCII digits.
+	private boolean excludesFiveDigitRun(String needle) {
+		if (digits == null || digitWidth != 4 || sawFiveDigits || needle.length() < 5) {
+			return false;
+		}
+		int run = 0;
+		for (int i = 0; i < needle.length(); i++) {
+			char c = needle.charAt(i);
+			if (c < '0' || c > '9') {
+				run = 0;
+			} else if (++run == 5) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private LmdbDigitPostings.Probe digitProbe(String needle, SmallLists lists) {
@@ -657,7 +680,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	long[] candidates(String needle, boolean lower) {
-		if (!supported(needle, lower)) {
+		if (!compatible || !supported(needle, lower)) {
 			return null;
 		}
 		// Read only the immutable directory before touching IDs. Even a late empty window
@@ -764,6 +787,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Only complete, unsealed lists can be copied. Their raw sizes bound the sorted,
 	// deduplicated output. Reuse one scratch array across all subsequent windows.
 	private SmallLists smallLists(SmallWindows windows) {
+		if (excludesFiveDigitRun(windows.needle)) {
+			return SmallLists.EMPTY;
+		}
 		if (!hasText()) {
 			return null;
 		}
@@ -797,11 +823,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int n = probe.entries();
 			return new LexicalPostingProfile(n, 0, n, sortUnits(n), 0);
 		}
-		if (!hasText()) {
-			return null;
-		}
 		if (lists != null) {
 			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
+		}
+		if (!hasText()) {
+			return null;
 		}
 		Posting[] large = new Posting[4];
 		// With fewer than two lists the longer-window index may take precedence at open.
@@ -1105,6 +1131,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				|| digits != null && !digits.exclusive() || part.digits != null && !part.digits.exclusive()) {
 			discardDigits();
 		} else if (part.digits != null) {
+			sawFiveDigits |= part.sawFiveDigits;
 			sampleRemaining = 0;
 			if (digits == null) {
 				digits = part.digits;
