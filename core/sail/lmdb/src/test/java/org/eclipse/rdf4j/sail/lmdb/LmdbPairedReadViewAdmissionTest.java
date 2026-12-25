@@ -696,6 +696,88 @@ class LmdbPairedReadViewAdmissionTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void digitPostingCandidatesFollowTheReadersSnapshot(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(512L << 20));
+		var repository = new SailRepository(store);
+		String query = "SELECT ?s WHERE { ?s <" + PREDICATE + "> ?v FILTER(CONTAINS(LCASE(STR(?v)), '-7773-')) }";
+		var before = VF.createLiteral("inventory-7773-original");
+		var after = VF.createLiteral("inventory-7773-replacement");
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			writer.begin();
+			writer.add(dictionarySubject(0), PREDICATE, before);
+			writer.add(dictionarySubject(1), PREDICATE, before);
+			// A complete four-digit list admits this ID, but the original filter must reject it.
+			writer.add(dictionarySubject(2), PREDICATE, VF.createLiteral("inventory-7773x"));
+			for (int i = 3; i <= 262144; i++) {
+				writer.add(dictionarySubject(i), PREDICATE,
+						VF.createLiteral("inventory-0000-" + Integer.toString(i, 36)));
+			}
+			writer.commit();
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
+
+			reader.begin(IsolationLevels.SNAPSHOT);
+			var old = List.of(dictionarySubject(0).stringValue(), dictionarySubject(1).stringValue());
+			assertEquals(old, digitSubjects(reader, query));
+			String plan = reader.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+			assertTrue(plan.matches("(?s).*lexicalCandidateIdsActual=2\\b.*"), plan);
+
+			writer.begin();
+			writer.remove(dictionarySubject(0), PREDICATE, before);
+			writer.add(dictionarySubject(3), PREDICATE, after);
+			writer.rollback();
+			assertEquals(old, digitSubjects(writer, query));
+			writer.begin();
+			writer.remove(dictionarySubject(0), PREDICATE, before);
+			writer.add(dictionarySubject(3), PREDICATE, after);
+			writer.commit();
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			var fresh = List.of(dictionarySubject(1).stringValue(), dictionarySubject(3).stringValue());
+			assertEquals(fresh, digitSubjects(writer, query));
+			assertEquals(old, digitSubjects(reader, query));
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertEquals(fresh, digitSubjects(writer, query));
+			assertEquals(old, digitSubjects(reader, query));
+			String folded = writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertTrue(folded.contains("LEXICAL_CANDIDATES"), folded);
+			assertDigitRoutes(reader, query, old);
+			assertDigitRoutes(writer, query, fresh);
+			reader.commit();
+			assertEquals(fresh, digitSubjects(reader, query));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertDigitRoutes(SailRepositoryConnection reader, String query, List<String> expected) {
+		String wildcard = query.replace("<" + PREDICATE + ">", "?p");
+		for (var strategy : List.of("irKernelWildcardInterpreted", "irKernelWildcard")) {
+			var search = (SailTupleQuery) reader.prepareTupleQuery(wildcard);
+			search.setForcedLmdbExecutionStrategy(strategy);
+			try (var rows = search.evaluate()) {
+				assertEquals(expected, rows.stream().map(row -> row.getValue("s").stringValue()).sorted().toList());
+			}
+			String plan = search.explain(Explanation.Level.Telemetry).toString();
+			assertTrue(plan.matches("(?s).*lexicalCandidateScansActual=1\\b.*"), plan);
+		}
+		try (var rows = reader.prepareTupleQuery(query.replace("SELECT ?s", "SELECT (COUNT(*) AS ?n)")).evaluate()) {
+			assertEquals(Integer.toString(expected.size()), rows.next().getValue("n").stringValue());
+			assertFalse(rows.hasNext());
+		}
+	}
+
+	private static List<String> digitSubjects(SailRepositoryConnection connection, String query) {
+		try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+			return rows.stream().map(row -> row.getValue("s").stringValue()).sorted().toList();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void selectivePostingsShareDictionaryAdmission(@TempDir File directory) {
 		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);
