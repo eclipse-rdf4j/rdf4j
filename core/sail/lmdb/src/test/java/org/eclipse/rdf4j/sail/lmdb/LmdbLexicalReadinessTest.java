@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -370,6 +371,144 @@ class LmdbLexicalReadinessTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
+	void soleRefusedHanPairDrivesAnUnpricedFilter(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account = null;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:p");
+			var first = vf.createIRI("urn:first");
+			var second = vf.createIRI("urn:second");
+			var known = vf.createLiteral("東京!", "ja");
+			var missed = vf.createLiteral("東京", "ja");
+			connection.add(first, label, known);
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				// One scalar per distinct dictionary value. No sibling pair or triple can drive this query.
+				connection.add(first, label, vf.createLiteral(String.valueOf((char) (0x4e00 + i)), "ja"));
+			}
+			connection.commit();
+			connection.begin();
+			connection.add(first, label, missed);
+			connection.add(second, label, missed);
+			// Keep decoys on both sides even if the failed ID starts a tile.
+			for (int i = 2048; i < 2560; i++) {
+				connection.add(first, label, vf.createLiteral(String.valueOf((char) (0x4e00 + i)), "ja"));
+			}
+			connection.commit();
+
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			var values = backing.valueStore();
+			long failed = values.getId(missed);
+			long funded = values.getId(known);
+			int shift = ValueIds.physicalType(failed) == ValueIds.T_CORE_LITERAL
+					? ValueIds.CORE_LITERAL_ORDINAL_SHIFT
+					: 8;
+			long tileMask = ~(255L << shift);
+			assertThat(failed & tileMask).isNotEqualTo(funded & tileMask);
+			assertThat(direct.buildNowForTest()).isTrue();
+			int expected = 1;
+			try (var dictionary = values.tryLexicalBuildSnapshot();
+					var pin = direct.acquire(direct.snapshotMetrics().currentDataRevision);
+					var reader = dictionary.openWorker(() -> false)) {
+				var base = pin.base();
+				assertThat(base.summaries()).isNull();
+				int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				long ordinal = base.bindPredicate(values.getId(label));
+				assertThat(ordinal).isZero();
+				var keys = base.keyDomain(ordinal, plane);
+				assertThat(keys.keyCount()).isEqualTo(2562);
+				// Assemble the real lexical table before attaching it. The isolated writer has no
+				// preallocated segment, so its first pair needs a fresh charge even in the same group.
+				var table = LmdbPageSummaries.create(1, account);
+				boolean attached = false;
+				try {
+					var ordinary = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+					try (var isolated = new LmdbLanguageHistogram.Worker(account, 4, ordinary, slot -> true)) {
+						var complete = ordinary.characters(plane);
+						var partial = isolated.characters(plane);
+						var pages = keys.pageCursor();
+						int page = 0;
+						while (pages.advance()) {
+							reader.reset();
+							for (int i = 0; i < pages.roots(); i++) {
+								long id = pages.rootAt(i);
+								if ((id & tileMask) == (failed & tileMask)) {
+									expected++;
+								}
+								reader.collectCharacters(id == failed ? partial : complete);
+								if (id == failed) {
+									account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+								}
+								try {
+									assertThat(reader.accept(id, pages.rootQuadCount(i))).isTrue();
+								} finally {
+									account.clearRefusalForTest();
+								}
+							}
+							long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+							reader.write(words, 0);
+							assertThat(table.install(plane, keys.pageCount(), page++, words, 0)).isTrue();
+						}
+						var domain = table.plane(plane);
+						domain.characters = isolated.combineCharacters(plane, 2563);
+						assertThat(domain.characters).isNotNull();
+						domain.bytes += domain.characters.bytes();
+						table.bytes += domain.characters.bytes();
+						var layout = new LmdbLexicalAnchors.Layout();
+						domain.characters.recordAnchorLayout(layout);
+						assertThat(layout.refusedBuckets).isOne();
+						assertThat(domain.characters.profile("東京", false)).isNull();
+						assertThat(domain.characters.candidates("東京", false)).isNull();
+						assertThat(domain.characters.candidateBatches("東京", false, null)).isNull();
+					}
+					base.attachSummaries(table);
+					attached = true;
+				} finally {
+					if (!attached) {
+						table.close();
+					}
+				}
+			}
+			assertThat(expected).isBetween(3, 257);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?v WHERE { ?s <urn:p> ?v FILTER(CONTAINS(STR(?v), '東京')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			var plan = query.explain(Explanation.Level.Telemetry);
+			assertThat(plan.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			var metrics = plan.toGenericPlanNode();
+			assertThat(metrics.getLongMetricActual("lexicalRefusedWindowsActual")).isOne();
+			assertThat(metrics.getLongMetricActual("lexicalIncompleteWithStreamActual")).isOne();
+			assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo((long) expected);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> List.of(row.getValue("s"), row.getValue("v"))).toList())
+						.containsExactlyInAnyOrder(List.of(first, known), List.of(first, missed),
+								List.of(second, missed));
+			}
+		} finally {
+			repository.shutDown();
+			if (account != null) {
+				assertThat(account.totalChargedBytes()).isZero();
+			}
 		}
 	}
 

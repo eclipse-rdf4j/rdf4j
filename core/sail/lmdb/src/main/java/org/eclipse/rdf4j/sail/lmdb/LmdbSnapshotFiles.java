@@ -48,7 +48,7 @@ final class LmdbSnapshotFiles {
 	private static final int HASH = 32;
 	private static final int MAX_HASH_BYTES = 4 << 20;
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
-	private static final int FORMAT = 2;
+	private static final int FORMAT = 3;
 	private static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.

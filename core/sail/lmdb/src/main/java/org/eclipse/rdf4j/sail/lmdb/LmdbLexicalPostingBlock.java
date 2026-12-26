@@ -31,6 +31,8 @@ final class LmdbLexicalPostingBlock {
 	final LmdbLexicalPostingBlock previous;
 	final long bytes;
 	final int count;
+	private final long last;
+	final boolean ordered;
 
 	static LmdbLexicalPostingBlock seal(LmdbAdjacencyMemoryAccount account, long[] ids,
 			LmdbLexicalPostingBlock previous) {
@@ -71,6 +73,13 @@ final class LmdbLexicalPostingBlock {
 		bytes = reservation.bytes() + (previous == null ? 0 : previous.bytes);
 		count = 1 + (previous == null ? 0 : previous.count);
 		base = min;
+		last = ids[ids.length - 1];
+		boolean ascending = previous == null || previous.ordered
+				&& Long.compareUnsigned(previous.last, ids[0]) < 0;
+		for (int i = 1; ascending && i < ids.length; i++) {
+			ascending = Long.compareUnsigned(ids[i - 1], ids[i]) < 0;
+		}
+		ordered = ascending;
 		this.shift = shift;
 		narrow = width == 2 ? new char[ids.length] : null;
 		wide = width == 4 ? new int[ids.length] : null;
@@ -90,10 +99,31 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
-		// The chain has at most the fixed number of candidate batches. Oldest first for a single-pass reader.
-		if (previous != null) {
-			previous.writeSnapshot(out);
+		oldestFirst(count, block -> {
+			block.writeBatch(out);
+			return true;
+		});
+	}
+
+	@FunctionalInterface
+	interface Visitor<E extends Exception> {
+		boolean visit(LmdbLexicalPostingBlock block) throws E;
+	}
+
+	// Split the backward chain to keep the stack logarithmic without a posting-sized scratch array.
+	<E extends Exception> boolean oldestFirst(int length, Visitor<E> visitor) throws E {
+		if (length == 1) {
+			return visitor.visit(this);
 		}
+		int newer = length >>> 1;
+		var older = this;
+		for (int i = 0; i < newer; i++) {
+			older = older.previous;
+		}
+		return older.oldestFirst(length - newer, visitor) && oldestFirst(newer, visitor);
+	}
+
+	private void writeBatch(DataOutput out) throws IOException {
 		out.writeLong(base);
 		out.writeByte(shift);
 		out.writeByte(narrow != null ? 2 : wide != null ? 4 : 8);

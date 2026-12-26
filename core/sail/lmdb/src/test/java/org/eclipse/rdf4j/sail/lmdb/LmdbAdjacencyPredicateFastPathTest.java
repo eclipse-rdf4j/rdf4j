@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -26,10 +27,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
@@ -118,6 +121,245 @@ class LmdbAdjacencyPredicateFastPathTest {
 			assertThat(adjacency).isInstanceOf(LmdbDecodedNativeAdjacency.class);
 			assertCleanPartition(adjacency);
 		}
+	}
+
+	@Test
+	void soleRefusedPairRechecksReusedIdsAcrossOverlayAndFold() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		long funded = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		long outside = ValueIds.createId(ValueIds.T_LITERAL, 4);
+		long start = 2L << 15;
+		long inside = ValueIds.createId(ValueIds.T_LITERAL, start);
+		long added = ValueIds.createId(ValueIds.T_LITERAL, start + 2);
+		long first = ValueIds.createId(ValueIds.T_LITERAL, start + 510);
+		long clean = ValueIds.createId(ValueIds.T_LITERAL, start + 512);
+		long alias = ValueIds.createId(ValueIds.T_LITERAL, start + 32765);
+		long last = ValueIds.createId(ValueIds.T_LITERAL, start + 32766);
+		long[] oldKeys = { funded, outside, inside, first, clean, alias, last };
+		long[] newKeys = { funded, outside, inside, added, first, clean, alias, last };
+		try (var original = new Fixture();
+				var folded = new Fixture();
+				var pages = LmdbPageSummaries.create(2, account);
+				var before = incomingKeys(account, incoming, oldKeys);
+				var after = incomingKeys(account, incoming, newKeys)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(incoming, 1, 0, header, 0)).isTrue();
+			assertThat(pages.install(incoming + 4, 1, 0, header, 0)).isTrue();
+			var source = pages.plane(incoming);
+			var target = pages.plane(incoming + 4);
+			source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+			source.characters.enableTrigrams(account);
+			for (long key : oldKeys) {
+				char[] text = (key == first || key == last || key == funded ? "東京" : "x").toCharArray();
+				if (key == first) {
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try {
+					source.characters.add(key, text, text.length, text.length, 1);
+				} finally {
+					account.clearRefusalForTest();
+				}
+			}
+			source.characters.sealPostings();
+			source.characters.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			source.characters.recordAnchorLayout(layout);
+			assertThat(layout.refusedBuckets).isOne();
+			when(original.base.keyDomain(0L, incoming)).thenReturn(before.keyDomain(0, incoming));
+			when(original.base.characters(0L, incoming)).thenReturn(source.characters);
+			when(original.base.eager(0L, incoming)).thenReturn(source);
+			// Model two nonmatches removed then reused as matches, and one new ID absent from the old CSF.
+			var remove = incomingChange(incoming, 2L, true, outside, inside);
+			var replace = incomingChange(incoming, 3L, false, outside, inside, added);
+			try (var head = original.view(3L, remove, replace);
+					var old = LmdbAdjacencyReadView.exact(1L, head.state(), null);
+					var middle = LmdbAdjacencyReadView.exact(2L, head.state(), null);
+					var pinned = original.store.adjacency(old, P, false, true);
+					var historical = original.store.adjacency(middle, P, false, true);
+					var current = original.store.adjacency(head, P, false, true)) {
+				assertThat(pinned).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+				assertThat(current).isInstanceOf(LmdbDirectNativeAdjacency.class);
+				assertThat(historical.lexicalCandidateBatches("東京", false, null)).isNull();
+				var previous = pinned.lexicalCandidateBatches("東京", false, null);
+				assertThat(previous).isNotNull();
+				target.changes = LmdbLexicalChanges.fold(source, head.state().overlays(), P, account);
+				assertThat(target.changes).isNotNull();
+				when(folded.base.keyDomain(0L, incoming)).thenReturn(after.keyDomain(0, incoming));
+				when(folded.base.eager(0L, incoming)).thenReturn(target);
+				try (var state = folded.view(3L, folded.tombstone(3L, Q, incoming));
+						var promoted = folded.store.adjacency(state, P, false, true)) {
+					assertThat(promoted).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+					long[] ids = new long[4096];
+					for (NativeAdjacency view : List.of(current, promoted)) {
+						var stream = view.lexicalCandidateBatches("東京", false, null);
+						assertThat(stream).isNotNull();
+						// Both correction sets must include the old out-of-tile negative and the new ID.
+						assertThat(stream.applyAsInt(ids)).isEqualTo(3);
+						assertThat(Arrays.copyOf(ids, 3)).containsExactly(outside, inside, added);
+						assertThat(stream.applyAsInt(ids)).isEqualTo(3);
+						assertThat(Arrays.copyOf(ids, 3)).containsExactlyInAnyOrder(funded, first, last);
+						assertThat(stream.applyAsInt(ids)).isZero();
+					}
+					// The pinned reader still needs the old decoy inside the first tile, never the new ID.
+					assertThat(previous.applyAsInt(ids)).isEqualTo(4);
+					assertThat(Arrays.copyOf(ids, 4)).containsExactlyInAnyOrder(funded, inside, first, last);
+					assertThat(previous.applyAsInt(ids)).isZero();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static ImmutablePagedQuadCsfIndex incomingKeys(LmdbAdjacencyMemoryAccount account, int plane, long[] keys) {
+		return CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (long key : keys) {
+				builder.beginRow(0, plane, key);
+				builder.pair(ValueIds.createId(ValueIds.T_URI, 1), 0);
+				builder.endRow();
+			}
+		}), LmdbAdjacencyCsfMemoryBudget.incremental(account));
+	}
+
+	private static LmdbAdjacencyDeltaGeneration incomingChange(int plane, long revision, boolean deleted,
+			long... keys) {
+		var generation = mock(LmdbAdjacencyDeltaGeneration.class);
+		when(generation.revision()).thenReturn(revision);
+		when(generation.hasRows(plane, P)).thenReturn(true);
+		when(generation.rowCount()).thenReturn((long) keys.length);
+		when(generation.rowPlaneAt(anyInt())).thenReturn(plane);
+		when(generation.rowPredicateAt(anyInt())).thenReturn(P);
+		when(generation.tombstoneAt(anyInt())).thenReturn(deleted);
+		for (int i = 0; i < keys.length; i++) {
+			when(generation.rowKeyAt(i)).thenReturn(keys[i]);
+		}
+		return generation;
+	}
+
+	@Test
+	void soleRefusedHanPairVisitsOnlyRealIncomingKeysBeforeAndAfterPromotion() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		long funded = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		// Ordinary reference IDs retain bit 7 in the posting base. Consecutive ordinals interleave two bases.
+		long start = 2L << 15;
+		long low = ValueIds.createId(ValueIds.T_LITERAL, start);
+		long decoy = ValueIds.createId(ValueIds.T_LITERAL, start + 14);
+		long otherBase = ValueIds.createId(ValueIds.T_LITERAL, start + 15);
+		long refused = ValueIds.createId(ValueIds.T_LITERAL, start + 510);
+		long nextTile = ValueIds.createId(ValueIds.T_LITERAL, start + 512);
+		var visible = new ArrayList<Long>();
+		for (int ordinal = 2; ordinal <= 2048; ordinal += 2) {
+			visible.add(ValueIds.createId(ValueIds.T_LITERAL, ordinal));
+		}
+		visible.addAll(List.of(low, decoy, otherBase, refused, nextTile));
+		try (Fixture fixture = new Fixture();
+				var summary = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				var csf = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+					for (long key : visible) {
+						builder.beginRow(0, incoming, key);
+						builder.pair(ValueIds.createId(ValueIds.T_URI, 1), 0);
+						builder.endRow();
+					}
+				}), LmdbAdjacencyCsfMemoryBudget.incremental(account))) {
+			summary.enableTrigrams(account);
+			// Only one necessary window. No segment is ever allocated in the refused group.
+			for (long key : visible) {
+				char[] label = (key == funded || key == refused ? "東京" : "x").toCharArray();
+				if (key == refused) {
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try {
+					summary.add(key, label, label.length, label.length, 1);
+				} finally {
+					account.clearRefusalForTest();
+				}
+			}
+			summary.sealPostings();
+			summary.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			summary.recordAnchorLayout(layout);
+			assertThat(layout.refusedBuckets).isOne();
+			assertThat(summary.candidateBatches("東京", false, null)).isNull();
+			when(fixture.base.keyDomain(0L, incoming)).thenReturn(csf.keyDomain(0, incoming));
+			when(fixture.base.characters(0L, incoming)).thenReturn(summary);
+			try (var snapshot = fixture.view(2L, fixture.tombstone(1L, Q, incoming),
+					fixture.tombstone(3L, P, incoming));
+					var direct = fixture.store.bindRetainedAdjacency(snapshot, P, false, true);
+					var decoded = fixture.store.adjacency(snapshot, P, false, true)) {
+				assertThat(decoded).isInstanceOf(LmdbDecodedNativeAdjacency.class);
+				for (NativeAdjacency view : List.of(direct, decoded)) {
+					assertThat(view.lexicalCandidates("東京", false)).isNull();
+					var checked = new AtomicBoolean();
+					var stream = view.lexicalCandidateBatches("東京", false, () -> checked.set(true));
+					assertThat(stream).isNotNull();
+					long[] ids = new long[4096];
+					var seen = new HashSet<Long>();
+					for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+						assertThat(n).isBetween(1, ids.length);
+						for (int i = 0; i < n; i++) {
+							assertThat(seen.add(ids[i])).isTrue();
+						}
+					}
+					assertThat(seen).containsExactlyInAnyOrder(funded, low, decoy, refused);
+					assertThat(checked).isTrue();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void repairingOneCoreTileBoundsWorkAcrossInterleavedIds() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long low = ValueIds.createCoreLiteralReferenceId(32768, CoreDatatype.XSD.STRING);
+		long high = ValueIds.createCoreLiteralReferenceId(32768 + 255, CoreDatatype.XSD.STRING);
+		assertThat(low).isPositive();
+		var visible = new ArrayList<Long>();
+		visible.add(low);
+		// Unrelated IDs inside these raw bounds have a different ordinal stride.
+		for (int i = 1; i <= 1024; i++) {
+			visible.add(ValueIds.createId(ValueIds.T_LITERAL, (low >>> 7) + i));
+		}
+		visible.add(high);
+		try (Fixture fixture = new Fixture();
+				var summary = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				var csf = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+					for (long key : visible) {
+						builder.beginRow(0, incoming, key);
+						builder.pair(ValueIds.createId(ValueIds.T_URI, 1), 0);
+						builder.endRow();
+					}
+				}), LmdbAdjacencyCsfMemoryBudget.incremental(account))) {
+			summary.enableTrigrams(account);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				summary.add(low, "東京".toCharArray(), 2, 2, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			for (long id : visible.subList(1, visible.size())) {
+				summary.add(id, new char[] { 'x' }, 1, 1, 1);
+			}
+			summary.sealPostings();
+			summary.finishPublication();
+			var keys = spy(csf.keyDomain(0, incoming));
+			when(fixture.base.keyDomain(0L, incoming)).thenReturn(keys);
+			when(fixture.base.characters(0L, incoming)).thenReturn(summary);
+			try (var snapshot = fixture.view(1L, fixture.tombstone(1L, Q, incoming));
+					var view = fixture.store.bindRetainedAdjacency(snapshot, P, false, true)) {
+				var stream = view.lexicalCandidateBatches("東京", false, null);
+				assertThat(stream).isNotNull();
+				long[] result = new long[4096];
+				assertThat(stream.applyAsInt(result)).isEqualTo(2);
+				assertThat(result).startsWith(low, high);
+				assertThat(stream.applyAsInt(result)).isZero();
+				verify(keys, never()).cursor(anyLong(), anyLong());
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

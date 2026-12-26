@@ -75,6 +75,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
 	private int refusedBucket = -1;
 	private long[] refusals;
+	// Inline in the reserved directory. One bit covers 256 positions of a 16K group.
+	// A refusal records a conservative union across fingerprints, including every
+	// later skipped write. Sharing the mask may admit extra IDs, never exclude one.
+	private static final int TILE_SHIFT = SHIFT - 6;
+	private static final int WORDS_PER_TILE = (1 << TILE_SHIFT) / Long.SIZE;
+	private long firstUnknown = Long.MAX_VALUE;
+	private long lastUnknown = Long.MIN_VALUE;
+	private long unknownGroups;
+	private long unknownTiles;
+	// The directory reservation includes four exact tile starts. Keep group and
+	// tile paired across a boundary. On overflow the independent masks above are
+	// still conservative, including when no further allocations are possible.
+	private final long[] gaps = new long[4];
+	private int gapCount;
 
 	LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account) {
 		this(account, null);
@@ -374,10 +388,6 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	static boolean mixedLetter(int folded) {
-		return folded >= 128 && Character.isLetter(folded);
-	}
-
 	private static final class Windows {
 		private final boolean mixed;
 		private boolean sampled;
@@ -409,14 +419,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			extra = -1;
 			int c = Character.toLowerCase(cp);
 			if (mixed) {
-				if (!mixedLetter(c)) {
+				// Retain uncovered scalar triples, including supplementary symbols,
+				// combining marks and mixed scripts. ASCII separators delimit runs.
+				// Two ASCII letters already supply the ordinary pair or surround.
+				if (c < 128 && (c < 'a' || c > 'z') || c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) {
 					run = 0;
 					return -1;
 				}
-				// The low 63 bits hold exactly three folded scalars. Use the full
-				// 18-bit fingerprint rather than sharing the surround list's 14-bit slot.
+				// A three-bit history determines admission identically for writer and probe.
+				window = (window << 1 | (c < 128 ? 1 : 0)) & 7;
 				letters = (letters << 21 | (c == 0x3c2 ? 0x3c3 : c)) & Long.MAX_VALUE;
-				return ++run >= 3 ? feature(letters) : -1;
+				return ++run >= 3 && (window & (window - 1)) == 0 ? feature(letters) : -1;
 			}
 			if (c < 'a' || c > 'z') {
 				run = c == ' ' && run >= BEFORE_SPACE ? -AFTER_SPACE : 0;
@@ -448,12 +461,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Keep the low byte for ordinary and synthetic IDs. Core references also need all six datatype
 	// bits. Use the physical type because stripping the ordinal can leave a zero-ordinal base,
 	// which is no longer a valid dictionary reference. The low seven bits survive both layouts.
-	private static int offsetShift(long id) {
+	static int offsetShift(long id) {
 		return ValueIds.physicalType(id) == ValueIds.T_CORE_LITERAL ? ValueIds.CORE_LITERAL_ORDINAL_SHIFT : 8;
 	}
 
 	private static long restoreId(long base, int offset) {
 		return base | ((long) offset << offsetShift(base));
+	}
+
+	private static long groupBase(long id) {
+		return id & ~((long) MASK << offsetShift(id));
 	}
 
 	void add(long id, char[] text, int units) {
@@ -493,6 +510,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				if (frequencies == null ? refused(bucket)
 						: frequencies[bucket] >= SATURATED || !seen && ++frequencies[bucket] == SATURATED) {
+					if (frequencies == null || frequencies[bucket] == REFUSED) {
+						markUnknown(base, offset);
+					}
 					continue;
 				}
 				if (segment == null) {
@@ -512,6 +532,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						allocationRefused = true;
 						// A writer can record one missing fingerprint inline even before its first group.
 						if (refuse(bucket)) {
+							markUnknown(base, offset);
 							continue;
 						}
 						discard();
@@ -674,6 +695,51 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return bucket == refusedBucket || refusals != null && (refusals[bucket >>> 6] & (1L << bucket)) != 0;
 	}
 
+	// Groups 64 positions apart share a bit. The range fences exclude distant aliases.
+	private static long groupBit(long base) {
+		return 1L << (base >>> (offsetShift(base) + SHIFT));
+	}
+
+	private void markUnknown(long base, int offset) {
+		firstUnknown = Math.min(firstUnknown, base);
+		lastUnknown = Math.max(lastUnknown, base);
+		unknownGroups |= groupBit(base);
+		unknownTiles |= 1L << (offset >>> TILE_SHIFT);
+		if (gapCount >= 0) {
+			includeGap(restoreId(base, offset & -gapSize()));
+		}
+	}
+
+	// Mixed Unicode fingerprints can use a single candidate word per gap.
+	private int gapSize() {
+		return regionOwner == null ? 1 << TILE_SHIFT : Long.SIZE;
+	}
+
+	private void includeGap(long start) {
+		long base = groupBase(start);
+		int at = 0;
+		while (at < gapCount) {
+			long other = gaps[at];
+			if (start == other) {
+				return;
+			}
+			// Match the signed directory order, then the offset within each group.
+			// Interleaved physical types need not follow raw numeric ID order.
+			long group = groupBase(other);
+			if (base < group || base == group && start < other) {
+				break;
+			}
+			at++;
+		}
+		if (gapCount == gaps.length) {
+			gapCount = -1;
+			return;
+		}
+		System.arraycopy(gaps, at, gaps, at + 1, gapCount - at);
+		gaps[at] = start;
+		gapCount++;
+	}
+
 	private boolean refuse(int bucket) {
 		if (frequencies != null) {
 			frequencies[bucket] = (frequencies[bucket] & SATURATED) | REFUSED;
@@ -730,6 +796,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private boolean mergeCoverage(LmdbLexicalAnchors part, boolean consume) {
+		firstUnknown = Math.min(firstUnknown, part.firstUnknown);
+		lastUnknown = Math.max(lastUnknown, part.lastUnknown);
+		unknownGroups |= part.unknownGroups;
+		unknownTiles |= part.unknownTiles;
+		if (part.gapCount < 0 || part.gapCount > 0 && gapSize() != part.gapSize()) {
+			gapCount = -1;
+		} else {
+			for (int i = 0; gapCount >= 0 && i < part.gapCount; i++) {
+				includeGap(part.gaps[i]);
+			}
+		}
 		if (part.tracking == null) {
 			return part.refusedBucket < 0 || refuse(part.refusedBucket);
 		}
@@ -1176,13 +1253,142 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidates(String needle, Runnable checkpoint) {
-		int[] keys = selectKeys(needle, checkpoint);
-		if (keys == null) {
-			return null;
+		return candidates(needle, checkpoint, null);
+	}
+
+	@FunctionalInterface
+	interface VisibleRange {
+		boolean visit(long first, long last, LongConsumer accept);
+	}
+
+	ToIntFunction<long[]> candidates(String needle, Runnable checkpoint, VisibleRange visible) {
+		var selected = select(needle, checkpoint, visible);
+		return selected == null ? null : selected.open();
+	}
+
+	Selection select(String needle, Runnable checkpoint, VisibleRange visible) {
+		int[] keys = selectKeys(needle, checkpoint, visible != null && (gapCount > 0 || firstUnknown == lastUnknown));
+		return keys == null ? null : new Selection(keys, checkpoint, visible);
+	}
+
+	// Defer a visibility walk until the other directories have had a chance to
+	// offer a complete stream. Select and report each window exactly once.
+	final class Selection {
+		private final int[] keys;
+		private final Runnable checkpoint;
+		private final VisibleRange visible;
+
+		private Selection(int[] keys, Runnable checkpoint, VisibleRange visible) {
+			this.keys = keys;
+			this.checkpoint = checkpoint;
+			this.visible = visible;
 		}
-		var packed = packedChoice(keys, Long.MAX_VALUE);
-		return packed == null ? matches(keys, checkpoint)
-				: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
+
+		boolean needsRepair() {
+			return keys.length == 1 && partialLast(keys);
+		}
+
+		ToIntFunction<long[]> open() {
+			if (!needsRepair()) {
+				var packed = packedChoice(keys, Long.MAX_VALUE);
+				return packed == null ? matches(keys, checkpoint, null)
+						: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
+			}
+			// Finish before returning a cursor so a failed visit never restarts partial output.
+			var repair = new Repair();
+			return repair.collect(visible) ? matches(keys, checkpoint, repair) : null;
+		}
+	}
+
+	// Sparse gaps need at most sixteen words. If the exact starts overflowed,
+	// a single known group can still use its complete 2 KiB visibility bitmap.
+	private final class Repair implements LongConsumer {
+		private final int width = gapCount > 0 ? gapSize() : 1 << TILE_SHIFT;
+		private final int words = width / Long.SIZE;
+		private final long[] bits = new long[gapCount > 0 ? gapCount * words : (MASK + 1) / Long.SIZE];
+		private int next;
+		private long start;
+
+		boolean collect(VisibleRange visible) {
+			if (gapCount > 0) {
+				for (next = 0; next < gapCount; next++) {
+					if (!collect(visible, gaps[next])) {
+						return false;
+					}
+				}
+				next = 0;
+			} else {
+				for (long tiles = unknownTiles; tiles != 0; tiles &= tiles - 1) {
+					next = Long.numberOfTrailingZeros(tiles);
+					if (!collect(visible, restoreId(firstUnknown, next << TILE_SHIFT))) {
+						return false;
+					}
+				}
+				next = 0;
+			}
+			return true;
+		}
+
+		private boolean collect(VisibleRange visible, long first) {
+			start = first;
+			return visible.visit(first, restoreId(first, width - 1), this);
+		}
+
+		@Override
+		public void accept(long id) {
+			int shift = offsetShift(start);
+			// Other term types or ordinal families may interleave these bounds.
+			if ((id & ~((long) (width - 1) << shift)) == start) {
+				int offset = (int) (id >>> shift) & (width - 1);
+				bits[next * words + (offset >>> 6)] |= 1L << offset;
+			}
+		}
+
+		long base() {
+			return gapCount > 0 ? (next < gapCount ? groupBase(gaps[next]) : Long.MAX_VALUE)
+					: (next == 0 ? firstUnknown : Long.MAX_VALUE);
+		}
+
+		void apply(long group, long[] target) {
+			if (gapCount > 0) {
+				while (base() == group) {
+					System.arraycopy(bits, next * words, target, wordAt(gaps[next]), words);
+					next++;
+				}
+			} else {
+				for (long tiles = unknownTiles; tiles != 0; tiles &= tiles - 1) {
+					int offset = Long.numberOfTrailingZeros(tiles) * words;
+					System.arraycopy(bits, offset, target, offset, words);
+				}
+				next++;
+			}
+		}
+	}
+
+	private static int wordAt(long id) {
+		return ((int) (id >>> offsetShift(id)) & MASK) >>> 6;
+	}
+
+	private boolean includeUnknown(long base, long[] target) {
+		if (base < firstUnknown || base > lastUnknown || (unknownGroups & groupBit(base)) == 0) {
+			return false;
+		}
+		if (gapCount > 0) {
+			boolean included = false;
+			for (int i = 0; i < gapCount; i++) {
+				if (groupBase(gaps[i]) == base) {
+					int word = wordAt(gaps[i]);
+					Arrays.fill(target, word, word + gapSize() / Long.SIZE, -1L);
+					included = true;
+				}
+			}
+			return included;
+		}
+		for (long tiles = unknownTiles; tiles != 0; tiles &= tiles - 1) {
+			int start = Long.numberOfTrailingZeros(tiles) * WORDS_PER_TILE;
+			Arrays.fill(target, start, start + WORDS_PER_TILE, -1L);
+		}
+		return true;
 	}
 
 	// This is already the preferred stream when fewer than two sealed trigrams exist.
@@ -1206,12 +1412,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private int[] selectKeys(String needle, Runnable checkpoint) {
+		return selectKeys(needle, checkpoint, false);
+	}
+
+	private int[] selectKeys(String needle, Runnable checkpoint, boolean repairable) {
 		if (missing || coverage == 0) {
 			return null;
 		}
 		var reader = new Windows(regionOwner != null);
 		int[] keys = new int[4];
 		int count = 0;
+		int partial = -1;
 		int scanned = 0;
 		for (int i = 0; i < needle.length();) {
 			if ((++scanned & 1023) == 0 && checkpoint != null) {
@@ -1222,6 +1433,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			for (int key = reader.advance(cp, coverage); key != -1; key = reader.takeExtra()) {
 				int frequency = frequency(key);
 				if (frequency >= SATURATED) {
+					// Saturation has no local proof. A refusal can constrain a complete
+					// driver, or drive by itself if the pinned domain covers its holes.
+					if (frequency == REFUSED && unknownTiles != 0) {
+						partial = key;
+					}
 					if (checkpoint instanceof LexicalPostingProbe probe) {
 						probe.skippedWindow((frequency & SATURATED) != 0, (frequency & REFUSED) != 0);
 					}
@@ -1247,18 +1463,25 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 			}
 		}
+		if ((count > 0 || repairable) && count < keys.length && partial != -1) {
+			keys[count++] = partial;
+		}
 		return count == 0 ? null : Arrays.copyOf(keys, count);
 	}
 
-	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint) {
+	private boolean partialLast(int[] keys) {
+		return unknownTiles != 0 && frequency(keys[keys.length - 1]) == REFUSED;
+	}
+
+	private ToIntFunction<long[]> matches(int[] keys, Runnable checkpoint, Repair repair) {
 		// The ordinal in a packed position is local to its block. With several runs or
 		// residual groups we must union their witnesses for each key before intersecting.
-		if (runs != null && runs.next == null && groups.isEmpty()) {
+		if (runs != null && runs.next == null && groups.isEmpty() && !partialLast(keys)) {
 			return LmdbPostingTelemetry.observe("Feature", new PackedMatches(runs.first, keys, checkpoint));
 		}
 		var witnesses = runs == null ? null : LmdbPostingTelemetry.mixedWitnesses();
 		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
-				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses), witnesses);
+				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses, repair), witnesses);
 	}
 
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
@@ -1304,7 +1527,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private PackedChoice packedChoice(int[] keys, long driverEntries) {
-		if (!singleRunCandidate() || !groups.isEmpty() && !residualsDisjoint(keys)) {
+		if (!singleRunCandidate() || partialLast(keys) || !groups.isEmpty() && !residualsDisjoint(keys)) {
 			return null;
 		}
 		long candidates = 0;
@@ -1440,6 +1663,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			refusals = null;
 		}
 		refusedBucket = -1;
+		firstUnknown = Long.MAX_VALUE;
+		lastUnknown = Long.MIN_VALUE;
+		unknownGroups = 0;
+		unknownTiles = 0;
+		gapCount = 0;
 		bytes = 0;
 		packedSavings = 0;
 	}
@@ -1466,6 +1694,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		out.writeInt(successorBits);
 		out.writeLong(packedSavings);
 		out.writeInt(refusedBucket);
+		out.writeLong(unknownTiles);
+		if (unknownTiles != 0) {
+			out.writeLong(firstUnknown);
+			out.writeLong(lastUnknown);
+			out.writeLong(unknownGroups);
+			out.writeByte(gapCount);
+			for (int i = 0; i < gapCount; i++) {
+				out.writeLong(gaps[i]);
+			}
+		}
 		out.writeBoolean(frequencies != null);
 		if (frequencies != null) {
 			for (int frequency : frequencies) {
@@ -1590,6 +1828,36 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		packedSavings = in.readLong();
 		refusedBucket = in.readInt();
 		LmdbSnapshotCodec.check(refusedBucket >= -1 && refusedBucket < BUCKETS);
+		unknownTiles = in.readLong();
+		if (unknownTiles != 0) {
+			firstUnknown = in.readLong();
+			lastUnknown = in.readLong();
+			unknownGroups = in.readLong();
+			LmdbSnapshotCodec.check(!missing && firstUnknown <= lastUnknown
+					&& (unknownGroups & groupBit(firstUnknown)) != 0
+					&& (unknownGroups & groupBit(lastUnknown)) != 0
+					&& (firstUnknown >>> offsetShift(firstUnknown) & MASK) == 0
+					&& (lastUnknown >>> offsetShift(lastUnknown) & MASK) == 0);
+			int count = in.readByte();
+			LmdbSnapshotCodec.check(count == -1 || count > 0 && count <= gaps.length);
+			if (count == -1) {
+				gapCount = -1;
+			} else {
+				long groups = 0;
+				long tiles = 0;
+				for (int i = 0; i < count; i++) {
+					long start = in.readLong();
+					long base = groupBase(start);
+					int offset = (int) (start >>> offsetShift(start)) & MASK;
+					includeGap(start);
+					LmdbSnapshotCodec.check(gapCount == i + 1 && gaps[i] == start && offset % gapSize() == 0);
+					groups |= groupBit(base);
+					tiles |= 1L << (offset >>> TILE_SHIFT);
+				}
+				LmdbSnapshotCodec.check(groupBase(gaps[0]) == firstUnknown && groupBase(gaps[count - 1]) == lastUnknown
+						&& groups == unknownGroups && tiles == unknownTiles);
+			}
+		}
 		if (in.readBoolean()) {
 			LmdbSnapshotCodec.check(refusedBucket < 0 && track());
 			for (int i = 0; i < BUCKETS; i++) {
@@ -2280,13 +2548,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final Probe[] probes;
 		private Map.Entry<Long, Segment> pending;
 		private final int[] keys;
+		private final int partialIndex;
+		private final Repair repair;
 		private final long[] other;
 		private final Runnable checkpoint;
 		private final long[] bits = new long[(MASK + 1) / Long.SIZE];
 		private int word = bits.length;
 		private long base;
 
-		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses) {
+		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses,
+				Repair repair) {
+			this.repair = repair;
 			this.witnesses = witnesses;
 			this.groups = groups;
 			probes = runs == null ? null : new Probe[keys.length];
@@ -2296,6 +2568,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 			}
 			this.keys = keys;
+			partialIndex = partialLast(keys) ? keys.length - 1 : -1;
 			other = keys.length > 1 ? new long[bits.length] : null;
 			this.checkpoint = checkpoint;
 		}
@@ -2310,6 +2583,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					}
 					// Offset bits are always clear, so Long.MAX_VALUE cannot be a group.
 					base = pending == null ? Long.MAX_VALUE : pending.getKey();
+					if (repair != null) {
+						base = Math.min(base, repair.base());
+					}
 					for (var probe = probes == null ? null : probes[0]; probe != null; probe = probe.next) {
 						if (!probe.seek(Long.MIN_VALUE, checkpoint)) {
 							return -1;
@@ -2329,6 +2605,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					word = 0;
 					for (int i = 0; i < keys.length; i++) {
 						long[] target = i == 0 ? bits : other;
+						// Intersect only after unioning every known witness and every
+						// uncertain tile. Only real IDs from the driver can survive.
 						// A transposed run can supply IDs even if every residual segment is empty.
 						boolean possible = probes != null;
 						// Union worker and delta witnesses before intersecting features.
@@ -2344,6 +2622,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 								return -1;
 							}
 							possible |= part.collect(keys[i], target, witnesses);
+						}
+						if (i == partialIndex) {
+							if (i != 0) {
+								possible |= includeUnknown(base, target);
+							} else if (base == repair.base()) {
+								repair.apply(base, target);
+								possible = true;
+							}
 						}
 						if (i == 0 && !possible) {
 							word = bits.length;

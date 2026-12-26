@@ -23,7 +23,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -65,6 +67,132 @@ class LmdbSnapshotPostingTest {
 			assertThat(payload.position()).isEqualTo(payload.size());
 			return result;
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void disjointWorkersStreamAcrossSignedBoundaryAndSnapshot() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var expected = new HashSet<Long>();
+		char[] label = "lme".toCharArray();
+		byte[] descriptor;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, 1, null);
+				var first = LmdbTrigramIndex.create(account);
+				var last = LmdbTrigramIndex.create(account)) {
+			assertThat(shared).isNotNull();
+			first.shareSaturation(shared);
+			last.shareSaturation(shared);
+			for (int i = 0; i < 66_048; i++) {
+				long id = Long.MAX_VALUE - 32_767 + i;
+				expected.add(id);
+				var writer = i < 32_768 ? first : last;
+				writer.adjust(id, label, label.length, 1, true, true);
+			}
+			first.sealWorker();
+			last.sealWorker();
+			first.merge(last);
+			first.finishPublication();
+			var profile = first.profile("lme", false);
+			assertThat(profile).isNotNull();
+			assertThat(profile.maximumIds()).isEqualTo(expected.size());
+			assertThat(profile.minimumReads()).isEqualTo(expected.size());
+			assertThat(profile.searchSteps()).isZero();
+			assertThat(drain(first.candidateBatches("lme", false, null))).isEqualTo(expected);
+			descriptor = write(first::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var pinned = read(descriptor, in -> LmdbTrigramIndex.readSnapshot(in, account));
+				var changed = LmdbTrigramIndex.create(account)) {
+			var cursor = pinned.candidateBatches("lme", false, null);
+			changed.merge(pinned);
+			long repeated = Long.MIN_VALUE + 128;
+			changed.add(repeated, label, label.length, -1);
+			changed.add(repeated, label, label.length, 2);
+			assertThat(changed.count(0x5000_0000_006c_6d65L)).isEqualTo(expected.size() + 1L);
+			assertThat(changed.candidateBatches("lme", false, null)).isNull();
+			assertThat(drain(cursor)).isEqualTo(expected);
+			assertThat(pinned.count(0x5000_0000_006c_6d65L)).isEqualTo(expected.size());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void restoredSingletonTailNeedsRoomForTheNextId() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		byte[] descriptor;
+		try (var source = LmdbTrigramIndex.create(account)) {
+			for (int id = 1; id <= 65_537; id++) {
+				source.add(id, label, label.length, 1);
+			}
+			source.sealWorker();
+			source.finishPublication();
+			descriptor = write(source::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+
+		// Restoration keeps just the live ID after sixteen sealed batches. The old tail
+		// remains charged until the replacement can hold both its ID and the new one.
+		for (int slots : new int[] { 2, 1 }) {
+			try (var restored = read(descriptor, in -> LmdbTrigramIndex.readSnapshot(in, account))) {
+				assertThat(restored.profile("lme", false).maximumIds()).isEqualTo(65_537);
+				long room = 256L + slots * Long.BYTES;
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
+					assertThat(hold).isNotNull();
+					assertThat(account.fitsSearchGrowth(room)).isTrue();
+					assertThat(account.fitsSearchGrowth(room + Long.BYTES)).isFalse();
+					restored.add(65_538, label, label.length, 3);
+				}
+				assertThat(restored.count(0x5000_0000_006c_6d65L)).isEqualTo(65_540);
+				var stream = restored.candidateBatches("lme", false, null);
+				if (slots == 2) {
+					assertThat(drain(stream)).hasSize(65_538).contains(65_537L, 65_538L);
+				} else {
+					assertThat(stream).isNull();
+					assertThat(restored.profile("lme", false)).isNull();
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void foldedExtensionDeclinesUnderPressureWithoutDroppingCounts() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		try (var source = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 65_536; i++) {
+				source.add(i, label, label.length, 1);
+			}
+			assertThat(source.candidateBatches("lme", false, null)).isNotNull();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				source.add(65_537, label, label.length, 1);
+			}
+			assertThat(source.count(0x5000_0000_006c_6d65L)).isEqualTo(65_537);
+			assertThat(source.candidateBatches("lme", false, null)).isNull();
+			assertThat(source.profile("lme", false)).isNull();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void longWindowKeepsPriorityOverHotFoldedRuns() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] common = "hel elm lme met".toCharArray();
+			for (long i = 1; i <= 65_537; i++) {
+				index.add((i << 8) | 9, common, common.length, 1);
+			}
+			long hit = (65_538L << 8) | 9;
+			index.add(hit, "helmet".toCharArray(), 6, 1);
+			index.sealWorker();
+			index.finishPublication();
+			assertThat(index.profile("lme", true).maximumIds()).isEqualTo(65_538);
+			assertThat(drain(index.candidateBatches("helmet", true, null))).containsExactly(hit);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static Set<Long> drain(ToIntFunction<long[]> cursor) {
@@ -135,6 +263,365 @@ class LmdbSnapshotPostingTest {
 			assertThat(restored.candidates("æøå", false)).containsExactly(9999L);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void refusedPairOnlyWidensItsOwnGroup() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var labels = new TreeMap<Long, String>();
+		String needle = "東京!嘑俄";
+		Set<Long> candidates;
+		try (var pinned = new LmdbLexicalAnchors(account)) {
+			// Clean groups on both sides have 64 false positives for the complete driver.
+			for (int i = 1; i <= 32; i++) {
+				insert(pinned, labels, i, "東京");
+				insert(pinned, labels, 32768 + i, "東京");
+			}
+			insert(pinned, labels, 33, needle);
+			insert(pinned, labels, 34, "東京!hello"); // hello shares bucket 184869 with 嘑俄
+			pinned.sealWorker();
+			try (var late = new LmdbLexicalAnchors(account)) {
+				for (int i = 0; i < 15; i++) {
+					insert(late, labels, 16384 + i, "大阪");
+				}
+				assertThat(account.searchBudgetRefusals()).isZero();
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					// 東京 fills slot 16. Only 嘑俄 needs the refused growth.
+					insert(late, labels, 16399, needle);
+					assertThat(account.searchBudgetRefusals()).isOne();
+				}
+				late.sealWorker();
+				pinned.absorbWorker(late);
+			}
+			pinned.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			pinned.recordLayout(layout);
+			assertThat(layout.groups).isEqualTo(3);
+			assertThat(layout.events).isEqualTo(84);
+			assertThat(layout.refusedBuckets).isOne();
+			assertThat(layout.discardedBuckets).isZero();
+			assertThat(pinned.candidates("嘑俄", null)).isNull();
+			var driver = drain(pinned.candidates("東京", null));
+			assertThat(driver).hasSize(67);
+			assertThat(drain(pinned.candidates("東京!北京", null))).isEmpty();
+			var stream = pinned.candidates(needle, null);
+			byte[] descriptor = write(pinned::writeSnapshot);
+			try (var restored = new LmdbLexicalAnchors(account)) {
+				read(descriptor, in -> {
+					restored.readSnapshot(in);
+					return restored;
+				});
+				assertThat(restored.candidates("嘑俄", null)).isNull();
+				var restoredIds = drain(restored.candidates(needle, null));
+				verifyResidual(labels, needle, restoredIds, 2);
+				assertThat(restoredIds).hasSize(3);
+			}
+			try (var fold = new LmdbLexicalAnchors(account)) {
+				fold.merge(pinned);
+				var current = new TreeMap<>(labels);
+				// A later skipped insertion outside the first hole must never become a negative.
+				insert(fold, current, 49152, needle);
+				fold.sealWorker();
+				fold.finishPublication();
+				var foldedIds = drain(fold.candidates(needle, null));
+				verifyResidual(current, needle, foldedIds, 3);
+				assertThat(foldedIds).hasSize(4);
+			}
+			candidates = drain(stream);
+			verifyResidual(labels, needle, candidates, 2);
+			assertThat(driver).containsAll(candidates);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(candidates).containsExactlyInAnyOrder(anchorId(33), anchorId(34), anchorId(16399));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void soleRefusedPairCrossesAdjacentGroupsAndMappedBatchBoundary() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		int split = 4096 << 14; // Adjacent group bits 63 and 0.
+		var visible = new TreeMap<Long, String>();
+		byte[] descriptor;
+		try (var source = new LmdbLexicalAnchors(account)) {
+			// Reach the native packing threshold with sparse heads. Only the requested pair rolls over.
+			for (int group = 1; group <= 3584; group++) {
+				insert(source, visible, group << 14, "東京");
+			}
+			for (int i = 0; i < 3584; i++) {
+				insert(source, visible, split - 16384 + 768 + i, "嘑俄");
+			}
+			for (int i = 0; i < 512; i++) {
+				insert(source, visible, split + 768 + i, "嘑俄");
+			}
+			// The Cartesian product of group and tile masks would admit both opposite ends.
+			for (int i : new int[] { 0, 255, 256, 511 }) {
+				insert(source, visible, split - 16384 + i, "x");
+				insert(source, visible, split + 16384 - 512 + i, "x");
+			}
+			insert(source, visible, split - 513, "x");
+			insert(source, visible, split + 512, "x");
+			source.sealWorker();
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				long before = account.searchBudgetRefusals();
+				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					insert(worker, visible, split - 512, "嘑俄");
+				}
+				assertThat(account.searchBudgetRefusals()).isEqualTo(before + 1);
+				// The remaining seven boundary hits see the same sticky refusal after the hold is gone.
+				for (int i = 1; i < 1024; i++) {
+					int offset = i & 255;
+					insert(worker, visible, split - 512 + i, offset == 0 || offset == 255 ? "嘑俄" : "x");
+				}
+				worker.sealWorker();
+				source.absorbWorker(worker);
+			}
+			source.finishPublication();
+			verifyAdjacentRepair(source, visible, split);
+			descriptor = write(source::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(Files.size(root.resolve("payload"))).isPositive();
+		try (var restored = new LmdbLexicalAnchors(account)) {
+			read(descriptor, in -> {
+				restored.readSnapshot(in);
+				return restored;
+			});
+			verifyAdjacentRepair(restored, visible, split);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void verifyAdjacentRepair(LmdbLexicalAnchors index, TreeMap<Long, String> visible, int split) {
+		var layout = new LmdbLexicalAnchors.Layout();
+		index.recordLayout(layout);
+		assertThat(layout.nativeBytes).isPositive();
+		assertThat(layout.refusedBuckets).isOne();
+		assertThat(index.candidates("嘑俄", null)).isNull();
+		long low = anchorId(split - 512);
+		long high = anchorId(split + 511);
+		var visited = new HashSet<Long>();
+		var cursor = index.candidates("嘑俄", null, (first, last, accept) -> {
+			assertThat(first).isBetween(low, high);
+			assertThat(last).isBetween(first, high);
+			for (long id : visible.subMap(first, true, last, true).keySet()) {
+				assertThat(visited.add(id)).isTrue();
+				accept.accept(id);
+			}
+			return true;
+		});
+		assertThat(cursor).isNotNull();
+		long[] expected = visible.entrySet()
+				.stream()
+				.filter(e -> e.getValue().equals("嘑俄") || e.getKey() >= low && e.getKey() <= high)
+				.mapToLong(Map.Entry::getKey)
+				.toArray();
+		assertThat(expected).hasSize(5120);
+		assertThat(expected[4095]).isEqualTo(anchorId(split - 1));
+		assertThat(expected[4096]).isEqualTo(anchorId(split));
+		long[] batch = new long[4096];
+		var seen = new HashSet<Long>();
+		int at = 0;
+		for (int count; (count = cursor.applyAsInt(batch)) != 0;) {
+			assertThat(count).isBetween(1, Math.min(batch.length, expected.length - at));
+			for (int i = 0; i < count; i++) {
+				assertThat(batch[i]).isEqualTo(expected[at++]);
+				assertThat(seen.add(batch[i])).isTrue();
+			}
+		}
+		assertThat(at).isEqualTo(expected.length);
+		assertThat(visited).hasSize(1024);
+		verifyResidual(visible, "嘑俄", seen, 4104);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void soleRefusedPairRepairsOnlyVisibleIdsEvenWithoutAStoredGroup() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		int tile = 32_768 + 2_048;
+		for (boolean emptyGroup : new boolean[] { true, false }) {
+			var visible = new TreeMap<Long, String>();
+			byte[] descriptor;
+			try (var source = new LmdbLexicalAnchors(account)) {
+				// These decoys have no anchor. In the empty case even the hole's group is absent.
+				insert(source, visible, tile - 1, "x");
+				insert(source, visible, tile + 256, "x");
+				insert(source, visible, tile + 64, "x");
+				if (!emptyGroup) {
+					// A disjoint worker supplies a known witness in the uncertain tile and one beyond.
+					insert(source, visible, tile + 63, "嘑俄");
+					insert(source, visible, tile + 257, "嘑俄");
+				}
+				source.sealWorker();
+				try (var worker = new LmdbLexicalAnchors(account)) {
+					if (!emptyGroup) {
+						for (int i = 0; i < 16; i++) {
+							insert(worker, visible, 32_768 + i, "東京");
+						}
+					}
+					long before = account.searchBudgetRefusals();
+					try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+						assertThat(hold).isNotNull();
+						insert(worker, visible, tile, "嘑俄");
+						assertThat(account.searchBudgetRefusals()).isEqualTo(before + 1);
+					}
+					// The refusal sticks even with headroom available.
+					insert(worker, visible, tile + 255, "嘑俄");
+					worker.sealWorker();
+					source.absorbWorker(worker);
+				}
+				source.finishPublication();
+				verifySolePair(source, visible, tile, emptyGroup ? 2 : 4, false);
+				descriptor = write(source::writeSnapshot);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			try (var restored = new LmdbLexicalAnchors(account)) {
+				read(descriptor, in -> {
+					restored.readSnapshot(in);
+					return restored;
+				});
+				verifySolePair(restored, visible, tile, emptyGroup ? 2 : 4, false);
+				// Admit known postings before merging the sticky refusal. The large case
+				// crosses both the batch size and the former sixteen-batch boundary.
+				try (var fresh = new LmdbLexicalAnchors(account)) {
+					var current = new TreeMap<>(visible);
+					int known = emptyGroup ? 65_535 : 4_093;
+					char[] pair = "嘑俄".toCharArray();
+					for (int i = 1; i <= known; i++) {
+						int ordinal = i < 32_768 ? i : i + 16_384;
+						long id = anchorId(ordinal);
+						current.put(id, "嘑俄");
+						fresh.add(id, pair, pair.length);
+					}
+					insert(fresh, current, 90_000, "hello"); // Bucket 184869 also holds 嘑俄.
+					fresh.sealWorker();
+					fresh.merge(restored);
+					fresh.finishPublication();
+					verifySolePair(fresh, current, tile, emptyGroup ? 65_537 : 4_097, true);
+				}
+				verifySolePair(restored, visible, tile, emptyGroup ? 2 : 4, false);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static void verifySolePair(LmdbLexicalAnchors index, TreeMap<Long, String> visible, int tile,
+			int hits, boolean collision) {
+		assertThat(index.candidates("嘑俄", null)).isNull();
+		int[] work = new int[2];
+		var cursor = index.candidates("嘑俄", null, (first, last, accept) -> {
+			assertThat(++work[0]).isOne();
+			assertThat(first).isEqualTo(anchorId(tile));
+			assertThat(last).isEqualTo(anchorId(tile + 255));
+			for (long id : visible.subMap(first, true, last, true).keySet()) {
+				work[1]++;
+				accept.accept(id);
+			}
+			return true;
+		});
+		var supplied = drain(cursor);
+		assertThat(work[0]).isOne();
+		assertThat(work[1]).isEqualTo(visible.containsKey(anchorId(tile + 63)) ? 4 : 3);
+		assertThat(supplied.remove(anchorId(tile + 64))).isTrue();
+		assertThat(supplied.remove(anchorId(90_000))).isEqualTo(collision);
+		var expected = new HashSet<Long>();
+		visible.forEach((id, label) -> {
+			if (label.contains("嘑俄")) {
+				expected.add(id);
+			}
+		});
+		assertThat(expected).hasSize(hits);
+		assertThat(supplied).isEqualTo(expected);
+	}
+
+	private static long anchorId(int ordinal) {
+		return ValueIds.createCoreLiteralReferenceId(ordinal, CoreDatatype.XSD.STRING);
+	}
+
+	private static void insert(LmdbLexicalAnchors index, Map<Long, String> labels, int ordinal, String text) {
+		long id = anchorId(ordinal);
+		assertThat(labels.put(id, text)).isNull();
+		index.add(id, text.toCharArray(), text.length());
+	}
+
+	private static void verifyResidual(Map<Long, String> labels, String needle, Set<Long> ids, int hits) {
+		var expected = labels.keySet().stream().filter(id -> labels.get(id).contains(needle)).toList();
+		assertThat(expected).hasSize(hits);
+		assertThat(ids.stream().filter(id -> labels.get(id).contains(needle)).toList())
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void refusedTileBoundariesPreserveInterveningGroupInBothMergeOrders() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		String needle = "東京!嘑俄";
+		for (boolean reverse : new boolean[] { false, true }) {
+			var labels = new TreeMap<Long, String>();
+			int middle = 64 << 14;
+			try (var left = new LmdbLexicalAnchors(account);
+					var right = new LmdbLexicalAnchors(account)) {
+				// The complete group is bracketed by refusals across the group-bit wrap.
+				for (int offset : new int[] { 255, 256, 16383 }) {
+					insert(left, labels, middle + offset, "東京");
+				}
+				insert(left, labels, middle + 512, needle);
+				for (int group : new int[] { 63, 65 }) {
+					var worker = group == 63 ? left : right;
+					int base = group << 14;
+					int offset = group == 63 ? 255 : 256;
+					for (int i = 0; i < 15; i++) {
+						insert(worker, labels, base + i, "大阪");
+					}
+					long before = account.searchBudgetRefusals();
+					try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+						assertThat(hold).isNotNull();
+						insert(worker, labels, base + offset, needle);
+						assertThat(account.searchBudgetRefusals()).isEqualTo(before + 1);
+					}
+					// The sibling grows after release. The refused feature is still skipped.
+					insert(worker, labels, base + (511 - offset), "東京");
+					insert(worker, labels, base + 512, "東京");
+					if (group == 65) {
+						insert(worker, labels, base + 16383, needle);
+					}
+					worker.sealWorker();
+					var local = drain(worker.candidates(needle, null));
+					assertThat(local).contains(anchorId(base + offset))
+							.doesNotContain(anchorId(base + (511 - offset)), anchorId(base + 512));
+				}
+				var merged = reverse ? right : left;
+				merged.absorbWorker(reverse ? left : right);
+				merged.finishPublication();
+				assertThat(merged.candidates("嘑俄", null)).isNull();
+				var candidates = drain(merged.candidates(needle, null));
+				verifyResidual(labels, needle, candidates, 4);
+				assertThat(candidates).doesNotContain(anchorId((63 << 14) + 512), anchorId((65 << 14) + 512));
+				byte[] descriptor = write(merged::writeSnapshot);
+				try (var restored = new LmdbLexicalAnchors(account)) {
+					read(descriptor, in -> {
+						restored.readSnapshot(in);
+						return restored;
+					});
+					assertThat(drain(restored.candidates(needle, null))).isEqualTo(candidates);
+				}
+				// An OR of independent group and tile masks can admit cross-products within
+				// groups 63 and 65, but no unknown ID belongs to group 64.
+				assertThat(candidates).doesNotContain(anchorId(middle + 255), anchorId(middle + 256),
+						anchorId(middle + 16383));
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	@Test

@@ -1338,6 +1338,48 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void fundedFoldedPostingStreamsBeyondSixteenBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long foldedLme = 0x5000_0000_006c_6d65L;
+		for (int roots : new int[] { 65_536, 65_537 }) {
+			try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, roots,
+					LmdbTrigramIndex.Alphabet.of(""), false)) {
+				assertNotNull(index);
+				for (int id = 1; id <= roots; id++) {
+					char[] label = ("lme-" + id).toCharArray();
+					index.add(id, label, label.length, id == 1 ? 3 : 1);
+				}
+				index.sealWorker();
+				index.finishPublication();
+				assertEquals(0, account.refusedCount());
+				assertEquals(roots + 2L, index.count(foldedLme));
+				assertNull(index.candidates("lme", false));
+				var stream = index.candidateBatches("lme", false, null);
+				assertNotNull(stream, "complete folded posting at " + roots + " roots");
+				var profile = index.profile("lme", false);
+				assertNotNull(profile);
+				assertEquals(roots, profile.maximumIds());
+				long[] batch = new long[4096];
+				boolean[] seen = new boolean[roots + 1];
+				int delivered = 0;
+				int size;
+				while ((size = stream.applyAsInt(batch)) != 0) {
+					assertTrue(size > 0 && size <= batch.length);
+					for (int i = 0; i < size; i++) {
+						int id = Math.toIntExact(batch[i]);
+						assertTrue(id > 0 && id <= roots);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						delivered++;
+					}
+				}
+				assertEquals(roots, delivered);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void foldedCountsSurviveSaturationAndSignedEdits() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long com = 0x5000_0000_0063_6f6dL;
@@ -1358,6 +1400,97 @@ class LmdbLexicalAccumulatorTest {
 			merged.add(1, label, label.length, -1);
 			assertEquals(131073, merged.count(com));
 			assertEquals(131074, original.count(com));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedFoldedPostingRetainsMatchingNewestBlock() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		for (int batches : new int[] { 8, 16 }) {
+			int coverage = batches * LmdbLexicalAnchors.ALL / 16;
+			int end = (batches - 1) * 4096;
+			try (var dest = LmdbTrigramIndex.create(account, coverage);
+					var part = LmdbTrigramIndex.create(account, coverage)) {
+				// The newest sealed block is exactly the destination's full tail. A replay
+				// skips four inline IDs but still exceeds the cap on the fifth fresh ID.
+				for (int id = 1; id <= end + 5; id++) {
+					part.add(id, label, label.length, 1);
+					if (id > end - 4096 && id <= end) {
+						dest.add(id, label, label.length, 2);
+					}
+				}
+				dest.merge(part);
+				assertEquals(end + 5L + 8192, dest.count(0x5000_0000_006c_6d65L));
+				var stream = dest.candidateBatches("lme", false, null);
+				assertNotNull(stream, "batches = " + batches);
+				long[] ids = new long[4096];
+				boolean[] seen = new boolean[end + 6];
+				int total = 0;
+				int size;
+				while ((size = stream.applyAsInt(ids)) != 0) {
+					assertTrue(size > 0 && size <= ids.length);
+					for (int i = 0; i < size; i++) {
+						int id = Math.toIntExact(ids[i]);
+						assertTrue(id >= 1 && id <= end + 5);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						total++;
+					}
+				}
+				assertEquals(end + 5, total);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void interruptedWorkerAbsorptionStopsExtendedFoldedReplayAndRefunds() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		try (var dest = LmdbTrigramIndex.create(account);
+				var source = LmdbTrigramIndex.create(account)) {
+			// Share a folded slot so the destination must replay instead of borrowing the source block.
+			dest.add(1, label, label.length, 1);
+			for (int id = 2; id <= 65_538; id++) {
+				source.add(id, label, label.length, 1);
+			}
+			dest.sealWorker();
+			source.sealWorker();
+			assertEquals(65_537L, source.profile("lme", false).maximumIds());
+			try {
+				Thread.currentThread().interrupt();
+				assertThrows(CancellationException.class, () -> dest.absorbWorker(source));
+				assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void extendedFoldedDriverPollsBetweenBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] label = "lme".toCharArray();
+			for (int id = 1; id <= 65_537; id++) {
+				index.add(id, label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			boolean[] stopped = { false };
+			var stream = index.candidateBatches("lme", false, () -> {
+				if (stopped[0]) {
+					throw new CancellationException();
+				}
+			});
+			assertNotNull(stream);
+			long[] ids = new long[4096];
+			assertTrue(stream.applyAsInt(ids) > 0);
+			stopped[0] = true;
+			assertThrows(CancellationException.class, () -> stream.applyAsInt(ids));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
@@ -1438,8 +1571,11 @@ class LmdbLexicalAccumulatorTest {
 			assertEquals(1, account.searchHeapRefusals());
 			assertEquals(1, account.searchBudgetRefusals());
 			long[] ids = new long[3];
-			assertEquals(2, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
+			// The saturated bucket cannot narrow "quiet". Both candidates are in a
+			// complete region for "snowy", whose sole known witness there is 265.
+			assertEquals(2, fold.candidates("abcde quiet", null).applyAsInt(ids));
 			assertArrayEquals(new long[] { 9, 521, 0 }, ids);
+			assertEquals(0, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
 			assertEquals(1, account.refusedCount());
 		}
 		assertEquals(0, account.totalChargedBytes());
@@ -1487,7 +1623,7 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	void collidingScriptAnchorsCannotProveAbsenceAfterRefusal() {
 		// An ASCII window and a Han pair share one 18-bit fingerprint. A complete
-		// list is a superset for both. Losing either input invalidates both negatives.
+		// list is a superset for both. Losing either input invalidates both negatives in its tile.
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
 		try (var first = new LmdbLexicalAnchors(account);
 				var second = new LmdbLexicalAnchors(account);
@@ -1527,8 +1663,14 @@ class LmdbLexicalAccumulatorTest {
 			}
 			for (var view : List.of(first, folded)) {
 				long[] ids = new long[4];
-				assertEquals(2, view.candidates("hello quiet", null).applyAsInt(ids));
+				assertEquals(2, view.candidates("quiet", null).applyAsInt(ids));
 				assertArrayEquals(new long[] { 521, 777, 0, 0 }, ids);
+				// The refusal is in a distant group. Of the two quiet witnesses only
+				// 777 contains hello, and every posting for this group was retained.
+				var both = view.candidates("hello quiet", null);
+				assertEquals(1, both.applyAsInt(ids));
+				assertEquals(777, ids[0]);
+				assertEquals(0, both.applyAsInt(ids));
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());

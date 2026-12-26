@@ -183,6 +183,93 @@ class LmdbMixedLexicalRegionsTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@Test
+	@SetSystemProperty(key = OPTION, value = "true")
+	void mixedScalarWindowUsesTheSamePhysicalIdsAcrossRegions() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = index(account, GATE + 1)) {
+			String needle = "東🚲a";
+			long direct = id(1);
+			long folded = id(1 << 14);
+			var labels = Map.of(direct, needle, folded, "東🚲A!東🚲A", id(2), "東🚲!a", id(3), "東🚗a");
+			labels.forEach((key, text) -> add(index, key, text));
+			publish(index);
+			long[] batch = new long[4096];
+			for (boolean lower : new boolean[] { false, true }) {
+				assertNull(index.candidates(needle, lower));
+				var stream = index.candidateBatches(needle, lower, null);
+				assertNotNull(stream, "one complete Han, supplementary symbol and ASCII window");
+				var seen = new HashSet<Long>();
+				var matches = new HashSet<Long>();
+				int n;
+				while ((n = stream.applyAsInt(batch)) > 0) {
+					for (int i = 0; i < n; i++) {
+						assertTrue(seen.add(batch[i]), "repeated window must not repeat an ID");
+						String text = labels.get(batch[i]);
+						assertNotNull(text);
+						if ((lower ? text.toLowerCase(Locale.ROOT) : text).contains(needle)) {
+							matches.add(batch[i]);
+						}
+					}
+				}
+				assertEquals(0, n);
+				assertEquals(Set.of(direct, folded), seen, "both modes share a folded candidate posting");
+				assertEquals(lower ? Set.of(direct, folded) : Set.of(direct), matches);
+			}
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			assertEquals(0, account.searchBudgetRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = OPTION, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void soleRefusedPairCannotDisplacePricedMixedRegionAtOpen() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = index(account, GATE + 1)) {
+			String needle = "東京!" + NEEDLE;
+			add(index, id(1), needle);
+			add(index, id(2), "東京");
+			// Refuse the first ordinary pair in a new group. A two-scalar label
+			// cannot affect the mixed triple directory.
+			long missed = id(1_000 << 14);
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertNotNull(hold);
+				add(index, missed, "東京");
+				assertTrue(account.searchBudgetRefusals() > 0);
+			}
+			fillForTransposition(index);
+			publish(index);
+			assertNull(index.candidates(needle, true));
+			assertNull(index.candidateBatches("東京", true, null));
+			var profile = index.profile(needle, true);
+			assertNotNull(profile);
+			assertEquals(1, profile.maximumIds());
+			long[] batch = new long[4096];
+			var complete = index.candidateBatches(needle, true, null);
+			assertNotNull(complete);
+			assertEquals(1, complete.applyAsInt(batch));
+			assertEquals(id(1), batch[0]);
+			assertEquals(0, complete.applyAsInt(batch));
+
+			int[] repairs = { 0 };
+			var actual = index.candidateBatches(needle, true, null, (first, last, accept) -> {
+				repairs[0]++;
+				assertTrue(first <= missed && missed <= last);
+				accept.accept(missed);
+				return true;
+			});
+			assertNotNull(actual);
+			assertEquals(profile.maximumIds(), actual.applyAsInt(batch), "stream exceeded its advertised ID ceiling");
+			assertEquals(id(1), batch[0]);
+			assertEquals(0, actual.applyAsInt(batch));
+			assertEquals(0, repairs[0], "complete mixed posting already covers the needle");
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static void fillForTransposition(LmdbTrigramIndex index) {
 		var filler = new StringBuilder();
 		for (int i = 0; i < 1024; i++) {
@@ -288,6 +375,72 @@ class LmdbMixedLexicalRegionsTest {
 			} else {
 				assertMatches(labels, stream, false);
 			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = OPTION, value = "true")
+	void mixedRepairConfinesUncertaintyToSixtyFourPhysicalPositions() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = index(account, GATE + 1)) {
+			int base = 1 << 14;
+			long known = id(1);
+			long collision = id(2);
+			long missed = id(base + 64);
+			long within = id(base + 127);
+			var labels = new LinkedHashMap<Long, String>();
+			labels.put(known, "ПЮК");
+			labels.put(collision, "δчω"); // Same 18-bit fingerprint, different lexical value.
+			labels.put(id(base + 63), "!");
+			labels.forEach((key, text) -> add(index, key, text));
+			assertEquals(0, account.searchBudgetRefusals());
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertNotNull(hold);
+				labels.put(missed, "пЮк");
+				add(index, missed, labels.get(missed));
+				assertTrue(account.searchBudgetRefusals() > 0);
+			}
+			labels.put(within, "?");
+			add(index, within, labels.get(within));
+			labels.put(id(base + 128), "!");
+			add(index, id(base + 128), "!");
+			publish(index);
+			assertNull(index.candidates(NEEDLE, true));
+			assertNull(index.candidateBatches(NEEDLE, true, null));
+			assertNull(index.candidateBatches(NEEDLE, true, null, (first, last, accept) -> false));
+
+			var visited = new HashSet<Long>();
+			var stream = index.candidateBatches(NEEDLE, true, null, (first, last, accept) -> {
+				for (long key : labels.keySet()) {
+					if (key >= first && key <= last) {
+						visited.add(key);
+						accept.accept(key);
+					}
+				}
+				return true;
+			});
+			assertNotNull(stream);
+			var candidates = new HashSet<Long>();
+			var matches = new HashSet<Long>();
+			long[] batch = new long[4096];
+			int n;
+			while ((n = stream.applyAsInt(batch)) > 0) {
+				for (int i = 0; i < n; i++) {
+					long key = batch[i];
+					assertTrue(candidates.add(key), "duplicate physical candidate");
+					String label = labels.get(key);
+					assertNotNull(label);
+					if (label.toLowerCase(Locale.ROOT).contains(NEEDLE)) {
+						matches.add(key);
+					}
+				}
+			}
+			assertEquals(0, n);
+			assertEquals(Set.of(known, missed), matches, "verify the actual lexical condition");
+			assertEquals(Set.of(known, collision, missed, within), candidates);
+			assertEquals(Set.of(missed, within), visited);
+			assertEquals(index.bytes(), account.totalChargedBytes());
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

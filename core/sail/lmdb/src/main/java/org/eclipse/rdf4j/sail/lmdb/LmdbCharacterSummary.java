@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -233,7 +234,11 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
-		return trigrams == null || weight < 0 ? null : trigrams.candidateBatches(needle, lower, checkpoint);
+		return candidateBatches(needle, lower, checkpoint, null);
+	}
+
+	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
+		return trigrams == null || weight < 0 ? null : trigrams.candidateBatches(needle, lower, checkpoint, visible);
 	}
 
 	int candidates(long key, long[] output) {

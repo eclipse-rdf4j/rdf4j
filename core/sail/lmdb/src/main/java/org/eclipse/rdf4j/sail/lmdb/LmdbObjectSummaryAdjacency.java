@@ -17,6 +17,7 @@ import java.util.function.ObjLongConsumer;
 import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
@@ -322,7 +323,47 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		var summary = characters();
 		return summary == null ? correctedBatches(null, needle, lower, checkpoint)
-				: summary.candidateBatches(needle, lower, checkpoint);
+				: summary.candidateBatches(needle, lower, checkpoint, visibleRange(checkpoint));
+	}
+
+	// A missing segment has no ordinal to inspect. Seek only the affected interval in
+	// the pinned base. The correction stream adds every changed ID, including reuses.
+	private VisibleRange visibleRange(Runnable checkpoint) {
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return null;
+		}
+		return (first, last, accept) -> {
+			if (checkpoint != null) {
+				checkpoint.run();
+			} else if (Thread.currentThread().isInterrupted()) {
+				return false;
+			}
+			var keys = rangeKeys();
+			if (keys == null) {
+				return false;
+			}
+			long from = keys.lowerBoundOrdinal(first);
+			long to = last == -1 ? keys.keyCount() : keys.lowerBoundOrdinal(last + 1);
+			// A core literal tile spans other datatypes and ID families. If those
+			// dominate the range, probe at most one ID per possible posting position.
+			int shift = LmdbLexicalAnchors.offsetShift(first);
+			long positions = 1 + ((last - first) >>> shift);
+			if (to - from > positions) {
+				for (long i = 0; i < positions; i++) {
+					long id = first + (i << shift);
+					if (keys.contains(id)) {
+						accept.accept(id);
+					}
+				}
+			} else if (from < to) {
+				var cursor = keys.cursor(from, to);
+				cursor.setCancellationPoll(checkpoint);
+				while (cursor.advance()) {
+					accept.accept(cursor.key());
+				}
+			}
+			return true;
+		};
 	}
 
 	final ToIntFunction<long[]> correctedBatches(LmdbAdjacencyOverlaySet overlays, String needle, boolean lower,
@@ -332,7 +373,8 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		}
 		var domain = base.eager(summaryOrdinal(), plane);
 		return domain == null ? null
-				: LmdbLexicalChanges.batches(domain, overlays, summaryPredicate(), needle, lower, checkpoint);
+				: LmdbLexicalChanges.batches(domain, overlays, summaryPredicate(), needle, lower, checkpoint,
+						visibleRange(checkpoint));
 	}
 
 	@Override

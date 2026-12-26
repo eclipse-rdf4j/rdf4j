@@ -21,6 +21,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
@@ -399,6 +400,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			String needle, boolean lower, Runnable checkpoint) {
+		return batches(source, rows, predicate, needle, lower, checkpoint, null);
+	}
+
+	static ToIntFunction<long[]> batches(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
+			String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
 		var index = postings(source);
 		if (index == null || rows == null && source.changes == null) {
 			return null;
@@ -409,7 +415,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		long[] first = index.candidates(needle, lower);
-		var batches = first == null ? index.candidateBatches(needle, lower, checkpoint) : null;
+		var batches = first == null ? index.candidateBatches(needle, lower, checkpoint, visible) : null;
 		if (first == null && batches == null) {
 			return null;
 		}
