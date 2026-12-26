@@ -206,6 +206,12 @@ public abstract class AbstractServlet implements Servlet {
 			return new WorkbenchTupleResultWriter(outputStream);
 		}
 
+		if (TupleQueryResultFormat.JSON.equals(resultFormat)) {
+			// The boolean JSON format equals the tuple JSON format, but has another writer. The query form is not known
+			// yet, and only the tuple writer can write both rows and boolean results.
+			resultFormat = TupleQueryResultFormat.JSON;
+		}
+
 		return QueryResultIO.createWriter(resultFormat, outputStream);
 	}
 
