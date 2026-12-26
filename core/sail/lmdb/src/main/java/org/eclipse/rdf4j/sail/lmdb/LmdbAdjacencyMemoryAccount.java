@@ -77,6 +77,7 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private long totalChargedBytes;
 	private long lexicalFragmentBytes;
+	private long nativeSearchBytes;
 	// Logical owners have gone, but these bytes still occupy native memory until physical close succeeds.
 	private long retiringDeltaBytes;
 
@@ -366,7 +367,7 @@ final class LmdbAdjacencyMemoryAccount {
 			if (capacity < 0 || capacity > bytes) {
 				throw new IllegalStateException("invalid delta capacity " + capacity + " for charge " + bytes);
 			}
-			account.release(kind, bytes, capacity);
+			account.release(kind, bytes, capacity, 0);
 			bytes = 0;
 			closed = true;
 			return account;
@@ -471,15 +472,41 @@ final class LmdbAdjacencyMemoryAccount {
 	// Search must leave room for compact copies of the raw summaries until publication.
 	// Track skipped speculative charges separately from hard account failures.
 	Charge tryChargeSearch(long bytes) {
-		return tryChargeSearch(bytes, 0);
+		requireKindAndNonNegative(MemoryKind.LEXICAL_SEARCH, bytes);
+		return tryReserveSearch(bytes, bytes) ? new Charge(this, MemoryKind.LEXICAL_SEARCH, bytes) : null;
 	}
 
-	Charge tryChargeSearch(long heapBytes, long nativeBytes) {
+	SlabCharge tryChargeSearch(long heapBytes, long nativeBytes) {
 		if (heapBytes < 0 || nativeBytes < 0) {
 			throw new IllegalArgumentException("Negative lexical allocation");
 		}
 		long bytes = Math.addExact(heapBytes, nativeBytes);
-		return tryReserveSearch(bytes, heapBytes) ? new Charge(this, MemoryKind.LEXICAL_SEARCH, bytes) : null;
+		return tryReserveSearch(bytes, heapBytes) ? new SlabCharge(this, bytes, nativeBytes) : null;
+	}
+
+	// Fixed-size native slabs have a single lifetime. Keep the split out of ordinary heap charges.
+	static final class SlabCharge implements AutoCloseable {
+		private final LmdbAdjacencyMemoryAccount account;
+		private final long nativeBytes;
+		private long bytes;
+
+		private SlabCharge(LmdbAdjacencyMemoryAccount account, long bytes, long nativeBytes) {
+			this.account = account;
+			this.bytes = bytes;
+			this.nativeBytes = nativeBytes;
+		}
+
+		synchronized long bytes() {
+			return bytes;
+		}
+
+		@Override
+		public synchronized void close() {
+			if (bytes != 0) {
+				account.release(MemoryKind.LEXICAL_SEARCH, bytes, 0, nativeBytes);
+				bytes = 0;
+			}
+		}
 	}
 
 	private synchronized boolean tryReserveSearch(long bytes, long heapBytes) {
@@ -532,11 +559,26 @@ final class LmdbAdjacencyMemoryAccount {
 		return reserve(kind, bytes, headroom, -1) == Admission.GRANTED;
 	}
 
+	// Read both counters under one lock. Slabs consume the shared budget, but only their
+	// descriptors need Java heap. The scratch floor is always heap-backed.
+	record SearchGrowth(long bytes, long heapBytes) {
+	}
+
+	synchronized SearchGrowth searchGrowth(int launched, int peers, long minimum) {
+		long total = chargedByKind[MemoryKind.LEXICAL_SEARCH.ordinal()];
+		return new SearchGrowth(Math.max(minimum, total / launched * peers),
+				Math.max(minimum, (total - nativeSearchBytes) / launched * peers));
+	}
+
+	boolean fitsSearchGrowth(long bytes) {
+		return fitsSearchGrowth(bytes, bytes);
+	}
+
 	// Check every ancestor exactly as a new posting would, without charging or recording a refusal.
-	synchronized boolean fitsSearchGrowth(long bytes) {
-		return bytes >= 0 && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
-				&& pressure(bytes, 0, bytes) == Admission.GRANTED
-				&& (parent == null || parent.fitsSearchGrowth(bytes));
+	synchronized boolean fitsSearchGrowth(long bytes, long heapBytes) {
+		return heapBytes >= 0 && heapBytes <= bytes && bytes <= maxBytes - totalChargedBytes - retiringDeltaBytes
+				&& pressure(bytes, 0, heapBytes) == Admission.GRANTED
+				&& (parent == null || parent.fitsSearchGrowth(bytes, heapBytes));
 	}
 
 	private Admission pressure(long bytes, long headroom, long searchHeapBytes) {
@@ -585,6 +627,10 @@ final class LmdbAdjacencyMemoryAccount {
 				return result;
 			}
 		}
+		// Supplemental runs also ask for a heap check, but their margin is not a payload split.
+		if (kind == MemoryKind.LEXICAL_SEARCH && searchHeapBytes >= 0) {
+			nativeSearchBytes += bytes - searchHeapBytes;
+		}
 		totalChargedBytes = newTotal;
 		chargedByKind[kind.ordinal()] = Math.addExact(chargedByKind[kind.ordinal()], bytes);
 		observeUnpublishedBytes();
@@ -596,10 +642,10 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	void release(MemoryKind kind, long bytes) {
-		release(kind, bytes, 0);
+		release(kind, bytes, 0, 0);
 	}
 
-	private synchronized void release(MemoryKind kind, long bytes, long retiring) {
+	private synchronized void release(MemoryKind kind, long bytes, long retiring, long nativeBytes) {
 		requireKindAndNonNegative(kind, bytes);
 		long charged = chargedByKind[kind.ordinal()];
 		if (bytes > charged) {
@@ -607,10 +653,11 @@ final class LmdbAdjacencyMemoryAccount {
 					"releasing " + bytes + " bytes exceeds the " + charged + " bytes charged to " + kind);
 		}
 		chargedByKind[kind.ordinal()] = charged - bytes;
+		nativeSearchBytes -= nativeBytes;
 		totalChargedBytes -= bytes;
 		retiringDeltaBytes += retiring;
 		if (parent != null) {
-			parent.release(kind, bytes, retiring);
+			parent.release(kind, bytes, retiring, nativeBytes);
 		}
 	}
 

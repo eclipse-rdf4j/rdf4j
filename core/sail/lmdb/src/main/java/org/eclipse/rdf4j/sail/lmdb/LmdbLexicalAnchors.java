@@ -25,6 +25,7 @@ import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.SlabCharge;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -1394,14 +1395,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final class Slab {
 		private static final int SIZE = 1 << 20;
 		private final AtomicInteger references = new AtomicInteger(1);
-		private final Charge charge;
+		private final SlabCharge charge;
 		private final Arena arena;
 		private final MemorySegment data;
 		private int used;
 		private long lowestBase;
 		private int ownerOffset;
 
-		private Slab(Charge charge, Arena arena, MemorySegment data) {
+		private Slab(SlabCharge charge, Arena arena, MemorySegment data) {
 			this.charge = charge;
 			this.arena = arena;
 			this.data = data;

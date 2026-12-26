@@ -40,6 +40,38 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbAdjacencyMemoryAccountTest {
 
 	@Test
+	void slabGrowthPreservesHeapAndSharedLimitsAtEveryLevel() {
+		var root = new LmdbAdjacencyMemoryAccount(4096);
+		var branch = root.childBudget(4096);
+		var worker = branch.childBudget(4096);
+		try (var surplus = worker.tryChargeSurplusRuns(64, 128)) {
+			assertThat(surplus).isNotNull();
+			assertThat(root.searchGrowth(2, 1, 0).heapBytes()).isZero();
+		}
+		try (var heap = worker.tryChargeSearch(512);
+				var slab = worker.tryChargeSearch(512, 2048)) {
+			assertThat(heap).isNotNull();
+			assertThat(slab).isNotNull();
+			assertThat(worker.tryChargeSearch(1, 1024)).isNull();
+			for (var account : List.of(worker, branch, root)) {
+				var growth = account.searchGrowth(2, 1, 256);
+				assertThat(growth.bytes()).isEqualTo(1536);
+				assertThat(growth.heapBytes()).isEqualTo(512);
+				assertThat(account.fitsSearchGrowth(growth.bytes(), growth.heapBytes())).isFalse();
+				assertThat(account.fitsSearchGrowth(1024, 512)).isTrue();
+				assertThat(account.searchGrowth(2, 1, 768).heapBytes()).isEqualTo(768);
+			}
+			slab.close();
+			slab.close();
+			for (var account : List.of(worker, branch, root)) {
+				assertThat(account.searchGrowth(2, 1, 0).heapBytes()).isEqualTo(256);
+				assertThat(account.totalChargedBytes()).isEqualTo(512);
+			}
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void childSearchLeavesPublicationSpaceForSiblingBuilders() {
 		var repository = new LmdbAdjacencyMemoryAccount(4096);
 		var builder = repository.childBudget(2048);

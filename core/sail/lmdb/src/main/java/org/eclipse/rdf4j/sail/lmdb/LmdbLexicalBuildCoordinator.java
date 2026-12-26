@@ -854,14 +854,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			int peers = writers - (window.writing ? 1 : 0);
 			if (transferred && limit > 1 && peers > 0 && (window.writing || window.paused)
 					&& processed + plannedSharedPages < pages) {
-				long perWriter = account.chargedBytes(MemoryKind.LEXICAL_SEARCH) / launched;
 				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
-				long forecast = Math.max(minimum, perWriter * peers);
-				if (!account.fitsSearchGrowth(forecast)) {
+				var forecast = account.searchGrowth(launched, peers, minimum);
+				if (!account.fitsSearchGrowth(forecast.bytes(), forecast.heapBytes())) {
 					// One shortage can wake every parked writer. Give the retiring reader time
 					// to seal and close, and require new page progress before another permanent
 					// cut. A paused writer relinquishes its slot so the last reader can advance.
-					boolean soft = forecast > minimum && account.fitsSearchGrowth(minimum);
+					boolean soft = forecast.bytes() > minimum && account.fitsSearchGrowth(minimum);
 					if (soft || retiring || processed == lastRetirementPage) {
 						if (!window.paused) {
 							window.pause();
@@ -871,7 +870,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						continue;
 					}
 					logger.info("Adjacency lexical retirement: workers={} remaining={} processed={} forecastBytes={} "
-							+ "heapRefusals={} budgetRefusals={}", launched, limit - 1, processed, forecast,
+							+ "forecastHeapBytes={} heapRefusals={} budgetRefusals={}", launched, limit - 1, processed,
+							forecast.bytes(), forecast.heapBytes(),
 							account.searchHeapRefusals() - initialSearchHeapRefusals,
 							account.searchBudgetRefusals() - initialSearchBudgetRefusals);
 					limit--;

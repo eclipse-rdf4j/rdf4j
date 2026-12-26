@@ -58,9 +58,19 @@ class LmdbAdaptiveRetirementTest {
 
 	@Test
 	void temporarilyPausedWriterResumesBeforeTheLastPagesDrain() throws Exception {
+		checkResumption(0);
+	}
+
+	@Test
+	void nativeSlabsMustNotKeepAWriterPausedOnceTheSharedBudgetRecovers() throws Exception {
+		// Model native slabs larger than the JVM heap without physically allocating them.
+		checkResumption(Runtime.getRuntime().maxMemory() + (1L << 20));
+	}
+
+	private static void checkResumption(long nativeBytes) throws Exception {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 2);
 		int pages = 5;
-		var account = spy(new LmdbAdjacencyMemoryAccount(32L << 20));
+		var account = spy(new LmdbAdjacencyMemoryAccount((32L << 20) + 2 * nativeBytes));
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(2);
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
@@ -87,12 +97,20 @@ class LmdbAdaptiveRetirementTest {
 
 		// Observe the real forecast refusal before letting the other writer finish its first page.
 		var pressureSeen = new CountDownLatch(1);
+		var mixedGrowth = new AtomicInteger();
 		var betweenPages = new CountDownLatch(1);
 		var observations = new AtomicInteger();
 		var resumeClaim = new CountDownLatch(1);
 		var events = new LinkedBlockingQueue<String>();
 		doAnswer(call -> {
 			boolean fits = (boolean) call.callRealMethod();
+			if (nativeBytes > 0 && (long) call.getArgument(0) > nativeBytes / 2) {
+				if ((long) call.getArgument(1) >= nativeBytes / 2) {
+					events.offer("native charged as heap");
+				} else if (fits) {
+					mixedGrowth.incrementAndGet();
+				}
+			}
 			if (!fits) {
 				pressureSeen.countDown();
 				if (betweenPages.getCount() == 0 && observations.getAndIncrement() == 0) {
@@ -100,7 +118,7 @@ class LmdbAdaptiveRetirementTest {
 				}
 			}
 			return fits;
-		}).when(account).fitsSearchGrowth(anyLong());
+		}).when(account).fitsSearchGrowth(anyLong(), anyLong());
 		var proceed = new Semaphore[] { new Semaphore(0), new Semaphore(0) };
 		var opened = new AtomicInteger();
 		var visited = new AtomicInteger();
@@ -180,6 +198,7 @@ class LmdbAdaptiveRetirementTest {
 				long before = summaries[0].anchorBytes();
 				// The forecast exceeds 4 MiB while the two workers' 256 KiB scratch still fits.
 				try (var postings = account.tryChargeSearch(8L << 20);
+						var slab = account.tryChargeSearch(512, nativeBytes);
 						var hold = account.tryCharge(MemoryKind.BASE,
 								account.availableBytes() - account.lexicalPublicationBytes() - (2L << 20))) {
 					assertThat(postings).isNotNull();
@@ -196,15 +215,20 @@ class LmdbAdaptiveRetirementTest {
 					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 1");
 					hold.close();
 					assertThat(account.fitsSearchGrowth(4L << 20)).isTrue();
+					assertThat(slab).isNotNull();
 					// Both original readers must be inside distinct page callbacks at the same time.
 					proceed[1].release();
-					assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
-							.containsExactlyInAnyOrder("page 0", "page 1");
+					assertThat(
+							new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
+									.containsExactlyInAnyOrder("page 0", "page 1");
 					var resumed = new LmdbLexicalAnchors.Layout();
 					summaries[0].recordAnchorLayout(resumed);
 					assertThat(resumed.events).isEqualTo(2L * ROWS);
 					assertThat(resumed.incompleteBuckets()).isZero();
 					assertThat(summaries[0].covers(2L * ROWS)).isTrue();
+					if (nativeBytes > 0) {
+						assertThat(mixedGrowth.get()).isPositive();
+					}
 				}
 				assertThat(visited.get()).isEqualTo(pages * ROWS);
 				assertThat(reduced.get()).isZero();
@@ -317,7 +341,7 @@ class LmdbAdaptiveRetirementTest {
 					pressureDuringClose.countDown();
 				}
 				return fits;
-			}).when(account).fitsSearchGrowth(anyLong());
+			}).when(account).fitsSearchGrowth(anyLong(), anyLong());
 		}
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(readers);
