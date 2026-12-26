@@ -119,7 +119,7 @@ final class LmdbNativeSpecialization {
 		int candidates = batch.selectedCount;
 		if (threshold != null && observedRows >= threshold && candidates >= 64
 				&& LmdbNativeStructuralPlan.inspect(filter) instanceof LmdbNativeCompiledBoolean scalar
-				&& scalar.groupLabels(candidates, row)) {
+				&& scalar.groupLabels(batch, batch.selection, candidates, row)) {
 			// Preserve the vector operation through recording and lease wrappers after warmup.
 			INTERPRETER_ROWS.addAndGet(candidates);
 			return interpretFilter(batch, row, filter);

@@ -209,10 +209,18 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		BatchSlotReader reader = new BatchSlotReader(batch, scratch);
-		if (groupLabels(n, scratch)) {
+		if (groupLabels(batch, sel, n, scratch)) {
 			int slot = Long.numberOfTrailingZeros(requiredMask);
 			int offset = slot * batch.capacity;
-			if (scattered(batch, offset, sel, n, reader)) {
+			if (Long.bitCount(requiredMask) == 2) {
+				int peer = Long.numberOfTrailingZeros(requiredMask & (requiredMask - 1)) * batch.capacity;
+				var ledger = scratch.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var reserved = ledger.reserveIfAvailable(32L + Long.SIZE * Integer.BYTES)) {
+					if (reserved != null) {
+						return selectPairs(batch.slots, offset, peer, sel, n, reader);
+					}
+				}
+			} else if (scattered(batch, offset, sel, n, reader)) {
 				int size = Math.min(n, WINDOW);
 				int words = (size + 63) >>> 6;
 				var ledger = scratch.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
@@ -234,9 +242,75 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		return accepted;
 	}
 
-	boolean groupLabels(int count, RowState row) {
-		return count >= 64 && scalarPlan != null && scalarPlan.unaryTextFilter(requiredMask)
-				&& !row.encounterOrderRequired && !row.remainingDemand().bounded() && !row.hashedExpressionDomains;
+	boolean groupLabels(NativeBatch batch, int[] sel, int count, RowState row) {
+		if (count < 64 || scalarPlan == null || row.encounterOrderRequired || row.remainingDemand().bounded()
+				|| row.hashedExpressionDomains) {
+			return false;
+		}
+		if (Long.bitCount(requiredMask) != 2) {
+			return scalarPlan.unaryTextFilter(requiredMask);
+		}
+		if (scalarPlan.dependencyMask() != requiredMask || !scalarPlan.canReuseAcrossSolutions()) {
+			return false;
+		}
+		return switch (scalarPlan.scalarOperation()) {
+		case CONTAINS, STARTS_WITH, ENDS_WITH -> repeatedPairs(batch, sel, row);
+		default -> false;
+		};
+	}
+
+	private static int pairBucket(long left, long right) {
+		return (int) PrimitiveHashJoinTable.mix(left ^ Long.rotateLeft(right, 31)) & (Long.SIZE - 1);
+	}
+
+	// Sample before displacing a warmed kernel. Wrappers can repeat this fixed probe at selection
+	// without storing state on the shared filter. Collisions cannot supply a FILTER result.
+	private boolean repeatedPairs(NativeBatch batch, int[] sel, RowState row) {
+		NativeExpressionDomain.checkReader(row);
+		int left = Long.numberOfTrailingZeros(requiredMask);
+		int right = Long.numberOfTrailingZeros(requiredMask & (requiredMask - 1));
+		long seen = 0;
+		for (int i = 0; i < 32; i++) {
+			int lane = sel[i];
+			seen |= 1L << pairBucket(batch.get(left, lane), batch.get(right, lane));
+		}
+		return Long.bitCount(seen) <= 16;
+	}
+
+	// Batch columns are immutable while the selection is compacted. Borrow the representative's
+	// physical lane plus one, signed by FILTER acceptance. No IDs or outcomes escape the batch.
+	private int selectPairs(long[] ids, int left, int right, int[] sel, int n, BatchSlotReader reader) {
+		int[] representatives = new int[Long.SIZE];
+		int kept = 0;
+		for (int i = 0; i < n; i++) {
+			int lane = sel[i];
+			long x = ids[left + lane];
+			long y = ids[right + lane];
+			int bucket = pairBucket(x, y);
+			int entry = representatives[bucket];
+			for (int probe = 1; entry != 0; probe++) {
+				int prior = Math.abs(entry) - 1;
+				if (ids[left + prior] == x && ids[right + prior] == y) {
+					NativeExpressionDomain.checkReader(reader);
+					break;
+				}
+				if (probe == 4) {
+					entry = 0;
+					break;
+				}
+				bucket = (bucket + 1) & (Long.SIZE - 1);
+				entry = representatives[bucket];
+			}
+			if (entry == 0) {
+				reader.physicalRow = lane;
+				entry = accept(reader) ? lane + 1 : -(lane + 1);
+				representatives[bucket] = entry;
+			}
+			if (entry > 0) {
+				sel[kept++] = lane;
+			}
+		}
+		return kept;
 	}
 
 	private static boolean scattered(NativeBatch batch, int offset, int[] sel, int n, BatchSlotReader reader) {
