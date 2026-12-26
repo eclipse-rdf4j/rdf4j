@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.testsuite.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.eclipse.rdf4j.model.vocabulary.RDF.REIFIES;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -329,6 +330,27 @@ public abstract class TripleTermSupportTest {
 			List<BindingSet> collect = evaluate.stream().toList();
 			assertEquals(1, collect.size());
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"?y ?q <<( ?a ?b ?c )>> . ?x ex:also <<( ?a ?b ?c )>>",
+			"?x ex:also <<( ?a ?b ?c )>> . ?y ?q <<( ?a ?b ?c )>>" })
+	void statementsWithTheSameTripleTermPatternAreJoined(String pattern) {
+		String ns = "http://example.org/";
+		for (int i = 1; i <= 2; i++) {
+			TripleTerm tripleTerm = vf.createTripleTerm(bob, FOAF.NAME, vf.createLiteral(i));
+			testCon.add(vf.createIRI(ns, "claim" + i), vf.createIRI(ns, "says"), tripleTerm);
+			testCon.add(vf.createIRI(ns, "other" + i), vf.createIRI(ns, "also"), tripleTerm);
+		}
+
+		List<BindingSet> result = QueryResults.asList(testCon.prepareTupleQuery("PREFIX ex: <" + ns + ">\n"
+				+ "SELECT ?x ?y WHERE { " + pattern + " }").evaluate());
+
+		assertThat(result).extracting(row -> row.getValue("x").stringValue().substring(ns.length()),
+				row -> row.getValue("y").stringValue().substring(ns.length()))
+				.containsExactlyInAnyOrder(tuple("other1", "claim1"), tuple("other1", "other1"),
+						tuple("other2", "claim2"), tuple("other2", "other2"));
 	}
 
 	protected abstract Repository createRepository();

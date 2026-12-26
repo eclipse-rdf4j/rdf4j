@@ -118,6 +118,24 @@ public class StrictEvaluationStrategyTest {
 	}
 
 	@Test
+	public void strLangDirUsesLanguageAndDirectionFromEachRow() {
+		ParsedQuery query = QueryParserUtil.parseQuery(QueryLanguage.SPARQL, """
+				VERSION "1.2"
+				SELECT (STRLANGDIR("hello", "en", ?dir) AS ?directed)
+				       (STRLANGDIR("hello", ?lang, "ltr") AS ?translated)
+				WHERE { VALUES (?lang ?dir) { ("en" "ltr") ("fr" "rtl") } }
+				""", null);
+		var rows = QueryResults
+				.asList(strategy.precompile(query.getTupleExpr()).evaluate(EmptyBindingSet.getInstance()));
+		var vf = SimpleValueFactory.getInstance();
+		var en = vf.createLiteral("hello", "en", Literal.BaseDirection.LTR);
+		assertThat(rows).extracting(row -> row.getValue("directed"))
+				.containsExactlyInAnyOrder(en, vf.createLiteral("hello", "en", Literal.BaseDirection.RTL));
+		assertThat(rows).extracting(row -> row.getValue("translated"))
+				.containsExactlyInAnyOrder(en, vf.createLiteral("hello", "fr", Literal.BaseDirection.LTR));
+	}
+
+	@Test
 	public void testOptimize() {
 
 		QueryOptimizer optimizer1 = mock(QueryOptimizer.class);
