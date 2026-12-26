@@ -249,15 +249,27 @@ class LmdbLexicalReadinessTest {
 		assertReplacementIsSummarized(1, directory, Replacement.DIGITS);
 	}
 
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void recycledIdMovesBetweenHanPairsAndDigitWindows(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, Replacement.DIGITS_AND_HAN);
+	}
+
 	private enum Replacement {
 		LENGTH,
 		LANGUAGE,
-		DIGITS
+		DIGITS,
+		DIGITS_AND_HAN
 	}
 
 	private static void assertReplacementIsSummarized(int subjects, File directory, Replacement kind) throws Exception {
 		boolean language = kind == Replacement.LANGUAGE;
-		boolean digits = kind == Replacement.DIGITS;
+		boolean han = kind == Replacement.DIGITS_AND_HAN;
+		boolean digits = kind == Replacement.DIGITS || han;
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
@@ -277,12 +289,20 @@ class LmdbLexicalReadinessTest {
 					: vf.createLiteral(digits ? "inventory-8884-old" : "original label");
 			var replacement = language ? vf.createLiteral("!replacement", "en")
 					: vf.createLiteral(digits ? "inventory-7773-new" : "!replacement, this is a longer label");
+			if (han) {
+				original = vf.createLiteral("inventory-8884-old東京");
+				replacement = vf.createLiteral("inventory-7773-new京都");
+			}
 			int expected = subjects * replacement.getLabel().length();
 			connection.begin();
 			int labels = digits ? 262_144 : language ? 65_536 : 32;
 			for (int i = 1; i <= labels; i++) {
 				var label = language ? vf.createLiteral("initial label " + i, "en")
 						: vf.createLiteral(digits ? "inventory-0000-" + Integer.toString(i, 36) : "initial label " + i);
+				if (han && i == 1) {
+					// Both probes have a real posting before replacement, so a stale list can hide the new hit.
+					label = vf.createLiteral("inventory-0000-東京都");
+				}
 				connection.add(vf.createIRI("urn:s:" + i), property, label);
 				expected += label.getLabel().length();
 			}
@@ -297,6 +317,9 @@ class LmdbLexicalReadinessTest {
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			if (digits) {
 				assertDigitReplacement(connection, false);
+				if (han) {
+					assertHanReplacement(connection, false);
+				}
 			} else if (language) {
 				assertLanguageWinners(connection, vf.createLiteral("initial label 1", "en"), original, true);
 			}
@@ -336,6 +359,9 @@ class LmdbLexicalReadinessTest {
 				}
 				if (digits) {
 					assertDigitReplacement(connection, true);
+					if (han) {
+						assertHanReplacement(connection, true);
+					}
 				} else if (language) {
 					assertLanguageWinners(connection, replacement, vf.createLiteral("initial label 9999", "en"), false);
 				} else {
@@ -344,6 +370,30 @@ class LmdbLexicalReadinessTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	private static void assertHanReplacement(SailRepositoryConnection connection, boolean replaced) {
+		for (String token : List.of("東京", "京都")) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?v WHERE { ?s <urn:p> ?v "
+					+ "FILTER(CONTAINS(STR(?v), '" + token + "')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			boolean hit = replaced == token.equals("京都");
+			String stable = "urn:s:1 inventory-0000-東京都";
+			String current = "urn:same:0 " + (replaced ? "inventory-7773-new京都" : "inventory-8884-old東京");
+			if (!replaced) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateIdsActual=" + (hit ? 2 : 1) + "\\b");
+			}
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream()
+						.map(row -> row.getValue("s").stringValue() + " "
+								+ row.getValue("v").stringValue())
+						.toList())
+								.containsExactlyInAnyOrderElementsOf(hit ? List.of(stable, current) : List.of(stable));
+			}
 		}
 	}
 
