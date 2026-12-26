@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -27,14 +28,20 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Lateral;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -94,6 +101,9 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 					|| !analysis.guaranteedAfter(facts).containsAll(assignment.getBindingNames())) {
 				return;
 			}
+			if (onlyFilterRequiresValue(filter.getArg(), assignment)) {
+				return;
+			}
 
 			if (scansBoundSubject(filter.getArg(), assignment, input)) {
 				return;
@@ -111,10 +121,23 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 				// of joining with it.
 				return;
 			}
+			if (addsMinusVariable(filter, assignment)) {
+				return;
+			}
 
 			invalidateAncestorMergeJoins(filter);
 			filter.replaceWith(new Join(assignment, filter.getArg().clone()));
 			analysis.invalidate();
+		}
+
+		/**
+		 * A filter such as BOUND proves that a variable of an OPTIONAL has a value, but the OPTIONAL itself still
+		 * returns rows without one. With the anchor's value as input, such a row would pass the BOUND.
+		 */
+		private static boolean onlyFilterRequiresValue(TupleExpr arg, BindingSetAssignment assignment) {
+			Set<String> optionalNames = new HashSet<>(assignment.getBindingNames());
+			optionalNames.retainAll(arg.getBindingNames());
+			return !arg.getAssuredBindingNames().containsAll(optionalNames);
 		}
 
 		/**
@@ -134,6 +157,71 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 			}
 			return analysis.bindingState(subject, input) == QueryAlgebraBindingAnalysis.BindingState.BOUND;
 		}
+	}
+
+	/**
+	 * EXISTS and LATERAL replace the variables of the outer row by their values. A variable that only that row binds is
+	 * therefore not one of those that a MINUS in the group compares. A VALUES anchor in a side of the MINUS would make
+	 * it one. This needs an outer row that always binds the variable: where it does not, the variable belongs to the
+	 * group and only the anchor may give it a value.
+	 */
+	private static boolean addsMinusVariable(Filter filter, BindingSetAssignment assignment) {
+		String name = singleBindingName(assignment);
+		boolean compared = false;
+		boolean leavesExists = false;
+		QueryModelNode child = filter;
+		for (QueryModelNode parent = child.getParentNode(); parent != null; parent = child.getParentNode()) {
+			if (parent instanceof Projection select && !select.getBindingNames().contains(name)) {
+				// The variable is private to a sub-select.
+				return false;
+			}
+			if (parent instanceof Lateral lateral && lateral.getRightArg() == child) {
+				return compared && !insideExists(lateral)
+						&& lateral.getLeftArg().getAssuredBindingNames().contains(name);
+			}
+			if (!compared) {
+				if (!(child instanceof TupleExpr operand) || operand.getBindingNames().contains(name)) {
+					return false;
+				}
+				if (parent instanceof Difference minus) {
+					boolean left = minus.getLeftArg() == child;
+					compared = (left ? minus.getRightArg() : minus.getLeftArg()).getBindingNames().contains(name);
+					if (!compared && !left) {
+						// The right side of a MINUS binds nothing for the operators above it.
+						return false;
+					}
+				}
+			} else if (parent instanceof SubQueryValueOperator) {
+				leavesExists = true;
+			} else if (parent instanceof TupleExpr outer) {
+				if (leavesExists && alwaysBoundForConditionOf(outer, name)) {
+					return true;
+				}
+				leavesExists = false;
+			}
+			child = parent;
+		}
+		return false;
+	}
+
+	/** The evaluation of a LATERAL inside EXISTS does not see every value of the outer row. */
+	private static boolean insideExists(Lateral lateral) {
+		for (QueryModelNode node = lateral.getParentNode(); node != null; node = node.getParentNode()) {
+			if (node instanceof SubQueryValueOperator) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Whether every row that an EXISTS in this operator is evaluated for has a value for the variable. */
+	private static boolean alwaysBoundForConditionOf(TupleExpr operator, String name) {
+		if (operator instanceof LeftJoin optional) {
+			return optional.getLeftArg().getAssuredBindingNames().contains(name)
+					|| optional.getRightArg().getAssuredBindingNames().contains(name);
+		}
+		return operator instanceof UnaryTupleOperator unary
+				&& unary.getArg().getAssuredBindingNames().contains(name);
 	}
 
 	private static boolean hasMultipleRows(BindingSetAssignment assignment) {
