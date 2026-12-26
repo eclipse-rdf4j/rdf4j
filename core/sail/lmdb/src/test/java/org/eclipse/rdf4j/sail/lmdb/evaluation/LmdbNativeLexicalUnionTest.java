@@ -692,6 +692,62 @@ final class LmdbNativeLexicalUnionTest {
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "cancel", "budget", "ordered", "dense", "widePrefix", "first" })
+	void boundedNestedUnionChecksBothOpensWithoutReadingPastDemand(String reason) throws Exception {
+		var original = start();
+		var plan = NativeScalarPlan.create(new Or(contains("unknown"), contains("unavailable")), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var other = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+		var both = new BooleanCombinationFilter(original.filter(), other, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(12288));
+		row.demand = NativeRowDemand.FIRST;
+		if (reason.equals("widePrefix")) {
+			when(metadata.lexicalPostings(11, "helmet", false))
+					.thenReturn(new LexicalPostingProfile(2000, 0, 2000, 0, 0));
+		}
+		stream("widget", reason.equals("dense") ? 12288 : 5300, output -> {
+			throw new AssertionError("the retained prefix already satisfies demand");
+		});
+		if (reason.equals("cancel")) {
+			when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return null;
+			});
+		}
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (reason.equals("budget")) {
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+			}
+			if (reason.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+				verify(view).close();
+				verify(probe).close();
+			} else if (reason.equals("first")) {
+				try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+					assertThat(cursor).isNotNull();
+					assertThat(cursor.next()).isTrue();
+					assertThat(row.slots[0]).isEqualTo(132);
+				}
+				verify(view).lexicalCandidateBatches(eq("widget"), eq(false), any());
+				verify(view).close();
+				verify(probe).close();
+			} else {
+				var input = reason.equals("ordered") ? row.forCostingEncounterOrder() : row;
+				assertThat(LmdbNativePageFilterCursor.open(driver, input)).isNull();
+				verify(source, never()).newProbe(any());
+			}
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
 	@Test
 	void firstResultDoesNotDrainEitherStreamOrLoseTheSecondOpen() throws Exception {
 		var start = start();

@@ -1010,33 +1010,92 @@ final class LmdbNativeLexicalCandidates {
 					}
 					requests[i] = entry.values[1 - column];
 				}
-				long id = entry.values[column];
-				int term = 0;
-				while (term < size && terms[term] != id) {
-					term++;
+				if (!addTerm(entry.values[column], i)) {
+					return false;
 				}
-				if (term == size) {
-					if (size == MAX_TERMS) {
-						return false;
-					}
-					terms[size++] = id;
-				}
-				occurrences[term] |= 1L << i;
 			}
 			return true;
+		}
+
+		private boolean addTerm(long id, int occurrence) {
+			int term = 0;
+			while (term < size && terms[term] != id) {
+				term++;
+			}
+			if (term == size) {
+				if (size == MAX_TERMS) {
+					return false;
+				}
+				terms[size++] = id;
+			}
+			occurrences[term] |= 1L << occurrence;
+			return true;
+		}
+
+		// Enumerate a selective mandatory prefix by request ID. Only terms reached by the
+		// join consume slots. Each pair of request and payload contexts is still a solution.
+		private boolean groupByRequest(NativeAdjacency links, NativeAdjacency outgoing) {
+			if (!links.supportsKeyEnumeration()) {
+				return false;
+			}
+			long keys = links.keyCount();
+			if (keys <= 0 || keys > Long.SIZE) {
+				return false;
+			}
+			int used = 0;
+			for (int key = 0; key < keys; key++) {
+				row.cursorCancellation().checkpointNow();
+				long request = links.keyAt(key);
+				long values = outgoing.find(request);
+				if (values == NativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				long owners = links.find(request);
+				if (values <= 0 || owners <= 0) {
+					return false;
+				}
+				long width = links.size(owners);
+				long count = outgoing.size(values);
+				if (width <= 0 || count <= 0 || count > (Long.SIZE - used) / width) {
+					return false;
+				}
+				for (int i = 0; i < count; i++) {
+					long id = outgoing.neighborAt(values, i);
+					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
+						return false;
+					}
+					for (int j = 0; j < width; j++) {
+						if (!addTerm(id, used)) {
+							return false;
+						}
+						requests[used] = request;
+						payloads[used++] = links.neighborAt(owners, j);
+					}
+				}
+			}
+			return size > 0;
 		}
 
 		// Read the complete request plane without opening either child cursor. A declined
 		// proposal leaves both children and the caller's bindings untouched.
 		private boolean group(PatternPlan source, PatternPlan link) throws IOException {
 			row.cursorCancellation().checkpointNow();
+			boolean byRequest = link != null && link.population.predicateRows() > 0
+					&& link.population.predicateRows() <= Long.SIZE
+					&& source.population.predicateRows() > Math.max(MAX_TERMS, link.population.predicateRows());
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
-					var incoming = lookup.adjacency(source.p.constant, false);
+					var needles = lookup.adjacency(source.p.constant, byRequest);
 					var links = link == null ? null : lookup.adjacency(link.p.constant, link.s.slot == requestSlot)) {
-				if (incoming == null || !incoming.supportsKeyEnumeration() || link != null && links == null) {
+				if (needles == null || link != null && links == null) {
 					return false;
 				}
-				long keys = incoming.keyCount();
+				if (byRequest) {
+					return groupByRequest(links, needles);
+				}
+				if (!needles.supportsKeyEnumeration()) {
+					return false;
+				}
+				long keys = needles.keyCount();
 				if (keys <= 0 || keys > MAX_TERMS) {
 					return false;
 				}
@@ -1044,22 +1103,22 @@ final class LmdbNativeLexicalCandidates {
 				int used = 0;
 				for (int key = 0; key < keys; key++) {
 					row.cursorCancellation().checkpointNow();
-					long id = incoming.keyAt(key);
+					long id = needles.keyAt(key);
 					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
 						return false;
 					}
-					long handle = incoming.find(id);
+					long handle = needles.find(id);
 					if (handle <= 0) {
 						return false;
 					}
-					long weight = incoming.size(handle);
+					long weight = needles.size(handle);
 					if (weight <= 0 || weight > Long.SIZE - inputs) {
 						return false;
 					}
 					inputs += (int) weight;
 					// Bound both sides of the expansion. Each combination of contexts is a solution.
 					for (int j = 0; j < weight; j++) {
-						long request = incoming.neighborAt(handle, j);
+						long request = needles.neighborAt(handle, j);
 						if (links == null) {
 							occurrences[size] |= 1L << used;
 							requests[used++] = request;
@@ -1110,7 +1169,8 @@ final class LmdbNativeLexicalCandidates {
 			boolean decodes = residual.expected(Feature.DECODED_ROW) > 0;
 			double scan = keys * (prior.coefficient(Feature.GENERATED_ROW) + additional);
 			if (sourcePlan instanceof PatternPlan) {
-				scan -= prior.coefficient(Feature.OPEN) + size * prior.coefficient(Feature.ADJACENCY_PROBE)
+				int probes = link == null ? size : Long.SIZE;
+				scan -= prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE)
 						+ Long.SIZE * prior.coefficient(Feature.GENERATED_ROW);
 				if (link != null) {
 					scan -= prior.coefficient(Feature.OPEN) + Long.SIZE * (prior.coefficient(Feature.ADJACENCY_PROBE)
@@ -2246,7 +2306,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 		var proof = filter.capabilities();
 		if (proof.effects() != EffectClass.PURE || !proof.replaySafe() || proof.correlationReads() != 1L << slot
-				|| row.remainingDemand().bounded() || row.encounterOrderRequired) {
+				|| row.encounterOrderRequired) {
 			return null;
 		}
 		// Both disjunctions are necessary. An incomplete one cannot prune any IDs,
@@ -2345,7 +2405,8 @@ final class LmdbNativeLexicalCandidates {
 		if (!Union.valid(first) || !Union.valid(second) || first.maximumIds() > Long.MAX_VALUE - second.maximumIds()) {
 			return null;
 		}
-		if (boundedStreams || first.minimumReads() == 0 && second.minimumReads() == 0) {
+		if (first.minimumReads() == 0 && second.minimumReads() == 0
+				|| boundedStreams && first.maximumIds() + second.maximumIds() <= LIMIT) {
 			return first.maximumIds() + second.maximumIds() > LIMIT ? null
 					: new Union(new Posting(left, first), new Posting(right, second));
 		}
@@ -2366,11 +2427,22 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private static Union combine(Union a, Union b, RowState row, long predicate, NativeBooleanFilter filter) {
-			if (a == null) {
-				return b;
+			// Keep the existing bounded-array policy under LIMIT. Never feed a large
+			// stream into the two-array intersection or pre-drain it for a first row.
+			if (row.remainingDemand().bounded() && (a != null && !a.streaming() || b != null && !b.streaming())) {
+				return null;
 			}
-			if (b == null) {
-				return a;
+			if (a != null && a.streaming() && !a.worthStreaming(row, predicate, filter)) {
+				a = null;
+			}
+			if (b != null && b.streaming() && !b.worthStreaming(row, predicate, filter)) {
+				b = null;
+			}
+			if (a == null || b == null) {
+				return a == null ? b : a;
+			}
+			if (a.streaming() != b.streaming()) {
+				return a.streaming() ? b : a;
 			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double extra = prior.expected(NativeScalarCosts.additionalFilter(filter));
@@ -2381,7 +2453,7 @@ final class LmdbNativeLexicalCandidates {
 			var driver = left <= right ? a : b;
 			var other = left <= right ? b : a;
 			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
-			if (objects <= Math.max(first.maximumIds(), second.maximumIds())) {
+			if (driver.streaming() || objects <= Math.max(first.maximumIds(), second.maximumIds())) {
 				return driver;
 			}
 			// Price independent overlap only. Actual IDs come from two complete sorted arrays.
@@ -2392,6 +2464,22 @@ final class LmdbNativeLexicalCandidates {
 			return left + right + merge - avoided < Math.min(left, right)
 					? new Union(driver.left, driver.right, driver.third, other)
 					: driver;
+		}
+
+		private boolean worthStreaming(RowState row, long predicate, NativeBooleanFilter filter) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			if (row.remainingDemand().bounded()
+					&& Anchors.price(left.profile, 0, false) >= prior.coefficient(Feature.OPEN)) {
+				return false;
+			}
+			// The prefix can miss every residual. Price even the complete drain against
+			// checking all visible objects, without assuming early success or overlap.
+			var profile = profile();
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			double residual = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			double scan = objects * (prior.coefficient(Feature.INTERPRETED_ROW) + residual);
+			return profile.maximumIds() < objects
+					&& Anchors.price(profile, residual, false) + prior.coefficient(Feature.OPEN) < scan;
 		}
 
 		// Keep an owned copy while opening each remaining posting.

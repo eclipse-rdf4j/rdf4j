@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -64,6 +65,16 @@ class LmdbJoinedNeedlePayloadTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "full", "oversize", "gap", "cancel", "alias" })
 	void boundsExpansionBeforeOpeningAnyPosting(String mode) throws Exception {
+		checkExpansion(mode, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "full", "oversize", "gap", "cancel", "alias", "overflow" })
+	void boundsRequestFirstExpansionBeforeOpeningAnyPosting(String mode) throws Exception {
+		checkExpansion(mode, true);
+	}
+
+	private static void checkExpansion(String mode, boolean byRequest) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		var request = mock(NativeAdjacency.class);
@@ -76,7 +87,7 @@ class LmdbJoinedNeedlePayloadTest {
 		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(1, true));
 		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(262144));
 		when(source.newProbe(any())).thenReturn(probe, postings);
-		when(probe.adjacency(12, false)).thenReturn(request);
+		when(probe.adjacency(12, byRequest)).thenReturn(request);
 		when(probe.adjacency(13, true)).thenReturn(owner);
 		when(postings.adjacency(11, false)).thenReturn(label);
 		long needle = ValueIds.createId(ValueIds.T_SHORTSTRING, 0x68656c6d04L);
@@ -88,6 +99,18 @@ class LmdbJoinedNeedlePayloadTest {
 		when(request.size(1)).thenReturn(2L);
 		when(request.neighborAt(1, 0)).thenReturn(41L);
 		when(request.neighborAt(1, 1)).thenReturn(42L);
+		if (byRequest) {
+			when(owner.supportsKeyEnumeration()).thenReturn(true);
+			when(owner.keyCount()).thenReturn(2L);
+			when(owner.keyAt(0)).thenReturn(41L);
+			when(owner.keyAt(1)).thenReturn(42L);
+			when(request.find(41)).thenReturn(4L);
+			when(request.find(42)).thenReturn(5L);
+			when(request.size(4)).thenReturn(1L);
+			when(request.size(5)).thenReturn(mode.equals("overflow") ? Long.MAX_VALUE : 1L);
+			when(request.neighborAt(4, 0)).thenReturn(needle);
+			when(request.neighborAt(5, 0)).thenReturn(needle);
+		}
 		var slots = Map.of("s", 0, "o", 1, "needle", 2, "request", 3, "owner", 4);
 		var layout = new NativeSlotLayout(slots, null);
 		layout.freeze(List.of("s", "o", "needle", "request", "owner"));
@@ -117,7 +140,8 @@ class LmdbJoinedNeedlePayloadTest {
 				false, false);
 		var filter = new LmdbNativeCompiledBoolean(6L, input -> LmdbNativeTruth.TRUE, plan);
 		var join = new MultiJoinPlan(new SlotPlan[] { pattern(0, 11, 1), pattern(3, 12, 2),
-				pattern(3, 13, mode.equals("alias") ? 0 : 4) }, new MaskedFilter[] { new MaskedFilter(filter, 6L) });
+				pattern(3, 13, mode.equals("alias") ? 0 : 4, byRequest ? 64 : 262144) },
+				new MaskedFilter[] { new MaskedFilter(filter, 6L) });
 		var before = row.slots.clone();
 		if (mode.equals("cancel")) {
 			assertThatThrownBy(() -> LmdbNativeLexicalCandidates.NeedleValues.open(join, row))
@@ -156,9 +180,13 @@ class LmdbJoinedNeedlePayloadTest {
 	}
 
 	private static PatternPlan pattern(int subject, long predicate, int object) {
+		return pattern(subject, predicate, object, 262144);
+	}
+
+	private static PatternPlan pattern(int subject, long predicate, int object, long rows) {
 		return new PatternPlan(Term.slot(subject), Term.constant(predicate), Term.slot(object), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, null, "", null, 262144D, null,
-				new PatternPlan.Population(262144, -1, -1));
+				ContextConstraint.UNRESTRICTED, false, null, "", null, rows, null,
+				new PatternPlan.Population(rows, -1, -1));
 	}
 
 	@Test
@@ -210,6 +238,22 @@ class LmdbJoinedNeedlePayloadTest {
 				c.add(b, submits, first);
 				c.add(a, submits, second);
 				c.add(b, submits, third);
+				// Only three of the many requests are owned. The second contributes both needles.
+				var broad = vf.createIRI("urn:broad");
+				c.add(first, broad, vf.createLiteral("helm"));
+				c.add(first, broad, vf.createLiteral("helm"), graph);
+				c.add(second, broad, vf.createLiteral("helm"));
+				c.add(second, broad, vf.createLiteral("quar"));
+				c.add(third, broad, vf.createLiteral("quar"));
+				for (int i = 0; i < 70; i++) {
+					c.add(vf.createIRI("urn:idle" + i), broad, vf.createLiteral("idle" + i));
+				}
+				c.add(vf.createIRI("urn:idle"), broad, vf.createLiteral(17));
+				var mixed = vf.createIRI("urn:mixed");
+				c.add(first, mixed, a);
+				c.add(vf.createIRI("urn:idle"), mixed, b);
+				c.add(third, vf.createIRI("urn:excluded"), a);
+				c.add(vf.createIRI("urn:empty"), owner, a);
 				c.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
@@ -219,6 +263,33 @@ class LmdbJoinedNeedlePayloadTest {
 			// Seven helm rows (2 x 3 + 1) times three labels, plus four quartz matches.
 			assertAll(() -> check(actual, generic, OWNER + SEARCH + LABEL, 25, true),
 					() -> check(actual, generic, LABEL + SEARCH + "?owner <urn:submits> ?request . ", 25, true));
+			String broad = SEARCH.replace("urn:search", "urn:broad");
+			check(actual, generic, OWNER + broad + LABEL, 29, true);
+			check(actual, generic, "?owner <urn:submits> ?request . " + broad + LABEL, 29, true);
+			check(actual, generic, OWNER.replace("urn:owner", "urn:mixed") + broad + LABEL, 6, false);
+			String selected = OWNER + broad + LABEL;
+			String clipped = "SELECT * WHERE { " + selected + FILTER + " }"
+					+ " ORDER BY ?request ?owner ?needle ?s ?o LIMIT 7";
+			try (var a = actual.prepareTupleQuery(clipped).evaluate();
+					var b = generic.prepareTupleQuery(clipped).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(7).containsExactlyElementsOf(QueryResults.asList(b));
+			}
+			String negative = "SELECT * WHERE { " + selected + FILTER
+					+ " FILTER NOT EXISTS { ?request <urn:excluded> ?blocked } }";
+			try (var a = actual.prepareTupleQuery(negative).evaluate();
+					var b = generic.prepareTupleQuery(negative).evaluate()) {
+				assertThat(QueryResults.asList(a)).hasSize(25)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			var previous = LmdbNativeHashJoin.queryMemoryOverride;
+			try {
+				var budget = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				check(actual, generic, selected, 29, false);
+				assertThat(budget.usedBytes()).isZero();
+			} finally {
+				LmdbNativeHashJoin.queryMemoryOverride = previous;
+			}
 		} finally {
 			try {
 				repository.shutDown();
@@ -233,11 +304,13 @@ class LmdbJoinedNeedlePayloadTest {
 		String where = " WHERE { " + patterns + FILTER + " }";
 		var select = actual.prepareTupleQuery("SELECT *" + where);
 		var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+		long before = NativeExpressionDomain.EVALUATIONS.get();
 		try (var a = select.evaluate(); var b = generic.prepareTupleQuery("SELECT *" + where).evaluate()) {
 			assertThat(QueryResults.asList(a)).as(patterns)
 					.hasSize(expected)
 					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
 		}
+		long middle = NativeExpressionDomain.EVALUATIONS.get();
 		try (var a = count.evaluate();
 				var b = generic.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where).evaluate()) {
 			assertThat(QueryResults.asList(a)).as(patterns)
@@ -246,9 +319,12 @@ class LmdbJoinedNeedlePayloadTest {
 					.satisfies(row -> assertThat(row.getValue("n").stringValue())
 							.isEqualTo(Integer.toString(expected)));
 		}
+		long after = NativeExpressionDomain.EVALUATIONS.get();
 		String rows = select.explain(Explanation.Level.Telemetry).toString();
 		String total = count.explain(Explanation.Level.Telemetry).toString();
 		if (postings) {
+			assertThat(middle - before).as("SELECT residual checks").isEqualTo(4);
+			assertThat(after - middle).as("COUNT residual checks").isEqualTo(4);
 			assertAll(() -> assertThat(rows).as(patterns)
 					.containsPattern("lexicalCandidateScansActual=2\\b")
 					.containsPattern("lexicalCandidateIdsActual=4\\b")
