@@ -19,6 +19,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.BitSet;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -73,6 +74,89 @@ class LmdbLexicalPostingPressureTest {
 		assertThat(standalone.refused).isZero();
 	}
 
+	@Test
+	@RestoreSystemProperties
+	void foldedTailsLeaveRoomForSelectiveLabelPostings() throws Exception {
+		// Match the replay's residual bytes per label, with digits disabled in both builds.
+		long room = (420L << 20) * KEYS / 6_951_500;
+		build(LIMIT, false, 1, true);
+		build(room, false, 1, true);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void foldedExpansionReservesTheUnsampledPopulation() throws Exception {
+		// Worker and publication space consume slightly more than one byte per key.
+		// Cross the net 64-byte forecast without room for eight batches per common triple.
+		build(65L * KEYS, false, 1, true);
+		build(66L * KEYS, false, 1, true);
+	}
+
+	private static final int PER_STEM = KEYS / 32;
+	private static final int CANDIDATES = 1566;
+	private static final int HITS = 85;
+	private static final String LONG_WORD = "electroencephalography";
+
+	private static long literal(int index) {
+		return ValueIds.createId(ValueIds.T_LITERAL, index + 1);
+	}
+
+	private static void populateFolded(LmdbCharacterSummary summary) {
+		// Each group finishes before the next one opens. Sixteen isolated ASCII triples
+		// per group exercise sealed folded lists without generating five-letter anchors.
+		for (int group = 0; group < KEYS / PER_STEM; group++) {
+			var stems = new StringBuilder();
+			for (int slot = 0; slot < 16; slot++) {
+				int code = group * 16 + slot;
+				stems.append((char) ('a' + (code >>> 6)))
+						.append((char) ('a' + ((code >>> 3) & 7)))
+						.append((char) ('a' + (code & 7)))
+						.append('#');
+			}
+			String prefix = stems.toString();
+			for (int i = group * PER_STEM; i < (group + 1) * PER_STEM; i++) {
+				// Late decoys share every folded triple with helmet but fail the residual.
+				String suffix = i >= KEYS - HITS ? "helmet#" + LONG_WORD + "#倀一"
+						: i >= KEYS - CANDIDATES ? "helme#elmet" : "";
+				char[] value = (prefix + i + "#" + suffix).toCharArray();
+				summary.add(literal(i), value, value.length, value.length, 1);
+			}
+		}
+	}
+
+	private static void checkFolded(LmdbCharacterSummary summary, boolean roomy) {
+		long aaa = (((long) 'a' << 42) | ('a' << 21) | 'a') + 1;
+		assertThat(summary.trigram(aaa)).isEqualTo(PER_STEM);
+		if (roomy) {
+			checkBatch(summary, "aaa", 0, PER_STEM);
+		}
+		long[] expected = new long[CANDIDATES];
+		for (int i = 0; i < expected.length; i++) {
+			expected[i] = literal(KEYS - CANDIDATES + i);
+		}
+		assertThat(summary.candidates("helmet", false)).containsExactly(expected);
+		checkBatch(summary, LONG_WORD, KEYS - HITS, HITS);
+		checkBatch(summary, "倀一", KEYS - HITS, HITS);
+	}
+
+	private static void checkBatch(LmdbCharacterSummary summary, String needle, int first, int count) {
+		var cursor = summary.candidateBatches(needle, false, () -> {
+		});
+		assertThat(cursor).as(needle).isNotNull();
+		var found = new BitSet(count);
+		long[] batch = new long[4096];
+		int n;
+		while ((n = cursor.applyAsInt(batch)) > 0) {
+			for (int i = 0; i < n; i++) {
+				int offset = Math.toIntExact(ValueIds.getValue(batch[i]) - 1 - first);
+				assertThat(offset).as(needle).isBetween(0, count - 1);
+				assertThat(found.get(offset)).as(needle).isFalse();
+				found.set(offset);
+			}
+		}
+		assertThat(found.cardinality()).as(needle).isEqualTo(count);
+	}
+
 	private record Result(long events, long incomplete, boolean hit, int digitHits, long refused, long peak) {
 	}
 
@@ -81,6 +165,10 @@ class LmdbLexicalPostingPressureTest {
 	}
 
 	private static Result build(long room, boolean digits, int predicates) throws Exception {
+		return build(room, digits, predicates, false);
+	}
+
+	private static Result build(long room, boolean digits, int predicates, boolean folded) throws Exception {
 		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits));
 		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
@@ -96,7 +184,11 @@ class LmdbLexicalPostingPressureTest {
 		when(reader.accept(anyLong(), anyLong())).thenAnswer(call -> {
 			int predicate = (int) ValueIds.getValue(call.getArgument(0)) - 1;
 			summaries[predicate] = current.get();
-			populate(predicate, current.get());
+			if (folded) {
+				populateFolded(current.get());
+			} else {
+				populate(predicate, current.get());
+			}
 			return true;
 		});
 		var sealed = mock(ImmutablePagedQuadCsfIndex.class);
@@ -130,6 +222,10 @@ class LmdbLexicalPostingPressureTest {
 					account.highWaterBytes() - (LIMIT - room));
 			assertThat(account.searchHeapRefusals()).isZero();
 			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(LIMIT);
+			if (folded) {
+				assertThat(result.refused).as("room %s, peak %s", room, result.peak).isZero();
+				checkFolded(summaries[0], room == LIMIT);
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		return result;

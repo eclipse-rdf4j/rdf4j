@@ -20,6 +20,7 @@ import java.util.function.ObjLongConsumer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 
 /** Worker-local during construction. Only complete, immutable quad histograms reach readers. */
 final class LmdbLanguageHistogram implements AutoCloseable {
@@ -370,7 +371,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private LmdbTrigramIndex.Saturation saturations;
 		private final IntToLongFunction trigramKeys;
 		private final IntPredicate collectWinners;
-		private final int coverage;
+		private final Sampling sampling;
 		private final long minimumTextKeys;
 		private final long minimumDigitKeys;
 		private final Alphabet alphabet;
@@ -395,15 +396,15 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
 				int coverage, IntPredicate collectWinners, long minimumTextKeys) {
-			this(account, length, next, trigramKeys, coverage, collectWinners, minimumTextKeys, 0);
+			this(account, length, next, trigramKeys, new Sampling(coverage), collectWinners, minimumTextKeys, 0);
 		}
 
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
-				int coverage, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys) {
+				Sampling sampling, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys) {
 			this.minimumDigitKeys = minimumDigitKeys;
 			this.minimumTextKeys = minimumTextKeys;
 			this.collectWinners = collectWinners;
-			this.coverage = coverage;
+			this.sampling = sampling;
 			this.account = account;
 			this.next = next;
 			leader = next == null ? this : next.leader;
@@ -462,7 +463,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				characters[slot] = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS);
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
 				if (keys > 0 && keys >= minimumTextKeys) {
-					characters[slot].enableTrigrams(account, coverage, keys, alphabet, keys >= minimumDigitKeys);
+					characters[slot].enableTrigrams(account, sampling, keys, alphabet, keys >= minimumDigitKeys);
 					if (leader.parallel && characters[slot].hasTrigrams()
 							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
 						characters[slot].shareSaturation(leader.saturation(slot));

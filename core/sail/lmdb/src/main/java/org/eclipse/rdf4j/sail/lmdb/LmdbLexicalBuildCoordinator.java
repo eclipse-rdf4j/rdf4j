@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalFragmentCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -917,7 +918,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private LmdbLanguageHistogram.Worker languageWorkers;
 	private ImmutablePagedQuadCsfIndex sealed;
-	private int anchorCoverage;
+	private Sampling sampling = new Sampling(0);
 	private boolean noPostingDemand;
 
 	private static final long MIN_POSTING_KEYS = 262144;
@@ -929,9 +930,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// which do not shrink with the sample. If the combined forecast exceeds available space,
 	// prioritize domains too large for the run cache. Otherwise keep the smaller predicates
 	// eligible even when more heap would allow their entire scan to use compressed runs.
-	private int anchorCoverage(ImmutablePagedQuadCsfIndex index) {
+	private Sampling postingSampling(ImmutablePagedQuadCsfIndex index) {
 		if (index == null) {
-			return 0;
+			return new Sampling(0);
 		}
 		long priorityMinimum = Math.max(MIN_POSTING_KEYS, runsBudget.estimatedKeyCapacity() + 1);
 		long keys = 0;
@@ -972,15 +973,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				long forecast = keys * 64;
 				int partial = (int) ((double) (available - forecast) / forecast * LmdbLexicalAnchors.ALL);
 				if (partial > 0) {
-					return partial;
+					return new Sampling(partial);
 				}
 			}
 			minimumPostingKeys = priorityMinimum;
 			keys = priorityKeys;
 		}
-		return keys == 0 ? 0
+		int coverage = keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
 						(double) sampleBytes / keys / 64 * LmdbLexicalAnchors.ALL);
+		// Anchors use half the available bytes. Grow common folded lists only from the
+		// surplus above one full forecast, just like the partial case above. Short lists
+		// remain eligible throughout. This avoids opening eight batches at the threshold.
+		return new Sampling(coverage, Math.max(0, 2 * coverage - LmdbLexicalAnchors.ALL));
 	}
 
 	// A single failed growth can invalidate a fingerprint for the entire build. Forecast
@@ -1008,7 +1013,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 
 	private synchronized LmdbLanguageHistogram.Worker newLanguageWorker() {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
-				this::trigramKeys, anchorCoverage, slot -> sealed != null
+				this::trigramKeys, sampling, slot -> sealed != null
 						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
 				minimumPostingKeys, minimumDigitKeys);
 		return languageWorkers;
@@ -1409,7 +1414,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			return;
 		}
 		if (!transferred) {
-			anchorCoverage = anchorCoverage(index);
+			sampling = postingSampling(index);
 		}
 		sealed = index;
 		generationStart = System.nanoTime();
@@ -1418,7 +1423,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		if (transferred) {
 			// The merge has now proved which predicates need only one physical posting index.
-			anchorCoverage = anchorCoverage(index);
+			sampling = postingSampling(index);
 			launchDeferredWorkers();
 		} else {
 			while (idle < workers) {
@@ -1654,7 +1659,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				refusals,
 				discarded || mapIncomplete, peakActive, installedEligible,
 				summaries == null ? 0 : summaries.runPages, summaries == null ? 0 : summaries.runBytes,
-				anchorCoverage, LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes,
+				sampling.anchors(), LmdbLexicalAnchors.ALL, trigramIndexes, missingBlocks, anchorBytes,
 				layout.incompleteBuckets(),
 				account.searchHeapRefusals() - initialSearchHeapRefusals,
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,

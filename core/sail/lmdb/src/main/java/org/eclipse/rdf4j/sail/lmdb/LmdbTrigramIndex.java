@@ -94,6 +94,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// workers that started before the second reader joined can only delay saturation.
 	static final class Saturation implements AutoCloseable {
 		private static final int SLOTS = 26 * 26 * (26 + 3);
+		private static final int CREDITS_PER_BATCH = POSTING_LIMIT / 256;
 		final int slot;
 		final Saturation next;
 		private final Charge charge;
@@ -122,9 +123,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
+		private boolean saturated(int position, int limit) {
+			return batches.get(position) > limit * CREDITS_PER_BATCH;
+		}
+
 		boolean exceeded(int position, int limit) {
-			int maximum = limit * POSTING_LIMIT / 256;
-			return batches.get(position) > maximum || batches.incrementAndGet(position) > maximum;
+			return saturated(position, limit) || batches.incrementAndGet(position) > limit * CREDITS_PER_BATCH;
 		}
 
 		@Override
@@ -155,6 +159,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			pendingCharge = null;
 			pending = null;
 			saturation = null;
+		}
+	}
+
+	record Sampling(int anchors, int folded) {
+		Sampling(int anchors) {
+			this(anchors, anchors);
+		}
+
+		private int foldedBatches() {
+			return Math.max(1, folded * MAX_BATCHES / LmdbLexicalAnchors.ALL);
 		}
 	}
 
@@ -200,6 +214,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet,
 			boolean allowDigits) {
+		return create(account, new Sampling(coverage), keys, alphabet, allowDigits);
+	}
+
+	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys, Alphabet alphabet,
+			boolean allowDigits) {
 		int[] extra = alphabet.extra;
 		if (extra.length > MAX_EXTRA) {
 			return null;
@@ -209,8 +228,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int size = (n * n * (n + 1) + f * f * (f + 3) + MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
-		var index = allocate(account, extra, size, coverage, keys <= 128L * MIXED_BUCKETS);
-		if (index != null && !index.outsideLetters && extra.length == 0 && coverage > 0
+		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
+		if (index != null && !index.outsideLetters && extra.length == 0 && sampling.anchors() > 0
 				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions")) {
 			try {
 				index.mixedRegions = LmdbLexicalAnchors.mixedRegions(account);
@@ -229,7 +248,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// No text directory means unknown coverage for every ordinary window, including
 	// absent keys. A zero anchor sampling rate alone still collects short text lists.
 	static LmdbTrigramIndex digitsOnly(LmdbAdjacencyMemoryAccount account, long keys, Alphabet alphabet) {
-		return digitsEnabled() ? enableDigits(allocate(account, alphabet.extra, 0, 0, false), keys) : null;
+		return digitsEnabled() ? enableDigits(allocate(account, alphabet.extra, 0, new Sampling(0), false), keys)
+				: null;
 	}
 
 	private static LmdbTrigramIndex enableDigits(LmdbTrigramIndex index, long keys) {
@@ -257,7 +277,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// A fold borrows immutable blocks by position. Only a fresh build can choose another alphabet.
 	// Start with unrestricted anchors so merge can retain the original coverage and payload directly.
 	LmdbTrigramIndex emptyForFold(LmdbAdjacencyMemoryAccount account) {
-		return hasCoverage() ? allocate(account, extra, blocks.length, LmdbLexicalAnchors.ALL, outsideLetters)
+		return hasCoverage()
+				? allocate(account, extra, blocks.length, new Sampling(LmdbLexicalAnchors.ALL), outsideLetters)
 				: null;
 	}
 
@@ -272,18 +293,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
-			int coverage, boolean outsideLetters) {
+			Sampling sampling, boolean outsideLetters) {
 		var charge = reserve(account, 768L + size * 10L);
 		if (charge == null) {
 			return null;
 		}
 		try {
 			var index = new LmdbTrigramIndex(account, charge, extra, size);
-			index.anchors.restrict(coverage);
+			index.anchors.restrict(sampling.anchors());
 			index.outsideLetters = outsideLetters;
-			// The same pressure estimate must govern the much larger folded posting lists.
-			// Always allow the short list. Additional batches compete with page publication.
-			index.batchLimit = Math.max(1, coverage * MAX_BATCHES / LmdbLexicalAnchors.ALL);
+			index.batchLimit = sampling.foldedBatches();
 			return index;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
@@ -1253,7 +1272,29 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// A peer may have crossed the merged limit since our last credit. Drop only our own lists,
+	// leaving weighted counts intact. This needs no allocation even when trimming cannot grow a copy.
+	private void releaseSaturatedPostings() {
+		if (saturation == null) {
+			return;
+		}
+		for (int index = foldedBase; index < mixedBase; index++) {
+			int page = index >>> SHIFT;
+			Block block = blocks[page];
+			if (block == null || borrowed[page]) {
+				continue;
+			}
+			int slot = index & (WIDTH - 1);
+			Posting list = block.postings[slot];
+			if (list != null && list.owner == block.owner
+					&& saturation.saturated(index - foldedBase, index < wildcardBase ? batchLimit : 1)) {
+				block.invalidate(slot);
+			}
+		}
+	}
+
 	void trimPausedPostings() {
+		releaseSaturatedPostings();
 		if (!anchors.trimPausedPostings() || (mixedRegions != null && !mixedRegions.trimPausedPostings())) {
 			return;
 		}
@@ -1265,6 +1306,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void sealWorker() {
+		releaseSaturatedPostings();
 		detachSaturation();
 		if (digitSample != null) {
 			discardDigits();

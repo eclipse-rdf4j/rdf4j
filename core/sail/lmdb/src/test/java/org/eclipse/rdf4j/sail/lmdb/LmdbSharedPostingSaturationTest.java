@@ -24,6 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSharedPostingSaturationTest {
@@ -211,6 +213,214 @@ class LmdbSharedPostingSaturationTest {
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,256", "true,256", "false,512", "true,512" })
+	void idleWriterReclaimsOnlyGloballySaturatedWildcards(boolean seal, int peerIds) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var a = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 10_000_000, alphabet, false);
+				var b = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(a);
+			assertNotNull(b);
+			long empty = a.bytes();
+			a.shareSaturation(shared);
+			long pending = a.bytes() - empty;
+			assertTrue(pending > 0);
+			b.shareSaturation(shared);
+			assertEquals(empty + pending, b.bytes());
+
+			// A has 15 credits and four live 4096-capacity tails. Only B can supply credit 17.
+			char[] label = "abc".toCharArray();
+			long folded = 0x5000_0000_0061_6263L;
+			int local = 3840;
+			long[] ids = new long[local + peerIds];
+			Arrays.setAll(ids, i -> i + 1L);
+			for (int i = 0; i < local; i++) {
+				a.adjust(ids[i], label, 3, 2, true, true);
+			}
+			long[] localIds = Arrays.copyOf(ids, local);
+			assertArrayEquals(localIds, a.candidates("ab.", false));
+			for (int i = local; i < ids.length; i++) {
+				b.adjust(ids[i], label, 3, 3, true, true);
+			}
+			boolean saturated = ids.length > 4096;
+			if (saturated) {
+				assertNull(b.candidates("ab.", false));
+			} else {
+				assertArrayEquals(Arrays.copyOfRange(ids, local, ids.length), b.candidates("ab.", false));
+			}
+
+			long before = account.totalChargedBytes();
+			long privateBytes = a.bytes();
+			long peerBytes = b.bytes();
+			long refund = (seal ? pending : 0) + (saturated ? 3L * (256 + 4096 * Long.BYTES) : 0);
+			// No room for replacement arrays. Repeated checks must neither spend credits nor refund twice.
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				for (int pass = 0; pass < 2; pass++) {
+					if (seal) {
+						a.sealWorker();
+					} else {
+						a.trimPausedPostings();
+					}
+					assertEquals(before - refund, account.totalChargedBytes());
+					assertEquals(privateBytes - refund, a.bytes());
+					assertEquals(peerBytes, b.bytes());
+					assertEquals(0, account.searchBudgetRefusals());
+				}
+			} finally {
+				account.clearRefusalForTest();
+			}
+			for (String wildcard : new String[] { "ab.", "a.c", ".bc" }) {
+				if (saturated) {
+					assertNull(a.candidates(wildcard, false));
+				} else {
+					assertArrayEquals(localIds, a.candidates(wildcard, false));
+				}
+			}
+			assertEquals(2L * local, a.count(ABC));
+			assertEquals(2L * local, a.count(folded));
+			assertArrayEquals(localIds, a.candidates("abc", false));
+			assertEquals(3L * peerIds, b.count(ABC));
+			assertEquals(3L * peerIds, b.count(folded));
+			assertArrayEquals(Arrays.copyOfRange(ids, local, ids.length), b.candidates("abc", false));
+
+			a.sealWorker();
+			b.sealWorker();
+			a.absorbWorker(b);
+			assertEquals(2L * local + 3L * peerIds, a.count(ABC));
+			assertEquals(2L * local + 3L * peerIds, a.count(folded));
+			if (saturated) {
+				assertNull(a.candidates("ab.", false));
+				assertNull(a.candidateBatches("ab.", false, null));
+				var batches = a.candidateBatches("abc", false, null);
+				assertNotNull(batches);
+				long[] batch = new long[4096];
+				long[] actual = new long[ids.length];
+				int size = 0;
+				for (int n; (n = batches.applyAsInt(batch)) != 0;) {
+					assertTrue(n > 0 && n <= actual.length - size);
+					System.arraycopy(batch, 0, actual, size, n);
+					size += n;
+				}
+				assertEquals(ids.length, size);
+				Arrays.sort(actual);
+				assertArrayEquals(ids, actual);
+			} else {
+				assertArrayEquals(ids, a.candidates("ab.", false));
+				assertArrayEquals(ids, a.candidates("abc", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	@CsvSource({ "false,256", "true,256", "false,512", "true,512" })
+	void idleWriterReclaimsSealedFoldedChainOnlyPastSecondBatch(boolean seal, int peerIds) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 8;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var a = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var b = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(a);
+			assertNotNull(b);
+			long empty = a.bytes();
+			a.shareSaturation(shared);
+			long pending = a.bytes() - empty;
+			assertTrue(pending > 0);
+			b.shareSaturation(shared);
+			assertEquals(empty + pending, b.bytes());
+
+			// A owns one packed block and a 3840-ID tail. B alone supplies credit 32 or 33.
+			int local = 7936;
+			char[] label = "abc".toCharArray();
+			long folded = 0x5000_0000_0061_6263L;
+			for (int i = 1; i <= local; i++) {
+				a.adjust(i, label, 3, 2, true, true);
+			}
+			for (int i = 1; i <= peerIds; i++) {
+				b.adjust(local + i, label, 3, 3, true, true);
+			}
+			assertFoldedRange(a, local);
+			boolean saturated = local + peerIds > 8192;
+			long before = account.totalChargedBytes();
+			long own = a.bytes();
+			long peer = b.bytes();
+			long packed = 256L + 4096L * Character.BYTES;
+			long tail = 256L + 4096L * Long.BYTES;
+			long refund = (seal ? pending : 0) + (saturated ? packed + tail : 0);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				for (int pass = 0; pass < 2; pass++) {
+					if (seal) {
+						a.sealWorker();
+					} else {
+						a.trimPausedPostings();
+					}
+					assertEquals(before - refund, account.totalChargedBytes());
+					assertEquals(own - refund, a.bytes());
+					assertEquals(peer, b.bytes());
+					assertEquals(0, account.searchBudgetRefusals());
+				}
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertEquals(2L * local, a.count(ABC));
+			assertEquals(2L * local, a.count(folded));
+			assertEquals(3L * peerIds, b.count(folded));
+			if (saturated) {
+				assertNull(a.candidateBatches("abc", false, null));
+				assertNull(a.candidates("abc", false));
+			} else {
+				assertFoldedRange(a, local);
+			}
+
+			// Resume only a paused writer. A new value must not resurrect a partial inclusion list.
+			boolean resume = !seal && saturated;
+			if (resume) {
+				a.adjust(local + peerIds + 1L, label, 3, 5, true, true);
+				assertNull(a.candidates("abc", false));
+				assertNull(a.candidateBatches("abc", false, null));
+			}
+			a.sealWorker();
+			b.sealWorker();
+			a.absorbWorker(b);
+			long total = 2L * local + 3L * peerIds + (resume ? 5 : 0);
+			assertEquals(total, a.count(ABC));
+			assertEquals(total, a.count(folded));
+			if (saturated) {
+				assertNull(a.candidates("abc", false));
+				assertNull(a.candidateBatches("abc", false, null));
+			} else {
+				assertFoldedRange(a, local + peerIds);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void assertFoldedRange(LmdbTrigramIndex index, int count) {
+		var batches = index.candidateBatches("abc", false, null);
+		assertNotNull(batches);
+		long[] batch = new long[4096];
+		long[] actual = new long[count];
+		int size = 0;
+		for (int n; (n = batches.applyAsInt(batch)) != 0;) {
+			assertTrue(n > 0 && n <= actual.length - size);
+			System.arraycopy(batch, 0, actual, size, n);
+			size += n;
+		}
+		assertEquals(count, size);
+		Arrays.sort(actual);
+		for (int i = 0; i < count; i++) {
+			assertEquals(i + 1L, actual[i]);
+		}
 	}
 
 	@Test

@@ -16,6 +16,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
@@ -157,8 +158,13 @@ final class LmdbCharacterSummary implements AutoCloseable {
 
 	void enableTrigrams(LmdbAdjacencyMemoryAccount account, int coverage, long keys, Alphabet alphabet,
 			boolean allowDigits) {
+		enableTrigrams(account, new Sampling(coverage), keys, alphabet, allowDigits);
+	}
+
+	void enableTrigrams(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys, Alphabet alphabet,
+			boolean allowDigits) {
 		if (weight == 0 && trigrams == null) {
-			trigrams = LmdbTrigramIndex.create(account, coverage, keys, alphabet, allowDigits);
+			trigrams = LmdbTrigramIndex.create(account, sampling, keys, alphabet, allowDigits);
 		}
 	}
 
