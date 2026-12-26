@@ -462,6 +462,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				&& (producesNode(normalizedSubjectVar, name) || producesNode(normalizedObjectVar, name));
 	}
 
+	boolean producesObject(StatementPattern pattern, TripleSource source, String name) {
+		return pattern == statementPatternForMetrics && source == tripleSource
+				&& producesNode(normalizedObjectVar, name);
+	}
+
 	private static boolean producesNode(Var variable, String name) {
 		// The normalized slots, rather than syntax, reflect duplicate-name elimination and inlined values.
 		return variable != null && variable.getClass() == Var.class && !variable.hasValue() && !variable.isConstant()
