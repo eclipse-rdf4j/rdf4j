@@ -255,7 +255,9 @@ public class OrderIterator extends DelayedIteration<BindingSet> {
 					decrement(list.size() - queue.size());
 					list = new ArrayList<>(list.size());
 					checkOwnership(ownership);
-					if (threshold == null && serialized.stream().mapToLong(SerializedQueue::size).sum() >= sortLimit) {
+					// Runs can share distinct rows, so their sizes do not prove that enough distinct rows are known.
+					if (!sortDistinct && threshold == null
+							&& serialized.stream().mapToLong(SerializedQueue::size).sum() >= sortLimit) {
 						Stream<E> stream = serialized.stream().map(SerializedQueue::peekLast);
 						threshold = stream.sorted(comparator).skip(serialized.size() - 1).findFirst().orElseThrow();
 					}
