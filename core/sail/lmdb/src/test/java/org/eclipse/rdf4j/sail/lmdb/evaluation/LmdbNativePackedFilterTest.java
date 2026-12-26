@@ -1051,6 +1051,45 @@ class LmdbNativePackedFilterTest {
 							+ "FILTER(HOURS(?x) = HOURS(?y)) }", route, false);
 				}
 			}
+			// Local fields are still total when some roots have no offset. Ordering the original
+			// dateTimes can be indeterminate, even when both predicates have the same mix of zones.
+			var local = VF.createLiteral("2000-01-01T00:00:00", CoreDatatype.XSD.DATETIME);
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				con.add(s, x, local);
+				con.add(s, y, local);
+				con.add(s, VF.createIRI("urn:date"), VF.createLiteral("2001-12-31Z", CoreDatatype.XSD.DATE));
+				con.add(s, VF.createIRI("urn:utc"), times.get(3));
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.foldHead(store);
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String body = select + inputs + "FILTER(";
+				checkPair(actual, generic, body + "?x < ?y) }", route, false);
+				checkPair(actual, generic, body.replace("urn:y", "urn:third") + "?x < ?y) }", route, false);
+				// The zoned third producer removes the unzoned ?x from the final join, but either
+				// producer can bind ?x first. The opposite slot is always zoned.
+				String shared = select + " WHERE { ?s <urn:x> ?x . ?s <urn:third> ?x . ?s <urn:utc> ?y FILTER(";
+				checkPair(actual, generic, shared + "?x < ?y) }", route, false);
+				for (String condition : List.of("YEAR(?x) = YEAR(?y)", "HOURS(?y) > HOURS(?x)",
+						"SECONDS(?x) < SECONDS(?y)")) {
+					String plan = checkPair(actual, generic, body + condition + ") }", route, true);
+					String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(plan).as(condition).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+				}
+				checkPair(actual, generic, shared + "YEAR(?x) < YEAR(?y)) }", route, true);
+				checkPair(actual, generic, body.replace("urn:y", "urn:date") + "MONTH(?y) = MONTH(?x)) }",
+						route, true);
+			}
+			for (var con : List.of(actual, generic)) {
+				con.add(s, x, exception);
+			}
+			AdjacencyEngagementTestAccess.foldHead(store);
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < SECONDS(?y)) }", route, false);
+			}
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();

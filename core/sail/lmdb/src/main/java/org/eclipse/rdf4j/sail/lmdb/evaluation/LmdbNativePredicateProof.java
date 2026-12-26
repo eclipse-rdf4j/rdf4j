@@ -946,6 +946,7 @@ final class LmdbNativePredicateProof {
 
 	private record PairDomain(int type, int zone, int scales) {
 		private static final int VARIABLE_OFFSET = -1;
+		private static final int CIVIL_ONLY = -2;
 
 		static PairDomain from(NativeAdjacency view) {
 			if (view.hasOrderedIntegerDomain()) {
@@ -986,6 +987,12 @@ final class LmdbNativePredicateProof {
 					int type = datatype == CoreDatatype.XSD.DATETIME ? ValueIds.T_DATETIME : ValueIds.T_DATETIMESTAMP;
 					return new PairDomain(type, VARIABLE_OFFSET, 0);
 				}
+				// The totals certify every packed calendar. Extracting a local field never needs
+				// to compare instants, even when only some of the values carry an offset.
+				if (totals != null && datatype != CoreDatatype.XSD.DATETIMESTAMP) {
+					int type = datatype == CoreDatatype.XSD.DATE ? ValueIds.T_DATE : ValueIds.T_DATETIME;
+					return new PairDomain(type, CIVIL_ONLY, 0);
+				}
 			}
 			return null;
 		}
@@ -995,13 +1002,19 @@ final class LmdbNativePredicateProof {
 		}
 
 		private boolean compatibleZones(PairDomain other) {
+			if (zone == CIVIL_ONLY || other.zone == CIVIL_ONLY) {
+				return false;
+			}
 			return zone == other.zone || dateTime() && zone != LmdbNativePackedCalendar.NO_TIMEZONE_BITS
 					&& other.zone != LmdbNativePackedCalendar.NO_TIMEZONE_BITS;
 		}
 
 		PairDomain combine(PairDomain other) {
-			if (other == null || type != other.type || !compatibleZones(other)) {
+			if (other == null || type != other.type) {
 				return null;
+			}
+			if (!compatibleZones(other)) {
+				return LmdbNativePackedCalendar.supportsType(type) ? new PairDomain(type, CIVIL_ONLY, 0) : null;
 			}
 			return new PairDomain(type, zone == other.zone ? zone : VARIABLE_OFFSET, scales | other.scales);
 		}
