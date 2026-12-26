@@ -2,9 +2,10 @@
 
 The [RDF4J extension](rdf4j-extension/README.md) adds 18 separately scored label-search queries.
 
-The [26 December format-10 results](rdf4j-extension/lexical-options/feature-first-46b2d642.md)
-compare feature-first postings on and off across the original queries, the extension and
-18 additional search controls.
+The [enabled-first run](rdf4j-extension/lexical-options/feature-first-06e42de7.md) and
+[earlier control-first run](rdf4j-extension/lexical-options/feature-first-46b2d642.md)
+compare feature-first postings on the same format-10 dataset. Each comparison includes
+the original queries, the extension and 18 additional search controls.
 
 See the [fresh format-10 bulk load](format-10-load.md) for import times and storage costs.
 

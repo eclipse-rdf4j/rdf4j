@@ -1,7 +1,8 @@
 # RDF4J extension
 
-See the [26 December feature-first comparison](lexical-options/feature-first-46b2d642.md)
-for the latest full run on format 10, with first and repeated requests for each query.
+The [enabled-first comparison](lexical-options/feature-first-06e42de7.md) and the
+[control-first comparison](lexical-options/feature-first-46b2d642.md) report initial and
+repeated requests for each query. They used separate RDF4J revisions on format 10.
 
 Earlier runs include [Truthy readiness and search](native-69e07545.md),
 [lexical search and reader reuse](native-a3fa0917.md),
