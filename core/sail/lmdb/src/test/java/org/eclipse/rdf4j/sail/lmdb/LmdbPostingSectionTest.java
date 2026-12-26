@@ -56,7 +56,7 @@ class LmdbPostingSectionTest {
 	@TempDir
 	File dir;
 
-	private static LmdbStoreConfig config(boolean enable) {
+	static LmdbStoreConfig config(boolean enable) {
 		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(enable)
 				.setDirectAdjacencyMode(enable ? DirectAdjacencyMode.PREFER : DirectAdjacencyMode.DISABLED)
@@ -213,7 +213,7 @@ class LmdbPostingSectionTest {
 	 * Build an alternative posting version on an unpublished fixture. The descriptor framing and the native transaction
 	 * are both verified on ordinary open. No already sealed store is modified.
 	 */
-	private void writeEarlierPostings() throws Exception {
+	void writeImage(boolean stale) throws Exception {
 		seed();
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
@@ -236,7 +236,7 @@ class LmdbPostingSectionTest {
 				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertTrue(plane.characters.hasTrigrams());
 				byte[] descriptor = files.save(base, lineage.scoped());
-				byte[] revised = otherVersion(root.resolve("adjacency.snapshot.meta"), descriptor);
+				byte[] revised = stale ? otherVersion(root.resolve("adjacency.snapshot.meta"), descriptor) : descriptor;
 				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
 			}
 		} finally {
@@ -245,7 +245,7 @@ class LmdbPostingSectionTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
-	private static byte[] otherVersion(Path file, byte[] digest) throws IOException {
+	static byte[] otherVersion(Path file, byte[] digest) throws IOException {
 		final int frame = 1 << 20;
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
@@ -268,7 +268,7 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void postingUpgradeRetainsFactsAndSurvivesASecondOpen(@TempDir Path scratch) throws Exception {
-		writeEarlierPostings();
+		writeImage(true);
 		Path root = dir.toPath();
 		var payload = root.resolve("adjacency.snapshot");
 		var descriptor = root.resolve("adjacency.snapshot.meta");
@@ -285,7 +285,7 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void damagedOrMissingAuxiliaryFilesOnlyRepairPostings(@TempDir Path scratch) throws Exception {
-		writeEarlierPostings();
+		writeImage(true);
 		Path root = dir.toPath();
 		var payload = root.resolve("adjacency.snapshot");
 		var metadata = root.resolve("adjacency.snapshot.meta");

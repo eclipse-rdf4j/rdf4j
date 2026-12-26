@@ -395,8 +395,15 @@ final class LmdbSnapshotFiles {
 						: null) {
 					input.postings = postings;
 					work.stalePostings = input.declinePostings();
-					LmdbSnapshotCodec.check(!input.declinePostings() || !work.hasReplay);
 					result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
+					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
+						// The codec has authenticated even the skipped posting bytes. Never carry
+						// parent lexical positions through replay. The final geometry gets fresh facts.
+						var obsolete = result.summaries();
+						result.attachSummaries(null);
+						obsolete.close();
+						result.lexicalFinished("unavailable");
+					}
 				}
 				// The codec requires exact EOF on both streams, including the authenticated frame directory.
 				work.descriptorBytes = frames.size;
