@@ -232,7 +232,7 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 				target.open();
 				if (releaseBeforeFinish) {
 					release.countDown();
-					LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+					LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 				}
 				target.close(4L, 4.0d, 4L, 0L, 4L, 0L, 0L, 0L, 0L, 0L,
 						EvaluationStatistics.TerminationClassification.EXHAUSTED);

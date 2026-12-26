@@ -136,7 +136,7 @@ class LmdbPlanCacheRepeatedFilterQueryTest {
 		LmdbPlanCacheRepeatMeasurementTest.load(connection);
 		LmdbStore store = (LmdbStore) repository.getSail();
 		BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "repeated filter query");
-		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 	}
 
 	private static TupleExpr execute(SailRepositoryConnection connection, String query) {

@@ -95,7 +95,7 @@ class LmdbGenericPreboundLearnedFilterCompositionTest {
 			connection.commit();
 		}
 		// These filters are compiled on a current committed read, after startup metadata publication.
-		LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30L, TimeUnit.SECONDS);
 		assertThat(learned().size()).isZero();
 	}
 

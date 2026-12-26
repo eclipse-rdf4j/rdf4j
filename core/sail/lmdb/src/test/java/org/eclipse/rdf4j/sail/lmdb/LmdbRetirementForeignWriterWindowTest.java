@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -34,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -1985,12 +1987,15 @@ class LmdbRetirementForeignWriterWindowTest {
 			assertTrue(awaitScopeAdmissionOrWait(holder, values.scopeAdmissionHeld, held));
 			boolean readerEnteredGate = values.scopeAdmissionHeld.getCount() == 0;
 			values.releaseLiveness.countDown();
-			if (readerEnteredGate) {
-				assertTrue(awaitAssociationWaitOrCompletion(recovery, recovered));
-			} else {
-				assertTrue(awaitNativeOwnersReleased(backing, recovered),
+			if (!readerEnteredGate) {
+				// The recovery may already be finished here. What it did with the gate shows at the reader, which stays
+				// inside until the test lets it go and keeps every dictionary retirement out meanwhile.
+				assertTrue(values.scopeAdmissionHeld.await(10, TimeUnit.SECONDS),
+						"a gate excluding the reader must be released");
+				assertNull(values.currentWriterTransaction(),
 						"a gate excluding the reader must be released after the native owners settle");
 			}
+			assertTrue(awaitAssociationWaitOrCompletion(recovery, recovered));
 			WriterTransaction statementWriter = backing.getTripleStore().currentWriterTransaction();
 			WriterTransaction dictionaryWriter = values.currentWriterTransaction();
 			values.releaseScopeAdmission.countDown();
@@ -2635,6 +2640,69 @@ class LmdbRetirementForeignWriterWindowTest {
 		}
 	}
 
+	/** A reader starts its first pairs of snapshots without the publication gate, so it holds up no publication. */
+	@Test
+	void readerWithoutThePublicationGateDoesNotDelayTheRecovery(
+			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setForceSync(true)
+				.setInlineLiterals(false)
+				.setSketchEstimatorEnabled(false)
+				.setDirectAdjacencyEnabled(false)
+				.setValueOverlayEnabled(false);
+		ProbeStore store = new ProbeStore(directory, config);
+		SailRepository repository = new SailRepository(store);
+		CountDownLatch betweenStarts = new CountDownLatch(1);
+		CountDownLatch releaseReader = new CountDownLatch(1);
+		AtomicReference<Thread> readerOwner = new AtomicReference<>();
+		CompletableFuture<Throwable> read = new CompletableFuture<>();
+		try {
+			repository.init();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+			LmdbSailStore backing = store.getBackingStore();
+			ProbeValues values = store.values.get();
+			var orphan = SimpleValueFactory.getInstance().createIRI("urn:optimistic-reader:orphan");
+			values.startTransaction(true);
+			values.recordRetiredIds(List.of(values.storeValue(orphan)), 0L);
+			values.commit();
+			backing.betweenPairedReaderStartsForTest = () -> {
+				if (Thread.currentThread() == readerOwner.get()) {
+					betweenStarts.countDown();
+					awaitRelease(releaseReader, "fixture did not release the reader");
+				}
+			};
+			Thread reader = Thread.ofPlatform().name("optimistic-reader").unstarted(() -> {
+				try (var ignored = backing.beginDatasetAdmission(
+						org.eclipse.rdf4j.common.transaction.IsolationLevels.SNAPSHOT_READ, null)) {
+					read.complete(null);
+				} catch (Throwable failure) {
+					read.complete(failure);
+				}
+			});
+			readerOwner.set(reader);
+			reader.start();
+			assertTrue(betweenStarts.await(10, TimeUnit.SECONDS), "the reader is between its two native starts");
+
+			CompletableFuture.runAsync(() -> {
+				try {
+					backing.recoverRetiredValueIds();
+				} catch (IOException failure) {
+					throw new UncheckedIOException(failure);
+				}
+			}).get(20, TimeUnit.SECONDS);
+
+			assertFalse(read.isDone(), "the reader was held during the whole recovery");
+			releaseReader.countDown();
+			assertNull(read.get(20, TimeUnit.SECONDS));
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(orphan));
+		} finally {
+			releaseReader.countDown();
+			if (readerOwner.get() != null) {
+				readerOwner.get().join(TimeUnit.SECONDS.toMillis(20));
+			}
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void publicationGateHeldByReaderReleasesNativeOwnersBeforeWaiting(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
@@ -2665,19 +2733,19 @@ class LmdbRetirementForeignWriterWindowTest {
 			values.commit();
 			TxnManager statements = backing.getTripleStore().getTxnManager();
 			TxnManager dictionary = values.getTxnManager();
-			statements.setAdmissionObserverForTest(transaction -> {
-				if (Thread.currentThread() == readerOwner.get()) {
-					gateHeld.countDown();
-					try {
-						if (!releaseGate.await(30, TimeUnit.SECONDS)) {
-							throw new AssertionError("fixture did not release the reader's publication gate");
-						}
-					} catch (InterruptedException failure) {
-						Thread.currentThread().interrupt();
-						throw new AssertionError(failure);
-					}
+			AtomicInteger pairStarts = new AtomicInteger();
+			backing.betweenPairedReaderStartsForTest = () -> {
+				if (Thread.currentThread() != readerOwner.get()) {
+					return;
 				}
-			});
+				// A reader takes the publication gate only after three pairs of snapshots have met a publication.
+				if (pairStarts.incrementAndGet() <= 3) {
+					publishWithoutChange(backing);
+					return;
+				}
+				gateHeld.countDown();
+				awaitRelease(releaseGate, "fixture did not release the reader's publication gate");
+			};
 			reader = Thread.ofPlatform().name("held-publication-reader").unstarted(() -> {
 				try (var ignored = backing.beginDatasetAdmission(
 						org.eclipse.rdf4j.common.transaction.IsolationLevels.SNAPSHOT_READ, null)) {
@@ -2703,7 +2771,9 @@ class LmdbRetirementForeignWriterWindowTest {
 			values.recoveryOwner = recovery;
 			recovery.start();
 			boolean admittedBeforeGate = nativeWritersStarted.await(10, TimeUnit.SECONDS);
-			boolean releasedBeforeWait = admittedBeforeGate && awaitNativeOwnersReleased(backing, recovered);
+			boolean waitsForGate = admittedBeforeGate && awaitPublicationGateWait(recovery, recovered);
+			WriterTransaction statementWriter = backing.getTripleStore().currentWriterTransaction();
+			WriterTransaction dictionaryWriter = values.currentWriterTransaction();
 			int statementsWhileHeld = statements.availableOrdinaryPermits();
 			int dictionaryWhileHeld = dictionary.availableOrdinaryPermits();
 			releaseGate.countDown();
@@ -2712,7 +2782,9 @@ class LmdbRetirementForeignWriterWindowTest {
 			assertAll(
 					() -> assertTrue(admittedBeforeGate,
 							"native admission must precede the nonblocking publication try"),
-					() -> assertTrue(releasedBeforeWait, "both native owners must settle before the gate wait"),
+					() -> assertTrue(waitsForGate, "the recovery must wait for the gate that the reader holds"),
+					() -> assertNull(statementWriter, "both native owners must settle before the gate wait"),
+					() -> assertNull(dictionaryWriter, "both native owners must settle before the gate wait"),
 					() -> assertEquals(statementPermits, statementsWhileHeld),
 					() -> assertEquals(dictionaryPermits, dictionaryWhileHeld),
 					() -> assertNull(readFailure),
@@ -2725,7 +2797,7 @@ class LmdbRetirementForeignWriterWindowTest {
 				releaseGate.countDown();
 				LmdbSailStore backing = store.getBackingStore();
 				if (backing != null) {
-					backing.getTripleStore().getTxnManager().setAdmissionObserverForTest(null);
+					backing.betweenPairedReaderStartsForTest = null;
 				}
 				for (Thread worker : new Thread[] { reader, recovery }) {
 					if (worker != null) {
@@ -3151,6 +3223,44 @@ class LmdbRetirementForeignWriterWindowTest {
 			Thread.onSpinWait();
 		}
 		return false;
+	}
+
+	/** The wait of a recovery that has found the publication gate taken; false once the recovery is over. */
+	private static boolean awaitPublicationGateWait(Thread recovery, CompletableFuture<?> outcome) {
+		long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (!outcome.isDone() && System.nanoTime() < until) {
+			if (recovery.getState() == Thread.State.WAITING) {
+				List<String> methods = java.util.Arrays.stream(recovery.getStackTrace())
+						.filter(frame -> frame.getClassName().equals(LmdbSailStore.class.getName()))
+						.map(StackTraceElement::getMethodName)
+						.toList();
+				if (!methods.isEmpty() && methods.getFirst().equals("beginPublicationScope")) {
+					return true;
+				}
+			}
+			Thread.onSpinWait();
+		}
+		return false;
+	}
+
+	/** Runs a whole publication on another thread, so that a reader between its two native starts has met one. */
+	private static void publishWithoutChange(LmdbSailStore backing) {
+		CompletableFuture.runAsync(() -> {
+			try (var unchanged = backing.getExplicitSailSource().beginPublication()) {
+				// Nothing is written: the publication ends without a commit.
+			}
+		}).orTimeout(20, TimeUnit.SECONDS).join();
+	}
+
+	private static void awaitRelease(CountDownLatch release, String message) {
+		try {
+			if (!release.await(30, TimeUnit.SECONDS)) {
+				throw new AssertionError(message);
+			}
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(interrupted);
+		}
 	}
 
 	private static boolean awaitNativeOwnersReleased(LmdbSailStore backing, CompletableFuture<?> outcome) {

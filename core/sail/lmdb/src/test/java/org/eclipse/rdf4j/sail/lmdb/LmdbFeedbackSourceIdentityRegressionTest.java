@@ -103,7 +103,7 @@ class LmdbFeedbackSourceIdentityRegressionTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
 				connection.setNamespace("metadata", "urn:feedback-owner:metadata:");
 			}

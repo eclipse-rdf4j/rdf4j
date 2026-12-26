@@ -459,7 +459,7 @@ class LmdbSemiAntiFeedbackSurfaceTest {
 	/** Statistics bound to a committed snapshot: these tests replay observations that committed queries produced. */
 	private static LmdbEvaluationStatistics committedStatistics(PairedFeedbackStore store) {
 		try {
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		} catch (InterruptedException failure) {
 			Thread.currentThread().interrupt();
 			throw new AssertionError("Interrupted while awaiting the feedback providers", failure);

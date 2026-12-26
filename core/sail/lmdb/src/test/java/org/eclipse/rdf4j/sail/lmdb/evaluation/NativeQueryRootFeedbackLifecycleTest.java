@@ -568,7 +568,7 @@ class NativeQueryRootFeedbackLifecycleTest {
 				}
 				connection.commit();
 			}
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			dataset = NativeQuerySourceAccess.openExplicitDataset(store);
 			source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
 			statistics = NativeQuerySourceAccess.evaluationStatistics(store);

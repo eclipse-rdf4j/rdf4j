@@ -1733,12 +1733,12 @@ class LmdbDeferredFilterBoundaryControlTest {
 
 		void releaseProviderPublication() throws Exception {
 			providerRelease.countDown();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		}
 
 		void releasePostReady() throws Exception {
 			release.countDown();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 		}
 
 		@Override

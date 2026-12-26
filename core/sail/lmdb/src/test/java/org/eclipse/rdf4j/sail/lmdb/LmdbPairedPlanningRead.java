@@ -39,7 +39,9 @@ final class LmdbPairedPlanningRead implements AutoCloseable {
 		this.statistics = statistics;
 	}
 
+	/** Opens a new read; the index workers of a store that is ready have finished, so an outcome can be recorded. */
 	static LmdbPairedPlanningRead open(LmdbStore store) {
+		LmdbTestUtil.awaitStartedIndexWorkers(store);
 		SailDataset owner = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
 		try {
 			SailDatasetTripleTermSource source = new SailDatasetTripleTermSource(store.getValueFactory(), owner);

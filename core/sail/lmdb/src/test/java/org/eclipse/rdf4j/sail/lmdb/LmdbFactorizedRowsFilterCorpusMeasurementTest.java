@@ -173,7 +173,7 @@ class LmdbFactorizedRowsFilterCorpusMeasurementTest {
 				load(connection);
 			}
 			sail.rebuildFrontierStatistics();
-			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(sail, 30, TimeUnit.SECONDS);
 			List<String[]> queries = new ArrayList<>();
 			for (var query : LmdbEstimateAuditQueryCorpus.generatedQueries()) {
 				queries.add(new String[] { query.id(), query.sparql() });

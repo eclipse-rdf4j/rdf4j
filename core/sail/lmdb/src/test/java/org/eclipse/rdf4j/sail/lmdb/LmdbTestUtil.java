@@ -232,6 +232,33 @@ public final class LmdbTestUtil {
 	}
 
 	/**
+	 * Waits for the index workers of a store that has completed its post-ready initialization, before an outcome of a
+	 * query is recorded. A worker ends with a native commit, and an outcome that meets the native barrier of a commit
+	 * is dropped by design: feedback never waits for a writer. A test that asserts what one recorded outcome has taught
+	 * needs a store whose own start-up commits are over.
+	 *
+	 * <p>
+	 * Returns at once while the post-ready initialization is not complete. The workers start with it, so a test that
+	 * holds it back has none, and waits for the start-up itself once it has let it go.
+	 * </p>
+	 */
+	static void awaitStartedIndexWorkers(LmdbStore store) {
+		if (!store.getBackingStore().postReadyMaintenanceStatus().equals("READY")) {
+			return;
+		}
+		try {
+			if (!store.awaitIndexRebuild(30, TimeUnit.SECONDS)) {
+				throw new AssertionError("The index workers did not finish: " + store.getStartupStatus());
+			}
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError("Interrupted while waiting for the index workers", interrupted);
+		}
+	}
+
+	/**
 	 * Observes native transaction ids, revisions or dictionary entries while nothing can commit. After {@code init()}
 	 * the post-ready worker and the index workers commit on their own threads, and the value cleanup worker may commit
 	 * at any later time, so two reads of such a counter are only comparable when the start-up work has completed and

@@ -177,6 +177,7 @@ class LmdbProviderRecoveryRegressionTest {
 
 	private static PlanningStatisticsRead openPlanningStatistics(LmdbStore store,
 			LmdbEvaluationStatistics statistics) {
+		LmdbTestUtil.awaitStartedIndexWorkers(store);
 		SailDataset owner = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
 		try {
 			SailDatasetTripleTermSource source = new SailDatasetTripleTermSource(store.getValueFactory(), owner);

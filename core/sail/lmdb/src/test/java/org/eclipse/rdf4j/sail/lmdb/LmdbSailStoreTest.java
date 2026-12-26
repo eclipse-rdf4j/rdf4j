@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -51,6 +52,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -109,6 +111,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -2271,17 +2274,23 @@ public class LmdbSailStoreTest {
 
 	/**
 	 * The order that {@code directSourceFlushPublishesPreparedAndNamespaceWorkBeforeNativeStart} has to exclude. The
-	 * start-up worker publishes the RDF term domains for one pair of statement and dictionary snapshots. The start-up
-	 * cleanup of the dictionary's term indexes commits on a thread of its own, without the writer lease. If it commits
-	 * before the domains are certified, the worker has to rebuild them for the new pair in a second commit.
+	 * start-up worker publishes the RDF term domains for one pair of statement and dictionary snapshots. Other writers
+	 * of the dictionary commit on threads of their own, without the writer lease, also before the domains are
+	 * certified. The start-up cleanup of the term indexes writes no term, so the domains stay as they are. After any
+	 * other commit an ID can have a new value: the worker has to rebuild the domains for the new pair in a second
+	 * commit, also if the cleanup has committed as well.
 	 */
-	@ParameterizedTest(name = "dictionary cleanup commits during the publication: {0}")
-	@ValueSource(booleans = { false, true })
+	@ParameterizedTest(name = "dictionary commits during the publication: {0}")
+	@EnumSource(DictionaryCommits.class)
 	@Timeout(60)
-	void startupDomainCommitAfterInitPublishesNoneOfTheSinksWork(boolean cleanupDuringPublication) throws Exception {
+	void startupDomainCommitAfterInitPublishesNoneOfTheSinksWork(DictionaryCommits duringPublication)
+			throws Exception {
+		boolean cleanupDuringPublication = duringPublication != DictionaryCommits.NONE;
+		boolean termDuringPublication = duringPublication == DictionaryCommits.CLEANUP_AND_TERM;
+		AtomicBoolean committedDuringPublication = new AtomicBoolean();
 		CountDownLatch releaseStartup = new CountDownLatch(1);
 		CountDownLatch releaseCleanup = new CountDownLatch(1);
-		AtomicBoolean commitCleanupAfterNextDomainCommit = new AtomicBoolean();
+		AtomicBoolean commitAfterNextDomainCommit = new AtomicBoolean();
 		LmdbStoreConfig options = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(256)
 				.setSketchEstimatorEnabled(false);
 		LmdbStore store = new LmdbStore(new File(dataDir, "startup-domain-commit"), options) {
@@ -2307,9 +2316,16 @@ public class LmdbSailStoreTest {
 									@Override
 									public void sync(long environment) throws IOException {
 										TripleStore.EnvironmentLifecycle.super.sync(environment);
-										if (commitCleanupAfterNextDomainCommit.compareAndSet(true, false)) {
+										if (commitAfterNextDomainCommit.compareAndSet(true, false)) {
+											long scanned = values.lastTransactionId();
 											releaseCleanup.countDown();
 											awaitTermIndexCleanup(values);
+											long cleaned = values.lastTransactionId();
+											if (termDuringPublication) {
+												commitTerm(values);
+											}
+											committedDuringPublication.set(cleaned > scanned
+													&& values.lastTransactionId() > cleaned == termDuringPublication);
 										}
 									}
 
@@ -2351,11 +2367,14 @@ public class LmdbSailStoreTest {
 			}
 			long before = triples.getNativeCommitGeneration();
 			// Its first mutation gives a sink the writer lease until the flush, so the commit has to come before it.
-			commitCleanupAfterNextDomainCommit.set(cleanupDuringPublication);
+			commitAfterNextDomainCommit.set(cleanupDuringPublication);
 			releaseStartup.countDown();
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
-			long afterStartup = before + (cleanupDuringPublication ? 2 : 1);
+			assertEquals("COVERAGE_PREREQUISITE: the dictionary commits fall between the domain commit and its check",
+					cleanupDuringPublication, committedDuringPublication.get());
+			long afterStartup = before + (termDuringPublication ? 2 : 1);
 			assertEquals("the start-up worker's own commits", afterStartup, triples.getNativeCommitGeneration());
+			assertNotNull("the domains are published", LmdbTestUtil.completeRdfTermDomainVersion(store));
 			try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.setNamespace("prestart", "urn:prestart:");
 				assertEquals(afterStartup, triples.getNativeCommitGeneration());
@@ -2375,6 +2394,30 @@ public class LmdbSailStoreTest {
 			releaseCleanup.countDown();
 			store.shutDown();
 		}
+	}
+
+	private enum DictionaryCommits {
+		NONE,
+		CLEANUP,
+		CLEANUP_AND_TERM
+	}
+
+	/** Stores a term without a statement, on another thread, as a writer without the writer lease does. */
+	private void commitTerm(ValueStore values) {
+		CompletableFuture.runAsync(() -> {
+			try {
+				values.startTransaction(false);
+				try {
+					values.getId(F.createIRI("urn:prestart:other"), true);
+					values.commit();
+				} catch (IOException | RuntimeException | Error failure) {
+					values.rollback();
+					throw failure;
+				}
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		}).orTimeout(30, TimeUnit.SECONDS).join();
 	}
 
 	private static void awaitTermIndexCleanup(ValueStore values) throws IOException {

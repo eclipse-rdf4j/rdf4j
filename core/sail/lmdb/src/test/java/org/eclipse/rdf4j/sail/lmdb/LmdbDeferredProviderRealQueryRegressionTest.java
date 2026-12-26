@@ -74,7 +74,7 @@ class LmdbDeferredProviderRealQueryRegressionTest {
 			}
 			if (!early) {
 				release.countDown();
-				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			}
 			try (SailDataset dataset = store.getBackingStore()
 					.getExplicitSailSource()

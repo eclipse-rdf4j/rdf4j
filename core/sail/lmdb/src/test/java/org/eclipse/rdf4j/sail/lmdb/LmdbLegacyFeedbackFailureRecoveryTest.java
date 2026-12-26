@@ -65,7 +65,7 @@ class LmdbLegacyFeedbackFailureRecoveryTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
 			try (SailDataset dataset = store.getBackingStore()

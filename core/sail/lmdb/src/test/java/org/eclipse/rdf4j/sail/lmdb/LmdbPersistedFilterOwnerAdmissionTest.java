@@ -347,6 +347,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 			repository.init();
 			try {
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
+				LmdbTestUtil.awaitStartedIndexWorkers(store);
 			} catch (Throwable failure) {
 				try {
 					repository.shutDown();

@@ -326,6 +326,7 @@ class LmdbLegacyPersistedFilterFreshnessTest {
 		repository.init();
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitStartedIndexWorkers((LmdbStore) repository.getSail());
 			return repository;
 		} catch (Throwable failure) {
 			try {

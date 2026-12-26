@@ -59,7 +59,7 @@ class LmdbActualSourceFeedbackReentrantCommitTest {
 		SailRepository repository = repository(path);
 		try {
 			LmdbStore store = (LmdbStore) repository.getSail();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
 			try (SailDataset dataset = store.getBackingStore()
@@ -132,7 +132,7 @@ class LmdbActualSourceFeedbackReentrantCommitTest {
 		SailRepository repository = repository(path);
 		try {
 			LmdbStore store = (LmdbStore) repository.getSail();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
 			try (SailDataset dataset = store.getBackingStore()
@@ -194,7 +194,7 @@ class LmdbActualSourceFeedbackReentrantCommitTest {
 		SailRepository repository = repository(path);
 		try {
 			LmdbStore store = (LmdbStore) repository.getSail();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
 			try (SailDataset dataset = store.getBackingStore()
