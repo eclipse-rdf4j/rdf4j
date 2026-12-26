@@ -2443,8 +2443,13 @@ final class PackedIncumbentSearch {
 		/*
 		 * OPTIONAL evaluates its right input against the bindings produced by the selected left implementation.
 		 * Preserve that implementation's concrete order and Frontier/event lineage just as canonical dependent JOIN
-		 * costing does; the source LEFT_JOIN child remains the semantic authority for which bindings are assured.
+		 * costing does; the source LEFT_JOIN child remains the semantic authority for which bindings are assured. As
+		 * there, the left bindings form the right lookup layout, while the left rows still belong to the enclosing
+		 * uncorrelated input. A marker that opens a scope at this OPTIONAL, as in an arm of a UNION, surrounds both
+		 * inputs and does not separate them. A provider that compares frames would otherwise not recognise the left
+		 * rows, and would have no price for looking up the right input for them.
 		 */
+		int inputScopeId = query.relSemanticScope(logicalExpressionId) & ~PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE;
 		int inheritedPrefixCount = joinEnumerator.collectPhysicalPrefixRelations(leftWinnerId, inheritedPrefix);
 		if (inheritedPrefixCount == 0) {
 			return 0;
@@ -2452,13 +2457,12 @@ final class PackedIncumbentSearch {
 		boolean prefixMayChangeRightInput = joinEnumerator.prefixMayChangeFactorInput(inheritedPrefix,
 				inheritedPrefixCount, query.relChild(logicalExpressionId, 1));
 		inheritedEvidenceContext.reset(inheritedPrefix, null, 0, inheritedPrefixCount,
-				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId,
-				leftAssuredMaskId, query.relSemanticScope(logicalExpressionId),
-				winnerCostEventId(leftWinnerId));
+				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, 0,
+				inputScopeId, winnerCostEventId(leftWinnerId));
 		// Capture the expected domain before recursive planning can mutate shared prefix scratch.
 		int inputContextId = memo.internEvidenceContext(inheritedPrefix, null, 0, inheritedPrefixCount,
-				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId,
-				leftAssuredMaskId, query.relSemanticScope(logicalExpressionId), winnerCostEventId(leftWinnerId));
+				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, 0,
+				inputScopeId, winnerCostEventId(leftWinnerId));
 		int winnerId = joinEnumerator.optimizeWithInheritedPrefix(query.relChild(logicalExpressionId, 1),
 				inheritedEvidenceContext);
 		workUnits += joinEnumerator.contextualWorkUnits();

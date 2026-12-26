@@ -79,12 +79,15 @@ class LmdbExactFactExecutionContextTest {
 	private static final String READER = PREFIX + "SELECT * WHERE { ?s ex:name ?o }";
 	private static final String LATER_READER = PREFIX + "SELECT ?name WHERE { ?who ex:name ?name }";
 	/*
-	 * The planner prices the OPTIONAL side as its own unbound region (the name leaf carries the standalone exact-fact
+	 * The planner prices the FILTER group inside the OPTIONAL side as its own unbound region (the name leaf carries the
+	 * standalone exact-fact key; without the group the leaf is priced as a lookup for the loans and carries no such
 	 * key). The outer OPTIONAL's right operand is itself an OPTIONAL, so the executor evaluates it with the ordinary
 	 * bind join (LeftJoinIterator): once per loan, with that loan's ?member bound.
 	 */
+	private static final String NAME_GROUP = "{ ?member ex:name ?memberName "
+			+ "FILTER(STRSTARTS(?memberName, \"Member\")) } ";
 	private static final String NESTED_OPTIONAL = PREFIX + "SELECT * WHERE { ?loan ex:borrowedBy ?member . "
-			+ "OPTIONAL { ?member ex:name ?memberName . OPTIONAL { ?member ex:age ?age } } }";
+			+ "OPTIONAL { " + NAME_GROUP + "OPTIONAL { ?member ex:age ?age } } }";
 	/*
 	 * The same OPTIONAL side behind five loans of which the FILTER keeps one: the side is opened once, with ?member
 	 * bound. With a single loan in the store the planner knows that one ?member arrives and plans the side for it, so
@@ -92,7 +95,7 @@ class LmdbExactFactExecutionContextTest {
 	 */
 	private static final String NESTED_OPTIONAL_OF_ONE_LOAN = PREFIX + "SELECT * WHERE { ?loan ex:borrowedBy ?member . "
 			+ "FILTER(STRENDS(STR(?loan), \"/0\")) "
-			+ "OPTIONAL { ?member ex:name ?memberName . OPTIONAL { ?member ex:age ?age } } }";
+			+ "OPTIONAL { " + NAME_GROUP + "OPTIONAL { ?member ex:age ?age } } }";
 	/*
 	 * The FILTER group inside the OPTIONAL side is priced as an unbound region: its typed contract carries the
 	 * unconditioned key of the standalone filtered pattern and admits physical and lifecycle learning. The outer
