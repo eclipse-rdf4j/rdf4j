@@ -135,7 +135,7 @@ final class LmdbPagedCsfConsolidator {
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			boolean transferred = false;
 			try (metadataCharge) {
-				ImmutablePagedQuadCsfIndex.MemoryBudget budget = accountBudget(account);
+				var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
 				rewrite = oldBase.csfBase().rewrite(Math.toIntExact(predicates.size()), updates, budget);
 				ImmutablePagedQuadCsfIndex newCsf = rewrite.index();
 				if (oldNodePredicates != null) {
@@ -252,26 +252,6 @@ final class LmdbPagedCsfConsolidator {
 		}
 	}
 
-	private static ImmutablePagedQuadCsfIndex.MemoryBudget accountBudget(LmdbAdjacencyMemoryAccount account) {
-		return (nativeBytes, modeledJavaBytes) -> {
-			Charge nativeCharge = account.tryCharge(MemoryKind.BASE, nativeBytes);
-			if (nativeCharge == null) {
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged-CSF native reservation of " + nativeBytes + " bytes refused");
-			}
-			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, modeledJavaBytes);
-			if (metadataCharge == null) {
-				nativeCharge.close();
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged-CSF metadata reservation of " + modeledJavaBytes + " bytes refused");
-			}
-			return () -> {
-				metadataCharge.close();
-				nativeCharge.close();
-			};
-		};
-	}
-
 	/**
 	 * Second budget for the projection rewrite, so its bytes land under their own memory kinds instead of being folded
 	 * into the primary rewrite's.
@@ -282,23 +262,8 @@ final class LmdbPagedCsfConsolidator {
 	 * smaller half.
 	 */
 	private static ImmutablePagedQuadCsfIndex.MemoryBudget nodePredicateBudget(LmdbAdjacencyMemoryAccount account) {
-		return (nativeBytes, modeledJavaBytes) -> {
-			Charge nativeCharge = account.tryCharge(MemoryKind.NODE_PREDICATE_NATIVE, nativeBytes);
-			if (nativeCharge == null) {
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"node-predicate rewrite native reservation of " + nativeBytes + " bytes refused");
-			}
-			Charge metadataCharge = account.tryCharge(MemoryKind.NODE_PREDICATE_JAVA, modeledJavaBytes);
-			if (metadataCharge == null) {
-				nativeCharge.close();
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"node-predicate rewrite metadata reservation of " + modeledJavaBytes + " bytes refused");
-			}
-			return () -> {
-				metadataCharge.close();
-				nativeCharge.close();
-			};
-		};
+		return LmdbAdjacencyCsfMemoryBudget.incremental(account, MemoryKind.NODE_PREDICATE_NATIVE,
+				MemoryKind.NODE_PREDICATE_JAVA);
 	}
 
 	private static long modeledBaseMetadataBytes(LmdbAdjacencyPredicateCatalog predicates,

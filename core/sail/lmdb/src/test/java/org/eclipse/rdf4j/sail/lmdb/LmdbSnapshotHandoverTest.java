@@ -13,16 +13,24 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.math.BigInteger;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.backup.BackupCompression;
 import org.eclipse.rdf4j.sail.backup.BackupRequest;
 import org.eclipse.rdf4j.sail.backup.BackupType;
@@ -31,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -974,5 +983,211 @@ class LmdbSnapshotHandoverTest {
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 		reopen(ROWS * PREDICATES, ROWS * (ROWS + 1) / 2);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void pinnedSplitAndMergeChargeOnlyNewExtents(boolean projection) throws Exception {
+		var previous = new TreeMap<String, String>();
+		try {
+			for (var entry : Map.of(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", "true",
+					LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "1",
+					LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true",
+					LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY, Boolean.toString(projection))
+					.entrySet()) {
+				previous.put(entry.getKey(), System.setProperty(entry.getKey(), entry.getValue()));
+			}
+			checkExtentFolds(projection);
+		} finally {
+			previous.forEach((key, value) -> {
+				if (value == null) {
+					System.clearProperty(key);
+				} else {
+					System.setProperty(key, value);
+				}
+			});
+		}
+	}
+
+	private void checkExtentFolds(boolean projection) throws Exception {
+		// Keep a gap in the middle of the second physical page, even if dictionary insertion order changes.
+		var subjects = new TreeMap<Long, IRI>();
+		var seed = store(false);
+		var repository = new SailRepository(seed);
+		try (var c = repository.getConnection()) {
+			var vf = c.getValueFactory();
+			c.begin();
+			for (int i = 0; i <= ROWS; i++) {
+				c.add(vf.createIRI("urn:s:" + i), RDF.TYPE, RDF.BAG);
+			}
+			c.commit();
+			for (int i = 0; i <= ROWS; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				subjects.put(seed.getBackingStore().valueStore().getId(subject), subject);
+			}
+			assertThat(subjects).hasSize(ROWS + 1);
+			c.begin();
+			int position = 0;
+			for (var subject : subjects.values()) {
+				if (position != 1250) {
+					c.add(subject, RDF.VALUE, vf.createLiteral(2 * position));
+				}
+				position++;
+			}
+			c.commit();
+		} finally {
+			repository.shutDown();
+		}
+
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var initial = store(true);
+		var builder = new SailRepository(initial);
+		LmdbDirectAdjacencyStore scanned;
+		try (var c = builder.getConnection()) {
+			scanned = readyForExtentFold(initial);
+			assertThat(scanned.snapshotMetrics().pass3SourceVisits).isEqualTo(2 * c.size());
+			assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+					&& scanned.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			builder.shutDown();
+		}
+		assertThat(scanned.memoryAccount().totalChargedBytes()).isZero();
+		var meta = directory.toPath().resolve("adjacency.snapshot.meta");
+		try (var input = new DataInputStream(Files.newInputStream(meta))) {
+			input.readLong();
+			assertThat(input.readInt()).isEqualTo(5);
+		}
+		var primary = LmdbSnapshotFileKey.read(image);
+		var descriptor = LmdbSnapshotFileKey.read(meta);
+		var store = store(true);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = readyForExtentFold(store);
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var account = direct.memoryAccount();
+			var ids = store.getBackingStore().valueStore();
+			long predicate = ids.getId(RDF.VALUE);
+			long cut = store.getBackingStore().getTripleStore().getDataRevision();
+			var keys = List.copyOf(subjects.keySet());
+			long gap = keys.get(1250);
+			long changed = keys.get(1800);
+			var vf = c.getValueFactory();
+			var inserted = vf.createLiteral(2500);
+			var prior = vf.createLiteral(3600);
+			var replacement = vf.createLiteral(-7);
+			long originalBytes = extentBytes(account);
+			try (var pinned = direct.acquire(cut);
+					var before = direct.adjacency(pinned, predicate, true, true)) {
+				var base = pinned.base();
+				assertThat(base.nodePredicateIndexOrNull() != null).isEqualTo(projection);
+				var ordinal = base.bindPredicate(predicate);
+				var original = base.keyDomain(ordinal, 0);
+				assertThat(original.pageCount()).isEqualTo(4);
+				assertThat(original.keyCount()).isEqualTo(ROWS);
+				assertThat(before.find(gap)).isEqualTo(NativeAdjacency.NOT_FOUND);
+				long oldValue = ids.getId(prior);
+				assertThat(before.neighborAt(before.find(changed), 0)).isEqualTo(oldValue);
+				c.add(subjects.get(gap), RDF.VALUE, inserted);
+				assertThat(direct.awaitHeadAppliedForTest(15, TimeUnit.SECONDS)).isTrue();
+				c.begin();
+				c.remove(subjects.get(gap), RDF.VALUE, inserted);
+				c.remove(subjects.get(changed), RDF.VALUE, prior);
+				c.add(subjects.get(changed), RDF.VALUE, replacement);
+				c.commit();
+				assertThat(direct.awaitHeadAppliedForTest(15, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				direct.consolidatePrefixNowForTest(1);
+				try (var split = direct.acquire(cut + 2)) {
+					assertThat(split.base().baseRevision()).isEqualTo(cut + 1);
+					var middle = split.base().keyDomain(ordinal, 0);
+					assertThat(middle.pageCount()).isEqualTo(5);
+					assertThat(middle.keyAt(1250)).isEqualTo(gap);
+					var runs = new ArrayList<List<Integer>>();
+					middle.forEachSharedPageRange(original, (a, b, n) -> runs.add(List.of(a, b, n)));
+					assertThat(runs).containsExactly(List.of(0, 0, 1), List.of(2, 3, 2));
+					var first = direct.snapshotMetrics().foldWork;
+					assertThat(first.sharedNativeBytes()).isPositive();
+					assertThat(first.newNativeBytes()).isPositive();
+					long primaryBytes = split.base().csfBase().nativeBytes();
+					long projectionBytes = projection ? split.base().nodePredicateIndex().nativeBytes() : 0;
+					assertThat(first.newNativeBytes() + first.sharedNativeBytes())
+							.isEqualTo(primaryBytes + projectionBytes);
+					assertThat(extentBytes(account) - originalBytes)
+							.as("only new directories and sealed page bytes after the split")
+							.isEqualTo(first.newNativeBytes());
+					direct.consolidateNowForTest();
+					try (var live = direct.acquire(cut + 2);
+							var after = direct.adjacency(live, predicate, true, true)) {
+						assertThat(live.base().baseRevision()).isEqualTo(cut + 2);
+						var merged = live.base().keyDomain(ordinal, 0);
+						assertThat(merged.pageCount()).isEqualTo(4);
+						runs.clear();
+						merged.forEachSharedPageRange(middle, (a, b, n) -> runs.add(List.of(a, b, n)));
+						assertThat(runs).containsExactly(List.of(0, 0, 1), List.of(3, 2, 2));
+						runs.clear();
+						merged.forEachSharedPageRange(original, (a, b, n) -> runs.add(List.of(a, b, n)));
+						assertThat(runs).containsExactly(List.of(0, 0, 1), List.of(2, 2, 2));
+						assertThat(middle.keyAt(1250)).isEqualTo(gap);
+						assertThat(after.find(gap)).isEqualTo(NativeAdjacency.NOT_FOUND);
+						assertThat(after.neighborAt(after.find(changed), 0)).isEqualTo(ids.getId(replacement));
+						assertThat(before.neighborAt(before.find(changed), 0)).isEqualTo(oldValue);
+						var both = direct.snapshotMetrics().foldWork;
+						assertThat(both.newNativeBytes()).isGreaterThan(first.newNativeBytes());
+						assertThat(extentBytes(account) - originalBytes)
+								.isEqualTo(both.newNativeBytes());
+					}
+				}
+				// Both split pages were replaced. The merged directory can bypass their owner.
+				assertThat(extentBytes(account))
+						.isLessThan(originalBytes + direct.snapshotMetrics().foldWork.newNativeBytes());
+				assertThat(before.neighborAt(before.find(changed), 0)).isEqualTo(oldValue);
+			}
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			checkExtentQuery(c);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+		assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(descriptor);
+		var restored = store(true);
+		var reader = new SailRepository(restored);
+		try (var c = reader.getConnection()) {
+			direct = readyForExtentFold(restored);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			checkExtentQuery(c);
+		} finally {
+			reader.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static long extentBytes(LmdbAdjacencyMemoryAccount account) {
+		return account.chargedBytes(MemoryKind.BASE) + account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE);
+	}
+
+	private static LmdbDirectAdjacencyStore readyForExtentFold(LmdbStore store) throws Exception {
+		var direct = store.getBackingStore().directAdjacencyStore();
+		direct.triggerBuild();
+		assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.publishedStateForTest().base().awaitLexicalForTest();
+		return direct;
+	}
+
+	private static void checkExtentQuery(SailRepositoryConnection c) {
+		String text = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(?o >= 0) }";
+		var query = (SailTupleQuery) c.prepareTupleQuery(text);
+		query.setForcedLmdbExecutionStrategy("adjacencyAggregate");
+		long opens = LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get();
+		try (var results = query.evaluate()) {
+			assertThat(results.next().getValue("n").stringValue()).isEqualTo(Integer.toString(ROWS - 1));
+			assertThat(results.hasNext()).isFalse();
+		}
+		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isGreaterThan(opens);
+		assertThat(query.explain(Explanation.Level.Telemetry).toString())
+				.contains("nativeExecutionPath=adjacencyAggregate");
 	}
 }
