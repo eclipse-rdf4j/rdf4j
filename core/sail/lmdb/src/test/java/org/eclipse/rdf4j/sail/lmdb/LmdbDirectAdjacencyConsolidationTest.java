@@ -978,6 +978,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 				assertFoldRows(changed, O_KEEP, 0);
 				commitAdd(S1, P2, O_KEEP);
 				store.pauseApplierForTest(false);
+				// The revision is visible before the applier releases the commit log's pending charges.
+				assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).as("commit cleanup before baseline")
+						.isTrue();
 				var beforeRetry = store.publishedStateForTest();
 				var account = store.memoryAccount();
 				long baseline = account.totalChargedBytes();
@@ -1361,6 +1364,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 		store.pauseApplierForTest(false);
 		commitAdd(S1, P1, uri(1_002));
 		store.pauseApplierForTest(false);
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).as("commit cleanup before baseline").isTrue();
 		LmdbAdjacencyPublishedState before = store.publishedStateForTest();
 		LmdbAdjacencyMemoryAccount account = store.memoryAccount();
 		long baselineCharged = account.totalChargedBytes();
