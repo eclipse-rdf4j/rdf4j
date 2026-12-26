@@ -4,7 +4,7 @@ Both whole-subject Truthy samples restored the primary adjacency and node-to-pre
 
 ## Work avoided
 
-The original experiment used one repair worker. A [later comparison with twelve workers](#changing-the-number-of-repair-workers) found a coverage loss on the larger sample.
+The original experiment used one repair worker. A [later comparison with twelve workers](#changing-the-number-of-repair-workers) found a coverage loss on the larger sample. An [experimental merge](#preserving-worker-lists-during-repair) recovered all five probes at higher retained memory cost.
 
 The 1% sample exposed a sharing issue. Two directions had the same ordered object population but divided it into 7,192 and 7,191 pages. The reader now keeps the shared posting owner across that difference. Counting each owner once avoids visiting the same ordered population twice. Distinct roots here are counted **per owner**. An object used by two different owners can still be visited twice.
 
@@ -74,6 +74,25 @@ An instrumented 10% follow-up traced all 163,122,294 keys. Each worker had its f
 To repeat the comparison, use the setup below on the later revision with Zulu 27.0.1.1.1+1 and `javac --release 25`. Use the Apple M3 Max with 128 GiB, macOS 26.7.2, G1, 16 visible CPUs, a 16 GiB heap and a 90 GiB shared account. Enable the Vector API, native lexical postings, feature-first postings and node projection. Use 12 structural workers. Set `rdf4j.lmdb.adjacency.lexicalWorkers` to 12 for setup and reuse, changing only the repair process to 1 and then 12 on separate fixtures. Use a fresh JVM for each open. Keep the fixture's native file identities unchanged between opens. Other Java jobs ran concurrently and filesystem cache state was uncontrolled.
 
 The [machine-readable measurements](parallel-repair.tsv) include absolute nanoseconds from the start of each open, peak and retained bytes during repair, seeks, advances and receipt hashes. The repaired time includes structural service. The next open starts a new clock. Compare the full list of candidates and ordered bag digests before comparing times. A local fixture can finish successfully with a declined posting and still fail that paired check.
+
+## Preserving worker lists during repair
+
+Two twelve-worker experiments used the setup above and archived revision `8b668305d9aba8ccfd074bfbbddc47e41286cb57` plus separate frozen patches. Both offered full folded trigram coverage when the estimated longer-anchor sampling fraction reached 3/8. Each allocation still had to pass the live memory checks. Both handled closure during background promotion. Run 479 additionally joined complete, exclusively owned worker lists in disjoint ID order, reusing their storage and preserving logical batches of 4,096 IDs.
+
+| Run | Subjects | Structural service (s) | Repaired and saved (s) | Next open (s) | Peak charge (GiB) | Retained lexical charge (GiB) | Available probes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 471 | 1% | 3.895 | 20.567 | 5.526 | 3.24 | 2.01 | 5/5 |
+| 471 | 10% | 7.089 | 74.064 | 11.824 | 18.39 | 2.76 | 1/5 |
+| 479 | 1% | 3.098 | 23.880 | 5.867 | 3.27 | 2.21 | 5/5 |
+| 479 | 10% | 7.476 | 109.286 | 28.174 | 18.39 | 10.14 | 5/5 |
+
+On the 10% sample, runs 465 and 471 both lost the four ASCII streams with twelve workers. Run 471 still answered all four SELECTs through the IR kernels. In 479 each reopened label SELECT using `CONTAINS(STR(?o), …)` scanned one candidate stream and evaluated one term per candidate. The four ASCII streams matched the [reference candidate digests](posting-repair.tsv). Both 471 and 479 returned 1,363 candidates for `東京`, down from 2,415 in 465, with the same 1,168 original matching IDs and statements.
+
+Candidate counts include fixture IDs and require exact string checks. For example, `com` in 479 on the larger sample produced 1,292,522 candidates. Of the original IDs, 902,629 matched and accounted for 905,388 statements. One additional fixture statement matched. Both experiments checked the five reopened SELECTs and weighted English, French and Japanese counts against independent POSC scans. They checked fixture graph multiplicities separately. Available streams retained identical counts and digests across opens. All charges returned to zero after close.
+
+The [measurements and SHA-256 identifiers](qualified-repair.tsv) cover each patch and its acceptance receipts. Run 479 used `qualified.patch` with SHA-256 `c2c78c27b28fd7103a50c07c3fd1e85ab6403935afa6e242a0eeabaf9f2f5794`. Both sampling columns use a denominator of 65,536. The 10% longer-anchor estimates were 28,328 and 28,269 respectively. At 10%, 479 retained 7.38 GiB more lexical data at publication than 471. Repair and save took 35.22 s longer and the next open took 16.35 s longer. Each cell had one observation with concurrent Java work, uncontrolled cache state and some variation in sampling. These observations leave the timing effect of the merge unresolved.
+
+These five probes were also used in earlier trials. Before changing defaults, repeat in both orders with matched sampling and require exact result bags for held-out common, rare, absent and multilingual needles. Record every declined stream separately. The later tail trimming and native folded-block experiments are outside 479. Run 482 has no 10% result here.
 
 ## Reproduce the exercise
 
