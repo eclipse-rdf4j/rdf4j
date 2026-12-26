@@ -1764,14 +1764,32 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static boolean absentLanguage(NativeAdjacency view, NativeBooleanFilter filter, int slot, RowState row) {
-		String tag = LmdbNativePagePredicate.requiredLanguage(filter, slot);
-		if (tag == null) {
+		var required = LmdbNativePagePredicate.requiredLanguage(filter, slot);
+		if (required == null) {
 			return false;
 		}
 		// Histogram keys retain the stored spelling. A transformed tag may match a different key.
 		var policy = row.source.queryExecutionPolicy();
-		if (policy == null || policy.langTagCase() != LangTagCase.PRESERVE || view.languageCount(tag) != 0) {
+		if (policy == null || policy.langTagCase() != LangTagCase.PRESERVE) {
 			return false;
+		}
+		if (required instanceof LmdbNativePagePredicate.TagEquality exact) {
+			if (view.languageCount(exact.tag()) != 0) {
+				return false;
+			}
+		} else {
+			// A range may match a subtag even when its exact key is missing. Only a complete
+			// histogram for this snapshot can exclude every matching tag.
+			var cancellation = row.cursorCancellation();
+			boolean[] possible = { false };
+			if (!view.visitLanguageCounts((tag, weight) -> {
+				cancellation.checkpoint();
+				if (weight < 0 || weight > 0 && required.test(tag)) {
+					possible[0] = true;
+				}
+			}) || possible[0]) {
+				return false;
+			}
 		}
 		row.cursorCancellation().checkpointNow();
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalAbsentLanguageActual", 1);

@@ -42,6 +42,100 @@ class LmdbLanguageGuardSnapshotTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@DefaultLocale("en")
+	void skipsPostingWorkForAnAbsentLanguageRange(@TempDir File dir) throws IOException {
+		var store = store(dir);
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection(); var before = repo.getConnection()) {
+			var first = VF.createIRI("urn:first");
+			var second = VF.createIRI("urn:second");
+			var canadian = VF.createLiteral("Helmet rouge", "fr-ca");
+			writer.begin();
+			// North Frisian starts with fr but does not belong to the fr language range.
+			writer.add(first, LABEL, VF.createLiteral("Helmet blau", "frr"));
+			for (int i = 1; i < 8192; i++) {
+				writer.add(first, LABEL, VF.createLiteral("Other " + i, "en"));
+			}
+			writer.add(first, VF.createIRI("urn:other"), canadian);
+			writer.commit();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.buildNowForTest()).isTrue();
+			String text = QUERY.replace("LANG(?o) = 'fr'", "LANGMATCHES(LANG(?o), 'FR')");
+			var select = writer.prepareTupleQuery(text);
+			var count = writer.prepareTupleQuery(text.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE"));
+			before.begin(IsolationLevels.SNAPSHOT);
+			var pinned = before.prepareTupleQuery(text);
+			try (var old = pinned.evaluate(); var rows = select.evaluate()) {
+				assertThat(old.hasNext()).isFalse();
+				assertThat(rows.hasNext()).isFalse();
+			}
+			try (var counts = count.evaluate()) {
+				assertThat(counts.next().getValue("n").stringValue()).isEqualTo("0");
+			}
+			var selectWork = select.explain(Explanation.Level.Telemetry).toString();
+			var countWork = count.explain(Explanation.Level.Telemetry).toString();
+
+			// Neither a non-required range nor a range matching a visible tag can prove absence.
+			for (var condition : List.of("!LANGMATCHES(LANG(?o), 'FR')", "LANGMATCHES(LANG(?o), '*')",
+					"(LANGMATCHES(LANG(?o), 'FR') || LANG(?o) = 'frr')")) {
+				var control = writer.prepareTupleQuery(text.replace("LANGMATCHES(LANG(?o), 'FR')", condition));
+				try (var rows = control.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("s"))).containsExactly(first);
+				}
+				assertThat(control.explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("lexicalAbsentLanguageActual=");
+			}
+			var rebound = writer.prepareTupleQuery(text.replace("'FR'", "?range"));
+			rebound.setBinding("range", VF.createLiteral("fr"));
+			try (var rows = rebound.evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			rebound.setBinding("range", VF.createLiteral("frr"));
+			try (var rows = rebound.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("s"))).containsExactly(first);
+			}
+
+			// An unrelated fr-ca value rules out the zero-range shortcut even with no text hit.
+			writer.add(first, LABEL, VF.createLiteral("Other rouge", "fr-ca"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			try (var rows = select.evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalAbsentLanguageActual=");
+
+			writer.begin();
+			writer.add(first, LABEL, canadian);
+			writer.add(second, LABEL, canadian);
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			try (var rows = select.evaluate(); var old = pinned.evaluate()) {
+				assertThat(rows.stream()
+						.peek(row -> assertThat(row.getValue("o")).isEqualTo(canadian))
+						.map(row -> row.getValue("s"))).containsExactlyInAnyOrder(first, second);
+				assertThat(old.hasNext()).isFalse();
+			}
+			try (var counts = count.evaluate()) {
+				assertThat(counts.next().getValue("n").stringValue()).isEqualTo("2");
+			}
+			before.rollback();
+			for (String work : List.of(selectWork, countWork)) {
+				assertThat(work).containsPattern("lexicalAbsentLanguageActual=1\\b")
+						.doesNotContain("lexicalBatchAttemptsActual=", "lexicalCandidateScansActual=",
+								"lexicalCandidateIdsActual=",
+								"lexicalLanguageRejectsActual=", "lexicalLanguageVerificationsActual=",
+								"lexicalFeaturePostingCursorsActual=", "lexicalMixedPostingCursorsActual=",
+								"lexicalTrigramPostingCursorsActual=", "lexicalSegmentPostingCursorsActual=");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
 	void absenceFollowsTheReadSnapshotThroughFoldsAndRebuild(@TempDir File dir) throws IOException {
 		var store = store(dir);
 		var repo = new SailRepository(store);

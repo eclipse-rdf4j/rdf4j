@@ -2490,6 +2490,8 @@ class LmdbNativeValueRunAggregateTest {
 				actual.add(p, p, value);
 				actual.add(p, p, value, p);
 			}
+			// Keep French present outside the helmet candidates so all three tag checks below are necessary.
+			actual.add(p, p, vf.createLiteral("Visor only", "fr"));
 			actual.add(p, p, vf.createLiteral("İom", "en"));
 			actual.add(p, p, vf.createLiteral("xİm", "en"));
 			actual.add(p, p, vf.createLiteral("Klm", "en"));
@@ -2582,6 +2584,14 @@ class LmdbNativeValueRunAggregateTest {
 						.as(query)
 						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
 			}
+			String absent = select.replace("FILTER(", "FILTER(LANGMATCHES(LANG(?o), 'de')) FILTER(");
+			try (var rows = actual.prepareTupleQuery(absent).evaluate()) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(actual.prepareTupleQuery(absent).explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalAbsentLanguageActual=1\\b")
+					.doesNotContain("lexicalCandidateIdsActual=", "lexicalCandidateScansActual=",
+							"lexicalBatchAttemptsActual=", "lexicalLanguageRejectsActual=");
 			for (String tag : List.of("en", "fr")) {
 				String restricted = select.replace("FILTER(", "FILTER(LANGMATCHES(LANG(?o), '" + tag + "')) FILTER(");
 				try (var rows = actual.prepareTupleQuery(restricted).evaluate()) {

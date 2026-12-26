@@ -190,16 +190,17 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 				: new ResourceFilter(predicate.iriPrefix, 1, -1, 0);
 	}
 
-	// A necessary equality may disprove a FILTER even when other conjuncts can error.
+	// A necessary language condition may disprove a FILTER even when other conjuncts can error.
 	// Never descend through a disjunction or a negation.
-	static String requiredLanguage(NativeBooleanFilter filter, int slot) {
+	static Predicate<String> requiredLanguage(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}
 		if (filter instanceof BooleanCombinationFilter both && both.conjunction) {
-			String left = requiredLanguage(both.left, slot);
-			return left != null ? left : requiredLanguage(both.right, slot);
+			var left = requiredLanguage(both.left, slot);
+			return left instanceof TagEquality ? left
+					: preferEquality(left, requiredLanguage(both.right, slot));
 		}
 		if (filter instanceof LmdbNativeCompiledBoolean scalar && scalar.requiredMask() == 1L << slot) {
 			var plan = scalar.scalarPlan();
@@ -210,12 +211,18 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		return null;
 	}
 
-	private static String requiredLanguage(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
+	private static Predicate<String> requiredLanguage(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
 		if (expr instanceof And both) {
-			String left = requiredLanguage(both.getLeftArg(), slots, slot);
-			return left != null ? left : requiredLanguage(both.getRightArg(), slots, slot);
+			var left = requiredLanguage(both.getLeftArg(), slots, slot);
+			return left instanceof TagEquality ? left
+					: preferEquality(left, requiredLanguage(both.getRightArg(), slots, slot));
 		}
-		return expr instanceof Compare comparison ? languageTag(comparison, slots, slot) : null;
+		return expr instanceof Compare || expr instanceof LangMatches ? languages(expr, slots, slot) : null;
+	}
+
+	// Preserve the direct tag lookup even when a range comes first in the conjunction.
+	private static Predicate<String> preferEquality(Predicate<String> left, Predicate<String> right) {
+		return left == null || right instanceof TagEquality ? right : left;
 	}
 
 	// Only total, pure functions of the tag string can be reduced independently of the row.
