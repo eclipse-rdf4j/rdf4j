@@ -166,14 +166,16 @@ final class LmdbAdjacencyCheckpoint {
 				source.primary().ensureSnapshotValid();
 				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
 			}
-			String momentRepair = "skipped";
-			long momentNanos = 0;
-			if (!index.planeStatistics().tracksFanout()
-					&& Boolean.parseBoolean(System.getProperty(LmdbPagedCsfBaseBuilder.EDGE_FANOUT_PROPERTY, "true"))) {
-				work.phase = "moments";
-				long momentStart = System.nanoTime();
-				momentRepair = index.planeStatistics().rebuildMissingMoments(index, account) ? "rebuilt" : "refused";
-				momentNanos = System.nanoTime() - momentStart;
+			var stats = index.planeStatistics();
+			boolean moments = !stats.tracksFanout()
+					&& Boolean.parseBoolean(System.getProperty(LmdbPagedCsfBaseBuilder.EDGE_FANOUT_PROPERTY, "true"));
+			boolean numeric = !stats.tracksIntegers();
+			long statisticsNanos = 0;
+			if (moments || numeric) {
+				work.phase = "statistics";
+				long statisticsStart = System.nanoTime();
+				stats.rebuildMissingStatistics(index, account, moments);
+				statisticsNanos = System.nanoTime() - statisticsStart;
 				source.primary().ensureSnapshotValid();
 				LmdbSnapshotCodec.check(values.allowsAdjacencyCheckpoint());
 			}
@@ -192,10 +194,12 @@ final class LmdbAdjacencyCheckpoint {
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, projection={}{}, replayBytes={}, journalNanos={}, "
 					+ "imageNanos={}, replayNanos={}, synopsisNanos={}, projectionRepair={}, projectionNanos={}, "
-					+ "momentRepair={}, momentNanos={}",
+					+ "momentRepair={}, numericRepair={}, statisticsNanos={}",
 					account.repositoryId(), replayBytes, elapsed(start), work.descriptorBytes, work.payloadBytes,
 					restoredProjection, restoredLexical, replayBytes, imageStart - start, imageNanos, replayNanos,
-					synopsisNanos, projectionRepair, projectionNanos, momentRepair, momentNanos);
+					synopsisNanos, projectionRepair, projectionNanos,
+					!moments ? "skipped" : stats.tracksFanout() ? "rebuilt" : "refused",
+					!numeric ? "skipped" : stats.tracksIntegers() ? "rebuilt" : "refused", statisticsNanos);
 			return index;
 		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
 			throw invalidated;

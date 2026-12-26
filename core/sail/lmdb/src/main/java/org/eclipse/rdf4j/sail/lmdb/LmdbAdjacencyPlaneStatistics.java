@@ -46,7 +46,7 @@ final class LmdbAdjacencyPlaneStatistics {
 	private final long[] baseQuadCounts;
 	private final long[] baseKeyCounts;
 	private Column<long[]> baseSquares; // fixed before publication
-	private final Column<long[][]> baseIntegers;
+	private Column<long[][]> baseIntegers; // fixed before publication
 	private static final long UNKNOWN = Long.MIN_VALUE;
 	private final Update[] summaryLevels;
 	private volatile PredicateDomain predicateDomain;
@@ -557,57 +557,87 @@ final class LmdbAdjacencyPlaneStatistics {
 	}
 
 	/** Called only on the private, flattened base after successful verification and replay. */
-	boolean rebuildMissingMoments(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyMemoryAccount account)
-			throws IOException {
-		if (base.planeStatistics() != this || baseSquares != null || summaryLevels.length != 0 || this == EMPTY) {
-			throw new IllegalStateException("moment repair requires a flat private base without moments");
+	void rebuildMissingStatistics(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyMemoryAccount account,
+			boolean moments) throws IOException {
+		if (base.planeStatistics() != this || moments && tracksFanout() || summaryLevels.length != 0 || this == EMPTY) {
+			throw new IllegalStateException("statistics repair requires a flat private base");
 		}
+		// One cursor with continuation reader and two 256-entry columns. Numeric work adds one dense subtotal.
+		long scratch = 8192L;
+		long subtotal = 128L + Long.BYTES * LmdbIntegerSums.WORDS;
 		long bytes = 16L + Long.BYTES * (long) baseQuadCounts.length;
-		// One cursor (including its continuation reader) and two 256-entry columns in a shared buffer.
-		long scratch = 8192;
-		if (!LmdbAdjacencyMemoryAccount.fitsHeap(bytes + scratch)) {
-			return false;
+		long maximumRows = 16L + (24L + Long.BYTES * LmdbIntegerSums.WORDS) * basePredicates.length;
+		if (!LmdbAdjacencyMemoryAccount.fitsHeap(scratch)) {
+			return;
 		}
-		try (var column = account.tryCharge(MemoryKind.EDGE_FANOUT, bytes);
-				var workspace = account.tryCharge(MemoryKind.BUILD_COUNTERS, scratch)) {
-			if (column == null || workspace == null) {
-				return false;
+		try (var workspace = account.tryCharge(MemoryKind.BUILD_COUNTERS, scratch);
+				var column = moments && LmdbAdjacencyMemoryAccount.fitsHeap(scratch + bytes)
+						? account.tryCharge(MemoryKind.EDGE_FANOUT, bytes)
+						: null;
+				var numeric = workspace != null && !tracksIntegers()
+						&& LmdbAdjacencyMemoryAccount
+								.fitsHeap(scratch + subtotal + (column == null ? 0 : bytes) + maximumRows)
+						&& workspace.adjustTo(scratch + subtotal) ? account.tryCharge(MemoryKind.INTEGER_SUMS, 0)
+								: null) {
+			if (workspace == null || column == null && numeric == null) {
+				return;
 			}
-			var sums = new long[baseQuadCounts.length];
+			long[] sums = column == null ? null : new long[baseQuadCounts.length];
+			// Base reserves compact rows as they grow, and discards every partial row on refusal.
+			var integers = numeric == null ? null : new LmdbIntegerSums.Base(basePredicates.length, numeric);
+			var numbers = numeric != null && numeric.bytes() > 0 ? new LmdbIntegerSums(integers) : null;
 			var batch = new long[512];
-			for (int p = 0; p < basePredicates.length; p++) {
+			for (int p = 0; p < basePredicates.length && (sums != null || numbers != null); p++) {
 				LmdbSnapshotCodec.checkCancelled();
 				// Replay can append predicates in a different order from the flattened statistics.
 				long ordinal = base.predicateCatalog().ordinalForRaw(basePredicates[p]);
 				for (int plane = 0; plane < PLANE_COUNT; plane++) {
+					var collector = plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? numbers : null;
+					if (collector == null && sums == null) {
+						continue;
+					}
 					int slot = p * PLANE_COUNT + plane;
 					long keys = baseKeyCounts[slot];
 					long rows = baseQuadCounts[slot];
-					if (rows == keys) {
+					if (keys == 0) {
+						LmdbSnapshotCodec.check(rows == 0);
+					} else if (collector == null && rows == keys) {
 						sums[slot] = rows;
-					} else if (keys == 1) {
+					} else if (collector == null && keys == 1) {
 						sums[slot] = square(rows);
 					} else {
-						LmdbSnapshotCodec.check(ordinal >= 0 && keys > 1 && rows > keys);
-						sums[slot] = sumSquares(base.csfBase(), ordinal, plane, keys, rows, batch);
+						LmdbSnapshotCodec.check(ordinal >= 0 && keys > 0 && rows >= keys);
+						recoverRows(base.csfBase(), ordinal, slot, keys, rows, batch, sums, collector);
+					}
+				}
+				if (numbers != null) {
+					numbers.flush();
+					if (numeric.bytes() == 0) {
+						numbers = null;
 					}
 				}
 			}
-			var restored = Column.of(sums);
-			restored.attach(column, MemoryKind.EDGE_FANOUT);
-			baseSquares = restored;
-			return true;
+			if (sums != null) {
+				var restored = Column.of(sums);
+				restored.attach(column, MemoryKind.EDGE_FANOUT);
+				baseSquares = restored;
+			}
+			if (numbers != null) {
+				var restored = Column.rows(integers.finish());
+				restored.attach(numeric, MemoryKind.INTEGER_SUMS);
+				baseIntegers = restored;
+			}
 		}
 	}
 
-	private static long sumSquares(ImmutablePagedQuadCsfIndex csf, long ordinal, int plane, long keys, long rows,
-			long[] batch) throws IOException {
-		var domain = csf.keyDomain(ordinal, plane);
+	private static void recoverRows(ImmutablePagedQuadCsfIndex csf, long ordinal, int slot, long keys, long rows,
+			long[] batch, long[] sums, LmdbIntegerSums numbers) throws IOException {
+		var domain = csf.keyDomain(ordinal, slot % PLANE_COUNT);
 		LmdbSnapshotCodec.check(domain.keyCount() == keys);
 		var cursor = domain.cursor();
 		cursor.setCancellationPoll(() -> {
 			if (Thread.currentThread().isInterrupted()) {
-				throw new CancellationException("moment repair interrupted");
+				throw new CancellationException("statistics repair interrupted");
 			}
 		});
 		long sum = 0;
@@ -619,12 +649,20 @@ final class LmdbAdjacencyPlaneStatistics {
 				long degree = batch[width + i];
 				LmdbSnapshotCodec.check(degree > 0 && degree <= rows);
 				rows -= degree;
-				sum = combine(sum, square(degree));
+				if (sums != null) {
+					sum = combine(sum, square(degree));
+				}
+				if (numbers != null) {
+					// Logical rows already coalesce continuations. Each contributes one distinct object.
+					numbers.add(slot / PLANE_COUNT, batch[i], degree, 1);
+				}
 			}
 			keys -= count;
 		}
 		LmdbSnapshotCodec.check(rows == 0);
-		return sum;
+		if (sums != null) {
+			sums[slot] = sum;
+		}
 	}
 
 	static long square(long degree) {
