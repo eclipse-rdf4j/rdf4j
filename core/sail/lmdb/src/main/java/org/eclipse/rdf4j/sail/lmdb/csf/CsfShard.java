@@ -493,6 +493,43 @@ final class CsfShard {
 		return omitted;
 	}
 
+	// Omitted keys are decoded from the shard's original domain. A merged partition can have
+	// a different route and a different rank origin, but must describe the same keys on this page.
+	void checkSnapshotRoots(CsfRootDomain.Route route, long precedingRows) throws IOException {
+		if (omitted == 0) {
+			return;
+		}
+		var domain = roots;
+		// Writers may record the head's ordinal or the next free ordinal on a continuation.
+		// Count heads independently so the continuation always uses the preceding rank.
+		long nextRank = precedingRows;
+		for (int page = 0; page < pageCount; page++) {
+			int heads = pageUniqueRows(page);
+			long start = heads == 0 ? nextRank - 1 : nextRank;
+			nextRank += heads;
+			long header = pageAddress(page);
+			if (CsfPayloadLocator.removedBytes(header) == 0) {
+				continue;
+			}
+			long first = pageFirstRow(page);
+			long last = pageLastRow(page);
+			int rank = CsfPayloadLocator.firstRank(header);
+			int rows = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ROW_COUNT_AT);
+			CsfCheckpoint.check(pageIsContinuation(page) ? heads == 0 && rows == 1 : heads > 0 && rows == heads);
+			CsfCheckpoint.check(rank >= 0 && first >= 0 && first <= last && domain.rank(first) == rank
+					&& domain.rank(last) == (long) rank + rows - 1);
+			if (route != null) {
+				if (route.domain == domain) {
+					CsfCheckpoint.check(start == rank);
+				} else {
+					CsfCheckpoint.check(start >= 0 && route.domain.rank(first) == start
+							&& route.domain.rank(last) == start + rows - 1);
+					domain.checkSnapshotSlice(route.domain, first, last);
+				}
+			}
+		}
+	}
+
 	// Fragment readers may still own the original route. Replace only an equal immutable domain,
 	// never the published native pages, and pin the new domain before dropping this shard's old pin.
 	synchronized void shareRoots(CsfRootDomain canonical) {
@@ -882,6 +919,12 @@ final class CsfShard {
 
 	int pageUniqueRows(int localPage) {
 		return heads(UnsafeAccess.getLongLE(entry(localPage) + PAGE_RANKS_AT));
+	}
+
+	/** Reject gaps from the directory before binding the predecessor's payload header. */
+	int candidatePage(long row) {
+		int page = floorPage(row);
+		return page >= 0 && Long.compareUnsigned(row, pageLastRow(page)) <= 0 ? page : -1;
 	}
 
 	int floorPage(long row) {

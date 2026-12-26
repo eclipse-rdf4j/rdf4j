@@ -1010,6 +1010,24 @@ final class CsfRootDomain {
 		return changes == null;
 	}
 
+	// Both endpoints are known members of both domains. Compare only the inclusive slice in
+	// absolute IRI/blank-node slots, including when only one of the two bitmaps is mixed.
+	void checkSnapshotSlice(CsfRootDomain other, long first, long last) throws IOException {
+		long from = (first >>> 7) * 2 + ((first >>> 2) & 1);
+		long to = (last >>> 7) * 2 + ((last >>> 2) & 1);
+		long end = to >>> 6;
+		for (long word = from >>> 6; word <= end; word++) {
+			if ((word & 16383) == 0) {
+				CsfCheckpoint.checkCancelled();
+			}
+			long mask = word == (from >>> 6) ? -1L << (from & 63) : -1L;
+			if (word == end) {
+				mask &= -1L >>> (63 - (to & 63));
+			}
+			CsfCheckpoint.check(((logicalWord(word) ^ other.logicalWord(word)) & mask) == 0);
+		}
+	}
+
 	void writeSnapshot(DataOutput out) throws IOException {
 		CsfCheckpoint.check(canWriteSnapshot());
 		out.writeLong(base);

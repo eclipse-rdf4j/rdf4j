@@ -952,7 +952,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			CsfShard shard = shardAt(floor);
-			int localPage = shard.floorPage(rawRowId);
+			int localPage = shard.candidatePage(rawRowId);
 			if (localPage < 0) {
 				return 0;
 			}
@@ -2377,6 +2377,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			for (int p = 0; p < partitions; p++) {
 				for (int i = starts[p]; i < starts[p] + counts[p]; i++) {
 					var shard = source.shards[i];
+					shard.checkSnapshotRoots(source.routes == null ? null : source.routes[p], rows[p]);
 					rows[p] = Math.addExact(rows[p], shard.rowCount());
 					quads[p] = Math.addExact(quads[p], shard.quadCount());
 					sizing.addShard(shard.pageCount());
