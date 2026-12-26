@@ -769,9 +769,22 @@ public final class StructuralCountCursor implements AutoCloseable {
 			lexicalMembershipPages++;
 			return true;
 		}
-		boolean scanned = pageFilter.filterPage(adjacency, pageOrdinal, counts)
-				|| Long.compareUnsigned(keys[0], lower) >= 0 && Long.compareUnsigned(keys[n - 1], upper) < 0
-						&& pageFilter.filterDictionary(keys, counts, n);
+		boolean scanned = pageFilter.filterPage(adjacency, pageOrdinal, counts);
+		if (!scanned && Long.compareUnsigned(keys[0], lower) >= 0 && Long.compareUnsigned(keys[n - 1], upper) < 0) {
+			scanned = pageFilter.filterDictionary(keys, counts, n);
+			if (!scanned && key != 0) {
+				// A single IRI can make the dictionary batch decline with all weights intact.
+				// Finish the normal scalar filter before compaction or continuation carry changes
+				// the physical lanes. Only a whole page can supply reusable membership.
+				for (int i = 0; i < n; i++) {
+					if (i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
+						KernelRuntime.checkCancelled(cancellation);
+					}
+					counts[i] = pageWeight(i, keys[i], counts[i]);
+				}
+				scanned = true;
+			}
+		}
 		if (scanned && key != 0) {
 			KernelRuntime.checkCancelled(cancellation);
 			adjacency.filterTrigramPage(pageOrdinal, key, counts, n, true);

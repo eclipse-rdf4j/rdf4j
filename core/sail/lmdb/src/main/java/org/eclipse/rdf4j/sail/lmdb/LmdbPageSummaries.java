@@ -410,9 +410,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	boolean filterTrigram(int slot, long page, long key, long[] weights, int rows, boolean publish) {
-		var plane = plane(slot);
-		var block = plane == null ? null : plane.block(page);
-		if (block == null || !block.literal(block.offset(page)) || key == 0) {
+		var block = membershipBlock(slot, page);
+		// A complete root filter also proves positions on IRI and mixed pages. The key includes
+		// STR coercion. Missing and incompatible summaries remain uncovered.
+		if (block == null || block.pageWidth((int) page) <= 0 || key == 0) {
 			return false;
 		}
 		if (publish) {

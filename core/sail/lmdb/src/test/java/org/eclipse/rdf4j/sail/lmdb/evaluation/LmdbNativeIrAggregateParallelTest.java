@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -68,6 +69,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -1195,6 +1197,117 @@ class LmdbNativeIrAggregateParallelTest {
 				.containsPattern("lexicalCandidateScansActual=1\\b")
 				.containsPattern("lexicalCandidateIdsActual=64\\b")
 				.containsPattern(evaluations + "=6[45]\\b");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedPairKeepsLiteralAndStrDomainsSeparate(TestReporter reporter) {
+		System.setProperty("rdf4j.lmdb.packedFtree.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			conn.begin();
+			for (int i = 0; i < 12288; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				if (i < 8192) {
+					conn.add(subject, type, company);
+				}
+				if (i == 1) {
+					conn.add(subject, label, vf.createIRI("urn:가붷"));
+				} else {
+					boolean hit = i < 8192 && i % 128 == 127;
+					conn.add(subject, label, vf.createLiteral((hit ? "가붷" : "other") + i, "ko"));
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String literal = "?s <urn:label> ?o FILTER(CONTAINS(?o,'가붷'))";
+		String str = literal.replace("CONTAINS(?o,", "CONTAINS(STR(?o),");
+		String driver = " WHERE { ?s <urn:type> <urn:company> . ";
+		String seed = "SELECT (COUNT(*) AS ?c) WHERE { %s }";
+		assertThat(count(seed.formatted(literal), LmdbNativeStructuralCount.SERIAL)).isEqualTo(64L);
+		assertThat(explainPlan(seed.formatted(literal), LmdbNativeStructuralCount.SERIAL).toString())
+				.contains("lexicalMembershipPagesActual=");
+		// A complete literal-only mask excludes the IRI. It cannot reject it under STR, even before STR learns.
+		String cold = "SELECT ?s ?o" + driver + str + " }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var oracle = rows(cold);
+		assertThat(oracle).hasSize(65);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(cold, "irKernelParallelInterpreted"))).isEqualTo(rowBag(oracle));
+		assertThat(count(seed.formatted(str), LmdbNativeStructuralCount.SERIAL)).isEqualTo(65L);
+		// With both masks live, the correct final bag alone would miss a broader mask plus residual rejection.
+		for (String body : List.of(literal, str)) {
+			int hits = body.equals(literal) ? 64 : 65;
+			String select = "SELECT ?s ?o" + driver + body + " }";
+			String aggregate = "SELECT (COUNT(*) AS ?c)" + driver + body + " }";
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			var expected = rows(select);
+			assertThat(expected).hasSize(hits);
+			assertThat(count(aggregate, null)).isEqualTo(hits);
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			assertThat(rowBag(rows(select))).isEqualTo(rowBag(expected));
+			assertThat(count(aggregate, null)).isEqualTo(hits);
+			for (String automatic : List.of(select, aggregate)) {
+				String plan = explainPlan(automatic, null).toString();
+				var selected = Pattern.compile("(?:nativeExecutionPath=|strategy: )([^,\\s]+)")
+						.matcher(plan)
+						.results()
+						.map(match -> match.group(1))
+						.distinct()
+						.toList();
+				assertThat(selected).as(plan).isNotEmpty();
+				if (selected.stream().anyMatch(path -> path.startsWith("irKernel") || path.startsWith("irAggregate"))) {
+					assertThat(plan).as(automatic).containsPattern("lexicalPairMaskPagesActual=[1-9]");
+				}
+				reporter.publishEntry(automatic, selected + " pairMask="
+						+ plan.matches("(?s).*lexicalPairMaskPagesActual=[1-9].*"));
+			}
+			for (String strategy : List.of("irKernel", "irKernelInterpreted", "irKernelParallel",
+					"irKernelParallelInterpreted", "irAggregate", "irAggregateInterpreted",
+					"irAggregateParallel", "irAggregateParallelInterpreted")) {
+				boolean countOnly = strategy.startsWith("irAggregate");
+				String query = countOnly ? aggregate : select;
+				if (countOnly) {
+					assertThat(count(query, strategy)).as(strategy).isEqualTo(hits);
+				} else {
+					assertThat(rowBag(rows(query, strategy))).as(strategy).isEqualTo(rowBag(expected));
+				}
+				String plan = explainPlan(query, strategy).toString();
+				String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				assertThat(plan).as("%s %s", strategy, body)
+						.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+						.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=" + hits + "\\b");
+				if (strategy.contains("Parallel")) {
+					assertThat(plan).containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b");
+				}
+			}
+		}
+		// Keep the 65 matching object IDs but replace one reverse subject by two new matches.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var iri = vf.createIRI("urn:가붷");
+			conn.begin();
+			conn.remove(vf.createIRI("urn:i1"), label, iri);
+			conn.add(vf.createIRI("urn:i2"), label, iri);
+			conn.add(vf.createIRI("urn:i3"), label, iri);
+			conn.commit();
+		}
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var changed = rows(cold);
+		assertThat(changed).hasSize(66);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(cold))).isEqualTo(rowBag(changed));
+		assertThat(count("SELECT (COUNT(*) AS ?c)" + driver + str + " }", null)).isEqualTo(66L);
 	}
 
 	@Test
