@@ -21,10 +21,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -37,6 +40,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -55,6 +60,16 @@ class LmdbKernelNeedleResidualTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "collision", "distinct", "limited", "refused", "resident" })
 	void checksExactRegistersAndRecordsEachDecision(String mode) {
+		checkRegisters(mode, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "reuse", "distinct", "limited", "ordered", "volatile", "refused", "resident" })
+	void checksUnaryFilterEligibilityAndRecordsEachDecision(String mode) {
+		checkRegisters(mode, true);
+	}
+
+	private static void checkRegisters(String mode, boolean unary) {
 		var slots = Map.of("label", 0, "needle", 1);
 		var layout = new NativeSlotLayout(slots, null);
 		layout.freeze(List.of("label", "needle"));
@@ -62,17 +77,31 @@ class LmdbKernelNeedleResidualTest {
 		if (mode.equals("limited")) {
 			row.demand = NativeRowDemand.FIRST;
 		}
-		var plan = NativeScalarPlan.create(new FunctionCall(FN.CONTAINS.stringValue(), Var.of("label"),
-				Var.of("needle")), slots::get, NativeScalarPlan.ResultKind.TRUTH, false, 3L, false, false);
+		if (mode.equals("ordered")) {
+			row.encounterOrderRequired = true;
+		}
+		long mask = unary ? 1L : 3L;
+		var call = new FunctionCall(FN.CONTAINS.stringValue(), Var.of("label"));
+		if (unary) {
+			call.addArg(mode.equals("volatile") ? new Str(new FunctionCall("RAND"))
+					: new ValueConstant(SimpleValueFactory.getInstance().createLiteral("word")));
+		} else {
+			call.addArg(Var.of("needle"));
+		}
+		var plan = NativeScalarPlan.create(call, slots::get, NativeScalarPlan.ResultKind.TRUTH, false, mask,
+				false, false);
+		assertThat(plan.canReuseAcrossSolutions()).isEqualTo(!mode.equals("volatile"));
 		var calls = new AtomicInteger();
-		var scalar = new LmdbNativeCompiledBoolean(3L, reader -> {
+		var scalar = new LmdbNativeCompiledBoolean(mask, reader -> {
 			calls.incrementAndGet();
-			return reader.id(0) == reader.id(1) ? LmdbNativeTruth.TRUE : LmdbNativeTruth.ERROR;
+			boolean accepted = unary ? (reader.id(0) & 1) != 0 : reader.id(0) == reader.id(1);
+			return accepted ? LmdbNativeTruth.TRUE : LmdbNativeTruth.ERROR;
 		}, plan);
 		var stats = mock(EvaluationStatistics.class);
 		var expression = new Filter();
 		var recording = new RecordingNativeBooleanFilter(scalar, expression, stats);
-		var hook = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(recording, 3L), new int[] { 0, 1 });
+		var hook = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(recording, mask),
+				unary ? new int[] { 0 } : new int[] { 0, 1 });
 		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0],
 				new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
 				new LmdbNativeKernelBindings.FilterHook[] { hook }, new int[0], List.of());
@@ -95,6 +124,7 @@ class LmdbKernelNeedleResidualTest {
 					});
 				}
 				long before = budget.usedBytes();
+				var work = new KernelWorkCounters();
 				for (int i = 0; i < 128; i++) {
 					long right = 41 + (i & 1);
 					long left = 41 ^ Long.rotateLeft(41 ^ right, 31);
@@ -102,13 +132,25 @@ class LmdbKernelNeedleResidualTest {
 						left = 41 + i;
 						right = left + (i & 1);
 					}
-					assertThat(hooks.testScalar(0, left, right, -1)).isEqualTo((i & 1) == 0);
+					if (unary) {
+						long id = mode.equals("distinct") ? left : right;
+						assertThat(unaryResult(hooks, id, work)).isEqualTo((i & 1) == 0);
+						assertThat(work.valueFilterEvaluations()).isEqualTo(calls.get());
+					} else {
+						assertThat(hooks.testScalar(0, left, right, -1)).isEqualTo((i & 1) == 0);
+					}
 				}
-				if (mode.equals("collision")) {
+				if (mode.equals("collision") || mode.equals("reuse")) {
 					assertThat(calls).hasValue(34);
 					assertThat(budget.usedBytes() - before).isEqualTo(NativeLexicalPairMemo.BYTES);
 					row.cancellation.requestCancellation();
-					assertThatThrownBy(() -> hooks.testScalar(0, 41, 41, -1))
+					assertThatThrownBy(() -> {
+						if (unary) {
+							unaryResult(hooks, 41, work);
+						} else {
+							hooks.testScalar(0, 41, 41, -1);
+						}
+					})
 							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 									signal -> assertThat(row.cancellation.owns(signal)).isTrue());
 				} else {
@@ -123,6 +165,15 @@ class LmdbKernelNeedleResidualTest {
 		}
 		verify(stats).recordFilterOutcome(expression, 64, 64);
 		assertThat(budget.usedBytes()).isZero();
+	}
+
+	private static boolean unaryResult(LmdbNativeKernelHooks hooks, long id, KernelWorkCounters work) {
+		int outcome = hooks.tryUnaryFilter(0, id, work);
+		if (outcome == KernelTermKindProof.ALL_OUTCOMES) {
+			work.recordValueFilter();
+			return hooks.testScalar(0, id, -1, -1);
+		}
+		return outcome == KernelTermKindProof.TRUE_BIT;
 	}
 
 	@ParameterizedTest

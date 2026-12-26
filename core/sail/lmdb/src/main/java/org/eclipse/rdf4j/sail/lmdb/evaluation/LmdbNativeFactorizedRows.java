@@ -1357,11 +1357,8 @@ final class LmdbNativeFactorizedRows {
 						&& Arrays.binarySearch(keySlots, Long.numberOfTrailingZeros(prefix)) >= 0
 						&& filters[0].batchReadMask() == reads) {
 					pairMask = reads;
-				} else if (scalar.requiredMask() == 1L << pattern.o.slot
-						&& filters[0].batchReadMask() == scalar.requiredMask() && scalar.scalarPlan() != null
-						&& scalar.scalarPlan().dependencyMask() == scalar.requiredMask()
-						&& scalar.scalarPlan().canReuseAcrossSolutions()
-						&& scalar.scalarWork().textSlots() == scalar.requiredMask()) {
+				} else if (scalar.reusableTextSlot(pattern.o.slot)
+						&& filters[0].batchReadMask() == scalar.requiredMask()) {
 					// Different subjects can share an object. Only the final FILTER decision is reusable.
 					pairMask = scalar.requiredMask();
 				}

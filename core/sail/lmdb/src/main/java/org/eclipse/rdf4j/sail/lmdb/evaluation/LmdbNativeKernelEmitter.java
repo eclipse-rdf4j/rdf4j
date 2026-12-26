@@ -4791,7 +4791,6 @@ final class LmdbNativeKernelEmitter {
 						+ "        int idFact = ppIdFact" + id + '_' + proof + "(a0, a1, a2);\n"
 						+ "        if ((idFact & KernelTermKindProof.TRUE_BIT) == 0) return false;\n"
 						+ "        if (idFact == KernelTermKindProof.TRUE_BIT) return true;\n"
-						+ "        workCounters.recordValueFilter();\n"
 						+ scalarBody(filter, "ppTree" + id + "_" + proof, schedule.layout.pageGrains(filter))
 						+ "    }\n\n");
 			}
@@ -5693,9 +5692,15 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private String scalarBody(FilterValue filter, String name, int[] grains) {
+			String prefix = "        workCounters.recordValueFilter();\n";
+			if (filter.probesUnaryMemo()) {
+				prefix = "        int memo = hooks.tryUnaryFilter(" + filter.filterId + ", a0, workCounters);\n"
+						+ "        if (memo == KernelTermKindProof.TRUE_BIT) return true;\n"
+						+ "        if (memo == KernelTermKindProof.FALSE_BIT) return false;\n" + prefix;
+			}
 			String fallback = "        return " + scalarCondition(filter) + ";\n";
 			if (filter.tree == null) {
-				return fallback;
+				return prefix + fallback;
 			}
 			methods.add(filter.tree.method(name, filter.filterId, grains));
 			String accepted = "truth == KernelTermKindProof.TRUE_BIT";
@@ -5703,7 +5708,7 @@ final class LmdbNativeKernelEmitter {
 				accepted = "hooks.recordScalarOutcome(" + filter.filterId + ", " + accepted + ")";
 			}
 			return "        if (hooks == null) throw new IllegalStateException(\"Missing FILTER binding\");\n"
-					+ "        if (directScalarEvaluation) {\n"
+					+ prefix + "        if (directScalarEvaluation) {\n"
 					+ "            int truth = " + name + "(a0, a1, a2);\n"
 					+ "            if (truth != KernelTermKindProof.ALL_OUTCOMES) return " + accepted + ";\n"
 					+ "        }\n" + fallback;
@@ -5728,7 +5733,6 @@ final class LmdbNativeKernelEmitter {
 				FilterValue filter = valueFilterMethods.get(i);
 				methods.add("    private boolean vf" + i
 						+ "(long a0, long a1, long a2) {\n"
-						+ "        workCounters.recordValueFilter();\n"
 						+ scalarBody(filter, "vfTree" + i, new int[filter.args.length])
 						+ "    }\n\n");
 			}

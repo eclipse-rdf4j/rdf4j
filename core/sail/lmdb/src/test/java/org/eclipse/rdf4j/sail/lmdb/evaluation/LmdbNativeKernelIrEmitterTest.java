@@ -91,6 +91,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
@@ -1354,6 +1356,33 @@ class LmdbNativeKernelIrEmitterTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void unaryMemoBranchesCannotShareCodeWithNonreusableFilters() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.TRUTH, row -> true, null, null);
+		var args = new Operand[] { Operand.col(0) };
+		var domain = new EnumerateDomain(0, 0);
+		var memo = new Kernel(1, List.of(domain, new FilterValue(0, args, true, null, binding)), emit(0));
+		var plain = new Kernel(1, List.of(domain, new FilterValue(0, args, false, null, binding)), emit(0));
+		assertTrue(LmdbNativeKernelEmitter.emit(memo).contains("hooks.tryUnaryFilter("));
+		assertFalse(LmdbNativeKernelEmitter.emit(plain).contains("hooks.tryUnaryFilter("));
+		var probes = new AtomicInteger();
+		var hooks = new TestHooks() {
+			@Override
+			public int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
+				probes.incrementAndGet();
+				return KernelTermKindProof.ALL_OUTCOMES;
+			}
+		};
+		for (Kernel ir : List.of(plain, memo, plain, memo)) {
+			var inputs = context().domains(new long[] { 1L, 2L }).hooks(hooks);
+			assertRows(run(ir, inputs), new long[][] { { 1L }, { 2L } });
+			assertEquals(ir == memo ? 2 : 0, probes.getAndSet(0));
+			assertRows(runInterpreted(ir, inputs), new long[][] { { 1L }, { 2L } });
+			assertEquals(ir == memo ? 2 : 0, probes.getAndSet(0));
+		}
+		assertNotEquals(memo.shapeKey(), plain.shapeKey());
 	}
 
 	@Test

@@ -100,8 +100,21 @@ class LmdbSharedLabelResidualTest {
 				String fills = "nativeIr" + engine + "FillEntriesActual";
 				var rows = check(reader, generic, "SELECT DISTINCT ?s ?o" + body, "irKernel" + suffix, 512);
 				assertThat(work(rows.toGenericPlanNode(), fills)).isPositive();
+				var selectedBag = check(reader, generic, "SELECT ?s ?o" + body, "irKernel" + suffix, 515);
+				assertThat(work(selectedBag.toGenericPlanNode(), fills)).isPositive();
 				var count = check(reader, generic, "SELECT (COUNT(*) AS ?n)" + body, "irAggregate" + suffix, 1);
 				assertThat(work(count.toGenericPlanNode(), fills)).isPositive();
+				for (var selectedPlan : List.of(rows, selectedBag, count)) {
+					assertThat(work(selectedPlan.toGenericPlanNode(), "nativeIrValueFilterEvaluationsActual"))
+							.as("%s filter evaluations", engine)
+							.isBetween(1L, 36L);
+					assertThat(work(selectedPlan.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+							.as("%s residual evaluations", engine)
+							.isBetween(1L, 36L);
+				}
+				String oneLabel = body.replace("'boots'", "'absent'");
+				check(reader, generic, "SELECT ?o" + oneLabel + " LIMIT 1", "irKernel" + suffix, 1);
+				check(reader, generic, "SELECT ?s ?o" + body + " ORDER BY ?s LIMIT 7", "irKernel" + suffix, 7);
 			}
 			String optional = "SELECT ?s ?o WHERE { ?s <urn:type> <urn:selected> OPTIONAL { "
 					+ "?s <urn:label> ?o FILTER(" + expr + ") } }";
@@ -109,15 +122,21 @@ class LmdbSharedLabelResidualTest {
 			check(reader, generic, "SELECT DISTINCT ?s" + body, "auto", 512);
 			check(reader, generic, "SELECT DISTINCT ?o" + body, "auto", 2);
 			String rebound = "SELECT DISTINCT ?o" + body.replace("'gloves'", "?needle");
-			var actual = (SailTupleQuery) reader.prepareTupleQuery(rebound);
-			actual.setIncludeInferred(false);
-			actual.setLmdbResultCacheRequested(false);
-			var reference = generic.prepareTupleQuery(rebound);
-			for (String needle : List.of("gloves", "jacket", "missing", "gloves")) {
-				actual.setBinding("needle", VF.createLiteral(needle));
-				reference.setBinding("needle", VF.createLiteral(needle));
-				try (var expected = reference.evaluate(); var rows = actual.evaluate()) {
-					assertThat(rows.stream().toList()).containsExactlyInAnyOrderElementsOf(expected.stream().toList());
+			for (String route : List.of("auto", "irKernel", "irKernelInterpreted")) {
+				var actual = (SailTupleQuery) reader.prepareTupleQuery(rebound);
+				actual.setIncludeInferred(false);
+				actual.setLmdbResultCacheRequested(false);
+				if (!route.equals("auto")) {
+					actual.setForcedLmdbExecutionStrategy(route);
+				}
+				var reference = generic.prepareTupleQuery(rebound);
+				for (String needle : List.of("gloves", "jacket", "missing", "gloves")) {
+					actual.setBinding("needle", VF.createLiteral(needle));
+					reference.setBinding("needle", VF.createLiteral(needle));
+					try (var expected = reference.evaluate(); var rows = actual.evaluate()) {
+						assertThat(rows.stream().toList())
+								.containsExactlyInAnyOrderElementsOf(expected.stream().toList());
+					}
 				}
 			}
 		} finally {
@@ -138,9 +157,12 @@ class LmdbSharedLabelResidualTest {
 			query.setForcedLmdbExecutionStrategy(route);
 		}
 		try (var expected = generic.prepareTupleQuery(text).evaluate(); var actual = query.evaluate()) {
-			assertThat(actual.stream().toList()).as(text)
-					.hasSize(size)
-					.containsExactlyInAnyOrderElementsOf(expected.stream().toList());
+			var rows = assertThat(actual.stream().toList()).as(text).hasSize(size);
+			if (text.contains("ORDER BY")) {
+				rows.containsExactlyElementsOf(expected.stream().toList());
+			} else {
+				rows.containsExactlyInAnyOrderElementsOf(expected.stream().toList());
+			}
 		}
 		var plan = query.explain(Explanation.Level.Telemetry);
 		if (!route.equals("auto")) {

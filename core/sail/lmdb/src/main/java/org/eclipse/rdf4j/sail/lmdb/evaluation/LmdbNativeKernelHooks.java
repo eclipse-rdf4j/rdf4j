@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDoma
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
@@ -712,8 +713,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return testFilter(filterId, a0, a1, a2);
 		}
 		try {
-			if (samplePairs && a0 != UNKNOWN && a1 != UNKNOWN) {
-				return testPair(hook, a0, a1);
+			if (samplePairs && hook.argSlots.length == 2 && a0 != UNKNOWN && a1 != UNKNOWN) {
+				int bucket = LmdbNativeCompiledBoolean.pairBucket(a0, a1);
+				if (admitPair(bucket)) {
+					return testPair(hook, bucket, a0, a1, null);
+				}
 			}
 			return hook.scalar.evaluate().test(scalarInput);
 		} finally {
@@ -722,10 +726,18 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	private static boolean pairCandidate(LmdbNativeKernelBindings.FilterHook hook, RowState row) {
-		if (hook.scalar == null || hook.argSlots.length != 2 || row.encounterOrderRequired
+		if (hook.scalar == null || row.encounterOrderRequired
 				|| row.hashedExpressionDomains || row.remainingDemand().bounded()
 				|| !(LmdbNativeStructuralPlan
 						.inspect(hook.source.filter) instanceof LmdbNativeCompiledBoolean scalar)) {
+			return false;
+		}
+		if (hook.argSlots.length == 1) {
+			int slot = hook.argSlots[0];
+			return scalar.reusableTextSlot(slot) && hook.source.mask == scalar.requiredMask()
+					&& hook.source.filter.batchReadMask() == scalar.requiredMask() && row.summaryCell(slot) == null;
+		}
+		if (hook.argSlots.length != 2) {
 			return false;
 		}
 		long reads = scalar.lexicalPairMask();
@@ -736,23 +748,50 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	// Only one scalar site is admitted. Register IDs and outcomes never cross workers or evaluations.
-	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, long left, long right) {
-		int bucket = LmdbNativeCompiledBoolean.pairBucket(left, right);
+	@Override
+	public int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
+		if (!samplePairs || id == UNKNOWN || filters[filterId].argSlots.length != 1) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		// Sample before switching away from a generated tree. Both key coordinates use the same ID.
+		int bucket = LmdbNativeCompiledBoolean.pairBucket(id, id);
+		var hook = filters[filterId];
+		if (!admitPair(bucket) || !scalarInput.enter(hook.argSlots, id, UNKNOWN, UNKNOWN)) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		try {
+			return testPair(hook, bucket, id, id, work) ? KernelTermKindProof.TRUE_BIT : KernelTermKindProof.FALSE_BIT;
+		} finally {
+			scalarInput.leave();
+		}
+	}
+
+	private boolean admitPair(int bucket) {
 		if (pairAnswers == null) {
 			if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
 				pairSketch |= 1L << bucket;
 				samplePairs = LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch);
-				return hook.scalar.evaluate().test(scalarInput);
+				return false;
 			}
 			if (!memory.tryGrowIfAvailable(NativeLexicalPairMemo.BYTES)) {
 				samplePairs = false;
-				return hook.scalar.evaluate().test(scalarInput);
+				return false;
 			}
 			pairAnswers = new long[NativeLexicalPairMemo.WORDS];
 		}
+		return true;
+	}
+
+	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, int bucket, long left, long right,
+			KernelWorkCounters work) {
 		int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, left, right);
-		return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, scalarInput, hook.source.filter)
-				: NativeLexicalPairMemo.store(pairAnswers, at, left, right, hook.scalar.evaluate().test(scalarInput));
+		if (at >= 0) {
+			return NativeLexicalPairMemo.replay(pairAnswers, at, scalarInput, hook.source.filter);
+		}
+		if (work != null) {
+			work.recordValueFilter();
+		}
+		return NativeLexicalPairMemo.store(pairAnswers, at, left, right, hook.scalar.evaluate().test(scalarInput));
 	}
 
 	@Override

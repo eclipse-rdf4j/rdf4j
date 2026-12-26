@@ -5949,6 +5949,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long a0 = filter.args.length > 0 ? read(filter.args[0]) : -1L;
 		long a1 = filter.args.length > 1 ? read(filter.args[1]) : -1L;
 		long a2 = filter.args.length > 2 ? read(filter.args[2]) : -1L;
+		if (filter.probesUnaryMemo()) {
+			int memo = hooks.tryUnaryFilter(filter.filterId, a0, workCounters);
+			if (memo == KernelTermKindProof.TRUE_BIT || memo == KernelTermKindProof.FALSE_BIT) {
+				return memo == KernelTermKindProof.TRUE_BIT;
+			}
+		}
 		workCounters.recordValueFilter();
 		if (filter.direct != null || filter.packed != null) {
 			if (!directScalarEvaluation) {

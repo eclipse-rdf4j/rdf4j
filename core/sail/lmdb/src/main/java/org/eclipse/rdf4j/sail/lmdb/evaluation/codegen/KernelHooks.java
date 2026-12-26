@@ -170,6 +170,12 @@ public interface KernelHooks {
 		return KernelTermKindProof.ALL_OUTCOMES;
 	}
 
+	/** Final unary FILTER decision for repeated IDs. Unknown leaves evaluation and accounting to the caller. */
+	@InternalUseOnly
+	default int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
+		return KernelTermKindProof.ALL_OUTCOMES;
+	}
+
 	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */
 	default boolean recordScalarOutcome(int filterId, boolean accepted) {
 		return accepted;

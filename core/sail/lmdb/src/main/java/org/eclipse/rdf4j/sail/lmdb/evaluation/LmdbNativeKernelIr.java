@@ -2467,6 +2467,11 @@ final class LmdbNativeKernelIr {
 			this.pageProof = pageProof == KernelTermKindProof.unknown() ? null : pageProof;
 		}
 
+		// Even without a compiled tree, this branch changes the generated callback sequence.
+		boolean probesUnaryMemo() {
+			return reusable && args.length == 1 && scalar != null && direct == null && packed == null;
+		}
+
 		@Override
 		void key(StringBuilder key) {
 			key.append("fv(").append(filterId);
@@ -2478,6 +2483,9 @@ final class LmdbNativeKernelIr {
 			}
 			if (scalar != null) {
 				key.append(",scalar=").append(scalar);
+				if (probesUnaryMemo()) {
+					key.append(",unaryMemo");
+				}
 				if (packed != null) {
 					packed.key(key.append(",packed="));
 				} else if (direct != null) {

@@ -254,6 +254,11 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 		return lexicalPairMask() != 0 && repeatedPairs(batch, sel, row);
 	}
 
+	boolean reusableTextSlot(int slot) {
+		return requiredMask == 1L << slot && scalarPlan != null && scalarPlan.dependencyMask() == requiredMask
+				&& scalarPlan.canReuseAcrossSolutions() && scalarWork().textSlots() == requiredMask;
+	}
+
 	long lexicalPairMask() {
 		if (scalarPlan == null || Long.bitCount(requiredMask) != 2 || scalarPlan.dependencyMask() != requiredMask
 				|| !scalarPlan.canReuseAcrossSolutions()) {
