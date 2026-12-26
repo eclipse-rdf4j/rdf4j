@@ -85,6 +85,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeScalarExpressionCompiler
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 /**
  * Interpreted native expression compiler for LMDB row ids. Unsupported shapes return {@code null}; supported shapes
@@ -360,12 +361,49 @@ public final class LmdbNativeExpressionCompiler {
 		if (booleanInteger != null) {
 			return booleanInteger;
 		}
+		if (expression instanceof MathExpr math && math.getOperator() == MathExpr.MathOp.PLUS) {
+			return compileLengthAddition(math, plan);
+		}
 		LmdbNativeCompiledValue value = compileValue(expression);
 		return value == null || !guaranteedInline(expression) ? null
 				: new LmdbNativeCompiledInlineId(value.requiredMask,
 						QueryEvaluationUtility.isRepeatableWithinPreparation(expression),
 						row -> codec.packInlineId(value.evaluator.eval(row)), plan, null,
 						NativeLexicalInteger.compile(plan, source, codec));
+	}
+
+	private LmdbNativeCompiledInlineId compileLengthAddition(MathExpr math, NativeScalarPlan plan) {
+		boolean reverse = math.getRightArg() instanceof FunctionCall;
+		ValueExpr operand = reverse ? math.getRightArg() : math.getLeftArg();
+		// STR(var) produces a Java string. A bare variable can instead denote a long aggregate summary.
+		if (!inlineResultsAvailable || !(operand instanceof FunctionCall call)
+				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI()) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Str str)
+				|| !(str.getArg() instanceof Var variable) || variable.hasValue()) {
+			return null;
+		}
+		var store = codec.storeForSource(source);
+		if (store == null || store.getFormat() == null || store.getFormat().isLegacy()) {
+			return null;
+		}
+		var constant = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(
+				reverse ? math.getLeftArg() : math.getRightArg());
+		if (constant == null || constant.bitLength() > 62) {
+			return null;
+		}
+		long addend = constant.longValueExact();
+		boolean ordered = store.getFormat().usesOrderedNumericIds();
+		// Integer promotion is exact and both endpoints of the sum must fit the store's contiguous inline range.
+		if (Values.packCompactExact(addend, AggState.INTEGER_SCALE, ordered) == 0L
+				|| Values.packCompactExact(addend + Integer.MAX_VALUE, AggState.INTEGER_SCALE, ordered) == 0L) {
+			return null;
+		}
+		CompiledLength length = compileLength(call);
+		return length == null ? null : new LmdbNativeCompiledInlineId(length.requiredMask(), true, row -> {
+			long count = length.evaluator().eval(row, Long.MAX_VALUE);
+			return count < 0 ? NativeLmdbQuerySource.UNKNOWN_ID
+					: Values.packCompactExact(count + addend, AggState.INTEGER_SCALE, ordered);
+		}, plan);
 	}
 
 	private LmdbNativeCompiledInlineId compileBooleanInteger(ValueExpr expression, NativeScalarPlan plan) {
