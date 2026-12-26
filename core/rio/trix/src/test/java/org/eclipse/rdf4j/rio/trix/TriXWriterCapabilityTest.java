@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.rio.trix;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,6 +23,7 @@ import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFHandlerException;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.XMLWriterSettings;
 import org.junit.jupiter.api.Test;
@@ -52,6 +54,18 @@ class TriXWriterCapabilityTest {
 			Model parsed = Rio.parse(new ByteArrayInputStream(output.toByteArray()), "urn:trix:base:", RDFFormat.TRIX);
 			assertThat(parsed).hasSize(1);
 		}
+	}
+
+	@Test
+	void refusesValuesThatXmlCannotRepresent() {
+		TriXWriter writer = new TriXWriter(new ByteArrayOutputStream());
+		writer.startRDF();
+
+		assertThatThrownBy(() -> writer.handleStatement(SimpleValueFactory.getInstance()
+				.createStatement(STATEMENT.getSubject(), STATEMENT.getPredicate(),
+						SimpleValueFactory.getInstance().createLiteral("a\u0001b"))))
+								.isInstanceOf(RDFHandlerException.class)
+								.hasMessageContaining("U+0001");
 	}
 
 	@Test
