@@ -1468,7 +1468,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					if (dest != null) {
 						dest.merge(this, source, foldedBase - (b << SHIFT), wildcardBase - (b << SHIFT),
 								firstMixedSlot(b),
-								batchLimit);
+								batchLimit, consume);
 					}
 				}
 			}
@@ -1690,7 +1690,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		long entries() {
-			return (long) sealed.count * POSTING_LIMIT + size;
+			return sealed == null ? size : (long) sealed.count * POSTING_LIMIT + size;
 		}
 
 		boolean extended() {
@@ -1698,7 +1698,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		boolean ordered() {
-			if (!sealed.ordered || Long.compareUnsigned(sealed.id(POSTING_LIMIT - 1), ids[0]) >= 0) {
+			if (sealed != null
+					&& (!sealed.ordered || Long.compareUnsigned(sealed.id(POSTING_LIMIT - 1), ids[0]) >= 0)) {
 				return false;
 			}
 			for (int i = 1; i < size; i++) {
@@ -1727,6 +1728,62 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (charge.releaseLast() && sealed != null) {
 				sealed.release();
 			}
+		}
+	}
+
+	// Only the bounded duplicate-checking histories can be unordered. Extended postings already
+	// have a strict unsigned order, so index their blocks without expanding their IDs.
+	private static final class WorkerRun {
+		private final Posting posting;
+		private final long length;
+		private final LmdbLexicalPostingBlock[] pages;
+		private final long[] sorted;
+
+		static long scratchBytes(Posting posting, long length, boolean ascending) {
+			return ascending && posting != null ? 128L + (length / POSTING_LIMIT) * Long.BYTES
+					: LmdbLexicalIdSort.scratchBytes(Math.toIntExact(length));
+		}
+
+		WorkerRun(Block block, int slot, long length, boolean ascending) {
+			this.length = length;
+			posting = block.postings[slot];
+			if (ascending && posting != null) {
+				sorted = null;
+				pages = new LmdbLexicalPostingBlock[posting.sealed == null ? 0 : posting.sealed.count];
+				for (var page = posting.sealed; page != null; page = page.previous) {
+					LmdbLexicalIdSort.checkpoint();
+					pages[page.count - 1] = page;
+				}
+				return;
+			}
+			pages = null;
+			sorted = new long[Math.toIntExact(length)];
+			if (posting == null) {
+				for (int i = 0; i < sorted.length; i++) {
+					sorted[i] = block.inlineId(slot * LIMIT + i);
+				}
+			} else {
+				System.arraycopy(posting.ids, 0, sorted, 0, posting.size);
+				int next = posting.size;
+				for (var page = posting.sealed; page != null; page = page.previous) {
+					LmdbLexicalIdSort.checkpoint();
+					for (int i = 0; i < POSTING_LIMIT; i++) {
+						sorted[next++] = page.id(i);
+					}
+				}
+			}
+			if (!ascending) {
+				LmdbLexicalIdSort.unsigned(sorted);
+			}
+		}
+
+		long id(long index) {
+			if (sorted != null) {
+				return sorted[(int) index];
+			}
+			int page = (int) (index / POSTING_LIMIT);
+			int offset = (int) (index % POSTING_LIMIT);
+			return page == pages.length ? posting.ids[offset] : pages[page].id(offset);
 		}
 	}
 
@@ -1977,12 +2034,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				boolean extending = old != null && old.sealed != null
 						&& old.sealed.count >= MAX_BATCHES - (seal ? 1 : 0);
 				if (!resize(slot, old, size, capacity, seal)
-						&& (batches <= 1 || extending || !writer.reclaimExtension()
+						&& (batches <= 1 || extending || writer == null || !writer.reclaimExtension()
 								|| !resize(slot, old, size, capacity, seal))) {
 					invalidate(slot);
 					return;
 				}
-				if (seal && extending) {
+				if (seal && extending && writer != null) {
 					writer.extendedIndex = writer.foldedBase + position;
 				}
 			}
@@ -2022,8 +2079,83 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
+		private boolean ascending(int slot) {
+			if (postings[slot] != null) {
+				return postings[slot].ordered();
+			}
+			int start = slot * LIMIT;
+			for (int i = 1; i < sizes[slot]; i++) {
+				if (Long.compareUnsigned(inlineId(start + i - 1), inlineId(start + i)) >= 0) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Once the bounded duplicate pass would overflow, combining interleaved worker histories
+		// requires a strictly ordered union. Weighted counts have already been added independently.
+		private boolean mergeWorkers(LmdbTrigramIndex writer, Block source, int slot, int position) {
+			var old = postings[slot];
+			var incoming = source.postings[slot];
+			long leftSize = old == null ? sizes[slot] : old.entries();
+			long rightSize = incoming == null ? source.sizes[slot] : incoming.entries();
+			if (leftSize + rightSize <= (long) MAX_BATCHES * POSTING_LIMIT) {
+				return false;
+			}
+			boolean ordered = ascending(slot);
+			boolean sourceOrdered = source.ascending(slot);
+			long last = old == null ? inlineId(slot * LIMIT + sizes[slot] - 1) : old.ids[old.size - 1];
+			if (ordered && sourceOrdered && Long.compareUnsigned(last, source.inlineId(slot * LIMIT)) <= 0) {
+				return false;
+			}
+			long bytes = WorkerRun.scratchBytes(old, leftSize, ordered)
+					+ WorkerRun.scratchBytes(incoming, rightSize, sourceOrdered);
+			try (var scratch = reserve(account, bytes)) {
+				if (scratch == null) {
+					// Ordinary replay can still succeed, for example on a repeated boundary block.
+					return false;
+				}
+				var left = new WorkerRun(this, slot, leftSize, ordered);
+				var right = new WorkerRun(source, slot, rightSize, sourceOrdered);
+				// Detach without releasing the left input until its final read. Inline inputs have
+				// already been copied. The normal record path handles copy-on-write and refusal.
+				postings[slot] = null;
+				sizes[slot] = 0;
+				if (old != null) {
+					postingBytes -= old.bytes();
+				}
+				try {
+					long previous = 0;
+					for (long a = 0, b = 0; (a < left.length || b < right.length) && sizes[slot] >= 0;) {
+						if (((a + b) & 1023) == 0) {
+							LmdbLexicalIdSort.checkpoint();
+						}
+						boolean takeLeft = b == right.length
+								|| a < left.length && Long.compareUnsigned(left.id(a), right.id(b)) <= 0;
+						long id = takeLeft ? left.id(a++) : right.id(b++);
+						if (id != previous) {
+							// A speculative rebuild must not evict a sibling while replaying its short prefix.
+							record(slot, id, MAX_BATCHES);
+							previous = id;
+						}
+					}
+					if (postings[slot] != null && postings[slot].extended()) {
+						writer.extendedIndex = writer.foldedBase + position;
+					}
+				} catch (RuntimeException | Error failure) {
+					invalidate(slot);
+					throw failure;
+				} finally {
+					if (old != null) {
+						old.release();
+					}
+				}
+				return true;
+			}
+		}
+
 		void merge(LmdbTrigramIndex writer, Block source, int firstFolded, int firstWildcard, int firstMixed,
-				int batches) {
+				int batches, boolean consume) {
 			for (int i = 0; i < WIDTH; i++) {
 				if (i < firstWildcard) {
 					counts[i] += source.counts[i];
@@ -2039,6 +2171,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					// Compare with the original tail before replay can push it into a
 					// sealed block. A repeated worker boundary must not consume the budget twice.
 					var tail = postings == INLINE_ONLY ? null : postings[i];
+					if (consume && batches == MAX_BATCHES && i >= firstFolded && i < firstWildcard
+							&& sizes[i] > 0 && source.sizes[i] > 0
+							&& (sealed != null || tail != null && tail.sealed != null)
+							&& mergeWorkers(writer, source, i, i - firstFolded)) {
+						continue;
+					}
 					if (sealed != null && tail != null && tail.size == POSTING_LIMIT && sealed.sameIds(tail.ids)) {
 						sealed = sealed.previous;
 					}

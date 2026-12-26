@@ -383,7 +383,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 					}
 				}
 				// At most one key at a time. Include sorting workspace while workers and output are live.
-				try (var scratch = account.tryChargeSearch(LmdbDigitRegions.scratchBytes(entries))) {
+				try (var scratch = account.tryChargeSearch(LmdbLexicalIdSort.scratchBytes(entries))) {
 					if (scratch == null) {
 						continue;
 					}

@@ -38,7 +38,7 @@ class LmdbDigitRegionsTest {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long[] sorted = LongStream.rangeClosed(-2048, 2048).map(i -> (i << 14) + 9).toArray();
 		try (var regions = LmdbDigitRegions.create(account, 10_000);
-				var scratch = account.tryChargeSearch(LmdbDigitRegions.scratchBytes(sorted.length + 1))) {
+				var scratch = account.tryChargeSearch(LmdbLexicalIdSort.scratchBytes(sorted.length + 1))) {
 			assertNotNull(regions);
 			assertNotNull(scratch);
 			long[] input = LongStream.rangeClosed(0, sorted.length)

@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -160,48 +159,10 @@ final class LmdbDigitRegions implements AutoCloseable {
 		}
 	}
 
-	// Charge both the input and the sort buffer, the bucket counts, and array headers before copying any IDs.
-	static long scratchBytes(int size) {
-		return 512L + 2L * Long.BYTES * size + 256L * Integer.BYTES;
-	}
-
-	// Exactly eight stable passes, so the result lands in the caller's buffer. Flip the sign bit
-	// only in the most significant byte. Bound the interval between build cancellation checks.
-	private static void sort(long[] ids) {
-		long[] to = new long[ids.length];
-		int[] buckets = new int[256];
-		for (int shift = 0; shift < Long.SIZE; shift += 8) {
-			Arrays.fill(buckets, 0);
-			int sign = shift == 56 ? 128 : 0;
-			for (int i = 0; i < ids.length; i++) {
-				if ((i & 1023) == 0) {
-					checkpoint();
-				}
-				buckets[((int) (ids[i] >>> shift) & 255) ^ sign]++;
-			}
-			int offset = 0;
-			for (int i = 0; i < buckets.length; i++) {
-				int length = buckets[i];
-				buckets[i] = offset;
-				offset += length;
-			}
-			for (int i = 0; i < ids.length; i++) {
-				if ((i & 1023) == 0) {
-					checkpoint();
-				}
-				long id = ids[i];
-				to[buckets[((int) (id >>> shift) & 255) ^ sign]++] = id;
-			}
-			long[] swap = to;
-			to = ids;
-			ids = swap;
-		}
-	}
-
 	// Signed order agrees with the bounded array. Differences are unsigned modulo 2^64, even across zero.
 	void publish(int key, long[] ids) {
 		checkpoint();
-		sort(ids);
+		LmdbLexicalIdSort.signed(ids);
 		int unique = 0;
 		long differences = 0;
 		for (int i = 0; i < ids.length; i++) {
