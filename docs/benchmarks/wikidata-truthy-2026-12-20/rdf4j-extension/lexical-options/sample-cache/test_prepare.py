@@ -1,0 +1,110 @@
+"""Toy inputs only. Exercise the real scanner and gzip stream."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import prepare
+import seed_cache as seeds
+import truthy_samples as samples
+
+
+class Trial(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.cache = self.root / 'cache'
+        self.cache.mkdir()
+        # 78 hashes below 1%. 4 falls in [1%, 10%). Include CRLF and a final unterminated line.
+        a = b'<urn:78> <urn:p> "a" .\r\n'
+        b = b'<urn:4> <urn:p> "b" .\n'
+        c = b'<urn:78> <urn:p> "c" .'
+        self.pins = {}
+        self.compressed = {}
+        for dose, raw in [('ten', a+b+c), ('one', a+c)]:
+            payload = subprocess.check_output(['gzip', '-n', '-1', '-c'], input=raw)
+            self.compressed[dose] = payload
+            self.pins[dose] = dict(samples.PINS[dose], selected=3 if dose == 'ten' else 2,
+                                   output_bytes=len(raw), sample_bytes=len(payload),
+                                   sample_sha256=hashlib.sha256(payload).hexdigest())
+        ten = self.pins['ten']
+        self.pins['one'].update(source_sha256=ten['sample_sha256'], source_bytes=ten['sample_bytes'],
+                                parsed=3, input_bytes=len(a+b+c))
+        self.install('ten')
+
+    def install(self, dose):
+        (self.cache / samples.NAMES[dose]).write_bytes(self.compressed[dose])
+        seeds.emit(self.cache / (dose + '-sample.json'), self.pins[dose])
+
+    def trial(self, dose, **kwargs):
+        return prepare._trial(self.cache, self.root / 'trial', dose, self.pins, **kwargs)
+
+    def test_nested_regeneration_and_hits(self):
+        with self.trial('one') as path:
+            self.assertEqual((path / 'sample.nt.gz').read_bytes(), self.compressed['one'])
+            self.assertEqual(json.loads((path / 'handoff.json').read_text())['sample'], 'generated')
+        self.assertFalse(path.exists())
+        self.install('one')
+        for dose in ('one', 'ten'):
+            with self.trial(dose) as path:
+                self.assertEqual((path / 'sample.nt.gz').read_bytes(), self.compressed[dose])
+                info = json.loads((path / 'handoff.json').read_text())
+                self.assertEqual((info['sample'], info['store']), ('hit', 'import-required'))
+
+    def test_invalid_hash_never_hands_off(self):
+        self.pins['one']['sample_sha256'] = 'a'*64
+        with self.assertRaises(ValueError), self.trial('one'):
+            self.fail()
+        self.assertFalse((self.root / 'trial').exists())
+        (self.cache / samples.NAMES['ten']).write_bytes(b'bad')
+        with self.assertRaises(ValueError), self.trial('ten'):
+            self.fail()
+
+    def test_seed_miss_and_interrupted_consumer(self):
+        with self.assertRaises(KeyboardInterrupt), self.trial(
+                'ten', loader={'jarSha256':'a'*64}, seed_sha256='b'*64) as path:
+            self.assertEqual(json.loads((path / 'handoff.json').read_text())['store'], 'import-required')
+            raise KeyboardInterrupt
+        self.assertFalse(path.exists())
+
+    def test_cli_refuses_wrong_source_and_reused_output(self):
+        trial = self.root / 'trial'
+        cmd = [sys.executable, '-B', str(Path(prepare.__file__)), self.cache, trial, 'ten', '--fresh-import']
+        self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+        self.assertFalse(trial.exists())
+        trial.mkdir()
+        (trial / 'marker').touch()
+        self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+        self.assertTrue((trial / 'marker').exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires APFS')
+    def test_whole_trial_apfs_and_changed_pin(self):
+        store = self.cache / 'seeds/ten/store'
+        for name in seeds.KEYS:
+            path = store / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'toy')
+        manifest = store.parent / 'manifest.json'
+        loader = {'jarSha256': 'd'*64}
+        seeds.emit(manifest, dict(format=10, dose='ten', beforeControlClone=True, indexes='spoc,posc',
+                   loader=loader, sampleSha256=self.pins['ten']['sample_sha256'], parsedStatements=3,
+                   storedStatements=3, persistedValues=4, inlineValues=0, files=seeds.fingerprints(store)))
+        with self.assertRaises(ValueError), self.trial('ten', loader=loader, seed_sha256='b'*64, floor=0):
+            self.fail()
+        with self.trial('ten', loader=loader, seed_sha256=seeds.sha(manifest), floor=0) as path:
+            self.assertEqual(json.loads((path / 'handoff.json').read_text())['store'], 'verified-apfs-clone')
+            (path / 'spoc-posc/store/values/data.mdb').write_bytes(b'changed')
+        self.assertFalse(path.exists())
+        self.assertEqual((store / 'values/data.mdb').read_bytes(), b'toy')
+        with self.trial('ten') as path:
+            self.assertFalse((path / 'spoc-posc').exists())
+
+    def test_cli_publishes_verified_handoff_only(self):
+        target = self.root / 'trial'
+        prepare._main([str(self.cache), str(target), 'one', '--fresh-import'], self.pins)
+        self.assertEqual(json.loads((target / 'sample.json').read_text()), self.pins['one'])
+        self.assertEqual({p.name for p in target.iterdir()}, {'sample.json', 'sample.nt.gz', 'handoff.json'})
