@@ -659,7 +659,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			if (source != null && target.characters == null && target.changes == null
 					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-				target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account);
+				// After the final gap, a surviving adjustment proves the same logical keys even
+				// across splits and merges. Corrections retain IDs only, so weights may change.
+				target.changes = source.changes != null && merger.before != null
+						&& !worker.unavailable() && !worker.stopped()
+								? source.changes.retain()
+								: LmdbLexicalChanges.fold(source, prefix, predicate, account);
 				if (target.changes != null) {
 					target.characterSource = source.postingOrigin();
 					target.bytes += target.changes.bytes();

@@ -45,6 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
@@ -52,6 +53,7 @@ import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -781,15 +783,7 @@ class LmdbPairedReadViewAdmissionTest {
 				assertPromotedRows(reader, query, initial, 4097);
 				var decoy = VF.createLiteral("inventory-0082x-0");
 				for (boolean split : List.of(true, false)) {
-					writer.begin();
-					if (split) {
-						for (int i = 1; i <= 80000; i++) {
-							writer.add(dictionarySubject(i), PREDICATE, decoy, graph);
-						}
-					} else {
-						writer.remove((IRI) null, PREDICATE, decoy, graph);
-					}
-					writer.commit();
+					reweightDigitDecoy(writer, decoy, graph, split);
 					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 					AdjacencyEngagementTestAccess.foldHead(store);
 					var next = direct.publishedStateForTest().base();
@@ -819,13 +813,118 @@ class LmdbPairedReadViewAdmissionTest {
 				assertPromotedRows(writer, query, updated, 4098);
 				assertEquals(initial, digitSubjects(reader, query));
 				assertPromotedPosting(old.characters(ordinal, in), expected, 262145);
+
+				// Repeat the physical rewrite after the membership change. The 80,000 outgoing
+				// edits now change the weight of just one incoming key in the corrected stream.
+				long[] corrected = Arrays.copyOf(expected, 4098);
+				corrected[4097] = values.getId(replacement);
+				Arrays.sort(corrected);
+				long decoyId = values.getId(decoy);
+				try (var middle = direct.acquire(backing.getTripleStore().getDataRevision());
+						var pinned = direct.adjacency(middle, predicate, false, true)) {
+					assertNotNull(pinned);
+					var domain = middle.state().base().keyDomain(ordinal, in);
+					var corrections = middle.state().base().eager(ordinal, in).changes;
+					assertNotNull(corrections);
+					pages = domain.pageCount();
+					var suspended = pinned.lexicalCandidateBatches("-0082-", true, null);
+					assertNotNull(suspended);
+					long[] prefix = new long[LmdbLexicalChanges.BATCH_SIZE];
+					int count = suspended.applyAsInt(prefix);
+					assertTrue(count > 0 && count <= prefix.length);
+					for (boolean split : List.of(true, false)) {
+						reweightDigitDecoy(writer, decoy, graph, split);
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+						assertEquals(updated, digitSubjects(writer, query));
+						AdjacencyEngagementTestAccess.foldHead(store);
+						try (var head = direct.acquire(backing.getTripleStore().getDataRevision());
+								var fresh = direct.adjacency(head, predicate, false, true)) {
+							assertNotNull(fresh);
+							var rewritten = head.state().base().keyDomain(ordinal, in);
+							assertEquals(domain.keyCount(), rewritten.keyCount());
+							assertTrue(split ? rewritten.pageCount() > pages : rewritten.pageCount() < pages);
+							pages = rewritten.pageCount();
+							assertEquals(split ? 80001 : 1, fresh.size(fresh.find(decoyId)));
+							assertEquals(1, pinned.size(pinned.find(decoyId)));
+							assertEquals(initial, digitSubjects(reader, query));
+							assertPromotedRows(writer, query, updated, 4098);
+							assertDigitIds(fresh.lexicalCandidateBatches("-0082-", true, null), corrected,
+									new long[LmdbLexicalChanges.BATCH_SIZE], 0);
+							assertSame(corrections, head.state().base().eager(ordinal, in).changes);
+						}
+					}
+					assertDigitIds(suspended, corrected, prefix, count);
+				}
 				reader.commit();
 				assertEquals(updated, digitSubjects(reader, query));
+
+				// Equal cardinality is not proof of identical roots. Replace an uncorrected
+				// noncandidate while the previous corrected stream is still readable.
+				var subject = dictionarySubject(4100);
+				var swapped = new ArrayList<>(updated);
+				swapped.add(subject.stringValue());
+				reader.begin(IsolationLevels.SNAPSHOT);
+				assertEquals(updated, digitSubjects(reader, query));
+				try (var middle = direct.acquire(backing.getTripleStore().getDataRevision());
+						var pinned = direct.adjacency(middle, predicate, false, true)) {
+					assertNotNull(pinned);
+					var before = middle.state().base();
+					var prior = before.eager(ordinal, in).changes;
+					assertNotNull(prior);
+					var removed = VF.createLiteral("inventory-2100-" + Integer.toString(4100, 36));
+					writer.begin();
+					writer.remove(subject, PREDICATE, removed);
+					writer.add(subject, PREDICATE, VF.createLiteral("inventory-0082-swap"));
+					writer.commit();
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					assertEquals(swapped, digitSubjects(writer, query));
+					AdjacencyEngagementTestAccess.foldHead(store);
+					var after = direct.publishedStateForTest().base();
+					assertEquals(before.keyDomain(ordinal, in).keyCount(), after.keyDomain(ordinal, in).keyCount());
+					assertNotNull(after.eager(ordinal, in).changes);
+					assertNotSame(prior, after.eager(ordinal, in).changes);
+					var plan = writer.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+					assertEquals(1L, plan.toGenericPlanNode().getLongMetricActual("lexicalDigitPostingOpensActual"),
+							plan::toString);
+					assertEquals(swapped, digitSubjects(writer, query));
+					assertEquals(updated, digitSubjects(reader, query));
+					assertDigitIds(pinned.lexicalCandidateBatches("-0082-", true, null), corrected,
+							new long[LmdbLexicalChanges.BATCH_SIZE], 0);
+				}
+				reader.commit();
+				assertEquals(swapped, digitSubjects(reader, query));
 			}
 		} finally {
 			repository.shutDown();
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void reweightDigitDecoy(SailRepositoryConnection writer, Literal decoy, IRI graph, boolean split) {
+		writer.begin();
+		if (split) {
+			for (int i = 1; i <= 80000; i++) {
+				writer.add(dictionarySubject(i), PREDICATE, decoy, graph);
+			}
+		} else {
+			writer.remove((IRI) null, PREDICATE, decoy, graph);
+		}
+		writer.commit();
+	}
+
+	private static void assertDigitIds(ToIntFunction<long[]> stream, long[] expected, long[] batch, int used) {
+		assertNotNull(stream);
+		long[] actual = new long[expected.length];
+		System.arraycopy(batch, 0, actual, 0, used);
+		int count;
+		while ((count = stream.applyAsInt(batch)) != 0) {
+			assertTrue(count > 0 && count <= actual.length - used);
+			System.arraycopy(batch, 0, actual, used, count);
+			used += count;
+		}
+		assertEquals(expected.length, used);
+		Arrays.sort(actual);
+		assertArrayEquals(expected, actual);
 	}
 
 	private static void assertPromotedPosting(LmdbCharacterSummary index, long[] expected, long quads) {
