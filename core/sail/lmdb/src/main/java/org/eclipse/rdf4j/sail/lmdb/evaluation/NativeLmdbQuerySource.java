@@ -810,6 +810,23 @@ public interface NativeLmdbQuerySource {
 		}
 
 		/**
+		 * Warm reusable root metadata before pricing an unrestricted intersection. Returns whether preparation was
+		 * attempted. A probe may skip one-use overlay repairs without declining execution.
+		 */
+		@InternalUseOnly
+		default boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+				throws IOException {
+			if (outerBySubject == existsBySubject) {
+				nodeDomainSynopsis(outerBySubject);
+			} else {
+				// Prefer the incoming multiplicities shared with datatype aggregates under a tight budget.
+				nodeDomainSynopsis(false);
+				nodeDomainPresence(true);
+			}
+			return true;
+		}
+
+		/**
 		 * Returns an exact, partitionable intersection of two all-predicate root domains, or {@code null} when either
 		 * direction is unavailable for the complete visible snapshot. The view and all cursors borrowed from it are
 		 * confined to this probe and must not escape its lifetime.

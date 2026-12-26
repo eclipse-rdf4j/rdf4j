@@ -3896,12 +3896,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return false;
 	}
 
-	private static boolean hasApplicableOverlay(LmdbAdjacencyOverlaySet overlays, long snapshotRevision) {
+	static boolean hasApplicableOverlay(LmdbAdjacencyReadView view) {
+		LmdbAdjacencyOverlaySet overlays = view.state().overlays();
 		if (overlays == null || overlays.generationCount() == 0) {
 			return false;
 		}
 		// Generations are revision ordered, so the first one decides whether any version is visible to this snapshot.
-		return overlays.generation(0).revision() <= snapshotRevision;
+		return overlays.generation(0).revision() <= view.snapshotRevision();
 	}
 
 	/**

@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
@@ -260,6 +261,65 @@ class LmdbOverlayFastPathQueryTest {
 						.containsExactlyInAnyOrderElementsOf(evaluate(connection, shape, false, false));
 			}
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void cleanMixedIntersectionPreparesTheIncomingMultiplicitySynopsis(boolean generated) {
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		var base = direct.publishedStateForTest().base();
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		assertThat(base.cachedNodeDomainPresence(incoming)).isNull();
+		Shape shape = nodeIntersection(generated);
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			assertThat(base.cachedNodeDomainSynopsis(incoming)).as("shared with datatype aggregates").isNotNull();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void liveOverlayRowsProveNodeMembershipWithoutReadingBasePredicates(boolean generated) {
+		Shape shape = nodeIntersection(generated);
+		commit(connection -> {
+			connection.add(A, P, C);
+			connection.add(E, P, E, G1, G2);
+		});
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(3L);
+			long before = CsfPageTestAccess.decodes();
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			assertThat(CsfPageTestAccess.decodes() - before).as(shape.strategy).isZero();
+		}
+
+		// A later tombstone invalidates the earlier witness. Restoring one graph restores exactly one node.
+		commit(connection -> connection.remove(E, P, E));
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(2L);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+		}
+		commit(connection -> connection.add(E, P, E, G1));
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(3L);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+			setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "false");
+			assertThat(evaluate(connection, SHAPES.get(3), true, true)).containsExactlyElementsOf(expected);
+		}
+	}
+
+	private Shape nodeIntersection(boolean generated) {
+		setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(generated));
+		setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
+		setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
+		setProperty("rdf4j.lmdb.kernelInterpreter.enabled", Boolean.toString(!generated));
+		String route = "irAggregateNodeDomainIntersection" + (generated ? "" : "Interpreted");
+		Shape shape = SHAPES.get(3);
+		return new Shape(shape.name, shape.query, route);
 	}
 
 	@Test

@@ -867,6 +867,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 			}
 
 			@Override
+			public boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+					throws IOException {
+				return inner.prepareNodeDomainIntersection(outerBySubject, existsBySubject);
+			}
+
+			@Override
 			public NodeDomainIntersection nodeDomainIntersection(boolean leftBySubject, boolean rightBySubject)
 					throws IOException {
 				return inner.nodeDomainIntersection(leftBySubject, rightBySubject);

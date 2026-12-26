@@ -16103,6 +16103,15 @@ class LmdbSailStore implements SailStore {
 				}
 
 				@Override
+				public boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+						throws IOException {
+					checkOpen();
+					LmdbAdjacencyReadView view = variablePredicateView();
+					return view != null && !LmdbDirectAdjacencyStore.hasApplicableOverlay(view)
+							&& NativeProbe.super.prepareNodeDomainIntersection(outerBySubject, existsBySubject);
+				}
+
+				@Override
 				public NativeLmdbQuerySource.NodeDomainIntersection nodeDomainIntersection(boolean leftBySubject,
 						boolean rightBySubject) throws IOException {
 					checkOpen();
@@ -18120,6 +18129,13 @@ class LmdbSailStore implements SailStore {
 				return variablePredicateEligible()
 						? directAdjacency.nodeDomainPresence(adjacencyView, bySubject, explicit)
 						: null;
+			}
+
+			@Override
+			public boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+					throws IOException {
+				return variablePredicateEligible() && !LmdbDirectAdjacencyStore.hasApplicableOverlay(adjacencyView)
+						&& NativeProbe.super.prepareNodeDomainIntersection(outerBySubject, existsBySubject);
 			}
 
 			@Override
