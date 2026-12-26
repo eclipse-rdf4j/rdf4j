@@ -846,6 +846,8 @@ final class LmdbNativeLexicalCandidates {
 		private final long[] occurrences = new long[MAX_TERMS];
 		private final int requestSlot;
 		private final long[] requests;
+		private final int payloadSlot;
+		private final long[] payloads;
 		private long pending;
 		private long subject;
 		private final LmdbNativeLexicalCandidates[] lists = new LmdbNativeLexicalCandidates[MAX_TERMS];
@@ -860,13 +862,15 @@ final class LmdbNativeLexicalCandidates {
 		private boolean closed;
 
 		private NeedleValues(RowState row, PatternPlan pattern, NativeBooleanFilter filter, int slot,
-				int requestSlot, Reservation memory) {
+				int requestSlot, int payloadSlot, Reservation memory) {
 			this.row = row;
 			this.pattern = pattern;
 			this.filter = filter;
 			this.slot = slot;
 			this.requestSlot = requestSlot;
 			requests = requestSlot < 0 ? null : new long[Long.SIZE];
+			this.payloadSlot = payloadSlot;
+			payloads = payloadSlot < 0 ? null : new long[Long.SIZE];
 			this.memory = memory;
 		}
 
@@ -875,16 +879,29 @@ final class LmdbNativeLexicalCandidates {
 			// Never move a left-side filter across a join to supply a missing binding.
 			if (input instanceof JoinPlan pair && pair.left instanceof PatternPlan pattern
 					&& pair.right instanceof FilterPlan right && right.arg instanceof ValuesPlan values) {
-				return open(pattern, values, right.filter, right.filterMask, row);
+				return open(pattern, values, null, right.filter, right.filterMask, row);
 			}
-			if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1) {
+			if (!(input instanceof MultiJoinPlan join) || join.filters.length != 1) {
 				return null;
 			}
 			var condition = join.filters[0];
-			return open(join.children[0], join.children[1], condition.filter, condition.mask, row);
+			var children = join.children;
+			if (children.length == 2) {
+				return open(children[0], children[1], null, condition.filter, condition.mask, row);
+			}
+			// The extra mandatory edge can bind a payload but neither filter operand.
+			if (children.length == 3) {
+				for (int i = 0; i < children.length; i++) {
+					if (children[i] instanceof PatternPlan link && (link.producedMask() & condition.mask) == 0) {
+						return open(children[(i + 1) % 3], children[(i + 2) % 3], link,
+								condition.filter, condition.mask, row);
+					}
+				}
+			}
+			return null;
 		}
 
-		private static NeedleValues open(SlotPlan left, SlotPlan right, NativeBooleanFilter filter,
+		private static NeedleValues open(SlotPlan left, SlotPlan right, PatternPlan link, NativeBooleanFilter filter,
 				long mask, RowState row) throws IOException {
 			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
@@ -937,9 +954,19 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long payload = produced & ~needleMask;
 			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
+			int payloadSlot = -1;
+			if (link != null) {
+				if (!(source instanceof PatternPlan) || requestSlot < 0
+						|| !LmdbNativeValueRunExtrema.unrestricted(link) || !link.s.hasSlot()
+						|| (link.producedMask() & (produced | pattern.producedMask())) != payload) {
+					return null;
+				}
+				payloadSlot = link.s.slot == requestSlot ? link.o.slot : link.s.slot;
+			}
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
 			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES
-					+ (requestSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES);
+					+ (requestSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES)
+					+ (link == null ? 0 : 64L + Long.SIZE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
@@ -948,8 +975,8 @@ final class LmdbNativeLexicalCandidates {
 			boolean opened = false;
 			Throwable primary = null;
 			try {
-				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, memory);
-				if (!cursor.prepare(source, plan, call.getArgs().getFirst())) {
+				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, payloadSlot, memory);
+				if (!cursor.prepare(source, link, plan, call.getArgs().getFirst())) {
 					row.cursorCancellation().checkpointNow();
 					return null;
 				}
@@ -1001,21 +1028,23 @@ final class LmdbNativeLexicalCandidates {
 
 		// Read the complete request plane without opening either child cursor. A declined
 		// proposal leaves both children and the caller's bindings untouched.
-		private boolean group(PatternPlan source) throws IOException {
+		private boolean group(PatternPlan source, PatternPlan link) throws IOException {
 			row.cursorCancellation().checkpointNow();
 			try (var lookup = row.source.newProbe(row.cursorCancellation());
-					var incoming = lookup.adjacency(source.p.constant, false)) {
-				if (incoming == null || !incoming.supportsKeyEnumeration()) {
+					var incoming = lookup.adjacency(source.p.constant, false);
+					var links = link == null ? null : lookup.adjacency(link.p.constant, link.s.slot == requestSlot)) {
+				if (incoming == null || !incoming.supportsKeyEnumeration() || link != null && links == null) {
 					return false;
 				}
 				long keys = incoming.keyCount();
 				if (keys <= 0 || keys > MAX_TERMS) {
 					return false;
 				}
+				int inputs = 0;
 				int used = 0;
-				for (; size < keys; size++) {
+				for (int key = 0; key < keys; key++) {
 					row.cursorCancellation().checkpointNow();
-					long id = incoming.keyAt(size);
+					long id = incoming.keyAt(key);
 					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
 						return false;
 					}
@@ -1024,21 +1053,46 @@ final class LmdbNativeLexicalCandidates {
 						return false;
 					}
 					long weight = incoming.size(handle);
-					if (weight <= 0 || weight > Long.SIZE - used) {
+					if (weight <= 0 || weight > Long.SIZE - inputs) {
 						return false;
 					}
-					terms[size] = id;
-					// Repeated subjects in different contexts are separate request rows.
+					inputs += (int) weight;
+					// Bound both sides of the expansion. Each combination of contexts is a solution.
 					for (int j = 0; j < weight; j++) {
-						occurrences[size] |= 1L << used;
-						requests[used++] = incoming.neighborAt(handle, j);
+						long request = incoming.neighborAt(handle, j);
+						if (links == null) {
+							occurrences[size] |= 1L << used;
+							requests[used++] = request;
+							continue;
+						}
+						row.cursorCancellation().checkpointNow();
+						long run = links.find(request);
+						if (run == NativeAdjacency.NOT_FOUND) {
+							continue;
+						}
+						if (run <= 0) {
+							return false;
+						}
+						long count = links.size(run);
+						if (count < 0 || count > Long.SIZE - used) {
+							return false;
+						}
+						for (int k = 0; k < count; k++) {
+							occurrences[size] |= 1L << used;
+							requests[used] = request;
+							payloads[used++] = links.neighborAt(run, k);
+						}
+					}
+					if (occurrences[size] != 0) {
+						terms[size++] = id;
 					}
 				}
-				return true;
+				return size > 0;
 			}
 		}
 
-		private boolean prepare(SlotPlan sourcePlan, NativeScalarPlan plan, ValueExpr input) throws IOException {
+		private boolean prepare(SlotPlan sourcePlan, PatternPlan link, NativeScalarPlan plan, ValueExpr input)
+				throws IOException {
 			var metadata = row.source.accessMetadata();
 			long predicate = pattern.p.constant;
 			if (metadata == null || metadata.scope() == null) {
@@ -1047,7 +1101,7 @@ final class LmdbNativeLexicalCandidates {
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0L);
 			if (keys <= 0 || !(sourcePlan instanceof ValuesPlan values
 					? group(values.rows)
-					: group((PatternPlan) sourcePlan))) {
+					: group((PatternPlan) sourcePlan, link))) {
 				return false;
 			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
@@ -1058,6 +1112,10 @@ final class LmdbNativeLexicalCandidates {
 			if (sourcePlan instanceof PatternPlan) {
 				scan -= prior.coefficient(Feature.OPEN) + size * prior.coefficient(Feature.ADJACENCY_PROBE)
 						+ Long.SIZE * prior.coefficient(Feature.GENERATED_ROW);
+				if (link != null) {
+					scan -= prior.coefficient(Feature.OPEN) + Long.SIZE * (prior.coefficient(Feature.ADJACENCY_PROBE)
+							+ prior.coefficient(Feature.GENERATED_ROW));
+				}
 			}
 			var offers = new Posting[MAX_TERMS];
 			long capacity = LIMIT;
@@ -1168,10 +1226,11 @@ final class LmdbNativeLexicalCandidates {
 			}
 			mark = row.mark();
 			try {
+				int occurrence = Long.numberOfTrailingZeros(pending);
 				if (!row.bind(slot, terms[current]) || !row.bind(pattern.o.slot, list.id())
 						|| !row.bind(pattern.s.slot, subject)
-						|| (requests != null
-								&& !row.bind(requestSlot, requests[Long.numberOfTrailingZeros(pending)]))) {
+						|| requests != null && !row.bind(requestSlot, requests[occurrence])
+						|| payloads != null && !row.bind(payloadSlot, payloads[occurrence])) {
 					throw new IllegalStateException("Unexpected bound slot on a needle posting");
 				}
 			} catch (RuntimeException | Error failure) {
