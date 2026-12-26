@@ -186,6 +186,10 @@ class LmdbEvaluationStatistics
 		return Integer.bitCount(fallbackAccessPrefixMask(statementPattern, boundVars));
 	}
 
+	boolean mayHaveManyTripleTerms(Resource subject, IRI predicate, Value object, int limit) throws IOException {
+		return valueStore.mayHaveManyTripleTerms(subject, predicate, object, limit);
+	}
+
 	int fallbackAccessPrefixMask(StatementPattern statementPattern, Set<String> boundVars) {
 		if (statementPattern == null) {
 			return 0;

@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Arrays;
+import java.util.Random;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
@@ -297,6 +298,20 @@ class CompactCsfPageTest {
 						.isInstanceOf(IllegalArgumentException.class);
 				assertThatThrownBy(() -> reader.contextAtOrdinal(currentRow, invalidOrdinal))
 						.isInstanceOf(IllegalArgumentException.class);
+			}
+			// a lookup continues from the previous one, so jump between rows and in both directions
+			Random random = new Random(7);
+			for (int lookup = 0; lookup < 5_000; lookup++) {
+				int row = random.nextInt(data.rowCount);
+				int fiber = data.rowFiberStarts[row] + random.nextInt(data.rowFiberCounts[row]);
+				int context = random.nextInt(data.fiberContextCounts[fiber]);
+				int ordinal = data.fiberContextStarts[fiber] - data.fiberContextStarts[data.rowFiberStarts[row]]
+						+ context;
+				if (random.nextBoolean()) {
+					assertThat(reader.neighborAtOrdinal(row, ordinal)).isEqualTo(data.neighbors[fiber]);
+				}
+				assertThat(reader.contextAtOrdinal(row, ordinal))
+						.isEqualTo(data.contexts[data.fiberContextStarts[fiber] + context]);
 			}
 		} finally {
 			UnsafeAccess.free(address);
