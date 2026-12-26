@@ -259,3 +259,36 @@ The 10% builds all retired eleven workers and all four fell back to all 69,515,5
 All eight answers matched, all charges were refunded and both clones were removed. The
 experiment failed to preserve the access path. We dropped the change. Local evidence
 and the isolated patch are in `logs/helmet-frequencies/worker311`.
+
+### Sharing short-list saturation during parallel builds
+
+On the same label replay and stress settings, the next candidate shared a lower bound
+on distinct IDs per folded trigram or wildcard pair across workers. Only large domains
+with the default alphabet participate. Workers credit each feature once per interior
+root in batches of 256. Page starts are excluded from the bound because a root can span
+pages. Once the bound exceeds the final list capacity, a worker can drop its local IDs
+and keep counting exact weights. Neither the counters nor a retained copy of the list
+is needed after publication.
+
+| 10% order | Version | Build | Average worker CPU cores | Charged peak / retained MiB | Retired | Heap refusals | Helmet candidates |
+|---|---|---:|---:|---:|---:|---:|---:|
+| First pair, first | Shared | 15.532 s | 7.57 | 3,028 / 2,391 | 0 | 0 | 787 |
+| First pair, second | Control | 34.293 s | 2.96 | 3,559 / 1,585 | 11 | 294,941 | 69,515,500 |
+| Second pair, first | Control | 36.295 s | 3.33 | 4,038 / 1,895 | 11 | 310,824 | 69,515,500 |
+| Second pair, second | Shared | 10.905 s | 9.76 | 3,024 / 2,389 | 0 | 0 | 787 |
+
+All four builds reached 12 active workers and installed all 140,432 pages. Neither shared
+build paused a writer or refused any buckets. One bucket saturated in each. Higher retained
+memory reflects the additional postings available for queries. Both versions made about
+69.5 million dictionary reads during construction. Average worker CPU is summed worker
+CPU time divided by elapsed build time. The candidate's first-position run used more
+worker CPU seconds than its paired control.
+
+The smaller replay peaked at 1,104–1,106 MiB with sharing versus 1,439–1,440 MiB without.
+In first / second position it took 3.696 / 3.312 s with sharing and 3.729 / 3.174 s without.
+All four selected 298 IDs. Both samples preserved the independent counts, weights and
+matching ID digests in both orders. This is evidence for the label replay under pressure.
+It does not measure end-to-end query latency or demonstrate a full-store speedup.
+Local receipts are under `logs/helmet-frequencies/worker312`. The control is the same
+`c7fd2470f3` binary as in the previous comparison. Candidate LMDB jar SHA-256
+`2949c1e93b1383826b29ad1a9dfadacec555923e545c1d7934ad2470304eec49`.

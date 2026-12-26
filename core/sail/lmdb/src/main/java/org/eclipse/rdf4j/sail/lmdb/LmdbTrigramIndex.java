@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
@@ -32,6 +33,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Bound the number of batches revisited by a probe, independent of the shared memory account.
 	private static final int MAX_BATCHES = 16;
 	private int batchLimit;
+	private Saturation saturation;
+	private byte[] pending;
+	private Charge pendingCharge;
 	private boolean outsideLetters;
 	private final int[] extra;
 	private final int letters;
@@ -83,6 +87,75 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	static Charge reserve(LmdbAdjacencyMemoryAccount account, long bytes) {
 		return account.tryChargeSearch(bytes);
+	}
+
+	// One table per large incoming predicate during parallel construction. Only interior
+	// roots contribute, once per distinct window in the label. Unreported remainders and
+	// workers that started before the second reader joined can only delay saturation.
+	static final class Saturation implements AutoCloseable {
+		private static final int SLOTS = 26 * 26 * (26 + 3);
+		final int slot;
+		final Saturation next;
+		private final Charge charge;
+		private final AtomicIntegerArray batches = new AtomicIntegerArray(SLOTS);
+
+		private Saturation(int slot, Saturation next, Charge charge) {
+			this.slot = slot;
+			this.next = next;
+			this.charge = charge;
+		}
+
+		static boolean eligible(long keys, Alphabet alphabet) {
+			return keys > 128L * MIXED_BUCKETS && alphabet.extra.length == 0;
+		}
+
+		static Saturation create(LmdbAdjacencyMemoryAccount account, int slot, Saturation next) {
+			var charge = reserve(account, 256L + SLOTS * Integer.BYTES);
+			if (charge == null) {
+				return null;
+			}
+			try {
+				return new Saturation(slot, next, charge);
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+
+		boolean exceeded(int position, int limit) {
+			int maximum = limit * POSTING_LIMIT / 256;
+			return batches.get(position) > maximum || batches.incrementAndGet(position) > maximum;
+		}
+
+		@Override
+		public void close() {
+			charge.close();
+		}
+	}
+
+	void shareSaturation(Saturation shared) {
+		if (shared != null && mixedBase - foldedBase == Saturation.SLOTS) {
+			var charge = reserve(account, 128L + Saturation.SLOTS);
+			if (charge != null) {
+				try {
+					pending = new byte[Saturation.SLOTS];
+					saturation = shared;
+					pendingCharge = charge;
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+			}
+		}
+	}
+
+	private void detachSaturation() {
+		if (pendingCharge != null) {
+			pendingCharge.close();
+			pendingCharge = null;
+			pending = null;
+			saturation = null;
+		}
 	}
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account) {
@@ -237,6 +310,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	long bytes() {
 		long retained = bytes + anchorBytes() + (digits == null ? 0 : digits.bytes());
+		if (pendingCharge != null) {
+			retained += pendingCharge.bytes();
+		}
 		if (digitSample != null) {
 			retained += digitSample.bytes();
 		}
@@ -446,6 +522,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void adjust(long id, char[] text, int units, long delta, boolean recordId) {
+		adjust(id, text, units, delta, recordId, false);
+	}
+
+	void adjust(long id, char[] text, int units, long delta, boolean recordId, boolean interiorRoot) {
 		if (recordId && digitWidth != 0 && delta != 0) {
 			if (units >= 4) {
 				addDigits(id, text, units);
@@ -481,30 +561,30 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			int last = letter(c);
 			if (first >= 0 && last >= 0) {
 				if (second >= 0) {
-					mark((first * letters + second) * letters + last, id, delta, recordId);
+					mark((first * letters + second) * letters + last, id, delta, recordId, false);
 				}
 				if (prev != '\n' && prev != '\r' && prev != 0x85 && prev != 0x2028 && prev != 0x2029) {
-					mark(literals + first * letters + last, 0, delta, recordId);
+					mark(literals + first * letters + last, 0, delta, recordId, false);
 				}
 			}
 			first = second;
 			second = last;
 			int right = folded(c);
 			if ((left | mid | right) >= 0) {
-				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta, recordId);
+				mark(foldedBase + (left * foldedWidth + mid) * foldedWidth + right, id, delta, recordId, interiorRoot);
 			}
 			if (recordId) {
 				// Three positional projections retain the two known scalars. Unlike regex dot,
 				// the omitted scalar may also be a line terminator or an indexed letter.
 				if (left != BEFORE_START) {
 					if ((left | mid) >= 0) {
-						mark(pair(0, left, mid), id, 1, true);
+						mark(pair(0, left, mid), id, 1, true, interiorRoot);
 					}
 					if ((left | right) >= 0) {
-						mark(pair(1, left, right), id, 1, true);
+						mark(pair(1, left, right), id, 1, true, interiorRoot);
 					}
 					if ((mid | right) >= 0) {
-						mark(pair(2, mid, right), id, 1, true);
+						mark(pair(2, mid, right), id, 1, true, interiorRoot);
 					}
 				}
 			}
@@ -1068,7 +1148,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
-	private void mark(int index, long id, long delta, boolean recordId) {
+	private void mark(int index, long id, long delta, boolean recordId, boolean interiorRoot) {
 		int slot = index & (WIDTH - 1);
 		int page = index >>> SHIFT;
 		if (index >= wildcardBase && blocks[page] != null && blocks[page].sizes[slot] < 0) {
@@ -1086,7 +1166,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		if (index >= foldedBase) {
 			if (recordId && block.sizes[slot] >= 0) {
-				block.record(slot, id, index < wildcardBase ? batchLimit : 1);
+				int limit = index < wildcardBase ? batchLimit : 1;
+				// The byte wraps every 256 IDs. Only the owner drops its private list.
+				if (interiorRoot && pending != null && ++pending[index - foldedBase] == 0
+						&& saturation.exceeded(index - foldedBase, limit)) {
+					block.invalidate(slot);
+				} else {
+					block.record(slot, id, limit);
+				}
 			}
 			return;
 		}
@@ -1162,6 +1249,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	void sealWorker() {
+		detachSaturation();
 		if (digitSample != null) {
 			discardDigits();
 		}
@@ -1252,6 +1340,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	@Override
 	public void close() {
+		detachSaturation();
 		for (Block block : blocks) {
 			if (block != null) {
 				block.release();

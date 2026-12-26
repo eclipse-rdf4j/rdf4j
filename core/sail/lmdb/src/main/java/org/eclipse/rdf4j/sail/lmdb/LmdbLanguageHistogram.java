@@ -365,6 +365,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final LmdbLanguageHistogram[] slots;
 		private final LmdbCharacterSummary[] characters;
 		private final Worker next;
+		private final Worker leader;
+		private volatile boolean parallel;
+		private LmdbTrigramIndex.Saturation saturations;
 		private final IntToLongFunction trigramKeys;
 		private final IntPredicate collectWinners;
 		private final int coverage;
@@ -403,6 +406,10 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			this.coverage = coverage;
 			this.account = account;
 			this.next = next;
+			leader = next == null ? this : next.leader;
+			if (next != null) {
+				leader.parallel = true;
+			}
 			this.trigramKeys = trigramKeys;
 			// The first admitted worker owns the shared alphabet until the whole chain closes.
 			var inherited = next == null ? null : next.alphabet;
@@ -434,6 +441,19 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			return slots[slot];
 		}
 
+		private synchronized LmdbTrigramIndex.Saturation saturation(int slot) {
+			for (var s = saturations; s != null; s = s.next) {
+				if (s.slot == slot) {
+					return s;
+				}
+			}
+			var created = LmdbTrigramIndex.Saturation.create(account, slot, saturations);
+			if (created != null) {
+				saturations = created;
+			}
+			return created;
+		}
+
 		LmdbCharacterSummary characters(int slot) {
 			if (characters == null) {
 				return null;
@@ -443,6 +463,10 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				long keys = characters[slot] == null ? 0 : trigramKeys.applyAsLong(slot);
 				if (keys > 0 && keys >= minimumTextKeys) {
 					characters[slot].enableTrigrams(account, coverage, keys, alphabet, keys >= minimumDigitKeys);
+					if (leader.parallel && characters[slot].hasTrigrams()
+							&& LmdbTrigramIndex.Saturation.eligible(keys, alphabet)) {
+						characters[slot].shareSaturation(leader.saturation(slot));
+					}
 				} else if (keys > 0 && keys >= minimumDigitKeys) {
 					characters[slot].enableDigits(account, keys, alphabet);
 				}
@@ -570,6 +594,9 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		@Override
 		public void close() {
 			for (Worker w = this; w != null; w = w.next) {
+				for (var s = w.saturations; s != null; s = s.next) {
+					s.close();
+				}
 				if (w.slots != null) {
 					for (var part : w.slots) {
 						if (part != null) {

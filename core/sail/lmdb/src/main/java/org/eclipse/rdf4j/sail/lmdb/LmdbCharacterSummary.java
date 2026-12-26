@@ -149,16 +149,27 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		add(0, text, units, points, delta);
 	}
 
+	void shareSaturation(LmdbTrigramIndex.Saturation saturation) {
+		if (trigrams != null) {
+			trigrams.shareSaturation(saturation);
+		}
+	}
+
 	void add(long id, char[] text, int units, int points, long delta) {
-		adjust(id, text, units, points, delta, delta > 0);
+		add(id, text, units, points, delta, false);
+	}
+
+	void add(long id, char[] text, int units, int points, long delta, boolean interiorRoot) {
+		adjust(id, text, units, points, delta, delta > 0, interiorRoot);
 	}
 
 	// Only after the page merger has established the same visible object in both domains.
 	void reweight(char[] text, int units, int points, long delta) {
-		adjust(0, text, units, points, delta, false);
+		adjust(0, text, units, points, delta, false, false);
 	}
 
-	private void adjust(long id, char[] text, int units, int points, long delta, boolean recordId) {
+	private void adjust(long id, char[] text, int units, int points, long delta, boolean recordId,
+			boolean interiorRoot) {
 		if (weight < 0) {
 			return;
 		}
@@ -170,7 +181,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		weight += delta;
 		length += points * delta;
 		if (trigrams != null) {
-			trigrams.adjust(id, text, units, delta, recordId);
+			trigrams.adjust(id, text, units, delta, recordId, interiorRoot);
 		}
 		long low = 0;
 		long high = 0;

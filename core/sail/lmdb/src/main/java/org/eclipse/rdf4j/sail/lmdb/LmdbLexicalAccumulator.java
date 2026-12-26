@@ -320,7 +320,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			languageMin = languageMax = 0;
 		}
 		if (characters != null && weight > 0) {
-			characters.add(id, current, units, points, weight);
+			// A continuation can repeat the previous page's final root only at the start.
+			characters.add(id, current, units, points, weight, !first);
 		}
 		if (languages != null && weight > 0) {
 			languages.add(tag, languageTagLength(), weight);
