@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -63,7 +64,7 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 	}
 
 	void exercise(File directory, Consumer<NativeAdjacency> beforeEdit) throws Exception {
-		var candidates = seed(directory);
+		var candidates = seed(directory, this::label);
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -192,7 +193,7 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 		return total;
 	}
 
-	private static LmdbStoreConfig config(boolean enabled) {
+	static LmdbStoreConfig config(boolean enabled) {
 		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyMode(enabled ? DirectAdjacencyMode.PREFER : DirectAdjacencyMode.DISABLED)
 				.setDirectAdjacencyEnabled(enabled)
@@ -200,7 +201,7 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 				.setDirectAdjacencyMaxBytes(256L << 20);
 	}
 
-	private List<Long> seed(File directory) throws Exception {
+	List<Long> seed(File directory, IntFunction<Literal> labels) throws Exception {
 		var store = new LmdbStore(directory, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
@@ -215,17 +216,17 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 					writer.commit();
 					writer.begin();
 				}
-				writer.add(subject(i), LABEL, label(i));
+				writer.add(subject(i), LABEL, labels.apply(i));
 			}
 			// One funded root has two rows. The other predicate keeps both edited IDs live.
-			writer.add(OTHER, LABEL, label(prefix));
+			writer.add(OTHER, LABEL, labels.apply(prefix));
 			writer.add(ITEM, OTHER, ADDED);
-			writer.add(ITEM, OTHER, label(holeIndex));
+			writer.add(ITEM, OTHER, labels.apply(holeIndex));
 			writer.commit();
 			var backing = store.getBackingStore();
 			var ids = backing.valueStore();
 			long predicate = ids.getId(LABEL);
-			long hole = ids.getId(label(holeIndex));
+			long hole = ids.getId(labels.apply(holeIndex));
 			long mask = ~(255L << LmdbLexicalAnchors.offsetShift(hole));
 			var projection = LmdbNodePredicateOptions.ALL_PLANES;
 			try (var snapshot = ids.tryLexicalBuildSnapshot();
@@ -242,7 +243,7 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 				var chars = plane.characters;
 				chars.enableTrigrams(account);
 				for (int i = 0; i < size; i++) {
-					var value = label(i);
+					var value = labels.apply(i);
 					long id = ids.getId(value);
 					if (funded(i) || (id & mask) == (hole & mask)) {
 						expected.add(id);
@@ -266,8 +267,9 @@ record MappedPostingFixture(int size, int prefix, int funded, int holeIndex, int
 				assertThat(expected).hasSize(funded + 256);
 				expected.sort(Long::compareUnsigned);
 				if (radius > 0) {
-					assertThat(expected.indexOf(ids.getId(label(holeIndex - radius)))).isBetween(funded, 65_535);
-					assertThat(expected.indexOf(ids.getId(label(holeIndex + radius)))).isBetween(65_536, funded + 255);
+					assertThat(expected.indexOf(ids.getId(labels.apply(holeIndex - radius)))).isBetween(funded, 65_535);
+					assertThat(expected.indexOf(ids.getId(labels.apply(holeIndex + radius)))).isBetween(65_536,
+							funded + 255);
 				}
 				var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
 				try {
