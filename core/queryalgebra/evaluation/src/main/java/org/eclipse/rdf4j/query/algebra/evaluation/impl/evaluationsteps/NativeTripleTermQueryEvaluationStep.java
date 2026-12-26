@@ -42,6 +42,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final boolean predicateIsSubject;
 	private final boolean objectIsSubject;
 	private final boolean objectIsPredicate;
+	private final boolean termIsComponent;
 
 	public NativeTripleTermQueryEvaluationStep(Var subjVar, Var predVar, Var objVar, Var extVar,
 			NativeTripleTermSource tripleSource, QueryEvaluationContext context) {
@@ -57,10 +58,13 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.predicateIsSubject = isSameVariable(predVar, subjVar);
 		this.objectIsSubject = isSameVariable(objVar, subjVar);
 		this.objectIsPredicate = isSameVariable(objVar, predVar);
+		this.termIsComponent = extVar != null && (isSameVariable(extVar, subjVar)
+				|| isSameVariable(extVar, predVar) || isSameVariable(extVar, objVar));
 	}
 
 	private static boolean isSameVariable(Var one, Var other) {
-		return one.getName() != null && one.getName().equals(other.getName());
+		return !one.isConstant() && !other.isConstant() && one.getName() != null
+				&& one.getName().equals(other.getName());
 	}
 
 	QueryEvaluationStep withStatementObject(StatementPatternQueryEvaluationStep scan, StatementPattern statement) {
@@ -79,6 +83,10 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	}
 
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, boolean witnessed) {
+		// A finite triple term cannot equal any of its own components.
+		if (termIsComponent) {
+			return EMPTY_ITERATION;
+		}
 		final Value subjValue = StrictEvaluationStrategy.getVarValue(subjVar, bindings);
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);

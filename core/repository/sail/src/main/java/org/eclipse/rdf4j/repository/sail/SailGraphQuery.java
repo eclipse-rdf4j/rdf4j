@@ -64,7 +64,8 @@ public class SailGraphQuery extends SailQuery implements GraphQuery {
 		IteratingGraphQueryResult result = null;
 		boolean allGood = false;
 		try {
-			TupleExpr tupleExpr = getParsedQuery().getTupleExpr();
+			TupleExpr tupleExpr = SailRepositoryConnection.prepareQueryAlgebra(getParsedQuery().getTupleExpr(),
+					getBindings());
 			SailConnection sailCon = getConnection().getSailConnection();
 			try (BlankNodeAllocationScope.Activation allocation = createBlankNodeAllocationScope().activate()) {
 				SlowQueryContextHolder.SlowQueryContext previous = beginSlowQueryContext();

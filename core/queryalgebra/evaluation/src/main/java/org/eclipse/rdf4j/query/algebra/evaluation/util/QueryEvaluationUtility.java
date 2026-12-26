@@ -1023,6 +1023,7 @@ public class QueryEvaluationUtility {
 		private NodeSafetySummary summarize(QueryModelNode node, List<QueryModelNode> children) {
 			boolean repeatable = !(node instanceof BNodeGenerator || node instanceof AggregateFunctionCall
 					|| node instanceof Sample || node instanceof Service || node instanceof TupleFunctionCall);
+			boolean repeatableAcrossExecutions = repeatable;
 			boolean fatal = node instanceof Service service && !service.isSilent();
 			boolean mappingParameterized = node instanceof ZeroLengthPath || node instanceof ArbitraryLengthPath
 					|| node instanceof Service || node instanceof Lateral || node instanceof TripleRef
@@ -1043,6 +1044,7 @@ public class QueryEvaluationUtility {
 				NodeSafetySummary childSummary = summaries.get(child);
 				capturedChildren[i] = childSummary;
 				repeatable &= childSummary.repeatable;
+				repeatableAcrossExecutions &= childSummary.repeatableAcrossExecutions;
 				if (!(node instanceof Service)) {
 					fatal |= childSummary.mayRaiseQueryFatalError;
 				}
@@ -1068,12 +1070,16 @@ public class QueryEvaluationUtility {
 				BlankNodeEffects effects = functionEffects(functionCall, function);
 				hasScopedExtensionFunctions |= functionCall instanceof PinnedFunctionCall && !effects.isEmpty();
 				repeatable &= function != null && QueryEvaluationUtility.isRepeatable(function, policy, effects);
+				repeatableAcrossExecutions &= function != null
+						&& QueryEvaluationUtility.isSafeForPlanConstantFolding(function, policy, effects);
 			}
 			if (node instanceof TupleExpr && unknownNodes.contains(node)) {
 				repeatable = false;
+				repeatableAcrossExecutions = false;
 				fatal = true;
 			}
-			return new NodeSafetySummary(repeatable, fatal, mappingParameterized, containsLateral,
+			return new NodeSafetySummary(repeatable, repeatableAcrossExecutions, fatal, mappingParameterized,
+					containsLateral,
 					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, mayUseSourceValueFactory,
 					isBindingInjectionShape(node, capturedChildren),
 					captureNameInputs(node, capturedChildren, childMayConstrainBindingInjection));
@@ -1266,6 +1272,16 @@ public class QueryEvaluationUtility {
 		public boolean isRepeatable(QueryModelNode node) {
 			node = ensureNode(node);
 			return summaries.get(node).repeatable;
+		}
+
+		/**
+		 * Returns whether evaluating this subtree in a later query execution with the same inputs is guaranteed to
+		 * produce the same result. This is stricter than within-execution repeatability: query-constant functions such
+		 * as {@code NOW()} are repeatable inside one execution but change across executions.
+		 */
+		public boolean isRepeatableAcrossExecutions(QueryModelNode node) {
+			node = ensureNode(node);
+			return summaries.get(node).repeatableAcrossExecutions;
 		}
 
 		public boolean mayRaiseQueryFatalError(QueryModelNode node) {
@@ -1841,6 +1857,7 @@ public class QueryEvaluationUtility {
 
 	private static final class NodeSafetySummary {
 		private final boolean repeatable;
+		private final boolean repeatableAcrossExecutions;
 		private final boolean mayRaiseQueryFatalError;
 		private final boolean mappingParameterized;
 		private final boolean containsLateral;
@@ -1851,11 +1868,13 @@ public class QueryEvaluationUtility {
 		private final boolean injectionShapeSafe;
 		private final NameFactInputs nameInputs;
 
-		private NodeSafetySummary(boolean repeatable, boolean mayRaiseQueryFatalError,
+		private NodeSafetySummary(boolean repeatable, boolean repeatableAcrossExecutions,
+				boolean mayRaiseQueryFatalError,
 				boolean mappingParameterized, boolean containsLateral, boolean containsExtension,
 				boolean hasUnpinnedFunctions, boolean hasScopedExtensionFunctions, boolean mayUseSourceValueFactory,
 				boolean injectionShapeSafe, NameFactInputs nameInputs) {
 			this.repeatable = repeatable;
+			this.repeatableAcrossExecutions = repeatableAcrossExecutions;
 			this.mayRaiseQueryFatalError = mayRaiseQueryFatalError;
 			this.mappingParameterized = mappingParameterized;
 			this.containsLateral = containsLateral;
@@ -1876,6 +1895,7 @@ public class QueryEvaluationUtility {
 				return false;
 			}
 			return repeatable == summary.repeatable
+					&& repeatableAcrossExecutions == summary.repeatableAcrossExecutions
 					&& mayRaiseQueryFatalError == summary.mayRaiseQueryFatalError
 					&& mappingParameterized == summary.mappingParameterized
 					&& containsLateral == summary.containsLateral
@@ -1889,7 +1909,8 @@ public class QueryEvaluationUtility {
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(repeatable, mayRaiseQueryFatalError, mappingParameterized, containsLateral,
+			return Objects.hash(repeatable, repeatableAcrossExecutions, mayRaiseQueryFatalError, mappingParameterized,
+					containsLateral,
 					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, mayUseSourceValueFactory,
 					injectionShapeSafe,
 					nameInputs.inputHashCode());

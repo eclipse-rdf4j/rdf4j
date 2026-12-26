@@ -59,7 +59,9 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.rdfparser.RdfParserQuerySupport;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -1165,10 +1167,18 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		SlowQueryContextHolder.SlowQueryContext queryContext = SlowQueryContextHolder.get();
 		ExplainTupleExprCapture explanationCapture = explainTupleExprCapture.get();
 		LmdbSailStore cacheOwner = resultCacheOwner(explanationCapture);
-		TupleExpr expression = (TupleExpr) tupleExpr.clone();
-		boolean repeatable = hasRepeatableQueryInputs(expression);
+		if (cacheOwner != null && (RdfParserQuerySupport.isParserQuery(tupleExpr, bindings)
+				|| !QueryEvaluationUtility.querySafetySnapshot(tupleExpr, lmdbStore.getQueryExecutionPolicy())
+						.isRepeatableAcrossExecutions(tupleExpr))) {
+			// Parser syntax allocates new blank nodes. Shared safety analysis also excludes results that are not
+			// stable across query executions, including SERVICE endpoints whose local parser URL is known only at
+			// runtime.
+			cacheOwner = null;
+		}
+		TupleExpr privateExpression = (TupleExpr) tupleExpr.clone();
+		boolean repeatable = hasRepeatableQueryInputs(privateExpression);
 		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
-				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred)
+				? LmdbQueryResultCache.Key.prepare(privateExpression, dataset, bindings, includeInferred)
 				: null;
 		long cacheRevision = 0L;
 		if (cacheKey != null) {
@@ -1187,7 +1197,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						slowQueryStartMillis, loggingConfiguration);
 			}
 		}
-		detachTupleValues(expression);
+		detachTupleValues(privateExpression);
+		TupleExpr expression = RdfParserQuerySupport.rewriteOwned(privateExpression, bindings);
 		Dataset queryDataset = copyDataset(dataset);
 		BindingSet queryBindings = copyBindings(bindings);
 		boolean queryIncludeInferred = includeInferred;
