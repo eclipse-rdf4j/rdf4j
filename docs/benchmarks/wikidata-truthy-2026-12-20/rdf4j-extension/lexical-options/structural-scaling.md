@@ -292,3 +292,74 @@ It does not measure end-to-end query latency or demonstrate a full-store speedup
 Local receipts are under `logs/helmet-frequencies/worker312`. The control is the same
 `c7fd2470f3` binary as in the previous comparison. Candidate LMDB jar SHA-256
 `2949c1e93b1383826b29ad1a9dfadacec555923e545c1d7934ad2470304eec49`.
+
+## Full format-10 Truthy rebuild on 26 December 2026
+
+The build at `a8d7d4adb2` reached lexical readiness in **13 min 41 s** from the supervisor's start.
+It installed all 6,707,008 eligible pages and processed 2,679,993,115 literal rows.
+The earlier successful build at `280044d591` took 23 min 38 s on the same store.
+These are two separate runs on the M3 Max with 16 processors visible, Zulu 27.0.1,
+a 16 GiB heap, 12 lexical workers and a shared 90 GiB limit. The new build includes
+both the posting forecast and shared saturation. The comparison cannot isolate either
+change or control for cache state. No artificial heap pressure was applied.
+
+| Measurement | 280044d591 | a8d7d4adb2 |
+| --- | ---: | ---: |
+| Supervisor start to structural publication (s) | 499.57 | 511.99 |
+| Structural publication to lexical memory report (s) | 918.01 | 309.27 |
+| Peak active workers / permanent retirements | 12 / 10 | 12 / 0 |
+| Lexical worker CPU (s) | 1,733 | 1,991 |
+| Retained / peak adjacency charge (GiB) | 82.92 / 86.55 | 82.83 / 84.26 |
+| Search heap refusals / budget refusals | 5,816 / 0 | 0 / 0 |
+| Incomplete buckets from saturation | 85 | 2 |
+| Anchor coverage parameter (out of 65,536) | 3,188 | 2,065 |
+
+Workers paused 180 times and resumed 176 times. Peak parallelism was intermittent.
+The new build used more CPU in total and finished the lexical phase 66% sooner.
+Structural publication retained 78.08 GiB. After lexical publication, the account
+included 61.75 GiB base, 15.95 GiB native node-predicate, 1.42 GiB Java metadata,
+3.67 GiB lexical search and about 41 MiB in other categories. Process footprint
+reached 91.54 GiB in sampling. The adjacency limit applies to the shared account.
+
+### Query trade-off
+
+Each query ran once followed by three repeats. Warm figures use the median of those
+three per query. All times below are milliseconds, including response transfer.
+First use follows readiness and earlier requests in the suite, with no cache flush.
+
+| Suite and pass | Revision | Sum | Arithmetic mean | Geometric mean | Median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 105 first | 280044d591 | 33,069.69 | 314.95 | 33.50 | 39.06 |
+| 105 first | a8d7d4adb2 | 31,555.72 | 300.53 | 33.22 | 41.06 |
+| 105 warm | 280044d591 | 13,874.61 | 132.14 | 14.87 | 7.20 |
+| 105 warm | a8d7d4adb2 | 13,195.67 | 125.67 | 14.53 | 8.35 |
+| 18 first | 280044d591 | 22,766.23 | 1,264.79 | 128.26 | 142.18 |
+| 18 first | a8d7d4adb2 | 23,919.75 | 1,328.88 | 146.10 | 167.12 |
+| 18 warm | 280044d591 | 1,513.60 | 84.09 | 36.71 | 88.59 |
+| 18 warm | a8d7d4adb2 | 1,950.57 | 108.36 | 45.83 | 142.88 |
+
+The helmet SELECT returned 8,740 bindings in 3,430 ms first and 175 ms warm,
+previously 3,257 and 133 ms. Several slower warm queries including rare-long and
+Unicode had zero recorded reads and page-ins in both runs. Separate explains
+showed the same strategies for all 12 retained extension plans. Packed segments
+fell from 334,802 to 207,394 while array bytes rose from 831,621,204 to
+1,487,310,124. Compare traversal CPU and segments visited at equal feature coverage
+before attributing the 28.9% warm extension slowdown to storage layout.
+
+### Verification limits
+
+All 564 timed responses (105 upstream, 18 extension and 18 diagnostics, four
+requests each) matched the archive by size, digest and count. The supervisor
+observed 197 clean samples. Graceful shutdown took 7.16 seconds and cleanup
+removed the disposable store. The original offline audit failed. Its pinned runner
+predated a client guard to save and stop after a first helmet response over 30 s.
+A separate replay verified the sealed runner and checked the only four added lines.
+The guard never fired. The extra untimed P217 query 19 returned the same three
+rows in another order. It has no ORDER BY. The replay checked both exact digests,
+the header, size and binding multiplicities against the POSC oracle. The original
+timed digest checks were unchanged. This is a diagnostic result pending replication.
+
+Local receipts are in `logs/helmet-frequencies/d4-supervisor-format10-a8d7d4adb2-safe313`
+(`timed.log`, `offline313.log`, `replay313.py`, `supplement313.py`, `replay313.log`).
+The raw run directories under `logs/truthy-sparqloscope-20261220/semantic` are
+`d4-format10-280044d591-retire302/control` and `d4-format10-a8d7d4adb2-safe313/control`.
