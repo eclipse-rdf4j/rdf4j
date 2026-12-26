@@ -1,5 +1,8 @@
 # Substring access under memory pressure
 
+The [full feature-first comparison](feature-first-46b2d642.md) covers both posting
+layouts on the same format-10 store, including 564 matched requests per process.
+
 See the [two- and four-worker comparison](worker-comparison.md) for the matched server configurations, output differences and the completed two-worker run. Both historical runs exposed eight processors. The [structural scaling and lexical retirement measurements](structural-scaling.md) expose all 16 processors to the JVM and reserve four cores in the builder.
 
 ## What failed and what we know

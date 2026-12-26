@@ -1,6 +1,9 @@
 # RDF4J extension
 
-See [Truthy readiness and search](native-69e07545.md) for the latest results,
+See the [26 December feature-first comparison](lexical-options/feature-first-46b2d642.md)
+for the latest full run on format 10, with first and repeated requests for each query.
+
+Earlier runs include [Truthy readiness and search](native-69e07545.md),
 [lexical search and reader reuse](native-a3fa0917.md),
 [search under memory pressure](native-df269441.md),
 [repeated catalogue searches](native-326c890b.md)
