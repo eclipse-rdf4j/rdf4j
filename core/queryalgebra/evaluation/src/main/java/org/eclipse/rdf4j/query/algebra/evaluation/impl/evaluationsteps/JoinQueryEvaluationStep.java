@@ -265,8 +265,25 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 				if (batched != null) {
 					eval = batched;
 				} else {
-					ordinary = true;
-					eval = ordinaryJoin(leftRaw, leftPrepared, rightRaw, rightPrepared, validateStatementView);
+					QueryEvaluationStep witnessed = null;
+					if (leftRaw.getClass() == StatementPatternQueryEvaluationStep.class
+							&& join.getLeftArg().getClass() == StatementPattern.class
+							&& rightRaw.getClass() == NativeTripleTermQueryEvaluationStep.class) {
+						var term = (NativeTripleTermQueryEvaluationStep) rightRaw;
+						witnessed = term.withStatementObject((StatementPatternQueryEvaluationStep) leftRaw,
+								(StatementPattern) join.getLeftArg());
+					}
+					if (witnessed != null) {
+						QueryEvaluationStep receiver = JoinMetricsTracking.wrapRightInput(witnessed, join,
+								join.getRightArg(), runtimeTelemetryTrackingActive);
+						String objectName = ((StatementPattern) join.getLeftArg()).getObjectVar().getName();
+						// An entry binding can retain its own representation even after matching the statement.
+						eval = bindings -> JoinIterator.getInstance(leftPrepared,
+								bindings.hasBinding(objectName) ? rightPrepared : receiver, bindings);
+					} else {
+						ordinary = true;
+						eval = ordinaryJoin(leftRaw, leftPrepared, rightRaw, rightPrepared, validateStatementView);
+					}
 				}
 			} else {
 				eval = bindings -> withGuaranteedRightEvaluation(strategy, join.getRightArg(), rightPrepared, context,
