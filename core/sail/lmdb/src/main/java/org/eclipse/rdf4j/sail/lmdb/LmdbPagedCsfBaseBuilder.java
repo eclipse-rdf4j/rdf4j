@@ -764,7 +764,8 @@ final class LmdbPagedCsfBaseBuilder {
 		int orderedRanges = 0;
 		long orderedCost = 0;
 		for (ScanRange range : scanPlan.ranges) {
-			long cost = range.scratchBytes(predicateCount, sourceFamily.planeStatementCount(range.plane));
+			long cost = range.scratchBytes(predicateCount, sourceFamily.planeStatementCount(range.plane),
+					sourceFamily.primary());
 			costs[range.ordinal] = cost;
 			if (range.predicateFirst()) {
 				orderedRanges++;
@@ -1212,7 +1213,7 @@ final class LmdbPagedCsfBaseBuilder {
 			return sourceRange != null && sourceRange.keyRange().indexFieldSeq().startsWith("p");
 		}
 
-		private long scratchBytes(int predicateCount, long planeStatements) {
+		private long scratchBytes(int predicateCount, long planeStatements, AdjacencySourceScanner scanner) {
 			int predicates = sourceRange != null && sourceRange.predicateConstrained() ? 1
 					: predicateTo - predicateFrom;
 			long general = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, predicates);
@@ -1225,6 +1226,19 @@ final class LmdbPagedCsfBaseBuilder {
 				long sparse = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, 0)
 						+ (16L << 10) * predicates + 256L * planeStatements;
 				general = Math.min(general, sparse);
+			}
+			// A full interleaved scan can revisit every predicate, but each disjoint range reads at most
+			// the complete run's quads. Retain a full pending page for every skipped or unproven predicate.
+			if (!predicateFirst() && coverage.isFull() && predicates == predicateCount
+					&& (sourceRange == null || !sourceRange.predicateConstrained())) {
+				var runs = scanner.completePredicateRuns(LmdbAdjacencyPlane.isExplicit(plane));
+				if (runs != null && runs.predicates() > 0 && runs.predicates() <= predicateCount
+						&& runs.statements() >= runs.predicates() && runs.statements() < general / 256) {
+					long bounded = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount,
+							predicateCount - runs.predicates()) + (16L << 10) * runs.predicates()
+							+ 256L * runs.statements();
+					general = Math.min(general, bounded);
+				}
 			}
 			if (!predicateFirst() || predicates <= 1) {
 				return general;

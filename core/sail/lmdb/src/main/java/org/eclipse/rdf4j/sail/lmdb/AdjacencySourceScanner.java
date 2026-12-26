@@ -108,6 +108,15 @@ interface AdjacencySourceScanner extends AutoCloseable {
 	 */
 	void scanPredicates(PredicateConsumer consumer) throws IOException;
 
+	/** Exact totals for a subset of distinct predicates observed in full on the pinned statement set. */
+	record CompletePredicateRuns(int predicates, long statements) {
+	}
+
+	/** Optional evidence from the full predicate scan. All remaining predicates must be priced as unknown. */
+	default CompletePredicateRuns completePredicateRuns(boolean explicit) {
+		return null;
+	}
+
 	/**
 	 * Streams the distinct nonzero raw context IDs at the pinned snapshot in ascending unsigned order (Pass 0).
 	 */

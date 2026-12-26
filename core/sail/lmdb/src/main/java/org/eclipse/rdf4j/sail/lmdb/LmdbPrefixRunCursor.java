@@ -179,6 +179,7 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 	private boolean delegateExhausted;
 	private boolean exhausted;
 	private long runRowCount;
+	private int observedRunRows;
 	/**
 	 * Locally accumulated metric values, flushed to the global {@link LmdbPrefixRunPlan} atomics once on close. Per-run
 	 * atomic increments would make concurrent prefix-run scans (the parallel exists-intersection merge) serialize on
@@ -208,6 +209,7 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		observedRunRows = 0;
 		if (exhausted) {
 			return false;
 		}
@@ -321,6 +323,14 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 	}
 
 	/**
+	 * Rows actually seen from a distinct representative through a different successor prefix. Zero means the scan
+	 * skipped ahead or ended without that proof. Only a full, unfiltered scan proves a whole index run.
+	 */
+	int observedRunRows() {
+		return observedRunRows;
+	}
+
+	/**
 	 * Advances to the next run: short runs are stepped over inside the batch (no repositioning), and after
 	 * {@link #SKIP_MIN_RUN} same-prefix rows the historical sub-linear {@link RecordIterator#seekForward} skip engages
 	 * at the next full-batch boundary. Waiting for that boundary preserves any successor prefix already prefetched by
@@ -336,6 +346,7 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 			}
 			if (!samePrefixAt(offset)) {
 				batchIndex--;
+				observedRunRows = scanned + 1;
 				return;
 			}
 			if (++scanned >= SKIP_MIN_RUN && batchIndex >= batchCount && !delegateExhausted) {

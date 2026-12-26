@@ -59,6 +59,37 @@ public class LmdbPrefixRunIteratorTest {
 	}
 
 	@Test
+	void distinctScanCertifiesOnlyRunsWithAnObservedSuccessor() throws Exception {
+		// The third run crosses the 128-record batch boundary before reaching the skip threshold.
+		int[] lengths = { 3, 117, 18, 3000, 1, 2 };
+		int[] observed = { 3, 117, 18, 0, 1, 0 };
+		try (var store = tripleStore) {
+			store.startTransaction();
+			for (int p = 0; p < lengths.length; p++) {
+				for (int i = 0; i < lengths[p]; i++) {
+					store.storeTriple(100 + i, 10 + p, 1000 + i, 1, true);
+				}
+			}
+			store.commit();
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				var plan = store.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, -1, -1, -1, -1);
+				try (var cursor = store.getPrefixRuns(txn, plan, -1, -1, -1, -1, true, false)) {
+					assertThat(cursor).isInstanceOf(LmdbPrefixRunIterator.class);
+					var distinct = (LmdbPrefixRunIterator) cursor;
+					for (int p = 0; p < lengths.length; p++) {
+						assertThat(cursor.next()).isTrue();
+						assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(10L + p);
+						assertThat(cursor.runRowCount()).isOne();
+						assertThat(distinct.observedRunRows()).isEqualTo(observed[p]);
+					}
+					assertThat(cursor.next()).isFalse();
+					assertThat(cursor.getSourceRowsScannedActual()).isLessThan(500);
+				}
+			}
+		}
+	}
+
+	@Test
 	public void longRunsStillSkipSubLinearly() throws Exception {
 		tripleStore.startTransaction();
 		for (int i = 0; i < 3000; i++) {

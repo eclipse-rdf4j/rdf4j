@@ -73,6 +73,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private long cursorRowsMatched;
 	private long cursorRowsSkipped;
 	private long cursorSeeks;
+	private CompletePredicateRuns explicitRuns;
+	private CompletePredicateRuns inferredRuns;
 
 	/** Memoized approximate per-predicate statement counts, keyed by the catalog instance they were derived from. */
 	private long[] weighedPredicates;
@@ -481,6 +483,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	@Override
 	public void scanPredicates(PredicateConsumer consumer) throws IOException {
+		explicitRuns = null;
+		inferredRuns = null;
 		// Merge both statement sets' distinct predicates in unsigned order.
 		// Predicate-leading indexes support prefix runs; the fallback is an ordered row scan.
 		long[] explicitPredicates = distinctPredicates(true);
@@ -508,6 +512,11 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		}
 	}
 
+	@Override
+	public CompletePredicateRuns completePredicateRuns(boolean explicit) {
+		return explicit ? explicitRuns : inferredRuns;
+	}
+
 	/**
 	 * Collects the distinct predicates of one statement set in unsigned ascending order. The predicate is the leading
 	 * key field of the {@code po}-prefixed index, so after recording a predicate the scan jumps straight to the first
@@ -524,6 +533,9 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			// Pass 0 only needs one row per predicate. A predicate-leading index lets LMDB skip the remaining rows in
 			// each predicate run instead of decoding every statement in the incoming stream.
 			cursorSeeks++;
+			int complete = 0;
+			long statements = 0;
+			boolean unique = true;
 			try (LmdbPrefixRunCursor it = tripleStore.getPrefixRuns(txn, prefixPlan, -1, -1, -1, -1, explicit, false)) {
 				while (it.next()) {
 					cursorRowsScanned++;
@@ -532,10 +544,23 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 					if (size > 0 && Long.compareUnsigned(buffer[size - 1], predicate) > 0) {
 						throw new IOException("predicate stream is not unsigned ascending");
 					}
+					unique &= size == 0 || buffer[size - 1] != predicate;
+					if (it instanceof LmdbPrefixRunIterator distinct && distinct.observedRunRows() > 0) {
+						complete++;
+						statements += distinct.observedRunRows();
+					}
 					if (size == buffer.length) {
 						buffer = java.util.Arrays.copyOf(buffer, buffer.length * 2);
 					}
 					buffer[size++] = predicate;
+				}
+			}
+			if (unique && complete > 0) {
+				var runs = new CompletePredicateRuns(complete, statements);
+				if (explicit) {
+					explicitRuns = runs;
+				} else {
+					inferredRuns = runs;
 				}
 			}
 		} else {
