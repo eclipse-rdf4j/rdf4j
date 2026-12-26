@@ -67,6 +67,44 @@ import org.mockito.stubbing.Answer;
 
 final class LmdbNativePageFilterCursorTest {
 	@ParameterizedTest
+	@ValueSource(ints = { 127, 128, 4096 })
+	void learnedPairJoinBoundsActualReverseProbes(int copies) throws Exception {
+		var source = mock(NativeLmdbQuerySource.class);
+		long key = NativeLexicalOps.contains("あカ").membershipKey(true);
+		when(source.estimatedTrigramWork(55, key)).thenReturn(new NativeLmdbQuerySource.TrigramWork(0.99, 1));
+		var incoming = mock(NativeAdjacency.class);
+		var cursor = mock(AdjacencyPageCursor.class);
+		when(incoming.pageCount()).thenReturn(1L);
+		when(incoming.keyCount()).thenReturn(100L);
+		when(incoming.openPageCursor()).thenReturn(cursor);
+		when(cursor.advance()).thenReturn(true, false);
+		when(cursor.rowCount()).thenReturn(100);
+		when(cursor.rowAt(1)).thenReturn(101L);
+		when(incoming.copyTrigramMatches(eq(0L), eq(key), any(long[].class), eq(100))).thenAnswer(call -> {
+			long[] mask = call.getArgument(2);
+			mask[0] = 2;
+			return true;
+		});
+		when(incoming.find(101)).thenReturn(1L);
+		when(incoming.size(1)).thenReturn((long) copies);
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance(), new SingletonSet());
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var recipe = LmdbNativeStringMatcher.compile("あカ", LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		try (var memory = ledger.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+			assertThat(memory).isNotNull();
+			var candidates = LmdbNativeLexicalCandidates.resolveJoined(incoming, recipe, row, memory, 128, 55, key);
+			assertThat(candidates != null).as("one ID, %d reverse probes for a 128-row driver", copies)
+					.isEqualTo(copies < 128);
+		}
+		verify(incoming).size(1);
+		verify(cursor).close();
+		assertThat(ledger.usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "fit", "unknown", "cancel", "continuation", "late", "empty", "ordinary", "dense", "refuse",
 			"invalidEstimate" })
 	void learnedPairRequiresEveryPageBeforeRestrictingSubjects(String path) throws Exception {

@@ -416,15 +416,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		long pairKey = 0;
-		if (recipe.mode() == LmdbNativeStringMatcher.CaseMode.NONE
-				&& recipe.needle().codePointCount(0, recipe.needle().length()) == 2) {
-			// A posting recipe may denote just a conjunct. Reuse only the complete unary condition,
-			// including the distinction between a literal operand and STR coercion.
+		if (LmdbNativeLexicalCandidates.pairRecipe(recipe)) {
 			var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 					hook.argSlots[0]);
-			if (single != null && single.tree() == null) {
-				pairKey = single.singleKey();
-			}
+			pairKey = LmdbNativeLexicalCandidates.pairKey(single);
 		}
 		return new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe,
 				adjacencyRequests[join.probeAdjacency].predicate, memory, pairKey);

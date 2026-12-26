@@ -1197,6 +1197,13 @@ class LmdbNativeIrAggregateParallelTest {
 				.containsPattern("lexicalCandidateScansActual=1\\b")
 				.containsPattern("lexicalCandidateIdsActual=64\\b")
 				.containsPattern(evaluations + "=6[45]\\b");
+		if (count) {
+			assertThat(rowBag(rows(query))).isEqualTo(rowBag(weighted));
+			assertThat(explainPlan(query, null).toString())
+					.containsPattern("lexicalCandidateIdsActual=64\\b")
+					.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+					.containsPattern("joinedPostingCountsActual=1\\b");
+		}
 	}
 
 	@Test
@@ -1263,8 +1270,11 @@ class LmdbNativeIrAggregateParallelTest {
 						.distinct()
 						.toList();
 				assertThat(selected).as(plan).isNotEmpty();
-				if (selected.stream().anyMatch(path -> path.startsWith("irKernel") || path.startsWith("irAggregate"))) {
-					assertThat(plan).as(automatic).containsPattern("lexicalPairMaskPagesActual=[1-9]");
+				assertThat(plan).as(automatic)
+						.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+						.containsPattern("lexicalCandidateIdsActual=" + hits + "\\b");
+				if (automatic.equals(aggregate)) {
+					assertThat(plan).as(automatic).containsPattern("joinedPostingCountsActual=1\\b");
 				}
 				reporter.publishEntry(automatic, selected + " pairMask="
 						+ plan.matches("(?s).*lexicalPairMaskPagesActual=[1-9].*"));

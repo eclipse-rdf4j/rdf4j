@@ -465,7 +465,11 @@ final class LmdbNativeLexicalPageBounds {
 				if (LmdbNativeLexicalCandidates.absentLanguage(labels, start.filter(), slot, row)) {
 					return BigInteger.ZERO;
 				}
-				var candidates = LmdbNativeLexicalCandidates.resolve(labels, recipe, row, memory, check.size(handle));
+				long pairKey = LmdbNativeLexicalCandidates.pairRecipe(recipe)
+						? LmdbNativeLexicalCandidates.pairKey(condition)
+						: 0;
+				var candidates = LmdbNativeLexicalCandidates.resolveJoined(labels, recipe, row, memory,
+						check.size(handle), start.labels().p.constant, pairKey);
 				if (candidates == null) {
 					return null;
 				}
