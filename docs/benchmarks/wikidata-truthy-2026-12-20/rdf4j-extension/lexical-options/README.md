@@ -1,5 +1,11 @@
 # Substring access under memory pressure
 
+The [structural build comparison](workspace-346.md) checks what happens when
+one more SPOC worker would displace every POSC worker. On two synthetic
+fixtures the revised scheduler kept all twelve workers busy at the first
+scan, with a lower initial reservation. The [10% Truthy index comparison](psoc-823b8a9f.md)
+measured a different revision.
+
 The [twelve-worker pressure replay](digit-pressure/README.md) tests whether optional
 four-digit postings displace label searches. The later build preserved the work
 of all 19 label probes with digits enabled. In the mixed 10% identifier sample,
