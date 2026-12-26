@@ -1133,6 +1133,20 @@ final class LmdbNativePredicateProof {
 		int first = argumentIndex(mask, firstSlot);
 		int second = argumentIndex(mask, secondSlot);
 		var plan = compiled.scalarPlan();
+		var magnitude = plan.magnitudeComparison(reads, firstSlot, secondSlot);
+		if (magnitude != null) {
+			if (domains == null) {
+				// Shape check only. Both producers must subsequently prove an exact numeric domain.
+				return new KernelScalar.MagnitudePair(new KernelScalar.OrderedPair(magnitude));
+			}
+			var x = domains[first];
+			var y = domains[second];
+			if (!x.numeric() || !y.numeric() || KernelScalar.floating(x.type) || KernelScalar.floating(y.type)) {
+				return null;
+			}
+			return new KernelScalar.MagnitudePair(new KernelScalar.OrderedPair(magnitude, x.type, y.type,
+					x.scales | y.scales, false, first, second));
+		}
 		var op = plan.lengthComparison(reads, firstSlot, secondSlot);
 		boolean forward = op != null;
 		if (!forward) {

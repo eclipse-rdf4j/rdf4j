@@ -211,6 +211,44 @@ final class KernelScalar {
 		}
 	}
 
+	/** ABS needs signed values. Only mixed integer/decimal pairs may saturate integers outside the decimal range. */
+	record MagnitudePair(OrderedPair pair) implements PackedInstruction {
+		private long magnitude(int type, long id) {
+			// Both the signed 56-bit integer and the common-scale decimal key are strictly inside long bounds.
+			return Math.abs(pair.scales == 0 ? ValueIds.orderedIntegerValue(id) : pair.key(type, id));
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long left = magnitude(pair.firstType, argument(pair.firstArg, first, second, third));
+			long right = magnitude(pair.secondType, argument(pair.secondArg, first, second, third));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), pair.op);
+		}
+
+		private String magnitude(int type, String id) {
+			String value = pair.scales == 0 ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
+					: pair.operand(type, id);
+			return "Math.abs(" + value + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			String op = pair.op == CompareOp.EQ ? "==" : pair.op.getSymbol();
+			return "(" + magnitude(pair.firstType, "a" + pair.firstArg) + " " + op + " "
+					+ magnitude(pair.secondType, "a" + pair.secondArg) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			pair.key(key.append("magnitude:"));
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			pair.requirements(requirements);
+		}
+	}
+
 	record IndexedOperand(int index, PackedExpression test) implements PackedInstruction {
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {

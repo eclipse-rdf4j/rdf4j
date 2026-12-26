@@ -543,6 +543,25 @@ final class NativeScalarPlan {
 				: null;
 	}
 
+	CompareOp magnitudeComparison(long mask, int firstSlot, int secondSlot) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		if (absoluteSlot(compare.getLeftArg(), firstSlot) && absoluteSlot(compare.getRightArg(), secondSlot)) {
+			return compare.getOperator();
+		}
+		return absoluteSlot(compare.getLeftArg(), secondSlot) && absoluteSlot(compare.getRightArg(), firstSlot)
+				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: null;
+	}
+
+	private boolean absoluteSlot(ValueExpr expression, int slot) {
+		return expression instanceof FunctionCall call && call.getArgs().size() == 1
+				&& FN.NUMERIC_ABS.stringValue().equals(call.getURI())
+				&& LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				&& LmdbNativeFunctionLibrary.entry(call) != null && readsSlot(call.getArgs().getFirst(), slot);
+	}
+
 	CompareOp lengthComparison(long mask, int textSlot, int numberSlot) {
 		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
 			return null;
