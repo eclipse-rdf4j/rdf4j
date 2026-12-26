@@ -829,21 +829,30 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void mismatchedPrimaryAndCompanionSemanticsRepairOnlyPostings() throws Exception {
-		checkPostingRepair(false);
+		checkPostingRepair(false, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "java.vendor", value = "writer")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", value = "true")
+	void changingVendorKeepsTheParentAndRepairsOnlyIncompatiblePostings() throws Exception {
+		checkPostingRepair(true, true);
 	}
 
 	@Test
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
 	void splitImageAndCanonicalCompanionRepairWithChangedProjection() throws Exception {
-		checkPostingRepair(true);
+		checkPostingRepair(true, false);
 	}
 
-	private void checkPostingRepair(boolean split) throws Exception {
+	private void checkPostingRepair(boolean split, boolean changeVendor) throws Exception {
 		seed();
 		writeImageForStore(dir, false, N + 3, 1, true, true);
 		assertEquals(split ? 5 : 4, format());
-		if (split) {
+		if (changeVendor) {
+			System.setProperty("java.vendor", "reader");
+		} else if (split) {
 			System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting");
 			System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "false");
 		}
@@ -852,6 +861,9 @@ class LmdbPostingSectionTest {
 		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
 		repairDeclinedPostings();
 		var replacement = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
+		if (changeVendor) {
+			System.setProperty("java.vendor", "writer");
+		}
 		open(false, true);
 		assertEquals(replacement, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
 		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));

@@ -174,7 +174,8 @@ final class LmdbSnapshotFiles {
 				: bind(configuration.legacy(), inputs);
 		byte[] core = configuration.core() == null ? null : bind(configuration.core(), inputs);
 		byte[] structural = configuration.structural() == null ? null : bind(configuration.structural(), inputs);
-		return new Configuration(scoped, legacy, core, structural, new WriterBinding(configuration, inputs));
+		byte[] previous = configuration.runtimeBound() == null ? null : bind(configuration.runtimeBound(), inputs);
+		return new Configuration(scoped, legacy, core, structural, previous, new WriterBinding(configuration, inputs));
 	}
 
 	private static byte[] bind(byte[] configuration, String[] inputs) {
@@ -232,11 +233,16 @@ final class LmdbSnapshotFiles {
 	private record WriterBinding(Configuration original, String[] inputs) {
 	}
 
-	// Only structural permits a different runtime patch or query locale. The three older keys
-	// retain their original meaning, including exact runtime and locale. Opaque keys never drift.
-	record Configuration(byte[] scoped, byte[] legacy, byte[] core, byte[] structural, WriterBinding writer) {
+	// Only structural is written now. Recreate the older keys for reading without weakening their checks.
+	record Configuration(byte[] scoped, byte[] legacy, byte[] core, byte[] structural, byte[] runtimeBound,
+			WriterBinding writer) {
 		private Configuration(byte[] scoped, byte[] legacy) {
-			this(scoped, legacy, null, null, null);
+			this(scoped, legacy, null, null, null, null);
+		}
+
+		private boolean matchesStamped(byte[] stored) {
+			return structural != null && (MessageDigest.isEqual(stored, structural)
+					|| MessageDigest.isEqual(stored, runtimeBound));
 		}
 
 		private Configuration atLimit(long writerMaxBytes, long liveMaxBytes) throws IOException {
@@ -270,17 +276,21 @@ final class LmdbSnapshotFiles {
 			add(hash, Runtime.version().toString());
 			add(hash, locale);
 		}
-		// The catalogs, signed sums and projection store IDs and fixed encodings. Query-learned
-		// facts are excluded. Locale-sensitive folding is checked at use, and Unicode-dependent
-		// postings have their own stamp. Stay within one vendor and GA feature/interim/update.
+		// The structural codec stores IDs and fixed encodings. Postings validate the actual character
+		// mappings separately. Neither the Java release nor its vendor describes the structural data.
 		var structural = LmdbSnapshotCodec.sha256();
 		structural.update(generation);
-		structural.update((byte) 0xfe);
+		structural.update((byte) 0xfd);
 		add(structural, ByteOrder.nativeOrder().toString());
+		// Earlier stamped images included a runtime key. Keep their exact input order.
+		var runtimeBound = LmdbSnapshotCodec.sha256();
+		runtimeBound.update(generation);
+		runtimeBound.update((byte) 0xfe);
+		add(runtimeBound, ByteOrder.nativeOrder().toString());
 		var runtime = Runtime.version();
-		add(structural, runtime.pre().isPresent() || runtime.optional().isPresent() ? runtime.toString()
+		add(runtimeBound, runtime.pre().isPresent() || runtime.optional().isPresent() ? runtime.toString()
 				: runtime.feature() + "." + runtime.interim() + "." + runtime.update());
-		add(structural, System.getProperty("java.vendor", ""));
+		add(runtimeBound, System.getProperty("java.vendor", ""));
 		Properties properties = System.getProperties();
 		boolean tuned = false;
 		for (String key : properties.stringPropertyNames()
@@ -309,9 +319,12 @@ final class LmdbSnapshotFiles {
 			add(core, value);
 			add(structural, key);
 			add(structural, value);
+			add(runtimeBound, key);
+			add(runtimeBound, value);
 		}
 		byte[] current = scoped.digest();
-		return new Configuration(current, tuned ? legacy.digest() : current, core.digest(), structural.digest(), null);
+		return new Configuration(current, tuned ? legacy.digest() : current, core.digest(), structural.digest(),
+				runtimeBound.digest(), null);
 	}
 
 	private static boolean positiveWorkers(String value) {
@@ -519,8 +532,7 @@ final class LmdbSnapshotFiles {
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
 				var keys = configuration.atLimit(writerMaxBytes, account.maxBytes());
-				work.stamped = format != LEGACY_FORMAT && keys.structural() != null
-						&& MessageDigest.isEqual(stored, keys.structural());
+				work.stamped = format != LEGACY_FORMAT && keys.matchesStamped(stored);
 				boolean independentProjection = work.stamped || format != LEGACY_FORMAT && keys.core() != null
 						&& MessageDigest.isEqual(stored, keys.core());
 				LmdbSnapshotCodec.check(independentProjection || MessageDigest.isEqual(stored, keys.scoped())

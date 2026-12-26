@@ -45,6 +45,24 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbSnapshotTuningTest {
 	private static final String WORKERS = "rdf4j.lmdb.adjacency.lexicalWorkers";
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = "java.vendor", value = "writer")
+	@ClearSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.splitRouting")
+	void sameImageSurvivesRuntimeVendorChange(boolean split, @TempDir File directory) throws Exception {
+		System.setProperty("rdf4j.lmdb.directAdjacency.snapshot.splitRouting", Boolean.toString(split));
+		seed(directory);
+		var payload = directory.toPath().resolve("adjacency.snapshot");
+		var meta = directory.toPath().resolve("adjacency.snapshot.meta");
+		var key = LmdbSnapshotFileKey.read(payload);
+		var descriptor = Files.readAllBytes(meta);
+		System.setProperty("java.vendor", "reader");
+		open(directory, true, false);
+		open(directory, true, false);
+		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(key);
+		assertThat(Files.readAllBytes(meta)).isEqualTo(descriptor);
+	}
+
 	@Test
 	void positiveWorkerCountsAndTheDefaultReuseOneImage(@TempDir File directory) throws Exception {
 		seed(directory);
@@ -169,6 +187,16 @@ class LmdbSnapshotTuningTest {
 
 	@Test
 	void legacyExplicitWorkerDescriptorRequiresItsExactSetting(@TempDir Path root) throws Exception {
+		checkHistoricalImage(root, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "java.vendor", value = "writer")
+	void earlierStampedDescriptorRetainsItsOriginalRuntimeBinding(@TempDir Path root) throws Exception {
+		checkHistoricalImage(root, true);
+	}
+
+	private static void checkHistoricalImage(Path root, boolean stamped) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var files = new LmdbSnapshotFiles(root, account);
 		var options = LmdbNodePredicateOptions.DISABLED;
@@ -184,17 +212,24 @@ class LmdbSnapshotTuningTest {
 			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 1);
 					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
 							1L << 20, 1L << 16, 1, null, options)) {
-				digest = files.save(base, files.bindFiles(oldConfiguration(generation, options)));
+				var writer = new LmdbSnapshotFiles.Work();
+				writer.stamped = stamped;
+				digest = files.save(base, files.bindFiles(oldConfiguration(generation, options, stamped)), writer);
 			}
 		}
 		var meta = root.resolve("adjacency.snapshot.meta");
 		var original = Files.readAllBytes(meta);
 		var exact = files.bindFiles(LmdbSnapshotFiles.configuration(generation, options));
-		try (var index = files.load(digest, exact, 0, LmdbAdjacencyCoverage.full(), 1L << 20, options,
-				new LmdbSnapshotFiles.Work())) {
+		var reader = new LmdbSnapshotFiles.Work();
+		try (var index = files.load(digest, exact, 0, LmdbAdjacencyCoverage.full(), 1L << 20, options, reader)) {
 			assertThat(index.statementCount()).isOne();
+			assertThat(reader.stamped).isEqualTo(stamped);
 		}
-		System.setProperty(WORKERS, "2");
+		if (stamped) {
+			System.setProperty("java.vendor", "reader");
+		} else {
+			System.setProperty(WORKERS, "2");
+		}
 		var changed = files.bindFiles(LmdbSnapshotFiles.configuration(generation, options));
 		var work = new LmdbSnapshotFiles.Work();
 		assertThatIOException().isThrownBy(() -> files.load(digest, changed, 0, LmdbAdjacencyCoverage.full(),
@@ -204,16 +239,28 @@ class LmdbSnapshotTuningTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	// Independent reproduction of the original format-3 property input, including explicit worker settings.
-	private static byte[] oldConfiguration(byte[] generation, LmdbNodePredicateOptions options) {
+	// Reproduce the original format-3 property input and the first stamped format-4 input independently.
+	private static byte[] oldConfiguration(byte[] generation, LmdbNodePredicateOptions options, boolean stamped) {
 		var hash = LmdbSnapshotCodec.sha256();
 		hash.update(generation);
-		hash.update((byte) options.planeMask());
+		hash.update((byte) (stamped ? 0xfe : options.planeMask()));
 		add(hash, ByteOrder.nativeOrder().toString());
-		add(hash, Runtime.version().toString());
-		add(hash, Locale.getDefault().toLanguageTag());
+		if (stamped) {
+			var runtime = Runtime.version();
+			add(hash, runtime.pre().isPresent() || runtime.optional().isPresent() ? runtime.toString()
+					: runtime.feature() + "." + runtime.interim() + "." + runtime.update());
+			add(hash, System.getProperty("java.vendor", ""));
+		} else {
+			add(hash, Runtime.version().toString());
+			add(hash, Locale.getDefault().toLanguageTag());
+		}
 		var properties = System.getProperties();
 		for (String key : properties.stringPropertyNames().stream().sorted().toList()) {
+			if (stamped
+					&& (key.equals(WORKERS) || key.equals(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY)
+							|| key.equals(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY))) {
+				continue;
+			}
 			if (key.startsWith("rdf4j.lmdb.adjacency.") || key.startsWith("rdf4j.lmdb.directAdjacency.")
 					&& !key.startsWith("rdf4j.lmdb.directAdjacency.snapshot.")) {
 				add(hash, key);
