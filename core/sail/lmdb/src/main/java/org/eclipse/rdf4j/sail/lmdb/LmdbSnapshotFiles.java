@@ -59,7 +59,8 @@ final class LmdbSnapshotFiles {
 	private static final int LEGACY_FORMAT = 3;
 	private static final int FORMAT = 4;
 	// Change only when the posting codec changes independently of its enclosing section or facts.
-	private static final int POSTING_VERSION = 1;
+	private static final int LEGACY_POSTING_VERSION = 1;
+	private static final int POSTING_VERSION = 2;
 	static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.
@@ -152,17 +153,21 @@ final class LmdbSnapshotFiles {
 		long reserve = LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
 				System.getProperty("rdf4j.query.breaker.warn.free.mb"));
 		var root = payload.getParent();
-		// Bind both candidates to the same observations, in the original format-3 order.
+		// Bind all candidates to the same observations, in the original format-3 order.
 		String[] inputs = { Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve),
 				LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb")).toString(),
 				LmdbSnapshotFileKey.read(root.resolve("values/data.mdb")).toString() };
+		return bind(configuration, inputs);
+	}
+
+	private static Configuration bind(Configuration configuration, String[] inputs) {
 		byte[] scoped = bind(configuration.scoped(), inputs);
 		byte[] legacy = configuration.legacy() == configuration.scoped()
 				? scoped
 				: bind(configuration.legacy(), inputs);
 		byte[] core = configuration.core() == null ? null : bind(configuration.core(), inputs);
-		return new Configuration(scoped, legacy, core, new WriterBinding(configuration.scoped(),
-				configuration.core(), inputs));
+		byte[] structural = configuration.structural() == null ? null : bind(configuration.structural(), inputs);
+		return new Configuration(scoped, legacy, core, structural, new WriterBinding(configuration, inputs));
 	}
 
 	private static byte[] bind(byte[] configuration, String[] inputs) {
@@ -217,35 +222,26 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	private record WriterBinding(byte[] scoped, byte[] core, String[] inputs) {
-		byte[] atLimit(long writerMaxBytes, boolean independentProjection) {
-			// Only the authenticated writer's original setting is substituted, solely for comparison.
-			// The live account, heap, reserve, projection and file identities never come from the image.
-			String[] original = inputs.clone();
-			original[0] = Long.toString(writerMaxBytes);
-			return bind(independentProjection ? core : scoped, original);
-		}
+	private record WriterBinding(Configuration original, String[] inputs) {
 	}
 
-	// New writers use core. Both historical fingerprints retain the projection settings. Opaque
-	// fingerprints cannot authorize a change in either the configured budget or the projection.
-	record Configuration(byte[] scoped, byte[] legacy, byte[] core, WriterBinding writer) {
+	// Only structural permits a different runtime patch or query locale. The three older keys
+	// retain their original meaning, including exact runtime and locale. Opaque keys never drift.
+	record Configuration(byte[] scoped, byte[] legacy, byte[] core, byte[] structural, WriterBinding writer) {
 		private Configuration(byte[] scoped, byte[] legacy) {
-			this(scoped, legacy, null, null);
+			this(scoped, legacy, null, null, null);
 		}
 
-		private boolean accepts(byte[] stored, long writerMaxBytes, long liveMaxBytes, boolean independentProjection) {
-			if (independentProjection && core == null) {
-				return false;
-			}
+		private Configuration atLimit(long writerMaxBytes, long liveMaxBytes) throws IOException {
 			if (writerMaxBytes == liveMaxBytes) {
-				return independentProjection ? MessageDigest.isEqual(stored, core)
-						: MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
+				return this;
 			}
-			// More headroom must permit a fresh build to recover coverage the smaller writer omitted.
-			// Format 3 and opaque low-level fingerprints have no independently verifiable budget.
-			return writer != null && writerMaxBytes > liveMaxBytes
-					&& MessageDigest.isEqual(stored, writer.atLimit(writerMaxBytes, independentProjection));
+			// Keep all actual admission checks on the live account. A larger reader should rebuild
+			// for better coverage. Only substitute the authenticated original limit for comparison.
+			LmdbSnapshotCodec.check(writer != null && writerMaxBytes > liveMaxBytes);
+			String[] original = writer.inputs().clone();
+			original[0] = Long.toString(writerMaxBytes);
+			return bind(writer.original(), original);
 		}
 	}
 
@@ -264,6 +260,17 @@ final class LmdbSnapshotFiles {
 			add(hash, Runtime.version().toString());
 			add(hash, locale);
 		}
+		// The catalogs, signed sums and projection store IDs and fixed encodings. Query-learned
+		// facts are excluded. Locale-sensitive folding is checked at use, and Unicode-dependent
+		// postings have their own stamp. Stay within one vendor and GA feature/interim/update.
+		var structural = LmdbSnapshotCodec.sha256();
+		structural.update(generation);
+		structural.update((byte) 0xfe);
+		add(structural, ByteOrder.nativeOrder().toString());
+		var runtime = Runtime.version();
+		add(structural, runtime.pre().isPresent() || runtime.optional().isPresent() ? runtime.toString()
+				: runtime.feature() + "." + runtime.interim() + "." + runtime.update());
+		add(structural, System.getProperty("java.vendor", ""));
 		Properties properties = System.getProperties();
 		boolean tuned = false;
 		for (String key : properties.stringPropertyNames()
@@ -290,9 +297,11 @@ final class LmdbSnapshotFiles {
 			}
 			add(core, key);
 			add(core, value);
+			add(structural, key);
+			add(structural, value);
 		}
 		byte[] current = scoped.digest();
-		return new Configuration(current, tuned ? legacy.digest() : current, core.digest(), null);
+		return new Configuration(current, tuned ? legacy.digest() : current, core.digest(), structural.digest(), null);
 	}
 
 	private static boolean positiveWorkers(String value) {
@@ -314,6 +323,7 @@ final class LmdbSnapshotFiles {
 	// Private to one attempt. Lengths include framing and alignment, independent of OS cache hits.
 	static final class Work {
 		String phase = "journal";
+		boolean stamped;
 		boolean hasReplay;
 		boolean stalePostings;
 		LmdbRoutingResidency lexical;
@@ -329,6 +339,11 @@ final class LmdbSnapshotFiles {
 
 	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration, Work work) throws IOException {
 		return writeImage(base, configuration, work, Role.DESCRIPTOR, Role.PAYLOAD);
+	}
+
+	byte[] saveCurrent(LmdbInMemoryAdjacencyIndex base, Configuration configuration, Work work) throws IOException {
+		work.stamped = true;
+		return save(base, configuration.structural(), work);
 	}
 
 	byte[] saveRecovered(LmdbInMemoryAdjacencyIndex base, byte[] parent) throws IOException {
@@ -354,7 +369,12 @@ final class LmdbSnapshotFiles {
 				output.writeInt(FORMAT);
 				output.writeLong(account.maxBytes());
 				output.write(configuration);
-				try (var postings = new LmdbSnapshotSection.Writer(output, account, POSTING_VERSION)) {
+				boolean stamped = work.stamped || metadata == Role.POSTING_META;
+				try (var postings = new LmdbSnapshotSection.Writer(output, account,
+						stamped ? POSTING_VERSION : LEGACY_POSTING_VERSION)) {
+					if (stamped) {
+						output.write(PostingSemantics.STAMP);
+					}
 					output.postings = postings;
 					if (metadata == Role.DESCRIPTOR) {
 						LmdbSnapshotCodec.write(base, output, work.handover, routing != null);
@@ -486,10 +506,13 @@ final class LmdbSnapshotFiles {
 				var stored = input.readNBytes(HASH);
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
-				boolean independentProjection = format == FORMAT
-						&& configuration.accepts(stored, writerMaxBytes, account.maxBytes(), true);
-				LmdbSnapshotCodec.check(independentProjection
-						|| configuration.accepts(stored, writerMaxBytes, account.maxBytes(), false));
+				var keys = configuration.atLimit(writerMaxBytes, account.maxBytes());
+				work.stamped = format == FORMAT && keys.structural() != null
+						&& MessageDigest.isEqual(stored, keys.structural());
+				boolean independentProjection = work.stamped || format == FORMAT && keys.core() != null
+						&& MessageDigest.isEqual(stored, keys.core());
+				LmdbSnapshotCodec.check(independentProjection || MessageDigest.isEqual(stored, keys.scoped())
+						|| writerMaxBytes == account.maxBytes() && MessageDigest.isEqual(stored, keys.legacy()));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
 				if (routing != null && work.preferred != null) {
@@ -504,7 +527,8 @@ final class LmdbSnapshotFiles {
 				}
 				work.phase = "decode";
 				try (var postings = format == FORMAT
-						? new LmdbSnapshotSection.Reader(input, budget, POSTING_VERSION)
+						? new LmdbSnapshotSection.Reader(input, budget,
+								version -> compatible(input, version, work.stamped, false))
 						: null) {
 					input.postings = postings;
 					work.stalePostings = input.declinePostings();
@@ -590,11 +614,11 @@ final class LmdbSnapshotFiles {
 	}
 
 	void loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries,
-			LmdbRoutingResidency lexical) throws IOException {
+			Work work) throws IOException {
 		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
-			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, lexical);
+			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, work.lexical);
 			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
 					&& input.readLong() == account.maxBytes() && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
 			LmdbSnapshotCodec.check(Role.POSTINGS.matches(data, false));
@@ -603,11 +627,53 @@ final class LmdbSnapshotFiles {
 			for (byte value : padding.array()) {
 				LmdbSnapshotCodec.check(value == 0);
 			}
-			try (var reader = new LmdbSnapshotSection.Reader(input, account, POSTING_VERSION)) {
+			try (var reader = new LmdbSnapshotSection.Reader(input, account,
+					version -> compatible(input, version, work.stamped, true))) {
 				LmdbSnapshotCodec.check(reader.supported());
 				input.postings = reader;
 				summaries.readRecovered(input);
 			}
+		}
+	}
+
+	// A new primary key always implies the fixed stamp width, even on an unknown posting ABI.
+	// Recovered postings can be newer than the parent. Never accept an unstamped companion
+	// unless its parent was itself bound to this exact runtime and locale.
+	private static boolean compatible(LmdbSnapshotInput input, int version, boolean stamped, boolean recovered)
+			throws IOException {
+		if (!stamped && (!recovered || version == LEGACY_POSTING_VERSION)) {
+			return version == LEGACY_POSTING_VERSION;
+		}
+		byte[] stored = new byte[HASH];
+		input.readFully(stored);
+		return version == POSTING_VERSION && MessageDigest.isEqual(stored, PostingSemantics.STAMP);
+	}
+
+	// Initialize only on an actual stamped write or decode. LmdbLexicalAnchors and LmdbTrigramIndex
+	// use the single-code-point lowercase mapping and letter test. Encode their complete functions
+	// by recording only deviations from identity and transitions in letter membership.
+	private static final class PostingSemantics {
+		private static final byte[] STAMP = fingerprint();
+
+		private static byte[] fingerprint() {
+			var hash = LmdbSnapshotCodec.sha256();
+			hash.update("RDF4J lower(int),letter(int) v1".getBytes(StandardCharsets.US_ASCII));
+			var buffer = ByteBuffer.allocate(1024);
+			boolean previous = false;
+			for (int point = 0; point <= Character.MAX_CODE_POINT; point++) {
+				int lower = Character.toLowerCase(point);
+				boolean letter = Character.isLetter(point);
+				if (point != lower || letter != previous) {
+					buffer.putInt(point).putInt(letter ? ~lower : lower);
+					if (!buffer.hasRemaining()) {
+						hash.update(buffer.flip());
+						buffer.clear();
+					}
+					previous = letter;
+				}
+			}
+			hash.update(buffer.flip());
+			return hash.digest();
 		}
 	}
 

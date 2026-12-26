@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -28,12 +30,14 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -98,6 +102,10 @@ class LmdbPostingSectionTest {
 	}
 
 	void open(boolean build, boolean expect) throws Exception {
+		open(build, expect, false);
+	}
+
+	private void open(boolean build, boolean expect, boolean checkCase) throws Exception {
 		var store = new LmdbStore(dir, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct = null;
@@ -144,6 +152,20 @@ class LmdbPostingSectionTest {
 				assertEquals(2L, visible.size(h));
 			}
 			if (expect) {
+				if (checkCase) {
+					boolean turkish = Locale.getDefault().getLanguage().equals("tr");
+					if (turkish) {
+						assertNull(facts.candidateBatches("abc", true, null));
+					}
+					String expected = turkish ? "ısland-iz-k-ος" : "island-i\u0307z-k-ος";
+					String query = "SELECT ?o WHERE { <urn:case> <urn:label> ?o FILTER(LANGMATCHES(LANG(?o), 'en')"
+							+ " && CONTAINS(LCASE(STR(?o)), '" + expected + "')) }";
+					try (var match = c.prepareTupleQuery(query).evaluate()) {
+						assertTrue(match.hasNext());
+						assertEquals("ISLAND-İZ-K-ΟΣ", match.next().getValue("o").stringValue());
+						assertFalse(match.hasNext());
+					}
+				}
 				long hit = dict.getId(c.getValueFactory().createLiteral("東京!", "ja"));
 				var stream = facts.candidateBatches("東京", false, null);
 				assertNotNull(stream);
@@ -224,11 +246,11 @@ class LmdbPostingSectionTest {
 	}
 
 	static void writeImageForStore(File dir, boolean stale, int expected, int workers) throws Exception {
-		writeImageForStore(dir, stale, expected, workers, false);
+		writeImageForStore(dir, stale, expected, workers, false, false);
 	}
 
-	private static void writeImageForStore(File dir, boolean stale, int expected, int workers, boolean independent)
-			throws Exception {
+	private static void writeImageForStore(File dir, boolean stale, int expected, int workers,
+			boolean independent, boolean changedSemantics) throws Exception {
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
@@ -249,9 +271,21 @@ class LmdbPostingSectionTest {
 				long predicate = values.getId(connection.getValueFactory().createIRI("urn:label"));
 				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertTrue(plane.characters.hasTrigrams());
-				byte[] descriptor = files.save(base, independent ? lineage.core() : lineage.scoped());
-				byte[] revised = stale ? otherVersion(root.resolve("adjacency.snapshot.meta"), descriptor) : descriptor;
-				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
+				var meta = root.resolve("adjacency.snapshot.meta");
+				if (changedSemantics) {
+					byte[] digest = files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work());
+					byte[] parent = differentPostings(meta, digest, true);
+					byte[] companion = files.saveRecovered(base, parent);
+					byte[] changed = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion,
+							true);
+					byte[] reference = files.saveReference(changed);
+					assertFalse(Arrays.equals(reference, new byte[32]));
+					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
+				} else {
+					byte[] descriptor = files.save(base, independent ? lineage.core() : lineage.scoped());
+					byte[] revised = stale ? otherVersion(meta, descriptor) : descriptor;
+					values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
+				}
 			}
 		} finally {
 			repo.shutDown();
@@ -260,6 +294,10 @@ class LmdbPostingSectionTest {
 	}
 
 	static byte[] otherVersion(Path file, byte[] digest) throws IOException {
+		return differentPostings(file, digest, false);
+	}
+
+	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics) throws IOException {
 		final int frame = 1 << 20;
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
@@ -272,12 +310,36 @@ class LmdbPostingSectionTest {
 		assertArrayEquals(digest, sha.digest());
 		int offset = 2 * Long.BYTES + Integer.BYTES + hash;
 		assertTrue(data.getInt(offset) > 0 && data.getInt(offset) < Integer.MAX_VALUE);
-		data.putInt(offset, Integer.MAX_VALUE);
+		if (semantics) {
+			assertTrue(data.getInt(offset) > 1);
+			int stamp = offset + Integer.BYTES;
+			assertArrayEquals(caseTable(false), Arrays.copyOfRange(bytes, stamp, stamp + hash));
+			// Alter the mapping of a character in the actual Japanese posting, before sealing.
+			data.position(stamp).put(caseTable(true));
+		} else {
+			data.putInt(offset, Integer.MAX_VALUE);
+		}
 		sha.update(bytes, 0, Math.min(frame, length));
 		data.position(length).put(sha.digest());
 		sha.update(bytes, length, trailer);
 		Files.write(file, bytes);
 		return sha.digest();
+	}
+
+	private static byte[] caseTable(boolean earlier) throws IOException {
+		var bytes = new ByteArrayOutputStream();
+		try (var table = new DataOutputStream(bytes)) {
+			table.write("RDF4J lower(int),letter(int) v1".getBytes(StandardCharsets.US_ASCII));
+			for (int cp = 0; cp <= Character.MAX_CODE_POINT; cp++) {
+				int folded = earlier && cp == '東' ? 'x' : Character.toLowerCase(cp);
+				boolean letter = Character.isLetter(cp);
+				if (folded != cp || letter != (cp > 0 && Character.isLetter(cp - 1))) {
+					table.writeInt(cp);
+					table.writeInt(letter ? ~folded : folded);
+				}
+			}
+		}
+		return LmdbSnapshotCodec.sha256().digest(bytes.toByteArray());
 	}
 
 	@Test
@@ -372,8 +434,12 @@ class LmdbPostingSectionTest {
 	}
 
 	private void reopenInChild(Path scratch) throws Exception {
+		reopenInChild(scratch, System.getProperty("java.home"));
+	}
+
+	private void reopenInChild(Path scratch, String javaHome) throws Exception {
 		var log = scratch.resolve("reopen.log");
-		var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+		var command = new ArrayList<>(List.of(Path.of(javaHome, "bin", "java").toString(),
 				"-ea", "-Xmx" + Runtime.getRuntime().maxMemory(), "--enable-native-access=ALL-UNNAMED",
 				"-XX:ActiveProcessorCount=" + Runtime.getRuntime().availableProcessors(),
 				"-Djava.io.tmpdir=" + scratch.toAbsolutePath()));
@@ -398,13 +464,14 @@ class LmdbPostingSectionTest {
 		String output = Files.readString(log);
 		assertEquals(0, child.exitValue(), output);
 		assertTrue(output.contains("RESTORED_POSTINGS_OK"), output);
+		output.lines().filter(line -> line.startsWith("RESTORED_POSTINGS_OK")).forEach(System.out::println);
 	}
 
 	static void main(String[] args) throws Exception {
 		var fixture = new LmdbPostingSectionTest();
 		fixture.dir = new File(args[0]);
 		fixture.open(false, true);
-		System.out.println("RESTORED_POSTINGS_OK");
+		System.out.println("RESTORED_POSTINGS_OK runtime=" + Runtime.version() + " locale=" + Locale.getDefault());
 	}
 
 	@Test
@@ -673,7 +740,7 @@ class LmdbPostingSectionTest {
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
 	void independentMaskChangeAndPostingReplacementSurviveTogether() throws Exception {
 		seed();
-		writeImageForStore(dir, true, N + 3, 1, true);
+		writeImageForStore(dir, true, N + 3, 1, true, false);
 		Path primary = dir.toPath().resolve("adjacency.snapshot");
 		Path descriptor = dir.toPath().resolve("adjacency.snapshot.meta");
 		var primaryKey = LmdbSnapshotFileKey.read(primary);
@@ -688,5 +755,72 @@ class LmdbPostingSectionTest {
 		assertEquals(primaryKey, LmdbSnapshotFileKey.read(primary));
 		assertEquals(metadataKey, LmdbSnapshotFileKey.read(descriptor));
 		assertEquals(postingKey, LmdbSnapshotFileKey.read(side));
+	}
+
+	@Test
+	void patchRuntimeReadsSamePairWithoutScanning(@TempDir Path scratch) throws Exception {
+		seed();
+		open(true, true);
+		var payload = dir.toPath().resolve("adjacency.snapshot");
+		var descriptor = dir.toPath().resolve("adjacency.snapshot.meta");
+		var original = LmdbSnapshotFileKey.read(payload);
+		var metadata = LmdbSnapshotFileKey.read(descriptor);
+		System.out.println("WRITER runtime=" + Runtime.version() + " locale=" + Locale.getDefault());
+		reopenInChild(scratch, System.getProperty("rdf4j.test.snapshotReaderHome", System.getProperty("java.home")));
+		open(false, true);
+		assertEquals(original, LmdbSnapshotFileKey.read(payload));
+		assertEquals(metadata, LmdbSnapshotFileKey.read(descriptor));
+	}
+
+	@Test
+	void localeChangeUsesCurrentFoldSupport() throws Exception {
+		Locale previous = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.US);
+			seed();
+			var repo = new SailRepository(new LmdbStore(dir, config(false)));
+			try (var c = repo.getConnection()) {
+				var vf = c.getValueFactory();
+				var label = vf.createIRI("urn:label");
+				c.begin();
+				c.remove(vf.createIRI("urn:other"), label, vf.createLiteral(letters(0), "en"));
+				c.add(vf.createIRI("urn:case"), label, vf.createLiteral("ISLAND-İZ-K-ΟΣ", "en"));
+				c.commit();
+			} finally {
+				repo.shutDown();
+			}
+			open(true, true, true);
+			var payload = dir.toPath().resolve("adjacency.snapshot");
+			var original = LmdbSnapshotFileKey.read(payload);
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			open(false, true, true);
+			Locale.setDefault(Locale.US);
+			open(false, true, true);
+			assertEquals(original, LmdbSnapshotFileKey.read(payload));
+		} finally {
+			Locale.setDefault(previous);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.futureLexicalTable", value = "1")
+	void unknownLexicalSettingStillInvalidatesCore() throws Exception {
+		seed();
+		open(true, true);
+		System.setProperty("rdf4j.lmdb.adjacency.futureLexicalTable", "2");
+		open(true, true);
+	}
+
+	@Test
+	void mismatchedPrimaryAndCompanionSemanticsRepairOnlyPostings() throws Exception {
+		seed();
+		writeImageForStore(dir, false, N + 3, 1, true, true);
+		var root = dir.toPath();
+		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
+		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
+		repairDeclinedPostings();
+		open(false, true);
+		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
+		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
 	}
 }

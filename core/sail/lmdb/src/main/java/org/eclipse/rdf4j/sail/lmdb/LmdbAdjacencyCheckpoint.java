@@ -171,7 +171,7 @@ final class LmdbAdjacencyCheckpoint {
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
 			if (work.stalePostings && reference != null && index.summaries() != null) {
 				try {
-					files.loadRecovered(digest, reference, index.summaries(), work.lexical);
+					files.loadRecovered(digest, reference, index.summaries(), work);
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
@@ -508,7 +508,7 @@ final class LmdbAdjacencyCheckpoint {
 				written = files.saveRecovered(base, parent);
 				return;
 			}
-			written = files.save(base, configuration.core(), work);
+			written = files.saveCurrent(base, configuration, work);
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, statements={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,

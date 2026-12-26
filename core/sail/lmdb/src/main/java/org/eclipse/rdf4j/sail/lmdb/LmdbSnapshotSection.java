@@ -175,14 +175,27 @@ final class LmdbSnapshotSection {
 			return supported;
 		}
 
+		@FunctionalInterface
+		interface Compatibility {
+			boolean accepts(int stored) throws IOException;
+		}
+
 		Reader(LmdbSnapshotInput outer, LmdbAdjacencyMemoryAccount account, int version) throws IOException {
+			this(outer, account, stored -> {
+				check(version > 0);
+				return version == stored;
+			});
+		}
+
+		Reader(LmdbSnapshotInput outer, LmdbAdjacencyMemoryAccount account, Compatibility compatibility)
+				throws IOException {
 			super(account, CHUNK);
 			try {
 				this.outer = outer;
 				chunks = new Chunks();
 				int stored = outer.readInt();
-				check(stored > 0 && version > 0);
-				supported = version == stored;
+				check(stored > 0);
+				supported = compatibility.accepts(stored);
 				nested = new LmdbSnapshotInput(chunks, outer.payload(), outer.lexical);
 				nested.sectionDigest = LmdbSnapshotCodec.sha256();
 			} catch (IOException | RuntimeException | Error failure) {
