@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -170,8 +171,168 @@ class LmdbPostingRepairRaceTest {
 				.filter(line -> line.startsWith("Declining optional recovered postings for ")
 						&& line.contains(dir.getAbsolutePath()))
 				.count());
+		mergeAndReintroduce();
 		for (int i = 0; i < files.size(); i++) {
 			assertEquals(keys.get(i), LmdbSnapshotFileKey.read(root.resolve(files.get(i))));
+		}
+	}
+
+	private void mergeAndReintroduce() throws Exception {
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var previous = repo.getConnection(); var writer = repo.getConnection()) {
+			direct = restored(store);
+			direct.eagerFoldingForTest(false);
+			var values = store.getBackingStore().valueStore();
+			var vf = writer.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var keep = vf.createIRI("urn:keep");
+			var fresh = vf.createIRI("urn:new");
+			var other = vf.createIRI("urn:other");
+			var g3 = vf.createIRI("urn:g3");
+			var g1 = vf.createIRI("urn:g1");
+			var added = vf.createLiteral("新東京!", "ja");
+			long id = values.getId(added);
+			long predicate = values.getId(label);
+			long retained = values.getId(keep);
+			long cut = direct.publishedStateForTest().baseRevision();
+			previous.begin(IsolationLevels.SNAPSHOT);
+			bindings(previous, true);
+			try (var pinned = direct.acquire(cut); var old = direct.adjacency(pinned, predicate, false, true)) {
+				var base = pinned.base();
+				int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				long ordinal = base.bindPredicate(predicate);
+				var domain = base.keyDomain(ordinal, incoming);
+				assertEquals(258, domain.pageCount());
+				assertEquals(N + 3, domain.keyCount());
+				assertTrue(old.find(id) > 0);
+				long page = domain.firstPageEndingAtOrAfter(id);
+				long left = domain.pageUniqueRows(page) == 513 ? page : page - 1;
+				long right = left + 1;
+				assertEquals(513, domain.pageUniqueRows(left));
+				assertEquals(512, domain.pageUniqueRows(right));
+				// Dictionary rank need not follow insertion order. Choose an ID in the opposite half.
+				long otherPage = page == left ? right : left;
+				long firstKey = 0;
+				for (long p = 0; p < otherPage; p++) {
+					firstKey += domain.pageUniqueRows(p);
+				}
+				var sibling = values.getValue(domain.keyAt(firstKey + 10));
+				assertTrue(writer.hasStatement(other, label, sibling, false));
+				// Remove a root in each half of the split. All dictionary identities remain referenced.
+				writer.begin();
+				writer.remove(fresh, label, added, g3);
+				writer.remove(other, label, sibling);
+				writer.add(fresh, keep, sibling, g3);
+				writer.commit();
+				fold(direct, cut + 1);
+				try (var missing = direct.acquire(cut + 1);
+						var without = direct.adjacency(missing, predicate, false, true)) {
+					var merged = missing.base().keyDomain(ordinal, incoming);
+					assertEquals(257, merged.pageCount());
+					assertEquals(N + 1, merged.keyCount());
+					var ranges = new ArrayList<List<Integer>>();
+					merged.forEachSharedPageRange(domain, (a, b, n) -> ranges.add(List.of(a, b, n)));
+					int start = Math.toIntExact(left);
+					assertEquals(List.of(List.of(0, 0, start), List.of(start + 2, start + 1, 256 - start)), ranges);
+					assertEquals(NativeAdjacency.NOT_FOUND, without.find(id));
+					checkProjectedLabel(missing.base().nodePredicateIndex(), incoming, id, retained);
+					assertHits(writer, List.of("urn:hit|urn:g2"));
+					// The former hit returns on a different subject and graph. The other term regains weight.
+					writer.begin();
+					writer.add(other, label, added, g1);
+					writer.add(vf.createIRI("urn:hit"), label, vf.createLiteral("東京!", "ja"), g1);
+					writer.commit();
+					fold(direct, cut + 2);
+					assertEquals(id, values.getId(added));
+					checkMerged(store, writer, direct);
+					assertEquals(NativeAdjacency.NOT_FOUND, without.find(id));
+					assertEquals(1, old.size(old.find(id)));
+					bindings(previous, true);
+				}
+			}
+			previous.rollback();
+			direct.awaitCommitCleanupForTest();
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.memoryAccount().totalChargedBytes());
+		var journal = dir.toPath().resolve("adjacency.snapshot.redo");
+		byte[] suffix = Files.readAllBytes(journal);
+		assertEquals(Long.BYTES + 7 * LmdbSnapshotJournal.EVENT, suffix.length);
+		for (int i = 0; i < 2; i++) {
+			var reopened = new LmdbStore(dir, LmdbPostingSectionTest.config(true));
+			var reader = new SailRepository(reopened);
+			try (var connection = reader.getConnection()) {
+				direct = restored(reopened);
+				checkMerged(reopened, connection, direct);
+			} finally {
+				reader.shutDown();
+			}
+			assertArrayEquals(suffix, Files.readAllBytes(journal));
+			assertEquals(0, direct.memoryAccount().totalChargedBytes());
+		}
+	}
+
+	private static LmdbDirectAdjacencyStore restored(LmdbStore store) throws Exception {
+		assertTrue(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+		var direct = store.getBackingStore().directAdjacencyStore();
+		assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+		direct.publishedStateForTest().base().awaitLexicalForTest();
+		assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+		return direct;
+	}
+
+	private static void fold(LmdbDirectAdjacencyStore direct, long revision) throws Exception {
+		assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
+		direct.consolidateNowForTest();
+		assertEquals(revision, direct.publishedStateForTest().baseRevision());
+		direct.publishedStateForTest().base().awaitLexicalForTest();
+		assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+	}
+
+	private static void checkMerged(LmdbStore store, RepositoryConnection connection, LmdbDirectAdjacencyStore direct)
+			throws Exception {
+		var vf = connection.getValueFactory();
+		var values = store.getBackingStore().valueStore();
+		long label = values.getId(vf.createIRI("urn:label"));
+		long current = values.getId(vf.createLiteral("新東京!", "ja"));
+		long prior = values.getId(vf.createLiteral("東京!", "ja"));
+		try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision());
+				var rows = direct.adjacency(pin, label, false, true)) {
+			var domain = pin.base().keyDomain(pin.base().bindPredicate(label), 1);
+			assertEquals(257, domain.pageCount());
+			assertEquals(N + 2, domain.keyCount());
+			assertEquals(1, rows.size(rows.find(current)));
+			assertEquals(2, rows.size(rows.find(prior)));
+			long keep = values.getId(vf.createIRI("urn:keep"));
+			checkProjectedLabel(pin.base().nodePredicateIndex(), 1, current, label, keep);
+		}
+		assertHits(connection, List.of("urn:hit|urn:g1", "urn:hit|urn:g2", "urn:other|urn:g1"));
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'東京')) }");
+		query.setLmdbResultCacheRequested(false);
+		query.setIncludeInferred(false);
+		try (var result = query.evaluate()) {
+			assertEquals(List.of("urn:hit", "urn:hit", "urn:other"),
+					result.stream().map(r -> r.getValue("s").stringValue()).sorted().toList());
+		}
+		String work = query.explain(Explanation.Level.Telemetry).toString();
+		assertTrue(work.contains("LEXICAL_CANDIDATES"), work);
+		assertTrue(work.contains("lexicalCandidateIdsActual="), work);
+	}
+
+	private static void assertHits(RepositoryConnection connection, List<String> expected) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?g WHERE { GRAPH ?g { ?s <urn:label> ?o } "
+				+ "FILTER(CONTAINS(STR(?o),'東京')) }");
+		query.setLmdbResultCacheRequested(false);
+		query.setIncludeInferred(false);
+		try (var result = query.evaluate()) {
+			assertEquals(expected, result.stream()
+					.map(r -> r.getValue("s").stringValue() + "|" + r.getValue("g").stringValue())
+					.sorted()
+					.toList());
 		}
 	}
 
