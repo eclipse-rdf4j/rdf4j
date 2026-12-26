@@ -214,8 +214,10 @@ public class IDFile implements Closeable {
 			cacheLine = convertBytesToLongs(bytes);
 
 			synchronized (this) {
-				// we try not to overwrite an existing cache line
-				if (cache.getIfPresent(cacheLineLookupIndex) == null) {
+				// we try not to overwrite an existing cache line. The key is the line number, not the slot
+				// number within the line: probing with the slot number reports a hit as soon as some earlier
+				// line happened to carry that number, which would discard this line and every later one.
+				if (cache.getIfPresent(cacheLookupIndex) == null) {
 					cache.put(cacheLookupIndex, cacheLine);
 				}
 				gcReducingCache = cacheLine;
