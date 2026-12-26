@@ -96,6 +96,8 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryHints;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryHints.JoinOrder;
 import org.eclipse.rdf4j.query.algebra.helpers.StatementPatternVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
@@ -501,9 +503,11 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				return;
 			}
 			initializeFilterDiscounts(node);
-			if (containsLateral(node) || !isRepeatable(node) && !canReorderNonRepeatableJoin(node)) {
+			if (QueryHints.getJoinOrder(node) == JoinOrder.FIXED || containsLateral(node)
+					|| !isRepeatable(node) && !canReorderNonRepeatableJoin(node)) {
 				// This join keeps its order, but its operands are still optimized; the right operand is evaluated
-				// with the left operand's bindings, so they count as bound while it is ordered.
+				// with the left operand's bindings, so they count as bound while it is ordered. A fixed join order
+				// query hint asks for exactly this: the operands are joined in the order they were written.
 				visitAt(node.getLeftArg());
 				PhysicalCostPrefix origBoundVars = boundVars;
 				try {
@@ -1659,7 +1663,9 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		private <L extends List<TupleExpr>> L getJoinArgs(TupleExpr tupleExpr, L joinArgs, boolean rootJoin) {
 			if (tupleExpr instanceof Join join && !pathJoins.contains(join)
-					&& (rootJoin || !join.isVariableScopeChange())) {
+					&& (rootJoin
+							|| !join.isVariableScopeChange() && QueryHints.getJoinOrder(join) != JoinOrder.FIXED)) {
+				// A nested join with a fixed join order query hint stays one operand, so its written order survives.
 				// Optimize this join's children together, while retaining a nested operand's independent input frame.
 				getJoinArgs(join.getLeftArg(), joinArgs, false);
 				getJoinArgs(join.getRightArg(), joinArgs, false);
