@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -551,23 +552,24 @@ class LmdbAdjacencySnapshotTest {
 	private static long reclaimFirstLabel(LmdbStore store, RepositoryConnection c) throws Exception {
 		var direct = ready(store);
 		assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		// Warm-up opens several short-lived datasets. A gap between them is not completion.
+		assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 		var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 		var vf = c.getValueFactory();
 		var original = vf.createLiteral("Helmet 0", "en");
 		long id = values.getId(original);
 		assertThat(id).isPositive();
 		var subject = vf.createIRI("urn:s:0");
-		c.remove(subject, RDF.FIRST, original, RDF.BAG);
+		// Removal enumerates lazy statement fields internally. No value escapes the auto-commit,
+		// so release its dictionary reservation explicitly before trying to reuse the ID.
+		try (var scope = values.openValueResolutionScope(); var activation = scope.activate()) {
+			c.remove(subject, RDF.FIRST, original, RDF.BAG);
+		}
 		direct.awaitCommitCleanupForTest();
 		LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
 		LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
-		// See LmdbLexicalReadinessTest. The Cleaner releases the cohort once the last value has gone away.
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-		while (values.hasCleanupValueProtection() && System.nanoTime() < deadline) {
-			System.gc();
-			Thread.yield();
-		}
-		assertThat(values.hasCleanupValueProtection()).isFalse();
+		assertThat(values.hasCleanupValueProtection()).as("remaining dictionary pins %s",
+				values.protectionSnapshotForTest()).isFalse();
 		assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
 		assertThat(values.getData(id)).as("deleted label physically reclaimed").isNull();
 		return id;
@@ -610,25 +612,56 @@ class LmdbAdjacencySnapshotTest {
 	void reusedIdWithAnIdenticalQuadCannotRestoreTheOldLiteral(@TempDir File directory) throws Exception {
 		var config = createReclaimableSnapshot(directory);
 		var store = new LmdbStore(directory, config);
+		var originalImage = fileIdentity(image(directory));
+		long labelId;
+		long first;
+		// The seed has 4,097 labels. The old and replacement values differ by five code points.
+		long originalLength = 0;
+		for (int i = 0; i < 4097; i++) {
+			originalLength += ((i % 2 == 0 ? "Helmet " : "東京 ") + i).length();
+		}
+		long updatedLength = originalLength + "Another label".length() - "Helmet 0".length();
 		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
 		try (var c = repo.getConnection()) {
-			long id = reclaimFirstLabel(store, c);
-			var direct = store.getBackingStore().directAdjacencyStore();
-			var values = store.getBackingStore().valueStore();
-			var vf = c.getValueFactory();
-			var subject = vf.createIRI("urn:s:0");
-			var replacement = vf.createLiteral("Another label", "en");
-			c.add(subject, RDF.FIRST, replacement, RDF.BAG);
-			direct.awaitCommitCleanupForTest();
-			assertThat(values.getId(replacement)).isEqualTo(id);
-			assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
+			direct = ready(store);
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			first = values.getId(RDF.FIRST);
+			// Pin the immutable physical index only. A live native reader would prevent ID reclamation.
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				assertThat(pin.servesSnapshot()).isTrue();
+				labelId = reclaimFirstLabel(store, c);
+				var vf = c.getValueFactory();
+				var subject = vf.createIRI("urn:s:0");
+				var replacement = vf.createLiteral("Another label", "en");
+				c.add(subject, RDF.FIRST, replacement, RDF.BAG);
+				direct.awaitCommitCleanupForTest();
+				assertThat(values.getId(replacement)).isEqualTo(labelId);
+				assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
+				direct.consolidateNowForTest();
+				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				assertLabelLength(pin.base(), first, labelId, originalLength);
+				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision())) {
+					assertThat(fresh.servesSnapshot()).isTrue();
+					fresh.base().awaitLexicalForTest();
+					assertLabelLength(fresh.base(), first, labelId, updatedLength);
+				}
+				assertLabelLength(pin.base(), first, labelId, originalLength);
+			}
 		} finally {
 			repo.shutDown();
 		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		assertThat(fileIdentity(image(directory))).isEqualTo(originalImage);
 		store = new LmdbStore(directory, config);
 		repo = new SailRepository(store);
 		try (var c = repo.getConnection()) {
 			assertThat(ready(store).snapshotMetrics().pass3SourceVisits).isPositive();
+			assertLabelLength(store.getBackingStore().directAdjacencyStore().applierStateForTest().base(),
+					first, labelId, updatedLength);
+			assertThat(ApplierStepping.awaitCondition(() -> !originalImage.equals(fileIdentity(image(directory))),
+					10, TimeUnit.SECONDS)).as("fresh image after ID recycling").isTrue();
 			try (var results = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g {?s <" + RDF.FIRST
 					+ "> ?o} FILTER(CONTAINS(STR(?o), 'Helmet')) }").evaluate()) {
 				assertThat(results.next().getValue("n").stringValue()).isEqualTo("2048");
@@ -636,6 +669,25 @@ class LmdbAdjacencySnapshotTest {
 		} finally {
 			repo.shutDown();
 		}
+		store = new LmdbStore(directory, config);
+		repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertLabelLength(direct.applierStateForTest().base(), first, labelId, updatedLength);
+			assertThat(c.size()).isEqualTo(12291);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	private static void assertLabelLength(LmdbInMemoryAdjacencyIndex base, long first, long labelId, long expected) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long ordinal = base.bindPredicate(first);
+		assertThat(base.csfBase().findLocalReference(ordinal, plane, labelId)).isNotZero();
+		long pages = base.keyDomain(ordinal, plane).pageCount();
+		assertThat(base.lexicalLengthSum(ordinal, plane, pages, -1)).isEqualTo(expected);
 	}
 
 	@Test
