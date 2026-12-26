@@ -2148,8 +2148,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 									}
 								}
 								if (compatible) {
-									for (int col : lexical.problemCols)
-										v[col] = saved[col];
+									for (int col : lexical.problemCols) {
+										if (saved[col] != -1L) {
+											v[col] = saved[col];
+										}
+									}
 									return true;
 								}
 							}
@@ -5645,7 +5648,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				}
 				rightBindings[i] = actual;
 			}
-			restoreLexicalFrame(lexical.problemCols, saved);
+			for (int i = 0; i < saved.length; i++) {
+				if (saved[i] != -1L) {
+					v[lexical.problemCols[i]] = saved[i];
+				}
+			}
 			try {
 				return next.run();
 			} finally {

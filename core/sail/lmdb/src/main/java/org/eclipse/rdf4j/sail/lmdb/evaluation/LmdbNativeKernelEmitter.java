@@ -7257,8 +7257,13 @@ final class LmdbNativeKernelEmitter {
 				String prefix = "lfj" + frameId;
 				StringBuilder compatible = new StringBuilder();
 				StringBuilder clear = new StringBuilder(), restore = new StringBuilder();
+				StringBuilder merge = new StringBuilder(), unmerge = new StringBuilder();
 				for (int i = 0; i < lexical.problemCols.length; i++) {
 					int col = lexical.problemCols[i];
+					String saved = prefix + "s" + i, right = prefix + "r" + i;
+					merge.append("long " + right + " = v" + col + ";\n%I%    ")
+							.append("if (" + saved + " != -1L) { v" + col + " = " + saved + "; }\n%I%    ");
+					unmerge.append("\n%I%    v" + col + " = " + right + ";");
 					if (i != 0) {
 						compatible.append(" && ");
 					}
@@ -7284,8 +7289,9 @@ final class LmdbNativeKernelEmitter {
 							.append(i)
 							.append(";\n%I%");
 				}
-				String rightTerminal = prefix + "Exists = true;\n%I%if (" + compatible + ") {\n%I%"
-						+ restore + nextTemplate + "\n%I%}";
+				// The continuation may write a column the caller left unbound: give the right arm its value back.
+				String rightTerminal = prefix + "Exists = true;\n%I%if (" + compatible + ") {\n%I%    "
+						+ merge + nextTemplate + unmerge + "\n%I%}";
 				String rightFirst = emitPipeline(lexical.right, rightTerminal, false, !tailmost);
 				StringBuilder leftTerminal = new StringBuilder("if (").append(b)
 						.append(" < 0) { ")
@@ -10553,13 +10559,17 @@ final class LmdbNativeKernelEmitter {
 							.append(i)
 							.append(" = v")
 							.append(lexical.problemCols[i])
-							.append(";\n%I%    v")
+							.append(";\n%I%    if (")
+							.append(prefix)
+							.append('s')
+							.append(i)
+							.append(" != -1L) { v")
 							.append(lexical.problemCols[i])
 							.append(" = ")
 							.append(prefix)
 							.append('s')
 							.append(i)
-							.append(";\n");
+							.append("; }\n");
 				}
 				rightTerminal.append("%I%    try {\n%I%        ").append(nextTemplate).append("\n%I%    } finally {\n");
 				for (int i = 0; i < lexical.problemCols.length; i++) {

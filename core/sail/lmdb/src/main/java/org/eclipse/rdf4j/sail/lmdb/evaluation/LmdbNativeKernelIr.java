@@ -2946,7 +2946,8 @@ final class LmdbNativeKernelIr {
 	 * pipeline, and runs the right pipeline once per left row. A right row marks the arm as existing before mapping
 	 * compatibility is checked: incompatible right rows therefore suppress the fallback exactly like RDF4J's
 	 * {@code BadlyDesignedLeftJoinIterator}. Compatible rows and genuine empty-right fallbacks restore the saved caller
-	 * values before continuing.
+	 * values before continuing. A caller value that is unbound is compatible with every value, so a compatible row then
+	 * keeps the value of the right arm.
 	 */
 	static final class LexicalFrameLeftJoin extends Node {
 		final List<Node> left;

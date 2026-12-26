@@ -644,6 +644,7 @@ final class LmdbNativeKernelLowering {
 		// which degrade through the ordinary three tiers (plan 22, M3).
 		List<SlotPlan> optionalArms = new ArrayList<>(0);
 		List<MaskedFilter> outerFilters = new ArrayList<>(0);
+		long optionalSlots = 0L;
 		SlotPlan core = arg;
 		while (SlotPlan.encounterOrderReplaySafe(arg)) {
 			if (core instanceof LeftJoinPlan) {
@@ -668,9 +669,14 @@ final class LmdbNativeKernelLowering {
 					break;
 				}
 				optionalArms.add(0, leftJoin.right);
+				optionalSlots |= leftJoin.right.producedMask();
 				core = leftJoin.left;
 			} else if (core instanceof FilterPlan) {
 				FilterPlan filterPlan = (FilterPlan) core;
+				if (seesBindingsOfLaterOptionals(filterPlan, optionalSlots, row)) {
+					// Builder.lowerJoinOperand keeps the filter where it is, before the arms.
+					break;
+				}
 				outerFilters.add(new MaskedFilter(filterPlan.filter, filterPlan.filterMask));
 				core = filterPlan.arg;
 			} else {
@@ -679,6 +685,19 @@ final class LmdbNativeKernelLowering {
 		}
 		return lowerRowCore(arg, core, optionalArms, outerFilters, row, declineTarget, preferScans, scanPredicates,
 				scanVariablePredicates, suppressHash, schedule, accesses);
+	}
+
+	/**
+	 * The peeled filters run after every peeled OPTIONAL. That changes the answer of a filter below one of them if the
+	 * filter can read a variable that is not certain to be bound yet and that the OPTIONAL can bind.
+	 */
+	private static boolean seesBindingsOfLaterOptionals(FilterPlan filter, long optionalSlots, RowState row) {
+		if (optionalSlots == 0L) {
+			return false;
+		}
+		long reads = filter.groupedReadMask();
+		long certain = SlotPlan.assuredMask(filter.arg) | row.boundMask();
+		return reads < 0L || (reads & optionalSlots & ~certain) != 0L;
 	}
 
 	/**
@@ -1733,7 +1752,8 @@ final class LmdbNativeKernelLowering {
 	 * {@code optionalColMask} across the alias so that {@code operandMaybeNull} keeps seeing it.
 	 *
 	 * Filters keep this rung's three-tier treatment (id, hook, then residual re-applied by the row cursor) rather than
-	 * the aggregate rung's strict one, so a filter still never causes a decline here.
+	 * the aggregate rung's strict one, so a filter still never causes a decline here. The exception is a filter that
+	 * {@link #lowerRows} left below an OPTIONAL: it is lowered in place, and strictly.
 	 */
 	private static Lowered lowerRowCore(SlotPlan original, SlotPlan core, List<SlotPlan> optionalArms,
 			List<MaskedFilter> outerFilters, RowState row, TupleExpr declineTarget, boolean preferScans,
@@ -2169,6 +2189,7 @@ final class LmdbNativeKernelLowering {
 				}
 			}
 			int[] columnsBefore = slotColumn.clone();
+			int[] depthsBefore = slotColumnDepth.clone();
 			long assuredBefore = assuredMask;
 			// Give the arm a lexical depth even when its first operation is only a guard over an outer column. This
 			// makes that guard harvestable instead of letting it escape beside the outer producer.
@@ -2201,6 +2222,10 @@ final class LmdbNativeKernelLowering {
 					slotColumnDepth[slot] = homeDepth;
 				}
 			}
+			if (!publishSlotsWrittenAgain(columnsBefore, depthsBefore, assuredBefore, homeDepth)) {
+				reason = reasonPrefix + "optional-arm-rebinds-nullable";
+				return false;
+			}
 			assuredMask = assuredBefore;
 			BitSet inheritedColumns = new BitSet();
 			for (int column : columnsBefore) {
@@ -2229,13 +2254,15 @@ final class LmdbNativeKernelLowering {
 		 * operator boundary is represented by a mutable kernel column, hidden while both arms lower, and pinned so the
 		 * right arm writes its candidate value back to that same column. The IR container saves and clears the columns
 		 * before the left arm, records right-side existence before compatibility, and restores the saved values on both
-		 * compatible matches and the genuine-empty fallback.
+		 * compatible matches and the genuine-empty fallback. A match can bind a problem binding that was unbound here,
+		 * so such a binding has its final value only after the container.
 		 */
 		private boolean lowerLexicalFrameLeftJoin(LeftJoinPlan leftJoin, List<MaskedFilter> enclosingFilters,
 				RowState row) {
 			int[] candidateSlots = leftJoin.lexicalProblemSlots;
 			int[] activeSlots = new int[candidateSlots.length];
 			int[] problemCols = new int[candidateSlots.length];
+			long maybeUnbound = 0L;
 			int active = 0;
 			for (int slot : candidateSlots) {
 				Operand saved = slotOperand(slot);
@@ -2250,6 +2277,9 @@ final class LmdbNativeKernelLowering {
 					// clear and restore just like a value produced by an enclosing pipeline.
 					column = newColumn(slot);
 					entryDepthFilters.add(new LmdbNativeKernelIr.BindAlias(saved, column));
+				}
+				if ((assuredMask >>> slot & 1L) == 0L && saved.kind == Operand.COL || operandMaybeNull(saved)) {
+					maybeUnbound |= 1L << slot;
 				}
 				activeSlots[active] = slot;
 				problemCols[active] = column;
@@ -2338,7 +2368,7 @@ final class LmdbNativeKernelLowering {
 				for (int i = 0; i < active; i++) {
 					int slot = activeSlots[i];
 					slotColumn[slot] = problemCols[i];
-					slotColumnDepth[slot] = depthsBefore[slot];
+					slotColumnDepth[slot] = (maybeUnbound >>> slot & 1L) == 0L ? depthsBefore[slot] : homeDepth;
 				}
 				assuredMask = assuredAfterLeft | (assuredBefore & mask(activeSlots));
 				nodesPerDepth.get(homeDepth)
@@ -3210,6 +3240,30 @@ final class LmdbNativeKernelLowering {
 			for (int d = 0; d < depthMark; d++) {
 				if (filtersPerDepth.get(d).size() != belowBefore[d]) {
 					reason = reasonPrefix + "union-branch-filter-escaped";
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/**
+		 * The arm wrote columns that were there before it, at depths that are gone now. A value that was certain before
+		 * the arm is unchanged, so its reader may still run where it was bound. A column that could be empty has its
+		 * final value only after the whole arm, at {@code homeDepth}. Returns false if the arm moved such a column.
+		 */
+		private boolean publishSlotsWrittenAgain(int[] columnsBefore, int[] depthsBefore, long assuredBefore,
+				int homeDepth) {
+			for (int slot = 0; slot < slotColumn.length; slot++) {
+				int before = columnsBefore[slot];
+				if (before < 0 || slotColumn[slot] == before && slotColumnDepth[slot] == depthsBefore[slot]) {
+					continue;
+				}
+				if ((assuredBefore >>> slot & 1L) == 1L && !operandMaybeNull(Operand.col(before))) {
+					slotColumn[slot] = before;
+					slotColumnDepth[slot] = depthsBefore[slot];
+				} else if (slotColumn[slot] == before) {
+					slotColumnDepth[slot] = homeDepth;
+				} else {
 					return false;
 				}
 			}

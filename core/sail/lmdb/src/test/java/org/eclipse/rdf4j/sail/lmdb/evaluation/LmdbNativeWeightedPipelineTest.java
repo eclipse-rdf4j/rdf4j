@@ -209,6 +209,47 @@ class LmdbNativeWeightedPipelineTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void lexicalRightBindsWhatTheCallerLeftUnbound(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10, 20, 99 }, new long[0], null);
+		// Like an earlier OPTIONAL without a match.
+		var unbound = new LeftProbe(0, Operand.constant(2), 3);
+		var matches = frameOverColumn3(new Probe(0, Operand.constant(0), 3));
+		var noMatch = frameOverColumn3(new Probe(0, Operand.constant(2), 3));
+		// The right arm binds column 3 once for both neighbors, and the caller overwrites it after each of them.
+		var bindsBeforeProbe = frameOverColumn3(new BindAlias(Operand.constant(1), 3),
+				new Probe(0, Operand.constant(0), 4));
+		for (int batch : new int[] { 1, 8 }) {
+			assertAll(
+					() -> assertThat(column3(compiled, batch, context, unbound, matches))
+							.containsExactly("[20]", "[21]"),
+					() -> assertThat(column3(compiled, batch, context, new BindAlias(Operand.constant(1), 3), matches))
+							.containsExactly("[20]"),
+					() -> assertThat(column3(compiled, batch, context, new BindAlias(Operand.constant(2), 3), matches))
+							.isEmpty(),
+					() -> assertThat(column3(compiled, batch, context, unbound, noMatch)).containsExactly("[-1]"),
+					() -> assertThat(KernelExpansionContractTest.execute(
+							new Kernel(5, List.of(unbound, bindsBeforeProbe, new BindAlias(Operand.col(3), 2),
+									new BindAlias(Operand.col(4), 3)),
+									new Emit(new int[] { 2, 4 }, false, OutputMods.none())),
+							context, compiled, batch)).containsExactly("[20, 20]", "[20, 21]"));
+		}
+	}
+
+	private static LexicalFrameLeftJoin frameOverColumn3(Node... right) {
+		return new LexicalFrameLeftJoin(List.of(new BindAlias(Operand.constant(0), 0)), List.of(right),
+				new int[] { 3 });
+	}
+
+	private static List<String> column3(boolean compiled, int batch, KernelContext context, Node... pipeline)
+			throws Exception {
+		return KernelExpansionContractTest.execute(
+				new Kernel(5, List.of(pipeline), new Emit(new int[] { 3 }, false, OutputMods.none())), context,
+				compiled, batch);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void witnessAndLexicalFrameLocalsDoNotEscape(boolean compiled) throws Exception {
 		var outer = new CountingAdjacency(10, new long[][] { { 20, 21 } });
 		var inner = new CountingAdjacency(10, new long[][] { { 100 } });
