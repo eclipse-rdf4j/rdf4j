@@ -426,6 +426,9 @@ class LmdbNativeValueOverlayTest {
 			var halfSurrogate = probe.compile(predicate(FN.CONTAINS, Var.of("v"), "\uDE00"));
 			var decodedReplacement = probe.compile(predicate(FN.CONTAINS, Var.of("v"), "\uFFFD"));
 			var hitBeforeMalformed = probe.compile(predicate(FN.CONTAINS, Var.of("v"), "a"));
+			// A cold namespace requires a separate lookup before the matcher can stream the local name.
+			assertTrue(probe.accept(iriSpanningNamespace, ids[6]));
+			probe.assertNoDecodedStrings();
 			probe.expectTemporaryMatch(crossingFilter, VF.createLiteral("temporary ab😀/e\u0301"));
 			try (var cached = new LmdbNativeStringMatcherTest.Probe(dictionary, 128)) {
 				var cachedFilter = cached.compile(predicate(FN.CONTAINS, Var.of("v"), "ab😀/e\u0301"));
@@ -449,7 +452,7 @@ class LmdbNativeValueOverlayTest {
 				assertFalse(probe.accept(numericNotString, ids[5]));
 				assertFalse(probe.accept(missingIsError, missing));
 				assertFalse(probe.accept(missingIsError, NativeLmdbQuerySource.UNKNOWN_ID));
-				probe.expectFallback(iriSpanningNamespace, ids[6], true);
+				probe.expectByteMatch(iriSpanningNamespace, ids[6], true, overlay);
 				probe.expectFallback(halfSurrogate, ids[0], true);
 				probe.expectFallback(customLexical, ids[8], true);
 				for (byte[] record : List.of(new byte[] { 1, 0, 0, 'a', (byte) 0xff, 'b' },

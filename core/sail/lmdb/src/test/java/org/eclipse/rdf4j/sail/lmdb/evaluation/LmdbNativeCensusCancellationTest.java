@@ -70,7 +70,6 @@ class LmdbNativeCensusCancellationTest {
 		var quoteView = mock(NativeAdjacency.class);
 		var view = mock(NativeAdjacency.class);
 		var quotePages = mock(AdjacencyPageCursor.class);
-		var coverage = mock(AdjacencyPageCursor.class);
 		var pages = mock(AdjacencyPageCursor.class);
 		long predicate = ValueIds.createId(ValueIds.T_URI, 1);
 		long namedContext = ValueIds.createId(ValueIds.T_URI, 2);
@@ -97,12 +96,7 @@ class LmdbNativeCensusCancellationTest {
 		when(wildcard.predicateAt(0)).thenReturn(predicate);
 		when(wildcard.keyCount()).thenReturn(1L);
 		when(probe.adjacency(predicate, true)).thenReturn(view);
-		when(view.openPageCursor()).thenReturn(coverage, pages);
-		when(coverage.advance()).thenReturn(true, false);
-		when(coverage.hasCommonContext()).thenReturn(true);
-		when(coverage.commonContext()).thenReturn(namedContext);
-		when(coverage.rowCount()).thenReturn(1);
-		when(coverage.quadCount()).thenReturn(1L);
+		when(view.openPageCursor()).thenReturn(pages);
 		AtomicInteger advances = new AtomicInteger();
 		when(pages.advance()).thenAnswer(call -> {
 			if (advances.getAndIncrement() != 0) {
@@ -144,7 +138,7 @@ class LmdbNativeCensusCancellationTest {
 			assertThat(quoteProbe).isNotSameAs(probe);
 			assertThat(quoteWildcard).isNotSameAs(wildcard);
 			assertThat(quoteView).isNotSameAs(view);
-			assertThat(quotePages).isNotSameAs(coverage).isNotSameAs(pages);
+			assertThat(quotePages).isNotSameAs(pages);
 			verify(quoteWildcard, atLeastOnce()).predicateCount();
 			verify(quoteWildcard).predicateAt(0);
 			verify(quoteWildcard).bind(0);
@@ -159,11 +153,8 @@ class LmdbNativeCensusCancellationTest {
 			verify(quotePages).hasCommonContext();
 			verify(quotePages).commonContext();
 			verify(quotePages).quadCount();
-			verify(coverage, times(2)).advance();
-			verify(coverage).close();
-			verify(coverage).hasCommonContext();
-			verify(coverage).commonContext();
-			verify(coverage).quadCount();
+			verify(view).openPageCursor();
+			verify(pages).advance();
 			assertThat(owner.requestCancellation()).isTrue();
 			release.countDown();
 			ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
@@ -190,7 +181,6 @@ class LmdbNativeCensusCancellationTest {
 		var probe = mock(NativeProbe.class);
 		var wildcard = mock(WildcardAdjacency.class);
 		var view = mock(NativeAdjacency.class);
-		var coverage = mock(AdjacencyPageCursor.class);
 		var pages = mock(AdjacencyPageCursor.class);
 		long predicate = ValueIds.createId(ValueIds.T_URI, 1);
 		when(source.newProbe()).thenReturn(probe);
@@ -199,7 +189,7 @@ class LmdbNativeCensusCancellationTest {
 		when(wildcard.predicateAt(0)).thenReturn(predicate);
 		when(wildcard.keyCount()).thenReturn(1L);
 		when(probe.adjacency(predicate, true)).thenReturn(view);
-		when(view.openPageCursor()).thenReturn(coverage, pages);
+		when(view.openPageCursor()).thenReturn(pages);
 		var group = new Group(new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
 				Var.of("s"), Var.of("p"), Var.of("o"), Var.of("g")));
 		group.addGroupElement(new GroupElem("graphs", new Count(Var.of("g"), true)));
@@ -217,8 +207,7 @@ class LmdbNativeCensusCancellationTest {
 				assertThat(iteration.next().getValue("graphs").stringValue()).isEqualTo("0");
 				assertThat(iteration.hasNext()).isFalse();
 			}
-			verify(coverage).advance();
-			verify(coverage).close();
+			verify(view).openPageCursor();
 			verify(pages).advance();
 			verify(pages).close();
 			verify(wildcard).close();

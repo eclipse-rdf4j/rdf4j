@@ -50,7 +50,7 @@ test('loads directly from file and every statement selects its real partition', 
     // away from the revision the embedded fixtures are actually encoded in.
     const decodedVersion = await page.evaluate(() =>
         window.Rdf4jAdjacencyTutorialTesting.pages.get('0:0').header.version);
-    expect(decodedVersion).toBe(4);
+    expect(decodedVersion).toBe(8);
     await expect(page.locator('#format-badge')).toHaveText(`v${decodedVersion}`);
 });
 
@@ -78,21 +78,25 @@ test('steps and controls expose logical arrays and physical bytes', async ({ pag
     await expect(page.locator('[data-tutorial-step="8"]')).toBeVisible();
     await expect(page.locator('[data-testid="vector-inspector"]')).toBeVisible();
     await expect(page.locator('[data-testid="selected-packed-lane"]')).toBeVisible();
-    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(432);
-    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(80);
+    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(336);
+    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(176);
     await expect(page.locator('[data-testid="slack-byte"]').first()).toHaveText('--');
 
     // Header fields are read out of the decoded page rather than hard-coded in the renderer.
     await expect(page.locator('[data-header-field="magic"]')).toContainText('0x50435346');
-    await expect(page.locator('[data-header-field="version"]')).toContainText('4');
+    await expect(page.locator('[data-header-field="version"]')).toContainText('8');
+    await expect(page.locator('[data-header-field="formatHash"]')).toContainText('0x81f4c392');
+    await expect(page.locator('[data-header-field="commonContext"]')).toContainText('@16');
+    await expect(page.locator('[data-header-field="minRowDegree"]')).toHaveCount(0);
+    await expect(page.locator('.section-table tbody tr').first()).toContainText('@48');
 
     await page.locator('[data-action="section"][data-section="rowIds"]').first().click();
     await expect(page.locator('[data-testid="vector-inspector"] h3')).toHaveText('rowIds vector');
 
     await page.locator('[data-control="direction"][data-value="incoming"]').click();
     await expect(page.locator('#partition-chip')).toContainText('plane 1');
-    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(424);
-    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(88);
+    await expect(page.locator('[data-testid="used-byte"]')).toHaveCount(328);
+    await expect(page.locator('[data-testid="slack-byte"]')).toHaveCount(184);
 });
 
 test('shared row and neighbour fibre lead to distinct context lanes', async ({ page }) => {
@@ -259,7 +263,7 @@ test('all flags explain both states and the scale diagram traces memory lookup',
     await loadTutorial(page);
 
     // Every bit in CompactCsfPageFormat gets a button that explains both of its states.
-    const PAGE_FLAG_COUNT = 10;
+    const PAGE_FLAG_COUNT = 15;
     await page.locator('[data-step="5"]').click();
     const pageFlags = page.locator('[data-page-flag]');
     await expect(pageFlags).toHaveCount(PAGE_FLAG_COUNT);
@@ -350,11 +354,11 @@ test('packed vector and delta deep dives expose exact structure and lifecycle', 
     await expect(page.getByTestId('vector-deep-dive')).toContainText('rowIds');
     await expect(page.getByTestId('vector-inspector').locator('h3')).toHaveText('rowIds vector');
 
-    // The statement pages are single-block; switching to the 600-row page must show a real multi-block vector.
+    // The statement pages are single-block; switching to the 577-row page must show a real multi-block vector.
     await expect(page.getByTestId('vector-span-note')).toContainText('1 block');
     await page.locator('[data-action="vector-source"][data-vector-source="scale"]').click();
-    await expect(page.getByTestId('vector-span-note')).toContainText('600 values in 3 blocks');
-    await expect(page.getByTestId('vector-span-note')).toContainText('88×');
+    await expect(page.getByTestId('vector-span-note')).toContainText('577 values in 3 blocks');
+    await expect(page.getByTestId('vector-span-note')).toContainText('65×');
     await expect(page.locator('.vector-block')).toHaveCount(3);
     // Lane 255 is the last lane of block 0, so the decode route must name block 0 at the boundary.
     await expect(page.getByTestId('vector-deep-dive')).toContainText('255 >>> 8 = block 0');

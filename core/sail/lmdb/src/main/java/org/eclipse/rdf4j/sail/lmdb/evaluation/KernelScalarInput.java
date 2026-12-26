@@ -95,6 +95,10 @@ final class KernelScalarInput implements LmdbNativeSlotReader {
 		return NativeLmdbQuerySource.UNKNOWN_ID;
 	}
 
+	LmdbNativePageProgram pageProgram() {
+		return owner.pageProgram;
+	}
+
 	@Override
 	public boolean hasDecodedValue(int slot, LmdbNativeValueCodec codec) {
 		return owner.hasDecodedValue(slot, id(slot), codec);

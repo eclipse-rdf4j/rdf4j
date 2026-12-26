@@ -55,7 +55,16 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** A non-null coordinator vector certifies the separate partial-reduction phase, including proved zero work. */
 	record Work(NativeAggregateCostQuotes.Input input, LmdbNativeCostVector extra, double retainedRows,
-			OutputProof outputProof, LmdbNativeCostVector coordinator) {
+			OutputProof outputProof, LmdbNativeCostVector coordinator, boolean weightedLengthPages) {
+		Work(NativeAggregateCostQuotes.Input input, LmdbNativeCostVector extra, double retainedRows,
+				OutputProof outputProof, LmdbNativeCostVector coordinator) {
+			this(input, extra, retainedRows, outputProof, coordinator, false);
+		}
+
+		Work withCosts(LmdbNativeCostVector extra, LmdbNativeCostVector coordinator) {
+			return new Work(input, extra, retainedRows, outputProof, coordinator, weightedLengthPages);
+		}
+
 		Work(NativeAggregateCostQuotes.Input input, LmdbNativeCostVector extra) {
 			this(input, extra, Double.NaN, null, null);
 		}

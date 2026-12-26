@@ -268,6 +268,10 @@ final class FragmentTruthFilter implements NativeBooleanFilter {
 		this.readMask = mask;
 	}
 
+	NativeBooleanFilter exactFilter() {
+		return exact;
+	}
+
 	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		return exact.scalarWork();

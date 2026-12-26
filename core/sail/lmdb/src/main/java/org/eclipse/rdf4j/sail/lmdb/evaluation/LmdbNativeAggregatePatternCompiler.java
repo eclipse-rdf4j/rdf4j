@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
@@ -66,8 +67,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	private boolean accessProfileCaptured;
 
 	static boolean exactEmptyPruningEnabled() {
-		String configured = System.getProperty(EXACT_EMPTY_PRUNING_PROPERTY);
-		return configured == null || Boolean.parseBoolean(configured);
+		return LmdbRuntimeProperties.active().adjacencyExactEmptyPruningEnabled();
 	}
 
 	LmdbNativeAggregatePatternCompiler(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
@@ -141,7 +141,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	PatternPlan compileRangeFilterIntoStatementPattern(StatementPattern pattern, ValueExpr condition) {
-		if (!Boolean.parseBoolean(System.getProperty(RANGE_PUSHDOWN_ENABLED, "true"))) {
+		if (!LmdbRuntimeProperties.active().nativeRangePushdown()) {
 			return null;
 		}
 		OrderedRangeFilter filter = extractOrderedRangeFilter(condition);
@@ -279,7 +279,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				|| operator == Compare.CompareOp.GT || operator == Compare.CompareOp.GE;
 	}
 
-	private Compare.CompareOp reverseRangeOperator(Compare.CompareOp operator) {
+	static Compare.CompareOp reverseRangeOperator(Compare.CompareOp operator) {
 		return switch (operator) {
 		case LT -> Compare.CompareOp.GT;
 		case LE -> Compare.CompareOp.GE;
@@ -325,7 +325,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return -1;
 	}
 
-	private LmdbKeyRange orderedIntegerRange(String indexName, PatternPlan pattern, int varyingField,
+	static LmdbKeyRange orderedIntegerRange(String indexName, PatternPlan pattern, int varyingField,
 			Compare.CompareOp operator, long constant) {
 		byte[] prefix = rangePrefix(indexName, pattern, varyingField);
 		if (prefix == null) {
@@ -356,7 +356,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return new LmdbKeyRange(low, high, indexName, varyingField);
 	}
 
-	private byte[] rangePrefix(String indexName, PatternPlan pattern, int varyingField) {
+	private static byte[] rangePrefix(String indexName, PatternPlan pattern, int varyingField) {
 		ByteBuffer buffer = ByteBuffer.allocate(4 * (Long.BYTES + 1));
 		for (int i = 0; i < indexName.length(); i++) {
 			int field = indexField(indexName.charAt(i));
@@ -372,7 +372,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
-	private byte[] orderedIntegerBoundary(byte[] prefix, long value) {
+	private static byte[] orderedIntegerBoundary(byte[] prefix, long value) {
 		long rawValue = (value + ValueIds.ORDERED_BIAS) << 7;
 		ByteBuffer buffer = ByteBuffer.allocate(prefix.length + Long.BYTES + 1);
 		buffer.put(prefix);
@@ -380,7 +380,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return Arrays.copyOf(buffer.array(), buffer.position());
 	}
 
-	private byte[] prefixSuccessor(byte[] prefix) {
+	private static byte[] prefixSuccessor(byte[] prefix) {
 		byte[] successor = Arrays.copyOf(prefix, prefix.length);
 		for (int i = successor.length - 1; i >= 0; i--) {
 			int value = successor[i] & 0xFF;
@@ -408,7 +408,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return Math.max(0D, base * fraction);
 	}
 
-	private int indexField(char field) {
+	private static int indexField(char field) {
 		return switch (field) {
 		case 's' -> TripleIndex.SUBJ_IDX;
 		case 'p' -> TripleIndex.PRED_IDX;
@@ -418,7 +418,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		};
 	}
 
-	private Term term(PatternPlan pattern, int field) {
+	private static Term term(PatternPlan pattern, int field) {
 		return switch (field) {
 		case TripleIndex.SUBJ_IDX -> pattern.s;
 		case TripleIndex.PRED_IDX -> pattern.p;

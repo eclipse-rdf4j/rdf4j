@@ -12,7 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 
 /**
@@ -25,20 +29,26 @@ final class LmdbAdjacencyPlaneStatistics {
 	private static final int PLANE_COUNT = LmdbAdjacencyPlane.PLANE_COUNT;
 	private static final Update[] NO_UPDATES = {};
 	private static final LmdbAdjacencyPlaneStatistics EMPTY = new LmdbAdjacencyPlaneStatistics(new long[0],
-			new long[0], new long[0], NO_UPDATES);
+			new long[0], new long[0], null, NO_UPDATES);
 
 	private final long[] basePredicates;
 	private final long[] baseQuadCounts;
 	private final long[] baseKeyCounts;
+	private final Squares baseSquares;
+	private static final long UNKNOWN = Long.MIN_VALUE;
 	private final Update[] summaryLevels;
 	private volatile PredicateDomain predicateDomain;
 
 	private LmdbAdjacencyPlaneStatistics(long[] basePredicates, long[] baseQuadCounts, long[] baseKeyCounts,
-			Update[] summaryLevels) {
+			Squares baseSquares, Update[] summaryLevels) {
 		this.basePredicates = basePredicates;
 		this.baseQuadCounts = baseQuadCounts;
 		this.baseKeyCounts = baseKeyCounts;
+		this.baseSquares = baseSquares;
 		this.summaryLevels = summaryLevels;
+		if (summaryLevels.length == 0) {
+			predicateDomain = new PredicateDomain(basePredicates, baseQuadCounts, baseKeyCounts);
+		}
 	}
 
 	static LmdbAdjacencyPlaneStatistics empty() {
@@ -51,19 +61,19 @@ final class LmdbAdjacencyPlaneStatistics {
 			throw new IllegalArgumentException("plane-statistics columns have different lengths");
 		}
 		validateStrictUnsigned(sortedRawPredicates);
-		for (int i = 0; i < countLength; i++) {
-			if (quadCounts[i] < 0 || keyCounts[i] < 0) {
-				throw new IllegalArgumentException("negative base plane count at " + i);
-			}
-		}
 		if (sortedRawPredicates.length == 0) {
 			return EMPTY;
 		}
 		return new LmdbAdjacencyPlaneStatistics(sortedRawPredicates.clone(), quadCounts.clone(), keyCounts.clone(),
-				NO_UPDATES);
+				null, NO_UPDATES);
 	}
 
 	static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf) {
+		return fromCsf(sortedRawPredicates, csf, null);
+	}
+
+	static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf,
+			long[] squares) {
 		if (sortedRawPredicates.length != csf.predicateCount()) {
 			throw new IllegalArgumentException("predicate catalog and CSF partition counts differ");
 		}
@@ -76,14 +86,17 @@ final class LmdbAdjacencyPlaneStatistics {
 				keyCounts[index] = csf.rowCount(predicate, plane);
 			}
 		}
-		return base(sortedRawPredicates, quadCounts, keyCounts);
+		validateStrictUnsigned(sortedRawPredicates);
+		return new LmdbAdjacencyPlaneStatistics(sortedRawPredicates.clone(), quadCounts, keyCounts, Squares.of(squares),
+				NO_UPDATES);
 	}
 
 	LmdbAdjacencyPlaneStatistics with(Update update) {
 		if (update == null || update.isEmpty()) {
 			return this;
 		}
-		Update carry = update;
+		// An earlier refusal can leave this overlay counts-only while its base still collects moments.
+		Update carry = baseSquares == null ? update.withoutSquares() : update;
 		Update[] levels = summaryLevels.clone();
 		int level = 0;
 		while (!carry.isEmpty()) {
@@ -102,7 +115,8 @@ final class LmdbAdjacencyPlaneStatistics {
 			carry = Update.merge(existing, carry);
 			level++;
 		}
-		return new LmdbAdjacencyPlaneStatistics(basePredicates, baseQuadCounts, baseKeyCounts, trimLevels(levels));
+		return new LmdbAdjacencyPlaneStatistics(basePredicates, baseQuadCounts, baseKeyCounts, baseSquares,
+				trimLevels(levels));
 	}
 
 	LmdbAdjacencyPlaneStatistics flattened() {
@@ -133,14 +147,191 @@ final class LmdbAdjacencyPlaneStatistics {
 		long[] predicates = Arrays.copyOf(candidates, unique);
 		long[] quadCounts = new long[Math.multiplyExact(unique, PLANE_COUNT)];
 		long[] keyCounts = new long[quadCounts.length];
+		long[] squares = baseSquares == null ? null : new long[quadCounts.length];
 		for (int predicate = 0; predicate < unique; predicate++) {
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				int index = predicate * PLANE_COUNT + plane;
 				quadCounts[index] = quadCount(predicates[predicate], plane);
 				keyCounts[index] = keyCount(predicates[predicate], plane);
+				if (squares != null) {
+					squares[index] = squares(predicates[predicate], plane);
+				}
 			}
 		}
-		return base(predicates, quadCounts, keyCounts);
+		return new LmdbAdjacencyPlaneStatistics(predicates, quadCounts, keyCounts, Squares.of(squares), NO_UPDATES);
+	}
+
+	// Canceled predicates can outlive their materialized rows. The union of the live statistics
+	// columns bounds the flattened column, even when the CSF catalog has fewer predicates.
+	long squareBytes() {
+		if (baseSquares == null) {
+			return 0;
+		}
+		long bytes = baseSquares.bytes();
+		for (Update update : summaryLevels) {
+			if (update != null) {
+				bytes += Long.BYTES * (long) update.quadDeltas.length;
+			}
+		}
+		return bytes;
+	}
+
+	// A binary carry creates a new column even when older generations are still pinned. Tie the
+	// reservation to that immutable column, never to the generation sequence that can be compacted.
+	private static final class Squares {
+		final long[] values;
+		private Charge charge;
+		private int owners;
+
+		private Squares(long[] values) {
+			this.values = values;
+		}
+
+		static Squares of(long[] values) {
+			return values == null ? null : new Squares(values);
+		}
+
+		long bytes() {
+			return 16L + Long.BYTES * (long) values.length;
+		}
+
+		synchronized void attach(Charge metadata) {
+			if (owners == 0) {
+				charge = metadata.split(bytes());
+				charge.reclassify(MemoryKind.EDGE_FANOUT);
+			} else {
+				// A fold with no changed counts can retain the same base column.
+				metadata.adjustTo(metadata.bytes() - bytes());
+			}
+			owners++;
+		}
+
+		synchronized boolean retain(Charge parent) {
+			if (owners == 0) {
+				charge = parent.trySibling(MemoryKind.EDGE_FANOUT, bytes());
+				if (charge == null) {
+					return false;
+				}
+			}
+			owners++;
+			return true;
+		}
+
+		synchronized void release() {
+			if (--owners == 0) {
+				charge.close();
+				charge = null;
+			}
+		}
+	}
+
+	void attachBase(Charge metadata) {
+		if (baseSquares != null) {
+			baseSquares.attach(metadata);
+		}
+	}
+
+	Update retainPrepared(Update update) {
+		return update.squareDeltas == null || baseSquares != null && update.squareDeltas.retain(baseSquares.charge)
+				? update
+				: update.withoutSquares();
+	}
+
+	LmdbAdjacencyPlaneStatistics retainOverlay() {
+		if (baseSquares == null) {
+			return this;
+		}
+		baseSquares.retain(baseSquares.charge);
+		int retained = 0;
+		try {
+			for (; retained < summaryLevels.length; retained++) {
+				Update level = summaryLevels[retained];
+				if (level != null && (level.squareDeltas == null || !level.squareDeltas.retain(baseSquares.charge))) {
+					Update[] counts = summaryLevels.clone();
+					for (int i = 0; i < counts.length; i++) {
+						if (counts[i] != null) {
+							counts[i] = counts[i].withoutSquares();
+						}
+					}
+					return new LmdbAdjacencyPlaneStatistics(basePredicates, baseQuadCounts, baseKeyCounts, null,
+							counts);
+				}
+			}
+			return this;
+		} finally {
+			if (retained != summaryLevels.length) {
+				releaseColumns(retained);
+			}
+		}
+	}
+
+	void releaseColumns() {
+		releaseColumns(summaryLevels.length);
+	}
+
+	private void releaseColumns(int count) {
+		if (baseSquares != null) {
+			for (int i = 0; i < count; i++) {
+				if (summaryLevels[i] != null) {
+					summaryLevels[i].releaseSquares();
+				}
+			}
+			baseSquares.release();
+		}
+	}
+
+	boolean tracksFanout() {
+		return baseSquares != null;
+	}
+
+	static long square(long degree) {
+		return degree < 0 || degree > 3_037_000_499L ? UNKNOWN : degree * degree;
+	}
+
+	static long combine(long a, long b) {
+		if (a == UNKNOWN || b == UNKNOWN) {
+			return UNKNOWN;
+		}
+		try {
+			return Math.addExact(a, b);
+		} catch (ArithmeticException overflow) {
+			return UNKNOWN;
+		}
+	}
+
+	private long squares(long predicate, int plane) {
+		long sum = countIn(basePredicates, baseSquares.values, predicate, plane);
+		for (int i = summaryLevels.length - 1; i >= 0; i--) {
+			Update update = summaryLevels[i];
+			if (update != null) {
+				if (update.squareDeltas == null) {
+					return UNKNOWN;
+				}
+				sum = combine(sum, countIn(update.predicates, update.squareDeltas.values, predicate, plane));
+			}
+		}
+		return sum;
+	}
+
+	OptionalLong exactDegreeSquareSum(long predicate, int plane) {
+		if (!tracksFanout()) {
+			return OptionalLong.empty();
+		}
+		long sum = squares(predicate, plane);
+		long rows = quadCount(predicate, plane);
+		long keys = keyCount(predicate, plane);
+		if (sum < rows || (rows == 0 ? keys != 0 || sum != 0 : keys <= 0 || keys > rows)) {
+			return OptionalLong.empty();
+		}
+		return OptionalLong.of(sum);
+	}
+
+	OptionalDouble estimatedEdgeFanout(long predicate, int plane, long rows) {
+		if (!tracksFanout() || rows <= 0) {
+			return OptionalDouble.empty();
+		}
+		long sum = squares(predicate, plane);
+		return sum < rows ? OptionalDouble.empty() : OptionalDouble.of((double) sum / rows);
 	}
 
 	long quadCount(long rawPredicate, int plane) {
@@ -181,18 +372,48 @@ final class LmdbAdjacencyPlaneStatistics {
 		if (cached != null) {
 			return cached;
 		}
-		LmdbAdjacencyPlaneStatistics flat = flattened();
-		PredicateDomain created = new PredicateDomain(flat.basePredicates);
+		// Only retain the catalog and its four summaries, never the flattened per-predicate count columns.
+		PredicateDomain created = flattened().predicateDomain;
 		predicateDomain = created;
 		return created;
+	}
+
+	record NodeProfile(double meanDegree, double meanPredicates) {
 	}
 
 	/** Primitive immutable view; the backing array remains owned by immutable plane statistics. */
 	static final class PredicateDomain {
 		private final long[] predicates;
+		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
 
-		private PredicateDomain(long[] predicates) {
+		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
+			// Accumulate while validating the flat columns. Keep predicate order for both floating-point sums.
+			double[] quads = new double[PLANE_COUNT];
+			double[] pairs = new double[PLANE_COUNT];
+			double[] largest = new double[PLANE_COUNT];
+			for (int i = 0; i < quadCounts.length; i++) {
+				if (quadCounts[i] < 0 || keyCounts[i] < 0) {
+					throw new IllegalArgumentException("negative base plane count at " + i);
+				}
+				int plane = i % PLANE_COUNT;
+				quads[plane] += quadCounts[i];
+				pairs[plane] += keyCounts[i];
+				largest[plane] = Math.max(largest[plane], keyCounts[i]);
+			}
+			for (int plane = 0; plane < PLANE_COUNT; plane++) {
+				if (quads[plane] == 0D) {
+					profiles[plane] = new NodeProfile(0D, 0D);
+				} else if (pairs[plane] > 0D) {
+					double nodes = Math.sqrt(pairs[plane] * largest[plane]);
+					profiles[plane] = new NodeProfile(quads[plane] / nodes, pairs[plane] / nodes);
+				}
+				// A non-empty plane with no keys indicates counter drift. Leave its estimate unavailable.
+			}
+		}
+
+		NodeProfile nodeProfile(int plane) {
+			return profiles[plane];
 		}
 
 		int size() {
@@ -238,16 +459,28 @@ final class LmdbAdjacencyPlaneStatistics {
 	}
 
 	static final class Update {
-		private static final Update EMPTY = new Update(new long[0], new long[0], new long[0]);
+		private static final Update EMPTY = new Update(new long[0], new long[0], new long[0], null);
 
 		private final long[] predicates;
 		private final long[] quadDeltas;
 		private final long[] keyDeltas;
+		private final Squares squareDeltas;
 
-		private Update(long[] predicates, long[] quadDeltas, long[] keyDeltas) {
+		private Update(long[] predicates, long[] quadDeltas, long[] keyDeltas, long[] squareDeltas) {
 			this.predicates = predicates;
 			this.quadDeltas = quadDeltas;
 			this.keyDeltas = keyDeltas;
+			this.squareDeltas = Squares.of(squareDeltas);
+		}
+
+		void releaseSquares() {
+			if (squareDeltas != null) {
+				squareDeltas.release();
+			}
+		}
+
+		private Update withoutSquares() {
+			return squareDeltas == null ? this : new Update(predicates, quadDeltas, keyDeltas, null);
 		}
 
 		boolean isEmpty() {
@@ -262,6 +495,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			long[] predicates = new long[Math.addExact(left.predicates.length, right.predicates.length)];
 			long[] quads = new long[Math.multiplyExact(predicates.length, PLANE_COUNT)];
 			long[] keys = new long[quads.length];
+			long[] squares = left.squareDeltas == null || right.squareDeltas == null ? null : new long[quads.length];
 			int leftAt = 0;
 			int rightAt = 0;
 			int output = 0;
@@ -269,6 +503,13 @@ final class LmdbAdjacencyPlaneStatistics {
 				int comparison = leftAt >= left.predicates.length ? 1
 						: rightAt >= right.predicates.length ? -1
 								: Long.compareUnsigned(left.predicates[leftAt], right.predicates[rightAt]);
+				if (squares != null) {
+					for (int plane = 0; plane < PLANE_COUNT; plane++) {
+						squares[output * PLANE_COUNT + plane] = combine(
+								comparison > 0 ? 0 : left.squareDeltas.values[leftAt * PLANE_COUNT + plane],
+								comparison < 0 ? 0 : right.squareDeltas.values[rightAt * PLANE_COUNT + plane]);
+					}
+				}
 				long predicate;
 				if (comparison < 0) {
 					predicate = left.predicates[leftAt];
@@ -305,7 +546,8 @@ final class LmdbAdjacencyPlaneStatistics {
 			}
 			return output == 0 ? EMPTY
 					: new Update(Arrays.copyOf(predicates, output), Arrays.copyOf(quads, output * PLANE_COUNT),
-							Arrays.copyOf(keys, output * PLANE_COUNT));
+							Arrays.copyOf(keys, output * PLANE_COUNT),
+							squares == null ? null : Arrays.copyOf(squares, output * PLANE_COUNT));
 		}
 	}
 
@@ -316,7 +558,27 @@ final class LmdbAdjacencyPlaneStatistics {
 		private long[] keyDeltas = new long[16 * PLANE_COUNT];
 		private int size;
 
+		private long[] squareDeltas;
+
+		UpdateBuilder() {
+			this(false);
+		}
+
+		UpdateBuilder(boolean track) {
+			squareDeltas = track ? new long[keyDeltas.length] : null;
+		}
+
+		void transition(long predicate, int plane, long before, long after) {
+			// Both squares are nonnegative when available. Negation preserves the unknown sentinel.
+			long delta = squareDeltas == null ? 0 : combine(square(after), -square(before));
+			add(predicate, plane, after - before, Long.signum(after) - Long.signum(before), delta);
+		}
+
 		void add(long rawPredicate, int plane, long quadDelta, long keyDelta) {
+			add(rawPredicate, plane, quadDelta, keyDelta, UNKNOWN);
+		}
+
+		private void add(long rawPredicate, int plane, long quadDelta, long keyDelta, long squareDelta) {
 			checkPlane(plane);
 			if (rawPredicate == 0) {
 				throw new IllegalArgumentException("raw predicate id must be nonzero");
@@ -335,6 +597,9 @@ final class LmdbAdjacencyPlaneStatistics {
 			int index = slot * PLANE_COUNT + plane;
 			quadDeltas[index] = Math.addExact(quadDeltas[index], quadDelta);
 			keyDeltas[index] = Math.addExact(keyDeltas[index], keyDelta);
+			if (squareDeltas != null) {
+				squareDeltas[index] = combine(squareDeltas[index], squareDelta);
+			}
 		}
 
 		Update build() {
@@ -351,12 +616,14 @@ final class LmdbAdjacencyPlaneStatistics {
 			sortUnsigned(sorted);
 			long[] compactQuads = new long[Math.multiplyExact(size, PLANE_COUNT)];
 			long[] compactKeys = new long[compactQuads.length];
+			long[] compactSquares = squareDeltas == null ? null : new long[compactQuads.length];
 			int retained = 0;
 			for (long predicate : sorted) {
 				int source = slot(predicate, predicates) * PLANE_COUNT;
 				boolean nonzero = false;
 				for (int plane = 0; plane < PLANE_COUNT; plane++) {
-					nonzero |= quadDeltas[source + plane] != 0 || keyDeltas[source + plane] != 0;
+					nonzero |= quadDeltas[source + plane] != 0 || keyDeltas[source + plane] != 0
+							|| squareDeltas != null && squareDeltas[source + plane] != 0;
 				}
 				if (!nonzero) {
 					continue;
@@ -364,6 +631,9 @@ final class LmdbAdjacencyPlaneStatistics {
 				sorted[retained] = predicate;
 				System.arraycopy(quadDeltas, source, compactQuads, retained * PLANE_COUNT, PLANE_COUNT);
 				System.arraycopy(keyDeltas, source, compactKeys, retained * PLANE_COUNT, PLANE_COUNT);
+				if (squareDeltas != null) {
+					System.arraycopy(squareDeltas, source, compactSquares, retained * PLANE_COUNT, PLANE_COUNT);
+				}
 				retained++;
 			}
 			if (retained == 0) {
@@ -371,13 +641,18 @@ final class LmdbAdjacencyPlaneStatistics {
 			}
 			return new Update(Arrays.copyOf(sorted, retained),
 					Arrays.copyOf(compactQuads, retained * PLANE_COUNT),
-					Arrays.copyOf(compactKeys, retained * PLANE_COUNT));
+					Arrays.copyOf(compactKeys, retained * PLANE_COUNT),
+					compactSquares == null ? null : Arrays.copyOf(compactSquares, retained * PLANE_COUNT));
 		}
 
 		private void grow() {
 			long[] oldPredicates = predicates;
 			long[] oldQuads = quadDeltas;
 			long[] oldKeys = keyDeltas;
+			long[] oldSquares = squareDeltas;
+			if (oldSquares != null) {
+				squareDeltas = new long[oldSquares.length * 2];
+			}
 			predicates = new long[oldPredicates.length << 1];
 			quadDeltas = new long[predicates.length * PLANE_COUNT];
 			keyDeltas = new long[predicates.length * PLANE_COUNT];
@@ -390,6 +665,10 @@ final class LmdbAdjacencyPlaneStatistics {
 				predicates[newSlot] = predicate;
 				System.arraycopy(oldQuads, oldSlot * PLANE_COUNT, quadDeltas, newSlot * PLANE_COUNT, PLANE_COUNT);
 				System.arraycopy(oldKeys, oldSlot * PLANE_COUNT, keyDeltas, newSlot * PLANE_COUNT, PLANE_COUNT);
+				if (oldSquares != null) {
+					System.arraycopy(oldSquares, oldSlot * PLANE_COUNT, squareDeltas, newSlot * PLANE_COUNT,
+							PLANE_COUNT);
+				}
 			}
 		}
 

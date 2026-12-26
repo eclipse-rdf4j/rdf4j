@@ -36,6 +36,58 @@ class ExternalLongTupleSorterTest {
 	Path temporaryDirectory;
 
 	@Test
+	void carriesSingletonRunIntoFinalMergeWithoutRewritingIt() throws Exception {
+		List<Path> deleted = new ArrayList<>();
+		try (var sorter = new ExternalLongTupleSorter(temporaryDirectory, "carry", 1, 16L, 3, BulkCodec.NONE,
+				path -> {
+					deleted.add(path);
+					Files.delete(path);
+				})) {
+			sorter.add1(-1L);
+			sorter.add1(0L);
+			sorter.add1(Long.MIN_VALUE);
+			List<Long> result = new ArrayList<>();
+			sorter.finishInto(tuple -> result.add(tuple[0]));
+			assertThat(result).containsExactly(0L, Long.MIN_VALUE, -1L);
+		}
+		assertThat(deleted).as("three original runs and one intermediate run").hasSize(4);
+	}
+
+	@Test
+	void rejectsPartialFirstLongAfterLastCompleteTuple() throws Exception {
+		for (int tail = 1; tail < Long.BYTES; tail++) {
+			byte[] data = new byte[3 * Long.BYTES + tail];
+			Path path = Files.write(temporaryDirectory.resolve("truncated-" + tail), data);
+			var run = ExternalLongTupleSorter.SortedTupleFile.restore(path, 3, 1, data.length, BulkCodec.NONE);
+			List<Long> values = new ArrayList<>();
+			assertThatThrownBy(() -> run.forEach(tuple -> values.add(tuple[0])))
+					.isInstanceOf(IOException.class)
+					.hasMessageContaining("Truncated external tuple run");
+			assertThat(values).containsExactly(0L);
+		}
+	}
+
+	@Test
+	void preservesUnsignedOrderAndWireBytesAfterOddRadixPasses() throws Exception {
+		Path output = temporaryDirectory.resolve("radix.bin");
+		try (var sorter = new ExternalLongTupleSorter(temporaryDirectory, "radix", 4, 64L * 1024, 3, BulkCodec.NONE)) {
+			for (int i = 1023; i >= 0; i--) {
+				sorter.add4((long) (i >>> 2) << 56, -1L, Long.MIN_VALUE + ((i >>> 1) & 1), i & 1);
+			}
+			sorter.finish(output);
+		}
+		try (var input = new DataInputStream(Files.newInputStream(output))) {
+			for (int i = 0; i < 1024; i++) {
+				assertThat(input.readLong()).isEqualTo((long) (i >>> 2) << 56);
+				assertThat(input.readLong()).isEqualTo(-1L);
+				assertThat(input.readLong()).isEqualTo(Long.MIN_VALUE + ((i >>> 1) & 1));
+				assertThat(input.readLong()).isEqualTo(i & 1);
+			}
+			assertThat(input.read()).isEqualTo(-1);
+		}
+	}
+
+	@Test
 	void usesReleasableNativeRunsAndFallsBackToHeapComparisonSort() throws Exception {
 		try (ExternalLongTupleSorter nativeSorter = new ExternalLongTupleSorter(temporaryDirectory, "native", 3,
 				1024, 3, BulkCodec.FAST)) {

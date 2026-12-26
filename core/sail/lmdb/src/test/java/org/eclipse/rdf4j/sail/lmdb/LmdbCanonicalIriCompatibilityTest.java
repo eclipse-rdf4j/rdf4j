@@ -122,7 +122,7 @@ class LmdbCanonicalIriCompatibilityTest {
 			} finally {
 				repository.shutDown();
 			}
-			assertEquals("8", CanonicalIriCompatibilityProcess.load(directory.resolve("store.properties"))
+			assertEquals("10", CanonicalIriCompatibilityProcess.load(directory.resolve("store.properties"))
 					.getProperty("version"));
 			if (interrupted) {
 				// The distinct marker also protects interrupted canonical generations from historical startup paths.

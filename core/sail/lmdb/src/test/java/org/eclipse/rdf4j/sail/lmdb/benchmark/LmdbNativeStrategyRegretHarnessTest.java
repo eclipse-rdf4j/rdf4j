@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 /**
@@ -107,7 +108,7 @@ class LmdbNativeStrategyRegretHarnessTest {
 
 	@Test
 	@Timeout(value = 12, unit = TimeUnit.HOURS)
-	void measureEveryAdmittedStrategy() throws Exception {
+	void measureEveryAdmittedStrategy(@TempDir Path temporaryRoot) throws Exception {
 		// Fail a mistyped selection or protocol before creating and populating any store.
 		Map<String, String> queries = selectQueries(System.getProperty(PREFIX + "queries", ""));
 		Protocol protocol = configuredProtocol();
@@ -129,11 +130,11 @@ class LmdbNativeStrategyRegretHarnessTest {
 			}
 			for (String indexes : INDEX_SETS) {
 				if (ADJACENCY_MODES.contains("lmdbOnly")) {
-					measureConfiguration(indexes, false, queries, protocol, timings, controls, output);
+					measureConfiguration(temporaryRoot, indexes, false, queries, protocol, timings, controls, output);
 				}
 				if (ADJACENCY_MODES.contains("adjacency")
 						&& LmdbNativeGoldenDecisionsTest.ADJACENCY_INDEX_SETS.contains(indexes)) {
-					measureConfiguration(indexes, true, queries, protocol, timings, controls, output);
+					measureConfiguration(temporaryRoot, indexes, true, queries, protocol, timings, controls, output);
 				}
 			}
 		} finally {
@@ -150,10 +151,11 @@ class LmdbNativeStrategyRegretHarnessTest {
 		assertThat(timings).isNotEmpty();
 	}
 
-	private void measureConfiguration(String indexes, boolean adjacency, Map<String, String> queries,
+	private void measureConfiguration(Path temporaryRoot, String indexes, boolean adjacency,
+			Map<String, String> queries,
 			Protocol protocol, List<Timing> timings, Map<String, WinnerControl> controls, Path output)
 			throws Exception {
-		Path dataDir = Files.createTempDirectory("rdf4j-lmdb-regret");
+		Path dataDir = Files.createTempDirectory(temporaryRoot, "rdf4j-lmdb-regret");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 				.setForceSync(false)
 				.setNativeEvaluationEnabled(true)
@@ -164,8 +166,8 @@ class LmdbNativeStrategyRegretHarnessTest {
 		}
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
 		try {
+			repository.init();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new FoafCliqueDataGenerator(PEOPLE, 30, 3, 5, PEOPLE * 3, SEED).populate(connection);
 			}

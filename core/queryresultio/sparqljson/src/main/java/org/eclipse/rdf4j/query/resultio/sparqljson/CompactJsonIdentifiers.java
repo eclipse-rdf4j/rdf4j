@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.query.resultio.sparqljson;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 import tools.jackson.core.JsonGenerator;
@@ -23,6 +26,9 @@ import tools.jackson.core.io.SerializedString;
 
 /** Encodes short, flat identifiers for one compact UTF-8 result. */
 final class CompactJsonIdentifiers {
+
+	private static final VarHandle OCTETS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+	private static final long ONES = 0x0101010101010101L;
 
 	private static final int CAPACITY = 128;
 	// Bound retention to 1,024 slots per encoder, including projections with many columns.
@@ -41,6 +47,17 @@ final class CompactJsonIdentifiers {
 	private final SerializedString[] encoded = new SerializedString[CAPACITY];
 
 	private CompactJsonIdentifiers[] otherColumns;
+	private CompactJsonTerms spare;
+
+	CompactJsonTerms acquireTerms(boolean plainStrings) {
+		var terms = spare;
+		spare = null;
+		return terms != null && terms.plainStrings == plainStrings ? terms : new CompactJsonTerms(this, plainStrings);
+	}
+
+	void releaseTerms(CompactJsonTerms terms) {
+		spare = terms;
+	}
 
 	CompactJsonIdentifiers forColumn(int index) {
 		int table = index % MAX_TABLES;
@@ -85,30 +102,82 @@ final class CompactJsonIdentifiers {
 		return true;
 	}
 
+	/** Only take the raw route after establishing that Jackson would emit every byte unchanged. */
+	boolean writeAscii(JsonGenerator generator, byte[] lexical, boolean blankNode) {
+		if (lexical.length > MAX_LEXICAL_LENGTH || !isUnescapedAscii(lexical)) {
+			return false;
+		}
+		writeValidatedAscii(generator, lexical, blankNode);
+		return true;
+	}
+
+	void writeValidatedAscii(JsonGenerator generator, byte[] lexical, boolean blankNode) {
+		inline.ascii = lexical;
+		inline.prefix = blankNode ? BNODE_PREFIX : IRI_PREFIX;
+		try {
+			generator.writeRawValue(inline);
+		} finally {
+			inline.ascii = null;
+		}
+	}
+
+	static byte[] encodeValidatedAscii(byte[] lexical, boolean blankNode, int available) {
+		byte[] prefix = blankNode ? BNODE_PREFIX : IRI_PREFIX;
+		return prefix.length + lexical.length + 2 <= available ? InlineIdentifier.encode(prefix, lexical) : null;
+	}
+
+	static boolean isUnescapedAscii(byte[] bytes) {
+		int i = 0;
+		for (; i <= bytes.length - Long.BYTES; i += Long.BYTES) {
+			// Test eight lanes at once. A set high bit rejects non-ASCII. Subtracting 32 also sets it
+			// for controls. XOR maps a quote or backslash to zero, so subtracting one flags those too.
+			// A borrow across lanes can only start at a byte we already need to reject.
+			long word = (long) OCTETS.get(bytes, i);
+			long controls = word - 32 * ONES;
+			long quotes = (word ^ '"' * ONES) - ONES;
+			long slashes = (word ^ '\\' * ONES) - ONES;
+			if (((word | controls | quotes | slashes) & (128 * ONES)) != 0) {
+				return false;
+			}
+		}
+		for (; i < bytes.length; i++) {
+			byte value = bytes[i];
+			if (value < 32 || value == '"' || value == '\\') {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/** Jackson copies this complete, internally escaped JSON value into its current output buffer. */
-	private static final class InlineIdentifier implements SerializableString {
+	private static final class InlineIdentifier extends RawValue {
 		private String lexical;
+		private byte[] ascii;
 		private byte[] prefix;
 
 		@Override
 		public int appendUnquotedUTF8(byte[] destination, int offset) {
-			int length = lexical.length();
+			int length = ascii == null ? lexical.length() : ascii.length;
 			int count = prefix.length + length + 2;
 			if (destination.length - offset < count) {
 				return -1;
 			}
 			int start = offset + prefix.length;
-			for (int i = 0; i < length; i++) {
-				char c = lexical.charAt(i);
-				if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
-					byte[] bytes = asUnquotedUTF8();
-					if (destination.length - offset < bytes.length) {
-						return -1;
+			if (ascii != null) {
+				System.arraycopy(ascii, 0, destination, start, length);
+			} else {
+				for (int i = 0; i < length; i++) {
+					char c = lexical.charAt(i);
+					if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') {
+						byte[] bytes = asUnquotedUTF8();
+						if (destination.length - offset < bytes.length) {
+							return -1;
+						}
+						System.arraycopy(bytes, 0, destination, offset, bytes.length);
+						return bytes.length;
 					}
-					System.arraycopy(bytes, 0, destination, offset, bytes.length);
-					return bytes.length;
+					destination[start + i] = (byte) c;
 				}
-				destination[start + i] = (byte) c;
 			}
 			System.arraycopy(prefix, 0, destination, offset, prefix.length);
 			destination[start + length] = '"';
@@ -118,7 +187,12 @@ final class CompactJsonIdentifiers {
 
 		@Override
 		public byte[] asUnquotedUTF8() {
-			byte[] quoted = STRINGS.quoteAsUTF8(AbstractSPARQLJSONWriter.replaceUnpairedSurrogates(lexical));
+			byte[] quoted = ascii != null ? ascii
+					: STRINGS.quoteAsUTF8(AbstractSPARQLJSONWriter.replaceUnpairedSurrogates(lexical));
+			return encode(prefix, quoted);
+		}
+
+		private static byte[] encode(byte[] prefix, byte[] quoted) {
 			byte[] bytes = new byte[prefix.length + quoted.length + 2];
 			System.arraycopy(prefix, 0, bytes, 0, prefix.length);
 			System.arraycopy(quoted, 0, bytes, prefix.length, quoted.length);
@@ -127,6 +201,10 @@ final class CompactJsonIdentifiers {
 			return bytes;
 		}
 
+	}
+
+	/** The UTF-8 implementations supply the raw bytes. Other Jackson entry points use the same encoded text. */
+	abstract static class RawValue implements SerializableString {
 		@Override
 		public String getValue() {
 			return new String(asUnquotedUTF8(), StandardCharsets.UTF_8);

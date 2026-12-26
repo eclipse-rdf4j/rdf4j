@@ -14,7 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
-import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -140,18 +140,37 @@ class LmdbCoreDatatypeReferenceIdTest {
 	@Test
 	void coreDatatypeFallsBackWhenOrdinalDoesNotFit(@TempDir File directory) throws Exception {
 		StoreProperties properties = coreV1Properties(directory);
-		ValueStore values = new ValueStore(new File(directory, "values"), properties, nonInliningConfig());
-		try {
-			Field nextId = ValueStore.class.getDeclaredField("nextId");
-			nextId.setAccessible(true);
-			nextId.setLong(values, FIRST_UNENCODABLE_ORDINAL);
-			Literal literal = SimpleValueFactory.getInstance()
-					.createLiteral("overflow fallback",
-							CoreDatatype.XSD.STRING.getIri());
+		var root = directory.toPath();
+		long transaction = LmdbCompatibilityFixtures.nativeTransactionId(root);
+		byte[] generation = LmdbCompatibilityFixtures.nativeGet(root, "gc_meta", ReferenceCountProof.GENERATION_KEY);
+		byte[] proof = LmdbCompatibilityFixtures.nativeGet(root, "gc_meta", ValueAllocationState.KEY);
+		var allocations = new ValueAllocationState();
+		assertThat(allocations.restore(ByteBuffer.wrap(proof), generation, transaction)).isTrue();
+		allocations.observe(ValueIds.T_LITERAL, FIRST_UNENCODABLE_ORDINAL - 2);
+		LmdbCompatibilityFixtures.nativePut(root, "gc_meta", ValueAllocationState.KEY,
+				allocations.encode(generation, transaction + 1));
 
-			assertThat(ValueIds.getIdType(store(values, literal))).isEqualTo(ValueIds.T_LITERAL);
+		var factory = SimpleValueFactory.getInstance();
+		Literal lastTagged = factory.createLiteral("last tagged string");
+		Literal fallback = factory.createLiteral("overflow fallback");
+		File dictionary = new File(directory, "values");
+		ValueStore values = new ValueStore(dictionary, properties, nonInliningConfig());
+		try {
+			long tagged = store(values, lastTagged);
+			assertThat(ValueIds.getIdType(tagged)).isEqualTo(ValueIds.T_CORE_LITERAL);
+			assertThat(ValueIds.referenceOrdinal(tagged)).isEqualTo(FIRST_UNENCODABLE_ORDINAL - 1);
 		} finally {
 			values.close();
+		}
+		ValueStore reopened = new ValueStore(dictionary, properties, nonInliningConfig());
+		try {
+			long ordinary = store(reopened, fallback);
+			assertThat(ValueIds.getIdType(ordinary)).isEqualTo(ValueIds.T_LITERAL);
+			assertThat(ValueIds.referenceOrdinal(ordinary)).isEqualTo(FIRST_UNENCODABLE_ORDINAL);
+			assertThat(reopened.getValue(ordinary)).isEqualTo(fallback);
+			assertThat(reopened.getValue(reopened.getId(lastTagged))).isEqualTo(lastTagged);
+		} finally {
+			reopened.close();
 		}
 	}
 
@@ -167,7 +186,7 @@ class LmdbCoreDatatypeReferenceIdTest {
 
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("8");
+		assertThat(properties.getVersion()).isEqualTo("10");
 		Properties raw = new Properties();
 		try (var input = Files.newInputStream(new File(directory, StoreProperties.FILE_NAME).toPath())) {
 			raw.load(input);

@@ -13,17 +13,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 
 const appSource = path.resolve(__dirname,
     '../../../main/frontend/classic/workbenchApp.ts');
 
 function loadWorkbenchWithFailedEarlyThemeScript() {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-workbench-script-retry-'));
+    const directory = temporaryScriptDirectory('rdf4j-workbench-script-retry-');
     const output = path.join(directory, 'workbench.js');
     const compilation = spawnSync('tsc', [
         ...classicCompilerOptions(),

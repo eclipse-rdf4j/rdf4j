@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.DomainTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.FactorizationTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbFusedSipFactorizedRuntime.FilterTelemetry;
@@ -284,6 +285,7 @@ final class LmdbNativeRuntimePlan {
 		private String adjacencyWhere;
 		private long adjacencyMembershipChecks;
 		private long adjacencyRowsRejected;
+		private String filteredScanEstimate;
 		private boolean adaptiveUsed;
 		private String adaptiveReason;
 		private String adaptiveEpochs = "[]";
@@ -310,6 +312,7 @@ final class LmdbNativeRuntimePlan {
 			opens = Math.max(opens, adoptedOpens);
 			strategy = completed.strategy;
 			actualOrder = completed.actualOrder;
+			filteredScanEstimate = completed.filteredScanEstimate;
 			lastRenderedOrder = completed.lastRenderedOrder;
 			if (completed.janinoUsed) {
 				janinoUsed = true;
@@ -344,7 +347,7 @@ final class LmdbNativeRuntimePlan {
 		}
 
 		private static String initialAdaptiveReason(SlotPlan plan) {
-			if (!Boolean.parseBoolean(System.getProperty(LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY, "true"))) {
+			if (!LmdbRuntimeProperties.active().adaptiveFilterPlacementEnabled()) {
 				return "FEATURE_DISABLED[" + LmdbNativeAdaptiveFilterPlacement.ENABLED_PROPERTY + "=false]";
 			}
 			SlotPlan candidate = plan;
@@ -393,6 +396,18 @@ final class LmdbNativeRuntimePlan {
 			if (publish) {
 				owner.publish();
 			}
+		}
+
+		synchronized void filteredScanEstimate(double candidates, double pass, long inputs, long matches) {
+			filteredScanEstimate = "candidates=" + candidates + ", passFraction="
+					+ (Double.isFinite(pass) ? pass : "unknown") + ", matchOrder="
+					+ (inputs == 0L ? "unknown"
+							: "subject-first prefix[inputs=" + inputs + ",matches=" + matches + "]");
+		}
+
+		synchronized void filteredScanWork(String strategy, double expected, double run) {
+			filteredScanEstimate += ", " + strategy + (run == 1D ? " candidatesToDemand=" : " rootsToDemand=")
+					+ expected + (run == 1D ? "" : " meanRun=" + run) + " upper=full-scan";
 		}
 
 		void activate(String strategy, SlotPlan[] order) {
@@ -480,6 +495,21 @@ final class LmdbNativeRuntimePlan {
 				generatedOrder = actualOrder;
 			}
 			publishIfAllowed();
+		}
+
+		void structuralAccess(String route, long predicate, boolean bySubject) {
+			long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+			adjacencyAccessAt(route).selected(true,
+					bySubject ? "STRUCTURAL_COUNT[subject]" : "STRUCTURAL_COUNT[object]",
+					null, unbound, predicate, unbound, unbound);
+		}
+
+		/** A complete wildcard view is opened without term restrictions. The consumer applies any bindings. */
+		void wildcardAccess(String where, boolean bySubject, String operation) {
+			long unbound = NativeLmdbQuerySource.UNKNOWN_ID;
+			adjacencyAccessAt(where).selected(true, "WILDCARD_ADJACENCY[direction="
+					+ (bySubject ? "subject-to-object" : "object-to-subject") + ",operation=" + operation + "]",
+					null, unbound, unbound, unbound, unbound);
 		}
 
 		NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessAt(String where) {
@@ -648,6 +678,9 @@ final class LmdbNativeRuntimePlan {
 						.append('>');
 			} else {
 				appendOrder(out, actualOrder, "      ");
+			}
+			if (filteredScanEstimate != null) {
+				out.append("\n    filteredScanEstimate: ").append(filteredScanEstimate);
 			}
 			out.append("\n    janino:")
 					.append("\n      used: ")

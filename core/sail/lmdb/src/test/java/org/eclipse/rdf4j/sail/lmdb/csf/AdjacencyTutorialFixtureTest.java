@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +57,7 @@ class AdjacencyTutorialFixtureTest {
 
 	/** Key of the synthetic multi-block fixture; deliberately not a "predicateOrdinal:plane" string. */
 	private static final String SCALE_KEY = "scale";
-	private static final int SCALE_ROWS = 600;
+	private static final int SCALE_ROWS = 577;
 
 	private static final Pattern FIXTURE_BLOCK = Pattern.compile(
 			"<script\\s+id=\"csf-page-fixtures\"\\s+type=\"text/plain\">\\s*(.*?)\\s*</script>",
@@ -82,6 +83,21 @@ class AdjacencyTutorialFixtureTest {
 	}
 
 	@Test
+	void storageGuideShowsTheSameSingletonPageAsTheTutorial() throws IOException {
+		Path guide = repositoryRoot()
+				.resolve("docs/LMDB Native Query Engine and Adjacency Index/storage-csf-format.md");
+		byte[] page = expectedPages().get("0:3").image.bytes();
+		var hex = HexFormat.ofDelimiter(" ");
+		var dump = new StringBuilder();
+		for (int offset = 0; offset < page.length; offset += 16) {
+			dump.append("%03x  ".formatted(offset))
+					.append(hex.formatHex(page, offset, Math.min(offset + 16, page.length)))
+					.append('\n');
+		}
+		assertThat(Files.readString(guide)).contains(dump.toString());
+	}
+
+	@Test
 	void documentsEveryPageFlagAndTheLargeScaleLookupPath() throws IOException {
 		Path tutorial = repositoryRoot().resolve("site/static/lmdb-adjacency-tutorial/index.html");
 		String html = Files.readString(tutorial, StandardCharsets.UTF_8);
@@ -93,7 +109,8 @@ class AdjacencyTutorialFixtureTest {
 				.contains("CONTINUATION", "ROW_NEIGHBOR_ONE", "ROW_QUAD_EQUALS_NEIGHBOR",
 						"CONTEXT_COUNT_ONE", "COMMON_CONTEXT", "ALL_ORDERED_INTEGER_NEIGHBORS",
 						"UNIFORM_ROW_TERM_KIND", "UNIFORM_ROW_LITERAL_DATATYPE",
-						"UNIFORM_NEIGHBOR_TERM_KIND", "UNIFORM_NEIGHBOR_LITERAL_DATATYPE");
+						"UNIFORM_NEIGHBOR_TERM_KIND", "UNIFORM_NEIGHBOR_LITERAL_DATATYPE", "ROW_EXTREMA",
+						"NEIGHBOR_EXTREMA", "FIBER_PLANES", "QUAD_PLANES", "UNIFORM_DEGREE");
 
 		assertThat(html)
 				.contains("FIXTURE:SCALE_LOOKUP_DIAGRAM_V1")
@@ -197,11 +214,10 @@ class AdjacencyTutorialFixtureTest {
 	}
 
 	/**
-	 * One neighbour and one default-graph context per row: 600 rows, which makes each packed vector span three
+	 * One neighbour and one default-graph context per row: 577 rows, which makes each packed vector span three
 	 * 256-value blocks. To regenerate the Base64 after changing this shape, temporarily print
 	 * {@code Base64.getEncoder().encodeToString(scaleImage.bytes())} from {@link #expectedPages()} and replace the
-	 * {@code scale|...} line in the tutorial's {@code csf-page-fixtures} block. The page id must stay in step with the
-	 * six statement pages, because it is stored in the header and therefore changes the bytes.
+	 * {@code scale|...} line in the tutorial's {@code csf-page-fixtures} block.
 	 */
 	private static CsfPageData scalePageData() {
 		CsfPageData data = new CsfPageData();
@@ -260,7 +276,8 @@ class AdjacencyTutorialFixtureTest {
 				: CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE
 						| CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR
 						| CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE
-						| CompactCsfPageFormat.FLAG_COMMON_CONTEXT;
+						| CompactCsfPageFormat.FLAG_COMMON_CONTEXT
+						| CompactCsfPageFormat.FLAG_UNIFORM_DEGREE;
 		int traitFlags = key.equals("0:0") ? CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND
 				: key.equals("0:1") ? CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND
 						: CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND
@@ -304,10 +321,11 @@ class AdjacencyTutorialFixtureTest {
 				CompactCsfPageFormat.CONTEXT_COUNTS_OFFSET_AT,
 				CompactCsfPageFormat.FIRST_CONTEXTS_OFFSET_AT,
 				CompactCsfPageFormat.CONTEXT_TAILS_OFFSET_AT };
+		assertThat(LeBytes.getUnsignedShort(page, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) & ~7).isEqualTo(64);
 		int previousEnd = CompactCsfPageFormat.HEADER_BYTES;
 		for (int offsetField : offsetFields) {
-			int offset = LeBytes.getInt(page, offsetField);
-			int length = LeBytes.getInt(page, offsetField + Integer.BYTES);
+			int offset = LeBytes.getUnsignedShort(page, offsetField) & ~7;
+			int length = CompactCsfPageTest.vectorLength(page, offsetField);
 			if (offset == 0) {
 				assertThat(length).isZero();
 				continue;
@@ -320,12 +338,9 @@ class AdjacencyTutorialFixtureTest {
 		}
 		int descriptor = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 		int acceleratorOffset = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
-		int acceleratorLength = LeBytes.getInt(page, CompactCsfPageFormat.ACCELERATOR_LENGTH_AT);
+		int acceleratorLength = acceleratorOffset == 0 ? 0 : page.length - acceleratorOffset;
 		if (expectAccelerators) {
-			/*
-			 * Large pages earn a row-lookup accelerator, which the encoder writes into slab bytes past the encoded
-			 * image. The small tutorial pages never do, so this branch only covers the synthetic scale fixture.
-			 */
+			// Only the scale fixture has a row accelerator after the vectors, inside the used byte range.
 			assertThat(descriptor).isPositive();
 			assertThat(acceleratorOffset).isGreaterThanOrEqualTo(LeBytes.align8(previousEnd));
 			assertThat(acceleratorLength).isPositive();

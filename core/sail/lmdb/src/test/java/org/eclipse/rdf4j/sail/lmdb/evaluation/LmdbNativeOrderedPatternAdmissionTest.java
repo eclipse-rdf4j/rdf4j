@@ -200,6 +200,20 @@ class LmdbNativeOrderedPatternAdmissionTest {
 	}
 
 	@Test
+	void constantOrderOnSingleScanFusesSlice() throws Exception {
+		String query = "SELECT ?s ?age WHERE { ?s <" + AGE + "> ?age } ORDER BY ?missing LIMIT 5 OFFSET 3";
+		List<CapturedDecision> decisions = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
+			assertThat(evaluate(repository, query)).hasSize(5);
+		}
+		var order = onlyOrder(decisions);
+		for (String id : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED)) {
+			assertThat(candidate(order, id).admitted()).as(id).isTrue();
+		}
+	}
+
+	@Test
 	void aConstantOrderPricesOnlyTheBindingSetsPublishedAfterItsSlice() throws Exception {
 		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
 		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG

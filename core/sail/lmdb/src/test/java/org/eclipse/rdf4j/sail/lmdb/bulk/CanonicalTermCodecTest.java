@@ -14,8 +14,11 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.junit.jupiter.api.Test;
@@ -23,6 +26,32 @@ import org.junit.jupiter.api.Test;
 class CanonicalTermCodecTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void rioTermsMatchCanonicalUtf8KeysForFastParser() {
+		String lexical = "urn:é:😀";
+		byte[] utf8 = lexical.getBytes(StandardCharsets.UTF_8);
+		assertThat(CanonicalTermCodec.encode(VF.createIRI(lexical)))
+				.isEqualTo(CanonicalTermCodec.encodeIri(utf8, 0, utf8.length));
+		assertThat(CanonicalTermCodec.encode(VF.createBNode(lexical)))
+				.isEqualTo(CanonicalTermCodec.encodeBNode(utf8, 0, utf8.length));
+		assertThat(CanonicalTermCodec.decodeNamespace(CanonicalTermCodec.encodeNamespace(lexical))).isEqualTo(lexical);
+		for (Literal literal : List.of(VF.createLiteral(""), VF.createLiteral(lexical, VF.createIRI("urn:type")),
+				VF.createLiteral(lexical, "EN"), VF.createLiteral(lexical, "EN", Literal.BaseDirection.LTR),
+				VF.createLiteral(lexical, "EN", Literal.BaseDirection.RTL))) {
+			byte[] label = literal.getLabel().getBytes(StandardCharsets.UTF_8);
+			byte[] datatype = literal.getDatatype().stringValue().getBytes(StandardCharsets.UTF_8);
+			byte[] language = literal.getLanguage().isPresent() ? "en".getBytes(StandardCharsets.UTF_8) : null;
+			int direction = switch (literal.getBaseDirection()) {
+			case LTR -> 1;
+			case RTL -> 2;
+			case NONE -> 0;
+			};
+			assertThat(CanonicalTermCodec.encode(literal)).isEqualTo(CanonicalTermCodec.encodeLiteral(
+					label, 0, label.length, datatype, 0, datatype.length, language, 0,
+					language == null ? 0 : language.length, direction));
+		}
+	}
 
 	@Test
 	void canonicalizesRdf4jEqualityAndRoundTripsNestedTripleTerms() throws Exception {

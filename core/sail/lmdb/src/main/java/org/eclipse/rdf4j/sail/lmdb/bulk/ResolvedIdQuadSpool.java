@@ -16,6 +16,9 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -35,6 +38,8 @@ import java.util.function.IntConsumer;
 final class ResolvedIdQuadSpool {
 
 	private static final int COMPONENTS = 4;
+	private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+	private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 	private static final int MAX_KEY_BYTES = 1024 * 1024 * 1024;
 
 	private final Path path;
@@ -85,12 +90,10 @@ final class ResolvedIdQuadSpool {
 								dictionary.partitionCount(), BulkLz4.openConcatenated(staged.componentPath(partition),
 										staged.componentCodec()),
 								null)) {
-					ComponentRecord record;
-					while ((record = cursor.next()) != null) {
+					while (cursor.peekNextRecordRetainedBytes() >= 0L) {
 						checkCancelled(cancellationSignal);
-						long id = lookup(reader, cache, record.routeHash(), record.key(), record.ordinal(),
-								record.component());
-						sorter.add3(record.ordinal(), record.component(), id);
+						long id = cursor.resolve(reader, cache);
+						sorter.add3(cursor.ordinal, cursor.component, id);
 						resolved++;
 					}
 				}
@@ -132,36 +135,18 @@ final class ResolvedIdQuadSpool {
 			PartitionValueDictionary dictionary, Path workspace, int maxOpenFiles, long memoryBudgetBytes,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			PartitionConcurrencyController controller, IntConsumer partitionRunObserver) throws IOException {
-		Path runDirectory = workspace.resolve("component-buckets").resolve("resolved-runs");
-		deleteContents(runDirectory);
-		Files.createDirectories(runDirectory);
+		Resolution result = resolve(staged, dictionary, workspace, maxOpenFiles, memoryBudgetBytes, compression,
+				cancellationSignal, scheduler, controller, false);
+		List<PartitionRun> partitionRuns = result.runs();
+		partitionRunObserver.accept(partitionRuns.size());
+		String contentDigest = result.spoolDigest();
 		Path spoolPath = workspace.resolve("id-quads.bin");
 		BulkCodec runCodec = compression.codecFor(BulkArtifact.RESOLVED_COMPONENTS);
-		staged.verifyComponentFiles();
-
-		long[] componentCount = { 0L };
-		List<PartitionRun> partitionRuns;
-		try (AdaptiveComponentSource source = new AdaptiveComponentSource(staged, dictionary, runDirectory, runCodec,
-				memoryBudgetBytes, maxOpenFiles, cancellationSignal, scheduler, controller)) {
-			scheduler.runAdaptive(source, completion -> {
-				ComponentRunResult result = completion.value();
-				controller.recordCommittedWork(completion.committedWorkBytes(), result.startedAt());
-				componentCount[0] = Math.addExact(componentCount[0], result.rows());
-				source.chunkCompleted(result);
-			});
-			partitionRuns = source.completedRuns();
+		if (contentDigest != null) {
+			return new ResolvedIdQuadSpool(spoolPath, staged.statements(), compression, contentDigest);
 		}
-		controller.finishStage();
-		partitionRunObserver.accept(partitionRuns.size());
-
-		long expectedComponents = staged.componentRecords();
-		if (componentCount[0] != expectedComponents) {
-			throw new IOException("Resolved component count mismatch: expected " + expectedComponents + " but got "
-					+ componentCount[0]);
-		}
-		// Every partition produced one run in ascending (ordinal, component) order, so a single merge pass over at
+		// Each nonempty partition produced a run in ascending (ordinal, component) order, so a single merge over at
 		// most partitionCount runs restores statement order, streamed straight into the spool.
-		String contentDigest;
 		try (ExternalLongTupleSorter sorter = new ExternalLongTupleSorter(workspace, "resolved-components", 3,
 				memoryBudgetBytes, maxOpenFiles, runCodec, scheduler, () -> {
 				})) {
@@ -178,6 +163,100 @@ final class ResolvedIdQuadSpool {
 			contentDigest = assembler.contentDigest();
 		}
 		return new ResolvedIdQuadSpool(spoolPath, staged.statements(), compression, contentDigest);
+	}
+
+	record Resolution(List<PartitionRun> runs, String spoolDigest, long[][] sample) {
+	}
+
+	static Resolution resolve(CanonicalStagedInput staged, PartitionValueDictionary dictionary, Path workspace,
+			int maxOpenFiles, long memoryBudgetBytes, BulkCompression compression, BooleanSupplier cancellationSignal,
+			BulkTaskScheduler scheduler, PartitionConcurrencyController controller, boolean compact)
+			throws IOException {
+		Path runDirectory = workspace.resolve("component-buckets").resolve("resolved-runs");
+		deleteContents(runDirectory);
+		Files.createDirectories(runDirectory);
+		Path spoolPath = workspace.resolve("id-quads.bin");
+		staged.verifyComponentFiles();
+
+		long[] componentCount = { 0L };
+		List<PartitionRun> partitionRuns;
+		String contentDigest;
+		var sample = compact && staged.statements() > 65536
+				? new OrdinalSample(staged.statements(), memoryBudgetBytes)
+				: null;
+		try (AdaptiveComponentSource source = new AdaptiveComponentSource(staged, dictionary, runDirectory, spoolPath,
+				compression, memoryBudgetBytes, maxOpenFiles, cancellationSignal, scheduler, controller, compact,
+				sample)) {
+			scheduler.runAdaptive(source, completion -> {
+				ComponentRunResult result = completion.value();
+				controller.recordCommittedWork(completion.committedWorkBytes(), result.startedAt());
+				componentCount[0] = Math.addExact(componentCount[0], result.rows());
+				source.chunkCompleted(result);
+			});
+			partitionRuns = source.completedRuns();
+			contentDigest = source.spoolDigest;
+		}
+		controller.finishStage();
+
+		long expectedComponents = staged.componentRecords();
+		if (componentCount[0] != expectedComponents) {
+			throw new IOException("Resolved component count mismatch: expected " + expectedComponents + " but got "
+					+ componentCount[0]);
+		}
+		return new Resolution(partitionRuns, contentDigest, sample == null ? new long[0][] : sample.tuples());
+	}
+
+	/**
+	 * Keep the lowest unsigned hash per slot. All components of an ordinal make the same selection, even when
+	 * partitions finish out of order. Only rare candidates reach the lock on large loads. A slot is a routing hint,
+	 * never a source of statement data.
+	 */
+	private static final class OrdinalSample {
+		private final long[] ranks;
+		private final long[][] tuples;
+		private final long cutoff;
+
+		OrdinalSample(long rows, long budget) {
+			int slots = budget >= 128L << 20 ? 8192 : 1024;
+			ranks = new long[slots];
+			tuples = new long[slots][];
+			cutoff = Long.MAX_VALUE / rows * (slots * 4L);
+		}
+
+		long bytes() {
+			return ranks.length * 80L + 256;
+		}
+
+		void accept(long ordinal, int component, long id) {
+			// SplitMix64 finalizer mixes both the block number and the sparse local position.
+			long hash = ordinal + 0x9e3779b97f4a7c15L;
+			hash = (hash ^ (hash >>> 30)) * 0xbf58476d1ce4e5b9L;
+			hash = (hash ^ (hash >>> 27)) * 0x94d049bb133111ebL;
+			hash ^= hash >>> 31;
+			if ((hash >>> 1) > cutoff) {
+				return;
+			}
+			int slot = (int) hash & (ranks.length - 1);
+			synchronized (this) {
+				if (tuples[slot] == null || Long.compareUnsigned(hash, ranks[slot]) < 0) {
+					ranks[slot] = hash;
+					tuples[slot] = new long[4];
+				}
+				if (ranks[slot] == hash) {
+					tuples[slot][component] = id;
+				}
+			}
+		}
+
+		long[][] tuples() {
+			List<long[]> selected = new ArrayList<>();
+			for (long[] tuple : tuples) {
+				if (tuple != null) {
+					selected.add(tuple);
+				}
+			}
+			return selected.toArray(long[][]::new);
+		}
 	}
 
 	static void deleteContents(Path directory) throws IOException {
@@ -206,18 +285,20 @@ final class ResolvedIdQuadSpool {
 		return directory.resolve(String.format(Locale.ROOT, "run-%020d.lz4", runId));
 	}
 
-	private record ComponentRecord(long ordinal, int component, long routeHash, byte[] key) {
-		long retainedBytes() {
-			return 64L + (key == null ? 0L : key.length);
-		}
-	}
-
 	private record ComponentRunResult(PartitionWork partition, long rows, boolean exhausted,
-			PartitionConcurrencyController.ChunkStart startedAt) {
+			PartitionConcurrencyController.ChunkStart startedAt, LookupBatch batch) {
 	}
 
 	/** One partition's finished resolved-component run, sorted by (ordinal, component). */
-	record PartitionRun(Path path, long rows, long bytes, String contentDigest) {
+	record PartitionRun(Path path, long rows, long bytes, String contentDigest, boolean compact) {
+		// Compact runs are disposable assembly inputs. The low 29 bits and tag fit a nonnegative int.
+		static final long LOCAL_MASK = (1L << 29) - 1;
+		static final int GROUP_MARKER = -1;
+		static final int PACKED_BYTES = Integer.BYTES + Long.BYTES;
+
+		PartitionRun(Path path, long rows, long bytes, String contentDigest) {
+			this(path, rows, bytes, contentDigest, false);
+		}
 	}
 
 	/**
@@ -230,7 +311,12 @@ final class ResolvedIdQuadSpool {
 		private final ComponentBucketCursor cursor;
 		private final Path runPath;
 		private final LookupCache cache;
+		private final byte[] row = new byte[3 * Long.BYTES];
 		private final MessageDigest digest;
+		private final QuadAssembler assembler;
+		private final boolean compact;
+		private final OrdinalSample sample;
+		private long groupBase;
 		private DataOutputStream output;
 		private long rows;
 		private boolean inFlight;
@@ -238,7 +324,7 @@ final class ResolvedIdQuadSpool {
 
 		private PartitionWork(int partition, PartitionValueDictionary.PartitionReader reader,
 				ComponentBucketCursor cursor, Path runPath, DataOutputStream output, LookupCache cache,
-				MessageDigest digest) {
+				MessageDigest digest, QuadAssembler assembler, boolean compact, OrdinalSample sample) {
 			this.partition = partition;
 			this.reader = reader;
 			this.cursor = cursor;
@@ -246,9 +332,38 @@ final class ResolvedIdQuadSpool {
 			this.output = output;
 			this.cache = cache;
 			this.digest = digest;
+			this.assembler = assembler;
+			this.compact = compact;
+			this.sample = sample;
 		}
 
-		/** Runs on the worker: streams up to one chunk of records through the dictionary into the run output. */
+		private void writeComponent(long ordinal, int component, long id) throws IOException {
+			if (assembler != null) {
+				assembler.accept(ordinal, component, id);
+			} else if (compact) {
+				if (sample != null) {
+					sample.accept(ordinal, component, id);
+				}
+				long base = ordinal & ~PartitionRun.LOCAL_MASK;
+				int offset = 0;
+				if (base != groupBase) {
+					groupBase = base;
+					INT_BE.set(row, 0, PartitionRun.GROUP_MARKER);
+					LONG_BE.set(row, Integer.BYTES, base);
+					offset = PartitionRun.PACKED_BYTES;
+				}
+				INT_BE.set(row, offset, (int) (ordinal & PartitionRun.LOCAL_MASK) << 2 | component);
+				LONG_BE.set(row, offset + Integer.BYTES, id);
+				output.write(row, 0, offset + PartitionRun.PACKED_BYTES);
+			} else {
+				LONG_BE.set(row, 0, ordinal);
+				LONG_BE.set(row, Long.BYTES, (long) component);
+				LONG_BE.set(row, 2 * Long.BYTES, id);
+				output.write(row);
+			}
+		}
+
+		/** Runs on the worker after any outstanding batches have drained in input order. */
 		private ChunkOutcome resolveChunk(long workBytes, long recordAllowanceBytes, int maxRecords,
 				BooleanSupplier cancellationSignal) throws IOException {
 			long chunkRows = 0L;
@@ -266,12 +381,8 @@ final class ResolvedIdQuadSpool {
 				if (chunkRows > 0L && nextBytes > recordAllowanceBytes) {
 					break;
 				}
-				ComponentRecord record = cursor.next();
-				long id = lookup(reader, cache, record.routeHash(), record.key(), record.ordinal(),
-						record.component());
-				output.writeLong(record.ordinal());
-				output.writeLong(record.component());
-				output.writeLong(id);
+				long id = cursor.resolve(reader, cache);
+				writeComponent(cursor.ordinal, cursor.component, id);
 				chunkRows++;
 				retained = Math.addExact(retained, nextBytes);
 				if (retained >= workBytes) {
@@ -282,8 +393,11 @@ final class ResolvedIdQuadSpool {
 			return new ChunkOutcome(chunkRows, retained, exhausted);
 		}
 
-		/** Ends the run output; returns its size in bytes. */
+		/** Ends the run or final spool output and returns its size in bytes. */
 		private long finishOutput() throws IOException {
+			if (assembler != null) {
+				assembler.finish();
+			}
 			DataOutputStream finishing = output;
 			output = null;
 			if (finishing != null) {
@@ -337,9 +451,118 @@ final class ResolvedIdQuadSpool {
 	}
 
 	/**
-	 * Resolves component partitions with one in-flight chunk per partition and as many partitions open as the resource
-	 * caps allow. A worker reads its partition's records itself and appends resolved tuples to that partition's single
-	 * run, so the phase writes one file per partition regardless of input size. A partition whose next record needs the
+	 * Experimental pipeline for a single resident partition. Only the coordinator touches the sequential input and
+	 * output. A slot remains occupied until all earlier slots are written, even if its worker finishes first.
+	 */
+	private static final class LookupWindow {
+		private final PartitionWork partition;
+		private final BooleanSupplier cancelled;
+		private final PartitionConcurrencyController controller;
+		private final ArrayDeque<LookupBatch> pending = new ArrayDeque<>();
+		private final int limit;
+		private final BulkTaskScheduler.ResourceLease reservation;
+
+		private LookupWindow(PartitionWork partition, BooleanSupplier cancelled,
+				PartitionConcurrencyController controller, int limit, BulkTaskScheduler.ResourceLease reservation) {
+			this.partition = partition;
+			this.cancelled = cancelled;
+			this.controller = controller;
+			this.limit = limit;
+			this.reservation = reservation;
+		}
+
+		private BulkTaskScheduler.AdaptiveWorkPoll<ComponentRunResult> request(long workId) {
+			// The entire window, including completed results, is covered by one coordinator lease.
+			return BulkTaskScheduler.AdaptiveWorkPoll.request(new BulkTaskScheduler.AdaptiveWorkRequest<>(
+					0L, 0, false, controller.chunkStarted().epochGeneration(), 1, lease -> {
+						LookupBatch batch = new LookupBatch();
+						batch.read(partition.cursor, cancelled);
+						pending.addLast(batch);
+						return new BulkTaskScheduler.AdaptivePreparedWork<>(workId, ignored -> {
+							var started = controller.chunkStarted();
+							batch.resolve(partition, cancelled);
+							return new BulkTaskScheduler.AdaptiveTaskResult<>(
+									new ComponentRunResult(partition, batch.size, false, started, batch), batch.bytes);
+						}, () -> {
+						});
+					}));
+		}
+
+		private void completed(LookupBatch batch) throws IOException {
+			batch.done = true;
+			while (!pending.isEmpty() && pending.getFirst().done) {
+				LookupBatch head = pending.removeFirst();
+				if (partition.assembler == null && !partition.compact) {
+					partition.output.write(head.rows, 0, head.size * LookupBatch.ROW_BYTES);
+				} else {
+					for (int i = 0; i < head.size; i++) {
+						int offset = i * LookupBatch.ROW_BYTES;
+						partition.writeComponent((long) LONG_BE.get(head.rows, offset),
+								Math.toIntExact((long) LONG_BE.get(head.rows, offset + Long.BYTES)),
+								(long) LONG_BE.get(head.rows, offset + 2 * Long.BYTES));
+					}
+				}
+				partition.rows = Math.addExact(partition.rows, head.size);
+			}
+		}
+	}
+
+	private static final class LookupBatch {
+		private static final int COUNT = 4096;
+		private static final int ROW_BYTES = 3 * Long.BYTES;
+		private static final long KEY_BYTES = 512L * 1024;
+		// Key allowance includes array headers. The cache references only keys from this batch.
+		private static final long SLOT_BYTES = KEY_BYTES + COUNT * (ROW_BYTES + 8L) + 64L * 1024;
+		private final byte[][] keys = new byte[COUNT][];
+		private final byte[] rows = new byte[COUNT * ROW_BYTES];
+		private int size;
+		private long bytes;
+		private boolean done;
+
+		private void read(ComponentBucketCursor cursor, BooleanSupplier cancelled) throws IOException {
+			while (size < COUNT) {
+				checkCancelled(cancelled);
+				long next = cursor.peekNextRecordRetainedBytes();
+				if (next < 0 || next > KEY_BYTES - bytes) {
+					break;
+				}
+				keys[size] = new byte[cursor.pendingLength];
+				cursor.readKey(keys[size]);
+				LONG_BE.set(rows, size * ROW_BYTES, cursor.ordinal);
+				LONG_BE.set(rows, size * ROW_BYTES + Long.BYTES, (long) cursor.component);
+				bytes += next;
+				size++;
+			}
+		}
+
+		private void resolve(PartitionWork partition, BooleanSupplier cancelled)
+				throws IOException {
+			LookupCache cache = new LookupCache(AdaptiveComponentSource.LOOKUP_CACHE_ENTRIES);
+			for (int i = 0; i < size; i++) {
+				checkCancelled(cancelled);
+				byte[] key = keys[i];
+				long hash = CanonicalTermCodec.routeHash64(key);
+				partition.cursor.checkRoute(hash);
+				long id = cache.lookup(hash, key);
+				if (id == 0L) {
+					id = partition.reader.lookup(key);
+					if (id == 0L) {
+						throw new IOException("Missing value-ID mapping for statement "
+								+ (long) LONG_BE.get(rows, i * ROW_BYTES) + " component "
+								+ (long) LONG_BE.get(rows, i * ROW_BYTES + Long.BYTES));
+					}
+					cache.put(hash, key, id);
+				}
+				LONG_BE.set(rows, i * ROW_BYTES + 2 * Long.BYTES, id);
+			}
+		}
+	}
+
+	/**
+	 * Normally resolves one chunk per partition. The opt-in lookup window can share a single reader when the next
+	 * partition cannot be admitted. Otherwise the scheduler opens as many independent partitions as the resource caps
+	 * allow. A worker reads its partition's records itself and appends resolved tuples to that partition's single run,
+	 * or directly to the ID-quad spool for a single resident partition. A partition whose next record needs the
 	 * exclusive memory floor while other partitions are open is deferred: its partial run is discarded and the whole
 	 * partition is resolved again on its own after every other partition finished.
 	 */
@@ -348,16 +571,27 @@ final class ResolvedIdQuadSpool {
 		private static final long MIN_RECORD_BYTES = 64L;
 		private static final long MAX_CHUNK_BYTES = 256L * 1024L;
 		private static final int LOOKUP_CACHE_ENTRIES = 1024;
+		// At most 24 KiB of hashes, IDs and references leave room for the assembler and its 40-byte row.
 		private static final long LOOKUP_CACHE_BYTES = 32L * 1024L;
 		private static final long TASK_FIXED_BYTES = 64L;
-		private static final long CURSOR_HEADER_BYTES = 64L;
+		// Header and output row, plus one reusable key per short length, including array overhead.
+		private static final long CURSOR_HEADER_BYTES = 256L + ComponentBucketCursor.MAX_REUSABLE_LENGTH
+				* (ComponentBucketCursor.MAX_REUSABLE_LENGTH + 32L);
 		private static final int PARTITION_FILE_DESCRIPTORS = 2;
 
 		private final CanonicalStagedInput staged;
 		private final PartitionValueDictionary dictionary;
+		private final PartitionValueDictionary.Admission admission;
+		private final int lookupWorkers;
+		private LookupWindow window;
 		private final Path runDirectory;
+		private final Path spoolPath;
+		private final BulkCodec spoolCodec;
+		private String spoolDigest;
 		private final BulkCodec inputCodec;
 		private final BulkCodec runCodec;
+		private final boolean compact;
+		private final OrdinalSample sample;
 		private final long memoryBudgetBytes;
 		private final long partitionBaseBytes;
 		private final BooleanSupplier cancellationSignal;
@@ -374,19 +608,27 @@ final class ResolvedIdQuadSpool {
 		private boolean closed;
 
 		private AdaptiveComponentSource(CanonicalStagedInput staged, PartitionValueDictionary dictionary,
-				Path runDirectory, BulkCodec runCodec, long memoryBudgetBytes, int maxOpenFiles,
-				BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-				PartitionConcurrencyController controller) {
+				Path runDirectory, Path spoolPath, BulkCompression compression, long memoryBudgetBytes,
+				int maxOpenFiles, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
+				PartitionConcurrencyController controller, boolean compact, OrdinalSample sample) {
 			this.staged = staged;
+			this.compact = compact;
+			this.sample = sample;
 			this.dictionary = dictionary;
+			this.admission = dictionary.new Admission();
+			this.lookupWorkers = Math.max(0, Math.min(scheduler.workerLimit(),
+					Integer.getInteger("rdf4j.lmdb.bulk.singlePartitionWorkers", 0)));
 			this.runDirectory = runDirectory;
+			this.spoolPath = spoolPath;
+			this.spoolCodec = compression.codecFor(BulkArtifact.ID_QUADS);
 			this.inputCodec = staged.componentCodec();
-			this.runCodec = runCodec;
+			this.runCodec = compression.codecFor(BulkArtifact.RESOLVED_COMPONENTS);
 			this.memoryBudgetBytes = memoryBudgetBytes;
 			this.cancellationSignal = cancellationSignal;
 			this.scheduler = scheduler;
 			this.controller = controller;
-			this.partitionBaseBytes = Math.addExact(
+			// Conservatively charge the shared sample to each admitted cursor.
+			this.partitionBaseBytes = (sample == null ? 0L : sample.bytes()) + Math.addExact(
 					Math.addExact(BulkLz4.concatenatedInputMemoryBytes(inputCodec), CURSOR_HEADER_BYTES),
 					Math.addExact(BulkLz4.mergeOutputMemoryBytes(runCodec), LOOKUP_CACHE_BYTES));
 			int workerCap = scheduler.workerLimit();
@@ -397,11 +639,45 @@ final class ResolvedIdQuadSpool {
 					descriptorCap);
 		}
 
+		// Prefer independent sequential streams while they fit. Otherwise share the sole resident reader.
+		private void startLookupWindow(PartitionWork partition) throws IOException {
+			if (lookupWorkers == 0 || (lookupWorkers == 1 && dictionary.partitionCount() > 1)
+					|| partitions.size() != 1 || deferredMode || !admission.fits()
+					|| (nextPartition < dictionary.partitionCount() && admission.canOpen(nextPartition))) {
+				return;
+			}
+			int slots = (int) Math.min(lookupWorkers,
+					(memoryBudgetBytes - partitionBaseBytes) / LookupBatch.SLOT_BYTES);
+			if (slots <= 0) {
+				return;
+			}
+			var reservation = scheduler.tryReserve(slots * LookupBatch.SLOT_BYTES, 0);
+			if (reservation != null) {
+				window = new LookupWindow(partition, cancellationSignal, controller, slots, reservation);
+				controller.setPhase(PartitionConcurrencyController.Phase.PRODUCING);
+			}
+		}
+
 		@Override
 		public BulkTaskScheduler.AdaptiveWorkPoll<ComponentRunResult> poll() throws IOException {
 			checkCancelled(cancellationSignal);
 			controller.sample();
 			while (true) {
+				if (window != null) {
+					if (window.pending.size() == window.limit) {
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
+					long next = window.partition.cursor.peekNextRecordRetainedBytes();
+					if (next >= 0 && next <= LookupBatch.KEY_BYTES) {
+						return window.request(nextWorkId++);
+					}
+					// Drain ordered output before closing the cursor or handing a large key to the memory floor.
+					if (!window.pending.isEmpty()) {
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
+					window.reservation.close();
+					window = null;
+				}
 				PartitionWork candidate = nextIdlePartition();
 				if (candidate != null) {
 					long firstRecordBytes = candidate.cursor.peekNextRecordRetainedBytes();
@@ -419,6 +695,10 @@ final class ResolvedIdQuadSpool {
 				int target = deferredMode ? 1 : controller.targetConcurrency();
 				if (partitions.size() < target && hasUnopenedPartition()) {
 					int partition = deferredMode ? deferred.peekFirst() : nextPartition;
+					if (!admission.canOpen(partition)) {
+						updateActivePartitionCount();
+						return BulkTaskScheduler.AdaptiveWorkPoll.waitForWork();
+					}
 					PartitionWork opened = openPartition(partition);
 					if (opened == null) {
 						updateActivePartitionCount();
@@ -430,6 +710,7 @@ final class ResolvedIdQuadSpool {
 						nextPartition++;
 					}
 					partitions.put(partition, opened);
+					startLookupWindow(opened);
 					continue;
 				}
 
@@ -451,6 +732,10 @@ final class ResolvedIdQuadSpool {
 
 		/** Called by the coordinator for every completed chunk. */
 		private void chunkCompleted(ComponentRunResult result) throws IOException {
+			if (result.batch() != null) {
+				window.completed(result.batch());
+				return;
+			}
 			PartitionWork partition = result.partition();
 			partition.inFlight = false;
 			inFlightTasks--;
@@ -528,7 +813,7 @@ final class ResolvedIdQuadSpool {
 												maxRecords, cancellationSignal);
 										return new BulkTaskScheduler.AdaptiveTaskResult<>(
 												new ComponentRunResult(partition, outcome.rows(), outcome.exhausted(),
-														started),
+														started, null),
 												outcome.retainedBytes(), () -> {
 												});
 									}, () -> {
@@ -552,16 +837,25 @@ final class ResolvedIdQuadSpool {
 			PartitionValueDictionary.PartitionReader reader = null;
 			BulkLz4.ConcatenatedFrames frames = null;
 			DataOutputStream output = null;
-			Path runPath = runPath(runDirectory, partition);
+			Path runPath = null;
 			try {
 				reader = dictionary.openPartition(partition, scheduler, lease);
+				admission.opened(reader);
+				// A single resident partition is already in statement order. Replace the run stream with the
+				// checkpoint stream only when its codec fits the existing two-handle cursor lease.
+				boolean direct = !compact && lookupWorkers > 0 && dictionary.partitionCount() == 1 && admission.fits()
+						&& BulkLz4.mergeOutputMemoryBytes(spoolCodec) <= BulkLz4.mergeOutputMemoryBytes(runCodec);
+				runPath = direct ? spoolPath : runPath(runDirectory, partition);
 				frames = BulkLz4.openConcatenated(staged.componentPath(partition), inputCodec, scheduler, lease);
 				MessageDigest digest = BulkArtifactIntegrity.newDigest();
-				output = BulkLz4.output(runPath, runCodec, scheduler, lease, digest);
+				output = BulkLz4.output(runPath, direct ? spoolCodec : runCodec, scheduler, lease, digest);
+				QuadAssembler assembler = direct
+						? new QuadAssembler(output, digest, staged.statements(), cancellationSignal)
+						: null;
 				ComponentBucketCursor cursor = new ComponentBucketCursor(partition, dictionary.partitionCount(),
 						frames, lease);
 				return new PartitionWork(partition, reader, cursor, runPath, output,
-						new LookupCache(LOOKUP_CACHE_ENTRIES), digest);
+						new LookupCache(LOOKUP_CACHE_ENTRIES), digest, assembler, compact, sample);
 			} catch (IOException | RuntimeException | Error failure) {
 				if (output != null) {
 					try {
@@ -580,6 +874,7 @@ final class ResolvedIdQuadSpool {
 				}
 				try {
 					if (reader != null) {
+						admission.released(reader);
 						reader.close();
 					}
 				} catch (RuntimeException closeFailure) {
@@ -601,11 +896,14 @@ final class ResolvedIdQuadSpool {
 
 		private void finishPartition(PartitionWork partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				long bytes = partition.finishOutput();
-				if (partition.rows > 0L) {
+				if (partition.assembler != null) {
+					spoolDigest = partition.assembler.contentDigest();
+				} else if (partition.rows > 0L) {
 					completedRuns.add(new PartitionRun(partition.runPath, partition.rows, bytes,
-							BulkArtifactIntegrity.finish(partition.digest)));
+							BulkArtifactIntegrity.finish(partition.digest), compact));
 				} else {
 					Files.deleteIfExists(partition.runPath);
 				}
@@ -617,6 +915,7 @@ final class ResolvedIdQuadSpool {
 
 		private void deferPartition(PartitionWork partition) throws IOException {
 			partitions.remove(partition.partition);
+			admission.released(partition.reader);
 			try {
 				partition.close();
 			} finally {
@@ -641,6 +940,10 @@ final class ResolvedIdQuadSpool {
 				return;
 			}
 			closed = true;
+			if (window != null) {
+				window.reservation.close();
+				window = null;
+			}
 			IOException failure = null;
 			for (PartitionWork partition : new ArrayList<>(partitions.values())) {
 				try {
@@ -660,19 +963,18 @@ final class ResolvedIdQuadSpool {
 		}
 	}
 
-	private record ComponentBucketHeader(long ordinal, int component, int keyLength) {
-		long retainedBytes() {
-			return 64L + keyLength;
-		}
-	}
-
 	private static final class ComponentBucketCursor implements AutoCloseable {
 		private final int partition;
 		private final int partitionCount;
 		private final BulkLz4.ConcatenatedFrames frames;
 		private final BulkTaskScheduler.ResourceLease lease;
 		private DataInputStream frame;
-		private ComponentBucketHeader pending;
+		private static final int MAX_REUSABLE_LENGTH = 128;
+		private final byte[][] scratch = new byte[MAX_REUSABLE_LENGTH + 1][];
+		private final byte[] header = new byte[StagedComponentBuckets.RECORD_HEADER_BYTES];
+		private long ordinal = -1L;
+		private int component;
+		private int pendingLength;
 		private boolean exhausted;
 		private boolean inputClosed;
 		private boolean closed;
@@ -691,8 +993,8 @@ final class ResolvedIdQuadSpool {
 
 		private long peekNextRecordRetainedBytes() throws IOException {
 			ensureOpen();
-			if (pending != null) {
-				return pending.retainedBytes();
+			if (pendingLength != 0) {
+				return 64L + pendingLength;
 			}
 			int first = readRecordStartByte();
 			if (first < 0) {
@@ -700,37 +1002,71 @@ final class ResolvedIdQuadSpool {
 				return -1L;
 			}
 			try {
-				long ordinal = readLongWithFirstByte(first);
-				int component = frame.readUnsignedByte();
-				int keyLength = frame.readInt();
-				if (component >= COMPONENTS || keyLength <= 0 || keyLength > MAX_KEY_BYTES) {
+				header[0] = (byte) first;
+				frame.readFully(header, 1, header.length - 1);
+				long nextOrdinal = (long) LONG_BE.get(header, 0);
+				int nextComponent = Byte.toUnsignedInt(header[Long.BYTES]);
+				int length = (int) INT_BE.get(header, Long.BYTES + 1);
+				if (nextComponent >= COMPONENTS || length <= 0 || length > MAX_KEY_BYTES) {
 					throw new IOException("Malformed staged component record in partition " + partition);
 				}
-				pending = new ComponentBucketHeader(ordinal, component, keyLength);
-				return pending.retainedBytes();
+				// Validate in source order before the serial sorter can conceal a swapped component.
+				if (nextOrdinal < 0 || nextOrdinal < ordinal
+						|| (nextOrdinal == ordinal && nextComponent <= component)) {
+					throw new IOException("Out-of-order staged component in partition " + partition
+							+ " at statement " + nextOrdinal + " component " + nextComponent);
+				}
+				ordinal = nextOrdinal;
+				component = nextComponent;
+				pendingLength = length;
+				return 64L + length;
 			} catch (EOFException truncated) {
 				throw new IOException("Truncated component bucket record in partition " + partition, truncated);
 			}
 		}
 
-		private ComponentRecord next() throws IOException {
-			if (peekNextRecordRetainedBytes() < 0L) {
-				return null;
+		/** Consume the pending key only after the worker has reserved enough space for it. */
+		private long resolve(PartitionValueDictionary.PartitionReader reader, LookupCache cache) throws IOException {
+			int length = pendingLength;
+			byte[] key = length <= MAX_REUSABLE_LENGTH ? scratch[length] : null;
+			if (key == null) {
+				key = new byte[length];
 			}
-			ComponentBucketHeader header = pending;
-			byte[] key = new byte[header.keyLength()];
-			long routeHash;
+			readKey(key);
+			long routeHash = CanonicalTermCodec.routeHash64(key);
+			checkRoute(routeHash);
+			long id = cache.lookup(routeHash, key);
+			if (id == 0L) {
+				id = reader.lookup(key);
+				if (id == 0L) {
+					throw new IOException("Missing value-ID mapping for statement " + ordinal + " component "
+							+ component);
+				}
+				// The cache now owns this key. Only the displaced key can be reused.
+				if (length <= MAX_REUSABLE_LENGTH) {
+					scratch[length] = null;
+				}
+				key = cache.put(routeHash, key, id);
+			}
+			if (key != null && key.length <= MAX_REUSABLE_LENGTH) {
+				scratch[key.length] = key;
+			}
+			return id;
+		}
+
+		private void checkRoute(long routeHash) throws IOException {
+			if (((int) routeHash & (partitionCount - 1)) != partition) {
+				throw new IOException("Staged component route hash mismatch in partition " + partition);
+			}
+		}
+
+		private void readKey(byte[] key) throws IOException {
 			try {
 				frame.readFully(key);
-				routeHash = CanonicalTermCodec.routeHash64(key);
-				if (((int) routeHash & (partitionCount - 1)) != partition) {
-					throw new IOException("Staged component route hash mismatch in partition " + partition);
-				}
 			} catch (EOFException truncated) {
 				throw new IOException("Truncated staged component key in partition " + partition, truncated);
 			}
-			pending = null;
-			return new ComponentRecord(header.ordinal(), header.component(), routeHash, key);
+			pendingLength = 0;
 		}
 
 		private void closeInput() throws IOException {
@@ -757,7 +1093,7 @@ final class ResolvedIdQuadSpool {
 				}
 			}
 			frame = null;
-			pending = null;
+			pendingLength = 0;
 			if (failure != null) {
 				throw failure;
 			}
@@ -779,14 +1115,6 @@ final class ResolvedIdQuadSpool {
 				frame = frames.frame();
 			}
 			return -1;
-		}
-
-		private long readLongWithFirstByte(int first) throws IOException {
-			long value = (long) first << 56;
-			for (int shift = 48; shift >= 0; shift -= 8) {
-				value |= (long) frame.readUnsignedByte() << shift;
-			}
-			return value;
 		}
 
 		private void ensureOpen() throws IOException {
@@ -845,20 +1173,6 @@ final class ResolvedIdQuadSpool {
 		}
 	}
 
-	private static long lookup(PartitionValueDictionary.PartitionReader reader, LookupCache cache, long routeHash,
-			byte[] key, long ordinal, int component) throws IOException {
-		long id = cache.lookup(routeHash, key);
-		if (id == 0L) {
-			id = reader.lookup(key);
-			if (id == 0L) {
-				throw new IOException(
-						"Missing value-ID mapping for statement " + ordinal + " component " + component);
-			}
-			cache.put(routeHash, key, id);
-		}
-		return id;
-	}
-
 	Path path() {
 		return path;
 	}
@@ -898,10 +1212,10 @@ final class ResolvedIdQuadSpool {
 	 */
 	private static final class QuadAssembler implements AutoCloseable {
 		private final DataOutputStream output;
-		private final MessageDigest digest = BulkArtifactIntegrity.newDigest();
+		private final MessageDigest digest;
 		private final long statements;
 		private final BooleanSupplier cancellationSignal;
-		private final long[] ids = new long[COMPONENTS];
+		private final byte[] row = new byte[(COMPONENTS + 1) * Long.BYTES];
 		private long currentOrdinal = -1L;
 		private long previousOrdinal = -1L;
 		private int nextComponent;
@@ -909,15 +1223,26 @@ final class ResolvedIdQuadSpool {
 
 		private QuadAssembler(Path spoolPath, long statements, BulkCompression compression,
 				BooleanSupplier cancellationSignal) throws IOException {
+			this.digest = BulkArtifactIntegrity.newDigest();
 			this.output = BulkLz4.output(spoolPath, compression.codecFor(BulkArtifact.ID_QUADS), null, digest);
 			this.statements = statements;
 			this.cancellationSignal = cancellationSignal;
 		}
 
+		private QuadAssembler(DataOutputStream output, MessageDigest digest, long statements,
+				BooleanSupplier cancellationSignal) {
+			this.output = output;
+			this.digest = digest;
+			this.statements = statements;
+			this.cancellationSignal = cancellationSignal;
+		}
+
 		private void accept(long[] tuple) throws IOException {
+			accept(tuple[0], Math.toIntExact(tuple[1]), tuple[2]);
+		}
+
+		private void accept(long ordinal, int component, long id) throws IOException {
 			checkCancelled(cancellationSignal);
-			long ordinal = tuple[0];
-			int component = Math.toIntExact(tuple[1]);
 			if (ordinal != currentOrdinal) {
 				completeCurrent();
 				if (ordinal < 0L || ordinal <= previousOrdinal) {
@@ -931,7 +1256,7 @@ final class ResolvedIdQuadSpool {
 				throw new IOException("Resolved component sequence expected statement " + ordinal + " component "
 						+ nextComponent + " but got statement " + ordinal + " component " + component);
 			}
-			ids[component] = tuple[2];
+			LONG_BE.set(row, (component + 1) * Long.BYTES, id);
 			nextComponent++;
 		}
 
@@ -944,12 +1269,10 @@ final class ResolvedIdQuadSpool {
 						"Resolved statement " + currentOrdinal + " is missing component " + nextComponent);
 			}
 			if (nextComponent == COMPONENTS - 1) {
-				ids[COMPONENTS - 1] = 0L;
+				LONG_BE.set(row, COMPONENTS * Long.BYTES, 0L);
 			}
-			output.writeLong(assembled);
-			for (long id : ids) {
-				output.writeLong(id);
-			}
+			LONG_BE.set(row, 0, assembled);
+			output.write(row);
 			assembled++;
 			previousOrdinal = currentOrdinal;
 			currentOrdinal = -1L;
@@ -1003,14 +1326,16 @@ final class ResolvedIdQuadSpool {
 			return keys[slot] != null && hashes[slot] == hash && Arrays.equals(keys[slot], key) ? ids[slot] : 0L;
 		}
 
-		private void put(long hash, byte[] key, long id) {
+		private byte[] put(long hash, byte[] key, long id) {
 			if (key.length > 1024) {
-				return;
+				return null;
 			}
 			int slot = slot(hash);
+			byte[] displaced = keys[slot];
 			hashes[slot] = hash;
 			keys[slot] = key;
 			ids[slot] = id;
+			return displaced;
 		}
 	}
 }

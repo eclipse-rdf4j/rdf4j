@@ -52,7 +52,7 @@ public final class TypeMatrixTargetBatch {
 		if (size == CAPACITY) {
 			return false;
 		}
-		int idType = ValueIds.getIdType(target);
+		int idType = ValueIds.physicalType(target);
 		if (size == 0) {
 			uniformIdType = idType;
 		} else if (uniformIdType != idType) {

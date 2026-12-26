@@ -97,7 +97,7 @@ public final class LmdbDataFileHeaderBufferTest {
 		if (!Boolean.getBoolean(PROBE_PROPERTY)) {
 			throw new IllegalStateException("This class is a child-JVM probe");
 		}
-		runProbe();
+		runProbe(Path.of(args[0]));
 		System.out.println(COMPLETE_MARKER);
 	}
 
@@ -106,6 +106,7 @@ public final class LmdbDataFileHeaderBufferTest {
 		List<String> command = new ArrayList<>();
 		command.add(javaBinary);
 		command.add("-ea");
+		command.add("-Djava.io.tmpdir=" + output.getParent().toAbsolutePath());
 		command.add("-XX:-CreateCoredumpOnCrash");
 		command.add("-XX:ErrorFile=" + output.getParent().resolve("hs_err_pid%p.log"));
 		command.add("--enable-native-access=ALL-UNNAMED");
@@ -113,13 +114,14 @@ public final class LmdbDataFileHeaderBufferTest {
 		command.add("-cp");
 		command.add(System.getProperty("java.class.path"));
 		command.add(LmdbDataFileHeaderBufferTest.class.getName());
+		command.add(output.getParent().toAbsolutePath().toString());
 		return new ProcessBuilder(command)
 				.redirectErrorStream(true)
 				.redirectOutput(output.toFile())
 				.start();
 	}
 
-	private static void runProbe() throws Exception {
+	private static void runProbe(Path testDirectory) throws Exception {
 		Path directory = Files.createTempDirectory("rdf4j-lmdb-header-buffer");
 		List<LmdbDataFile> warmupReaders = new ArrayList<>();
 		List<LmdbDataFile> measuredReaders = new ArrayList<>();
@@ -131,6 +133,8 @@ public final class LmdbDataFileHeaderBufferTest {
 		AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 		Throwable primaryFailure = null;
 		try {
+			assertEquals(testDirectory.toRealPath(), directory.toRealPath().getParent(),
+					"The parent test must own the probe files even if the JVM crashes");
 			List<Path> dataFiles = writeSyntheticFiles(directory);
 			for (int index = 0; index < WARMUP_READER_COUNT; index++) {
 				ByteOrder order = index % 2 == 0 ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN;

@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Planner;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -43,7 +44,7 @@ final class LmdbNativeFactorAlgebra {
 
 	static boolean enabled() {
 		return LmdbNativePackedFtree.enabled() && LmdbNativeFactorRows.enabled()
-				&& !"false".equals(System.getProperty("rdf4j.lmdb.packedFtree.algebra.enabled"));
+				&& LmdbRuntimeProperties.active().packedFtreeAlgebraEnabled();
 	}
 
 	/** Structural admission only: never opens storage, evaluates an expression or changes the entry row. */
@@ -130,6 +131,11 @@ final class LmdbNativeFactorAlgebra {
 				return LmdbNativeFactorRows.scalar(new FilterCursor(
 						logical(openOrdered(filter.arg, row), row), filter.filter, row), row.slots.length);
 			}
+			// Expressions and projected aliases can enter through factor algebra without opening FilterPlan.
+			var pages = LmdbNativePageFilterCursor.tryOpen(filter.arg, filter.filter, filter.filterMask, row);
+			if (pages != null) {
+				return LmdbNativeFactorRows.scalar(pages, row.slots.length);
+			}
 			LmdbNativeFactorCursor input = open(filter.arg, row);
 			try {
 				return LmdbNativeFactorRows.restrict(input, filter.filter, row, reads);
@@ -188,6 +194,18 @@ final class LmdbNativeFactorAlgebra {
 		}
 	}
 
+	/**
+	 * Bindings an inner or optional join observes from its left input, given downstream reads. Unknown downstream
+	 * reads, or a right side that is not encounter-order replay safe (the join then scalarizes its left input), demand
+	 * everything.
+	 */
+	static long leftDemand(SlotPlan right, long reads) {
+		if (reads == -1L || !SlotPlan.encounterOrderReplaySafe(right)) {
+			return -1L;
+		}
+		return reads | memoReadMask(right) | right.producedMask();
+	}
+
 	private static LmdbNativeFactorCursor join(SlotPlan leftPlan, SlotPlan rightPlan, RowState row,
 			boolean optional) throws IOException {
 		boolean replaySafe = SlotPlan.encounterOrderReplaySafe(rightPlan);
@@ -196,7 +214,7 @@ final class LmdbNativeFactorAlgebra {
 		try {
 			// Reads include correlation; writes include compatibility with a nullable UNION/OPTIONAL binding.
 			// Unknown reads expand everything, but do not grant permission to coalesce effectful invocations.
-			long demand = memoReadMask(rightPlan) | rightPlan.producedMask();
+			long demand = replaySafe ? leftDemand(rightPlan, 0L) : memoReadMask(rightPlan) | rightPlan.producedMask();
 			return new Joined(LmdbNativeFactorRows.expand(left, row, demand), rightPlan, row, optional);
 		} catch (RuntimeException | Error failure) {
 			closeSuppressing(left, failure);
@@ -614,8 +632,24 @@ final class LmdbNativeFactorAlgebra {
 	}
 
 	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		return aggregateQuote(input, row, groups, aggregates, null);
+	}
+
+	/**
+	 * Serial aggregate quote. A composite input (FILTER, OPTIONAL or JOIN over a basic graph pattern) is priced per
+	 * projected factor of {@code leafPlan}, or of the serially planned leaf when it is null.
+	 */
+	static LmdbNativeCostQuote aggregateQuote(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates,
+			LmdbNativePackedFtree.Plan leafPlan) {
 		LmdbNativeCostQuote ordinary = aggregateMorselQuote(input, row, groups, aggregates);
-		if (!(input instanceof ExtensionPlan) || SlotPlan.requiresPhysicalCells(input)) {
+		if (SlotPlan.requiresPhysicalCells(input)) {
+			return ordinary;
+		}
+		LmdbNativeCostQuote composite = compositeQuote(input, row, groups, aggregates, leafPlan, ordinary);
+		if (composite != null) {
+			return composite;
+		}
+		if (!(input instanceof ExtensionPlan)) {
 			return ordinary;
 		}
 
@@ -656,6 +690,162 @@ final class LmdbNativeFactorAlgebra {
 		}
 		return new LmdbNativeCostQuote(LmdbNativeCostVector.point(Feature.OPEN, 1D), streaming.build(),
 				ordinary.outputRows(), false, false);
+	}
+
+	/**
+	 * Prices a left spine of FILTER, BIND, OPTIONAL and JOIN operators over a packed leaf by the factors the leaf
+	 * projects on the demanded slots, instead of by logical left row. Null when the shape is not supported.
+	 */
+	private static LmdbNativeCostQuote compositeQuote(SlotPlan input, RowState row, int[] groups,
+			AggregateSpec[] aggregates, LmdbNativePackedFtree.Plan leafPlan, LmdbNativeCostQuote ordinary) {
+		if (row.source == null) {
+			return null;
+		}
+		AggregateSpec[] effective = LmdbNativePackedAlgebraAggregate.requiresOrderedInput(input, row, aggregates)
+				? aggregates
+				: normalizeWeightedCounts(input, aggregates);
+		long demand = weightedAggregateReads(groups, effective);
+		if (demand < 0L) {
+			return null;
+		}
+		record Step(SlotPlan operator, long outputDemand) {
+		}
+		List<Step> spine = new ArrayList<>();
+		boolean composite = false;
+		SlotPlan leaf = input;
+		while (true) {
+			long outputDemand = demand;
+			if (leaf instanceof ExtensionPlan extension) {
+				demand = weightedExtensionReads(extension, demand);
+				spine.add(new Step(leaf, outputDemand));
+				leaf = extension.arg;
+			} else if (leaf instanceof FilterPlan filter) {
+				long filterReads = filter.groupedReadMask();
+				if (filterReads < 0L) {
+					return null;
+				}
+				demand |= filterReads;
+				spine.add(new Step(leaf, outputDemand));
+				composite = true;
+				leaf = filter.arg;
+			} else if (leaf instanceof LeftJoinPlan optional && optional.lexicalSharedSlots == null
+					&& optional.lexicalProblemSlots == null) {
+				demand = leftDemand(optional.right, demand);
+				spine.add(new Step(leaf, outputDemand));
+				composite = true;
+				leaf = optional.left;
+			} else if (leaf instanceof JoinPlan join) {
+				demand = leftDemand(join.right, demand);
+				spine.add(new Step(leaf, outputDemand));
+				composite = true;
+				leaf = join.left;
+			} else {
+				break;
+			}
+			if (demand < 0L) {
+				return null;
+			}
+		}
+		if (!composite) {
+			return null;
+		}
+		MultiJoinPlan anchor;
+		if (leaf instanceof PatternPlan pattern) {
+			anchor = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
+		} else if (leaf instanceof MultiJoinPlan join) {
+			anchor = join;
+		} else {
+			return null;
+		}
+		var packed = leafPlan != null ? leafPlan
+				: Planner.plan(anchor, row, LmdbNativeAggregateCompiler.slotsOf(anchor.producedMask()));
+		if (packed == null) {
+			return null;
+		}
+		LmdbNativeCostQuote leafQuote = LmdbNativePackedFtreeQuote.quote(packed, row,
+				LmdbNativePackedFtreeQuote.Site.AGGREGATE, demand, Double.NaN);
+		double factors = LmdbNativePackedFtreeQuote.projectedFactors(packed, row, demand);
+		if (leafQuote == null || Double.isNaN(factors)) {
+			return null;
+		}
+		long mask = row.boundMask();
+		// Like the pricing this replaces, charge no chunk OPEN for the leaf itself; its eager root work still counts.
+		LmdbNativeCostVector.Builder leafStartup = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			if (feature != Feature.OPEN) {
+				leafStartup.add(feature, leafQuote.startup().low(feature), leafQuote.startup().expected(feature),
+						leafQuote.startup().high(feature));
+			}
+		}
+		LmdbNativeCostVector startup = leafStartup.build();
+		// The leaf quote prices its own per-lane group updates; they are charged once below instead.
+		LmdbNativeCostVector.Builder work = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			if (feature != Feature.GROUP_UPDATE) {
+				work.add(feature, leafQuote.streaming().low(feature), leafQuote.streaming().expected(feature),
+						leafQuote.streaming().high(feature));
+			}
+		}
+		LmdbNativeCostVector total = work.build();
+		// Operators never coarsen factors, and demand only grows towards the leaf, so every operator sees at
+		// least the leaf's projected factors; a right side multiplies them from there on.
+		double running = factors;
+		for (int i = spine.size() - 1; i >= 0; i--) {
+			Step step = spine.get(i);
+			SlotPlan operator = step.operator();
+			if (operator instanceof FilterPlan filter) {
+				total = total.plus(LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, 1D)
+						.plus(NativeScalarCosts.additionalFilter(filter.filter))
+						.scale(running));
+			} else if (operator instanceof ExtensionPlan extension) {
+				total = total.plus(LmdbNativeCostVector.point(Feature.INTERPRETED_ROW, extension.copies.length)
+						.plus(NativeScalarCosts.additionalCopies(extension.copies))
+						.scale(running));
+			} else {
+				SlotPlan left = operator instanceof LeftJoinPlan optional ? optional.left : ((JoinPlan) operator).left;
+				SlotPlan right = operator instanceof LeftJoinPlan optional ? optional.right
+						: ((JoinPlan) operator).right;
+				long rightMask = mask | left.producedMask();
+				double matches = LmdbNativeCostVectors.rows(right, row, rightMask);
+				if (Double.isNaN(matches)) {
+					return null;
+				}
+				List<BoundPattern> patterns = new ArrayList<>();
+				LmdbNativeCostVector probe;
+				boolean weightOnly = false;
+				if (LmdbNativePackedFtree.borrowedFactorsEnabled() && !row.encounterOrderRequired
+						&& !row.directLmdbSweep && collectBoundPatterns(right, mask | SlotPlan.assuredMask(left),
+								patterns)
+						&& patterns.stream()
+								.allMatch(p -> row.source.adjacencyKeyDomainCardinality(p.predicate, p.bySubject)
+										.isPresent())) {
+					startup = startup.plus(LmdbNativeCostVector.point(Feature.OPEN, patterns.size()));
+					probe = LmdbNativeCostVector.point(Feature.INDEX_SEEK, patterns.size())
+							.plus(LmdbNativeCostVector.point(Feature.BATCH_ROW, patterns.size()));
+					// An outer filter, extension or later join can still expand a borrowed column
+					// before COUNT(*). Reading its already-bound key does not require expansion.
+					weightOnly = groups.length == 0 && allWildcardCounts(effective)
+							&& patterns.stream().noneMatch(p -> (step.outputDemand() & (1L << p.output)) != 0);
+				} else {
+					probe = LmdbNativeCostVectors.plan(right, row, rightMask, Feature.BATCH_ROW)
+							.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
+				}
+				total = total.plus(probe.scale(running));
+				// an OPTIONAL keeps its left factor when nothing matches
+				if (!weightOnly) {
+					running *= operator instanceof LeftJoinPlan ? Math.max(1D, matches) : matches;
+				}
+			}
+		}
+		total = total.plus(LmdbNativeCostVector.point(Feature.GROUP_UPDATE, running));
+		total = total.plus(LmdbNativeCostVector.point(Feature.DECODED_ROW, running));
+		// A source that declines to lend a run keeps the full traversal ceiling.
+		LmdbNativeCostVector.Builder streaming = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double high = Math.max(total.high(feature), ordinary.streaming().high(feature));
+			streaming.add(feature, 0D, Math.min(total.expected(feature), high), high);
+		}
+		return new LmdbNativeCostQuote(startup, streaming.build(), ordinary.outputRows(), false, false);
 	}
 
 	private static LmdbNativeCostQuote aggregateMorselQuote(SlotPlan input, RowState row, int[] groups,

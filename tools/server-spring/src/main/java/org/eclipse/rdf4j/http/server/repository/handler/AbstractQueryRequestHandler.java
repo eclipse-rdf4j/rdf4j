@@ -79,6 +79,12 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 
 	private final QueryCircuitBreaker queryCircuitBreaker = QueryCircuitBreaker.getInstance();
 
+	private final ScopedValue<NegotiatedFactory> negotiatedFactory = ScopedValue.newInstance();
+
+	private record NegotiatedFactory(HttpServletRequest request, HttpServletResponse response,
+			FileFormatServiceRegistry<? extends FileFormat, ?> registry, Object factory) {
+	}
+
 	public AbstractQueryRequestHandler(RepositoryResolver repositoryResolver) {
 		this.repositoryResolver = repositoryResolver;
 	}
@@ -297,8 +303,8 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 					}
 				}
 
-				ModelAndView modelAndView = getModelAndView(request, response, headersOnly, repositoryCon, view,
-						queryResponse, registry, breakerHandle);
+				ModelAndView modelAndView = createQueryModel(request, response, headersOnly, repositoryCon, view,
+						queryResponse, registry, breakerHandle, preparedResponse);
 				if (preparedResponse != null) {
 					modelAndView.addObject(QueryResultView.FACTORY_KEY, preparedResponse.factory);
 					modelAndView.addObject(QueryResultView.RESPONSE_HEARTBEAT_KEY, preparedResponse.heartbeat);
@@ -648,6 +654,20 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 	abstract protected Query getQuery(HttpServletRequest request, RepositoryConnection repositoryCon,
 			String queryString) throws IOException, HTTPException;
 
+	private ModelAndView createQueryModel(HttpServletRequest request, HttpServletResponse response,
+			boolean headersOnly, RepositoryConnection connection, View view, Object result,
+			FileFormatServiceRegistry<? extends FileFormat, ?> registry, QueryCircuitBreakerHandle breakerHandle,
+			PreparedResponse prepared) throws ClientHTTPException {
+		if (prepared == null) {
+			return getModelAndView(request, response, headersOnly, connection, view, result, registry, breakerHandle);
+		}
+		// Keep both protected model hooks in the call chain. The heartbeat has already selected and opened a writer.
+		var selection = new NegotiatedFactory(request, response, registry, prepared.factory);
+		return ScopedValue.where(negotiatedFactory, selection)
+				.call(() -> getModelAndView(request, response, headersOnly, connection, view, result, registry,
+						breakerHandle));
+	}
+
 	protected ModelAndView getModelAndView(
 			HttpServletRequest request, HttpServletResponse response,
 			boolean headersOnly, RepositoryConnection repositoryCon, View view, Object queryResult,
@@ -656,7 +676,12 @@ public abstract class AbstractQueryRequestHandler implements QueryRequestHandler
 		Map<String, Object> model = new HashMap<>();
 		model.put(QueryResultView.FILENAME_HINT_KEY, "query-result");
 		model.put(QueryResultView.QUERY_RESULT_KEY, queryResult);
-		model.put(QueryResultView.FACTORY_KEY, ProtocolUtil.getAcceptableService(request, response, registry));
+		NegotiatedFactory selection = negotiatedFactory.isBound() ? negotiatedFactory.get() : null;
+		Object factory = selection != null && selection.request == request && selection.response == response
+				&& selection.registry == registry && !headersOnly
+						? selection.factory
+						: ProtocolUtil.getAcceptableService(request, response, registry);
+		model.put(QueryResultView.FACTORY_KEY, factory);
 		model.put(QueryResultView.HEADERS_ONLY, headersOnly);
 		model.put(QueryResultView.CONNECTION_KEY, repositoryCon);
 

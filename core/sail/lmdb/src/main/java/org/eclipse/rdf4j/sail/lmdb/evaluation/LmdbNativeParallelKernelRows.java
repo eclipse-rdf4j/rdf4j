@@ -23,6 +23,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -36,8 +37,12 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.ReadOperationClosedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.RowWork;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedRow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
@@ -47,6 +52,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindowCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRangeClaims.KeyWindows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -85,7 +91,7 @@ final class LmdbNativeParallelKernelRows {
 	}
 
 	static boolean enabled() {
-		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+		return LmdbRuntimeProperties.active().irKernelParallelEnabled();
 	}
 
 	/** Number of independent kernel instances for an adjacency root, shared with cost-only DISTINCT merge pricing. */
@@ -512,12 +518,27 @@ final class LmdbNativeParallelKernelRows {
 			}
 			NativeLmdbQuerySource.ParallelSource[] sources;
 			ConcurrentLinkedQueue<long[]> ranges;
+			boolean pageWindows;
 			try {
 				// Position immutable work before opening worker readers or reserving build memory. A
 				// failed or cancelled directory lookup owns only the task reservation at this point.
-				ranges = rootScan >= 0 || composedWork != null ? null
-						: LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
-								rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency]);
+				// Page windows expose complete shard bounds. Ranked or bounded streams retain key order.
+				pageWindows = false;
+				ranges = null;
+				if (rootScan < 0 && composedWork == null) {
+					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
+					if (view != null && hashBytesPerWorker == 0L && unrestrictedRows(row, emit)
+							&& !bindings.adjacencies[rootAdjacency].bySubject
+							&& LmdbNativeKernelPartitions.integerShardFilter(lowered, false)) {
+						ranges = LmdbNativeKernelPartitions.pageRanges(rootAdjacency, view, threads,
+								rangesPerWorker(false));
+						pageWindows = ranges != null;
+					}
+					if (!pageWindows) {
+						ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(rank != null),
+								view);
+					}
+				}
 				sources = row.source.openParallelSources(threads);
 			} catch (IOException e) {
 				reservation.close();
@@ -533,6 +554,20 @@ final class LmdbNativeParallelKernelRows {
 			// Hash-build kernels replicate the table per worker. Reserve the conservative physical ceiling for every
 			// replica before starting a worker, so an underestimated input cannot exceed the shared ledger later.
 			Reservation workerMemory = subquery == null ? null : subquery.memory();
+			if (pageWindows) {
+				// A worker that is refused its buffer enumerates keys instead, which a page window cannot do, and by
+				// then other workers have delivered rows. Hold one buffer per worker, or hand out key windows.
+				int retained = lowered.kernel.producerSchedules
+						.forNode(LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline))
+						.retainedColumns();
+				workerMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserve(threads * KernelProjectionCursor.bufferBytes(retained), null);
+				if (workerMemory == null) {
+					pageWindows = false;
+					ranges = LmdbNativeKernelPartitions.ranges(rootKeys, threads, rangesPerWorker(false),
+							queryViews[rootAdjacency]);
+				}
+			}
 			if (hashBytesPerWorker > 0L) {
 				long hashBytes = hashBytesPerWorker > Long.MAX_VALUE / threads
 						? Long.MAX_VALUE
@@ -548,11 +583,13 @@ final class LmdbNativeParallelKernelRows {
 			}
 			LmdbNativeKernelIr.Kernel workerKernelFinal = workerKernel;
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
+			int fillRows = LmdbNativeKernelExecution.boundedScanFill(arg, row, FILL_ROWS);
 			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
+					pageWindows,
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
-					workerMemory, rank);
+					workerMemory, rank, fillRows);
 			transferred = cursor != null;
 			return cursor;
 		} finally {
@@ -566,9 +603,14 @@ final class LmdbNativeParallelKernelRows {
 	static final String DONATION_WINDOW_KEYS = "rdf4j.lmdb.nativeParallel.donationWindowKeys";
 	static final AtomicLong DONATION_GROUPS = new AtomicLong();
 
+	private static boolean unrestrictedRows(RowState row, Emit emit) {
+		return !row.encounterOrderRequired && !row.remainingDemand().bounded() && !emit.distinct
+				&& emit.mods.orderKeys == null && emit.mods.offset == 0L && emit.mods.limit < 0L;
+	}
+
 	private static KeyWindows rowDonation(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency,
 			Queue<long[]> windows, RowState row, Emit emit, int workers, NativeParallelRank ranking) {
-		int keys = Integer.getInteger(DONATION_WINDOW_KEYS, 0);
+		int keys = LmdbRuntimeProperties.active().nativeParallelDonationWindowKeys();
 		if (keys <= 0 || rootAdjacency < 0 || windows == null || ranking != null
 				|| emit.distinct || emit.mods.orderKeys != null || emit.mods.offset != 0L || emit.mods.limit >= 0L
 				|| row.encounterOrderRequired || row.remainingDemand().bounded() || lowered.bindings.needsHooks()
@@ -592,16 +634,17 @@ final class LmdbNativeParallelKernelRows {
 	 */
 	private static RowCursor start(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
-			ConcurrentLinkedQueue<long[]> ranges, LmdbRootScanPartition[] scanPartitions,
+			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			Supplier<JaninoKernel> kernelFactory, List<Morsel> composedWork,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit,
 			NativeTermAuthority distinctAuthority,
-			Reservation workerMemory, NativeParallelRank rank) {
-		// One work queue either way: key-ordinal windows over an adjacency or domain root, or planned scan ranges.
+			Reservation workerMemory, NativeParallelRank rank, int fillRows) {
+		// One work queue either way: page or key windows over an adjacency or domain root, or planned scan ranges.
 		Queue<Morsel> composedQueue = composedWork == null ? null : new ConcurrentLinkedQueue<>(composedWork);
-		var donation = composedQueue == null ? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
+		var donation = !pageWindows && composedQueue == null
+				? rowDonation(lowered, rootAdjacency, ranges, row, emit, threads, rank)
 				: null;
 		if (donation != null) {
 			DONATION_GROUPS.incrementAndGet();
@@ -609,7 +652,11 @@ final class LmdbNativeParallelKernelRows {
 		ConcurrentLinkedQueue<LmdbRootScanPartition> scanQueue = rootScan >= 0
 				? new ConcurrentLinkedQueue<>(java.util.Arrays.asList(scanPartitions))
 				: null;
-		ArrayBlockingQueue<Page> output = new ArrayBlockingQueue<>(threads * 2);
+		// Only independent, finite ordinal windows of a full terminal stream can prefer locality. In particular
+		// a short demand must retain the shared queue's ability to accept a burst from any one worker.
+		boolean preferRanges = ranges != null && donation == null && rank == null && row.terminalKernelOutput
+				&& unrestrictedRows(row, emit);
+		PageOutput output = new PageOutput(threads, preferRanges);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		AtomicReference<RuntimeException> ownerCancellation = new AtomicReference<>();
 		AtomicReference<Throwable> activationFailure = new AtomicReference<>();
@@ -621,8 +668,14 @@ final class LmdbNativeParallelKernelRows {
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		LmdbNativeProbeDeadline probeParent = LmdbNativeProbeDeadline.currentOrNull();
 		boolean dictionaryInput = rank != null || lowered.bindings.mayReadDictionary();
+		RowWork[] work = rank == null && emit.mods.orderKeys == null && RowWork.enabled(row)
+				? new RowWork[threads]
+				: null;
 		ArrayList<Future<?>> futures = new ArrayList<>(threads);
 		for (int w = 0; w < threads; w++) {
+			if (work != null) {
+				work[w] = new RowWork();
+			}
 			NativeLmdbQuerySource.ParallelSource source = sources[w];
 			Morsel firstArm = composedQueue == null ? null : composedQueue.remove();
 			// Stable rank ties need contiguous input in worker-index order. Assign one range before submitting.
@@ -669,11 +722,13 @@ final class LmdbNativeParallelKernelRows {
 										row.cancellation);
 								runWorker(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, source,
 										row, workerCancellation,
-										workerRanges, scanQueue, output, kernelFactory, failure, ownerCancellation,
+										workerRanges, pageWindows, scanQueue, output, kernelFactory, failure,
+										ownerCancellation,
 										cancelled,
 										composedQueue, firstArm, morselFactory,
 										startup,
-										startupReported, replayContext, ranking, workerIndex, donation);
+										startupReported, replayContext, ranking, workerIndex, donation, fillRows,
+										work == null ? null : work[workerIndex]);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -765,7 +820,7 @@ final class LmdbNativeParallelKernelRows {
 		PARALLEL_RUNS.incrementAndGet();
 		return new ParallelKernelRowCursor(row, lowered.bindings.columnEngineSlots, sources, reservation, output,
 				failure, ownerCancellation, cancelled, workerCancellation, tasks, threads, first, endedWorkers, emit,
-				distinctAuthority, workerMemory);
+				distinctAuthority, workerMemory, work, fusedParent);
 	}
 
 	private static void activateWorkerContext(NativeExecutionContext.WorkerTasks.Task worker,
@@ -853,7 +908,7 @@ final class LmdbNativeParallelKernelRows {
 	private static RowCursor startOrdered(LmdbNativeKernelLowering.Lowered lowered,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit, NativeTermAuthority distinctAuthority,
-			ArrayBlockingQueue<Page> output,
+			PageOutput output,
 			AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
 			AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 			NativeExecutionContext.WorkerTasks tasks,
@@ -957,15 +1012,15 @@ final class LmdbNativeParallelKernelRows {
 	private static void runWorker(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
 			NativeLmdbQuerySource source, RowState consumerRow, NativeCancellationToken workerCancellation,
-			Queue<long[]> ranges,
+			Queue<long[]> ranges, boolean pageWindows,
 			Queue<LmdbRootScanPartition> scanQueue,
-			ArrayBlockingQueue<Page> output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
+			PageOutput output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
 			NativeExecutionContext.WorkerContext replayContext, NativeParallelRank.Worker ranking, int workerIndex,
-			KeyWindows donation) throws IOException, InterruptedException {
+			KeyWindows donation, int fillRows, RowWork work) throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(workerIndex);
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		RowState workerRow = new RowState(source, consumerRow.layout, consumerRow.base,
@@ -1056,7 +1111,7 @@ final class LmdbNativeParallelKernelRows {
 				return;
 			}
 			int stride = lowered.kernel.stride();
-			long[] buffer = new long[stride * FILL_ROWS];
+			long[] buffer = new long[stride * fillRows];
 			Morsel pendingArm = firstArm;
 			while (!cancelled.get() && failure.get() == null
 					&& !workerRow.cancellation.isCancellationRequested()) {
@@ -1109,8 +1164,11 @@ final class LmdbNativeParallelKernelRows {
 						scanner.restrictRootScan(rootScan, scanPartition);
 					} else if (rootAdjacency >= 0) {
 						windowViews = views.clone();
-						windowViews[rootAdjacency] = new LmdbNativeKernelPartitions.KeyWindowView(views[rootAdjacency],
-								range[0], range[1]);
+						windowViews[rootAdjacency] = pageWindows
+								? new LmdbNativeKernelPartitions.PageWindowView(views[rootAdjacency], range[0],
+										range[1])
+								: new LmdbNativeKernelPartitions.KeyWindowView(views[rootAdjacency],
+										range[0], range[1]);
 					} else if (rootDomain >= 0) {
 						windowDomains = domains.window(rootDomain, range[0], range[1]);
 					} else {
@@ -1122,6 +1180,9 @@ final class LmdbNativeParallelKernelRows {
 					}
 					var context = bindings.context(windowViews, windowDomains, workerRow, hooks, scanner,
 							windowVariableViews);
+					if (pageWindows) {
+						context.withPrepaidMemory();
+					}
 					if (arm != null) {
 						arm.restrictPlan(context, bindings, workerRow);
 					}
@@ -1129,22 +1190,34 @@ final class LmdbNativeParallelKernelRows {
 						physical.bind(kernel.workCounters(), scanner);
 					}
 					LmdbNativeJaninoCodegen.bind(kernel, context, "irKernelParallel");
+					long rangeStart = range == null ? 0L : range[0];
 					int filled;
-					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, FILL_ROWS,
+					while ((filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, fillRows,
 							"irKernelParallel")) > 0) {
 						int kept = forkedResiduals == null ? filled
 								: applyResiduals(buffer, filled, stride, bindings.columnEngineSlots, forkedResiduals,
 										residualRow);
+						if (work != null) {
+							work.packed += filled;
+							work.rejected += filled - kept;
+						}
 						if (ranking != null) {
 							ranking.add(buffer, kept, stride, bindings.columnEngineSlots, workerRow);
 						} else if (kept > 0
-								&& !offer(output, new Page(Arrays.copyOf(buffer, kept * stride), kept), failure,
-										cancelled, workerRow.cancellation)) {
+								&& !output.offer(workerIndex, new Page(Arrays.copyOf(buffer, kept * stride), kept,
+										rangeStart, kernel.constantOutputColumns(), kernel.projectionFactory()),
+										failure, cancelled,
+										workerRow.cancellation)) {
 							return;
+						} else if (work != null) {
+							work.enqueued += kept;
 						}
 					}
 				} finally {
 					kernel.close();
+					if (work != null) {
+						work.completed(kernel.workCounters());
+					}
 				}
 				if (keyWindows != null) {
 					// The whole key window has completed, including its continuation and output handoff.
@@ -1158,7 +1231,7 @@ final class LmdbNativeParallelKernelRows {
 				if (ranking != null) {
 					ranking.finish();
 				}
-				offer(output, Page.END, failure, cancelled, workerRow.cancellation);
+				output.offer(workerIndex, Page.END, failure, cancelled, workerRow.cancellation);
 			}
 		} catch (KernelQueryCancelledException cancelledByQuery) {
 			boolean scopeOwned = replayContext.ownsCancellation(cancelledByQuery.origin());
@@ -1328,17 +1401,91 @@ final class LmdbNativeParallelKernelRows {
 		return kept;
 	}
 
-	/** Bounded hand-off with abort checks; false means the group is shutting down and the worker should stop. */
-	private static boolean offer(ArrayBlockingQueue<Page> output, Page page, AtomicReference<Throwable> failure,
-			AtomicBoolean cancelled, NativeCancellationToken cancellation) throws InterruptedException {
-		while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
-			if (cancelled.get() || failure.get() != null) {
-				return false;
+	/**
+	 * One consumer, two queued pages per worker in total. Independent queues let a full scan keep adjacent predicate
+	 * and key runs together while bounding a fast producer's share of the buffer. An empty queue never holds up a ready
+	 * peer. A preference ends with the current window, so a worker claiming another window must compete again with the
+	 * older windows. This is a locality preference, not an ordering guarantee.
+	 */
+	private static final class PageOutput {
+		private final List<ArrayBlockingQueue<Page>> queues;
+		private final Semaphore ready;
+		// Only the consumer chooses a preferred queue or removes a page, including during shutdown.
+		private ArrayBlockingQueue<Page> preferred;
+		private long rangeStart;
+
+		PageOutput(int workers, boolean preferRanges) {
+			if (preferRanges) {
+				queues = new ArrayList<>(workers);
+				for (int i = 0; i < workers; i++) {
+					queues.add(new ArrayBlockingQueue<>(2));
+				}
+				ready = new Semaphore(0);
+			} else {
+				queues = List.of(new ArrayBlockingQueue<>(workers * 2));
+				ready = null;
 			}
-			// The repository may wait for this worker's read operation before closing the delegate.
-			cancellation.check();
 		}
-		return true;
+
+		boolean offer(int worker, Page page, AtomicReference<Throwable> failure, AtomicBoolean cancelled,
+				NativeCancellationToken cancellation) throws InterruptedException {
+			var queue = queues.get(ready == null ? 0 : worker);
+			while (!queue.offer(page, 50, TimeUnit.MILLISECONDS)) {
+				if (cancelled.get() || failure.get() != null) {
+					return false;
+				}
+				// Repository close may wait for this worker's read operation before closing the delegate.
+				cancellation.check();
+			}
+			if (ready != null) {
+				ready.release();
+			}
+			return true;
+		}
+
+		Page poll() {
+			if (ready == null) {
+				return queues.getFirst().poll();
+			}
+			return ready.tryAcquire() ? removeReady() : null;
+		}
+
+		Page poll(long timeout, TimeUnit unit) throws InterruptedException {
+			if (ready == null) {
+				return queues.getFirst().poll(timeout, unit);
+			}
+			return ready.tryAcquire(timeout, unit) ? removeReady() : null;
+		}
+
+		private Page removeReady() {
+			if (preferred != null) {
+				Page next = preferred.peek();
+				if (next != null && next.rangeStart == rangeStart) {
+					return preferred.remove();
+				}
+			}
+			preferred = null;
+			for (int i = 0; i < queues.size(); i++) {
+				var queue = queues.get(i);
+				Page next = queue.peek();
+				if (next != null && (preferred == null || next.rangeStart < rangeStart)) {
+					preferred = queue;
+					rangeStart = next.rangeStart;
+				}
+			}
+			// Each successful offer publishes one permit, including END behind the worker's last data page.
+			assert preferred != null;
+			return preferred.remove();
+		}
+
+		void clear() {
+			for (var queue : queues) {
+				queue.clear();
+			}
+			if (ready != null) {
+				ready.drainPermits();
+			}
+		}
 	}
 
 	private static void awaitTasks(NativeExecutionContext.WorkerTasks tasks) {
@@ -1363,7 +1510,7 @@ final class LmdbNativeParallelKernelRows {
 	private static RowCursor debugDecline(TupleExpr explainTarget, String reason) {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL, reason);
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-kernel-parallel] decline: " + reason);
 		}
 		return null;
@@ -1371,14 +1518,22 @@ final class LmdbNativeParallelKernelRows {
 
 	/** One worker's packed output batch: {@code count} rows of {@code rows.length / count} columns each. */
 	private static final class Page {
-		static final Page END = new Page(new long[0], 0);
+		static final Page END = new Page(new long[0], 0, Long.MAX_VALUE, 0L, null);
 
 		final long[] rows;
 		final int count;
+		final long rangeStart;
+		// One word per queued page. Residual filtering retains a subsequence, preserving constant columns.
+		final long constantColumns;
+		final JaninoKernel.ProjectionFactory projectionFactory;
 
-		Page(long[] rows, int count) {
+		Page(long[] rows, int count, long rangeStart, long constantColumns,
+				JaninoKernel.ProjectionFactory projectionFactory) {
 			this.rows = rows;
 			this.count = count;
+			this.rangeStart = rangeStart;
+			this.constantColumns = constantColumns;
+			this.projectionFactory = projectionFactory;
 		}
 	}
 
@@ -1470,14 +1625,16 @@ final class LmdbNativeParallelKernelRows {
 		private final int[] columnSlots;
 		private final NativeLmdbQuerySource.ParallelSource[] sources;
 		private final LmdbNativeParallelPipelines.TaskReservation reservation;
-		private final ArrayBlockingQueue<Page> output;
+		private final PageOutput output;
 		private final AtomicReference<Throwable> failure;
 		private final AtomicReference<RuntimeException> ownerCancellation;
 		private final AtomicBoolean cancelled;
 		private final NativeCancellationToken workerCancellation;
 		private final NativeExecutionContext.WorkerTasks tasks;
+		private final LmdbFusedSipFactorizedRuntime.Session fusedParent;
 		private final int threads;
 		private final DistinctRows distinct;
+		private final TerminalPackedRow terminalRow;
 		private long skipRemaining;
 		private long remaining;
 		private Page active;
@@ -1485,18 +1642,23 @@ final class LmdbNativeParallelKernelRows {
 		private int endedWorkers;
 		private int activeMark = -1;
 		private boolean closed;
+		private final RowWork[] workers;
+		private final RowWork work;
 
 		private final Reservation workerMemory;
 
 		ParallelKernelRowCursor(RowState row, int[] columnSlots, NativeLmdbQuerySource.ParallelSource[] sources,
-				LmdbNativeParallelPipelines.TaskReservation reservation, ArrayBlockingQueue<Page> output,
+				LmdbNativeParallelPipelines.TaskReservation reservation, PageOutput output,
 				AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
 				AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 				NativeExecutionContext.WorkerTasks tasks,
 				int threads,
 				Page first, int endedWorkers, Emit emit,
 				NativeTermAuthority distinctAuthority,
-				Reservation workerMemory) {
+				Reservation workerMemory, RowWork[] workers, LmdbFusedSipFactorizedRuntime.Session fusedParent) {
+			this.fusedParent = fusedParent;
+			this.workers = workers;
+			this.work = workers == null ? null : new RowWork();
 			this.workerMemory = workerMemory;
 			this.row = row;
 			this.columnSlots = columnSlots;
@@ -1512,11 +1674,67 @@ final class LmdbNativeParallelKernelRows {
 			this.active = first;
 			this.endedWorkers = endedWorkers;
 			this.distinct = emit.distinct ? new DistinctRows(distinctAuthority) : null;
+			this.terminalRow = TerminalPackedRow.prove(row, columnSlots);
 			this.skipRemaining = emit.mods.offset;
 			this.remaining = emit.mods.limit;
 			if (first != null) {
 				LmdbNativeKernelExecution.KERNEL_ROWS.addAndGet(first.count);
 			}
+		}
+
+		@Override
+		public int bufferedRows() {
+			// Workers have compacted residual-filter survivors. Only the active page is owned by this consumer.
+			Page page = active;
+			return canBorrow() && page != null && workersHealthy() ? availableRows(page) : 0;
+		}
+
+		private boolean canBorrow() {
+			return !closed && terminalRow != null && distinct == null && skipRemaining == 0L;
+		}
+
+		private boolean workersHealthy() {
+			return !cancelled.get() && failure.get() == null && ownerCancellation.get() == null;
+		}
+
+		private int availableRows(Page page) {
+			int available = page.count - activeIndex;
+			return remaining < 0L ? available : (int) Math.min(available, remaining);
+		}
+
+		@Override
+		public TerminalPackedPage packedPage(NativeCancellationToken owner) {
+			if (owner != row.cancellation || !canBorrow()) {
+				return null;
+			}
+			return new TerminalPackedPage(terminalRow, work) {
+				@Override
+				void load() throws IOException {
+					checkCancellation();
+					if (closed || remaining == 0L) {
+						return;
+					}
+					if ((active == null || activeIndex == active.count) && !nextPage()) {
+						return;
+					}
+					int available = availableRows(active);
+					borrow(active.rows, activeIndex, available, active.constantColumns, active.projectionFactory);
+					activeIndex += available;
+					if (remaining > 0L) {
+						remaining -= available;
+					}
+				}
+
+				@Override
+				boolean available() {
+					return workersHealthy();
+				}
+
+				@Override
+				void checkTransfer() throws IOException {
+					checkCancellation(true);
+				}
+			};
 		}
 
 		@Override
@@ -1551,6 +1769,13 @@ final class LmdbNativeParallelKernelRows {
 					if (remaining > 0L) {
 						remaining--;
 					}
+					if (terminalRow != null) {
+						terminalRow.replace(active.rows, base);
+						if (work != null) {
+							work.consumed++;
+						}
+						return true;
+					}
 					int mark = row.mark();
 					boolean ok = true;
 					for (int i = 0; i < columnSlots.length; i++) {
@@ -1565,12 +1790,27 @@ final class LmdbNativeParallelKernelRows {
 					}
 					if (ok) {
 						activeMark = mark;
+						if (work != null) {
+							work.consumed++;
+						}
 						return true;
 					}
 					row.rollback(mark);
 				}
-				active = null;
-				activeIndex = 0;
+				if (!nextPage()) {
+					return false;
+				}
+			}
+		}
+
+		private boolean nextPage() throws IOException {
+			if (terminalRow != null) {
+				terminalRow.clear();
+			}
+			active = null;
+			activeIndex = 0;
+			while (true) {
+				checkCancellation();
 				Throwable problem = failure.get();
 				if (problem != null) {
 					Throwable retained = KernelRuntime.closeResource((AutoCloseable) () -> close(false),
@@ -1600,21 +1840,27 @@ final class LmdbNativeParallelKernelRows {
 					continue;
 				}
 				active = page;
-				activeIndex = 0;
 				LmdbNativeKernelExecution.KERNEL_ROWS.addAndGet(page.count);
+				return true;
 			}
 		}
 
 		private void checkCancellation() throws IOException {
+			checkCancellation(false);
+		}
+
+		private void checkCancellation(boolean queryChecked) throws IOException {
 			try {
-				row.cancellation.check();
+				if (!queryChecked) {
+					row.cancellation.check();
+				}
 				RuntimeException scopeStop = ownerCancellation.get();
 				if (scopeStop != null) {
 					throw scopeStop;
 				}
 				LmdbNativeProbeDeadline.poll(0);
 			} catch (RuntimeException | Error problem) {
-				Throwable cancellation = KernelRuntime.closeResource((AutoCloseable) () -> close(false), problem);
+				Throwable cancellation = KernelRuntime.closeResource(this::closeAfterCancellation, problem);
 				Throwable workerProblem = failure.get();
 				if (workerProblem != null) {
 					Throwable workerFailure = workerFailure(workerProblem);
@@ -1630,6 +1876,15 @@ final class LmdbNativeParallelKernelRows {
 					throwFailure(workerFailure);
 				}
 				throwFailure(cancellation);
+			}
+		}
+
+		private void closeAfterCancellation() {
+			// Cancellation can interrupt a buffered transfer before it returns to the fused runtime wrapper.
+			try (var ignored = fusedParent == null || LmdbFusedSipFactorizedRuntime.currentOrNull() == fusedParent
+					? null
+					: LmdbFusedSipFactorizedRuntime.attach(fusedParent)) {
+				close(false);
 			}
 		}
 
@@ -1665,6 +1920,9 @@ final class LmdbNativeParallelKernelRows {
 				return;
 			}
 			closed = true;
+			if (terminalRow != null) {
+				terminalRow.clear();
+			}
 			if (activeMark >= 0) {
 				row.rollback(activeMark);
 				activeMark = -1;
@@ -1678,6 +1936,9 @@ final class LmdbNativeParallelKernelRows {
 			reservation.close();
 			if (workerMemory != null) {
 				workerMemory.close();
+			}
+			if (work != null) {
+				work.publish(row.telemetryTarget, workers);
 			}
 			Throwable workerProblem = failure.get();
 			if (reportWorkerFailure && workerProblem != null) {

@@ -32,11 +32,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
@@ -67,10 +70,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
+	/** Lazy and worker-local. A query owns every matcher and its reservation. */
+	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
 	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
+	private boolean pageMemoryReserved;
+	private boolean dictionaryBatchReserved;
+	private int pageSumBind = -1;
+	private final LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests;
 	private final LmdbNativeKernelBindings.FilterHook[] filters;
 	private final LmdbNativeKernelBindings.BindHook[] binds;
 	private final long[][] bindInputs;
@@ -124,7 +133,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	/** Sampled at hook construction, matching the runtime-properties allowlist discipline. */
 	static boolean fragmentsEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.fragments.enabled"));
+		return LmdbRuntimeProperties.active().fragmentsEnabled();
 	}
 
 	LmdbNativeKernelHooks(RowState liveRow, LmdbNativeKernelBindings bindings) {
@@ -193,6 +202,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scratch.recomputeBoundMask();
 			this.codec = liveRow.source.nativeValueCodec();
 			this.scalarInput = new KernelScalarInput(scratch);
+			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
@@ -370,8 +380,144 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public LmdbStoreFormat storedIdFormat() {
+		var store = codec == null ? null : codec.storeForSource(source);
+		return store == null ? null : store.getFormat();
+	}
+
+	@Override
+	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
+		if (scratch.pageProgram != null || view.pageCount() <= 0
+				|| adjacencyRequests[adjacency].bySubject && filter < 0) {
+			return null;
+		}
+		LmdbNativePagePredicate predicate;
+		int sumOfTrue = -1;
+		boolean reduceLengths = false;
+		NativeLexicalOps scan = null;
+		if (filter >= 0) {
+			var hook = filters[filter];
+			if (hook.argSlots.length != 1) {
+				return null;
+			}
+			predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
+			if (adjacencyRequests[adjacency].bySubject && (predicate == null || predicate.iriPrefix() == null)) {
+				return null;
+			}
+			// Prefix bounds can settle complete pages. A mixed page may still have exact weighted labels.
+			if (predicate == null || predicate.requiresLexicalBounds()) {
+				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
+						hook.argSlots[0]);
+				scan = single == null ? null : single.pageOperation();
+			}
+			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
+			if (predicate == null && scan == null && (hook.scalar == null || hook.scalar.tree() == null
+					|| hook.scalar.tree().strings().isEmpty())) {
+				return null;
+			}
+		} else {
+			var recipe = binds[bind].lexicalInteger();
+			if (recipe == null) {
+				return null;
+			}
+			if (recipe.operation() == NativeLexicalOps.LENGTH) {
+				reduceLengths = true;
+				// When the weighted summary is absent and every length is equal, the witness supplies its integer
+				// contribution, multiplied by the exact page weight, even when the weight exceeds an int.
+				predicate = new LmdbNativePagePredicate(true,
+						(bounds, page) -> bounds != null && bounds[4] >>> 32 == (int) bounds[4] ? 1 : 0);
+			} else {
+				// NativeLexicalInteger only binds STARTS to an integer cast of STRSTARTS or a literal
+				// anchored regex. A proven true page contributes one per quad and false contributes zero.
+				scan = recipe.operation();
+				predicate = LmdbNativePagePredicate.prefix(recipe.operation().startsNeedle());
+				if (predicate != null) {
+					sumOfTrue = bind;
+				} else {
+					// Suffix membership can only prove a zero contribution, never a match.
+					predicate = LmdbNativePagePredicate.suffix(scan.suffixUnit());
+				}
+			}
+		}
+		// An active program is exclusive to this scratch row. Keep one reservation across repeated openings.
+		if (!pageMemoryReserved) {
+			if (!memory.tryReserve(512L)) {
+				return null;
+			}
+			pageMemoryReserved = true;
+		}
+		pageSumBind = sumOfTrue;
+		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
+		if (program != null && scan != null) {
+			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
+			if (!adjacencyRequests[adjacency].bySubject) {
+				program.dictionary(this, scan);
+			}
+		}
+		return program;
+	}
+
+	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation) {
+		ValueStore store = LmdbNativeValueCodec.storeForSource(source, codec);
+		if (store == null || store.getFormat().isLegacy()
+				|| !(scratch.termAuthority() instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(store)
+				|| !dictionaryBatchReserved && !memory.tryReserve(1024)) {
+			return null;
+		}
+		dictionaryBatchReserved = true;
+		return new LmdbNativeValueCodec.DictionaryBatch(store, operation);
+	}
+
+	@Override
 	public boolean supportsDirectScalarEvaluation() {
 		return true;
+	}
+
+	@Override
+	public int matchStoredString(int filterId, int site, long id) {
+		var scalar = filters[filterId].scalar;
+		if (scalar == null || scalar.tree() == null || codec == null) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		var strings = scalar.tree().strings();
+		var stored = strings.get(site);
+		if (scratch.summaryCell(stored.slot()) != null) {
+			return KernelTermKindProof.ALL_OUTCOMES;
+		}
+		var operation = stored.operationFor(id);
+		if (operation != null) {
+			NativeExpressionDomain.checkReader(scratch);
+			int result = codec.lexical(scratch, stored.slot(), id, stored.lexical(), operation);
+			NativeExpressionDomain.checkReader(scratch);
+			return switch (result) {
+			case 1 -> KernelTermKindProof.TRUE_BIT;
+			case 0 -> KernelTermKindProof.FALSE_BIT;
+			default -> KernelTermKindProof.ALL_OUTCOMES;
+			};
+		}
+		if (storedMatchers == null) {
+			if (codec.storeForSource(source) == null || !memory.tryReserve(arrayBytes(filters.length, Long.BYTES))) {
+				return KernelTermKindProof.ALL_OUTCOMES;
+			}
+			storedMatchers = new LmdbNativeStringMatcher[filters.length][];
+		}
+		var row = storedMatchers[filterId];
+		if (row == null) {
+			if (!memory.tryReserve(arrayBytes(strings.size(), Long.BYTES))) {
+				return KernelTermKindProof.ALL_OUTCOMES;
+			}
+			row = storedMatchers[filterId] = new LmdbNativeStringMatcher[strings.size()];
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		var decision = codec.matchStoredLiteral(scratch, stored.slot(), id, stored.lexical(), stored.recipe(), row,
+				site);
+		NativeExpressionDomain.checkReader(scratch);
+		return switch (decision) {
+		case TRUE -> KernelTermKindProof.TRUE_BIT;
+		case FALSE -> KernelTermKindProof.FALSE_BIT;
+		case ERROR -> KernelTermKindProof.ERROR_BIT;
+		case DECLINE -> KernelTermKindProof.ALL_OUTCOMES;
+		};
 	}
 
 	@Override
@@ -1044,6 +1190,70 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		accumulateNumericInput(aggregateId, groupId, valueId, weight);
 	}
 
+	@Override
+	public void accumulatePackedLength(int aggregateId, int groupId, int bindId, long inputId, long weight,
+			int length) {
+		var recipe = binds[bindId].lexicalInteger();
+		if (length < 0 || recipe == null || recipe.operation() != NativeLexicalOps.LENGTH
+				|| !recipe.codec().ownsPackedString(scratch, recipe.slot(), inputId)) {
+			accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+			return;
+		}
+		if (weight <= 0L) {
+			throw new IllegalArgumentException("nonpositive aggregate weight");
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		NativeCancellationToken.checkpoint();
+		if (!accumulatePageLength(aggregateId, groupId)) {
+			accumulateLexicalValue(aggregateId, groupId, length, weight);
+		}
+	}
+
+	@Override
+	public void accumulateLexicalInteger(int aggregateId, int groupId, int bindId, long inputId, long weight) {
+		if (weight <= 0L) {
+			throw new IllegalArgumentException("nonpositive aggregate weight");
+		}
+		NativeExpressionDomain.checkReader(scratch);
+		if (!isBoundValue(inputId)) {
+			return;
+		}
+		if (accumulatePageLength(aggregateId, groupId)) {
+			return;
+		}
+		if (bindId == pageSumBind && scratch.pageProgram != null && scratch.pageProgram.allMatch()) {
+			accumulateLexicalValue(aggregateId, groupId, 1, weight);
+			return;
+		}
+		// Resolve through the worker's own bind. A retained plan or generated class cannot own a store or a needle.
+		var recipe = binds[bindId].lexicalInteger();
+		int value = recipe == null ? NativeLexicalInteger.DECLINED : recipe.evaluate(scratch, inputId);
+		NativeExpressionDomain.checkReader(scratch);
+		if (value == NativeLexicalInteger.DECLINED) {
+			KernelHooks.super.accumulateLexicalInteger(aggregateId, groupId, bindId, inputId, weight);
+		} else {
+			accumulateLexicalValue(aggregateId, groupId, value, weight);
+		}
+	}
+
+	// The producer schedule only enables length reduction for one ungrouped SUM over the page key.
+	// A positive decision emits a single witness. Its summary already includes the original quad multiplicity.
+	private boolean accumulatePageLength(int aggregateId, int groupId) {
+		if (scratch.pageProgram == null || scratch.pageProgram.lengthSum() < 0) {
+			return false;
+		}
+		accumulateLexicalValue(aggregateId, groupId, scratch.pageProgram.lengthSum(), 1);
+		return true;
+	}
+
+	private void accumulateLexicalValue(int aggregateId, int groupId, long value, long weight) {
+		requireNumericAccumulator(aggregateId, groupId);
+		ensureNumericCapacity(aggregateId, groupId);
+		if ((numericStates[aggregateId][groupId] & NUMERIC_ERROR) == 0) {
+			accumulateInteger(aggregateId, groupId, value, weight);
+		}
+	}
+
 	private void accumulateNumericInput(int aggregateId, int groupId, long valueId, long weight) {
 		requireNumericAccumulator(aggregateId, groupId);
 		ensureNumericCapacity(aggregateId, groupId);
@@ -1140,14 +1350,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (value < 0L) {
 			return false;
 		}
+		accumulateInteger(aggregateId, groupId, value, weight);
+		return true;
+	}
+
+	private void accumulateInteger(int aggregateId, int groupId, long value, long weight) {
 		if (!accumulateCompact(aggregateId, groupId, value, INTEGER_SCALE, weight)) {
-			Literal contribution = AggContext.integerLiteral(value * weight);
+			// Either multiplication or addition can have overflowed. Neither changed the original accumulator.
+			Literal contribution = SimpleValueFactory.getInstance()
+					.createLiteral(BigInteger.valueOf(value).multiply(BigInteger.valueOf(weight)));
 			Literal sum = AggState.addNumeric(numericSumAt(aggregateId, groupId), contribution);
 			long count = numericCountAfter(aggregateId, groupId, weight);
 			replaceNumericSum(aggregateId, groupId, sum);
 			setNumericCount(aggregateId, groupId, count);
 		}
-		return true;
 	}
 
 	@Override

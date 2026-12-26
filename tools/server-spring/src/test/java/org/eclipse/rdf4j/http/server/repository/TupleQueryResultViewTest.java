@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.http.client.BNodeOriginTransport;
 import org.eclipse.rdf4j.http.client.QueryCircuitBreaker;
 import org.eclipse.rdf4j.http.client.QueryCircuitBreakerHandle;
 import org.eclipse.rdf4j.http.client.QueryPressureState;
@@ -131,6 +133,27 @@ public class TupleQueryResultViewTest {
 						QueryResultView.QUERY_RESULT_KEY, true, QueryResultView.HEADERS_ONLY, false),
 						new MockHttpServletRequest(), response);
 		return response.getContentAsString();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false" })
+	void unnegotiatedResultsSkipOriginFactory(boolean binary, boolean requested) throws Exception {
+		var request = new MockHttpServletRequest();
+		if (requested) {
+			request.addHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
+		}
+		var response = new MockHttpServletResponse();
+		var connection = mock(RepositoryConnection.class);
+		var result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("value"));
+		view.render(Map.of(QueryResultView.FACTORY_KEY,
+				binary ? new BinaryQueryResultWriterFactory() : new SPARQLResultsJSONWriterFactory(),
+				QueryResultView.QUERY_RESULT_KEY, result, QueryResultView.CONNECTION_KEY, connection),
+				request, response);
+		assertThat(response.getHeader(BNodeOriginTransport.HEADER)).isNull();
+		assertThat(response.getContentAsByteArray()).isNotEmpty();
+		verify(connection, never()).getValueFactory();
+		verify(connection).close();
 	}
 
 	@Test

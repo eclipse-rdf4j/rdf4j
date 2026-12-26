@@ -1022,14 +1022,26 @@ class LmdbNativeIrAggregateParallelTest {
 
 	@Test
 	void slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts() {
+		assertParallelSlice("DESC(?v)");
+	}
+
+	@Test
+	void ascendingSlicePartitionsItsInputBeforeTheOuterKernelStarts() {
+		assertParallelSlice("ASC(?v)");
+	}
+
+	private void assertParallelSlice(String order) {
+		prepareAdmissionIndex();
 		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
 		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
 				+ "(MAX(?v) AS ?highest) WHERE { { "
-				+ "SELECT ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?v) OFFSET 200 LIMIT 80 "
+				+ "SELECT ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY " + order + " OFFSET 200 LIMIT 80 "
 				+ "} }";
+		List<String> automatic = rows(query);
 		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
-		assertAllExecutionRungs(query);
+		Map<String, Integer> expected = assertAllExecutionRungs(query, true);
+		assertThat(rowBag(automatic)).containsExactlyInAnyOrderEntriesOf(expected);
 		assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() - before)
 				.as("each forced parallel aggregate should partition the rows inside its subquery")
 				.isGreaterThanOrEqualTo(2L);
@@ -1303,6 +1315,10 @@ class LmdbNativeIrAggregateParallelTest {
 	 * helper catches a scheduler that silently falls back to a sequential result with the same bindings.
 	 */
 	private void assertAllExecutionRungs(String query) {
+		assertAllExecutionRungs(query, false);
+	}
+
+	private Map<String, Integer> assertAllExecutionRungs(String query, boolean requireParallelChild) {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(query);
 		Map<String, Integer> expectedBag = rowBag(expected);
@@ -1320,12 +1336,19 @@ class LmdbNativeIrAggregateParallelTest {
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		long rowsBefore = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
 		List<String> generatedParallel = rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL);
+		long generatedRows = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
 		long generatedParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
 		List<String> interpretedParallel = rows(query,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
 		long interpretedParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		if (requireParallelChild) {
+			assertThat(generatedRows).as("generated parallel child").isGreaterThan(rowsBefore);
+			assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get()).as("interpreted parallel child")
+					.isGreaterThan(generatedRows);
+		}
 
 		assertThat(rowBag(generated)).as("forced generated IR must match the generic evaluator")
 				.containsExactlyInAnyOrderEntriesOf(expectedBag);
@@ -1342,6 +1365,7 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(interpretedParallelRuns)
 				.as("the interpreted route must execute through the parallel aggregate scheduler: %s", query)
 				.isGreaterThan(generatedParallelRuns);
+		return expectedBag;
 	}
 
 	private long count(String query, String forcedStrategy) {

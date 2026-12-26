@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.query.impl;
 
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandler;
 import org.eclipse.rdf4j.query.TupleQueryResult;
@@ -29,6 +31,17 @@ public interface Utf8BindingSet extends BindingSet {
 	/** An IRI, blank node ID or xsd:string label. The producer owns the bytes and never mutates them. */
 	@InternalUseOnly
 	record Term(Value.Type type, byte[] lexical) implements Serializable {
+		/** Decode only for a consumer that needs the ordinary model representation. */
+		public Value toValue() {
+			var factory = SimpleValueFactory.getInstance();
+			String text = new String(lexical, StandardCharsets.UTF_8);
+			return switch (type) {
+			case IRI -> factory.createIRI(text);
+			case BNode -> factory.createBNode(text);
+			case Literal -> factory.createLiteral(text);
+			default -> throw new IllegalStateException("Unexpected UTF-8 projection");
+			};
+		}
 	}
 
 	/** Read-only, in binding iteration order, with nulls for unbound columns. Null for an ordinary row. */

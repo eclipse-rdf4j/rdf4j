@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -1123,6 +1124,19 @@ class BulkTaskSchedulerTest {
 
 	@Test
 	void adaptiveWorkerCancellationWinsOverCoordinatorAdmissionRejection() {
+		var cancellation = new CancellationException("intentional user cancellation");
+		assertThat(failureDuringAdmission(cancellation)).isSameAs(cancellation);
+	}
+
+	@Test
+	void adaptiveWorkerFailureWinsOverCoordinatorAdmissionRejection() {
+		var corruption = new IOException("corrupt component");
+		assertThat(failureDuringAdmission(corruption)).isInstanceOf(IOException.class)
+				.hasMessage("adaptive bulk task failed")
+				.hasCause(corruption);
+	}
+
+	private static Throwable failureDuringAdmission(Exception failure) {
 		try (BulkTaskScheduler scheduler = new BulkTaskScheduler(1, 64, 2)) {
 			AtomicInteger nextRequest = new AtomicInteger();
 			AtomicInteger firstCleanup = new AtomicInteger();
@@ -1136,14 +1150,14 @@ class BulkTaskSchedulerTest {
 							if (!allowFirstFailure.await(10, TimeUnit.SECONDS)) {
 								throw new AssertionError("coordinator did not reach the second preparation");
 							}
-							throw new CancellationException("intentional user cancellation");
+							throw failure;
 						}, () -> {
 							firstCleanup.incrementAndGet();
 							firstCleanupComplete.countDown();
 						})));
 				case 1 -> request(new BulkTaskScheduler.AdaptiveWorkRequest<>(16L, 1, false, 1L, 1, lease -> {
 					allowFirstFailure.countDown();
-					awaitCleanup(firstCleanupComplete, "canceled worker cleanup did not finish");
+					awaitCleanup(firstCleanupComplete, "worker cleanup did not finish");
 					return new BulkTaskScheduler.AdaptivePreparedWork<>(502L,
 							taskLease -> new BulkTaskScheduler.AdaptiveTaskResult<>(2, 1L),
 							secondCleanup::incrementAndGet);
@@ -1152,13 +1166,14 @@ class BulkTaskSchedulerTest {
 				};
 			};
 
-			assertThatThrownBy(() -> scheduler.runAdaptive(source, completion -> {
+			Throwable thrown = catchThrowable(() -> scheduler.runAdaptive(source, completion -> {
 				throw new AssertionError("canceled work must not reach the completion consumer");
-			})).isInstanceOf(CancellationException.class).hasMessage("intentional user cancellation");
+			}));
 			assertThat(firstCleanup).hasValue(1);
 			assertThat(secondCleanup).hasValue(1);
 			assertThat(scheduler.reservedMemoryBytes()).isZero();
 			assertThat(scheduler.reservedFileDescriptors()).isZero();
+			return thrown;
 		}
 	}
 

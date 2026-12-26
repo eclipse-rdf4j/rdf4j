@@ -60,6 +60,8 @@ final class CanonicalStatementStager implements Closeable {
 	private final BulkCompression compression;
 	private final BoundedBucketOutputLimiter outputs;
 	private final FrontCache frontCache;
+	private final RoutedTerm[] recentIris;
+	private final String[] emittedNamespaces;
 	private final Map<ByteKey, long[]> predicateCounts = new HashMap<>();
 	private final long[] componentRecords;
 
@@ -89,6 +91,10 @@ final class CanonicalStatementStager implements Closeable {
 		this.outputs = new BoundedBucketOutputLimiter(openOutputLimit(maxOpenFiles, memoryBudgetBytes, compression),
 				memoryBudgetBytes);
 		this.frontCache = new FrontCache(cacheCapacity(memoryBudgetBytes));
+		// Reserve at most 64 small IRI and namespace slots, scaling down for tight budgets.
+		int slots = Integer.highestOneBit(Math.clamp(memoryBudgetBytes / (64L * 1024), 1, 64));
+		this.recentIris = new RoutedTerm[slots];
+		this.emittedNamespaces = new String[slots];
 		Files.createDirectories(valueDirectory);
 		Files.createDirectories(componentDirectory);
 	}
@@ -96,18 +102,23 @@ final class CanonicalStatementStager implements Closeable {
 	void writeStatement(Statement statement) throws IOException {
 		ensureOpen();
 		try {
-			byte[] subject = CanonicalTermCodec.encode(statement.getSubject());
-			byte[] predicate = CanonicalTermCodec.encode(statement.getPredicate());
-			byte[] object = CanonicalTermCodec.encode(statement.getObject());
-			byte[] context = statement.getContext() == null ? null : CanonicalTermCodec.encode(statement.getContext());
+			RoutedTerm subject = route(statement.getSubject());
+			RoutedTerm predicate = route(statement.getPredicate());
+			RoutedTerm object = route(statement.getObject());
+			RoutedTerm context = statement.getContext() == null ? null : route(statement.getContext());
 
-			countPredicates(subject, predicate, object, context);
-			writeComponents(subject, predicate, object, context);
+			countPredicates(subject.bytes, predicate.bytes, object.bytes, context == null ? null : context.bytes);
+			writeComponent(statements, 0, subject.bytes, subject.hash);
+			writeComponent(statements, 1, predicate.bytes, predicate.hash);
+			writeComponent(statements, 2, object.bytes, object.hash);
+			if (context != null) {
+				writeComponent(statements, StagedComponentBuckets.CONTEXT_COMPONENT, context.bytes, context.hash);
+			}
 
 			emitValue(statement.getSubject(), subject, ROLE_SUBJECT);
 			emitValue(statement.getPredicate(), predicate, ROLE_PREDICATE);
 			emitValue(statement.getObject(), object, ROLE_OBJECT);
-			if (statement.getContext() != null) {
+			if (context != null) {
 				emitValue(statement.getContext(), context, ROLE_CONTEXT);
 			}
 			statements++;
@@ -144,17 +155,30 @@ final class CanonicalStatementStager implements Closeable {
 		}
 	}
 
-	/** Routes each component of the next statement to the partition that owns its term. */
-	private void writeComponents(byte[] subject, byte[] predicate, byte[] object, byte[] context)
-			throws IOException {
-		long ordinal = statements;
-		writeComponent(ordinal, 0, subject, CanonicalTermCodec.routeHash64(subject));
-		writeComponent(ordinal, 1, predicate, CanonicalTermCodec.routeHash64(predicate));
-		writeComponent(ordinal, 2, object, CanonicalTermCodec.routeHash64(object));
-		if (context != null) {
-			writeComponent(ordinal, StagedComponentBuckets.CONTEXT_COMPONENT, context,
-					CanonicalTermCodec.routeHash64(context));
+	private record RoutedTerm(byte[] bytes, long hash, String iri, String namespace) {
+	}
+
+	// Rio commonly repeats subjects and predicates. Only cache formats where the exact lexical string
+	// determines both the key and the persisted namespace, independently of the caller's IRI split.
+	private RoutedTerm route(Value value) {
+		if (value instanceof IRI iri) {
+			String lexical = iri.stringValue();
+			boolean cacheable = format.usesCanonicalIriEncoding() && lexical.length() <= MAX_CACHEABLE_KEY_BYTES;
+			int slot = cacheable ? lexical.hashCode() & (recentIris.length - 1) : 0;
+			RoutedTerm cached = recentIris[slot];
+			if (cacheable && cached != null && lexical.equals(cached.iri)) {
+				return cached;
+			}
+			byte[] bytes = CanonicalTermCodec.encodeIri(lexical);
+			RoutedTerm term = new RoutedTerm(bytes, CanonicalTermCodec.routeHash64(bytes), lexical,
+					IriStorageEncoding.namespace(iri, format));
+			if (cacheable && bytes.length <= MAX_CACHEABLE_KEY_BYTES) {
+				recentIris[slot] = term;
+			}
+			return term;
 		}
+		byte[] bytes = CanonicalTermCodec.encode(value);
+		return new RoutedTerm(bytes, CanonicalTermCodec.routeHash64(bytes), null, null);
 	}
 
 	private void writeComponent(long ordinal, int component, byte[] key, long routeHash) throws IOException {
@@ -243,23 +267,20 @@ final class CanonicalStatementStager implements Closeable {
 				componentRecords, componentBytes);
 	}
 
-	private void emitValue(Value value, byte[] canonicalBytes, int role) throws IOException {
+	private void emitValue(Value value, RoutedTerm term, int role) throws IOException {
 		if (isInline(value)) {
 			inlineValueOccurrences++;
-			emitKey(canonicalBytes, role | ROLE_INLINE);
+			emitKey(term.bytes, term.hash, role | ROLE_INLINE);
 			return;
 		}
-		emitKey(canonicalBytes, role);
+		emitKey(term.bytes, term.hash, role);
 		switch (value) {
-		case IRI iri -> emitNamespace(IriStorageEncoding.namespace(iri, format));
-		case Literal literal -> {
-			IRI datatype = literal.getDatatype();
-			emitValue(datatype, CanonicalTermCodec.encode(datatype), ROLE_DEPENDENCY);
-		}
+		case IRI ignored -> emitNamespace(term.namespace);
+		case Literal literal -> emitDependency(literal.getDatatype());
 		case TripleTerm tripleTerm -> {
-			emitValue(tripleTerm.getSubject(), CanonicalTermCodec.encode(tripleTerm.getSubject()), ROLE_DEPENDENCY);
-			emitValue(tripleTerm.getPredicate(), CanonicalTermCodec.encode(tripleTerm.getPredicate()), ROLE_DEPENDENCY);
-			emitValue(tripleTerm.getObject(), CanonicalTermCodec.encode(tripleTerm.getObject()), ROLE_DEPENDENCY);
+			emitDependency(tripleTerm.getSubject());
+			emitDependency(tripleTerm.getPredicate());
+			emitDependency(tripleTerm.getObject());
 		}
 		default -> {
 			// Blank nodes have no dependent values.
@@ -267,12 +288,20 @@ final class CanonicalStatementStager implements Closeable {
 		}
 	}
 
-	private void emitNamespace(String namespace) throws IOException {
-		emitKey(CanonicalTermCodec.encodeNamespace(namespace), ROLE_NAMESPACE);
+	private void emitDependency(Value value) throws IOException {
+		emitValue(value, route(value), ROLE_DEPENDENCY);
 	}
 
-	private void emitKey(byte[] canonicalBytes, int role) throws IOException {
-		emitKey(canonicalBytes, CanonicalTermCodec.routeHash64(canonicalBytes), role);
+	private void emitNamespace(String namespace) throws IOException {
+		int slot = namespace.hashCode() & (emittedNamespaces.length - 1);
+		if (namespace.equals(emittedNamespaces[slot])) {
+			return;
+		}
+		byte[] bytes = CanonicalTermCodec.encodeNamespace(namespace);
+		emitKey(bytes, CanonicalTermCodec.routeHash64(bytes), ROLE_NAMESPACE);
+		if (bytes.length <= MAX_CACHEABLE_KEY_BYTES) {
+			emittedNamespaces[slot] = namespace;
+		}
 	}
 
 	private void emitKey(byte[] canonicalBytes, long hash, int role) throws IOException {

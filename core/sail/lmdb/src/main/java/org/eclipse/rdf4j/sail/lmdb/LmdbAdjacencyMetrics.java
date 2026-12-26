@@ -63,6 +63,12 @@ final class LmdbAdjacencyMetrics {
 	private final LongAdder nodePredicateInconsistencies = new LongAdder();
 	private final LongAdder deltaMerges = new LongAdder();
 	private final LongAdder baseFolds = new LongAdder();
+	private final LongAdder sharedPages = new LongAdder();
+	private final LongAdder copiedPages = new LongAdder();
+	private final LongAdder rebuiltPages = new LongAdder();
+	private final LongAdder missingPages = new LongAdder();
+	private final LongAdder newNativeBytes = new LongAdder();
+	private final LongAdder sharedNativeBytes = new LongAdder();
 	private final LongAdder compactionCandidateRetries = new LongAdder();
 	private final LongAdder compactionBytesRead = new LongAdder();
 	private final LongAdder compactionBytesWritten = new LongAdder();
@@ -118,6 +124,10 @@ final class LmdbAdjacencyMetrics {
 		if (LmdbRuntimeProperties.hotCountersEnabled()) {
 			lookupHits.increment();
 		}
+	}
+
+	long lookupHits() {
+		return lookupHits.sum();
 	}
 
 	void recordPlannerStatsHit() {
@@ -262,7 +272,28 @@ final class LmdbAdjacencyMetrics {
 		compactionBytesWritten.add(bytesWritten);
 	}
 
-	void recordBaseFold(long bytesRead, long bytesWritten) {
+	// Cumulative worker effort, including candidates superseded before publication. Logical base bytes
+	// and physical CSF allocations answer different questions under structural sharing.
+	record FoldWork(long sharedPages, long copiedPages, long rebuiltPages, long missingPages, long newNativeBytes,
+			long sharedNativeBytes) {
+	}
+
+	void recordBaseFold(long bytesRead, LmdbPagedCsfConsolidator.Result result) {
+		long bytesWritten = result.base().retainedBytes();
+		var summaries = result.base().summaries();
+		if (summaries != null) {
+			sharedPages.add(summaries.sharedPages);
+			copiedPages.add(summaries.copiedPages);
+			rebuiltPages.add(summaries.rebuiltPages);
+			missingPages.add(summaries.missingPages);
+		}
+		newNativeBytes.add(result.rewrite().allocatedNativeBytes());
+		sharedNativeBytes.add(result.rewrite().sharedNativeBytes());
+		var node = result.nodePredicateRewrite();
+		if (node != null) {
+			newNativeBytes.add(node.allocatedNativeBytes());
+			sharedNativeBytes.add(node.sharedNativeBytes());
+		}
 		requireNonNegative("base fold bytes read", bytesRead);
 		requireNonNegative("base fold bytes written", bytesWritten);
 		baseFolds.increment();
@@ -361,7 +392,7 @@ final class LmdbAdjacencyMetrics {
 				emergencyGapFromRevision, activeViews, baseBytes, buildCounterBytes, buildOutputBytes,
 				javaMetadataBytes,
 				totalChargedBytes, highWaterBytes, configuredMaxBytes, detectedMemoryLimitBytes, effectiveMaxBytes,
-				lookupHits.sum(), plannerStatsHits.sum(), exactMisses.sum(), Map.copyOf(byReason), buildsStarted.sum(),
+				lookupHits(), plannerStatsHits.sum(), exactMisses.sum(), Map.copyOf(byReason), buildsStarted.sum(),
 				buildsCompleted.sum(),
 				buildsAborted.sum(),
 				shadowComparisons.sum(), shadowMismatches.sum(), activeBuildThreads.get(), desiredBuildThreads.get(),
@@ -378,7 +409,9 @@ final class LmdbAdjacencyMetrics {
 				compactionBytesRead.sum(), compactionBytesWritten.sum(), structurallySharedRows.sum(),
 				reusedLeaves.sum(),
 				rewrittenLeaves.sum(), fenceProbes.sum(), decodedRepairPairs.sum(), encodedRepairPairs.sum(),
-				compositeDirectoryBytes.sum(), sharedLogicalBytes.sum(), selfContainedFlattenOperations.sum());
+				compositeDirectoryBytes.sum(), sharedLogicalBytes.sum(), selfContainedFlattenOperations.sum(),
+				new FoldWork(sharedPages.sum(), copiedPages.sum(), rebuiltPages.sum(), missingPages.sum(),
+						newNativeBytes.sum(), sharedNativeBytes.sum()));
 	}
 
 	Snapshot snapshot(String state, long baseRevision, long appliedRevision, long currentDataRevision,
@@ -492,6 +525,7 @@ final class LmdbAdjacencyMetrics {
 		final long compositeDirectoryBytes;
 		final long sharedLogicalBytes;
 		final long selfContainedFlattenOperations;
+		final FoldWork foldWork;
 
 		private Snapshot(String state, long baseRevision, long appliedRevision, long currentDataRevision,
 				long gapFromRevision, long emergencyGapFromRevision, long activeViews, long baseBytes,
@@ -511,7 +545,9 @@ final class LmdbAdjacencyMetrics {
 				long retainedOldGenerationBytes, long deltaMerges, long baseFolds, long compactionCandidateRetries,
 				long compactionBytesRead, long compactionBytesWritten, long structurallySharedRows, long reusedLeaves,
 				long rewrittenLeaves, long fenceProbes, long decodedRepairPairs, long encodedRepairPairs,
-				long compositeDirectoryBytes, long sharedLogicalBytes, long selfContainedFlattenOperations) {
+				long compositeDirectoryBytes, long sharedLogicalBytes, long selfContainedFlattenOperations,
+				FoldWork foldWork) {
+			this.foldWork = foldWork;
 			this.state = state;
 			this.baseRevision = baseRevision;
 			this.appliedRevision = appliedRevision;

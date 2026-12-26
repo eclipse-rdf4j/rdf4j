@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 
 import tools.jackson.core.JacksonException;
 
@@ -83,19 +84,17 @@ public final class CompactJsonBatch {
 	 */
 	public boolean add(BindingSet row) {
 		int bindingCount = row.size();
-		if (size == rowEnds.length || remaining < 3 || bindingCount > columns.size()) {
-			return false;
-		}
 		int start = entries;
 		int budget = remaining;
-		remaining -= 3;
-		rejected = false;
+		if (!beginRow(bindingCount)) {
+			return false;
+		}
 		columns.startRow();
 		if (row instanceof Utf8BindingSet projected && projected.utf8Terms() != null) {
 			var terms = projected.utf8Terms();
 			for (int i = 0; i < terms.length && !rejected; i++) {
 				if (terms[i] != null) {
-					capture(projected.columnName(i), terms[i]);
+					capture(columns.lookup(projected.columnName(i)), terms[i]);
 				}
 			}
 		} else {
@@ -105,6 +104,45 @@ public final class CompactJsonBatch {
 				capture(binding.getName(), binding.getValue());
 			}
 		}
+		return finishRow(start, budget, bindingCount);
+	}
+
+	/** Copy detached references into worker-owned slots, returning the first row that still needs an owner. */
+	public int add(WriterBindingSet.Batch batch, int first) {
+		if (first == batch.size()) {
+			return first;
+		}
+		var projection = columns.project(batch.names());
+		for (; first < batch.size(); first++) {
+			int start = entries;
+			int budget = remaining;
+			int count = batch.bindingCount(first);
+			if (!beginRow(count)) {
+				break;
+			}
+			for (int field = 0; field < projection.length && !rejected; field++) {
+				var term = batch.term(first, field);
+				if (term != null) {
+					capture(projection[field], term);
+				}
+			}
+			if (!finishRow(start, budget, count)) {
+				break;
+			}
+		}
+		return first;
+	}
+
+	private boolean beginRow(int bindingCount) {
+		if (size == rowEnds.length || remaining < 3 || bindingCount > columns.size()) {
+			return false;
+		}
+		remaining -= 3;
+		rejected = false;
+		return true;
+	}
+
+	private boolean finishRow(int start, int budget, int bindingCount) {
 		if (rejected || entries - start != bindingCount) {
 			clear(start);
 			remaining = budget;
@@ -176,8 +214,7 @@ public final class CompactJsonBatch {
 		entries++;
 	}
 
-	private void capture(String name, Utf8BindingSet.Term term) {
-		var column = columns.lookup(name);
+	private void capture(CompactJsonColumns.Column column, Utf8BindingSet.Term term) {
 		if (column == null || entries == capacity || remaining < column.budget()
 				|| term.lexical().length > (remaining - column.budget()) / 6) {
 			rejected = true;
@@ -223,7 +260,8 @@ public final class CompactJsonBatch {
 			identifiers = new CompactJsonIdentifiers();
 		}
 		int field = 0;
-		try (var generator = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
+		try (var terms = utf8 == null ? null : identifiers.acquireTerms(plainStrings);
+				var generator = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {
 			generator.writeRaw(',');
 			for (int row = 0; row < size; row++) {
 				if (Thread.currentThread().isInterrupted()) {
@@ -235,8 +273,8 @@ public final class CompactJsonBatch {
 					String qualifier = qualifiers == null ? null : qualifiers[field];
 					int column = code >>> 3;
 					generator.writeName(columns.get(column).token());
-					if (utf8 != null && utf8[field] != null) {
-						AbstractSPARQLJSONWriter.writeUtf8Value(generator, utf8[field], plainStrings);
+					if (terms != null && utf8[field] != null) {
+						terms.write(generator, utf8[field]);
 					} else {
 						AbstractSPARQLJSONWriter.writeBatchValue(generator, identifiers, column, code & 7,
 								lexicals[field], qualifier, plainStrings);

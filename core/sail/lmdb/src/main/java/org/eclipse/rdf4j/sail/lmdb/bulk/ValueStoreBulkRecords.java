@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
@@ -23,7 +24,6 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
-import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
@@ -54,9 +54,16 @@ final class ValueStoreBulkRecords {
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			LmdbStoreFormat format) throws IOException {
 		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
+				format, true);
+	}
+
+	static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
+			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
+			LmdbStoreFormat format, boolean valueHashCache) throws IOException {
+		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
 				() -> {
 				}, () -> {
-				}, format);
+				}, format, valueHashCache);
 	}
 
 	static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
@@ -71,12 +78,13 @@ final class ValueStoreBulkRecords {
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
 			Runnable spillOutputObserver, Runnable beforeReaderClose) throws IOException {
 		return build(values, workspace, memoryBudgetBytes, maxOpenFiles, compression, cancellationSignal, scheduler,
-				spillOutputObserver, beforeReaderClose, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
+				spillOutputObserver, beforeReaderClose, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()), true);
 	}
 
 	private static Output build(ResolvedValueRecords values, Path workspace, long memoryBudgetBytes, int maxOpenFiles,
 			BulkCompression compression, BooleanSupplier cancellationSignal, BulkTaskScheduler scheduler,
-			Runnable spillOutputObserver, Runnable beforeReaderClose, LmdbStoreFormat format) throws IOException {
+			Runnable spillOutputObserver, Runnable beforeReaderClose, LmdbStoreFormat format, boolean valueHashCache)
+			throws IOException {
 		long largestSpillOutputBytes = List.of(BulkArtifact.VALUE_RECORDS, BulkArtifact.VALUE_HASHES,
 				BulkArtifact.VALUE_REFERENCE_COUNTS, BulkArtifact.TRIPLE_TERMS)
 				.stream()
@@ -98,19 +106,30 @@ final class ValueStoreBulkRecords {
 		Path referenceCandidatesPath = workspace.resolve("value-reference-candidates.bin");
 		Path tripleTermsPath = workspace.resolve("value-triple-terms.bin");
 		Path hashesPath = workspace.resolve("value-hashes.bin");
+		// Keep the empty checkpoint and its digest on resume, but allocate only one tuple when caching is disabled.
+		long hashBudget = valueHashCache ? sorterBudget : 3L * Long.BYTES;
+		// Keep the single-column path for small envelopes. Larger ones split its allowance between a local
+		// counter and the sorter for partial counts, without increasing the aggregate producer budget.
+		int slots = sorterBudget >= 4L * 1024 * 1024 && maxOpenFiles >= 3 && values.dependencyRecords() > 0
+				? Integer.highestOneBit((int) Math.min(1L << 18, sorterBudget / 1024L))
+				: 0;
+		long counterBytes = slots * 3L * Long.BYTES;
+		BulkCodec referenceCodec = compression.codecFor(BulkArtifact.VALUE_REFERENCE_COUNTS);
 		try (ExternalByteKeySorter main = new ExternalByteKeySorter(workspace, "value-main", sorterBudget,
 				maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_RECORDS), scheduler, spillOutputObserver);
 				ExternalLongTupleSorter hashCandidates = new ExternalLongTupleSorter(workspace,
 						"value-hash-candidates", 3, sorterBudget, maxOpenFiles,
 						compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler, spillOutputObserver);
+				BulkTaskScheduler.ResourceLease counterLease = scheduler == null || slots == 0 ? null
+						: scheduler.reserveBlocking(counterBytes, 0);
 				ExternalLongTupleSorter referenceCandidates = new ExternalLongTupleSorter(workspace,
-						"value-reference-candidates", 3, sorterBudget, maxOpenFiles,
-						compression.codecFor(BulkArtifact.VALUE_REFERENCE_COUNTS), scheduler, spillOutputObserver);
+						"value-reference-candidates", slots == 0 ? 1 : 2, sorterBudget - counterBytes, maxOpenFiles,
+						referenceCodec, scheduler, spillOutputObserver);
 				ExternalLongTupleSorter tripleTerms = new ExternalLongTupleSorter(workspace, "value-triple-terms", 4,
 						sorterBudget, maxOpenFiles, compression.codecFor(BulkArtifact.TRIPLE_TERMS), scheduler,
 						spillOutputObserver);
 				ExternalLongTupleSorter hashes = new ExternalLongTupleSorter(workspace, "value-hashes", 3,
-						sorterBudget, maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler,
+						hashBudget, maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_HASHES), scheduler,
 						spillOutputObserver)) {
 			long synchronousSpillBytes = List.of(main.synchronousSpillMemoryEstimateBytes(),
 					hashCandidates.synchronousSpillMemoryEstimateBytes(),
@@ -119,18 +138,24 @@ final class ValueStoreBulkRecords {
 					.stream()
 					.max(Long::compare)
 					.orElse(0L);
-			values.forEach((sequence, id, roles, canonicalKey, dependencyIds) -> {
+			ReferenceCounter counter = slots == 0 ? null
+					: new ReferenceCounter(slots, referenceCandidates,
+							cancellationSignal);
+			values.forEach((sequence, id, roles, canonicalKey, value, dependencyIds) -> {
 				checkCancelled(cancellationSignal);
 				for (long dependencyId : dependencyIds) {
-					referenceCandidates.add3(dependencyId, sequence, 0L);
+					if (counter == null) {
+						referenceCandidates.add1(dependencyId);
+					} else {
+						counter.add(dependencyId);
+					}
 				}
-				if (CanonicalTermCodec.isNamespace(canonicalKey)) {
+				if (value == null) {
 					addDataRecords(main, sequence, id,
 							ValueStoreRecordCodec.namespaceData(CanonicalTermCodec.decodeNamespace(canonicalKey)),
 							hashCandidates);
 					return;
 				}
-				Value value = CanonicalTermCodec.decode(canonicalKey);
 				if (value instanceof TripleTerm) {
 					tripleTerms.add4(dependencyIds[0], dependencyIds[1], dependencyIds[2], id);
 					return;
@@ -143,26 +168,36 @@ final class ValueStoreBulkRecords {
 				default -> throw new IOException("Unsupported persisted value type " + value.getClass().getName());
 				};
 				addDataRecords(main, sequence, id, data, hashCandidates);
-				hashes.add3(id, Integer.toUnsignedLong(value.hashCode()), 0L);
+				if (valueHashCache) {
+					hashes.add3(id, Integer.toUnsignedLong(value.hashCode()), 0L);
+				}
 			}, cancellationSignal, scheduler, synchronousSpillBytes, values.records() == 0L ? 0 : 1,
 					beforeReaderClose);
 
+			Path referenceCountsPath = workspace.resolve("value-ref-count-records.bin");
+			ExternalByteKeySorter.SortedRecordFile combined = counter == null ? null
+					: counter.finish(referenceCountsPath, referenceCodec, scheduler);
 			List<ExternalLongTupleSorter.SortedTupleFile> independentSorters = finishTupleSorters(
-					List.of(hashCandidates, referenceCandidates, tripleTerms, hashes),
-					List.of(hashCandidatesPath, referenceCandidatesPath, tripleTermsPath, hashesPath),
+					counter == null ? List.of(hashCandidates, tripleTerms, hashes, referenceCandidates)
+							: List.of(hashCandidates, tripleTerms, hashes),
+					counter == null ? List.of(hashCandidatesPath, tripleTermsPath, hashesPath, referenceCandidatesPath)
+							: List.of(hashCandidatesPath, tripleTermsPath, hashesPath),
 					scheduler, cancellationSignal);
 			ExternalLongTupleSorter.SortedTupleFile sortedHashCandidates = independentSorters.get(0);
-			ExternalLongTupleSorter.SortedTupleFile sortedReferences = independentSorters.get(1);
-			ExternalLongTupleSorter.SortedTupleFile sortedTripleTerms = independentSorters.get(2);
-			ExternalLongTupleSorter.SortedTupleFile sortedHashes = independentSorters.get(3);
+			ExternalLongTupleSorter.SortedTupleFile sortedTripleTerms = independentSorters.get(1);
+			ExternalLongTupleSorter.SortedTupleFile sortedHashes = independentSorters.get(2);
 			addHashRecords(main, sortedHashCandidates, cancellationSignal);
 
 			Path mainRecordsPath = workspace.resolve("value-main-records.bin");
-			Path referenceCountsPath = workspace.resolve("value-ref-count-records.bin");
+			if (combined != null) {
+				var sortedMain = finishByteSorters(List.of(main), List.of(mainRecordsPath), scheduler,
+						cancellationSignal).getFirst();
+				return new Output(sortedMain, combined, sortedTripleTerms, sortedHashes);
+			}
 			try (ExternalByteKeySorter referenceCounts = new ExternalByteKeySorter(workspace, "value-ref-counts",
 					sorterBudget, maxOpenFiles, compression.codecFor(BulkArtifact.VALUE_REFERENCE_COUNTS), scheduler,
 					spillOutputObserver)) {
-				reduceReferenceCounts(sortedReferences, referenceCounts, cancellationSignal);
+				reduceReferenceCounts(independentSorters.get(3), referenceCounts, cancellationSignal);
 				List<ExternalByteKeySorter.SortedRecordFile> finalSorters = finishByteSorters(
 						List.of(main, referenceCounts), List.of(mainRecordsPath, referenceCountsPath), scheduler,
 						cancellationSignal);
@@ -278,6 +313,98 @@ final class ValueStoreBulkRecords {
 		return scheduler.runOrdered(work);
 	}
 
+	/** One per conversion scan. A positive count marks an occupied slot, including when the ID is zero. */
+	private static final class ReferenceCounter {
+		private final long[] ids;
+		private final long[] counts;
+		private final long[] keys;
+		private final ExternalLongTupleSorter partials;
+		private final BooleanSupplier cancelled;
+		private int size;
+
+		private ReferenceCounter(int slots, ExternalLongTupleSorter partials, BooleanSupplier cancelled) {
+			ids = new long[slots];
+			counts = new long[slots];
+			// The remaining half-array allowance covers the temporary space for sorting the distinct keys.
+			keys = new long[slots / 2];
+			this.partials = partials;
+			this.cancelled = cancelled;
+		}
+
+		private int slot(long id) {
+			int mask = ids.length - 1;
+			long mixed = id * 0x9e3779b97f4a7c15L;
+			int index = (int) (mixed ^ (mixed >>> 32)) & mask;
+			while (counts[index] != 0 && ids[index] != id) {
+				index = (index + 1) & mask;
+			}
+			return index;
+		}
+
+		private void add(long id) throws IOException {
+			int index = slot(id);
+			if (counts[index] == 0) {
+				if (size == keys.length) {
+					spill();
+					index = slot(id);
+				}
+				keys[size++] = id;
+				ids[index] = id;
+			}
+			counts[index] = Math.incrementExact(counts[index]);
+		}
+
+		private void spill() throws IOException {
+			for (int i = 0; i < size; i++) {
+				checkCancelled(cancelled);
+				long id = keys[i];
+				partials.add2(id, counts[slot(id)]);
+			}
+			Arrays.fill(counts, 0L);
+			size = 0;
+		}
+
+		private ExternalByteKeySorter.SortedRecordFile finish(Path output, BulkCodec codec,
+				BulkTaskScheduler scheduler) throws IOException {
+			checkCancelled(cancelled);
+			if (partials.rowCount() == 0) {
+				partials.prepareFinish();
+				Arrays.sort(keys, 0, size);
+				return ExternalByteKeySorter.writeOrdered(output, codec, scheduler, writer -> {
+					for (int i = 0; i < size; i++) {
+						checkCancelled(cancelled);
+						long id = keys[i];
+						writer.accept(ValueStoreRecordCodec.idKey(id), unsignedValue(counts[slot(id)]));
+					}
+				});
+			}
+			spill();
+			// Complete intermediate passes before holding the final output handle. A one-run sorter normally
+			// moves its file, so explicitly include the reader and writer when streaming that case.
+			partials.deferFinalMerge();
+			long single = BulkLz4.mergeInputMemoryBytes(codec) + BulkLz4.mergeOutputMemoryBytes(codec) + 1024L;
+			try (var envelope = scheduler == null ? null
+					: scheduler.reserveStreamEnvelope(Math.max(single, partials.mergeMemoryEstimateBytes()),
+							Math.max(2, partials.mergeFileDescriptorCount()))) {
+				return ExternalByteKeySorter.writeOrdered(output, codec, scheduler, writer -> {
+					long[] current = { 0L, 0L };
+					partials.finishInto(tuple -> {
+						checkCancelled(cancelled);
+						if (current[1] != 0 && current[0] != tuple[0]) {
+							writer.accept(ValueStoreRecordCodec.idKey(current[0]), unsignedValue(current[1]));
+							current[1] = 0;
+						}
+						current[0] = tuple[0];
+						current[1] = Math.addExact(current[1], tuple[1]);
+					});
+					if (current[1] != 0) {
+						writer.accept(ValueStoreRecordCodec.idKey(current[0]), unsignedValue(current[1]));
+					}
+				});
+			}
+		}
+	}
+
 	private static void reduceReferenceCounts(ExternalLongTupleSorter.SortedTupleFile references,
 			ExternalByteKeySorter counts, BooleanSupplier cancellationSignal) throws IOException {
 		long[] currentId = { 0L };
@@ -290,7 +417,7 @@ final class ValueStoreBulkRecords {
 				count[0] = 0L;
 			}
 			currentId[0] = id;
-			count[0]++;
+			count[0] = Math.incrementExact(count[0]);
 		});
 		if (count[0] != 0L) {
 			counts.add(ValueStoreRecordCodec.idKey(currentId[0]), unsignedValue(count[0]));

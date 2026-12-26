@@ -25,6 +25,7 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -306,8 +307,9 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		if (previous == active) {
 			return EvaluationScope.UNCHANGED;
 		}
+		var settings = active.context.properties.activate();
 		ACTIVE_EVALUATION.set(active);
-		return new EvaluationScope(previous, true);
+		return new EvaluationScope(previous, settings);
 	}
 
 	/** True while a nested step is borrowing this context; only the outer evaluation owns its lifetime. */
@@ -320,19 +322,19 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	static final class EvaluationScope implements AutoCloseable {
-		private static final EvaluationScope UNCHANGED = new EvaluationScope(null, false);
+		private static final EvaluationScope UNCHANGED = new EvaluationScope(null, null);
 
 		private final SyntheticValueSource previous;
-		private final boolean changed;
+		private final QueryExecutionContext.Activation settings;
 
-		private EvaluationScope(SyntheticValueSource previous, boolean changed) {
+		private EvaluationScope(SyntheticValueSource previous, QueryExecutionContext.Activation settings) {
 			this.previous = previous;
-			this.changed = changed;
+			this.settings = settings;
 		}
 
 		@Override
 		public void close() {
-			if (!changed) {
+			if (this == UNCHANGED) {
 				return;
 			}
 			if (previous == null) {
@@ -340,6 +342,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 			} else {
 				ACTIVE_EVALUATION.set(previous);
 			}
+			settings.close();
 		}
 	}
 
@@ -1017,6 +1020,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public AccessStatistics statistics(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+		return requestUsesBackingIds(request) ? backingAccessMetadata().exactDegreeSquareSum(request)
+				: OptionalLong.empty();
 	}
 
 	@Override

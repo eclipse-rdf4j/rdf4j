@@ -274,7 +274,9 @@ class LmdbLiteralEqualsTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void sharesIdAfterLazyResolutionAndPreservesCachedHashes(boolean inline, @TempDir Path directory) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig().setInlineLiterals(inline).setValueHashCacheEnabled(true);
+		LmdbStoreConfig config = new LmdbStoreConfig().setInlineLiterals(inline)
+				.setValueEvictionInterval(0)
+				.setValueHashCacheEnabled(true);
 		ValueStore store = new ValueStore(directory.toFile(), config);
 		try {
 			Literal term = inline ? VF.createLiteral("42", CoreDatatype.XSD.INTEGER)

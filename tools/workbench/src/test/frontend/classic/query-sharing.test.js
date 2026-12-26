@@ -12,15 +12,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions, workbenchRoot } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions, workbenchRoot } = require('./workbench-scripts.js');
 
 let sharing;
 test.before(() => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-query-sharing-'));
+    const directory = temporaryScriptDirectory('rdf4j-query-sharing-');
     const output = path.join(directory, 'querySharing.js');
     const compilation = spawnSync(process.execPath, [
         path.join(workbenchRoot, 'node_modules/typescript/bin/tsc'),

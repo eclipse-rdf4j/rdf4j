@@ -96,7 +96,10 @@ final class NativeTopKSelection<T> {
 
 		private Value value(int key, LongFunction<Value> resolver) {
 			if (spilled != null) {
-				return spilled.key(key);
+				// A primitive COUNT key has no RDF spill block. A promoted integer can still require a mixed
+				// comparison with it after its payload spills.
+				Value value = spilled.key(key);
+				return value == null && kinds[key] == INTEGER ? AggContext.integerLiteral(primitives[key]) : value;
 			}
 			return switch (kinds[key]) {
 			case INTEGER -> terms[key] == null ? AggContext.integerLiteral(primitives[key]) : terms[key];
@@ -135,6 +138,15 @@ final class NativeTopKSelection<T> {
 
 	Entry<T> candidate() {
 		return candidate;
+	}
+
+	/** Equal leading scores can lose only when encounter order is the sole remaining tie-breaker. */
+	boolean rejectsLaterIntegerUpperBound(long upperBound) {
+		if (heap.size() < capacity || capacity == 0 || ascending[0] || heap.element().kinds[0] != INTEGER) {
+			return false;
+		}
+		long cutoff = heap.element().primitives[0];
+		return upperBound < cutoff || upperBound == cutoff && ascending.length == 1;
 	}
 
 	/** Promote the current keys and recycle the heap's worst entry. The payload is set only after admission. */

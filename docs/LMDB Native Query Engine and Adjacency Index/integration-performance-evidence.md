@@ -7,6 +7,12 @@ comparison boundary: merge base
 `4aec7e9a2223d873b1c1a7703aad4c87bf8354df` to inventory snapshot
 `a869fe298dc4700ce956bcaf9fece3745c57fe05`.
 
+## Wikidata Truthy
+
+The [20 December 2026 SPARQLoscope report](../benchmarks/wikidata-truthy-2026-12-20/README.md)
+includes request timings, source reconstruction, configuration and a replay client for the
+7.92-billion-statement LMDB run.
+
 ## What changed and where
 
 | Surface | What it is for | Evidence boundary |

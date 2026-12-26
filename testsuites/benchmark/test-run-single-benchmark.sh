@@ -165,7 +165,19 @@ cp "$SCRIPT" "$fixture/scripts/"
 cat > "$fixture/Main.java" <<'JAVA'
 package org.openjdk.jmh;
 public class Main {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        String receipt = System.getenv("TEST_TEMP_RECEIPT");
+        if (receipt != null) {
+            var store = java.nio.file.Files.createTempDirectory("lmdb-addressing-");
+            java.nio.file.Files.writeString(store.resolve("data.mdb"), "test");
+            java.nio.file.Files.writeString(java.nio.file.Path.of(receipt), store.toString());
+            var options = java.util.Arrays.asList(args);
+            if (options.contains("-Xmx128m") != "23".equals(System.getenv("TEST_EXIT"))) {
+                throw new AssertionError("Explicit JVM options must reach JMH");
+            }
+            // Skip all application cleanup, as with a crashed benchmark.
+            Runtime.getRuntime().halt(Integer.parseInt(System.getenv("TEST_EXIT")));
+        }
         System.out.println("fixture benchmark launched");
     }
 }
@@ -187,7 +199,7 @@ public class CustomMain {
 JAVA
 javac -d "$fixture/custom" "$fixture/CustomMain.java"
 jar --update --file "$fixture/module/target/a-benchmark.jar" -C "$fixture/custom" example/CustomMain.class
-for tool in awk bash cat dirname find jar java javap mkdir mktemp rm sort tee; do
+for tool in awk bash cat dirname find jar java javap ln mkdir mktemp rm sort tee; do
     ln -s "$(command -v "$tool")" "$fixture/bin/$tool"
     if [[ "$tool" != jar ]]; then
         ln -s "$(command -v "$tool")" "$fixture/unzip-bin/$tool"
@@ -201,6 +213,22 @@ fi
 runner="$fixture/scripts/run-single-benchmark.sh"
 export RDF4J_BENCHMARK_PLAN_GUARD=false
 selection=(--no-build --module module --class Example --method selected --forks 0)
+mkdir "$fixture/temp parent"
+touch "$fixture/temp parent/keep"
+for expected in 0 23; do
+    status=0
+    args=("${selection[@]}")
+    if [[ "$expected" == 23 ]]; then
+        args+=(--jvm-arg -Xmx128m)
+    fi
+    TMPDIR="$fixture/temp parent" TEST_TEMP_RECEIPT="$fixture/receipt" TEST_EXIT="$expected" \
+        bash "$runner" "${args[@]}" || status=$?
+    store="$(cat "$fixture/receipt")"
+    if [[ "$status" != "$expected" || "$store" != "$(cd "$fixture/temp parent" && pwd -P)"/rdf4j-benchmark.*/* || -e "$store" || -e "${store%/*}" || ! -f "$fixture/temp parent/keep" ]]; then
+        echo "Expected exit $expected and cleanup of the private benchmark directory, got $status for $store" >&2
+        exit 1
+    fi
+done
 for tool_path in "${archive_paths[@]}"; do
     if ! output="$(PATH="$tool_path" bash "$runner" "${selection[@]}" 2>&1)"; then
         printf '%s\n' "$output" >&2

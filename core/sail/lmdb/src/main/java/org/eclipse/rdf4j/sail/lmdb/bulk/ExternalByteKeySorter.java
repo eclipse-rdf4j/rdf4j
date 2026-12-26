@@ -1197,6 +1197,33 @@ final class ExternalByteKeySorter implements AutoCloseable {
 		}
 	}
 
+	/** Write a strictly increasing stream using the same framing and digest as a sorted run. */
+	static SortedRecordFile writeOrdered(Path path, BulkCodec codec, BulkTaskScheduler scheduler,
+			RecordSource source) throws IOException {
+		MessageDigest digest = BulkArtifactIntegrity.newDigest();
+		long[] count = { 0L };
+		byte[][] previous = { null };
+		try (DataOutputStream output = BulkLz4.output(path, codec, scheduler, digest)) {
+			source.writeTo((key, value) -> {
+				if (previous[0] != null && Arrays.compareUnsigned(previous[0], key) >= 0) {
+					throw new IOException("Non-increasing byte record key for " + path);
+				}
+				writeRecord(output, new Record(key, value));
+				previous[0] = key.clone();
+				count[0] = Math.incrementExact(count[0]);
+			});
+		} catch (IOException | RuntimeException | Error failure) {
+			addCleanupFailure(failure, deleteSpillOutput(path));
+			throw failure;
+		}
+		return new SortedRecordFile(path, count[0], codec, BulkArtifactIntegrity.finish(digest));
+	}
+
+	@FunctionalInterface
+	interface RecordSource {
+		void writeTo(RecordConsumer output) throws IOException;
+	}
+
 	static final class SortedRecordFile {
 
 		private final Path path;

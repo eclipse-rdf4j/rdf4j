@@ -47,7 +47,7 @@ final class LmdbNativeCostVector {
 
 	private static final Feature[] FEATURES = Feature.values();
 	private static final LmdbNativeCostVector ZERO = new LmdbNativeCostVector(new double[FEATURES.length],
-			new double[FEATURES.length], new double[FEATURES.length], false);
+			new double[FEATURES.length], new double[FEATURES.length]);
 
 	private final double[] low;
 	private final double[] expected;
@@ -60,10 +60,10 @@ final class LmdbNativeCostVector {
 	 * because both operations are monotone and saturate the lower and the expected count alike, so only a caller that
 	 * combines counts in another way validates them first.
 	 */
-	private LmdbNativeCostVector(double[] low, double[] expected, double[] high, boolean copy) {
-		this.low = copy ? low.clone() : low;
-		this.expected = copy ? expected.clone() : expected;
-		this.high = copy ? high.clone() : high;
+	private LmdbNativeCostVector(double[] low, double[] expected, double[] high) {
+		this.low = low;
+		this.expected = expected;
+		this.high = high;
 		assert valid(this.low, this.expected, this.high);
 	}
 
@@ -123,7 +123,7 @@ final class LmdbNativeCostVector {
 			resultExpected[i] = saturatedAdd(expected[i], other.expected[i]);
 			resultHigh[i] = upperAdd(high[i], other.high[i]);
 		}
-		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh, false);
+		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh);
 	}
 
 	LmdbNativeCostVector scale(double factor) {
@@ -144,7 +144,7 @@ final class LmdbNativeCostVector {
 			resultExpected[i] = saturatedMultiply(expected[i], factor);
 			resultHigh[i] = upperMultiply(high[i], factor);
 		}
-		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh, false);
+		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh);
 	}
 
 	/** Retain proven startup/full bounds; use the consumption fraction only for the expected value. */
@@ -155,16 +155,12 @@ final class LmdbNativeCostVector {
 		if (!Double.isFinite(consumptionFraction) || consumptionFraction < 0.0 || consumptionFraction > 1.0) {
 			throw new IllegalArgumentException("consumptionFraction must be in [0,1]: " + consumptionFraction);
 		}
-		double[] resultLow = new double[FEATURES.length];
 		double[] resultExpected = new double[FEATURES.length];
-		double[] resultHigh = new double[FEATURES.length];
 		for (int i = 0; i < FEATURES.length; i++) {
-			resultLow[i] = startup.low[i];
 			resultExpected[i] = interpolate(startup.expected[i], total.expected[i], consumptionFraction);
-			resultHigh[i] = total.high[i];
 		}
-		validate(resultLow, resultExpected, resultHigh);
-		return new LmdbNativeCostVector(resultLow, resultExpected, resultHigh, false);
+		validate(startup.low, resultExpected, total.high);
+		return new LmdbNativeCostVector(startup.low, resultExpected, total.high);
 	}
 
 	double dotExpected(double[] coefficients) {
@@ -209,7 +205,7 @@ final class LmdbNativeCostVector {
 		}
 		double[] widened = high.clone();
 		widened[index] = Double.POSITIVE_INFINITY;
-		return new LmdbNativeCostVector(low, expected, widened, false);
+		return new LmdbNativeCostVector(low, expected, widened);
 	}
 
 	double[] expectedArray() {
@@ -346,9 +342,21 @@ final class LmdbNativeCostVector {
 	}
 
 	static final class Builder {
-		private final double[] low = new double[FEATURES.length];
-		private final double[] expected = new double[FEATURES.length];
-		private final double[] high = new double[FEATURES.length];
+		private double[] low = new double[FEATURES.length];
+		private double[] expected = new double[FEATURES.length];
+		private double[] high = new double[FEATURES.length];
+
+		private LmdbNativeCostVector snapshot;
+
+		// Most builders publish once. Detach only when a caller extends a previously published estimate.
+		private void prepareForWrite() {
+			if (snapshot != null) {
+				low = low.clone();
+				expected = expected.clone();
+				high = high.clone();
+				snapshot = null;
+			}
+		}
 
 		Builder add(Feature feature, double count) {
 			return add(feature, count, count, count);
@@ -359,6 +367,7 @@ final class LmdbNativeCostVector {
 			if (!validCounts(lower, expectedCount, upper)) {
 				throw new IllegalArgumentException("invalid bounds " + lower + "/" + expectedCount + "/" + upper);
 			}
+			prepareForWrite();
 			int index = feature.ordinal();
 			low[index] = saturatedAdd(low[index], lower);
 			expected[index] = saturatedAdd(expected[index], lower == upper ? lower : expectedCount);
@@ -368,6 +377,7 @@ final class LmdbNativeCostVector {
 
 		Builder add(LmdbNativeCostVector vector) {
 			Objects.requireNonNull(vector, "vector");
+			prepareForWrite();
 			for (Feature feature : FEATURES) {
 				int index = feature.ordinal();
 				low[index] = saturatedAdd(low[index], vector.low[index]);
@@ -378,11 +388,16 @@ final class LmdbNativeCostVector {
 		}
 
 		LmdbNativeCostVector build() {
-			boolean zero = true;
-			for (double value : high) {
-				zero &= value == 0.0;
+			if (snapshot != null) {
+				return snapshot;
 			}
-			return zero ? ZERO : new LmdbNativeCostVector(low, expected, high, true);
+			for (double value : high) {
+				if (value != 0.0) {
+					snapshot = new LmdbNativeCostVector(low, expected, high);
+					return snapshot;
+				}
+			}
+			return ZERO;
 		}
 	}
 }

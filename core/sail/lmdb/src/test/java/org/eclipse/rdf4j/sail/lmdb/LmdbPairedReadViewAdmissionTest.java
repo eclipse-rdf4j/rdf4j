@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -994,6 +995,65 @@ class LmdbPairedReadViewAdmissionTest {
 			writer.addStatement(subject, PREDICATE, VF.createLiteral(1));
 			writer.commit();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void publicationWaitDoesNotHoldPendingGrowthView(boolean retry, @TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
+		store.init();
+		var executor = Executors.newSingleThreadExecutor();
+		var paused = new PausedReader(store);
+		try {
+			add(store, 1);
+			assertTrue(store.awaitQueryWarmup(Duration.ofSeconds(20)));
+			var backing = store.getBackingStore();
+			Future<Long> reader = null;
+			if (retry) {
+				reader = executor.submit(paused::countStatements);
+				assertTrue(paused.betweenStarts.await(10, TimeUnit.SECONDS));
+			}
+			try (var publication = backing.getExplicitSailSource().beginPublication()) {
+				if (!retry) {
+					reader = executor.submit(paused::countStatements);
+				}
+				paused.release.countDown();
+				awaitPublicationWait(paused);
+				// A map-full writer waits for pending views before it can finish this publication.
+				String state = backing.growthDiagnosticForTest();
+				assertTrue(state.contains(" pendingViews=0 "), state);
+				long waits = backing.growthMetricsSnapshot().readerDrainWaitCount();
+				try (var growth = backing.beginMapGrowthAttempt(new Object())) {
+					growth.requestQuiescence(LmdbSailStore.MapResizeKind.TRIPLE_STORE);
+				}
+				assertEquals(waits, backing.growthMetricsSnapshot().readerDrainWaitCount());
+			}
+			assertEquals(1L, reader.get(10, TimeUnit.SECONDS));
+			assertTrue(paused.pairAttempts.get() >= (retry ? 2 : 1));
+		} finally {
+			paused.release.countDown();
+			store.getBackingStore().betweenPairedReaderStartsForTest = null;
+			executor.shutdownNow();
+			store.shutDown();
+		}
+	}
+
+	private static void awaitPublicationWait(PausedReader paused) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		do {
+			Thread reader = paused.thread.get();
+			if (reader != null && reader.getState() == Thread.State.WAITING) {
+				for (var frame : reader.getStackTrace()) {
+					if (frame.getClassName().equals(LmdbSailStore.class.getName())
+							&& frame.getMethodName().equals("awaitStablePublication")) {
+						return;
+					}
+				}
+			}
+			Thread.onSpinWait();
+		} while (System.nanoTime() < deadline);
+		fail("Reader did not wait for publication");
 	}
 
 	@Test

@@ -2961,6 +2961,12 @@ class LmdbSailStore implements SailStore {
 	private boolean startCleanupOnCheckpoint;
 	private final AtomicLong valueCleanupWriterWaitNanos = new AtomicLong();
 	private final AtomicLong valueCleanupMaintenanceCommits = new AtomicLong();
+	/**
+	 * The dictionary revision that async cleanup started last, and the data revision at that moment. No snapshot was
+	 * open then, so a value handed out in this dictionary revision or later needs nothing that was retired by then.
+	 */
+	private long valueCleanupRevision;
+	private long valueCleanupHorizon = -1L;
 	private final AtomicLong writerOwnerContentionWaitNanos = new AtomicLong();
 	private final ReplayRetirementExecutor replayRetirementExecutor = new ReplayRetirementExecutor();
 	private final ThreadLocal<Runnable> replayRetirementOwner = new ThreadLocal<>();
@@ -8898,12 +8904,14 @@ class LmdbSailStore implements SailStore {
 				int maximum = asyncValueCleanupCoordinator.batchSize();
 				boolean checkpoint = ids == null && valueStore.hasCheckpointRanges();
 				if (ids == null) {
-					if (valueStore.hasCleanupValueProtection()) {
+					long oldestInUse = valueStore.oldestProtectedRevisionId();
+					if (oldestInUse < valueCleanupRevision) {
 						// One escaped lazy value can retain every later dictionary epoch. Do not create an
 						// unbounded epoch history by repeatedly doing forward GC behind that protection.
 						return false;
 					}
-					RetirementDrain retired = processRetiredValueIds(Long.MAX_VALUE, maximum);
+					RetirementDrain retired = processRetiredValueIds(
+							oldestInUse == Long.MAX_VALUE ? Long.MAX_VALUE : valueCleanupHorizon, maximum);
 					if (retired != RetirementDrain.EMPTY) {
 						valueCleanupMaintenanceCommits.incrementAndGet();
 					}
@@ -8913,6 +8921,13 @@ class LmdbSailStore implements SailStore {
 					if (!checkpoint) {
 						int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
 						if (visited > 0) {
+							valueCleanupMaintenanceCommits.incrementAndGet();
+						}
+						if (retired == RetirementDrain.EMPTY && valueStore.hasRetiredIds()) {
+							// These wait for the values in use. The store itself refers to its current revision, so
+							// the values handed out in it only count as released once a new one has begun.
+							valueCleanupRevision = valueStore.startNewRevision();
+							valueCleanupHorizon = tripleStore.getDataRevision();
 							valueCleanupMaintenanceCommits.incrementAndGet();
 						}
 						return valueStore.lastBoundedUnusedReclamationMadeProgress();
@@ -14729,9 +14744,22 @@ class LmdbSailStore implements SailStore {
 				: new DegreeFact(degree, OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
 	}
 
+	private OptionalLong accessDegreeSquareSum(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request) {
+		NativeLmdbQuerySource.checkpointCancellation();
+		if (view == null || request.graphScope() != GraphScope.QUADS || request.range() != null
+				|| request.subject() != LmdbValue.UNKNOWN_ID || request.object() != LmdbValue.UNKNOWN_ID
+				|| request.context() != LmdbValue.UNKNOWN_ID) {
+			return OptionalLong.empty();
+		}
+		return directAdjacency.exactDegreeSquareSum(view, request.predicate(), request.bySubject(), explicit);
+	}
+
 	private Optional<DegreeSynopsis> accessDegreeSynopsis(LmdbAdjacencyReadView view, boolean explicit,
 			StorageRequest request, SnapshotScope scope) {
-		if (view == null || !unrestrictedQuads(request) || request.subject() >= 0L || request.object() >= 0L) {
+		if (view == null || !LmdbDirectAdjacencyStore.plannerStatsEnabled()
+				|| request.graphScope() != GraphScope.QUADS || request.range() != null
+				|| request.subject() != LmdbValue.UNKNOWN_ID || request.object() != LmdbValue.UNKNOWN_ID
+				|| request.context() != LmdbValue.UNKNOWN_ID) {
 			return Optional.empty();
 		}
 		return directAdjacency.planningDegreeSynopsis(view, request.predicate(), request.bySubject(), explicit, scope);
@@ -15217,8 +15245,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private static boolean parallelRowPathEnabled() {
-			String configured = System.getProperty(LmdbDirectAdjacencyStore.PARALLEL_ROW_PATH_PROPERTY, "true");
-			return configured == null || Boolean.parseBoolean(configured);
+			return LmdbRuntimeProperties.active().adjacencyParallelRowPathEnabled();
 		}
 
 		private void checkOpen() {
@@ -15237,6 +15264,12 @@ class LmdbSailStore implements SailStore {
 		public SnapshotScope scope() {
 			checkOpen();
 			return txn.version() == pinnedTxnVersion ? snapshotScope : null;
+		}
+
+		@Override
+		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return scope() == null ? OptionalLong.empty()
+					: accessDegreeSquareSum(exactAdjacencyView(false), explicit, request);
 		}
 
 		@Override
@@ -16279,6 +16312,9 @@ class LmdbSailStore implements SailStore {
 			if (!hasStatementsInSource()) {
 				return null;
 			}
+			if (predicate == LmdbValue.UNKNOWN_ID) {
+				return prepareSnapshotTotal(this);
+			}
 			LmdbAdjacencyReadView view = directAdjacency == null ? null : exactAdjacencyView(true);
 			if (view != null && directAdjacency.canExactPredicateCount(view, predicate)) {
 				return new NativeLmdbQuerySource.PreparedPredicateCount() {
@@ -16346,6 +16382,27 @@ class LmdbSailStore implements SailStore {
 		public boolean hasStatementsInSource() {
 			return explicit || mayHaveInferred;
 		}
+	}
+
+	// An unrestricted count on either native source reads the pinned main index's MDB_stat.ms_entries.
+	// Call through the source at execution so closure, locking and snapshot checks remain authoritative.
+	private static NativeLmdbQuerySource.PreparedPredicateCount prepareSnapshotTotal(NativeLmdbQuerySource source) {
+		return new NativeLmdbQuerySource.PreparedPredicateCount() {
+			@Override
+			public double workUnits() {
+				return 1D;
+			}
+
+			@Override
+			public OptionalLong metadataLookups() {
+				return OptionalLong.of(1L);
+			}
+
+			@Override
+			public OptionalLong execute() throws IOException {
+				return OptionalLong.of(source.count(-1L, -1L, -1L, -1L));
+			}
+		};
 	}
 
 	private static RecordIterator emptyNativeStatements(CursorCancellation cancellation) {
@@ -16427,7 +16484,9 @@ class LmdbSailStore implements SailStore {
 			this.txn = readView.tripleTxn();
 			this.snapshotRevision = txn.snapshotRevision();
 			this.pinnedTxnVersion = txn.version();
-			this.snapshotScope = txn.isReadOnly() && snapshotRevision >= 0L ? new SnapshotScope() : null;
+			this.snapshotScope = txn.isReadOnly() && snapshotRevision >= 0L
+					? new SnapshotScope(snapshotRevision, explicit)
+					: null;
 			this.adjacencyEligible = level == null || !level.isCompatibleWith(IsolationLevels.SERIALIZABLE);
 			LmdbAdjacencyReadView acquiredView = null;
 			try {
@@ -18239,6 +18298,12 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return withNativeSourceRead(
+					() -> accessDegreeSquareSum(directEligible() ? adjacencyView : null, explicit, request));
+		}
+
+		@Override
 		public AccessStatistics statistics(StorageRequest request) {
 			return withNativeSourceRead(() -> accessStatistics(readView, directEligible() ? adjacencyView : null,
 					explicit, hasStatementsInSource(), request));
@@ -18361,6 +18426,9 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> {
 				if (!hasStatementsInSource()) {
 					return null;
+				}
+				if (predicate == LmdbValue.UNKNOWN_ID) {
+					return prepareSnapshotTotal(this);
 				}
 				if (directEligible() && directAdjacency.canExactPredicateCount(adjacencyView, predicate)) {
 					return new NativeLmdbQuerySource.PreparedPredicateCount() {

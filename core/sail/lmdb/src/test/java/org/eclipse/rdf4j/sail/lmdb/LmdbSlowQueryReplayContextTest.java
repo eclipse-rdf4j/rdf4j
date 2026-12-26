@@ -42,6 +42,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -120,10 +122,12 @@ class LmdbSlowQueryReplayContextTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
 	void replayRetainsOriginalQueryContextAndRestoresCaller(boolean failReplay, @TempDir Path directory)
 			throws Exception {
 		List<SlowQueryContext> evaluationContexts = new ArrayList<>();
+		List<Boolean> synopsisSettings = new ArrayList<>();
 		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setTripleDBSize(4L * 1024 * 1024)
 				.setValueDBSize(16L * 1024 * 1024)
@@ -133,6 +137,7 @@ class LmdbSlowQueryReplayContextTest {
 			public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
 					EvaluationStatistics statistics) {
 				evaluationContexts.add(SlowQueryContextHolder.get());
+				synopsisSettings.add(LmdbRuntimeProperties.adjacencySynopsisEnabled());
 				if (failReplay && evaluationContexts.size() > 1) {
 					throw new IllegalStateException("replay evaluation failed");
 				}
@@ -142,6 +147,8 @@ class LmdbSlowQueryReplayContextTest {
 		ValueFactory values = SimpleValueFactory.getInstance();
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		String property = "rdf4j.lmdb.directAdjacency.synopsis.enabled";
+		String original = System.getProperty(property);
 		try {
 			try (SailConnection seed = store.getConnection()) {
 				seed.begin(IsolationLevels.SNAPSHOT);
@@ -158,8 +165,12 @@ class LmdbSlowQueryReplayContextTest {
 				reader.begin(IsolationLevels.SNAPSHOT);
 				TupleQuery query = reader.prepareTupleQuery(queryText);
 				((SailQuery) query).setForcedLmdbExecutionStrategy("INTERPRETED");
+				System.setProperty(property, "true");
 				try (TupleQueryResult result = query.evaluate()) {
 					assertThat(evaluationContexts).hasSize(1);
+					assertThat(synopsisSettings).containsExactly(true);
+					System.setProperty(property, "false");
+					assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isFalse();
 					SlowQueryContext originalContext = evaluationContexts.getFirst();
 					assertThat(originalContext.getRawQueryText()).isEqualTo(queryText);
 					assertThat(originalContext.getForcedExecutionStrategy()).isEqualTo("INTERPRETED");
@@ -192,6 +203,8 @@ class LmdbSlowQueryReplayContextTest {
 						assertThat(SlowQueryContextHolder.get()).isSameAs(callerContext);
 						assertThat(evaluationContexts).hasSizeGreaterThanOrEqualTo(2)
 								.allSatisfy(context -> assertThat(context).isSameAs(originalContext));
+						assertThat(synopsisSettings).hasSameSizeAs(evaluationContexts).containsOnly(true);
+						assertThat(LmdbRuntimeProperties.adjacencySynopsisEnabled()).isFalse();
 					} finally {
 						SlowQueryContextHolder.restore(previous);
 					}
@@ -199,6 +212,11 @@ class LmdbSlowQueryReplayContextTest {
 				reader.rollback();
 			}
 		} finally {
+			if (original == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, original);
+			}
 			repository.shutDown();
 		}
 	}

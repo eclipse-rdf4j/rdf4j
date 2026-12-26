@@ -110,8 +110,6 @@ config.setTripleIndexes("spoc,ospc,psoc");
 config.setForceSync(true);
 // disable autogrow, enabled by default
 config.setAutoGrow(false);
-// persist value hash codes across restarts, disabled by default
-config.setValueHashCacheEnabled(true);
 // enable optional query optimizations and sketch-based join estimation, both disabled by default
 config.setExperimentalQueryOptimizations(true);
 config.setSketchEstimatorEnabled(true);
@@ -160,10 +158,19 @@ omitting the property preserves `LOSSY_CONCURRENT`:
 parameter. See the module's `cache-competition/README.md` for real LMDB benchmark commands and the distinction
 between those runs and the supplied synthetic cache benchmarks.
 
-The optional value hash cache stores precomputed `Value.hashCode()` results in `hashes.dat`. It is disabled by default.
-When enabled, LMDB writes a `hashes.dat.integrity` sidecar on clean shutdown and only trusts the cache again on the
-next startup if that integrity metadata validates. Invalid or stale hash cache files are discarded automatically and
-the store falls back to recomputing hashes lazily.
+The optional value hash cache stores `Value.hashCode()` results in `values/hashes.dat` and rebuilds them on demand
+after a restart. The cache is off by default. It requires value garbage collection (GC) to be disabled because GC
+can reuse dictionary IDs. If you request caching with a positive `valueEvictionInterval` (the default is 60,000 ms),
+LMDB logs an error and continues with GC enabled and the hash cache off. Opening a store with GC enabled also
+deletes any existing `values/hashes.dat` and `values/hashes.dat.integrity` so older readers cannot reuse stale hashes.
+
+To use the cache, set `valueEvictionInterval` to zero or a negative number. Disabling GC can increase disk usage
+because unused values may accumulate.
+
+```java
+config.setValueEvictionInterval(0);
+config.setValueHashCacheEnabled(true);
+```
 
 Sketch-based join estimation is disabled by default. To enable it, set
 both `LmdbStoreConfig.setExperimentalQueryOptimizations(true)` and
@@ -339,8 +346,10 @@ Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native e
 fallback for these repositories, even when native evaluation is enabled.
 
 Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot
+writes. The standalone bulk loader requires an empty target and publishes a new format-10 repository. It cannot
 replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
+The standalone CLI keeps value GC enabled, so `--value-hash-cache true` records the request but leaves the cache
+inactive. To build the cache during a load, use the Java API with value GC disabled.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
 ID. That name must satisfy the local repository manager's portable-name rules. The configuration records the effective
@@ -407,12 +416,12 @@ native database files must not be modified by the callback. Resuming a current l
 publishes configuration with the completed native generation. Older interrupted workspaces without required integrity
 metadata must be restarted from their inputs using a new workspace.
 
-A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
+A new, empty repository uses format 10 and checks integer ranges before assigning inline IDs.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
-accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
+accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-10 writer and import it
 into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
 
-Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
+Formats 3 through 9 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
 created the repository and import it into a new repository. Restart interrupted imports from their original input
 in a fresh directory. Startup rejects unsupported formats and conflicting import markers before recovering data.
 Changing the version number cannot validate existing inline IDs.

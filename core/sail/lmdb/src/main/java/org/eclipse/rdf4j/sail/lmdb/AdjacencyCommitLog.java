@@ -53,6 +53,7 @@ final class AdjacencyCommitLog {
 	static final class Record {
 		private final long revision;
 		private final AdjacencyCommitLog log;
+		private final ValueStore.NativeValueAssociation valueAssociation;
 		private volatile Kind kind = Kind.DELTA;
 		private volatile boolean sealed;
 		private volatile boolean sealFailed;
@@ -65,9 +66,14 @@ final class AdjacencyCommitLog {
 		private int rowUsers;
 		private boolean retired; // gapped, retracted or trimmed: a late seal releases its rows at once
 
-		private Record(long revision, AdjacencyCommitLog log) {
+		private Record(long revision, AdjacencyCommitLog log, ValueStore.NativeValueAssociation valueAssociation) {
 			this.revision = revision;
 			this.log = log;
+			this.valueAssociation = valueAssociation;
+		}
+
+		boolean sharesValueAssociation(Record other) {
+			return valueAssociation == other.valueAssociation;
 		}
 
 		long revision() {
@@ -293,7 +299,7 @@ final class AdjacencyCommitLog {
 		}
 	}
 
-	/** The newest confirmed revision; equals the triple store's data revision once wired in. */
+	/** The newest confirmed revision, which may briefly lead the triple store's published data revision. */
 	long headRevision() {
 		return head;
 	}
@@ -316,6 +322,11 @@ final class AdjacencyCommitLog {
 	 * becomes visible to readers only on {@link #confirm()}.
 	 */
 	void stage(long revision, CompletionStage<? extends AdjacencyDelta> sealing) {
+		stage(revision, sealing, null);
+	}
+
+	void stage(long revision, CompletionStage<? extends AdjacencyDelta> sealing,
+			ValueStore.NativeValueAssociation valueAssociation) {
 		Objects.requireNonNull(sealing, "sealing");
 		if (staged != null) {
 			throw new IllegalStateException("a record is already staged: " + staged);
@@ -323,7 +334,7 @@ final class AdjacencyCommitLog {
 		if (revision != head + 1) {
 			throw new IllegalStateException("staged revision " + revision + " does not follow head " + head);
 		}
-		Record record = new Record(revision, this);
+		Record record = new Record(revision, this, valueAssociation);
 		staged = record;
 		sealing.whenComplete((delta, failure) -> record.onSealed(delta, failure));
 	}
@@ -377,7 +388,7 @@ final class AdjacencyCommitLog {
 		if (revision != head + 1) {
 			throw new IllegalStateException("appended revision " + revision + " does not follow head " + head);
 		}
-		Record record = new Record(revision, this);
+		Record record = new Record(revision, this, null);
 		synchronized (record) {
 			record.kind = Kind.OVERFLOWED;
 			record.sealed = true;

@@ -440,16 +440,8 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	}
 
 	private static long configuredMaxBytes() {
-		String configured = System.getProperty(MAX_BYTES_PROPERTY);
-		if (configured == null || configured.isBlank()) {
-			return Long.MAX_VALUE;
-		}
-		try {
-			long bytes = Long.parseLong(configured);
-			return bytes > 0L ? bytes : Long.MAX_VALUE;
-		} catch (NumberFormatException ignored) {
-			return Long.MAX_VALUE;
-		}
+		Long bytes = LmdbRuntimeProperties.active().nativeSortMaxBytes();
+		return bytes == null || bytes <= 0 ? Long.MAX_VALUE : bytes;
 	}
 
 	private void enterCancellation() {

@@ -42,6 +42,7 @@ class LmdbNativeParallelProfileCeilingTest {
 		var properties = new LinkedHashMap<String, String>();
 		try {
 			Map.of("rdf4j.lmdb.parallel.enabled", "true", "rdf4j.lmdb.parallel.threads", "4",
+					"rdf4j.lmdb.parallel.maxTasks", "4",
 					LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, "0",
 					LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true",
 					LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true")

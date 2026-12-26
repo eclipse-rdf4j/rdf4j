@@ -449,6 +449,7 @@ final class AggContext {
 	}
 
 	final NativeLmdbQuerySource source;
+	final boolean lazyProjection = NativeProjectedBindingSet.enabled();
 	final NativeTermAuthority termAuthority;
 	final NativeCancellationToken cancellation;
 	final ValueComparator comparator;

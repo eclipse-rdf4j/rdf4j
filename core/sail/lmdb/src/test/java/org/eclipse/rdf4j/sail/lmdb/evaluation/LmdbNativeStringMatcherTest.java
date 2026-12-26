@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -470,6 +472,22 @@ final class LmdbNativeStringMatcherTest {
 					name -> 0, true);
 			assertNotNull(compiled);
 			return compiled;
+		}
+
+		LmdbNativeKernelHooks hooks(LmdbNativeCompiledBoolean filter) {
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("o", 0), null);
+			layout.freeze(List.of("o"));
+			var row = new RowState(execution, layout, EmptyBindingSet.getInstance());
+			var hook = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(filter, 1L), new int[] { 0 });
+			var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[0],
+					new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+					new LmdbNativeKernelBindings.FilterHook[] { hook }, new int[] { 0 }, List.of());
+			return new LmdbNativeKernelHooks(row, bindings);
+		}
+
+		void assertNoDecodedStrings() {
+			verify(codec, never()).decode(anyLong(), anyInt());
+			verify(codec, never()).decodeAssured(anyLong(), anyInt());
 		}
 
 		boolean accept(LmdbNativeCompiledBoolean filter, long id) {

@@ -58,6 +58,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -65,6 +66,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Differential tests for native property-path evaluation (BFS over value ids): every query runs once natively and once
@@ -733,6 +735,347 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	void bidirectionalMissReusesTheFirstForwardFrontier() throws Exception {
+		checkFirstFrontier(false, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_BIDIRECTIONAL_ENABLED, value = "true")
+	void boundedFirstFrontier() throws Exception {
+		for (boolean inverse : new boolean[] { false, true }) {
+			checkBoundedProbe(inverse, true, 2, 1);
+			checkBoundedProbe(inverse, false, 4, 1);
+			checkBoundedProbe(inverse, false, 2, 2);
+		}
+	}
+
+	private void checkBoundedProbe(boolean inverse, boolean hit, int repetitions, int expectedReads) throws Exception {
+		var reads = new AtomicInteger();
+		var view = new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				if (key == 10) {
+					reads.incrementAndGet();
+					return 1;
+				}
+				return NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 3L * PathPlan.BATCH_ROWS;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return hit && offset == size(run) - 1 ? 9000 : 100 + offset / repetitions;
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		};
+		var source = new PathGraphSource(new long[0][], view);
+		source.reverse = view;
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet());
+		row.slots[0] = 10;
+		row.slots[1] = 9000;
+		row.recomputeBoundMask();
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1, NativeLmdbQuerySource.UNKNOWN_ID,
+				inverse ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX,
+				inverse ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX, false);
+		try (var cursor = path.open(row)) {
+			assertThat(cursor.next()).isEqualTo(hit);
+			assertThat(((PathCursor) cursor).directProbeRetained)
+					.isEqualTo(Math.min(PathPlan.BATCH_ROWS, 3 * PathPlan.BATCH_ROWS / repetitions));
+			assertThat(cursor.next()).isFalse();
+		} finally {
+			row.memoryScope.close();
+		}
+		assertThat(reads).hasValue(expectedReads);
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_BIDIRECTIONAL_ENABLED, value = "true")
+	void partialViewWithoutReverseFindsSecondHop() throws Exception {
+		var source = partialSource(new long[][] { { 10, 20 }, { 20, 40 } }, 1);
+		assertBoundPath(source, 40, false);
+		assertThat(source.pathStepKeys).containsExactly(20L);
+	}
+
+	@Test
+	void partialViewFindsSelfLoopAndPreservesIdentity() throws Exception {
+		var source = partialSource(new long[][] { { 10, 10 } }, 0);
+		assertBoundPath(source, 10, true);
+		assertThat(source.pathStepCalls).hasValue(0);
+		assertBoundPath(source, 10, false);
+		assertThat(source.pathStepKeys).containsExactly(10L);
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.constant(99), ContextConstraint.UNRESTRICTED, false, 1);
+		var restricted = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+		assertThat(pathRows(source, restricted)).isEmpty();
+	}
+
+	@Test
+	@SetSystemProperty(key = PARALLEL_ENABLED, value = "true")
+	@SetSystemProperty(key = PARALLEL_THREADS, value = "2")
+	@SetSystemProperty(key = PARALLEL_MAX_TASKS, value = "2")
+	@SetSystemProperty(key = PATH_FRONTIER_PARALLEL_MIN, value = "2")
+	void partialWorkerViewEmitsEachDestinationOnce() throws Exception {
+		var owner = Thread.currentThread();
+		var workerReads = new AtomicInteger();
+		var source = new PathGraphSource(new long[][] { { 10, 20 }, { 10, 30 }, { 20, 40 }, { 20, 40 },
+				{ 30, 40 }, { 30, 50 } }, new NativeLmdbQuerySource.NativeAdjacency() {
+					@Override
+					public Object runHandleSpace() {
+						return Thread.currentThread();
+					}
+
+					@Override
+					public long find(long key) {
+						if (key == 30) {
+							return NOT_COVERED;
+						}
+						return key == 10 || key == 20 ? key + (owner == Thread.currentThread() ? 0 : 100) : NOT_FOUND;
+					}
+
+					@Override
+					public long size(long run) {
+						return 2;
+					}
+
+					@Override
+					public long neighborAt(long run, long offset) {
+						if (Thread.currentThread() != owner) {
+							assertThat(run).isGreaterThan(100);
+							if (run == 120) {
+								workerReads.incrementAndGet();
+							}
+						}
+						return run % 100 == 10 ? 20 + offset * 10 : 40;
+					}
+
+					@Override
+					public long contextAt(long run, long offset) {
+						return 0;
+					}
+				});
+		assertThat(pathRows(source)).containsExactly(20L, 30L, 40L, 50L);
+		assertThat(workerReads).hasValue(2);
+		assertThat(source.pathStepKeys).containsExactly(30L);
+		assertThat(source.parallelSourceOpens.get()).isPositive();
+		assertThat(source.parallelSourceCloses.get()).isEqualTo(source.parallelSourceOpens.get());
+	}
+
+	@Test
+	@SetSystemProperty(key = PARALLEL_ENABLED, value = "false")
+	void uncoveredInverseBatchPreservesFollowingHandle() throws Exception {
+		// One more quad than fits before the handle quarter of the scratch array.
+		int count = 3 * PathPlan.BATCH_ROWS / 4 + 1;
+		long[][] edges = new long[count + 3][];
+		edges[0] = new long[] { 20, 10 };
+		edges[1] = new long[] { 30, 10 };
+		for (int i = 0; i < count; i++) {
+			edges[i + 2] = new long[] { 100 + i, 20 };
+		}
+		edges[count + 2] = new long[] { 999, 30 };
+		var inverse = new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				if (key == 20) {
+					return NOT_COVERED;
+				}
+				return key == 10 || key == 30 ? key : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				assertThat(run).as("inverse run handle").isIn(10L, 30L);
+				return run == 10 ? 2 : 1;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return run == 10 ? 20 + offset * 10 : 999;
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		};
+		var source = new PathGraphSource(edges, inverse);
+		source.reverse = inverse;
+		var step = new PatternPlan(Term.slot(1), Term.constant(PathGraphSource.PREDICATE), Term.slot(0),
+				Term.constant(0), ContextConstraint.UNRESTRICTED, false, edges.length);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.OBJ_IDX, TripleIndex.SUBJ_IDX, false);
+		var expected = new ArrayList<Long>();
+		for (long[] edge : edges) {
+			expected.add(edge[0]);
+		}
+		assertThat(pathRows(source, path)).containsExactlyElementsOf(expected);
+		assertThat(source.targetPatternSweepOpens).hasValue(1);
+	}
+
+	@Test
+	@SetSystemProperty(key = PARALLEL_ENABLED, value = "false")
+	void cancelledPartialViewDoesNotOpenStoreCursor() throws Exception {
+		var owner = new NativeCancellationToken();
+		var source = partialSource(new long[][] { { 10, 20 } }, 0, owner::requestCancellation);
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet(), null, null, owner);
+		row.slots[0] = 10;
+		row.slots[1] = NativeLmdbQuerySource.UNKNOWN_ID;
+		row.recomputeBoundMask();
+		try (var cursor = pathPlan(source).open(row)) {
+			assertThatThrownBy(cursor::next).isInstanceOfSatisfying(KernelQueryCancelledException.class,
+					cancelled -> assertThat(cancelled.origin()).isSameAs(owner));
+			assertThat(source.pathStepCalls).hasValue(0);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static PathGraphSource partialSource(long[][] edges, int coveredRows) {
+		return partialSource(edges, coveredRows, () -> {
+		});
+	}
+
+	private static PathGraphSource partialSource(long[][] edges, int coveredRows, Runnable onFind) {
+		return new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				onFind.run();
+				return key == 10 && coveredRows > 0 ? 1 : NOT_COVERED;
+			}
+
+			@Override
+			public long size(long run) {
+				return coveredRows;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[(int) offset][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+	}
+
+	private static void assertBoundPath(PathGraphSource source, long target, boolean zeroLength) throws Exception {
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet());
+		row.slots[0] = 10;
+		row.slots[1] = target;
+		row.recomputeBoundMask();
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, zeroLength);
+		try (var cursor = path.open(row)) {
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.next()).isFalse();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void bidirectionalUncoveredKeyFallsBackToVisibleStatements() throws Exception {
+		checkFirstFrontier(true, false);
+		checkFirstFrontier(false, true);
+	}
+
+	private void checkFirstFrontier(boolean declineForward, boolean declineBackward) throws Exception {
+		long[][] edges = { { 10, 10 }, { 10, 20 }, { 10, 20 }, { 10, 30 }, { 20, 40 }, { 30, 40 } };
+		var forwardKeys = new ArrayList<Long>();
+		var backwardKeys = new ArrayList<Long>();
+		var reads = new AtomicInteger();
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				forwardKeys.add(key);
+				return declineForward ? NOT_COVERED : key == 10 ? 1 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 4;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				reads.incrementAndGet();
+				return edges[(int) offset][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return offset;
+			}
+		});
+		source.reverse = new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				backwardKeys.add(key);
+				return declineBackward ? NOT_COVERED : key == 40 ? 1 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 2;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[4 + (int) offset][0];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		};
+		String prior = System.setProperty(PATH_BIDIRECTIONAL_ENABLED, "true");
+		try {
+			var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+			layout.freeze(List.of("start", "target"));
+			var row = new RowState(source, layout, new QueryBindingSet());
+			row.slots[0] = 10;
+			row.slots[1] = 40;
+			row.recomputeBoundMask();
+			try (var cursor = pathPlan(source).open(row)) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.next()).isFalse();
+			} finally {
+				row.memoryScope.close();
+			}
+			if (declineForward || declineBackward) {
+				assertThat(source.pathStepCalls.get()).isPositive();
+				return;
+			}
+			assertThat(backwardKeys).containsExactly(40L);
+			assertThat(forwardKeys).containsExactly(10L);
+			assertThat(reads).hasValue(4);
+		} finally {
+			restoreProperty(PATH_BIDIRECTIONAL_ENABLED, prior);
+		}
+	}
+
+	@Test
 	public void boundDirectExistenceAvoidsBackwardSearchSetup() throws Exception {
 		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 		String query = q("SELECT * WHERE { ex:a ex:p+ ex:b . }");
@@ -916,6 +1259,208 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	void denseDiscoverySeparatesOverlappingOrdinalsAndSparseTails() {
+		var discovered = new PathDiscoveredRuns(true);
+		long[] ids = new long[1026];
+		for (int i = 0; i < 512; i++) {
+			ids[i * 2] = ValueIds.createId(ValueIds.T_URI, i + 1);
+			ids[i * 2 + 1] = ValueIds.createId(ValueIds.T_BNODE, i + 2);
+		}
+		ids[1024] = ValueIds.createId(ValueIds.T_URI, 4097);
+		ids[1025] = ValueIds.createId(ValueIds.T_BNODE, 8193);
+		LmdbNativeChunkPipeline.sortUnsigned(ids);
+		discovered.addSortedDistinct(ids);
+		for (long id : ids) {
+			assertThat(discovered.contains(id)).isTrue();
+		}
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_BNODE, 1))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_URI, 513))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_URI, 8193))).isFalse();
+		assertThat(discovered.contains(ValueIds.createId(ValueIds.T_LITERAL, 1))).isFalse();
+	}
+
+	@Test
+	void pathCannotChainEdgesFromDifferentNamedGraphs() throws Exception {
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.add(vf.createIRI(EX, "inGraph"), vf.createIRI(EX, "p"), vf.createIRI(EX, "other"),
+					vf.createIRI(EX, "g2"));
+		}
+		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		assertThat(rows(q("SELECT * WHERE { ex:e ex:p+ ex:other }"))).hasSize(1);
+		assertThat(rows(q("SELECT * WHERE { GRAPH ex:g1 { ex:e ex:p+ ex:other } }"))).isEmpty();
+		assertThat(rows(q("SELECT ?g WHERE { GRAPH ?g { ex:e ex:p+ ex:other } }"))).isEmpty();
+	}
+
+	@Test
+	void parallelSlicesSkipKnownMissingRoots() throws Exception {
+		checkParallelLookups(null, null, 2, false);
+	}
+
+	@Test
+	void parallelSlicesReuseRunsOnlyInMatchingHandleSpace() throws Exception {
+		Object space = new Object();
+		checkParallelLookups(space, new Object(), 2, false);
+		checkParallelLookups(space, space, 0, false);
+	}
+
+	@Test
+	void declinedWorkersExpandOnlyCompactedRoots() throws Exception {
+		checkParallelLookups(null, null, 0, true);
+	}
+
+	private void checkParallelLookups(Object plannerSpace, Object workerSpace, int expected, boolean decline)
+			throws Exception {
+		Thread caller = Thread.currentThread();
+		var workers = new AtomicInteger();
+		var lastRootReads = new AtomicInteger();
+		var source = new PathGraphSource(new long[][] { { 10, 20 }, { 10, 30 }, { 10, 40 }, { 20, 50 }, { 40, 60 } },
+				new NativeLmdbQuerySource.NativeAdjacency() {
+					@Override
+					public Object runHandleSpace() {
+						return Thread.currentThread() == caller ? plannerSpace : workerSpace;
+					}
+
+					@Override
+					public long find(long key) {
+						if (Thread.currentThread() != caller) {
+							workers.incrementAndGet();
+						}
+						return key == 10L || key == 20L || key == 40L ? key : NOT_FOUND;
+					}
+
+					@Override
+					public long size(long run) {
+						return run == 10L ? 3 : 1;
+					}
+
+					@Override
+					public long neighborAt(long run, long offset) {
+						if (run == 40L) {
+							lastRootReads.incrementAndGet();
+						}
+						return run == 10L ? 20 + 10 * offset : run == 20L ? 50 : 60;
+					}
+
+					@Override
+					public long contextAt(long run, long offset) {
+						return 0;
+					}
+				});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String maxTasks = System.setProperty(PARALLEL_MAX_TASKS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "2");
+		try {
+			source.declineWorkers = decline;
+			assertThat(pathRows(source)).containsExactly(20L, 30L, 40L, 50L, 60L);
+			assertThat(lastRootReads).hasValue(1);
+			assertThat(source.parallelSourceOpens.get()).isPositive();
+			assertThat(workers).as("worker lookups for roots 20 and 40").hasValue(expected);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PARALLEL_MAX_TASKS, maxTasks);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
+	void serialFrontierReusesPlannedRunsAndExpandsCycleStartOnce() throws Exception {
+		var lookups = new AtomicInteger();
+		long other = (1L << 56) | 20L;
+		long[][] edges = { { 10, 20 }, { 10, other }, { 20, 40 }, { other, 40 }, { 40, 10 }, { 50, 60 } };
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				lookups.incrementAndGet();
+				for (int i = 0; i < edges.length; i++) {
+					if (edges[i][0] == key) {
+						return i + 1;
+					}
+				}
+				return NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return run == 1 ? 2 : 1;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[(int) (run - 1 + offset)][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "512");
+		try {
+			assertThat(pathRows(source)).containsExactly(20L, other, 40L, 10L);
+			assertThat(lookups).hasValue(4);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
+	void serialAlternationReusesPlannedRunsWithInverseScan() throws Exception {
+		// (p|^p)+ has a cached outgoing view and a statement scan in the opposite direction.
+		long[][] edges = { { 10, 20 }, { 30, 10 } };
+		List<Long> lookups = new ArrayList<>();
+		var source = new PathGraphSource(edges, new NativeLmdbQuerySource.NativeAdjacency() {
+			@Override
+			public long find(long key) {
+				lookups.add(key);
+				return key == 10 ? 1 : key == 30 ? 2 : NOT_FOUND;
+			}
+
+			@Override
+			public long size(long run) {
+				return 1;
+			}
+
+			@Override
+			public long neighborAt(long run, long offset) {
+				return edges[Math.toIntExact(run - 1)][1];
+			}
+
+			@Override
+			public long contextAt(long run, long offset) {
+				return 0;
+			}
+		});
+		PatternPlan step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, edges.length);
+		PathStep[] alternatives = {
+				new PathStep(step, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX),
+				new PathStep(step, TripleIndex.OBJ_IDX, TripleIndex.SUBJ_IDX)
+		};
+		var path = new PathPlan(step, alternatives, 0, NativeLmdbQuerySource.UNKNOWN_ID, 1,
+				NativeLmdbQuerySource.UNKNOWN_ID, false);
+		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
+		String threads = System.setProperty(PARALLEL_THREADS, "2");
+		String minimum = System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "512");
+		try {
+			assertThat(pathRows(source, path)).containsExactly(20L, 30L, 10L);
+			assertThat(source.parallelSourceOpens).hasValue(0);
+			assertThat(lookups).as("one outgoing lookup per expanded key, including the miss at 20")
+					.containsExactly(10L, 20L, 30L);
+		} finally {
+			restoreProperty(PARALLEL_ENABLED, enabled);
+			restoreProperty(PARALLEL_THREADS, threads);
+			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, minimum);
+		}
+	}
+
+	@Test
 	void frontierWeightsRespectQueryMemory() throws Exception {
 		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
 		String enabled = System.setProperty(PARALLEL_ENABLED, "true");
@@ -1077,13 +1622,16 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	private static List<Long> pathRows(PathGraphSource source) throws IOException {
+		return pathRows(source, pathPlan(source));
+	}
+
+	private static List<Long> pathRows(PathGraphSource source, PathPlan path) throws IOException {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
 		layout.freeze(List.of("start", "target"));
 		RowState row = new RowState(source, layout, new QueryBindingSet());
 		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		row.slots[0] = 10L;
 		row.recomputeBoundMask();
-		PathPlan path = pathPlan(source);
 		List<Long> rows = new ArrayList<>();
 		try (RowCursor cursor = path.open(row)) {
 			while (cursor.next()) {
@@ -1933,11 +2481,13 @@ public class LmdbNativePropertyPathTest {
 
 		private final long[][] edges;
 		private final NativeLmdbQuerySource.NativeAdjacency adjacency;
+		private NativeLmdbQuerySource.NativeAdjacency reverse;
 		private final AtomicInteger pathStepCalls = new AtomicInteger();
 		private final AtomicInteger targetPatternSweepOpens = new AtomicInteger();
 		private final AtomicInteger unboundRowsRead = new AtomicInteger();
 		private final AtomicInteger adjacencyRequests = new AtomicInteger();
 		private final AtomicInteger parallelSourceOpens = new AtomicInteger();
+		private boolean declineWorkers;
 		private final AtomicInteger parallelSourceCloses = new AtomicInteger();
 		private final AtomicInteger orderedSweepOpens = new AtomicInteger();
 		private final AtomicInteger seekForwardCalls = new AtomicInteger();
@@ -2084,7 +2634,7 @@ public class LmdbNativePropertyPathTest {
 				@Override
 				public NativeAdjacency adjacency(long predicate, boolean bySubject) {
 					adjacencyRequests.incrementAndGet();
-					return predicate == PREDICATE && bySubject ? adjacency : null;
+					return predicate == PREDICATE ? (bySubject ? adjacency : reverse) : null;
 				}
 
 				@Override
@@ -2100,6 +2650,9 @@ public class LmdbNativePropertyPathTest {
 		@Override
 		public ParallelSource[] openParallelSources(int count) {
 			parallelSourceOpens.addAndGet(count);
+			if (declineWorkers) {
+				return null;
+			}
 			ParallelSource[] sources = new ParallelSource[count];
 			Arrays.setAll(sources, ignored -> new PathGraphParallelSource(this));
 			return sources;

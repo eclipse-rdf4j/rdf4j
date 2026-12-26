@@ -35,6 +35,16 @@ final class LmdbAdjacencyDeltaArenaOwner implements AutoCloseable {
 		return charge.bytes();
 	}
 
+	/** Reserve metadata against the same store and unpublished output budget as this arena. */
+	synchronized Charge chargeMetadata(long bytes) {
+		MemoryKind kind = charge.kind() == MemoryKind.DELTA ? MemoryKind.JAVA_METADATA : charge.kind();
+		Charge metadata = LmdbAdjacencyMemoryAccount.fitsHeap(bytes) ? charge.trySibling(kind, bytes) : null;
+		if (metadata == null) {
+			throw new LmdbAdjacencyMemoryRefusedException("adjacency dependency metadata reservation refused");
+		}
+		return metadata;
+	}
+
 	synchronized void retain() {
 		if (references <= 0 || references == Long.MAX_VALUE) {
 			throw new IllegalStateException("delta arena owner cannot be retained");

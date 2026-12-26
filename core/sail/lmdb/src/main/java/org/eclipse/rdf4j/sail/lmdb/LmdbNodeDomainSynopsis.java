@@ -117,7 +117,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		if (ValueIds.isDouble(rootId)) {
 			return unsignedBinarySearch(doubleIds, rootId) >= 0;
 		}
-		int type = ValueIds.getIdType(rootId);
+		int type = ValueIds.physicalType(rootId);
 		if (type < 0 || type >= TYPE_SLOTS || cardinalities[type] == 0) {
 			return false;
 		}
@@ -244,7 +244,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				doublePosition++;
 				continue;
 			}
-			int type = ValueIds.getIdType(rootId);
+			int type = ValueIds.physicalType(rootId);
 			int position = positions[type]++;
 			if (spans[type] != 0) {
 				long offset = valueOrdinal(rootId) - firstOrdinals[type];
@@ -438,7 +438,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 						unsignedVarLongBytes(multiplicity));
 				return;
 			}
-			int type = ValueIds.getIdType(rootId);
+			int type = ValueIds.physicalType(rootId);
 			long ordinal = valueOrdinal(rootId);
 			minimumOrdinals[type] = Math.min(minimumOrdinals[type], ordinal);
 			maximumOrdinals[type] = Math.max(maximumOrdinals[type], ordinal);

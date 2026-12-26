@@ -105,6 +105,20 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 				return;
 			}
 
+			String pinnedName = singleBindingName(assignment);
+			Value pinned = pinnedName == null ? null : facts.fixedValues().get(pinnedName);
+			if (pinned != null) {
+				// The argument fixes the variable already, so whether the list has its value is decided here.
+				if (valuesForBinding(assignment, pinnedName).contains(pinned)) {
+					filter.replaceWith(filter.getArg().clone());
+					analysis.invalidate();
+				} else if (QueryEvaluationUtility.canDiscardWithoutEvaluation(filter.getArg())) {
+					filter.replaceWith(new EmptySet());
+					analysis.invalidate();
+				}
+				return;
+			}
+
 			if (scansBoundSubject(filter.getArg(), assignment, input)) {
 				return;
 			}

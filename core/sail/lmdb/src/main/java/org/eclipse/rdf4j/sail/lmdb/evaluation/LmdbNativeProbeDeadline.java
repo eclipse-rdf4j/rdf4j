@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -248,7 +249,7 @@ final class LmdbNativeProbeDeadline {
 
 	/** The rows a cancellable kernel may buffer before it trips its capacity. */
 	private static int bufferRows() {
-		int configured = Integer.getInteger(BUFFER_ROWS_PROPERTY, DEFAULT_BUFFER_ROWS);
+		int configured = LmdbRuntimeProperties.active().adaptiveProbeBufferRows();
 		return configured > 0 ? configured : DEFAULT_BUFFER_ROWS;
 	}
 

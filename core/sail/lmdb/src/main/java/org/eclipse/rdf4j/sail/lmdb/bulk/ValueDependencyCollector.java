@@ -79,6 +79,7 @@ final class ValueDependencyCollector implements AutoCloseable {
 	private static final String CHUNK_RUN_PREFIX = "dependency-chunk-run-";
 	private static final int CHUNK_RUN_BUFFER_BYTES = 8 * 1024;
 	private static final int CHUNK_COPY_BUFFER_BYTES = 8 * 1024;
+	private static final int BUCKET_BLOCK_BYTES = 64 * 1024;
 
 	private final Path directory;
 	private final int partitionCount;
@@ -388,16 +389,22 @@ final class ValueDependencyCollector implements AutoCloseable {
 		}
 
 		long countTableBytes = saturatedAdd(32L, saturatedMultiply(partitionCount, 2L * Long.BYTES));
-		long outputBufferBudgetBytes = Math.min(8L * 1024L * 1024L, memoryBudgetBytes / 2L);
-		long outputBufferBytes = BoundedBucketOutputLimiter.maxBufferedBytes(outputBufferBudgetBytes);
-		long memoryBytes = saturatedAdd(countTableBytes,
-				saturatedAdd(2L * CHUNK_COPY_BUFFER_BYTES,
-						saturatedAdd(outputBufferBytes,
-								saturatedAdd(BulkLz4.mergeOutputMemoryBytes(outputCodec), 512L))));
-		int fileDescriptors = 2; // one chunk-run reader and at most one bucket writer
-		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(memoryBytes, fileDescriptors, true);
+		// This phase runs after all workers drain. Keep one descriptor for the chunk reader and
+		// charge each live destination's compressor to the same lease. When all writers fit,
+		// the streams themselves buffer writes and we can bypass the extra per-record copy.
+		long fixedBytes = saturatedAdd(countTableBytes, 2L * CHUNK_COPY_BUFFER_BYTES);
+		long writerBytes = saturatedAdd(BulkLz4.mergeOutputMemoryBytes(outputCodec, BUCKET_BLOCK_BYTES), 512L);
+		int writerLimit = Math.min(partitionCount, maxOpenFiles - 1);
+		boolean allFit = writerLimit == partitionCount
+				&& saturatedAdd(fixedBytes, saturatedMultiply(writerBytes, partitionCount)) <= memoryBudgetBytes;
+		long outputBufferBudgetBytes = allFit ? 0L : memoryBudgetBytes / 2L;
+		long baseBytes = saturatedAdd(fixedBytes, BoundedBucketOutputLimiter.maxBufferedBytes(outputBufferBudgetBytes));
+		long affordable = Math.max(0L, memoryBudgetBytes - baseBytes) / writerBytes;
+		int writers = (int) Math.min(writerLimit, Math.max(1L, affordable));
+		long memoryBytes = saturatedAdd(baseBytes, saturatedMultiply(writers, writerBytes));
+		try (BulkTaskScheduler.ResourceLease lease = scheduler.reserveBlocking(memoryBytes, 1 + writers, true);
 				BulkTaskScheduler.FileDescriptorScope ignored = scheduler.bindResourceLease(lease);
-				BoundedBucketOutputLimiter outputs = new BoundedBucketOutputLimiter(1, outputBufferBudgetBytes)) {
+				BoundedBucketOutputLimiter outputs = new BoundedBucketOutputLimiter(writers, outputBufferBudgetBytes)) {
 			byte[] copyBuffer = new byte[CHUNK_COPY_BUFFER_BYTES];
 			for (int source = 0; source < partitionCount; source++) {
 				for (long ordinal = 0; ordinal < submittedChunkCounts[source]; ordinal++) {
@@ -477,9 +484,9 @@ final class ValueDependencyCollector implements AutoCloseable {
 							&& roles != CanonicalStatementStager.ROLE_NAMESPACE) {
 				throw new IOException("Invalid adaptive dependency chunk-run record " + chunkRun);
 			}
-			Path bucket = ValueDependencyBuckets.bucketPath(directory, destination);
 			DataOutputStream output = outputs.output(destination,
-					() -> BulkLz4.appendOutput(bucket, outputCodec, scheduler));
+					() -> BulkLz4.appendOutput(ValueDependencyBuckets.bucketPath(directory, destination),
+							outputCodec, scheduler, BUCKET_BLOCK_BYTES));
 			output.writeLong(hash);
 			output.writeByte(roles);
 			output.writeInt(keyLength);

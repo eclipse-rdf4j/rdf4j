@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import java.util.function.IntBinaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -38,6 +39,15 @@ public final class LmdbNativeBulkStore implements AutoCloseable {
 	@FunctionalInterface
 	public interface QuadSource {
 		boolean next(long[] quad) throws IOException;
+	}
+
+	/**
+	 * Lets the range loader schedule encoding on its own bounded worker pool. Cover [0, rows) with disjoint half-open
+	 * ranges and join all workers before returning or throwing. Each call returns its encoded row count.
+	 */
+	@InternalUseOnly
+	public interface ParallelQuadSource extends QuadSource {
+		void encode(int rows, IntBinaryOperator encodeRange) throws IOException;
 	}
 
 	@Experimental
@@ -144,7 +154,7 @@ public final class LmdbNativeBulkStore implements AutoCloseable {
 
 	public long appendExplicitIndex(String specification, QuadSource source, int maxTransactionRecords,
 			long maxTransactionBytes) throws IOException {
-		return tripleStore.appendBulkIndex(specification, source::next, maxTransactionRecords, maxTransactionBytes);
+		return tripleStore.appendBulkIndex(specification, source, maxTransactionRecords, maxTransactionBytes);
 	}
 
 	public long appendExplicitEncodedIndex(String specification, ValueStore.BulkRecordSource source,
@@ -171,6 +181,7 @@ public final class LmdbNativeBulkStore implements AutoCloseable {
 	public void completeGeneration(ValidatedBulkGeneration validation, BulkCapacityPolicy valueCapacity,
 			BulkCapacityPolicy tripleCapacity, long maximumCanonicalBytes, int maximumTermDepth) throws IOException {
 		validation.requireDirectory(directory);
+		validation.requireAllocationEnds(valueStore.bulkAllocationEnds());
 		try {
 			long additionalStatements = tripleCapacity.additionalItems(validation.statements());
 			valueStore.reserveBulkCompletionCapacity(valueCapacity.additionalItems(valueStore.bulkStoredValueCount()),

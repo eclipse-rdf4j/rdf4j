@@ -59,6 +59,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -703,7 +704,21 @@ class LmdbNativeLimitDemandTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void projectedDistinctKeepsPullingPastDuplicateInputs(@TempDir Path directory) {
+		assertProjectedDistinctDemand(directory, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
+	void interpretedProjectedDistinctKeepsPullingPastDuplicateInputs(@TempDir Path directory) {
+		assertProjectedDistinctDemand(directory, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED);
+	}
+
+	private static void assertProjectedDistinctDemand(Path directory, String kernel) {
 		var repository = orderedFixture(directory);
 		try (var connection = repository.getConnection()) {
 			// The range drives the scan from key zero and leaves thousands of qualifying rows beyond the second key.
@@ -714,14 +729,25 @@ class LmdbNativeLimitDemandTest {
 					  BIND(?k AS ?projected)
 					} LIMIT 2
 					""";
-			assertThat(results(connection, query)).extracting(row -> ((Literal) row.getValue("projected")).intValue())
-					.hasSize(2)
-					.doesNotHaveDuplicates()
-					.allSatisfy(key -> assertThat(key).isBetween(0, 4096));
-
-			String plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
-			assertThat(scannedRows(plan)).as("the repeated key and the batch that supplies the second distinct key")
-					.isEqualTo(TIED_PREFIX_ROWS + 2L);
+			for (String strategy : List.of("automatic", kernel, LmdbNativeAttemptMetrics.PATH_BATCH)) {
+				var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				if (!strategy.equals("automatic")) {
+					prepared.setForcedLmdbExecutionStrategy(strategy);
+				}
+				try (var rows = prepared.evaluate()) {
+					assertThat(rows.stream().map(row -> ((Literal) row.getValue("projected")).intValue()))
+							.as(strategy)
+							.containsExactly(0, 1);
+				}
+				String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+				if (!strategy.equals("automatic")) {
+					assertThat(plan).containsPattern("nativeExecutionPath=" + strategy + "\\b");
+				}
+				// A DISTINCT kernel stops at the first one. A batch delivers two inputs at a time to
+				// the downstream DISTINCT tracker, so the last fill supplies both one and two.
+				boolean batch = plan.contains("nativeExecutionPath=" + LmdbNativeAttemptMetrics.PATH_BATCH);
+				assertThat(scannedRows(plan)).as(strategy).isEqualTo(TIED_PREFIX_ROWS + (batch ? 2L : 1L));
+			}
 		} finally {
 			repository.shutDown();
 		}

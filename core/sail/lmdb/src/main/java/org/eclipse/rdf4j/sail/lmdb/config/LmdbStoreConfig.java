@@ -150,8 +150,9 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 				"\"3500\"^^<http://www.w3.org/2001/XMLSchema#long>" }
 )
 @ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#valueHashCacheEnabled", description = "Cache value hashes to reduce repeated hash computation.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
-				"\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
+		predicate = "http://rdf4j.org/config/sail/lmdb#valueHashCacheEnabled", description = "Cache value hashes only when valueEvictionInterval is nonpositive. "
+				+ "With value GC enabled, the store logs an error and ignores this request.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
+						"\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#inlineLiterals", description = "Store eligible literals inline in the triple database.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
@@ -867,8 +868,17 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		return this;
 	}
 
+	/**
+	 * Whether the hash cache was requested. The store ignores this request when value GC is enabled.
+	 */
 	public boolean getValueHashCacheEnabled() {
 		return valueHashCacheEnabled;
+	}
+
+	/** Effective setting shared by the value store and bulk loader. */
+	@InternalUseOnly
+	public boolean useValueHashCache() {
+		return getValueHashCacheEnabled() && getValueEvictionInterval() <= 0;
 	}
 
 	public LmdbStoreConfig setValueHashCacheEnabled(boolean valueHashCacheEnabled) {

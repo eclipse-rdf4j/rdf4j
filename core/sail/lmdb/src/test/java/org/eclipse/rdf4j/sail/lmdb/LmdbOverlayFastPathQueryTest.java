@@ -12,9 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -210,6 +215,51 @@ class LmdbOverlayFastPathQueryTest {
 					System.setProperty(property, previous);
 				}
 			});
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void structuralDomainsRepairCompletedOverlays(boolean synopsisEnabled) throws Exception {
+		System.setProperty("rdf4j.lmdb.directAdjacency.synopsis.enabled", Boolean.toString(synopsisEnabled));
+		if (!synopsisEnabled) {
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			originalBase = direct.publishedStateForTest().base();
+		}
+		commit(connection -> {
+			connection.remove(B, P, A);
+			connection.add(E, P, E);
+		});
+		try (RepositoryConnection connection = repository.getConnection();
+				LmdbAdjacencyReadView view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			for (boolean left : new boolean[] { true, false }) {
+				Set<Long> roots = domainRows(connection, left).keySet();
+				assertThat(direct.bindNodePredicates(view, left, true, null).nodeCount()).isEqualTo(roots.size());
+				for (boolean right : new boolean[] { true, false }) {
+					Set<Long> expected = new HashSet<>(roots);
+					expected.retainAll(domainRows(connection, right).keySet());
+					NativeLmdbQuerySource.NodeDomainIntersection both = direct.nodeDomainIntersection(view, left, right,
+							true);
+					assertThat(both).isNotNull();
+					Set<Long> actual = new HashSet<>();
+					for (int partition = 0; partition < both.partitionCount(); partition++) {
+						long count = 0;
+						var cursor = both.cursor(partition);
+						while (cursor.next()) {
+							assertThat(both.contains(cursor.nodeId())).isTrue();
+							assertThat(actual.add(cursor.nodeId())).isTrue();
+							count++;
+						}
+						assertThat(both.countPartition(partition)).isEqualTo(count);
+					}
+					assertThat(actual).isEqualTo(expected);
+				}
+			}
+			setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "true");
+			for (Shape shape : List.of(SHAPES.get(0), SHAPES.get(1), SHAPES.get(3), SHAPES.get(4))) {
+				assertThat(evaluate(connection, shape, true, false)).as(shape.name)
+						.containsExactlyInAnyOrderElementsOf(evaluate(connection, shape, false, false));
+			}
 		}
 	}
 
@@ -519,6 +569,106 @@ class LmdbOverlayFastPathQueryTest {
 		}
 		try (RepositoryConnection connection = repository.getConnection()) {
 			assertQueries(connection, false);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void fixedRootCountsUseMetadataAcrossReplacements(boolean generated) {
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(generated));
+		System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", Boolean.toString(!generated));
+		commit(connection -> {
+			connection.add(E, RDF.TYPE, COMMON);
+			connection.add(E, RDF.TYPE, COMMON, G1);
+			connection.add(E, P, A);
+			connection.add(E, P, A, G2);
+			connection.add(E, P, B);
+		});
+		try (var connection = repository.getConnection()) {
+			for (String pattern : List.of("?n a <" + COMMON + ">", "<" + E + "> <" + P + "> ?n")) {
+				var shape = new Shape(pattern, "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?n) AS ?unique) "
+						+ "WHERE { " + pattern + " }", "adjacencyAggregate");
+				var expected = evaluate(connection, shape, false, false);
+				LmdbPrefixRunPlan.resetMetrics();
+				assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+				assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).as(pattern).isZero();
+			}
+			// A missing ID or a known-empty pattern may be eliminated before aggregate dispatch.
+			for (IRI unused : List.of(P, iri("absent"))) {
+				var absent = new Shape("empty", "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?n) AS ?unique) "
+						+ "WHERE { ?n a <" + unused + "> }", null);
+				LmdbPrefixRunPlan.resetMetrics();
+				var actual = evaluate(connection, absent, true, false);
+				assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isZero();
+				assertThat(actual).containsExactlyElementsOf(evaluate(connection, absent, false, false));
+			}
+		}
+	}
+
+	@Test
+	void certifiedIntegerProofUsesOnlyIncomingEndpointsAbovePageBudget() throws IOException {
+		long predicate = backing.valueStore().getId(P);
+		long keys = 4097L * 1024;
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
+					stubLargeDomain(binding, keys, BigInteger.ZERO);
+				})) {
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(bindings.constructed()).as("no outgoing scan for a certified incoming domain").hasSize(1);
+			var incoming = bindings.constructed().get(0);
+			verify(incoming, never()).openPageCursor();
+			verify(incoming).keyAt(0);
+			verify(incoming).keyAt(keys - 1);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isEqualTo(-5_000_000);
+			assertThat(domain.maxValue()).isEqualTo(5_000_000);
+		}
+	}
+
+	@Test
+	void uncertifiedLargeDomainCannotRelyOnOrderedEndpoints() throws IOException {
+		long predicate = backing.valueStore().getId(P);
+		long keys = 4097L * 1024;
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
+					stubLargeDomain(binding, keys, null);
+				})) {
+			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true)).isNull();
+			assertThat(bindings.constructed()).hasSize(2);
+			verify(bindings.constructed().get(0), never()).keyAt(0);
+		}
+	}
+
+	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, BigInteger total) {
+		when(binding.hasPageDirectory()).thenReturn(true);
+		when(binding.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(binding.pageCount()).thenReturn(4097L);
+		when(binding.keyCount()).thenReturn(keys);
+		when(binding.integerSum()).thenReturn(total);
+		when(binding.keyAt(0))
+				.thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 5_000_000));
+		when(binding.keyAt(keys - 1))
+				.thenReturn(ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 5_000_000));
+	}
+
+	@Test
+	void orderedIntegerProofLeavesColdIncomingOverlayUnmaterialized() throws IOException {
+		var numbers = iri("numbers");
+		commit(connection -> {
+			for (int i = -2048; i <= 2048; i++) {
+				connection.add(A, numbers, VF.createLiteral(i));
+			}
+		});
+		long predicate = backing.valueStore().getId(numbers);
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			var overlays = view.state().overlays();
+			long before = overlays.metadataBytes();
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isEqualTo(-2048);
+			assertThat(domain.maxValue()).isEqualTo(2048);
+			assertThat(overlays.metadataBytes()).as("planning must not build an incoming page directory")
+					.isEqualTo(before);
 		}
 	}
 

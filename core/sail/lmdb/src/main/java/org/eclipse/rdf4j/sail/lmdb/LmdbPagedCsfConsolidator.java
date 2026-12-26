@@ -28,6 +28,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
  */
 final class LmdbPagedCsfConsolidator {
 
+	private static final long[] NO_PREDICATES = new long[0];
+	// The reusable provenance directory grows against the same workspace charge as needed.
 	private static final long FIXED_WORKSPACE_BYTES = 16L << 20;
 
 	private static void checkCancellation() {
@@ -74,11 +76,8 @@ final class LmdbPagedCsfConsolidator {
 			throw new IllegalArgumentException("paged-CSF consolidation requires a paged base and committed overlays");
 		}
 
-		long sourceRows = 0;
-		for (int i = 0; i < overlays.generationCount(); i++) {
-			checkCancellation();
-			sourceRows = Math.addExact(sourceRows, overlays.generation(i).rowCount());
-		}
+		// LatestRows iterates the persistent latest-row index. Superseded mutations need no scratch.
+		long sourceRows = overlays.latestRowCount();
 		long workspaceBytes = Math.addExact(FIXED_WORKSPACE_BYTES,
 				Math.multiplyExact(sourceRows, WORKSPACE_BYTES_PER_SOURCE_ROW));
 		Charge workspace = account.tryCharge(MemoryKind.BUILD_COUNTERS, workspaceBytes);
@@ -93,7 +92,7 @@ final class LmdbPagedCsfConsolidator {
 			LmdbAdjacencyPredicateCatalog predicates = oldPredicates.extendAppend(newPredicateIds);
 			long[] foldedExtraSelected = overlays.extraSelectedSnapshot();
 			LmdbAdjacencyCoverage coverage = oldBase.coverage().withAdditionalSelected(foldedExtraSelected);
-			OverlayUpdates updates = latest.toUpdates(predicates, state.contextCatalog());
+			OverlayUpdates updates = latest.toUpdates(predicates, state.contextCatalog(), workspace);
 			LmdbNodePredicateIndex oldNodePredicates = oldBase.nodePredicateIndexOrNull();
 			LmdbNodePredicateUpdates nodePredicateUpdates = oldNodePredicates == null ? null
 					: new LmdbNodePredicateUpdates(latest, oldNodePredicates);
@@ -114,13 +113,14 @@ final class LmdbPagedCsfConsolidator {
 			int partitionCount = Math.multiplyExact(Math.toIntExact(predicates.size()),
 					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
 			long metadataBytes = modeledBaseMetadataBytes(predicates, oldContexts, coverage, partitionCount);
-			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, metadataBytes);
+			long reservedMetadata = Math.addExact(metadataBytes, state.planeStatistics().squareBytes());
+			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, reservedMetadata);
 			if (metadataCharge == null) {
 				if (contextCharge != null) {
 					contextCharge.close();
 				}
 				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged-CSF replacement-base metadata of " + metadataBytes + " bytes refused");
+						"paged-CSF replacement-base metadata of " + reservedMetadata + " bytes refused");
 			}
 
 			ImmutablePagedQuadCsfIndex.RewriteResult rewrite = null;
@@ -159,7 +159,20 @@ final class LmdbPagedCsfConsolidator {
 					contexts = oldContexts;
 				}
 
-				catalog = oldBase.arenaCatalog().freshBaseWithCsf(newCsf);
+				// A concurrently appended suffix can still refer to persistent children in the
+				// previous registry. Bound the live dependency chain, allowing a busy store
+				// to retire old sources without periodically re-encoding the entire suffix.
+				var previous = oldBase.arenaCatalog();
+				boolean preserveSources = Boolean.parseBoolean(
+						System.getProperty("rdf4j.lmdb.directAdjacency.retainFoldSources", "true"))
+						&& previous.hasSourceCapacityFor(4);
+				if (!preserveSources) {
+					catalog = previous.freshBaseWithCsf(newCsf);
+				} else if (previous.sourceRegistry().activeSourceCount() >= 256) {
+					catalog = previous.rotatedBaseWithCsf(newCsf);
+				} else {
+					catalog = previous.baseOnlyWithCsf(newCsf);
+				}
 				if (contextArena != null) {
 					LmdbAdjacencyArenaCatalog withContexts = catalog.appendRetained(contextArena);
 					catalog.close();
@@ -167,6 +180,8 @@ final class LmdbPagedCsfConsolidator {
 				}
 
 				sharedDictionaryCharge = oldBase.retainSharedBaseCharge();
+				var statistics = state.planeStatistics().flattened();
+				metadataCharge.adjustTo(Math.addExact(metadataBytes, statistics.squareBytes()));
 				persistentMetadata = metadataCharge.transfer();
 				long statements = Math.addExact(newCsf.totalQuadCount(0), newCsf.totalQuadCount(2));
 				long incidences = 0;
@@ -178,7 +193,7 @@ final class LmdbPagedCsfConsolidator {
 						predicates, contexts, coverage, newCsf, newNodePredicates, sharedDictionaryCharge,
 						new Charge[0],
 						persistentMetadata,
-						statements, incidences, state.planeStatistics().flattened());
+						statements, incidences, statistics);
 				catalog = null;
 				contexts = null;
 				persistentMetadata = null;
@@ -331,29 +346,33 @@ final class LmdbPagedCsfConsolidator {
 		}
 
 		long[] newMaterializedPredicates(LmdbAdjacencyPredicateCatalog existing) {
-			long[] candidates = new long[size];
+			long[] candidates = null;
 			int count = 0;
 			for (int i = 0; i < size; i++) {
 				if (existing.ordinalForRaw(predicates[i]) >= 0 || tombstone(i)) {
 					continue;
 				}
+				if (candidates == null) {
+					candidates = new long[size - i];
+				}
 				candidates[count++] = predicates[i];
 			}
-			long[] result = Arrays.copyOf(candidates, count);
-			sortUnsigned(result);
-			if (result.length == 0) {
-				return result;
+			if (count == 0) {
+				return NO_PREDICATES;
 			}
+			long[] result = count == candidates.length ? candidates : Arrays.copyOf(candidates, count);
+			sortUnsigned(result);
 			int unique = 1;
 			for (int i = 1; i < result.length; i++) {
 				if (result[i] != result[unique - 1]) {
 					result[unique++] = result[i];
 				}
 			}
-			return Arrays.copyOf(result, unique);
+			return unique == result.length ? result : Arrays.copyOf(result, unique);
 		}
 
-		OverlayUpdates toUpdates(LmdbAdjacencyPredicateCatalog catalog, LmdbAdjacencyContextCatalog contexts) {
+		OverlayUpdates toUpdates(LmdbAdjacencyPredicateCatalog catalog, LmdbAdjacencyContextCatalog contexts,
+				Charge workspace) {
 			int retained = 0;
 			for (int i = 0; i < size; i++) {
 				if (catalog.ordinalForRaw(predicates[i]) >= 0) {
@@ -373,11 +392,18 @@ final class LmdbPagedCsfConsolidator {
 				at++;
 			}
 			int[] order = new int[retained];
+			boolean ordered = true;
 			for (int i = 0; i < retained; i++) {
 				order[i] = i;
+				if (i > 0 && partitions[i] < partitions[i - 1]) {
+					ordered = false;
+				}
 			}
-			mergeSort(order, new int[retained], 0, retained, records, partitions, keys);
-			return new OverlayUpdates(this, contexts, records, partitions, order);
+			// Latest rows are already in unsigned key order within each partition.
+			if (!ordered) {
+				mergeSort(order, new int[retained], 0, retained, records, partitions, keys);
+			}
+			return new OverlayUpdates(this, contexts, records, partitions, order, workspace);
 		}
 
 		@Override
@@ -435,11 +461,16 @@ final class LmdbPagedCsfConsolidator {
 		private final int[] partitions;
 		private final int[] order;
 		private final long[] pairCounts;
-		private final LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
+		private final LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor(
+				LmdbPagedCsfConsolidator::checkCancellation);
+		private final LmdbAdjacencyRunCodec.BaseSlices slices;
+		private ImmutablePagedQuadCsfIndex sliceSource;
+		private long sliceRef;
 		private int cursorRecord = -1;
 
 		OverlayUpdates(LatestRows rows, LmdbAdjacencyContextCatalog contexts, int[] records, int[] partitions,
-				int[] order) {
+				int[] order, Charge workspace) {
+			this.slices = new LmdbAdjacencyRunCodec.BaseSlices(workspace);
 			this.rows = rows;
 			this.contexts = contexts;
 			this.records = records;
@@ -504,6 +535,18 @@ final class LmdbPagedCsfConsolidator {
 					contextTarget, contextOffset);
 		}
 
+		@Override
+		public long sharedPageOrdinal(int index, ImmutablePagedQuadCsfIndex source, long sourceRef,
+				long from, int length) {
+			resolve(order[index]);
+			if (source != sliceSource || sourceRef != sliceRef || from == 0) {
+				slices.capture(cursor, source, sourceRef);
+				sliceSource = source;
+				sliceRef = sourceRef;
+			}
+			return slices.sharedOrdinal(from, length);
+		}
+
 		private void resolve(int ordered) {
 			if (cursorRecord == ordered) {
 				return;
@@ -516,6 +559,7 @@ final class LmdbPagedCsfConsolidator {
 			}
 			LmdbAdjacencyRunCodec.resolve(generation.catalog(), handle, cursor);
 			cursorRecord = ordered;
+			sliceSource = null;
 		}
 	}
 
@@ -527,6 +571,9 @@ final class LmdbPagedCsfConsolidator {
 		int mid = (from + to) >>> 1;
 		mergeSort(values, scratch, from, mid, records, partitions, keys);
 		mergeSort(values, scratch, mid, to, records, partitions, keys);
+		if (compareUpdate(values[mid - 1], values[mid], records, partitions, keys) <= 0) {
+			return;
+		}
 		System.arraycopy(values, from, scratch, from, to - from);
 		int left = from;
 		int right = mid;

@@ -16,6 +16,7 @@ import java.time.chrono.IsoChronology;
 
 import javax.xml.datatype.DatatypeConstants;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
@@ -24,21 +25,25 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 
 /** The modern packed representations of xsd:date, xsd:dateTime and xsd:dateTimeStamp. */
-final class LmdbNativePackedCalendar {
+@InternalUseOnly
+public final class LmdbNativePackedCalendar {
 	static final int NO_TIMEZONE_BITS = 0x7F;
 
 	private LmdbNativePackedCalendar() {
 	}
 
-	static boolean supportsType(int type) {
+	@InternalUseOnly
+	public static boolean supportsType(int type) {
 		return type == ValueIds.T_DATE || type == ValueIds.T_DATETIME || type == ValueIds.T_DATETIMESTAMP;
 	}
 
-	static int timezoneBits(long bits) {
+	@InternalUseOnly
+	public static int timezoneBits(long bits) {
 		return (int) ((bits >>> 49) & NO_TIMEZONE_BITS);
 	}
 
-	static boolean valid(int type, long bits) {
+	@InternalUseOnly
+	public static boolean valid(int type, long bits) {
 		int zone = timezoneBits(bits);
 		int year = (int) (bits & 0x1FFF);
 		int month = (int) ((bits >>> 13) & 0xF);
@@ -141,7 +146,8 @@ final class LmdbNativePackedCalendar {
 		}
 	}
 
-	private static long orderKey(int type, long bits) {
+	@InternalUseOnly
+	public static long orderKey(int type, long bits) {
 		int year = (int) (bits & 0x1FFF);
 		int month = (int) ((bits >>> 13) & 0xF);
 		int day = (int) ((bits >>> 17) & 0x1F);

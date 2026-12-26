@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.http.client;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -48,6 +51,7 @@ import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONParserFactor
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONParserFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqlxml.SPARQLResultsXMLWriterFactory;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
@@ -61,6 +65,37 @@ import org.eclipse.rdf4j.rio.turtle.TurtleWriterFactory;
 import org.junit.jupiter.api.Test;
 
 class QueryResponseHeartbeatTest {
+
+	@Test
+	void onlyXmlProbesNeedTheWritersSupportedSettings() throws Exception {
+		var target = new ByteArrayOutputStream();
+		try (var heartbeat = new QueryResponseHeartbeat(target, () -> {
+		})) {
+			var writer = spy(new SPARQLBooleanJSONWriterFactory().getWriter(heartbeat.getOutputStream()));
+			assertThat(heartbeat.start(writer)).isTrue();
+			verify(writer, never()).getSupportedSettings();
+		}
+		try (var heartbeat = new QueryResponseHeartbeat(target, () -> {
+		})) {
+			var writer = spy(new SPARQLResultsJSONWriterFactory().getWriter(heartbeat.getOutputStream()));
+			assertThat(heartbeat.start(writer)).isTrue();
+			verify(writer, never()).getSupportedSettings();
+		}
+		try (var heartbeat = new QueryResponseHeartbeat(target, () -> {
+		})) {
+			var writer = spy(new TurtleWriterFactory().getWriter(heartbeat.getOutputStream()));
+			assertThat(heartbeat.start(writer)).isTrue();
+			verify(writer, never()).getSupportedSettings();
+		}
+		try (var heartbeat = new QueryResponseHeartbeat(target, () -> {
+		})) {
+			var writer = spy(new SPARQLResultsXMLWriterFactory().getWriter(heartbeat.getOutputStream()));
+			writer.getWriterConfig().set(XMLWriterSettings.INCLUDE_XML_PI, true);
+			assertThat(heartbeat.start(writer)).isTrue();
+			verify(writer).getSupportedSettings();
+			assertThat(writer.getWriterConfig().get(XMLWriterSettings.INCLUDE_XML_PI)).isFalse();
+		}
+	}
 
 	@Test
 	void serializerProgressContinuesAfterPayloadAndStopsAtCompletion() throws Exception {
@@ -113,14 +148,14 @@ class QueryResponseHeartbeatTest {
 		QueryResponseHeartbeat heartbeat = new QueryResponseHeartbeat(OutputStream.nullOutputStream(),
 				Duration.ofMillis(5), () -> {
 				});
-		TupleQueryResultWriter writer = new org.eclipse.rdf4j.query.resultio.sparqlxml.SPARQLResultsXMLWriterFactory()
-				.getWriter(heartbeat.getOutputStream());
+		var writer = spy(new SPARQLResultsXMLWriterFactory().getWriter(heartbeat.getOutputStream()));
 		writer.getWriterConfig().set(XMLWriterSettings.INCLUDE_XML_PI, true);
 
 		assertThat(heartbeat.start(writer, () -> {
 		})).isTrue();
 		heartbeat.complete();
 
+		verify(writer, never()).getSupportedSettings();
 		assertThat(writer.getWriterConfig().get(XMLWriterSettings.INCLUDE_XML_PI)).isTrue();
 	}
 

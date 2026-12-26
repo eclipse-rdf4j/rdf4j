@@ -29,14 +29,14 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
  * Immutable persisted value identity and writer capabilities, resolved before either native environment is opened.
- * Version 2 retains the 6.1.0-compatible representation. Version 8 uses a single lexical IRI split and range-checked
+ * Version 2 retains the 6.1.0-compatible representation. Version 10 uses a single lexical IRI split and range-checked
  * inline integers. Opening or clearing an existing generation never changes its format.
  */
 @InternalUseOnly
 public final class LmdbStoreFormat {
 
 	public static final int LEGACY_VERSION = 2;
-	public static final int CANONICAL_IRI_VERSION = 8;
+	public static final int CANONICAL_IRI_VERSION = 10;
 	public static final int CURRENT_VERSION = CANONICAL_IRI_VERSION;
 
 	// LocalRepositoryManager commits this Turtle configuration before assigning the same directory to a Sail.

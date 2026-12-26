@@ -20,6 +20,7 @@ import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -141,21 +142,11 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	}
 
 	public static boolean enabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().janinoBoundedGroups();
 	}
 
 	public static long configuredMaxBytes() {
-		String setting = System.getProperty(MAX_BYTES_PROPERTY);
-		if (setting == null)
-			return Long.MAX_VALUE;
-		try {
-			long bytes = Long.parseLong(setting);
-			if (bytes < 4096L)
-				throw new IllegalArgumentException(MAX_BYTES_PROPERTY + " must be at least 4096");
-			return bytes;
-		} catch (NumberFormatException failure) {
-			throw new IllegalArgumentException("Invalid " + MAX_BYTES_PROPERTY, failure);
-		}
+		return LmdbRuntimeProperties.active().nativeGroupMaxBytes();
 	}
 
 	/** The original grouping IDs and count-argument IDs are copied only when a new arena record is needed. */

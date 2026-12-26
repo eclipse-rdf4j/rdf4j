@@ -237,13 +237,17 @@ final class LmdbNativeAccessFacts {
 
 	/** A concrete storage request has already been resolved against the pinned index generation. */
 	Quote quoteWithPrefix(int physicalMask, Integer pinnedPrefix) {
+		return quoteWithPrefix(physicalMask, pinnedPrefix, -1L);
+	}
+
+	Quote quoteWithPrefix(int physicalMask, Integer pinnedPrefix, long pinnedDegree) {
 		int mask = physicalMask | constantMask();
 		boolean directLmdb = forcesLmdbCursor(mask);
 		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
 		if (pattern.contexts.isFixed()) {
 			mask |= CONTEXT;
 		}
-		double rows = rows(mask);
+		double rows = pinnedDegree >= 0 ? pinnedDegree : rows(mask);
 		int prefix = pinnedPrefix != null ? pinnedPrefix : profile.prefixMask(pattern.statementOrder, mask);
 		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
 		double entries = (double) profile.entries() * scans;

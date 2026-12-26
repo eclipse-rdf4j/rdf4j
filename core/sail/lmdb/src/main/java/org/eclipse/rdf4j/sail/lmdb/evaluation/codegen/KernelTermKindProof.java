@@ -12,13 +12,19 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import java.util.Objects;
+import java.util.function.IntPredicate;
+import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 
 /**
  * An immutable, conservative proof for a Boolean expression whose inputs are described by RDF term kinds.
@@ -46,6 +52,8 @@ public final class KernelTermKindProof {
 
 	private static final String JAVA_TYPE = KernelTermKindProof.class.getName();
 	private static final KernelTermKindProof UNKNOWN = new KernelTermKindProof(UnknownNode.INSTANCE);
+	private static final IntUnaryOperator NO_TAG = ignored -> 0;
+	private static final IntPredicate NOT_VALIDATED = ignored -> false;
 
 	private final Node node;
 
@@ -73,6 +81,30 @@ public final class KernelTermKindProof {
 			throw new IllegalArgumentException("unknown RDF term-kind bits: " + acceptedKinds);
 		}
 		return new KernelTermKindProof(new KindNode(argIndex, acceptedKinds));
+	}
+
+	/** Equality to a constant datatype. Tag zero represents a non-core IRI, distinct from every encoded tag. */
+	public static KernelTermKindProof forDatatype(int argIndex, int expectedTag) {
+		if (argIndex < 0 || expectedTag < 0) {
+			throw new IllegalArgumentException("invalid datatype proof");
+		}
+		return new KernelTermKindProof(new DatatypeNode(argIndex, expectedTag));
+	}
+
+	/** ISNUMERIC requires a validated numeric representation, not just a numeric datatype. */
+	public static KernelTermKindProof forNumeric(int argument) {
+		if (argument < 0) {
+			throw new IllegalArgumentException("invalid numeric proof");
+		}
+		return new KernelTermKindProof(new NumericNode(argument));
+	}
+
+	/** Language tests can settle the absent-language case only, without looking up a literal's actual language. */
+	public static KernelTermKindProof forLanguage(int argument, boolean whenEmpty, boolean requireLiteral) {
+		if (argument < 0) {
+			throw new IllegalArgumentException("invalid language proof");
+		}
+		return new KernelTermKindProof(new LanguageNode(argument, whenEmpty, requireLiteral));
 	}
 
 	/** Returns the SPARQL three-valued conjunction of two proofs. */
@@ -110,7 +142,246 @@ public final class KernelTermKindProof {
 	 * that occur in this proof.
 	 */
 	public int evaluate(IntUnaryOperator possibleKindsByArg) {
-		return node.evaluate(Objects.requireNonNull(possibleKindsByArg, "possibleKindsByArg")).bits();
+		return node.evaluate(Objects.requireNonNull(possibleKindsByArg, "possibleKindsByArg"), NO_TAG, NOT_VALIDATED)
+				.bits();
+	}
+
+	/**
+	 * Emits a header-only outcome mask for Janino. The layout and proof tree are known at generation time, so the scan
+	 * needs neither an argument reader nor a runtime walk of the proof. Both variable names are supplied by the
+	 * emitter, never by a query.
+	 */
+	public String pageExpression(int[] grains, String predicate, String page) {
+		return new Expression(grains, predicate, page, null).emit(node) + ".bits()";
+	}
+
+	/** Emit the same proof for the physical arguments a0..a2. Incoming and computed IDs have no store authority. */
+	public String idExpression(int[] grains, String format) {
+		return new Expression(grains, null, null, format).emit(node) + ".bits()";
+	}
+
+	private record Expression(int[] grains, String predicate, String page, String format) {
+		private static final String PROOF = LmdbNativePageProof.class.getCanonicalName() + ".";
+
+		private String emit(Node value) {
+			if (value instanceof BinaryNode binary) {
+				return PROOF + (binary.conjunction ? "and(" : "or(") + emit(binary.left) + ", "
+						+ emit(binary.right) + ")";
+			}
+			if (value instanceof NotNode negation) {
+				return PROOF + "not(" + emit(negation.input) + ")";
+			}
+			if (value instanceof KindNode kind) {
+				return PROOF + "termKindFilterOutcomes(" + kinds(kind.argIndex) + ", "
+						+ kind.acceptedKinds + ")";
+			}
+			if (value instanceof LanguageNode language) {
+				return JAVA_TYPE + ".languageOutcomes(" + kinds(language.argument) + ", " + tag(language.argument)
+						+ ", " + language.whenEmpty + ", " + language.requireLiteral + ")";
+			}
+			if (value instanceof NumericNode numeric) {
+				int argument = numeric.argument;
+				String valid = format == null
+						? grains[argument] == KernelProjectionCursor.FIBER ? page + ".headerOrderedIntegerNeighbors()"
+								: "false"
+						: grains[argument] == KernelProjectionCursor.INPUT ? "false"
+								: JAVA_TYPE + ".validatedInline(a" + argument + ", " + format + ")";
+				return JAVA_TYPE + ".numericOutcomes(" + kinds(argument) + ", " + tag(argument) + ", " + valid + ")";
+			}
+			if (value instanceof DatatypeNode datatype) {
+				return JAVA_TYPE + ".datatypeOutcomes(" + kinds(datatype.argument) + ", " + tag(datatype.argument)
+						+ ", " + datatype.expectedTag + ")";
+			}
+			return PROOF + "OutcomeMask.ofBits(" + ALL_OUTCOMES + ")";
+		}
+
+		private static String column(int grain) {
+			return switch (grain) {
+			case KernelProjectionCursor.ROOT -> TermKindColumn.class.getCanonicalName() + ".ROW";
+			case KernelProjectionCursor.FIBER -> TermKindColumn.class.getCanonicalName() + ".NEIGHBOR";
+			default -> null;
+			};
+		}
+
+		private String tag(int argument) {
+			int grain = grains[argument];
+			if (format != null) {
+				return grain == KernelProjectionCursor.INPUT ? "0"
+						: JAVA_TYPE + ".storedTag(a" + argument + ", " + format + ")";
+			}
+			String column = column(grain);
+			return column == null ? "0" : page + ".headerLiteralDatatypeTag(" + column + ")";
+		}
+
+		private String kinds(int argument) {
+			int grain = grains[argument];
+			if (format != null) {
+				return grain == KernelProjectionCursor.INPUT ? Integer.toString(ALL_TERM_KINDS)
+						: JAVA_TYPE + ".maskForId(a" + argument + ")";
+			}
+			return switch (grain) {
+			case KernelProjectionCursor.ROOT, KernelProjectionCursor.FIBER ->
+				PROOF + "possibleTermKinds(" + page + ", " + column(grain) + ")";
+			case KernelProjectionCursor.PLANE -> JAVA_TYPE + ".maskForId(" + predicate + ")";
+			case KernelProjectionCursor.QUAD -> "(" + page + ".hasCommonContext() ? " + JAVA_TYPE
+					+ ".maskForId(" + page + ".commonContext()) : " + ALL_TERM_KINDS + ")";
+			default -> Integer.toString(ALL_TERM_KINDS);
+			};
+		}
+	}
+
+	/** Shared by generated page guards and the exact proof interpreter. Zero means no uniform tag. */
+	public static OutcomeMask datatypeOutcomes(int kinds, int tag, int expectedTag) {
+		var literal = LmdbNativePageProof.termKindFilterOutcomes(kinds, 1 << ValueIds.TERM_KIND_LITERAL);
+		if (literal.bits() == FALSE_BIT) {
+			// DATATYPE on a resource is an error even under negation.
+			return OutcomeMask.ofBits(ERROR_BIT);
+		}
+		if (literal.bits() != TRUE_BIT) {
+			return OutcomeMask.ofBits(ALL_OUTCOMES);
+		}
+		return OutcomeMask.ofBits(ValueIds.coreDatatypeForTag(tag) == CoreDatatype.NONE ? TRUE_BIT | FALSE_BIT
+				: tag == expectedTag ? TRUE_BIT : FALSE_BIT);
+	}
+
+	/** LANG on a nonliteral errors. hasLANG instead returns false. A reserved datatype alone proves no tag. */
+	public static OutcomeMask languageOutcomes(int kinds, int tag, boolean whenEmpty, boolean requireLiteral) {
+		var literal = LmdbNativePageProof.termKindFilterOutcomes(kinds, 1 << ValueIds.TERM_KIND_LITERAL);
+		if (literal.bits() == FALSE_BIT) {
+			if (requireLiteral) {
+				return OutcomeMask.ERROR;
+			}
+			// A disabled triple term raises an error while decoding. Its presence cannot justify a negated match.
+			return (kinds & 1 << ValueIds.TERM_KIND_TRIPLE) == 0 ? OutcomeMask.FALSE
+					: OutcomeMask.ofBits(FALSE_BIT | ERROR_BIT);
+		}
+		CoreDatatype datatype = ValueIds.coreDatatypeForTag(tag);
+		if (literal.bits() != TRUE_BIT || datatype == CoreDatatype.NONE || datatype == CoreDatatype.RDF.LANGSTRING
+				|| datatype == CoreDatatype.RDF.DIRLANGSTRING) {
+			return OutcomeMask.ofBits(ALL_OUTCOMES);
+		}
+		return whenEmpty ? OutcomeMask.TRUE : OutcomeMask.FALSE;
+	}
+
+	/** Current-format inline values are validated when encoded. A tagged dictionary reference is insufficient. */
+	public static boolean validatedInline(long id, LmdbStoreFormat format) {
+		return format != null && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION && format.inlinesLiterals()
+				&& ValueIds.isInlined(id) && ValueIds.encodedCoreDatatypeTag(id) != 0
+				&& (!ValueIds.isOrderedInteger(id) || format.usesOrderedNumericIds());
+	}
+
+	/** With no tag, only the ordered-integer page guarantee proves numeric validity. */
+	public static OutcomeMask numericOutcomes(int kinds, int tag, boolean validated) {
+		CoreDatatype datatype = ValueIds.coreDatatypeForTag(tag);
+		if (datatype == CoreDatatype.NONE && validated && tag == 0 && kinds == (1 << ValueIds.TERM_KIND_LITERAL)) {
+			return OutcomeMask.TRUE;
+		}
+		var literal = LmdbNativePageProof.termKindFilterOutcomes(kinds, 1 << ValueIds.TERM_KIND_LITERAL);
+		if (literal.bits() == FALSE_BIT) {
+			return OutcomeMask.FALSE;
+		}
+		if (literal.bits() != TRUE_BIT || datatype == CoreDatatype.NONE) {
+			return OutcomeMask.ofBits(ALL_OUTCOMES);
+		}
+		if (!(datatype instanceof CoreDatatype.XSD xsd) || !xsd.isNumericDatatype()) {
+			return OutcomeMask.FALSE;
+		}
+		return validated ? OutcomeMask.TRUE : OutcomeMask.ofBits(ALL_OUTCOMES);
+	}
+
+	/** Only actual stored IDs may reach this method. Legacy or unrecognized encodings require exact evaluation. */
+	public static int storedTag(long id, LmdbStoreFormat format) {
+		if (format == null || format.isLegacy()) {
+			return 0;
+		}
+		if (ValueIds.isCoreLiteralReference(id)) {
+			return format.usesCoreDatatypeLiteralReferences()
+					&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.NONE
+							? ValueIds.encodedCoreDatatypeTag(id)
+							: 0;
+		}
+		return format.inlinesLiterals() && ValueIds.isInlined(id)
+				&& (!ValueIds.isOrderedInteger(id) || format.usesOrderedNumericIds())
+						? ValueIds.encodedCoreDatatypeTag(id)
+						: 0;
+	}
+
+	/** Bind the interpreter's physical argument reader once for a worker. */
+	public IdReader idReader(int[] grains, IntToLongFunction ids, LmdbStoreFormat format) {
+		return new IdReader(grains, ids, format);
+	}
+
+	@InternalUseOnly
+	public final class IdReader {
+		private final IntUnaryOperator kinds;
+		private final IntUnaryOperator tags;
+		private final IntPredicate validated;
+
+		private IdReader(int[] grains, IntToLongFunction ids, LmdbStoreFormat format) {
+			int[] layout = grains.clone();
+			kinds = arg -> layout[arg] == KernelProjectionCursor.INPUT ? ALL_TERM_KINDS
+					: maskForId(ids.applyAsLong(arg));
+			validated = arg -> layout[arg] != KernelProjectionCursor.INPUT
+					&& validatedInline(ids.applyAsLong(arg), format);
+			tags = arg -> layout[arg] == KernelProjectionCursor.INPUT ? 0 : storedTag(ids.applyAsLong(arg), format);
+		}
+
+		public int evaluate() {
+			return node.evaluate(kinds, tags, validated).bits();
+		}
+	}
+
+	/** Binds physical projection grains to the filter's arguments once per worker. */
+	public PageReader pageReader(int[] grains) {
+		return new PageReader(grains);
+	}
+
+	/** Header-only reader shared by the interpreter, generated projections and statement scans. */
+	@InternalUseOnly
+	public final class PageReader {
+		private final int[] grains;
+		private final IntUnaryOperator kinds = this::kindMask;
+		private final IntUnaryOperator tags = this::datatype;
+		private final IntPredicate validated = this::orderedIntegers;
+		private AdjacencyPageCursor page;
+		private long predicate;
+
+		private PageReader(int[] grains) {
+			this.grains = grains.clone();
+		}
+
+		public int evaluate(long predicate, AdjacencyPageCursor page) {
+			this.predicate = predicate;
+			this.page = page;
+			try {
+				return node.evaluate(kinds, tags, validated).bits();
+			} finally {
+				this.page = null;
+			}
+		}
+
+		private int kindMask(int argument) {
+			return switch (grains[argument]) {
+			case KernelProjectionCursor.ROOT -> LmdbNativePageProof.possibleTermKinds(page, TermKindColumn.ROW);
+			case KernelProjectionCursor.FIBER -> LmdbNativePageProof.possibleTermKinds(page, TermKindColumn.NEIGHBOR);
+			case KernelProjectionCursor.PLANE -> maskForId(predicate);
+			case KernelProjectionCursor.QUAD ->
+				page.hasCommonContext() ? maskForId(page.commonContext()) : ALL_TERM_KINDS;
+			default -> ALL_TERM_KINDS;
+			};
+		}
+
+		private boolean orderedIntegers(int argument) {
+			return grains[argument] == KernelProjectionCursor.FIBER && page.headerOrderedIntegerNeighbors();
+		}
+
+		private int datatype(int argument) {
+			return switch (grains[argument]) {
+			case KernelProjectionCursor.ROOT -> page.headerLiteralDatatypeTag(TermKindColumn.ROW);
+			case KernelProjectionCursor.FIBER -> page.headerLiteralDatatypeTag(TermKindColumn.NEIGHBOR);
+			default -> 0;
+			};
+		}
 	}
 
 	/**
@@ -170,7 +441,8 @@ public final class KernelTermKindProof {
 	}
 
 	private interface Node {
-		OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg);
+		OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated);
 
 		String canonicalKey();
 
@@ -181,7 +453,8 @@ public final class KernelTermKindProof {
 		INSTANCE;
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
 			return OutcomeMask.ofBits(ALL_OUTCOMES);
 		}
 
@@ -206,7 +479,8 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
 			return LmdbNativePageProof.termKindFilterOutcomes(possibleKindsByArg.applyAsInt(argIndex), acceptedKinds);
 		}
 
@@ -232,6 +506,63 @@ public final class KernelTermKindProof {
 		}
 	}
 
+	private record LanguageNode(int argument, boolean whenEmpty, boolean requireLiteral) implements Node {
+		@Override
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
+			return languageOutcomes(possibleKindsByArg.applyAsInt(argument), datatypeByArg.applyAsInt(argument),
+					whenEmpty, requireLiteral);
+		}
+
+		@Override
+		public String canonicalKey() {
+			return "language(" + argument + "," + whenEmpty + "," + requireLiteral + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			return JAVA_TYPE + ".forLanguage(" + argument + "," + whenEmpty + "," + requireLiteral + ")";
+		}
+	}
+
+	private record NumericNode(int argument) implements Node {
+		@Override
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
+			return numericOutcomes(possibleKindsByArg.applyAsInt(argument), datatypeByArg.applyAsInt(argument),
+					validated.test(argument));
+		}
+
+		@Override
+		public String canonicalKey() {
+			return "numeric(" + argument + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			return JAVA_TYPE + ".forNumeric(" + argument + ")";
+		}
+	}
+
+	private record DatatypeNode(int argument, int expectedTag) implements Node {
+		@Override
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
+			return datatypeOutcomes(possibleKindsByArg.applyAsInt(argument), datatypeByArg.applyAsInt(argument),
+					expectedTag);
+		}
+
+		@Override
+		public String canonicalKey() {
+			return "datatype(" + argument + "," + expectedTag + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			return JAVA_TYPE + ".forDatatype(" + argument + "," + expectedTag + ")";
+		}
+	}
+
 	private static final class BinaryNode implements Node {
 		private final Node left;
 		private final Node right;
@@ -244,9 +575,10 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
-			OutcomeMask leftOutcomes = left.evaluate(possibleKindsByArg);
-			OutcomeMask rightOutcomes = right.evaluate(possibleKindsByArg);
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
+			OutcomeMask leftOutcomes = left.evaluate(possibleKindsByArg, datatypeByArg, validated);
+			OutcomeMask rightOutcomes = right.evaluate(possibleKindsByArg, datatypeByArg, validated);
 			return conjunction ? LmdbNativePageProof.and(leftOutcomes, rightOutcomes)
 					: LmdbNativePageProof.or(leftOutcomes, rightOutcomes);
 		}
@@ -285,8 +617,9 @@ public final class KernelTermKindProof {
 		}
 
 		@Override
-		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg) {
-			return LmdbNativePageProof.not(input.evaluate(possibleKindsByArg));
+		public OutcomeMask evaluate(IntUnaryOperator possibleKindsByArg, IntUnaryOperator datatypeByArg,
+				IntPredicate validated) {
+			return LmdbNativePageProof.not(input.evaluate(possibleKindsByArg, datatypeByArg, validated));
 		}
 
 		@Override

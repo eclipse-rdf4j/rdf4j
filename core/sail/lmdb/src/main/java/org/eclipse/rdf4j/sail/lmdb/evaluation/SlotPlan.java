@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.TerminalPackedPage;
 
 @Experimental
 interface SlotPlan {
@@ -669,6 +670,25 @@ interface SlotPlan {
 @Experimental
 interface RowCursor extends AutoCloseable {
 	boolean next() throws IOException;
+
+	/**
+	 * A lower bound on successful pulls from the current buffer without a refill, exhaustion check or callback.
+	 * Inspecting it must not advance the cursor. Each pull still performs its normal cancellation and failure checks.
+	 * Kernel cursors must be able to transfer these rows without the fused runtime attached, restoring it if a
+	 * cancellation requires cleanup.
+	 */
+	default int bufferedRows() {
+		return 0;
+	}
+
+	/**
+	 * Offer a reusable view of complete terminal pages to the iteration checking this cursor's query token. Once
+	 * accepted, the caller consumes only through this view and closes the cursor as usual. The cursor retains ownership
+	 * of the arrays and of its probe and worker checks.
+	 */
+	default TerminalPackedPage packedPage(NativeCancellationToken owner) {
+		return null;
+	}
 
 	/** Facts belong to this actual producer, not to a logical plan that another strategy may lower differently. */
 	default NativeExpressionDomainPolicy.Input expressionInput() {

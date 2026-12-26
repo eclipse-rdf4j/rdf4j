@@ -12,6 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -19,12 +22,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
@@ -37,6 +42,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbAdjacencyContextPagePruningTest {
 
@@ -202,6 +209,53 @@ class LmdbAdjacencyContextPagePruningTest {
 				assertThat(CsfPageTestAccess.decodes() - before)
 						.as("a graph sweep counts accepted common-context pages without materializing quads")
 						.isZero();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void cancelledGraphSweepStopsBeforePublishingOverlayPages(boolean existenceOnly, @TempDir File dataDir)
+			throws Exception {
+		try (Fixture fixture = new Fixture(dataDir)) {
+			fixture.seed();
+			fixture.adjacency.eagerFoldingForTest(false);
+			fixture.triples.startTransaction();
+			for (int i = 0; i < 256; i++) {
+				fixture.triples.storeTriple(uri(1000 + i), P, O, G1, true);
+			}
+			fixture.commit();
+			fixture.adjacency.awaitCommitCleanupForTest();
+			fixture.adjacency.awaitCompactionForTest();
+			try (var view = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
+				var base = view.state().base();
+				var overlays = view.state().overlays();
+				int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+				assertThat(overlays).isNotNull();
+				assertThat(overlays.hasCachedPages(base, P, plane, overlays.generationCount())).isFalse();
+
+				// Pass the entry checkpoint, then report cancellation on the next work-budget check.
+				var signal = mock(CancellationSignal.class);
+				when(signal.isCancelled()).thenReturn(false, true);
+				var previous = CancellationSignal.swapCurrent(signal);
+				try {
+					var cancellation = NativeLmdbQuerySource.captureCountCancellation();
+					assertThatThrownBy(() -> {
+						if (existenceOnly) {
+							fixture.adjacency.tryHas(view, -1L, P, -1L, G1, true, cancellation);
+						} else {
+							fixture.adjacency.tryCount(view, -1L, P, -1L, G1, true, cancellation);
+						}
+					}).isInstanceOf(QueryInterruptedException.class);
+				} finally {
+					CancellationSignal.restoreCurrent(previous);
+				}
+				assertThat(overlays.hasCachedPages(base, P, plane, overlays.generationCount()))
+						.as("the cancelled sweep must stop before publishing the overlay directory")
+						.isFalse();
+				assertThat(fixture.adjacency.tryCount(view, -1L, P, -1L, G1, true)).isEqualTo(257L);
+				assertThat(overlays.hasCachedPages(base, P, plane, overlays.generationCount())).isTrue();
+				assertThat(fixture.adjacency.tryHas(view, -1L, P, -1L, G1, true)).isOne();
 			}
 		}
 	}
@@ -409,13 +463,15 @@ class LmdbAdjacencyContextPagePruningTest {
 									KernelProjectionCursor.fixed(adjacency), program,
 									1 << KernelProjectionCursor.QUAD, 1 << KernelProjectionCursor.QUAD,
 									true, true, G2, false, null, null, 0)) {
+						assertThat(adjacency.pageCount()).as("shared G1 page followed by the two residual pairs")
+								.isEqualTo(2L);
 						long before = CsfPageTestAccess.decodes();
 						while (projection.advance()) {
 						}
 						assertThat(rows).containsExactly(List.of(S, P, uri(202), G2));
 						assertThat(CsfPageTestAccess.decodes() - before)
-								.as("overlay projection may bind base key metadata, not rejected base pairs")
-								.isEqualTo(1L);
+								.as("projection rejects the shared G1 page without decoding it")
+								.isZero();
 					}
 				}
 				// the view borrows the state's owners; this test assembled them, so it releases them

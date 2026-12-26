@@ -58,7 +58,7 @@ class VersionedBulkWorkspaceFormatTest {
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
 			Properties persisted = BulkLoadWorkspace.inspect(BulkLoadWorkspace.controlDirectory(target));
 			assertThat(persisted.getProperty("version")).isEqualTo("3");
-			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("8");
+			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("10");
 		}
 	}
 
@@ -100,6 +100,31 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "67,2", "66,2", "67,missing" })
+	void rejectsChangedFamilyEndsBeforePublishingResumedNativeRuns(String iriEnd, String literalEnd) throws Exception {
+		Path target = temporaryDirectory.resolve("family-ends");
+		interruptAfter(target, BulkLoadPhase.BUILD_NATIVE_RUNS);
+		Path control = BulkLoadWorkspace.controlDirectory(target);
+		Properties state = BulkLoadWorkspace.inspect(control);
+		state.setProperty("dictionary.end.iri", iriEnd);
+		if (literalEnd.equals("missing")) {
+			state.remove("dictionary.end.literal");
+		} else {
+			state.setProperty("dictionary.end.literal", literalEnd);
+		}
+		writeState(control.resolve("state.properties"), state);
+		Map<Path, byte[]> before = snapshot(control);
+		assertThatThrownBy(() -> builder(target).build()
+				.load(new UnreadableInput(), "urn:ignored:", RDFFormat.NTRIPLES))
+						.isInstanceOf(IOException.class)
+						.hasMessageContaining("allocation");
+		assertThat(target.resolve("store.properties")).doesNotExist();
+		if (iriEnd.equals("67")) {
+			assertSnapshotEquals(before, snapshot(control));
+		}
+	}
+
+	@ParameterizedTest
 	@EnumSource(value = BulkLoadPhase.class, names = { "STAGE_INPUTS", "BUILD_NATIVE_RUNS" })
 	void interruptedCanonicalBulkLoadKeepsItsStoreFormat(BulkLoadPhase cut)
 			throws Exception {
@@ -111,7 +136,7 @@ class VersionedBulkWorkspaceFormatTest {
 						RDFFormat.NTRIPLES);
 
 		assertThat(result.storedStatements()).isEqualTo(1);
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("10");
 		assertThat(Files.exists(BulkLoadWorkspace.controlDirectory(target))).isFalse();
 		SailRepository repository = new SailRepository(new LmdbStore(target.toFile(), config()));
 		repository.init();
@@ -122,7 +147,7 @@ class VersionedBulkWorkspaceFormatTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertThat(storeProperties(target).getProperty("version")).isEqualTo("8");
+		assertThat(storeProperties(target).getProperty("version")).isEqualTo("10");
 	}
 
 	@ParameterizedTest
@@ -194,7 +219,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "2", "7", "9", "-1", "garbage", "", "+8", "08" })
+	@ValueSource(strings = { "2", "7", "8", "9", "11", "-1", "garbage", "", "+10", "010" })
 	void unknownOrMalformedWorkspaceFormatIsRejectedBeforeRecoveryChangesFiles(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown");
 		interruptAfter(target, BulkLoadPhase.BUILD_NATIVE_RUNS);
@@ -211,7 +236,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "3,missing", "2,8" })
+	@CsvSource({ "3,missing", "2,10" })
 	void workspaceSchemaAndFormatMustAgree(String schemaVersion, String encodedFormat) throws Exception {
 		Path target = temporaryDirectory.resolve("inconsistent-state");
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
@@ -247,7 +272,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "6", "7", "9", "broken" })
+	@ValueSource(strings = { "6", "7", "8", "9", "broken" })
 	void unsupportedNativeFormatIsPreservedInsteadOfBeingDiscardedDuringRecovery(String version) throws Exception {
 		Path target = temporaryDirectory.resolve("unknown-native");
 		interruptPublication(target, LmdbBulkLoadGeneration.PublicationStage.MANIFEST_DURABLE);
@@ -354,6 +379,10 @@ class VersionedBulkWorkspaceFormatTest {
 		} else {
 			properties.setProperty(FORMAT_PROPERTY, version);
 		}
+		writeState(path, properties);
+	}
+
+	private static void writeState(Path path, Properties properties) throws Exception {
 		MessageDigest checksum = MessageDigest.getInstance("SHA-256");
 		properties.stringPropertyNames().stream().filter(key -> !key.equals("checksum")).sorted().forEach(key -> {
 			checksum.update(key.getBytes(StandardCharsets.UTF_8));

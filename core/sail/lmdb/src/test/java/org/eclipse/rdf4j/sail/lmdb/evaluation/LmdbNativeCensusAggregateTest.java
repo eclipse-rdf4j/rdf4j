@@ -80,6 +80,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Exact census channels must reduce existing adjacency at its physical grain in every native execution mode. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -162,6 +163,67 @@ class LmdbNativeCensusAggregateTest {
 				}
 			});
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void mixedRootKindsUseBulkMultiplicities() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			var p = vf.createIRI(EX + "mixed");
+			// Keep the IRI/blank boundary inside a page. With host-dependent build parallelism a range
+			// boundary can fall exactly on this transition, leaving only uniform pages to count.
+			for (int i = 0; i < 513; i++) {
+				var subject = i % 7 == 0 ? vf.createBNode("b" + i) : vf.createIRI(EX + i);
+				connection.add(subject, p, vf.createLiteral(i));
+				if (i % 3 == 0) {
+					connection.add(subject, p, vf.createLiteral(-i - 1));
+				}
+				if (i % 5 == 0) {
+					connection.add(subject, p, vf.createIRI(EX + "object" + i));
+				}
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o FILTER(isBlank(?s)) }";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH)).containsPattern("kindCountHeaders=[1-9]")
+				.contains("decoded=root:0,neighbor:0,context:0");
+		String objects = "SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }";
+		assertParity(objects, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(objects, LmdbNativeCensusAggregate.PATH)).containsPattern("kindCountHeaders=[1-9]")
+				.contains("decoded=root:0,neighbor:0,context:0");
+		String both = "SELECT ?p (COUNT(*) AS ?n) (SUM(IF(isBlank(?s), 3, -1)) AS ?sum) "
+				+ "WHERE { ?s ?p ?o FILTER(isIRI(?o) || isBlank(?s)) } GROUP BY ?p";
+		assertParity(both, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(both, LmdbNativeCensusAggregate.PATH)).containsPattern("neighborKindPages=[1-9]");
+		String distinct = query.replace("COUNT(?s)", "COUNT(DISTINCT ?s)");
+		assertParity(distinct, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(distinct, LmdbNativeCensusAggregate.PATH)).doesNotContain("rootKindBatches=");
+	}
+
+	@Test
+	void partialKindHistogramsRetainTripleTermContributions() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var s = vf.createIRI(EX + "s");
+			var p = vf.createIRI(EX + "p");
+			connection.begin();
+			connection.clear();
+			connection.add(s, p, vf.createLiteral(1));
+			connection.add(s, p, vf.createIRI(EX + "object"));
+			connection.add(s, p, vf.createTripleTerm(s, p, vf.createLiteral("embedded")));
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT (COUNT(*) AS ?n) (SUM(IF(isTriple(?o), 3, 0)) AS ?sum) WHERE { ?s ?p ?o }";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertThat(telemetry(query, LmdbNativeCensusAggregate.PATH))
+				.containsPattern("decoded=root:[0-9]+,neighbor:[1-9]")
+				.doesNotContain("kindCountHeaders=");
 	}
 
 	@Test
@@ -389,7 +451,9 @@ class LmdbNativeCensusAggregateTest {
 					NativeAdjacency realView = realProbe.adjacency(predicate, outgoing);
 					assertThat(realView).as("the fixture admits actual page-backed predicate adjacency").isNotNull();
 					NativeAdjacency view = mock(NativeAdjacency.class, delegatesTo(realView));
+					AtomicBoolean opened = new AtomicBoolean();
 					doAnswer(pageOpen -> {
+						assertThat(opened.getAndSet(true)).as("non-distinct census needs one pass per view").isFalse();
 						maximumPageBytes.accumulateAndGet(memory.usedBytes(), Math::max);
 						return realView.openPageCursor();
 					}).when(view).openPageCursor();
@@ -625,6 +689,7 @@ class LmdbNativeCensusAggregateTest {
 			assertThat(telemetry(count, LmdbNativeCensusAggregate.PATH)).as(graph)
 					.contains("nativeExecutionPath=adjacencyCensus")
 					.contains("nativeAdjacencyPlaneMetadataReadsActual=1")
+					.doesNotContain("reason: WILDCARD_ADJACENCY[")
 					.doesNotContain("nativeAdjacencyPagesVisitedActual=");
 		}
 	}
@@ -650,7 +715,80 @@ class LmdbNativeCensusAggregateTest {
 			assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
 					.contains("nativeExecutionPath=adjacencyCensus")
 					.doesNotContain("nativeAdjacencyPlaneMetadataReadsActual=1")
+					.contains("reason: WILDCARD_ADJACENCY[direction=subject-to-object,operation=CENSUS]")
 					.contains("nativeAdjacencyPagesVisitedActual=");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void uniformGraphGroupsReduceShardsWithoutVisitingPages() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			IRI p = vf.createIRI(EX + "p");
+			IRI q = vf.createIRI(EX + "q");
+			IRI g = vf.createIRI(EX + "g");
+			IRI h = vf.createIRI(EX + "h");
+			for (int i = 0; i < 4096; i++) {
+				IRI subject = vf.createIRI(EX + i);
+				IRI object = vf.createIRI(EX + (i + 1));
+				connection.add(subject, p, object, g);
+				connection.add(subject, q, object, h);
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String query = "SELECT ?g ?p (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ?p";
+		assertParity(query, LmdbNativeCensusAggregate.PATH);
+		assertParity(query);
+		for (String strategy : new String[] { LmdbNativeCensusAggregate.PATH, null }) {
+			assertThat(telemetry(query, strategy))
+					.contains("nativeExecutionPath=adjacencyCensus", "nativeAdjacencyShardsReducedActual=2")
+					.doesNotContain("nativeAdjacencyPagesVisitedActual=")
+					.contains("decoded=root:0,neighbor:0,context:0");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void termKindCountsReduceOnlyProvenShards() {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			connection.clear();
+			var p = vf.createIRI(EX + "literal");
+			var q = vf.createIRI(EX + "blank");
+			var r = vf.createIRI(EX + "mixed");
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI(EX + i);
+				var literal = vf.createLiteral(i);
+				connection.add(subject, p, literal);
+				connection.add(vf.createBNode("b" + i), q, subject);
+				// The first and last pages agree. Only the interior disagrees.
+				connection.add(subject, r, i >= 1024 && i < 2048 ? subject : literal);
+			}
+			connection.commit();
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		String objects = "SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) }";
+		String subjects = "SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o FILTER(isBlank(?s)) }";
+		String both = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o) || isBlank(?s)) }";
+		for (String query : List.of(objects, subjects, both)) {
+			assertParity(query, LmdbNativeCensusAggregate.PATH);
+			assertParity(query);
+			for (String strategy : new String[] { LmdbNativeCensusAggregate.PATH, null }) {
+				var plan = telemetry(query, strategy);
+				assertThat(plan).contains("nativeExecutionPath=adjacencyCensus", "decoded=root:0,neighbor:0,context:0");
+				if (query.equals(subjects)) {
+					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=3")
+							.doesNotContain("nativeAdjacencyPagesVisitedActual=");
+				} else {
+					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=2",
+							"nativeAdjacencyPagesVisitedActual=4");
+				}
+			}
 		}
 	}
 

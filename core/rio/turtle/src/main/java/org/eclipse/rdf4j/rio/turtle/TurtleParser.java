@@ -18,13 +18,16 @@ import java.io.InputStreamReader;
 import java.io.PushbackReader;
 import java.io.Reader;
 import java.io.UnsupportedEncodingException;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Set;
 
 import org.apache.commons.io.input.BOMInputStream;
+import org.eclipse.rdf4j.common.net.ParsedIRI;
 import org.eclipse.rdf4j.common.text.ASCIIUtil;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -65,7 +68,94 @@ public class TurtleParser extends AbstractRDFParser {
 	 * Variables *
 	 *-----------*/
 
-	private PushbackReader reader;
+	private static final int PUSHBACK = 10;
+	private static final int NAME_CACHE_SIZE = 256;
+
+	private PushbackReader characterReader;
+	private DirectInput direct;
+
+	// Only the exact TurtleParser InputStream path can bypass virtual character reads. Keep its buffer and
+	// lexical caches scoped to that document, including when a handler aborts the parse.
+	private static final class DirectInput {
+		private final Reader reader;
+		private final char[] buffer = new char[8192 + PUSHBACK];
+		private int pos = PUSHBACK;
+		private int limit = PUSHBACK;
+		private int unreadEnd = PUSHBACK;
+		private final CachedName[] names = new CachedName[NAME_CACHE_SIZE];
+		private final char[][] iriTokens = new char[NAME_CACHE_SIZE][];
+		private final String[] absoluteIris = new String[NAME_CACHE_SIZE];
+		private final IdentityHashMap<String, Boolean> simpleNamespaces = new IdentityHashMap<>();
+
+		private DirectInput(Reader reader) {
+			this.reader = reader;
+		}
+
+		private int read() throws IOException {
+			if (pos == limit) {
+				int n;
+				do {
+					n = reader.read(buffer, PUSHBACK, buffer.length - PUSHBACK);
+				} while (n == 0);
+				pos = unreadEnd = PUSHBACK;
+				limit = PUSHBACK + Math.max(0, n);
+				if (n < 0) {
+					return -1;
+				}
+			}
+			return buffer[pos++];
+		}
+
+		private void reservePushback(int length) throws IOException {
+			unreadEnd = Math.max(pos, unreadEnd);
+			if (unreadEnd - pos + length > PUSHBACK) {
+				throw new IOException("Pushback buffer overflow");
+			}
+			pos -= length;
+		}
+
+		private boolean matches(char[] token, int start, int length) {
+			return token != null && token.length == length
+					&& Arrays.equals(token, 0, length, buffer, start, start + length);
+		}
+	}
+
+	private record CachedName(char[] token, String prefix, String namespace, String expanded) {
+	}
+
+	private boolean canAppendSimpleLocal(String namespace) {
+		Boolean known = direct.simpleNamespaces.get(namespace);
+		if (known != null) {
+			return known;
+		}
+		boolean safe = false;
+		if (namespace.endsWith("/") || namespace.endsWith("#")) {
+			try {
+				ParsedIRI parsed = new ParsedIRI(namespace);
+				// An ASCII non-reserved character can extend a path segment or fragment. Never
+				// extend an authority, a scheme or an escape; use the ordinary validator there.
+				safe = namespace.endsWith("#") && parsed.getFragment() != null
+						|| namespace.endsWith("/") && parsed.getPath() != null && parsed.getPath().endsWith("/")
+								&& parsed.getQuery() == null && parsed.getFragment() == null;
+			} catch (URISyntaxException ignored) {
+				// An unusual namespace may still produce a valid complete IRI.
+			}
+		}
+		if (direct.simpleNamespaces.size() < 64) {
+			direct.simpleNamespaces.put(namespace, safe);
+		}
+		return safe;
+	}
+
+	// The caller has already verified this spelling. Preserve the configured factory and fatal-error handling.
+	private IRI createVerifiedIRI(String iri) {
+		try {
+			return valueFactory.createIRI(iri);
+		} catch (Exception e) {
+			reportFatalError(e);
+			return null;
+		}
+	}
 
 	protected Resource subject;
 
@@ -131,8 +221,13 @@ public class TurtleParser extends AbstractRDFParser {
 		}
 
 		try {
-			parse(new BufferedReader(new InputStreamReader(new BOMInputStream(in, false), StandardCharsets.UTF_8)),
-					baseURI);
+			Reader decoded = new InputStreamReader(new BOMInputStream(in, false), StandardCharsets.UTF_8);
+			if (getClass() == TurtleParser.class) {
+				parseDocument(decoded, baseURI, true);
+			} else {
+				// Preserve the public Reader dispatch and its buffered UTF-8 input for subclasses.
+				parse(new BufferedReader(decoded), baseURI);
+			}
 		} catch (UnsupportedEncodingException e) {
 			// Every platform should support the UTF-8 encoding...
 			throw new RuntimeException(e);
@@ -141,6 +236,12 @@ public class TurtleParser extends AbstractRDFParser {
 
 	@Override
 	public synchronized void parse(Reader reader, String baseURI)
+			throws IOException, RDFParseException, RDFHandlerException {
+		// A caller-supplied Reader must not be read ahead (it may have observable reads).
+		parseDocument(reader, baseURI, false);
+	}
+
+	private void parseDocument(Reader reader, String baseURI, boolean directInput)
 			throws IOException, RDFParseException, RDFHandlerException {
 		clear();
 
@@ -156,8 +257,8 @@ public class TurtleParser extends AbstractRDFParser {
 			// Start counting lines at 1:
 			lineNumber = 1;
 
-			// Allow at most 8 characters to be pushed back:
-			this.reader = new PushbackReader(reader, 10);
+			direct = directInput ? new DirectInput(reader) : null;
+			this.characterReader = directInput ? null : new PushbackReader(reader, PUSHBACK);
 
 			if (baseURI != null) {
 				// Store normalized base URI
@@ -173,6 +274,8 @@ public class TurtleParser extends AbstractRDFParser {
 				c = skipWSC();
 			}
 		} finally {
+			direct = null;
+			characterReader = null;
 			clear();
 		}
 
@@ -183,6 +286,16 @@ public class TurtleParser extends AbstractRDFParser {
 
 	protected void parseStatement() throws IOException, RDFParseException, RDFHandlerException {
 
+		if (direct != null && direct.pos < direct.limit) {
+			char first = direct.buffer[direct.pos];
+			if (first < 128 && first != '@' && first != 'p' && first != 'P' && first != 'b' && first != 'B'
+					&& first != 'v' && first != 'V') {
+				parseTriples();
+				skipWSC();
+				verifyCharacterOrFail(readCodePoint(), ".");
+				return;
+			}
+		}
 		StringBuilder sb = new StringBuilder(8);
 
 		int codePoint;
@@ -611,15 +724,21 @@ public class TurtleParser extends AbstractRDFParser {
 	 * Parses an RDF value. This method parses uriref, qname, node ID, quoted literal, integer, double and boolean.
 	 */
 	protected Value parseValue() throws IOException, RDFParseException, RDFHandlerException {
-		if (peekIsTripleTerm()) {
-			return parseTripleTerm();
+		int c;
+		if (direct != null && direct.limit - direct.pos >= 3 && !Character.isHighSurrogate(direct.buffer[direct.pos])) {
+			c = direct.buffer[direct.pos];
+			if (c == '<' && direct.buffer[direct.pos + 1] == '<') {
+				return direct.buffer[direct.pos + 2] == '(' ? parseTripleTerm() : parseReifiedTriple();
+			}
+		} else {
+			if (peekIsTripleTerm()) {
+				return parseTripleTerm();
+			}
+			if (peekIsReifiedTriple()) {
+				return parseReifiedTriple();
+			}
+			c = peekCodePoint();
 		}
-
-		if (peekIsReifiedTriple()) {
-			return parseReifiedTriple();
-		}
-
-		int c = peekCodePoint();
 
 		if (c == '<') {
 			// uriref, e.g. <foo://bar>
@@ -740,6 +859,24 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws RDFParseException
 	 */
 	protected String parseQuotedString() throws IOException, RDFParseException {
+		if (direct != null && direct.limit - direct.pos >= 3) {
+			int start = direct.pos + 1;
+			char quote = direct.buffer[direct.pos];
+			if ((quote == '"' || quote == '\'')
+					&& (direct.buffer[start] != quote || direct.buffer[start + 1] != quote)) {
+				for (int i = start; i < direct.limit; i++) {
+					char c = direct.buffer[i];
+					if (c == quote) {
+						direct.pos = i + 1;
+						return new String(direct.buffer, start, i - start);
+					}
+					if (c == '\\' || c == '\n' || c == '\r' || Character.isSurrogate(c)) {
+						break;
+					}
+				}
+			}
+		}
+
 		String result;
 
 		int c1 = readCodePoint();
@@ -960,6 +1097,35 @@ public class TurtleParser extends AbstractRDFParser {
 	}
 
 	protected IRI parseURI() throws IOException, RDFParseException {
+		if (direct != null && direct.pos < direct.limit && direct.buffer[direct.pos] == '<') {
+			int start = direct.pos + 1;
+			for (int i = start; i < direct.limit; i++) {
+				char c = direct.buffer[i];
+				if (c == '>') {
+					direct.pos = i + 1;
+					int length = i - start;
+					int slot = length <= 2 ? 0
+							: (length * 83 + direct.buffer[i - 1] * 31 + direct.buffer[i - 2] * 7
+									+ direct.buffer[start + (length >>> 1)])
+									& (NAME_CACHE_SIZE - 1);
+					if (direct.matches(direct.iriTokens[slot], start, length)) {
+						return createVerifiedIRI(direct.absoluteIris[slot]);
+					}
+					String text = new String(direct.buffer, start, length);
+					boolean cacheable = length <= 256 && (text.startsWith("http://") || text.startsWith("https://")
+							|| text.startsWith("urn:")) && getParserConfig().get(BasicParserSettings.VERIFY_URI_SYNTAX);
+					IRI resolved = super.resolveURI(text);
+					if (cacheable && resolved != null) {
+						direct.iriTokens[slot] = Arrays.copyOfRange(direct.buffer, start, i);
+						direct.absoluteIris[slot] = text;
+					}
+					return resolved;
+				}
+				if (c == '\\' || c <= ' ' || Character.isSurrogate(c)) {
+					break;
+				}
+			}
+		}
 		StringBuilder uriBuf = getBuilder();
 
 		// First character should be '<'
@@ -1029,6 +1195,54 @@ public class TurtleParser extends AbstractRDFParser {
 	 * Parses qnames and boolean values, which have equivalent starting characters.
 	 */
 	protected Value parseQNameOrBoolean() throws IOException, RDFParseException {
+		if (direct != null) {
+			int start = direct.pos, i = start;
+			if (i < direct.limit && asciiLetter(direct.buffer[i])) {
+				while (++i < direct.limit && asciiName(direct.buffer[i])) {
+					// Prefix.
+				}
+			}
+			if (i < direct.limit && direct.buffer[i] == ':') {
+				int colon = i++, local = i;
+				if (i < direct.limit && direct.buffer[i] != '-') {
+					while (i < direct.limit && asciiName(direct.buffer[i])) {
+						i++;
+					}
+					if (i < direct.limit && simpleNameEnd(i)) {
+						direct.pos = i;
+						int length = i - start;
+						int slot = (length * 83 + direct.buffer[start] * 31 + direct.buffer[local - 1] * 7
+								+ direct.buffer[i - 1]
+								+ (local < i ? direct.buffer[local] * 17 : 0)) & (NAME_CACHE_SIZE - 1);
+						return expandName(start, colon, local, length, slot);
+					}
+				}
+			}
+		}
+		return parseGeneralQNameOrBoolean();
+	}
+
+	private IRI expandName(int start, int colon, int local, int length, int slot) {
+		CachedName cached = direct.names[slot];
+		boolean hit = cached != null && direct.matches(cached.token(), start, length);
+		String prefix = hit ? cached.prefix() : new String(direct.buffer, start, colon - start);
+		// Both a prefix directive and setParserConfig() can replace the mapping during a callback.
+		String namespace = getNamespace(prefix);
+		if (hit && namespace.equals(cached.namespace())) {
+			return createVerifiedIRI(cached.expanded());
+		}
+		String expanded = namespace + new String(direct.buffer, local, direct.pos - local);
+		if (!canAppendSimpleLocal(namespace)) {
+			return createURI(expanded);
+		}
+		if (length <= 96 && expanded.length() <= 256) {
+			direct.names[slot] = new CachedName(Arrays.copyOfRange(direct.buffer, start, direct.pos), prefix, namespace,
+					expanded);
+		}
+		return createVerifiedIRI(expanded);
+	}
+
+	private Value parseGeneralQNameOrBoolean() throws IOException, RDFParseException {
 		// First character should be a ':' or a letter
 		int c = readCodePoint();
 		if (c == -1) {
@@ -1138,6 +1352,28 @@ public class TurtleParser extends AbstractRDFParser {
 		return createURI(namespace + localNameString);
 	}
 
+	private static boolean asciiLetter(char c) {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
+	}
+
+	private static final boolean[] ASCII_NAME = new boolean[128];
+
+	static {
+		for (char c = 0; c < ASCII_NAME.length; c++) {
+			ASCII_NAME[c] = asciiLetter(c) || c >= '0' && c <= '9' || c == '_' || c == '-';
+		}
+	}
+
+	private static boolean asciiName(char c) {
+		return c < ASCII_NAME.length && ASCII_NAME[c];
+	}
+
+	private boolean simpleNameEnd(int index) {
+		char c = direct.buffer[index];
+		return TurtleUtil.isWhitespace(c) || c == ';' || c == ',' || c == ')' || c == ']' || c == '>' || c == '#'
+				|| c == '.' && index + 1 < direct.limit && TurtleUtil.isWhitespace(direct.buffer[index + 1]);
+	}
+
 	private char readLocalEscapedChar() throws RDFParseException, IOException {
 		int c = readCodePoint();
 
@@ -1212,9 +1448,8 @@ public class TurtleParser extends AbstractRDFParser {
 			throwEOFException();
 		}
 
-		final String supplied = new String(Character.toChars(codePoint));
-
-		if (expected.indexOf(supplied) == -1) {
+		if (expected.indexOf(codePoint) == -1) {
+			final String supplied = new String(Character.toChars(codePoint));
 			StringBuilder msg = new StringBuilder(32);
 			msg.append("Expected ");
 			for (int i = 0; i < expected.length(); i++) {
@@ -1241,6 +1476,22 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @return The next character code point that will be returned by <var>reader</var>.
 	 */
 	protected int skipWSC() throws IOException, RDFHandlerException {
+		if (direct != null) {
+			while (direct.pos < direct.limit) {
+				char c = direct.buffer[direct.pos];
+				if (c == ' ' || c == '\r' || c == '\t') {
+					direct.pos++;
+				} else if (c == '\n') {
+					direct.pos++;
+					lineNumber++;
+					reportLocation();
+				} else if (c == '#' || Character.isHighSurrogate(c)) {
+					break;
+				} else {
+					return c;
+				}
+			}
+		}
 		int c = readCodePoint();
 		while (TurtleUtil.isWhitespace(c) || c == '#') {
 			if (c == '#') {
@@ -1299,11 +1550,15 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected int readCodePoint() throws IOException {
-		int next = reader.read();
+		int next = readChar();
 		if (Character.isHighSurrogate((char) next)) {
-			next = Character.toCodePoint((char) next, (char) reader.read());
+			next = Character.toCodePoint((char) next, (char) readChar());
 		}
 		return next;
+	}
+
+	private int readChar() throws IOException {
+		return direct == null ? characterReader.read() : direct.read();
 	}
 
 	/**
@@ -1314,13 +1569,24 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected void unread(int codePoint) throws IOException {
-		if (codePoint != -1) {
+		if (codePoint == -1) {
+			return;
+		}
+		if (direct == null) {
 			if (Character.isSupplementaryCodePoint(codePoint)) {
-				final char[] surrogatePair = Character.toChars(codePoint);
-				reader.unread(surrogatePair);
+				characterReader.unread(Character.toChars(codePoint));
 			} else {
-				reader.unread(codePoint);
+				characterReader.unread(codePoint);
 			}
+			return;
+		}
+		int length = Character.isSupplementaryCodePoint(codePoint) ? 2 : 1;
+		direct.reservePushback(length);
+		if (length == 2) {
+			direct.buffer[direct.pos] = Character.highSurrogate(codePoint);
+			direct.buffer[direct.pos + 1] = Character.lowSurrogate(codePoint);
+		} else {
+			direct.buffer[direct.pos] = (char) codePoint;
 		}
 	}
 
@@ -1333,18 +1599,20 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected void unread(String string) throws IOException {
-		int i = string.length();
-		while (i > 0) {
-			final int codePoint = string.codePointBefore(i);
-			if (Character.isSupplementaryCodePoint(codePoint)) {
-				final char[] surrogatePair = Character.toChars(codePoint);
-				reader.unread(surrogatePair);
-				i -= surrogatePair.length;
-			} else {
-				reader.unread(codePoint);
-				i--;
+		if (direct == null) {
+			for (int i = string.length(); i > 0;) {
+				int codePoint = string.codePointBefore(i);
+				if (Character.isSupplementaryCodePoint(codePoint)) {
+					characterReader.unread(Character.toChars(codePoint));
+				} else {
+					characterReader.unread(codePoint);
+				}
+				i -= Character.charCount(codePoint);
 			}
+			return;
 		}
+		direct.reservePushback(string.length());
+		string.getChars(0, string.length(), direct.buffer, direct.pos);
 	}
 
 	/**
@@ -1354,6 +1622,9 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected int peekCodePoint() throws IOException {
+		if (direct != null && direct.pos < direct.limit && !Character.isHighSurrogate(direct.buffer[direct.pos])) {
+			return direct.buffer[direct.pos];
+		}
 		int result = readCodePoint();
 		unread(result);
 		return result;
@@ -1434,6 +1705,12 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected boolean peekIsTripleTerm() throws IOException {
+		if (direct != null && direct.pos < direct.limit && direct.buffer[direct.pos] != '<') {
+			return false;
+		}
+		if (direct != null && direct.limit - direct.pos >= 3) {
+			return direct.buffer[direct.pos + 1] == '<' && direct.buffer[direct.pos + 2] == '(';
+		}
 		int c0 = readCodePoint();
 		int c1 = readCodePoint();
 		int c2 = readCodePoint();
@@ -1452,6 +1729,12 @@ public class TurtleParser extends AbstractRDFParser {
 	 * @throws IOException
 	 */
 	protected boolean peekIsReifiedTriple() throws IOException {
+		if (direct != null && direct.pos < direct.limit && direct.buffer[direct.pos] != '<') {
+			return false;
+		}
+		if (direct != null && direct.limit - direct.pos >= 3) {
+			return direct.buffer[direct.pos + 1] == '<' && direct.buffer[direct.pos + 2] != '(';
+		}
 		int c0 = readCodePoint();
 		int c1 = readCodePoint();
 		int c2 = readCodePoint();

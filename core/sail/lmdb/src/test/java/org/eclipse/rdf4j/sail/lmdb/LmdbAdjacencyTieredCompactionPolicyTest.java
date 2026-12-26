@@ -21,6 +21,24 @@ import org.junit.jupiter.api.Test;
 class LmdbAdjacencyTieredCompactionPolicyTest {
 
 	@Test
+	void coalescingRespectsTheSuppliedServiceBudget() {
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.foldDelayMillis(3_000_000, 1_000_000, 128)).isEqualTo(3);
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.foldDelayMillis(3_000_000, 4_000_000, 128)).isZero();
+	}
+
+	@Test
+	void foldWindowTracksObservedCostSpacingAndRemainingRoom() {
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(0, 2_000_000, 7)).isZero();
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(5_000_000, 0, 7)).isZero();
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(5_000_000, 2_000_000, 7)).isEqualTo(14);
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(5_000_000, 2_000_000, 2)).isEqualTo(4);
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(1_000_000, 2_000_000, 7)).isEqualTo(7);
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(1_000_000, 9_000_000, 7)).isZero();
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(1_000_000, 300_000, 0)).isZero();
+		assertThat(LmdbAdjacencyTieredCompactionPolicy.burstDelayMillis(200_000, 100_000, 3)).isOne();
+	}
+
+	@Test
 	void candidateSelectionUsesReusableMutableState() {
 		assertThat(Candidate.class.isRecord()).isFalse();
 		assertThat(java.util.Arrays.stream(LmdbAdjacencyTieredCompactionPolicy.class.getDeclaredClasses())

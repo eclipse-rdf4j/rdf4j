@@ -19,8 +19,10 @@ import static org.assertj.core.api.Assertions.within;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -47,6 +49,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
@@ -293,14 +296,149 @@ class LmdbDirectAdjacencyQueryTest {
 		}
 	}
 
+	@Test
+	void readinessReportsAdjacencyMemory() throws IOException {
+		openStore(DirectAdjacencyMode.PREFER, null, null);
+		var metrics = direct.snapshotMetrics();
+		assertThat(sail.getDirectAdjacencyReadinessDescription())
+				.contains("totalChargedBytes=" + metrics.totalChargedBytes,
+						"highWaterBytes=" + metrics.highWaterBytes,
+						"effectiveMaxBytes=" + metrics.effectiveMaxBytes);
+	}
+
+	@Test
+	void statusExposesOnlyMetadata() {
+		assertThat(LmdbStore.class.getMethods())
+				.filteredOn(method -> method.getName().equals("getStatus"))
+				.extracting(Method::getParameterCount)
+				.containsExactly(0);
+		assertThat(LmdbStore.Status.class.getMethods())
+				.extracting(Method::getName)
+				.doesNotContain("storedValueCount");
+	}
+
+	@Test
+	void statusReadsValueMetadataWithoutOpeningADictionaryReader() throws IOException {
+		openPreferStore();
+		var transactions = backing.valueStore().getTxnManager();
+		Thread caller = Thread.currentThread();
+		transactions.setAdmissionObserverForTest(txn -> {
+			if (Thread.currentThread() == caller) {
+				throw new AssertionError("Store status opened a dictionary reader");
+			}
+		});
+		try {
+			assertThat(sail.getStatus().values().indexes()).contains("spoc", "cspo");
+		} finally {
+			transactions.setAdmissionObserverForTest(null);
+		}
+	}
+
+	@Test
+	void statusReportsStorageAndStatementCounts() throws IOException {
+		openPreferStore();
+		assertThat(direct.awaitApplierIdleForTest(20, TimeUnit.SECONDS)).isTrue();
+		var status = sail.getStatus();
+		assertThat(status.explicitStatements()).isEqualTo(5);
+		assertThat(status.inferredStatements()).isZero();
+		assertThat(status.triples().indexes()).containsExactlyInAnyOrder("spoc", "posc");
+		assertThat(status.values().indexes()).contains("spoc", "cspo");
+		assertThat(status.triples().dataFileBytes())
+				.isEqualTo(Files.size(dataDir.toPath().resolve("triples/data.mdb")));
+		assertThat(status.values().dataFileBytes()).isEqualTo(Files.size(dataDir.toPath().resolve("values/data.mdb")));
+		assertThat(status.dataFileBytes())
+				.isEqualTo(status.triples().dataFileBytes() + status.values().dataFileBytes());
+		for (var environment : List.of(status.triples(), status.values())) {
+			assertThat(environment.allocatedBytes()).isPositive().isLessThanOrEqualTo(environment.mapBytes());
+			assertThatThrownBy(() -> environment.indexes().clear()).isInstanceOf(UnsupportedOperationException.class);
+		}
+		var adjacency = status.directAdjacency().orElseThrow();
+		assertThat(adjacency.mode()).isEqualTo(DirectAdjacencyMode.PREFER);
+		assertThat(adjacency.current()).isTrue();
+		assertThat(adjacency.appliedRevision()).isEqualTo(adjacency.currentDataRevision());
+		assertThat(adjacency.totalChargedBytes()).isPositive().isLessThanOrEqualTo(adjacency.highWaterBytes());
+		assertThat(adjacency.effectiveMaxBytes()).isEqualTo(1L << 30);
+		var metrics = direct.snapshotMetrics();
+		assertThat(adjacency.baseRevision()).isEqualTo(metrics.baseRevision);
+		assertThat(adjacency.overlayGenerations()).isEqualTo(metrics.overlayGenerationCount);
+		assertThat(adjacency.lookupHits()).isEqualTo(metrics.lookupHits);
+		try (LmdbStoreConnection connection = (LmdbStoreConnection) sail.getConnection()) {
+			connection.begin();
+			connection.addInferredStatement(S1, P1, O2);
+			connection.commit();
+		}
+		var updated = sail.getStatus();
+		assertThat(updated.explicitStatements()).isEqualTo(5);
+		assertThat(updated.inferredStatements()).isOne();
+		assertThat(updated.statementCount()).isEqualTo(6);
+		assertThat(status.statementCount()).isEqualTo(5);
+	}
+
+	@Test
+	void statusAndTelemetryForLimitedTypeQuery() throws IOException {
+		openPreferStore();
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 12; i++) {
+				connection.add(F.createIRI("urn:subject:" + i), RDF.TYPE, O1);
+			}
+			connection.commit();
+			awaitDirectAdjacencyReady();
+			var before = sail.getStatus();
+			assertThat(before.statementCount()).isEqualTo(17);
+			assertThat(before.directAdjacency().orElseThrow().current()).isTrue();
+			var query = connection.prepareTupleQuery("SELECT * WHERE { ?a a ?type } LIMIT 10");
+			try (var rows = query.evaluate()) {
+				int count = 0;
+				while (rows.hasNext()) {
+					assertThat(rows.next().getValue("type")).isEqualTo(O1);
+					count++;
+				}
+				assertThat(count).isEqualTo(10);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(plan.getLongMetricActual("outputRowsActual")).isEqualTo(10);
+			assertThat(findMetric(plan, "nativeExecutionPath")).isEqualTo("batch");
+			assertThat(sail.getStatus().directAdjacency().orElseThrow().lookupHits())
+					.isGreaterThan(before.directAdjacency().orElseThrow().lookupHits());
+			assertThat(sail.getStatus().statementCount()).isEqualTo(before.statementCount());
+		}
+	}
+
+	@Test
+	void statusWithDisabledAdjacency() throws IOException {
+		sail = new LmdbStore(dataDir, new LmdbStoreConfig("posc").setDirectAdjacencyEnabled(false)
+				.setTripleTermIndexes("posc")
+				.setInlineLiterals(false));
+		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
+		repo = new SailRepository(sail);
+		repo.init();
+		var empty = sail.getStatus();
+		assertThat(empty.directAdjacency()).isEmpty();
+		assertThat(empty.statementCount()).isZero();
+		try (var connection = repo.getConnection()) {
+			connection.add(S1, P1, F.createTripleTerm(S1, P1, F.createLiteral(42)));
+		}
+		var status = sail.getStatus();
+		assertThat(status.triples().indexes()).containsExactly("posc");
+		assertThat(status.values().indexes()).contains("posc", "spoc", "cspo");
+		assertThat(status.statementCount()).isOne();
+		assertThat(sail.getBackingStore().valueStore().getId(F.createLiteral(42).getDatatype())).isPositive();
+		assertThat(status.directAdjacency()).isEmpty();
+		repo.shutDown();
+		assertThatThrownBy(sail::getStatus).isInstanceOf(IllegalStateException.class);
+	}
+
 	private void awaitDirectAdjacencyReady() {
 		try {
 			assertThat(sail.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
 					.as(sail.getDirectAdjacencyReadinessDescription())
 					.isTrue();
+			// Global view counts include the startup queries until their connection closes.
+			assertThat(sail.awaitQueryWarmup(Duration.ofSeconds(20))).as("startup query completion").isTrue();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new AssertionError("interrupted while waiting for direct adjacency", e);
+			throw new AssertionError("interrupted while waiting for direct adjacency and startup queries", e);
 		}
 	}
 
@@ -1430,7 +1568,7 @@ class LmdbDirectAdjacencyQueryTest {
 		}
 	}
 
-	private static String findMetric(GenericPlanNode node, String metric) {
+	static String findMetric(GenericPlanNode node, String metric) {
 		String value = node.getStringMetricActual(metric);
 		if (value != null) {
 			return value;
@@ -2300,6 +2438,26 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void automaticPredicateCountSkipsUnneededScanPlans() throws IOException {
+		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		openPreferStore();
+		String text = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + P1 + "> ?o }";
+		try (RepositoryConnection connection = repo.getConnection()) {
+			var query = connection.prepareTupleQuery(text);
+			assertThat(eligibleAggregateStrategies(query.explain(Explanation.Level.Optimized).toGenericPlanNode()))
+					.as("preview still lists alternatives")
+					.contains("indexedCount", "adjacencyAggregate");
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(findMetric(plan, "nativeStrategyProposalCosts"))
+					.as("automatic execution has exact predicate-plane metadata")
+					.contains("indexedCount=")
+					.doesNotContain("irAggregate", "prefixRunGroups", "adjacencyAggregate");
+		}
+		assertThat(queryRows(text, "count")).containsExactly("3");
+	}
+
+	@Test
 	void flaggedCountAggregateUsesExactPlaneTotal() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
@@ -2314,8 +2472,7 @@ class LmdbDirectAdjacencyQueryTest {
 
 		assertThat(queryRows(queryText, "count")).as("AUTO parity for the exact plane total").containsExactly("3");
 
-		// The indexed count route is the operator under test; the measured selector prices the adjacency aggregate
-		// below it on this five-statement fixture, so force it for the physical-counter assertions.
+		// Forced execution retains the full candidate inventory and must use the same physical counters.
 		LmdbPrefixRunPlan.resetMetrics();
 		long hitsBefore = direct.snapshotMetrics().lookupHits;
 		Explanation telemetry;

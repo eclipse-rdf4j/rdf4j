@@ -82,6 +82,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 
 @Experimental
@@ -123,15 +124,14 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 */
 	boolean requiresExecutionContext;
 	/** Whether interior generic islands (M-A1b) may be compiled at decline points. Default on; kill switch. */
-	final boolean forceInteriorIslands = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands");
+	final boolean forceInteriorIslands = LmdbRuntimeProperties.active().nativeQueryEngineForceInteriorIslands();
 	final boolean islandsEnabled = forceInteriorIslands
-			|| !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.islands.enabled"));
+			|| LmdbRuntimeProperties.active().islandsEnabled();
 	/**
 	 * Whether computed BINDs whose results are not inline-packable may compile on the row path as runtime-interned
 	 * values (store-canonical ids) instead of turning the enclosing subtree into a generic island.
 	 */
-	final boolean rowPathComputedInternEnabled = !"false"
-			.equalsIgnoreCase(System.getProperty("rdf4j.lmdb.computedIntern.rowPath.enabled"));
+	final boolean rowPathComputedInternEnabled = LmdbRuntimeProperties.active().computedInternRowPathEnabled();
 	/**
 	 * Bare-fragment and EXISTS compiles suppress islands: those routes serve the generic evaluator's own recursion,
 	 * where a generic island inside a native fragment inside a generic host adds indirection without coverage.
@@ -476,7 +476,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
-		if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_WELL_DESIGNED_CHECK, "true"))) {
+		if (!LmdbRuntimeProperties.active().leftJoinWellDesignedCheck()) {
 			return Set.of();
 		}
 		java.util.HashSet<String> allOptionalOnly = new java.util.HashSet<>();
@@ -764,7 +764,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * unsafe nested scope change, so roots containing one island every scope-change subtree.
 	 */
 	static boolean nativeLateralEnabled() {
-		return !"false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.nativeLateral.enabled"));
+		return LmdbRuntimeProperties.active().nativeLateralEnabled();
 	}
 
 	/**
@@ -1113,7 +1113,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * switch {@code rdf4j.lmdb.customAggregates.native.enabled}.
 	 */
 	AggregateSpec compileCustomAggregate(String name, org.eclipse.rdf4j.query.algebra.AggregateFunctionCall call) {
-		if ("false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.customAggregates.native.enabled"))) {
+		if (!LmdbRuntimeProperties.active().customAggregatesNativeEnabled()) {
 			return null;
 		}
 		java.util.List<ValueExpr> args = call.getArguments();
@@ -1485,7 +1485,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		requiresExecutionContext = true;
 		sawIsland = true;
 		LmdbNativeAggregateCompiler.ISLANDS_COMPILED.incrementAndGet();
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[native-island] " + expr.getClass().getSimpleName() + " " + expr);
 		}
 		Set<String> varNames = bindingAndExtensionNames(expr);

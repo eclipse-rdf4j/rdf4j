@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -129,7 +130,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 		if (ctxIds != null && ctxIds.length == 0) {
 			return EmptyCursor.INSTANCE;
 		}
-		boolean canonicalNodes = Boolean.parseBoolean(System.getProperty(NODE_IDS_ENABLED, "true"))
+		boolean canonicalNodes = LmdbRuntimeProperties.active().nativeZeroLengthNodeIdsEnabled()
 				&& canonicalStoredNodes(row.source);
 		if (canonicalNodes && ctxIds == null && !row.encounterOrderRequired) {
 			RowCursor domains = ZeroLengthNodeDomainCursor.tryOpen(row, this);

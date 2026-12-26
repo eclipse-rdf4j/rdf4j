@@ -14,10 +14,15 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 
@@ -29,6 +34,96 @@ class LmdbNodePredicateIndexTest {
 	private static final long S10 = id(1, 10);
 	private static final long S11 = id(1, 11);
 	private static final long S12 = id(1, 12);
+
+	@Test
+	void streamsEachSelectedPredicateDomainOnce() throws IOException {
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new ProjectionScanner(),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16)) {
+			ImmutablePagedQuadCsfIndex adjacency = spy(base.csfBase());
+			var domain = spy(base.csfBase().keyDomain(0, 0));
+			doReturn(domain).when(adjacency).keyDomain(0, 0);
+			try (LmdbNodePredicateIndex index = LmdbNodePredicateIndex.build(adjacency, base.predicateCatalog(),
+					account, LmdbNodePredicateOptions.OUTGOING)) {
+				assertThat(predicates(index, 0, S10)).containsExactly(P5, P9);
+				assertThat(predicates(index, 2, S10)).containsExactly(P5, P20);
+				verify(domain).cursor(0, 2);
+				for (int ordinal = 0; ordinal < adjacency.predicateCount(); ordinal++) {
+					verify(adjacency).keyDomain(ordinal, 0);
+					verify(adjacency).keyDomain(ordinal, 2);
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void parallelRangesKeepNodesWholeAndReleasePartialFragmentsOnRefusal() {
+		int rows = 1 << 16;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		ImmutablePagedQuadCsfIndex.MemoryBudget fixtureBudget = (nativeBytes, javaBytes) -> () -> {
+		};
+		try (var arena = new LmdbAdjacencyArena(1L << 16);
+				var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(3, fixtureBudget, fixtureBudget, 1 << 16,
+						ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			var catalog = LmdbAdjacencyPredicateCatalog.base(arena, new long[] { P5, P9, P20 });
+			for (int predicate = 0; predicate < 3; predicate++) {
+				for (int i = 0; i < rows; i++) {
+					if (predicate == 1 && i % 3 != 0) {
+						continue;
+					}
+					builder.beginRow(predicate, 0, id(1, i + 1));
+					builder.pair(S10, 0);
+					builder.endRow();
+				}
+			}
+			builder.beginRow(1, 3, S12);
+			builder.pair(S11, 0);
+			builder.endRow();
+			try (var adjacency = builder.finishIndex()) {
+				Thread caller = Thread.currentThread();
+				Set<Thread> writers = ConcurrentHashMap.newKeySet();
+				try (var index = LmdbNodePredicateIndex.build(adjacency, catalog, account,
+						LmdbNodePredicateOptions.ALL_PLANES, bytes -> {
+							if (Thread.currentThread() != caller) {
+								writers.add(Thread.currentThread());
+							}
+						}, 2)) {
+					assertThat(writers).hasSize(2);
+					assertThat(index.rowCount(0)).isEqualTo(rows);
+					assertThat(index.incidenceCount(0)).isEqualTo(2L * rows + Math.ceilDiv(rows, 3));
+					assertThat(predicates(index, 3, S12)).containsExactly(P9);
+					for (int i : new int[] { 0, 1, rows / 2 - 1, rows / 2, rows / 2 + 1, rows - 1 }) {
+						assertThat(predicates(index, 0, id(1, i + 1))).containsExactly(
+								i % 3 == 0 ? new long[] { P5, P9, P20 } : new long[] { P5, P20 });
+					}
+					assertThat(account.chargedBytes(MemoryKind.BUILD_COUNTERS)).isZero();
+					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE)).isEqualTo(index.nativeBytes());
+					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_JAVA))
+							.isEqualTo(index.modeledJavaBytes());
+				}
+				assertThat(account.totalChargedBytes()).isZero();
+
+				// A refusal in one worker must join every reader and release each worker's temporary reservations.
+				account.refuseKindForTest(MemoryKind.NODE_PREDICATE_JAVA);
+				assertThatThrownBy(() -> LmdbNodePredicateIndex.build(adjacency, catalog, account,
+						LmdbNodePredicateOptions.ALL_PLANES, bytes -> {
+						}, 2)).isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
+				assertThat(account.totalChargedBytes()).isZero();
+				account.clearRefusalForTest();
+
+				// Deny the merged root only after worker shards and fragment roots are complete.
+				assertThatThrownBy(() -> LmdbNodePredicateIndex.build(adjacency, catalog, account,
+						LmdbNodePredicateOptions.ALL_PLANES, bytes -> {
+							if (Thread.currentThread() == caller
+									&& account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE) > 0) {
+								account.refuseKindForTest(MemoryKind.NODE_PREDICATE_JAVA);
+							}
+						}, 2)).isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		}
+	}
 
 	@Test
 	void buildsSortedOutgoingPredicateRowsWithoutDuplicatingAdjacencyLeaves() throws IOException {

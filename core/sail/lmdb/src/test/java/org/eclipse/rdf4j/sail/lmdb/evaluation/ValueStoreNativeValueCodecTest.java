@@ -31,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Low-level proof for the native expression codec: stored literals must expose datatype and lexical/numeric payloads
@@ -48,6 +50,32 @@ public class ValueStoreNativeValueCodecTest {
 	@AfterEach
 	public void after() throws Exception {
 		valueStore.close();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void sharedCodecDoesNotCacheAQuerysTripleTermSetting() throws Exception {
+		var triple = Values.tripleTerm(Values.iri("urn:s"), Values.iri("urn:p"), Values.literal("value"));
+		valueStore.startTransaction(true);
+		long id = valueStore.storeValue(triple);
+		valueStore.commit();
+		String property = "rdf4j.lmdb.nativeTripleTerms.enabled";
+		String previous = System.getProperty(property);
+		try {
+			var codec = new LmdbNativeValueCodec(valueStore);
+			System.setProperty(property, "false");
+			assertThat(codec.decode(id).error()).isTrue();
+			System.setProperty(property, "true");
+			assertThat(codec.decode(id).triple()).isTrue();
+			System.setProperty(property, "false");
+			assertThat(codec.decode(id).error()).isTrue();
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
 	}
 
 	@Test

@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -329,8 +330,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 					throw new QueryEvaluationException(e);
 				}
 			}
-			long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-					LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+			long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 			if (threshold > 0) {
 				double estimate = source.estimate(subj, pred, obj, LmdbNativeAggregateCompiler.UNKNOWN);
 				if (!(Double.isFinite(estimate) && estimate >= threshold)) {
@@ -670,13 +670,13 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 				if (maximumValue == (1L << 56) - 1L) {
 					return -1L;
 				}
-				upperRoot = ValueIds.createId(ValueIds.getIdType(maximumRoot), maximumValue + 1L);
+				upperRoot = ValueIds.createId(ValueIds.physicalType(maximumRoot), maximumValue + 1L);
 			}
 			if (lowerRoot == 0L || upperRoot == 0L || Long.compareUnsigned(lowerRoot, upperRoot) >= 0) {
 				return 0L;
 			}
-			int idType = ValueIds.getIdType(lowerRoot);
-			if (ValueIds.getIdType(upperRoot) != idType) {
+			int idType = ValueIds.physicalType(lowerRoot);
+			if (ValueIds.physicalType(upperRoot) != idType) {
 				return -1L;
 			}
 			long lowerValue = ValueIds.getValue(lowerRoot);
@@ -746,7 +746,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 			for (int range = firstRange; range < endRange; range++) {
 				long lowerRoot = splits[range - 1][0];
 				long upperRoot = splits[range][0];
-				if (ValueIds.getIdType(lowerRoot) != ValueIds.getIdType(upperRoot)) {
+				if (ValueIds.physicalType(lowerRoot) != ValueIds.physicalType(upperRoot)) {
 					return -1L;
 				}
 				long span = ValueIds.getValue(upperRoot) - ValueIds.getValue(lowerRoot);
@@ -789,7 +789,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 		}
 
 		private long collectOpenRange(long lowerRoot, long upperRoot, LongHistogram histogram) {
-			int idType = ValueIds.getIdType(lowerRoot);
+			int idType = ValueIds.physicalType(lowerRoot);
 			long lowerValue = ValueIds.getValue(lowerRoot);
 			long spanLong = ValueIds.getValue(upperRoot) - lowerValue;
 			int span = (int) spanLong;
@@ -812,7 +812,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 						break;
 					}
 					windowIndexes[planeIndex]++;
-					if (ValueIds.getIdType(root) != idType) {
+					if (ValueIds.physicalType(root) != idType) {
 						return -1L;
 					}
 					long offset = ValueIds.getValue(root) - lowerValue;

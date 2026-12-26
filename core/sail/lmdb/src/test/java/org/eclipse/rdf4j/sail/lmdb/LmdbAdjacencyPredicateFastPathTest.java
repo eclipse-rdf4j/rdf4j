@@ -129,6 +129,32 @@ class LmdbAdjacencyPredicateFastPathTest {
 		}
 	}
 
+	@Test
+	void decodedBaseProbeOnlyAfterOverlayMiss() {
+		try (Fixture fixture = new Fixture();
+				LmdbAdjacencyReadView view = fixture.view(1L, fixture.tombstone(1L, P, PLANE))) {
+			var shared = fixture.base.csfBase().sharedPartitionLookupIfPresent(0, PLANE);
+			when(shared.findDecodedOrdinal(11)).thenReturn(5L);
+			when(shared.decodedLocalReference(5)).thenReturn(23L);
+			when(shared.decodedEdgeCount(5)).thenReturn(2L);
+			when(shared.decodedNeighborAt(5, 1)).thenReturn(55L);
+			var source = mock(LmdbAdjacencyArenaCatalog.class);
+			when(source.packCsfHandle(23)).thenReturn(43L);
+			try (var adjacency = new LmdbDirectNativeAdjacency(view, P, 0, PLANE,
+					new LmdbAdjacencyArenaCatalog[] { source, view.state().overlays().generation(0).catalog() },
+					fixture.contexts, Runnable::run)) {
+				assertThat(adjacency.find(10)).isEqualTo(NativeAdjacency.NOT_FOUND);
+				verify(shared, never()).findDecodedOrdinal(10);
+				long run = adjacency.find(11);
+				assertThat(run).isEqualTo(LmdbDirectNativeAdjacency.packHandle(0, 43));
+				assertThat(adjacency.size(run)).isEqualTo(2);
+				assertThat(adjacency.neighborAt(run, 1)).isEqualTo(55);
+				assertThat(adjacency.find(12)).isEqualTo(NativeAdjacency.NOT_FOUND);
+				assertThat(adjacency.neighborAt(run, 1)).isEqualTo(55);
+			}
+		}
+	}
+
 	private static void assertCleanPartition(NativeAdjacency adjacency) {
 		assertThat(adjacency.pageCount()).as("unmodified predicate keeps its physical pages").isEqualTo(2L);
 		assertThat(adjacency.quadCount()).isEqualTo(7L);

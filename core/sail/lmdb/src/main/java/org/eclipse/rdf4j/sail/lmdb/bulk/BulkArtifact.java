@@ -39,10 +39,6 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 @Experimental
 public enum BulkArtifact {
 
-	// Staged inputs use LZ4's fast compressor by default: staging is on the critical path of every load, and the
-	// high-ratio compressor cost about a quarter of staging time for roughly a quarter less spill volume. Disk-bound
-	// loads can still select BulkCompression.level(...) or a staged=<level> override.
-
 	/** The staged copy of every parsed statement, re-read by several later phases. */
 	STAGED_STATEMENTS("staged-statements", Group.STAGED, BulkCodec.FAST),
 	/** The staged namespace declarations. */

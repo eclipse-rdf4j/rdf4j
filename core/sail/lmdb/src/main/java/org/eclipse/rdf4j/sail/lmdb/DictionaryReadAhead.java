@@ -16,6 +16,8 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.Platform;
@@ -36,6 +38,77 @@ final class DictionaryReadAhead {
 	private long runStart;
 	private long through;
 	private long bound;
+	private long generation;
+	private long transaction;
+
+	@FunctionalInterface
+	interface Advice {
+		boolean request(long start, long end);
+	}
+
+	/**
+	 * One per value store. Readers never wait for a peer in madvise. Keep only offsets from the page of the
+	 * dictionary's last key, which is stable for the same native transaction ID and mapping generation. The bounded
+	 * history expires even on repeated hits. Neither the mapping nor a reader is retained.
+	 */
+	static final class Coordinator {
+		private final AtomicBoolean busy = new AtomicBoolean();
+		private final long[] recent = new long[16 * 2];
+		private int next;
+		private long generation;
+		private long transaction;
+		private final Advice advice;
+
+		Coordinator() {
+			this(DictionaryReadAhead::nativeAdvice);
+		}
+
+		Coordinator(Advice advice) {
+			this.advice = advice;
+		}
+
+		private boolean request(long generation, long transaction, long bound, long start, long end) {
+			if (Thread.currentThread().isInterrupted() || busy.get() || !busy.compareAndSet(false, true)) {
+				return true;
+			}
+			try {
+				if (generation != this.generation || transaction != this.transaction) {
+					this.generation = generation;
+					this.transaction = transaction;
+					Arrays.fill(recent, 0);
+				}
+				long from = start - bound;
+				long to = end - bound;
+				for (int i = 0; i < recent.length && from < to; i += 2) {
+					long low = recent[i];
+					long high = recent[i + 1];
+					if (low < to && high > from) {
+						// An interior overlap could split the request. Keep just the larger remainder.
+						if (low - from > to - high) {
+							to = low;
+						} else {
+							from = high;
+						}
+					}
+				}
+				int slot = next;
+				next = (slot + 2) % recent.length;
+				if (from >= to) {
+					recent[slot] = 0;
+					recent[slot + 1] = 0;
+					return true;
+				}
+				if (!advice.request(bound + from, bound + to)) {
+					return false;
+				}
+				recent[slot] = from;
+				recent[slot + 1] = to;
+				return true;
+			} finally {
+				busy.set(false);
+			}
+		}
+	}
 
 	static boolean supported() {
 		return ADVISE != null;
@@ -73,7 +146,7 @@ final class DictionaryReadAhead {
 			through = 0;
 			return false;
 		}
-		return page + PAGE_SIZE + windowBytes() / 2 >= through;
+		return page + PAGE_SIZE + windowBytes() / 2 >= through && !Thread.currentThread().isInterrupted();
 	}
 
 	private long windowBytes() {
@@ -87,7 +160,9 @@ final class DictionaryReadAhead {
 		return bound == 0;
 	}
 
-	void boundBy(long address) {
+	void boundBy(long address, long generation, long transaction) {
+		this.generation = generation;
+		this.transaction = transaction;
 		bound = address & -((long) PAGE_SIZE);
 	}
 
@@ -99,19 +174,23 @@ final class DictionaryReadAhead {
 		return Math.min(bound, previousPage + PAGE_SIZE + windowBytes());
 	}
 
-	void advise() {
+	void advise(Coordinator coordinator) {
 		long start = start();
 		long end = end();
 		if (start >= end) {
 			return;
 		}
 		through = end;
+		if (!coordinator.request(generation, transaction, bound, start, end)) {
+			// An unavailable OS hint is not a storage failure. Stop hinting for this lease.
+			bound = -1L;
+		}
+	}
+
+	private static boolean nativeAdvice(long start, long end) {
 		try {
 			int status = (int) ADVISE.invokeExact(MemorySegment.ofAddress(start), end - start, MADV_WILLNEED);
-			if (status != 0) {
-				// An unavailable OS hint is not a storage failure. Stop hinting for this lease.
-				bound = -1L;
-			}
+			return status == 0;
 		} catch (RuntimeException | Error failure) {
 			throw failure;
 		} catch (Throwable impossible) {

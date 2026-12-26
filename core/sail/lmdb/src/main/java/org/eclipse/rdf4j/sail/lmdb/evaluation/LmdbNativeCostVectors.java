@@ -846,7 +846,12 @@ final class LmdbNativeCostVectors {
 
 	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask) {
-		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true);
+		return factorizedRowsProfile(order, prefixLength, roles, depth0Keys, row, boundMask, true);
+	}
+
+	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, boolean unfiltered) {
+		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true, unfiltered);
 	}
 
 	/**
@@ -856,28 +861,52 @@ final class LmdbNativeCostVectors {
 	 */
 	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows) {
-		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false)
-				.vector();
+		return orderedFactorized(order, prefixLength, roles, depth0Keys, row, boundMask, emitCap, outputRows, true);
+	}
+
+	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows, boolean unfiltered) {
+		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false,
+				unfiltered)
+						.vector();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, depth0Keys);
+				boundMask, depth0Keys, unfiltered);
 		double prefixRows = facts.priceable() ? facts.prefixRowsAfterPrefix() : Double.NaN;
 		double emitted = emitCap == Long.MAX_VALUE ? outputRows
 				: Double.isNaN(outputRows) ? emitCap : Math.min(emitCap, outputRows);
 		double bound = emitCap == Long.MAX_VALUE ? prefixRows : emitCap;
 		double sortUnits = Double.isNaN(prefixRows) ? Double.NaN
 				: prefixRows * (Math.log(Math.max(2D, bound)) / Math.log(2D));
+		if (facts.correlatedPrefix()) {
+			// A sampled overlap changes the expected sort input, never the physical prefix or output limit.
+			double high = 1D;
+			for (int i = 0; i < prefixLength; i++) {
+				high = LmdbNativeCostVector.upperMultiply(high, rowHigh(order[i], row, facts.depth(i).maskBefore()));
+			}
+			double sortBound = emitCap == Long.MAX_VALUE ? high : emitCap;
+			double sortHigh = LmdbNativeCostVector.upperMultiply(high,
+					Math.log(Math.max(2D, sortBound)) / Math.log(2D));
+			double outputHigh = emitCap == Long.MAX_VALUE ? LmdbNativeCostQuote.UNBOUNDED_COUNT : emitCap;
+			return access.plus(estimatedRows(Feature.BATCH_ROW, prefixRows, high))
+					.plus(estimatedRows(Feature.SORT_N_LOG2_N, sortUnits, sortHigh))
+					.plus(estimatedRows(Feature.GENERATED_ROW, emitted, outputHigh));
+		}
 		return access.plus(perRow(Feature.BATCH_ROW, prefixRows, row))
 				.plus(perRow(Feature.SORT_N_LOG2_N, sortUnits, row))
 				.plus(perRow(Feature.GENERATED_ROW, emitted, row));
 	}
 
+	private static LmdbNativeCostVector estimatedRows(Feature feature, double count, double high) {
+		return boundedRows(feature, count, new LmdbNativeWork.RowBounds(0D, high));
+	}
+
 	private static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
-			double depth0Keys, RowState row, long boundMask, boolean emitRows) {
+			double depth0Keys, RowState row, long boundMask, boolean emitRows, boolean unfiltered) {
 		if (prefixLength < 0 || prefixLength > order.length || roles.length != order.length - prefixLength) {
 			return new FactorizedRowsProfile(unbounded(), Double.NaN);
 		}
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, depth0Keys);
+				boundMask, depth0Keys, unfiltered);
 		if (!facts.priceable()) {
 			// an unpriceable child keeps the sweep estimate of the chain form
 			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW),
@@ -898,7 +927,10 @@ final class LmdbNativeCostVectors {
 			}
 			LmdbNativeCostVector expected = access.scale(depth.prefixRows());
 			double rowsHigh = rowHigh(order[i], row, depth.maskBefore());
-			if (emitRows) {
+			if (facts.correlatedPrefix() && i >= 2) {
+				expected = repeated(withAccessHigh(access, rowsHigh, true, true), depth.prefixRows(),
+						new LmdbNativeWork.RowBounds(0D, prefixHigh));
+			} else if (emitRows || facts.correlatedPrefix()) {
 				// A sampled prefix, including the preferred keys-only root, is not an upper bound. Its
 				// opener may enumerate the raw pattern; carry that complete-open bound at every depth.
 				LmdbNativeCostVector ceiling = upperScaled(withAccessHigh(access, rowsHigh, true, true), prefixHigh);
@@ -935,7 +967,7 @@ final class LmdbNativeCostVectors {
 						.plus(perRow(Feature.BRANCH_OPEN, 1D)), retryVisits));
 				retryVisits = LmdbNativeCostVector.upperMultiply(retryVisits, rowsHigh);
 			}
-			if (emitRows) {
+			if (emitRows || facts.correlatedPrefix()) {
 				probe = withAccessHigh(probe, rowsHigh, role == BranchRole.ENUM, false);
 			}
 			if (emitRows && role == BranchRole.ENUM && order[b] instanceof PatternPlan) {
@@ -970,7 +1002,8 @@ final class LmdbNativeCostVectors {
 								Math.max(hitting, LmdbNativeCostVector.upperMultiply(probe.high(Feature.SCANNED_ROW),
 										prefixHigh))));
 			} else {
-				total = total.plus(branchAccess(probe, role, keys, hitting, emitRows ? prefixHigh : prefixRows));
+				total = total.plus(branchAccess(probe, role, keys, hitting,
+						emitRows || facts.correlatedPrefix() ? prefixHigh : prefixRows));
 			}
 			if (emitRows && order[b] instanceof PatternPlan) {
 				// Every raw role opens once per uncached hit or miss; ENUM may reopen a hit for promotion.
@@ -993,14 +1026,21 @@ final class LmdbNativeCostVectors {
 			if (role == BranchRole.ENUM) {
 				double rowsPerKey = depth.rowsPerKey();
 				if (!emitRows || !(order[b] instanceof PatternPlan)) {
-					total = total.plus(LmdbNativeCostVector.bounds(Feature.BATCH_ROW, 0D, multiply(hitting, rowsPerKey),
-							LmdbNativeCostVector.upperMultiply(Math.max(hitting, prefixRows), rowsPerKey)));
+					double batchHigh = facts.correlatedPrefix()
+							? LmdbNativeCostVector.upperMultiply(prefixHigh, rowsHigh)
+							: LmdbNativeCostVector.upperMultiply(Math.max(hitting, prefixRows), rowsPerKey);
+					total = total.plus(estimatedRows(Feature.BATCH_ROW, multiply(hitting, rowsPerKey), batchHigh));
 				}
 				emitted = multiply(emitted, rowsPerKey);
 				emittedHigh = LmdbNativeCostVector.upperMultiply(emittedHigh, rowsHigh);
 			}
-			LmdbNativeCostVector lookup = perRow(Feature.HASH_PROBE, prefixRows);
-			total = total.plus(emitRows ? withCeilingOf(lookup, upperBound(Feature.HASH_PROBE, prefixHigh)) : lookup);
+			if (facts.correlatedPrefix()) {
+				total = total.plus(estimatedRows(Feature.HASH_PROBE, prefixRows, prefixHigh));
+			} else {
+				LmdbNativeCostVector lookup = perRow(Feature.HASH_PROBE, prefixRows);
+				total = total
+						.plus(emitRows ? withCeilingOf(lookup, upperBound(Feature.HASH_PROBE, prefixHigh)) : lookup);
+			}
 		}
 		// ENUM/lexical refusal opens the ordinary suffix, including any COUNT/EXISTS siblings. Pure raw
 		// COUNT/EXISTS plans retain their tighter physical prefix bound rather than a logical fanout product.
@@ -1009,8 +1049,8 @@ final class LmdbNativeCostVectors {
 			// Keep the failed preferred attempt and the retry in the high channel only. Independent preferred
 			// phases remain separate and are added exactly once by vector()/the actual sliced quote.
 			total = withCeilingOf(total, total.plus(retryCeiling));
-			total = total.plus(
-					withCeilingOf(perRow(Feature.BATCH_ROW, emitted), upperBound(Feature.BATCH_ROW, consumerHigh)));
+			total = total.plus(facts.correlatedPrefix() ? estimatedRows(Feature.BATCH_ROW, emitted, consumerHigh)
+					: withCeilingOf(perRow(Feature.BATCH_ROW, emitted), upperBound(Feature.BATCH_ROW, consumerHigh)));
 		}
 		return new FactorizedRowsProfile(total, emitted, existsOpens, consumerHigh);
 	}
@@ -1153,7 +1193,7 @@ final class LmdbNativeCostVectors {
 		}
 		long boundMask = row.boundMask();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
-				boundMask, Double.NaN);
+				boundMask, Double.NaN, !externalRoot && ordered.firstEdgeUnfiltered());
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		LmdbNativeCostVector filterWork = LmdbNativeCostVector.zero();
 		for (int i = 0; i < prefixLength; i++) {
@@ -1274,7 +1314,11 @@ final class LmdbNativeCostVectors {
 					.plus(membershipWork(replayed, consumer.distinctSpecs(), consumer.distinctSpecs(), row));
 		}
 		total = total.plus(perRow(Feature.GROUP_UPDATE, prefixRows * rowSpecs));
-		return grouped ? total.plus(perRow(Feature.HASH_PROBE, prefixRows)) : total;
+		if (grouped) {
+			total = total.plus(perRow(Feature.HASH_PROBE, prefixRows));
+		}
+		// Memo replay, grouped probes and sweep admission all depend on the same uncertain prefix.
+		return facts.correlatedPrefix() ? expectationOnly(total) : total;
 	}
 
 	static LmdbNativeCostVector membershipWork(double rows, int probes, int channels, RowState row) {

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -77,17 +78,17 @@ final class LmdbNativeFactorizedRows {
 	static final AtomicLong CACHE_BACKED_MEMO_SKIPS = new AtomicLong();
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsEnabled();
 	}
 
 	/** Separately benchmarkable migration step: batched fills + per-key quad memo for the flat prefix depths. */
 	static boolean chunkedPrefixEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.chunkedPrefix.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsChunkedPrefixEnabled();
 	}
 
 	/** Kill switch for the keys-only fan-out root (the depth-0 twin of {@code ROLE_EXISTS}). */
 	static boolean keysOnlyRootEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedRows.keysOnlyRoot.enabled"));
+		return LmdbRuntimeProperties.active().factorizedRowsKeysOnlyRootEnabled();
 	}
 
 	static final int BATCH_ROWS = 1024;
@@ -397,7 +398,7 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 		PrefixDepth[] prefixDepths = null;
-		if (chunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
+		if (row.properties().factorizedRowsChunkedPrefixEnabled() && allPrefixDepthsArePatterns) {
 			prefixDepths = new PrefixDepth[flatCount];
 			for (int d = 0; d < flatCount; d++) {
 				ArrayList<NativeBooleanFilter> depthFilters = new ArrayList<>();
@@ -421,7 +422,7 @@ final class LmdbNativeFactorizedRows {
 		for (TailBranch branch : branches) {
 			branch.memoBudget = result.memoBudget;
 		}
-		if (distinct && keysOnlyRootEnabled()) {
+		if (distinct && row.properties().factorizedRowsKeysOnlyRootEnabled()) {
 			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask, filters,
 					filterDepth);
 		}
@@ -448,7 +449,8 @@ final class LmdbNativeFactorizedRows {
 				|| root.rejectsNullContextAtBind()) {
 			return null;
 		}
-		if (!root.s.hasSlot() || !root.o.hasSlot()) {
+		// A slot fixed to a constant still filters the edges, which a key enumeration never reads.
+		if (!root.s.hasSlot() || !root.o.hasSlot() || root.s.isConstant() || root.o.isConstant()) {
 			return null;
 		}
 		long fresh = split.fresh[0];
@@ -764,14 +766,15 @@ final class LmdbNativeFactorizedRows {
 	/** COUNT changes logical multiplicity, not the number of RDF BindingSets the row consumer constructs. */
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
-				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask());
+				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
+				derived.firstEdgeUnfiltered());
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows);
+				emitCap, outputRows, derived.firstEdgeUnfiltered());
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {

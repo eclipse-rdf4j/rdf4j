@@ -317,6 +317,7 @@ final class LmdbNativeCompiledInlineId {
 	private final LmdbNativeIdEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
 	private final BooleanIntegerIds booleanIntegerIds;
+	private final NativeLexicalInteger lexicalInteger;
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator) {
@@ -330,6 +331,13 @@ final class LmdbNativeCompiledInlineId {
 
 	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
 			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan, BooleanIntegerIds booleanIntegerIds) {
+		this(requiredMask, encounterOrderReplaySafe, evaluator, scalarPlan, booleanIntegerIds, null);
+	}
+
+	LmdbNativeCompiledInlineId(long requiredMask, boolean encounterOrderReplaySafe,
+			LmdbNativeIdEvaluator evaluator, NativeScalarPlan scalarPlan, BooleanIntegerIds booleanIntegerIds,
+			NativeLexicalInteger lexicalInteger) {
+		this.lexicalInteger = lexicalInteger;
 		this.requiredMask = requiredMask;
 		this.encounterOrderReplaySafe = encounterOrderReplaySafe;
 		this.evaluator = evaluator;
@@ -343,6 +351,10 @@ final class LmdbNativeCompiledInlineId {
 
 	boolean encounterOrderReplaySafe() {
 		return encounterOrderReplaySafe;
+	}
+
+	NativeLexicalInteger lexicalInteger() {
+		return lexicalInteger;
 	}
 
 	NativeScalarPlan scalarPlan() {
@@ -408,15 +420,26 @@ final class LmdbNativeCompiledValue {
 	final long requiredMask;
 	final LmdbNativeValueEvaluator evaluator;
 	private final NativeScalarPlan scalarPlan;
+	private final NativeLexicalInteger lexicalInteger;
 
 	LmdbNativeCompiledValue(long requiredMask, LmdbNativeValueEvaluator evaluator) {
 		this(requiredMask, evaluator, null);
 	}
 
 	LmdbNativeCompiledValue(long requiredMask, LmdbNativeValueEvaluator evaluator, NativeScalarPlan scalarPlan) {
+		this(requiredMask, evaluator, scalarPlan, null);
+	}
+
+	LmdbNativeCompiledValue(long requiredMask, LmdbNativeValueEvaluator evaluator, NativeScalarPlan scalarPlan,
+			NativeLexicalInteger lexicalInteger) {
+		this.lexicalInteger = lexicalInteger;
 		this.requiredMask = requiredMask;
 		this.evaluator = evaluator;
 		this.scalarPlan = scalarPlan;
+	}
+
+	NativeLexicalInteger lexicalInteger() {
+		return lexicalInteger;
 	}
 
 	NativeScalarPlan scalarPlan() {

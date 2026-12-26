@@ -19,7 +19,9 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 /**
  * Ties a {@link NativeExecutionContext}'s lifetime to the result iteration it served (M-A0 gate 5): the context closes
@@ -35,6 +37,7 @@ final class NativeContextClosingIteration
 	private final NativeExecutionContext context;
 	private final boolean closeContext;
 	private final NativeLmdbQuerySource evaluationSource;
+	private final LmdbRuntimeProperties properties;
 	private volatile boolean closed;
 
 	NativeContextClosingIteration(CloseableIteration<BindingSet> delegate, NativeExecutionContext context) {
@@ -52,11 +55,32 @@ final class NativeContextClosingIteration
 		this.context = context;
 		this.closeContext = closeContext;
 		this.evaluationSource = evaluationSource;
+		this.properties = evaluationSource == null && context != null ? context.properties : null;
+	}
+
+	private NativeContextClosingIteration(CloseableIteration<BindingSet> delegate, LmdbRuntimeProperties properties) {
+		this.delegate = delegate;
+		this.context = NativeExecutionContextCarrier.contextOf(delegate);
+		this.closeContext = false;
+		this.evaluationSource = null;
+		this.properties = properties;
+	}
+
+	static CloseableIteration<BindingSet> generic(Supplier<CloseableIteration<BindingSet>> evaluation) {
+		var properties = LmdbRuntimeProperties.forEvaluation();
+		try (var ignored = properties.activate()) {
+			return new NativeContextClosingIteration(evaluation.get(), properties);
+		}
 	}
 
 	@Override
 	public IntSupplier bufferedRowsSource() {
 		return BufferedIteration.bufferedRowsSource(delegate);
+	}
+
+	/** A direct row/group cursor can own an execution without exposing a synthetic source to nested steps. */
+	private QueryExecutionContext.Activation attachSettings() {
+		return properties == null ? null : closeContext ? properties.activateNative() : properties.activate();
 	}
 
 	@Override
@@ -65,8 +89,9 @@ final class NativeContextClosingIteration
 			return false;
 		}
 		boolean hasNext;
-		try (SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
-				: SyntheticValueSource.attachEvaluation(evaluationSource)) {
+		try (var settings = attachSettings();
+				SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
+						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			hasNext = delegate.hasNext();
 		} catch (Throwable failure) {
 			Throwable cleanupFailure = closeResources();
@@ -84,8 +109,9 @@ final class NativeContextClosingIteration
 
 	@Override
 	public BindingSet next() {
-		try (SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
-				: SyntheticValueSource.attachEvaluation(evaluationSource)) {
+		try (var settings = attachSettings();
+				SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
+						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			return delegate.next();
 		} catch (Throwable failure) {
 			Throwable cleanupFailure = closeResources();
@@ -99,8 +125,9 @@ final class NativeContextClosingIteration
 
 	@Override
 	public void remove() {
-		try (SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
-				: SyntheticValueSource.attachEvaluation(evaluationSource)) {
+		try (var settings = attachSettings();
+				SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
+						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			delegate.remove();
 		}
 	}
@@ -140,8 +167,9 @@ final class NativeContextClosingIteration
 		}
 		closed = true;
 		Throwable failure = null;
-		try (SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
-				: SyntheticValueSource.attachEvaluation(evaluationSource)) {
+		try (var settings = attachSettings();
+				SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
+						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			delegate.close();
 		} catch (Throwable cleanup) {
 			failure = cleanup;

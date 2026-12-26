@@ -95,7 +95,7 @@ final class LmdbNodeDomainPresence implements NativeLmdbQuerySource.NodeDomainPr
 		if (ValueIds.isDouble(rootId)) {
 			return unsignedBinarySearch(doubleIds, rootId) >= 0;
 		}
-		int type = ValueIds.getIdType(rootId);
+		int type = ValueIds.physicalType(rootId);
 		if (type < 0 || type >= TYPE_SLOTS) {
 			return false;
 		}
@@ -170,7 +170,7 @@ final class LmdbNodeDomainPresence implements NativeLmdbQuerySource.NodeDomainPr
 				doubleIds[doublePosition++] = rootId;
 				continue;
 			}
-			int type = ValueIds.getIdType(rootId);
+			int type = ValueIds.physicalType(rootId);
 			long[] dense = densePresence[type];
 			if (dense != null) {
 				setBit(dense, valueOrdinal(rootId) - firstOrdinals[type]);
@@ -318,7 +318,7 @@ final class LmdbNodeDomainPresence implements NativeLmdbQuerySource.NodeDomainPr
 				doubleCardinality = Math.addExact(doubleCardinality, 1L);
 				return;
 			}
-			int type = ValueIds.getIdType(rootId);
+			int type = ValueIds.physicalType(rootId);
 			long ordinal = valueOrdinal(rootId);
 			cardinalities[type] = Math.addExact(cardinalities[type], 1L);
 			minimumOrdinals[type] = Math.min(minimumOrdinals[type], ordinal);

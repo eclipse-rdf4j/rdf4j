@@ -54,6 +54,13 @@ final class UnsafeAccess {
 		return address;
 	}
 
+	static long shrink(long address, long bytes) {
+		if (address == 0 || bytes <= 0) {
+			throw new IllegalArgumentException("invalid native shrink");
+		}
+		return UNSAFE.reallocateMemory(address, bytes);
+	}
+
 	static long allocateZeroed(long bytes) {
 		long address = allocate(bytes);
 		clear(address, bytes);

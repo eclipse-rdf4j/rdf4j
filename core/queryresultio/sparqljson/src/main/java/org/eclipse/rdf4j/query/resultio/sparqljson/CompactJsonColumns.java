@@ -22,6 +22,7 @@ final class CompactJsonColumns {
 	private final Column[] positions;
 	private final Map<String, Column> byName;
 	private int next;
+	private Column[] projection;
 
 	CompactJsonColumns(List<String> names) {
 		positions = new Column[names.size()];
@@ -57,6 +58,22 @@ final class CompactJsonColumns {
 			next = column.index + 1;
 		}
 		return column;
+	}
+
+	/** Resolve encounter order once per detached batch. An absent header column does not exclude unbound slots. */
+	Column[] project(String[] names) {
+		if (projection == null || projection.length != names.length) {
+			projection = new Column[names.length];
+		}
+		startRow();
+		for (int i = 0; i < names.length; i++) {
+			projection[i] = lookup(names[i]);
+		}
+		return projection;
+	}
+
+	Column named(String name) {
+		return byName.get(name);
 	}
 
 	Column get(int index) {

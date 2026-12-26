@@ -13,15 +13,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 const { loadApi, MemoryWorker } = require('./query-load-more-harness.js');
 const { createMemoryRowStore } = require('./explore-section-fixtures.js');
 
-const output = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-explore-sections-')), 'explore.js');
+const output = path.join(temporaryScriptDirectory('rdf4j-explore-sections-'), 'explore.js');
 const source = path.resolve(__dirname, '../../../main/frontend/classic/explore.ts');
 const compiled = spawnSync('tsc', [...classicCompilerOptions(), '--target', 'ES2017', '--lib', 'ES2017,DOM',
     '--skipLibCheck', '--outFile', output, source], { encoding: 'utf8' });

@@ -20,12 +20,16 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
+import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -171,10 +175,11 @@ final class NativeScalarPlan {
 	private final boolean allowVolatile;
 	private final boolean scopedEvaluation;
 	private final StructuralKey structuralKey;
+	private final Pattern preparedRegex;
 
 	private NativeScalarPlan(ValueExpr expression, Map<String, Integer> slotMapping, long dependencyMask,
 			EffectClass effect, ResultKind resultKind, boolean strictCompare, long assuredMask, boolean allowVolatile,
-			boolean scopedEvaluation, StructuralKey structuralKey) {
+			boolean scopedEvaluation, StructuralKey structuralKey, Pattern preparedRegex) {
 		this.expression = expression;
 		this.slotMapping = Map.copyOf(slotMapping);
 		this.dependencyMask = dependencyMask;
@@ -185,6 +190,7 @@ final class NativeScalarPlan {
 		this.allowVolatile = allowVolatile;
 		this.scopedEvaluation = scopedEvaluation;
 		this.structuralKey = structuralKey;
+		this.preparedRegex = preparedRegex;
 	}
 
 	/**
@@ -210,7 +216,22 @@ final class NativeScalarPlan {
 		}
 		return new NativeScalarPlan(ownedExpression, mapping, dependencyMask, effect(ownedExpression), resultKind,
 				strictCompare, assuredMask, allowVolatile, scopedEvaluation,
-				structuralKey(ownedExpression, name -> mapping.getOrDefault(name, -1)));
+				structuralKey(ownedExpression, name -> mapping.getOrDefault(name, -1)), null);
+	}
+
+	// Only the immutable pattern already owned by the parent evaluator travels with the plan.
+	// Matchers, input evaluators and codecs must always be bound separately.
+	NativeScalarPlan withPreparedRegex(Pattern pattern) {
+		if (pattern == null || !(expression instanceof Regex) || effect != EffectClass.PURE
+				|| resultKind != ResultKind.BOOLEAN) {
+			return this;
+		}
+		return new NativeScalarPlan(expression, slotMapping, dependencyMask, effect, resultKind, strictCompare,
+				assuredMask, allowVolatile, scopedEvaluation, structuralKey, pattern);
+	}
+
+	Pattern preparedRegex() {
+		return preparedRegex;
 	}
 
 	static NativeScalarPlan value(ValueExpr expression, LmdbNativeSlotResolver slots, boolean strictCompare,
@@ -314,9 +335,9 @@ final class NativeScalarPlan {
 	 * <p>
 	 * The argument array is the exact order in which the lowering passes row ids to the filter hook. Variable names are
 	 * resolved through this plan's frozen slot mapping, so aliases that bind the same slot share one proof input. A
-	 * scalar expression that is not a direct RDF term-kind predicate becomes an explicit unknown leaf. This preserves
-	 * the distinction between a compiled expression with no useful page proof and a legacy closure with no proof at
-	 * all; both remain on the exact hook path when the result mask is uncertain.
+	 * scalar expression without a known term-kind or datatype test becomes an explicit unknown leaf. This preserves the
+	 * distinction between a compiled expression with no useful page proof and a legacy closure with no proof at all;
+	 * both remain on the exact hook path when the result mask is uncertain.
 	 */
 	KernelTermKindProof termKindProof(int[] argSlots) {
 		Objects.requireNonNull(argSlots, "argSlots");
@@ -324,7 +345,7 @@ final class NativeScalarPlan {
 		return termKindProof(expression, ownedSlots);
 	}
 
-	private KernelTermKindProof termKindProof(ValueExpr valueExpr, int[] argSlots) {
+	KernelTermKindProof termKindProof(ValueExpr valueExpr, int[] argSlots) {
 		if (valueExpr instanceof IsURI) {
 			return directTermKind(((IsURI) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_IRI);
 		}
@@ -338,8 +359,46 @@ final class NativeScalarPlan {
 		if (valueExpr instanceof IsBNode) {
 			return directTermKind(((IsBNode) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_BNODE);
 		}
+		if (valueExpr instanceof IsNumeric numeric) {
+			int argument = directArgument(numeric.getArg(), argSlots);
+			return argument < 0 ? KernelTermKindProof.unknown() : KernelTermKindProof.forNumeric(argument);
+		}
 		if (valueExpr instanceof IsTriple) {
 			return directTermKind(((IsTriple) valueExpr).getArg(), argSlots, 1 << ValueIds.TERM_KIND_TRIPLE);
+		}
+		if (valueExpr instanceof HasLang presence) {
+			return languageProof(presence.getArg(), argSlots, false, false);
+		}
+		if (valueExpr instanceof HasLangDir direction) {
+			return languageProof(direction.getArg(), argSlots, false, false);
+		}
+		if (valueExpr instanceof LangMatches matches && matches.getLeftArg() instanceof Lang language) {
+			String range = LmdbNativeScalarExpressionCompiler.simpleStringConstant(matches.getRightArg());
+			if (range != null) {
+				return languageProof(language.getArg(), argSlots, Literals.langMatches("", range), true);
+			}
+		}
+		if (valueExpr instanceof Compare compare && (compare.getOperator() == Compare.CompareOp.EQ
+				|| compare.getOperator() == Compare.CompareOp.NE)) {
+			boolean reversed = compare.getRightArg() instanceof Datatype || compare.getRightArg() instanceof Lang;
+			ValueExpr operand = reversed ? compare.getRightArg() : compare.getLeftArg();
+			ValueExpr constant = reversed ? compare.getLeftArg() : compare.getRightArg();
+			if (operand instanceof Lang language) {
+				String expected = LmdbNativeScalarExpressionCompiler.simpleStringConstant(constant);
+				if (expected != null) {
+					boolean whenEmpty = expected.isEmpty() == (compare.getOperator() == Compare.CompareOp.EQ);
+					return languageProof(language.getArg(), argSlots, whenEmpty, true);
+				}
+			}
+			if (operand instanceof Datatype datatype
+					&& LmdbNativeScalarExpressionCompiler.constantOperand(constant) instanceof IRI iri) {
+				int argument = directArgument(datatype.getArg(), argSlots);
+				if (argument >= 0) {
+					var proof = KernelTermKindProof.forDatatype(argument,
+							ValueIds.coreDatatypeTag(CoreDatatype.from(iri)));
+					return compare.getOperator() == Compare.CompareOp.EQ ? proof : KernelTermKindProof.not(proof);
+				}
+			}
 		}
 		if (valueExpr instanceof And) {
 			And booleanAnd = (And) valueExpr;
@@ -357,24 +416,36 @@ final class NativeScalarPlan {
 		return KernelTermKindProof.unknown();
 	}
 
+	private KernelTermKindProof languageProof(ValueExpr operand, int[] argSlots, boolean whenEmpty,
+			boolean requireLiteral) {
+		int argument = directArgument(operand, argSlots);
+		return argument < 0 ? KernelTermKindProof.unknown()
+				: KernelTermKindProof.forLanguage(argument, whenEmpty, requireLiteral);
+	}
+
 	private KernelTermKindProof directTermKind(ValueExpr valueExpr, int[] argSlots, int acceptedKinds) {
+		int argument = directArgument(valueExpr, argSlots);
+		return argument < 0 ? KernelTermKindProof.unknown() : KernelTermKindProof.forKind(argument, acceptedKinds);
+	}
+
+	private int directArgument(ValueExpr valueExpr, int[] argSlots) {
 		if (!(valueExpr instanceof Var)) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		Var variable = (Var) valueExpr;
 		if (variable.hasValue() || variable.getName() == null) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		Integer slot = slotMapping.get(variable.getName());
 		if (slot == null) {
-			return KernelTermKindProof.unknown();
+			return -1;
 		}
 		for (int argIndex = 0; argIndex < argSlots.length; argIndex++) {
 			if (argSlots[argIndex] == slot) {
-				return KernelTermKindProof.forKind(argIndex, acceptedKinds);
+				return argIndex;
 			}
 		}
-		return KernelTermKindProof.unknown();
+		return -1;
 	}
 
 	/**

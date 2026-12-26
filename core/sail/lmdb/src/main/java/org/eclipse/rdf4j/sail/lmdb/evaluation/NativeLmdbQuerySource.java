@@ -13,15 +13,18 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -1512,11 +1515,130 @@ public interface NativeLmdbQuerySource {
 	@Experimental
 	interface NativeAdjacency extends RunView, AutoCloseable {
 
+		/**
+		 * Opaque identity for sharing lookup results between independently pinned sibling views of the same predicate,
+		 * direction and inference plane at the same snapshot. Only identical non-null tokens permit reuse. Workers must
+		 * still use their own view for all reads.
+		 */
+		@InternalUseOnly
+		default Object runHandleSpace() {
+			return null;
+		}
+
 		/** The key has provably no run in this view. */
 		long NOT_FOUND = -1L;
 
 		/** This view cannot answer for the key; the caller must use the store path. */
 		long NOT_COVERED = -2L;
+
+		/**
+		 * Copies an exact lexical summary of an immutable incoming page into five longs (minimum and maximum term IDs,
+		 * lower and upper lexical prefixes, packed length bounds). Zero in the first word marks a range without winner
+		 * IDs. In that case the second word is -1 for plain strings or -2 if language tags occur. Page -1 addresses the
+		 * whole incoming domain and supplies only the two winner IDs, either of which may still be unknown (zero).
+		 */
+		@InternalUseOnly
+		default boolean readLexicalBounds(long page, long[] target) {
+			return false;
+		}
+
+		@InternalUseOnly
+		int LEXICAL_GROUP_PAGES = 64;
+
+		/** Complete aligned group of consecutive pages. No individual winner IDs are implied. */
+		@InternalUseOnly
+		default boolean readLexicalGroup(long firstPage, long[] target) {
+			return false;
+		}
+
+		/** Exact IRI-only lexical winner IDs for a page, independent of other term kinds. */
+		@InternalUseOnly
+		default boolean readIriBounds(long page, long[] target) {
+			return false;
+		}
+
+		/** Matched and total quad counts for a complete aligned resource group. */
+		@InternalUseOnly
+		default boolean iriPrefixGroup(long page, String prefix, long[] counts) {
+			return false;
+		}
+
+		/** Whether the immutable plane has any reusable STRSTARTS(STR(IRI), prefix) page proofs. */
+		@InternalUseOnly
+		default boolean hasIriPrefix(String prefix) {
+			return false;
+		}
+
+		/** Returns +1 for all matches, -1 for no matches and zero for an unproven page. */
+		@InternalUseOnly
+		default int iriPrefixDecision(long page, String prefix) {
+			return 0;
+		}
+
+		/** Publish only after proving a uniform decision for every root of the complete physical page. */
+		@InternalUseOnly
+		default void publishIriPrefixDecision(long page, String prefix, int decision) {
+		}
+
+		/** Exact matching quad multiplicity for a partially matching page and identical prefix, else -1. */
+		@InternalUseOnly
+		default long iriPrefixWeight(long page, String prefix) {
+			return -1;
+		}
+
+		/** Publish only for a complete page scan with a positive matched weight strictly below the page total. */
+		@InternalUseOnly
+		default void publishIriPrefixWeight(long page, String prefix, long matched) {
+		}
+
+		/**
+		 * Reduce a complete incoming string-literal page or return -1. The callback borrows read-only unsigned LEB128
+		 * byte lengths and quad weights followed by the corresponding UTF-8 labels.
+		 */
+		@InternalUseOnly
+		default long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
+			return -1;
+		}
+
+		@InternalUseOnly
+		record ObjectRangeCounts(long roots, long quads) {
+		}
+
+		/** Exact object and quad counts, or null if any residual test would remain. */
+		@InternalUseOnly
+		default ObjectRangeCounts objectRangeCounts(LmdbKeyRange range) {
+			return null;
+		}
+
+		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
+		@InternalUseOnly
+		default BigInteger integerSum() {
+			return null;
+		}
+
+		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
+		@InternalUseOnly
+		default long lexicalLengthSum(long page) {
+			return -1;
+		}
+
+		/** Number of incoming pages with valid prefix and length bounds, or -1 when coverage is unknown. */
+		@InternalUseOnly
+		default long lexicalPageCount() {
+			return -1;
+		}
+
+		/** True when construction proved that the page is outside the supported lexical domain. */
+		@InternalUseOnly
+		default boolean incompatibleLexicalPage(long page) {
+			return false;
+		}
+
+		/** Retain proven bounds for a completed page or a whole-domain extremum if the base budget permits. */
+		@InternalUseOnly
+		default boolean publishLexicalBounds(long page, long[] bounds) {
+			return false;
+		}
 
 		static KeyRunCursor boundedKeyRunCursor(KeyRunCursor delegate, long fromOrdinal, long toOrdinal) {
 			return new KeyRunCursor() {
@@ -1626,6 +1748,34 @@ public interface NativeLmdbQuerySource {
 
 			boolean advance();
 
+			/**
+			 * Advance over a complete, visible shard with one context. Only commonContext(), hasCommonContext() and
+			 * quadCount() are available on success. A refusal consumes nothing.
+			 */
+			@InternalUseOnly
+			default boolean tryAdvanceCommonContextShard() {
+				return false;
+			}
+
+			/**
+			 * Also require one term kind per requested column. On success firstRow() and firstNeighbor() supply kind
+			 * witnesses for the requested columns only. Refusal leaves the pages available.
+			 */
+			@InternalUseOnly
+			default boolean tryAdvanceCommonContextShard(boolean rows, boolean neighbors) {
+				return !rows && !neighbors && tryAdvanceCommonContextShard();
+			}
+
+			/**
+			 * Classify the minimum and maximum ordered integer root IDs. Return the number of consumed pages, negative
+			 * for rejection and positive for an exact count with firstRow() as witness. Zero declines without
+			 * advancing. Only an unrestricted reduction may consume the count.
+			 */
+			@InternalUseOnly
+			default int tryAdvanceIntegerShard(LongBinaryOperator classify) {
+				return 0;
+			}
+
 			int rowCount();
 
 			int fiberCount();
@@ -1633,6 +1783,18 @@ public interface NativeLmdbQuerySource {
 			long quadCount();
 
 			long firstRow();
+
+			/** Last physical root, including the prefix of any run continuing on the next page. */
+			@InternalUseOnly
+			default long lastRow() {
+				return rowAt(rowCount() - 1);
+			}
+
+			/** Upper bound on each physical row's quad count. A logical row may span several pages. */
+			@InternalUseOnly
+			default long headerMaxRowDegree() {
+				return quadCount();
+			}
 
 			/** First neighbor stored in the page header; does not decode the neighbor vector. */
 			default long firstNeighbor() {
@@ -1654,6 +1816,58 @@ public interface NativeLmdbQuerySource {
 				return ALL_TERM_KINDS;
 			}
 
+			/**
+			 * Nonzero encoded core datatype only when the entire column consists of literals of that datatype. This is
+			 * a header-only capability. Even a uniform literal datatype flag alone permits other RDF terms in the same
+			 * column, and generic first-value accessors may decode payload.
+			 */
+			@InternalUseOnly
+			default int headerLiteralDatatypeTag(TermKindColumn column) {
+				return 0;
+			}
+
+			/** Quad-weighted count for one kind, or -1 when unknown. */
+			@InternalUseOnly
+			default long headerTermKindCount(TermKindColumn column, int kind) {
+				return -1L;
+			}
+
+			/** True only for provably disjoint row and neighbor ID intervals. */
+			@InternalUseOnly
+			default boolean headerDisjointIds() {
+				return false;
+			}
+
+			/** Comparison family for the page extrema in this column, or zero when unproved. */
+			@InternalUseOnly
+			default int headerValueType(TermKindColumn column) {
+				return 0;
+			}
+
+			/** Original minimum term ID, valid only with a nonzero headerValueType. */
+			@InternalUseOnly
+			default long headerMinimumValueId() {
+				return 0L;
+			}
+
+			/** Original maximum term ID, valid only with a nonzero headerValueType. */
+			@InternalUseOnly
+			default long headerMaximumValueId() {
+				return 0L;
+			}
+
+			/** Header-only guarantee that all neighbors are valid, store-encoded ordered integers. */
+			@InternalUseOnly
+			default boolean headerOrderedIntegerNeighbors() {
+				return false;
+			}
+
+			/** Header guarantee that every fiber has exactly one graph occurrence. */
+			@InternalUseOnly
+			default boolean hasUnitFiberWeights() {
+				return false;
+			}
+
 			/** Whether every quad on this page has the same context. */
 			default boolean hasCommonContext() {
 				return false;
@@ -1667,6 +1881,17 @@ public interface NativeLmdbQuerySource {
 			/** Copies page-local quads from one row, including exact raw contexts. */
 			default int copyRowQuads(int rowIndex, int fromQuad, int length, long[] neighbors, long[] contexts) {
 				return -1;
+			}
+
+			/**
+			 * Copies all ordered root IDs and complete physical quad degrees minus one in groups of 64 ranks. Each
+			 * group stores the low plane first, with rank zero in the least significant bit. Ignore tail padding.
+			 * Returns one or two planes per group, or zero to decline without advancing. A fragmented root must
+			 * decline. Both distinct arrays have room for at least rowCount() entries.
+			 */
+			@InternalUseOnly
+			default int copyRootDegreePlanes(long[] roots, long[] planes) {
+				return 0;
 			}
 
 			/**
@@ -1739,6 +1964,12 @@ public interface NativeLmdbQuerySource {
 
 		/** Number of physical pages in an exact immutable view, or {@code -1} when page partitioning is unavailable. */
 		default long pageCount() {
+			return -1L;
+		}
+
+		/** First local page of the shard containing this page, or -1 if the visible directory cannot certify it. */
+		@InternalUseOnly
+		default long shardStartPage(long page) {
 			return -1L;
 		}
 
@@ -2579,6 +2810,44 @@ public interface NativeLmdbQuerySource {
 			return target.size();
 		}
 
+		/**
+		 * Borrow nonempty resource membership words for the unsigned raw ID interval [lower, upper). Null declines
+		 * before consumption if any visible root cannot be represented (including literals and triples), or if exact
+		 * unrestricted quad counts across all fragments are unavailable. A non-null cursor covers every visible root in
+		 * the interval. Keep the owning snapshot open until close.
+		 */
+		@InternalUseOnly
+		default RootWordCursor openRootWordCursor(long lower, long upper, Runnable cancellationPoll) {
+			return null;
+		}
+
+		/** Ordered, absolute membership coordinates with dense ranks local to this predicate and direction. */
+		@InternalUseOnly
+		interface RootWordCursor extends AutoCloseable {
+			/** Emit one complete nonzero mask per strictly increasing absolute index. False only at exhaustion. */
+			boolean advance();
+
+			/** Absolute word index, equal to raw ID shifted right by 12 bits without sign extension. */
+			long wordIndex();
+
+			/** Two bits per resource ordinal, IRI then blank node, starting at ordinal wordIndex() * 32. */
+			long membership();
+
+			/** Exact sum of degrees over this cursor's entire clipped range, or -1 when unavailable. */
+			default long exactQuadCount() {
+				return -1L;
+			}
+
+			/** Partition rank of the lowest set bit in this clipped word. */
+			long firstRank();
+
+			/** Exact quad count at a partition rank belonging to the current word. */
+			long degree(long rank);
+
+			@Override
+			void close();
+		}
+
 		/** True when this view can enumerate its distinct keys through {@link #keyCount()} and {@link #keyAt(long)}. */
 		default boolean supportsKeyEnumeration() {
 			return false;
@@ -2742,6 +3011,12 @@ public interface NativeLmdbQuerySource {
 			return boundedKeyRunCursor(delegate, fromOrdinal, toOrdinal);
 		}
 
+		/** Allows a physical cursor to poll cancellation inside a single long run or bulk read. */
+		@InternalUseOnly
+		default KeyRunCursor openKeyRunCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
+			return openKeyRunCursor(fromOrdinal, toOrdinal);
+		}
+
 		@Override
 		default void close() {
 		}
@@ -2879,6 +3154,15 @@ public interface NativeLmdbQuerySource {
 			return AccessStatistics.UNKNOWN;
 		}
 
+		/**
+		 * Exact sum of squared quad degrees for one unrestricted predicate and direction on this pinned snapshot.
+		 * Includes context multiplicity. Empty for incomplete coverage, unsupported requests or overflow. Call on the
+		 * executing reader, never substitute a planning estimate.
+		 */
+		default OptionalLong exactDegreeSquareSum(StorageRequest request) {
+			return OptionalLong.empty();
+		}
+
 		default AccessCapabilities capabilities(StorageRequest request) {
 			return AccessCapabilities.UNKNOWN;
 		}
@@ -2895,6 +3179,19 @@ public interface NativeLmdbQuerySource {
 	/** Identity of a pinned read state, with no reference to its resources. */
 	@InternalUseOnly
 	final class SnapshotScope {
+		final long committedRevision;
+		final boolean explicit;
+
+		public SnapshotScope() {
+			this(-1L, false);
+		}
+
+		/** Same-store advisory observations may span independent read leases only at this committed revision. */
+		@InternalUseOnly
+		public SnapshotScope(long committedRevision, boolean explicit) {
+			this.committedRevision = committedRevision;
+			this.explicit = explicit;
+		}
 	}
 
 	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */
@@ -2921,10 +3218,20 @@ public interface NativeLmdbQuerySource {
 		UNKNOWN
 	}
 
-	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	/**
+	 * Row and distinct counts are exact when present. Sampled quantities retain their own provenance. Estimated edge
+	 * fanout is a cost hint only for an edge sampled from this same predicate and direction. It is neither the uniform
+	 * key mean nor a cardinality bound.
+	 */
 	@InternalUseOnly
 	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
-			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence, OptionalDouble estimatedEdgeFanout) {
+		/** No edge-weighted estimate without a complete directional second moment. */
+		public AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+				OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+			this(rows, distinctKeys, conditionalMean, sampledDistinctKeys, evidence, OptionalDouble.empty());
+		}
+
 		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
 				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
 	}
@@ -2989,7 +3296,8 @@ public interface NativeLmdbQuerySource {
 	 * A deferred exact predicate-count read from the same bounded snapshot metadata that its work quote describes.
 	 * Consumers must execute this plan instead of making a separate {@link #count(long, long, long, long)} call: that
 	 * call may select a different source path with different physical work. Preparation must not perform the count or
-	 * publish execution metrics. Generic sources decline by default.
+	 * publish execution metrics. For {@link #UNKNOWN_ID}, only a snapshot-wide total over all predicates and contexts
+	 * is admissible. Generic sources decline by default.
 	 */
 	default PreparedPredicateCount prepareExactPredicateCount(long predicate) {
 		return null;

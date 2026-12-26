@@ -34,21 +34,20 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Physical plan for the literal datatype histogram shape — {@code GROUP BY DATATYPE(?o)} with {@code COUNT(*)} or
  * {@code COUNT(DISTINCT ?o)} under a {@code FILTER(isLiteral(?o))} over one statement pattern: the scan runs as prefix
- * runs on the value position, so the datatype is resolved once per DISTINCT value id (not once per row) and each run
- * contributes its row count, or one distinct object, to the histogram bucket. Value ids embed the value type:
- * non-literals are dismissed with one bit test, inlined literals map to their datatype through a tiny per-type-code
- * cache (one representative value resolved per code), and only non-inlined literal references pay a dictionary lookup —
- * once per distinct literal. Large scans run partitioned on the shared pool with run-aligned boundaries and per-worker
- * histograms merged at the end.
+ * runs on the value position. Each run contributes its row count or one distinct object. Inline and tagged literal IDs
+ * identify their own datatype. Only generic references need a literal header lookup. Large scans use run-aligned
+ * boundaries and merge per-worker histograms.
  */
 @Experimental
 final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
@@ -449,6 +448,13 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			boolean uniformRootDatatype, LmdbAdjacencyOptimizationTelemetry telemetry) {
 		resolver.cancellation.check();
 		if (uniformRootKind) {
+			if (uniformRootDatatype) {
+				CoreDatatype datatype = ValueIds.coreDatatypeForTag(page.headerLiteralDatatypeTag(TermKindColumn.ROW));
+				if (datatype != CoreDatatype.NONE) {
+					contributePage(histogram, datatype.getIri(), page.quadCount(), telemetry);
+					return;
+				}
+			}
 			long representative = page.firstRow();
 			if (telemetry != null) {
 				telemetry.rootIdDecoded();
@@ -460,17 +466,21 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				return;
 			}
 			if (uniformRootDatatype) {
-				IRI datatype = resolver.datatypeOf(representative);
-				if (datatype != null) {
-					addMultiplicity(histogram, datatype, page.quadCount());
-				}
 				if (telemetry != null) {
 					telemetry.rootMetadataRead();
-					telemetry.headerBulkCountPage();
 				}
-				PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
+				contributePage(histogram, resolver.datatypeOf(representative), page.quadCount(), telemetry);
 				return;
 			}
+		}
+		// Mixed RDF kinds can still have a single literal datatype. Only the visible incoming row
+		// weight counts here, never the neighbor distribution or the physical number of roots.
+		long weight = uniformRootKind ? -1L : page.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_LITERAL);
+		if (weight == 0L) {
+			if (telemetry != null) {
+				telemetry.headerRejectedPage();
+			}
+			return;
 		}
 		if (uniformRootDatatype) {
 			long representative = 0L;
@@ -486,6 +496,10 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					if (representative == 0L) {
 						representative = valueId;
 					}
+					if (weight > 0L) {
+						literalMultiplicity = weight;
+						break;
+					}
 					literalMultiplicity = Math.addExact(literalMultiplicity, page.rowQuadCount(row));
 					if (telemetry != null) {
 						telemetry.rootMetadataRead();
@@ -493,14 +507,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				}
 			}
 			if (representative != 0L) {
-				IRI datatype = resolver.datatypeOf(representative);
-				if (datatype != null) {
-					addMultiplicity(histogram, datatype, literalMultiplicity);
-				}
-				if (telemetry != null) {
-					telemetry.headerBulkCountPage();
-				}
-				PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
+				contributePage(histogram, resolver.datatypeOf(representative), literalMultiplicity, telemetry);
 			}
 			return;
 		}
@@ -514,6 +521,17 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			}
 			collectRoot(resolver, literalHeaders, histogram, valueId, page.rowQuadCount(row));
 		}
+	}
+
+	private static void contributePage(NativeStructuralCounts histogram, IRI datatype, long multiplicity,
+			LmdbAdjacencyOptimizationTelemetry telemetry) {
+		if (datatype != null) {
+			addMultiplicity(histogram, datatype, multiplicity);
+		}
+		if (telemetry != null) {
+			telemetry.headerBulkCountPage();
+		}
+		PAGE_LITERAL_DATATYPE_FAST_PATHS.incrementAndGet();
 	}
 
 	private void collectRoot(DatatypeResolver resolver, LiteralHeaderBatch literalHeaders,
@@ -583,17 +601,15 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		private final NativeLmdbQuerySource resolverSource;
 		private final NativeCancellationToken cancellation;
 		private final LmdbAdjacencyOptimizationTelemetry telemetry;
-		private final long[] inlinedRepresentatives;
-		private final AggContext dictionary;
+		private final NativeStructuralCounts histogram;
+		private AggContext dictionary;
 
 		DatatypeResolver(NativeLmdbQuerySource resolverSource, LmdbAdjacencyOptimizationTelemetry telemetry,
 				NativeCancellationToken cancellation, NativeStructuralCounts histogram) {
 			this.resolverSource = resolverSource;
 			this.telemetry = telemetry;
 			this.cancellation = cancellation;
-			histogram.reserveWorkspace(16L + 65L * Long.BYTES);
-			inlinedRepresentatives = new long[65];
-			dictionary = histogram.valueCache(resolverSource);
+			this.histogram = histogram;
 		}
 
 		/** The datatype IRI of the literal id, or null when the id is not a literal. */
@@ -602,11 +618,11 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			if (id == 0L || id == NativeLmdbQuerySource.UNKNOWN_ID) {
 				return null;
 			}
-			int type = ValueIds.getIdType(id);
-			if (type == ValueIds.T_CORE_LITERAL) {
-				CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
-				return coreDatatype == CoreDatatype.NONE ? null : coreDatatype.getIri();
+			int tag = ValueIds.encodedCoreDatatypeTag(id);
+			if (tag != 0) {
+				return ValueIds.coreDatatypeForTag(tag).getIri();
 			}
+			int type = ValueIds.getIdType(id);
 			if (type == ValueIds.T_URI || type == ValueIds.T_BNODE || type == ValueIds.T_TRIPLE
 					|| type == ValueIds.T_PTR) {
 				return null;
@@ -618,16 +634,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 				}
 				return referencedDatatype(id, resolverSource.literalDatatypeId(id));
 			}
-			// inlined literal: every id of one type code carries the same datatype — resolve one representative
-			if (type < ValueIds.T_DOUBLE || type > 63) {
-				throw new QueryEvaluationException("Unsupported literal storage type " + type);
-			}
-			int representativeIndex = type + 1;
-			if (inlinedRepresentatives[representativeIndex] == 0L) {
-				inlinedRepresentatives[representativeIndex] = id;
-			}
-			Value value = dictionary.value(inlinedRepresentatives[representativeIndex], positionMask);
-			return value instanceof Literal literal ? literal.getDatatype() : null;
+			throw new QueryEvaluationException("Unsupported literal storage type " + type);
 		}
 
 		private IRI referencedDatatype(long literalId, long datatypeId) {
@@ -639,6 +646,9 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 			}
 			if (datatypeId == 0L) {
 				return XSD.STRING;
+			}
+			if (dictionary == null) {
+				dictionary = histogram.valueCache(resolverSource);
 			}
 			Value value = dictionary.value(datatypeId);
 			return value instanceof IRI iri ? iri : null;
@@ -703,8 +713,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 	private NativeStructuralCounts tryParallelHistogram(LmdbAdjacencyOptimizationTelemetry telemetry,
 			NativeCancellationToken cancellation) {
 		cancellation.check();
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		if (threshold > 0) {
 			double estimate = source.estimate(subj, pred, obj, LmdbNativeAggregateCompiler.UNKNOWN);
 			if (!(Double.isFinite(estimate) && estimate >= threshold)) {
@@ -845,19 +854,22 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 	}
 
 	private final class LiteralHeaderBatch {
-		private final long[] ids;
-		private final long[] multiplicities;
-		private final long[] datatypeIds;
+		private long[] ids;
+		private long[] multiplicities;
+		private long[] datatypeIds;
 		private int size;
 
 		LiteralHeaderBatch(NativeStructuralCounts histogram) {
-			histogram.reserveWorkspace(64L + 3L * (16L + (long) LITERAL_HEADER_BATCH_SIZE * Long.BYTES));
-			ids = new long[LITERAL_HEADER_BATCH_SIZE];
-			multiplicities = new long[LITERAL_HEADER_BATCH_SIZE];
-			datatypeIds = new long[LITERAL_HEADER_BATCH_SIZE];
+			histogram.reserveWorkspace(64L);
 		}
 
 		void add(long id, long multiplicity, DatatypeResolver resolver, NativeStructuralCounts histogram) {
+			if (ids == null) {
+				histogram.reserveWorkspace(3L * (16L + (long) LITERAL_HEADER_BATCH_SIZE * Long.BYTES));
+				ids = new long[LITERAL_HEADER_BATCH_SIZE];
+				multiplicities = new long[LITERAL_HEADER_BATCH_SIZE];
+				datatypeIds = new long[LITERAL_HEADER_BATCH_SIZE];
+			}
 			ids[size] = id;
 			multiplicities[size] = multiplicity;
 			size++;

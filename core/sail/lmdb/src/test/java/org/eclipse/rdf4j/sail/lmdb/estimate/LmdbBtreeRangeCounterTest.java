@@ -18,8 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -37,6 +39,8 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixR
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import com.sun.management.ThreadMXBean;
 
 class LmdbBtreeRangeCounterTest {
 
@@ -109,6 +113,36 @@ class LmdbBtreeRangeCounterTest {
 		RangeCountResult result = countRange(tree, statementKey(100), statementKey(20), null);
 
 		assertEquals(0, result.entries);
+	}
+
+	@Test
+	void smallExactEstimatesAvoidSamplingBuffers(@TempDir Path tempDir) throws Exception {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		TreeFile tree = writeSingleBranchTree(tempDir.resolve("data.mdb"), 16, 3,
+				LmdbBtreeRangeCounterTest::ordinalKey);
+		try (LmdbDataFile file = new LmdbDataFile(tree.path.toFile(), tree.meta.byteOrder(), PAGE_SIZE)) {
+			var counter = new LmdbBtreeRangeCounter(file, tree.meta);
+			byte[] low = ordinalKey(4);
+			for (int end : new int[] { 5, 14 }) {
+				byte[] high = ordinalKey(end);
+				for (int i = 0; i < 64; i++) {
+					assertEquals(end - 3,
+							counter.estimateRange(tree.db, low, low.length, high, high.length, null).entries);
+				}
+				long before = bean.getCurrentThreadAllocatedBytes();
+				long entries = 0;
+				for (int i = 0; i < 64; i++) {
+					entries += counter.estimateRange(tree.db, low, low.length, high, high.length, null).entries;
+				}
+				long perEstimate = (bean.getCurrentThreadAllocatedBytes() - before) / 64;
+				assertEquals(64L * (end - 3), entries);
+				assertTrue(perEstimate < 24 * 1024, () -> "Exact range ending at " + end
+						+ " allocated " + perEstimate + " bytes per estimate");
+			}
+		}
 	}
 
 	@Test

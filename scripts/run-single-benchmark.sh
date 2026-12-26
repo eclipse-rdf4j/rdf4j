@@ -627,7 +627,7 @@ check_jmh_fork_socket_support() {
         else
                 local tmp_dir
                 local source_file
-                tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/rdf4j-jmh-preflight.XXXXXX")"
+                tmp_dir="$(mktemp -d "${benchmark_tmp}/preflight.XXXXXX")" || return 1
                 source_file="${tmp_dir}/JmhForkSocketPreflight.java"
                 cat > "${source_file}" <<'JAVA'
 import java.net.ServerSocket;
@@ -640,7 +640,7 @@ public class JmhForkSocketPreflight {
 	}
 }
 JAVA
-                output="$(java "${source_file}" 2>&1)"
+                output="$(java "-Djava.io.tmpdir=$tmp_dir" "${source_file}" 2>&1)"
                 status=$?
                 rm -rf "${tmp_dir}"
         fi
@@ -780,6 +780,23 @@ if ${dry_run}; then
         exit 0
 fi
 
+# JMH teardown cannot run if a fork dies during setup. Own its scratch files
+# here, outside the JVM, and keep recordings and benchmark logs outside it.
+benchmark_tmp="$(mktemp -d "${TMPDIR:-/tmp}/rdf4j-benchmark.XXXXXXXX")"
+trap 'rm -rf -- "$benchmark_tmp"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+benchmark_tmp="$(cd "$benchmark_tmp" && pwd -P)"
+if [[ -n "${main_class}" ]]; then
+        jvm_args+=("-Djava.io.tmpdir=$benchmark_tmp")
+else
+        # Both launcher and fork use the owned directory. Preserve JMH's machine-wide lock.
+        shared_tmp="$(java -XshowSettings:properties -version 2>&1 | awk -F ' = ' '/^ +java.io.tmpdir = / {print $2}')"
+        [[ -n "$shared_tmp" && -d "$shared_tmp" ]] || exit 1
+        ln -s "$shared_tmp/jmh.lock" "$benchmark_tmp/jmh.lock"
+fi
+
 if [[ -z "${main_class}" ]]; then
         check_jmh_fork_socket_support
 fi
@@ -802,6 +819,14 @@ fi
 
 jar_path="$(find_benchmark_jar "${module_dir}" true)"
 build_java_command "${jar_path}"
+if [[ -z "${main_class}" ]]; then
+        # JMH command-line JVM lists replace their @Fork counterparts. Let the Java
+        # launcher apply the scratch property even when @Fork specifies jvmArgs.
+        # The launcher joins adjacent quoted fragments. Protect embedded double quotes too.
+        quoted_double_quote=\"\'\"\'\"
+        tmp_option="${benchmark_tmp//\"/$quoted_double_quote}"
+        export JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:+$JDK_JAVA_OPTIONS }\"-Djava.io.tmpdir=$tmp_option\""
+fi
 
 if ${enable_jfr}; then
         echo "${jfr_notice}"

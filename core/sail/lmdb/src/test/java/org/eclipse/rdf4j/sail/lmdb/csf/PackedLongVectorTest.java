@@ -60,6 +60,81 @@ class PackedLongVectorTest {
 	}
 
 	@Test
+	void storedCoreReferencesPackOnlyOrdinalsForUniformDatatypes() {
+		long[] ordinals = new long[PackedLongVector.BLOCK_SIZE + 1];
+		long[] ids = new long[ordinals.length];
+		for (int i = 0; i < ordinals.length; i++) {
+			ordinals[i] = (1L << 49) + i;
+		}
+		for (var hint : new PackedLongVector.Hint[] { PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS,
+				PackedLongVector.Hint.SORTED_SEQUENTIAL_IDS }) {
+			int ordinalBytes = PackedLongVector.encode(ordinals, 0, ordinals.length, hint).length;
+			// Datatype tags 40 and 41 differ only in bit 7 of the ID. The mixed block must retain that bit per ID.
+			for (int tag : new int[] { 40, 41, -1 }) {
+				for (int i = 0; i < ids.length; i++) {
+					ids[i] = (ordinals[i] << 13) | ((tag < 0 ? 40 + (i & 1) : tag) << 7) | 10;
+				}
+				byte[] encoded = PackedLongVector.encode(ids, 0, ids.length, hint);
+				assertRoundTrip(ids, hint);
+				assertStoredReferenceSearch(ids, hint, encoded);
+				if (tag >= 0) {
+					assertThat(encoded.length).as("hint=%s tag=%s", hint, tag).isEqualTo(ordinalBytes);
+				}
+			}
+		}
+	}
+
+	private static void assertStoredReferenceSearch(long[] ids, PackedLongVector.Hint hint, byte[] encoded) {
+		var source = new ArrayValues(ids);
+		var scratch = new PackedLongVector.WriteScratch();
+		assertThat(PackedLongVector.measure(source, hint, scratch)).isEqualTo(encoded.length);
+		long address = UnsafeAccess.allocateZeroed(encoded.length + PackedLongVector.READ_TAIL_PADDING);
+		try {
+			PackedLongVector.writeNative(address, encoded.length, source, hint, scratch);
+			byte[] actual = new byte[encoded.length];
+			UnsafeAccess.copyToArray(address, actual, 0, actual.length);
+			assertThat(actual).containsExactly(encoded);
+			var reader = PackedLongVector.reader(address, encoded.length);
+			if (hint == PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS) {
+				assertStoredReferenceRadix(ids, address);
+			}
+			for (int i : new int[] { 0, 1, 127, 255, 256 }) {
+				assertThat(reader.binarySearchUnsigned(ids[i])).isEqualTo(i);
+				assertThat(reader.binarySearchUnsigned(ids[i] ^ 0x80L)).isEqualTo(-1);
+				if (hint == PackedLongVector.Hint.SORTED_RANDOM_ACCESS_IDS) {
+					assertThat(PackedLongVector.nativeBinarySearchUnsigned(address, ids.length, ids[i])).isEqualTo(i);
+					assertThat(PackedLongVector.nativeBinarySearchUnsigned(address, ids.length, ids[i] ^ 0x80L))
+							.isEqualTo(-1);
+				}
+			}
+		} finally {
+			UnsafeAccess.free(address);
+		}
+	}
+
+	private static void assertStoredReferenceRadix(long[] ids, long address) {
+		int bits = 7;
+		long radix = UnsafeAccess.allocateZeroed(PackedLongVector.externalSearchRadixBytes(ids.length, bits));
+		var state = new PackedLongVector.NativeSearchState();
+		try {
+			PackedLongVector.writeExternalSearchRadix(address, ids.length, radix, bits);
+			state.bindNativeSearch(address, ids.length, radix, bits);
+			for (int i : new int[] { 0, 1, 127, 255, 256 }) {
+				long wrongTag = ids[i] ^ 0x80L;
+				assertThat(state.binarySearchUnsigned(ids[i])).isEqualTo(i);
+				assertThat(state.binarySearchUnsigned(wrongTag)).isEqualTo(-1);
+				assertThat(PackedLongVector.nativeBinarySearchUnsigned(address, ids.length, ids[i], radix, bits))
+						.isEqualTo(i);
+				assertThat(PackedLongVector.nativeBinarySearchUnsigned(address, ids.length, wrongTag, radix, bits))
+						.isEqualTo(-1);
+			}
+		} finally {
+			state.close();
+			UnsafeAccess.free(radix);
+		}
+	}
+
+	@Test
 	void unsignedHighBitAndFullWidthDeltasRoundTrip() {
 		long[] values = { 0, Long.MAX_VALUE, Long.MIN_VALUE, -1L };
 		assertRoundTrip(values, PackedLongVector.Hint.SORTED_SEQUENTIAL_IDS);

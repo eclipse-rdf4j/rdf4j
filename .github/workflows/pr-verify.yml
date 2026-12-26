@@ -89,6 +89,7 @@ jobs:
         id: test
         run: exec mvn -B --fail-at-end -pl core/sail/lmdb test -DskipITs -PskipSlowTests,-formatting -Dmaven.javadoc.skip -Djapicmp.skip -Denforcer.skip -Danimal.sniffer.skip
       - name: Require complete LMDB recovery unit-test reports
+        if: ${{ !cancelled() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure') }}
         run: python3 scripts/lmdb-crashlab/validate_java_reports.py --kind unit --reports-dir core/sail/lmdb/target/surefire-reports
       - name: Preserve LMDB JVM crash diagnostics
         if: ${{ failure() && steps.test.outcome == 'failure' }}
@@ -181,6 +182,14 @@ jobs:
         run: mvn --quiet clean --fail-at-end && mvn -B --quiet -T 2C install --fail-at-end -Pquick
       - name: Test
         run: exec mvn -B --fail-at-end -pl '!core/sail/lmdb' test -DskipITs -PskipSlowTests,-formatting -Dmaven.javadoc.skip -Djapicmp.skip -Denforcer.skip -Danimal.sniffer.skip
+      - name: Preserve unit-test reports from all modules
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports-${{ github.run_id }}-${{ matrix.jdk }}
+          path: '**/target/surefire-reports/TEST-*.xml'
+          if-no-files-found: warn
+          retention-days: 7
       - name: Publish Test Report
         if: failure()
         uses: ScalableCapital/action-surefire-report@v2.0.5

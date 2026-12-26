@@ -73,6 +73,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.Serializable;
+import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
@@ -188,10 +189,8 @@ class TripleStore implements Closeable {
 	private static final int GLOBAL_ENCODE_BLOCK_STATEMENTS = 64 * 1024;
 	private static final AtomicInteger OPEN_PREPARED_KEY_ARENAS = new AtomicInteger();
 
-	@FunctionalInterface
-	interface BulkIndexTupleSource {
-		boolean next(long[] tuple) throws IOException;
-	}
+	private static final int MIN_PARALLEL_KEY_ROWS = 8192;
+	private static final int MAX_PARALLEL_KEY_ROWS = 1 << 20;
 
 	@FunctionalInterface
 	interface BulkContextSource {
@@ -302,11 +301,15 @@ class TripleStore implements Closeable {
 	}
 
 	private IndexGeneration generation(Txn txn) {
+		return generation(txn.nativeTransactionId());
+	}
+
+	private IndexGeneration generation(long transactionId) {
 		// Cutover publishes the old generation before the new one. Read in reverse order so a reader cannot
 		// miss the old generation and then observe the new one during the same selection.
 		IndexGeneration current = queryGeneration;
 		IndexGeneration previous = previousQueryGeneration;
-		return previous != null && txn.nativeTransactionId() < indexCutoverTransactionId ? previous : current;
+		return previous != null && transactionId < indexCutoverTransactionId ? previous : current;
 	}
 
 	boolean sharesIndexGeneration(Txn first, Txn second) {
@@ -980,7 +983,7 @@ class TripleStore implements Closeable {
 		});
 	}
 
-	long appendBulkIndex(String specification, BulkIndexTupleSource source, int maxTransactionRecords,
+	long appendBulkIndex(String specification, LmdbNativeBulkStore.QuadSource source, int maxTransactionRecords,
 			long maxTransactionBytes) throws IOException {
 		Objects.requireNonNull(source, "source");
 		int batchRecords = bulkBatchRecords(maxTransactionRecords, maxTransactionBytes, 128L);
@@ -995,6 +998,20 @@ class TripleStore implements Closeable {
 			throw new IOException("Statement index was already appended by this bulk load: " + specification);
 		}
 
+		if (source instanceof LmdbNativeBulkStore.ParallelQuadSource parallel
+				&& batchRecords >= MIN_PARALLEL_KEY_ROWS) {
+			int capacity = Math.min(batchRecords, MAX_PARALLEL_KEY_ROWS);
+			try (Arena arena = Arena.ofShared()) {
+				var keys = new BulkKeys(arena.allocate((long) capacity * TripleIndex.MAX_KEY_LENGTH).asByteBuffer(),
+						new byte[capacity], parallel);
+				return appendSortedTuples(index, specification, source, capacity, keys);
+			}
+		}
+		return appendSortedTuples(index, specification, source, batchRecords, null);
+	}
+
+	private long appendSortedTuples(TripleIndex index, String specification, LmdbNativeBulkStore.QuadSource source,
+			int batchRecords, BulkKeys keys) throws IOException {
 		long[] batch = new long[Math.multiplyExact(batchRecords, 4)];
 		long[] tuple = new long[4];
 		long[] previousTuple = new long[4];
@@ -1026,7 +1043,11 @@ class TripleStore implements Closeable {
 			if (count == 0) {
 				continue;
 			}
-			lastCommittedKey = appendBulkIndexBatch(index, specification, batch, count, lastCommittedKey);
+			BulkKeys prepared = count >= MIN_PARALLEL_KEY_ROWS ? keys : null;
+			if (prepared != null) {
+				prepared.encode(index, specification, batch, count);
+			}
+			lastCommittedKey = appendBulkIndexBatch(index, specification, batch, count, lastCommittedKey, prepared);
 			uniqueStatements += count;
 		}
 		return uniqueStatements;
@@ -1082,7 +1103,7 @@ class TripleStore implements Closeable {
 			if (count == 0) {
 				continue;
 			}
-			lastCommittedKey = appendBulkIndexBatch(index, specification, batch, count, lastCommittedKey);
+			lastCommittedKey = appendBulkIndexBatch(index, specification, batch, count, lastCommittedKey, null);
 			uniqueStatements += count;
 		}
 		return uniqueStatements;
@@ -1160,8 +1181,31 @@ class TripleStore implements Closeable {
 		};
 	}
 
+	// Fixed slots keep worker writes disjoint. The writer reuses the same keys across map growth retries.
+	private record BulkKeys(ByteBuffer bytes, byte[] lengths, LmdbNativeBulkStore.ParallelQuadSource source) {
+		void encode(TripleIndex index, String specification, long[] batch, int count) throws IOException {
+			int s = specification.indexOf('s');
+			int p = specification.indexOf('p');
+			int o = specification.indexOf('o');
+			int c = specification.indexOf('c');
+			Arrays.fill(lengths, 0, count, (byte) 0);
+			source.encode(count, (start, end) -> {
+				Objects.checkFromToIndex(start, end, count);
+				ByteBuffer target = bytes.duplicate();
+				for (int row = start; row < end; row++) {
+					int offset = row * 4;
+					int position = row * TripleIndex.MAX_KEY_LENGTH;
+					target.position(position);
+					index.toKey(target, batch[offset + s], batch[offset + p], batch[offset + o], batch[offset + c]);
+					lengths[row] = (byte) (target.position() - position);
+				}
+				return end - start;
+			});
+		}
+	}
+
 	private byte[] appendBulkIndexBatch(TripleIndex index, String specification, long[] batch, int count,
-			byte[] lastCommittedKey) throws IOException {
+			byte[] lastCommittedKey, BulkKeys prepared) throws IOException {
 		long reservation = Math.multiplyExact((long) count, 128L);
 		while (true) {
 			reserveWriteCapacity(reservation);
@@ -1171,7 +1215,7 @@ class TripleStore implements Closeable {
 			tripleMutation = true;
 			try {
 				byte[] finalKey = appendBulkIndexBatchInTransaction(index, specification, batch, count,
-						lastCommittedKey);
+						lastCommittedKey, prepared);
 				endTransaction(true);
 				return finalKey;
 			} catch (MapFullException e) {
@@ -1191,7 +1235,7 @@ class TripleStore implements Closeable {
 	}
 
 	private byte[] appendBulkIndexBatchInTransaction(TripleIndex index, String specification, long[] batch, int count,
-			byte[] lastCommittedKey) throws IOException {
+			byte[] lastCommittedKey, BulkKeys prepared) throws IOException {
 		int subjectPosition = specification.indexOf('s');
 		int predicatePosition = specification.indexOf('p');
 		int objectPosition = specification.indexOf('o');
@@ -1202,7 +1246,8 @@ class TripleStore implements Closeable {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			MDBVal keyVal = MDBVal.malloc(stack);
 			MDBVal dataVal = MDBVal.calloc(stack);
-			ByteBuffer keyBuffer = stack.malloc(TripleIndex.MAX_KEY_LENGTH);
+			ByteBuffer keyBuffer = prepared == null ? stack.malloc(TripleIndex.MAX_KEY_LENGTH)
+					: prepared.bytes.duplicate();
 			for (int row = 0; row < count; row++) {
 				int offset = row * 4;
 				long subject = batch[offset + subjectPosition];
@@ -1212,9 +1257,18 @@ class TripleStore implements Closeable {
 				if (valueStore != null) {
 					valueStore.requireValidBulkObject(object);
 				}
-				keyBuffer.clear();
-				index.toKey(keyBuffer, subject, predicate, object, context);
-				keyBuffer.flip();
+				if (prepared == null) {
+					keyBuffer.clear();
+					index.toKey(keyBuffer, subject, predicate, object, context);
+					keyBuffer.flip();
+				} else {
+					int length = prepared.lengths[row];
+					if (length == 0) {
+						throw new IOException("Missing encoded key for " + specification + " at row " + row);
+					}
+					int position = row * TripleIndex.MAX_KEY_LENGTH;
+					keyBuffer.limit(position + length).position(position);
+				}
 				if (previousKeyLength > 0 && compareUnsignedKey(previousKey, previousKeyLength, keyBuffer) >= 0) {
 					throw new IOException("Unsigned tuple order does not match encoded LMDB key order for "
 							+ specification);
@@ -2607,6 +2661,24 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	record Status(LmdbStore.EnvironmentStatus environment, long explicit, long inferred) {
+	}
+
+	Status status() throws IOException {
+		return txnManager.doWith((stack, txn) -> {
+			var active = generation(mdb_txn_id(txn)).indexes;
+			TripleIndex primary = active.getFirst();
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, primary.getDB(true), stat));
+			long explicit = stat.ms_entries();
+			E(mdb_stat(txn, primary.getDB(false), stat));
+			MDBEnvInfo info = MDBEnvInfo.malloc(stack);
+			E(mdb_env_info(env, info));
+			return new Status(LmdbStore.EnvironmentStatus.from(active, dir, info, pageSize), explicit,
+					stat.ms_entries());
+		});
+	}
+
 	Map<String, LmdbStore.LmdbDatabaseStats> getLmdbStats() throws IOException {
 		return txnManager.doWith((stack, txn) -> {
 			Map<String, LmdbStore.LmdbDatabaseStats> stats = new LinkedHashMap<>();
@@ -3397,7 +3469,8 @@ class TripleStore implements Closeable {
 			writeTxn = 0;
 			result = mdb_txn_commit(transaction);
 			if (result == MDB_SUCCESS) {
-				if (expectedNativeTransactionId >= 0L) {
+				// A transaction that changed nothing leaves the native transaction number as it was.
+				if (expectedNativeTransactionId >= 0L && lastTransactionId() == ownedTransaction) {
 					expectedNativeTransactionId = ownedTransaction;
 				}
 				nativeCommitGeneration.incrementAndGet();
@@ -6848,7 +6921,7 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	/** The commit log mirroring {@link #getDataRevision()}; its head equals the data revision at every point. */
+	/** The confirmed log head advances after the physical commit, just before {@link #getDataRevision()}. */
 	AdjacencyCommitLog adjacencyCommitLog() {
 		return adjacencyCommitLog;
 	}
@@ -6905,7 +6978,8 @@ class TripleStore implements Closeable {
 			CompletableFuture<LmdbDirectAdjacencyCommitDelta.SealedDirectDelta> sealing = directAdjacencyCommitDelta
 					.sealAsync(nextRevision);
 			// the commit log stages the seal; it becomes the log head only when the physical commit succeeds
-			adjacencyCommitLog.stage(nextRevision, sealing);
+			adjacencyCommitLog.stage(nextRevision, sealing,
+					valueStore == null ? null : valueStore.currentValueAssociation());
 			if (directAdjacencyCommitListener != null) {
 				prepared = directAdjacencyCommitListener.prepareAsync(sealing, nextRevision);
 			}

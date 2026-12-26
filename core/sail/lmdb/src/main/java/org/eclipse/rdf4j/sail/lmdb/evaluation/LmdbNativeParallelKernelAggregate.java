@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.Morsel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeComposedKernelPartitions.UnionWindow;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.KernelGroupLayout;
@@ -112,6 +113,8 @@ final class LmdbNativeParallelKernelAggregate {
 	/** Bounds how many detached group states may be waiting for the coordinator from one worker. */
 	static final int PARTIAL_BATCH_GROUPS = 32;
 	private static final int RANGES_PER_WORKER = 4;
+	private static final int DICTIONARY_KEYS_PER_RANGE = 32 * 1024;
+	static final int MAX_LOCALITY_RANGES = 65_536;
 	private static final String SELECTED_OPERATOR_METRIC = "nativeIrSelectedOperatorActual";
 	private static final String PARTITION_COUNT_METRIC = "nativeIrParallelPartitionCountActual";
 	private static final String WORKERS_STARTED_METRIC = "nativeIrParallelWorkersStartedActual";
@@ -159,7 +162,7 @@ final class LmdbNativeParallelKernelAggregate {
 	}
 
 	static boolean enabled() {
-		return !"false".equals(System.getProperty(ENABLED_PROPERTY));
+		return LmdbRuntimeProperties.active().irAggregateParallelEnabled();
 	}
 
 	/** A partitioned adjacency still visits its root keys even when few reach the reducer. */
@@ -857,8 +860,7 @@ final class LmdbNativeParallelKernelAggregate {
 		for (NativeLmdbQuerySource.NativeAdjacency edge : queryMatrix.edges) {
 			estimatedWork = Math.addExact(estimatedWork, edge.keyCount());
 		}
-		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
-				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
+		long threshold = LmdbRuntimeProperties.active().prefixRunParallelMinEstimate();
 		boolean forcedTypeMatrix = LmdbNativeForceableStrategies.forces(
 				LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy(),
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_PARALLEL,
@@ -2230,7 +2232,7 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 				lexicalWork |= (output.kind == LmdbNativeKernelIr.AGG_MIN_ID
 						|| output.kind == LmdbNativeKernelIr.AGG_MAX_ID)
-						&& rootAliases.get(output.col);
+						&& rootAliases.get(output.col) || output.lexicalInput != null;
 			}
 			default -> {
 				return false;
@@ -2276,6 +2278,13 @@ final class LmdbNativeParallelKernelAggregate {
 		if (byWork > count) {
 			// Clamp before multiplying. The ordinal and the telemetry count both use an int.
 			long split = Math.min(count, Integer.MAX_VALUE) * workers;
+			// Incoming roots are already in ID order. Keep consecutive claims close even when the
+			// dictionary dwarfs the worker count. Bound kernel reopens and retain the original
+			// skew split for small inputs and unknown populations.
+			if (workers > 1 && dictionaryKeys != Long.MAX_VALUE) {
+				long nearby = 1 + (dictionaryKeys - 1) / DICTIONARY_KEYS_PER_RANGE;
+				split = Math.max(split, Math.min(nearby, MAX_LOCALITY_RANGES));
+			}
 			count = Math.min(units, Math.min(byWork, split));
 		}
 		return new OrdinalWindows(units, (int) Math.min(Integer.MAX_VALUE, count), directory);
@@ -2285,7 +2294,7 @@ final class LmdbNativeParallelKernelAggregate {
 
 	private static KeyWindows aggregateDonation(LmdbNativeKernelLowering.Lowered lowered, RowState row,
 			OrdinalWindows ranges, int workers) {
-		int keys = Integer.getInteger(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, 0);
+		int keys = LmdbRuntimeProperties.active().nativeParallelDonationWindowKeys();
 		if (keys <= 0 || row.encounterOrderRequired || row.remainingDemand().bounded()
 				|| lowered.bindings.kernelResiduals.length != 0
 				|| !(lowered.kernel.terminal instanceof Aggregate aggregate)
@@ -2327,9 +2336,13 @@ final class LmdbNativeParallelKernelAggregate {
 		// Page, dictionary and externally ordered partitions have their own unit or ordinal contracts.
 		boolean weightRoots = !splitDictionary && orderedInput == null && partitionPlan != null
 				&& !partitionPlan.usesPages() && rootAdjacency >= 0;
-		OrdinalWindows ranges = rootTasks ? null
+		OrdinalWindows initial = rootTasks ? null
 				: aggregateWindows(units, threads, splitDictionary ? rootKeys : 0L,
 						weightRoots ? directory : null);
+		OrdinalWindows ranges = !rootTasks && rootAdjacency >= 0 && partitionPlan != null
+				&& partitionPlan.usesPages() && LmdbNativeKernelPartitions.integerShardFilter(lowered, true)
+						? initial.alignToShards(directory, threads)
+						: initial;
 		ConcurrentLinkedQueue<RootTask> taskQueue = rootTasks ? new ConcurrentLinkedQueue<>() : null;
 		if (composedWork != null) {
 			for (int index = 0; index < composedWork.size(); index++) {
@@ -3665,7 +3678,7 @@ final class LmdbNativeParallelKernelAggregate {
 		if (isMemoryRefusal(problem)) {
 			return debugDecline(explainTarget, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 		}
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-aggregate-parallel] fallback: " + problem);
 		}
 		return null;
@@ -4197,7 +4210,7 @@ final class LmdbNativeParallelKernelAggregate {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL, reason);
 		LmdbNativeExplain.setRuntimeMetric(explainTarget, DECLINE_REASON_METRIC, reason);
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[ir-aggregate-parallel] decline: " + reason);
 		}
 		return null;
@@ -4378,6 +4391,8 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeExplain.setRuntimeMetric(target, VALUE_FILTER_EVALUATIONS_METRIC,
 					total.valueFilterEvaluations());
 			LmdbNativeExplain.setRuntimeMetric(target, PLAN_ROWS_OPENS_METRIC, total.planRowsOpens());
+			LmdbNativeKernelExecution.publishKernelEntries(target, total);
+			LmdbNativeKernelExecution.publishWildcardWork(target, total);
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_COUNTERS_METRIC, render(workerCounters));
 			LmdbNativeExplain.setRuntimeMetric(target, WORKER_OVERLAP_NANOS_METRIC, workerOverlapNanos());
 			long mergeNanos = mergeStartNanos == 0L ? 0L : Math.max(0L, System.nanoTime() - mergeStartNanos);

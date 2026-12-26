@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 
 @Experimental
 final class RowState implements LmdbNativeSlotReader {
@@ -40,6 +41,7 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	private static final AtomicLong FALLBACK_SOLUTION_IDENTITIES = new AtomicLong(1L);
+	private final LmdbRuntimeProperties properties;
 	final NativeLmdbQuerySource source;
 	private NativeLmdbQuerySource.CursorCancellation cursorCancellation;
 	final NativeSlotLayout layout;
@@ -67,9 +69,12 @@ final class RowState implements LmdbNativeSlotReader {
 	NativeLmdbQuerySource.AdjacencyAccessObserver probeWorkObserver;
 	/** Scratch-row-only mandate for a bounded, snapshot-pinned LMDB sweep. */
 	boolean directLmdbSweep;
+	LmdbNativePageProgram pageProgram;
 	PathResultMemo pathEstimateMemos;
 	/** Replay the ordinary generic source order without mandating adjacency or LMDB. */
 	boolean encounterOrderRequired;
+	/** A reducer observes the original scan direction even when it can consume grouped rows. */
+	boolean preserveScanDirection;
 	NativeRowDemand demand = NativeRowDemand.ALL;
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
@@ -108,6 +113,11 @@ final class RowState implements LmdbNativeSlotReader {
 	/** Installed only by the separately arbitrated internal hash alternative. */
 	boolean hashedExpressionDomains;
 
+	// Standalone rows can be prepared before activation and subsequently used in different evaluations.
+	LmdbRuntimeProperties properties() {
+		return properties != null ? properties : LmdbRuntimeProperties.active();
+	}
+
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base) {
 		this(source, layout, base, null, null, NativeCancellationToken.forSource(source));
 	}
@@ -137,8 +147,10 @@ final class RowState implements LmdbNativeSlotReader {
 			NativeCancellationToken cancellation) {
 		this.source = source;
 		if (source instanceof SyntheticValueSource synthetic && synthetic.executionContext() != null) {
+			this.properties = synthetic.executionContext().properties;
 			this.memoryScope = synthetic.executionContext().memoryScope();
 		} else {
+			this.properties = null;
 			this.memoryScope = new LmdbNativeQueryMemoryScope();
 		}
 		this.layout = layout;
@@ -168,6 +180,7 @@ final class RowState implements LmdbNativeSlotReader {
 	 */
 	private RowState(RowState original, long inputMask, int lexicalDepth, boolean encounterOrder) {
 		this.source = original.source;
+		this.properties = original.properties;
 		this.cursorCancellation = original.cursorCancellation;
 		this.layout = original.layout;
 		this.base = original.base;
@@ -189,6 +202,7 @@ final class RowState implements LmdbNativeSlotReader {
 		this.directLmdbSweep = original.directLmdbSweep;
 		this.pathEstimateMemos = original.pathEstimateMemos;
 		this.encounterOrderRequired = encounterOrder;
+		this.preserveScanDirection = original.preserveScanDirection;
 		this.demand = original.demand;
 		this.demandRowsConsumed = original.demandRowsConsumed;
 		this.terminalKernelOutput = original.terminalKernelOutput;
@@ -505,6 +519,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.preserveScanDirection = preserveScanDirection;
 		copy.demand = demand;
 		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
@@ -548,6 +563,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.preserveScanDirection = preserveScanDirection;
 		copy.parallelOwnership = parallelOwnership;
 		return copy;
 	}
@@ -595,6 +611,7 @@ final class RowState implements LmdbNativeSlotReader {
 		lexicalScopeDepth = parent.lexicalScopeDepth;
 		logicalSolutionIdentity = parent.logicalSolutionIdentity;
 		encounterOrderRequired = parent.encounterOrderRequired;
+		preserveScanDirection = parent.preserveScanDirection;
 		parallelOwnership = parent.parallelOwnership;
 	}
 

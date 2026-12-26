@@ -13,17 +13,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 const { createMemoryRowStore } = require('./explore-section-fixtures.js');
 
 const exploreSource = path.resolve(__dirname, '../../../main/frontend/classic/explore.ts');
 
 function loadExploreController() {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-explore-local-pages-'));
+    const directory = temporaryScriptDirectory('rdf4j-explore-local-pages-');
     const output = path.join(directory, 'explore.js');
     const compilation = spawnSync('tsc', [
         ...classicCompilerOptions(),

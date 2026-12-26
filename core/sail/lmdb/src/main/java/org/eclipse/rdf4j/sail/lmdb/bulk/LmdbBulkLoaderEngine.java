@@ -115,7 +115,7 @@ final class LmdbBulkLoaderEngine {
 					workspace.completePhase(BulkLoadPhase.STAGE_INPUTS);
 				}
 
-				ResolvedIdQuadSpool statements;
+				StatementCheckpoint statements;
 				ResolvedValueRecords resolvedValues = null;
 				if (workspace.phaseComplete(BulkLoadPhase.RESOLVE_IDS)) {
 					statements = workspace.resolvedStatements();
@@ -169,13 +169,11 @@ final class LmdbBulkLoaderEngine {
 					workspace.reclaimAfterDictionary();
 
 					workspace.startPhase(BulkLoadPhase.RESOLVE_IDS);
-					statements = ResolvedIdQuadSpool.build(staged, dictionary, workspace.directory(),
-							loader.maxOpenFiles(), loader.memoryBudgetBytes(), workspace.compression(),
-							loader.cancellationSignal(), scheduler, loader.newPartitionConcurrencyController());
-					resolvedValues = ResolvedValueRecords.build(dictionary, workspace.directory(),
+					statements = StatementCheckpoint.build(loader, staged, dictionary, workspace, scheduler);
+					resolvedValues = ResolvedValueRecords.buildAdaptive(dictionary, workspace.directory(),
 							loader.maxOpenFiles(), loader.memoryBudgetBytes(), workspace.format(loader.config()),
 							workspace.compression(), loader.cancellationSignal(), scheduler,
-							loader.newPartitionConcurrencyController());
+							loader.newPartitionConcurrencyController(), statements.ranges() != null);
 					workspace.recordResolved(statements, resolvedValues);
 					workspace.progress(Math.addExact(statements.statements(), resolvedValues.records()), 0L);
 					workspace.completePhase(BulkLoadPhase.RESOLVE_IDS);
@@ -194,7 +192,8 @@ final class LmdbBulkLoaderEngine {
 					}
 					nativeValueRecords = ValueStoreBulkRecords.build(resolvedValues, workspace.directory(),
 							loader.memoryBudgetBytes(), loader.maxOpenFiles(), workspace.compression(),
-							loader.cancellationSignal(), scheduler, workspace.format(loader.config()));
+							loader.cancellationSignal(), scheduler, workspace.format(loader.config()),
+							loader.config().useValueHashCache());
 					workspace.recordNativeRecords(nativeValueRecords);
 					workspace.progress(nativeRecordCount(nativeValueRecords), 0L);
 					workspace.completePhase(BulkLoadPhase.BUILD_NATIVE_RUNS);
@@ -214,7 +213,7 @@ final class LmdbBulkLoaderEngine {
 							workspace.completePhase(BulkLoadPhase.WRITE_GENERATION);
 							workspace.startPhase(BulkLoadPhase.VALIDATE_GENERATION);
 						}, valueCapacity, tripleCapacity, workspace.maximumCanonicalValueBytes(),
-						workspace.progressReporter());
+						workspace.progressReporter(), workspace.allocationEnds());
 				checkCancelled(loader);
 				loader.preparedGenerationWriter().write(generation.directory(), writeResult.preparedConfig());
 				checkCancelled(loader);
@@ -301,7 +300,7 @@ final class LmdbBulkLoaderEngine {
 	private static void parse(LmdbBulkLoader loader, BulkLoadWorkspace workspace, CanonicalStatementStager stager,
 			InputStream input, String baseUri, RDFFormat format, byte[] blankNodeScope) throws IOException {
 		if (useFastParser(loader, format)) {
-			FastNTriplesParser fastParser = new FastNTriplesParser(format, loader.cancellationSignal());
+			FastNTriplesParser fastParser = loader.fastParser(format);
 			fastParser.blankNodeScope(blankNodeScope);
 			fastParser.parse(input, (subject, predicate, object, context) -> {
 				stager.writeCanonicalStatement(subject, predicate, object, context);
@@ -370,7 +369,7 @@ final class LmdbBulkLoaderEngine {
 		if (FastNTriplesParser.supports(format)) {
 			return true;
 		}
-		if (loader.parserMode() == LmdbBulkLoader.ParserMode.FAST) {
+		if (loader.parserMode() != LmdbBulkLoader.ParserMode.AUTO) {
 			throw new IOException("Fast parser only supports N-Triples and N-Quads");
 		}
 		return false;

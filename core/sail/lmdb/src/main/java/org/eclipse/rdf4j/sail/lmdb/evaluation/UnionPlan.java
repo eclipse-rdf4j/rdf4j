@@ -213,6 +213,10 @@ final class FilterPlan implements SlotPlan {
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
+		var pages = LmdbNativePageFilterCursor.tryOpen(arg, filter, filterMask, row);
+		if (pages != null) {
+			return pages;
+		}
 		LmdbNativeFactorCursor grouped = openFactors(row);
 		if (grouped != null)
 			return LmdbNativeFactorRows.asRows(grouped, row);
@@ -244,6 +248,10 @@ final class FilterPlan implements SlotPlan {
 
 	@Override
 	public BatchCursor openBatch(RowState row, int capacity) throws IOException {
+		var pages = LmdbNativePageFilterCursor.tryOpen(arg, filter, filterMask, row);
+		if (pages != null) {
+			return pages;
+		}
 		long reads = groupedReadMask();
 		if (reads < 0L) {
 			RowCursor input = LmdbNativeFactorAlgebra.logical(LmdbNativeFactorAlgebra.openOrdered(arg, row), row);

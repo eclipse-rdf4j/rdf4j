@@ -19,7 +19,9 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -50,6 +52,79 @@ import jdk.jfr.StackTrace;
 public final class KernelRuntime {
 
 	private KernelRuntime() {
+	}
+
+	private static final long BYTE_HIGH = 0x8080808080808080L;
+	private static final long BYTE_ONES = 0x0101010101010101L;
+
+	/**
+	 * Count code points in a short string payload, or decline a malformed encoding. Generated kernels and interpreted
+	 * expressions use the same validation. The caller must still establish ID ownership and format.
+	 */
+	@InternalUseOnly
+	public static int packedStringLength(long value) {
+		int size = (int) value & 0xff;
+		long bytes = value >>> 8;
+		if (size > 6 || (bytes >>> (size * 8)) != 0) {
+			return -1;
+		}
+		long high = bytes & BYTE_HIGH;
+		if (high == 0) {
+			return size;
+		}
+		long continuation = high & ~(bytes << 1);
+		long leads = high ^ continuation;
+		long triples = leads & (bytes << 2);
+		long quads = triples & (bytes << 3);
+		// Each lead needs a following continuation, plus one for 111xxxxx and another for 1111xxxx.
+		// Compare one lane to the left so a missing final byte is observable even at the low end.
+		if ((continuation << 8) != (leads | (triples >>> 8) | (quads >>> 16))
+				|| (leads & ~atLeast(bytes, 0xc2)) != 0 || atLeast(bytes, 0xf5) != 0) {
+			return -1;
+		}
+		if (triples != 0) {
+			// E0 A0..BF and F0 90..BF exclude overlong forms. ED and F4 cap surrogates and U+10FFFF.
+			long e0 = triples & ~atLeast(bytes, 0xe1);
+			long ed = atLeast(bytes, 0xed) & ~atLeast(bytes, 0xee);
+			long f0 = quads & ~atLeast(bytes, 0xf1);
+			long f4 = atLeast(bytes, 0xf4);
+			long nextA0 = atLeast(bytes, 0xa0) << 8;
+			long next90 = atLeast(bytes, 0x90) << 8;
+			if (((e0 & ~nextA0) | (ed & nextA0) | (f0 & ~next90) | (f4 & next90)) != 0) {
+				return -1;
+			}
+		}
+		return size - Long.bitCount(continuation);
+	}
+
+	/**
+	 * Returns a nonnegative sort key in Java string order for a short string payload, or -1 for invalid UTF-8. The
+	 * encoder and page reducers compare these keys without materializing labels.
+	 */
+	@InternalUseOnly
+	public static long packedStringOrderKey(long bits) {
+		if (packedStringLength(bits) < 0) {
+			return -1L;
+		}
+		// Left-align big-endian UTF-8. Length breaks ties between a prefix and that prefix followed by NUL.
+		int length = (int) bits & 255;
+		long bytes = bits >>> 8;
+		long key = bytes << (7 - length) * 8 | length;
+		if ((bytes & 0x808080808080L) != 0) {
+			// Match String.compareTo: UTF-16 surrogate pairs precede U+E000..U+FFFF.
+			for (int lane = 48; lane >= 8; lane -= 8) {
+				long lead = key >>> lane & 255;
+				if (lead >= 0xee) {
+					key += (lead >= 0xf0 ? -2L : 5L) << lane;
+				}
+			}
+		}
+		return key;
+	}
+
+	// Thresholds are in 0x81..0xff. Adding at most 127 to each low seven bits cannot carry across lanes.
+	private static long atLeast(long bytes, int threshold) {
+		return bytes & BYTE_HIGH & ((bytes & ~BYTE_HIGH) + (256 - threshold) * BYTE_ONES);
 	}
 
 	/** Reads a context from its physical proof before requesting any mixed-span payload. */
@@ -324,6 +399,26 @@ public final class KernelRuntime {
 		@InternalUseOnly
 		public boolean tryReserveIfAvailable(long bytes) {
 			return tryReserve(bytes, true);
+		}
+
+		private boolean tryReserveCache(long bytes, LongSupplier discard) {
+			if (closed || completedResult) {
+				return false;
+			}
+			if (ledger == null) {
+				return true;
+			}
+			if (reservation == null) {
+				reservation = ledger.reserveIfAvailable(0L);
+			}
+			if (reservation == null || !reservation.tryGrowCacheIfAvailable(bytes, discard)) {
+				recordRefusal(bytes);
+				return false;
+			}
+			if (observeUsage) {
+				peakBytes = Math.max(peakBytes, reservation.bytes());
+			}
+			return true;
 		}
 
 		private boolean tryReserve(long bytes, boolean onlyAvailable) {
@@ -854,6 +949,47 @@ public final class KernelRuntime {
 			throw new AllocationDeniedException();
 		}
 		return (int) capacity;
+	}
+
+	private static final long[] BUILDING_MEMBERSHIP = new long[0];
+
+	/** Bind a private sorted copy for a residual ID guard. Only the index positions belong to the compiled shape. */
+	@InternalUseOnly
+	public static LongPredicate bindMembership(long[] constants, int[] indices, AggregateMemory memory) {
+		long bytes = aggregateArrayBytes(indices.length, Long.BYTES);
+		// Publish the eviction hook with the charge, before allocating or sorting outside the manager lock.
+		var index = new AtomicReference<>(BUILDING_MEMBERSHIP);
+		if (!memory.tryReserveCache(bytes, () -> {
+			index.set(null);
+			return bytes;
+		})) {
+			return value -> containsConstant(value, constants, indices);
+		}
+		long[] sorted = new long[indices.length];
+		for (int i = 0; i < indices.length; i++) {
+			sorted[i] = constants[indices[i]];
+		}
+		if (index.get() != null) {
+			Arrays.sort(sorted);
+			// Eviction during construction must never resurrect an uncharged index.
+			index.compareAndSet(BUILDING_MEMBERSHIP, sorted);
+		}
+		return value -> {
+			long[] current = index.get();
+			return current == null ? containsConstant(value, constants, indices)
+					: Arrays.binarySearch(current, value) >= 0;
+		};
+	}
+
+	/** Both execution engines keep the original comparison semantics when the optional index is refused or evicted. */
+	@InternalUseOnly
+	public static boolean containsConstant(long value, long[] constants, int[] indices) {
+		for (int index : indices) {
+			if (constants[index] == value) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Returns the checked footprint used for one primitive aggregate array. */

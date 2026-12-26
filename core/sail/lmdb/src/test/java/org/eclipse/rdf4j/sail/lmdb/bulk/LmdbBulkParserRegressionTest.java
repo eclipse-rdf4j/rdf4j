@@ -180,22 +180,47 @@ class LmdbBulkParserRegressionTest {
 				new LmdbBulkLoader.PathInput(compressed, RDFFormat.NQUADS, "urn:bom:first:"),
 				new LmdbBulkLoader.PathInput(plain, RDFFormat.NQUADS, "urn:bom:second:"));
 
-		for (String variant : List.of("serial-fast", "serial-auto", "parallel-auto", "rio")) {
+		for (String variant : List.of("serial-fast", "serial-auto", "parallel-auto", "parallel-trusted", "rio")) {
 			LmdbBulkLoader.ParserMode mode = switch (variant) {
+			case "parallel-trusted" -> LmdbBulkLoader.ParserMode.TRUSTED;
 			case "serial-fast" -> LmdbBulkLoader.ParserMode.FAST;
 			case "serial-auto", "parallel-auto" -> LmdbBulkLoader.ParserMode.AUTO;
 			default -> LmdbBulkLoader.ParserMode.RIO;
 			};
-			int workers = variant.equals("parallel-auto") ? 4 : 1;
+			int workers = variant.startsWith("parallel-") ? 4 : 1;
 			Path target = target("bom-" + variant, RDFFormat.NQUADS, mode, workers);
 			LmdbBulkLoader bulkLoader = loader(target, mode, workers);
-			if (variant.equals("parallel-auto")) {
+			if (variant.startsWith("parallel-")) {
 				assertTrue(ParallelStager.applicable(bulkLoader, List.of(RDFFormat.NQUADS)));
 			}
 			LmdbBulkLoader.Result result = bulkLoader.load(inputs);
 			assertEquals(expected.size(), result.parsedStatements(), variant);
 			assertEquals(expected, read(target), variant);
 		}
+	}
+
+	@Test
+	void trustedInputRequiresExplicitOptInAndCannotBypassRecoveryChecks() throws IOException {
+		Path target = temporaryDirectory.resolve("trusted");
+		byte[] invalid = "<urn:s> <urn:p> \"unfinished .\n".getBytes(UTF_8);
+		LmdbBulkLoader trusted = loader(target, LmdbBulkLoader.ParserMode.TRUSTED, 3);
+		assertThrows(RDFParseException.class,
+				() -> trusted.load(new ByteArrayInputStream(invalid), "urn:test:", RDFFormat.NTRIPLES));
+		assertTrue(Files.notExists(target));
+		assertEquals(LmdbBulkLoader.ParserMode.TRUSTED,
+				UnfinishedBulkLoad.find(target).orElseThrow().settings().orElseThrow().parserMode());
+		IOException conflict = assertThrows(IOException.class,
+				() -> loader(target, LmdbBulkLoader.ParserMode.AUTO, 3)
+						.load(new ByteArrayInputStream(invalid), "urn:test:", RDFFormat.NTRIPLES));
+		assertTrue(conflict.getMessage().contains("trusted-input"), conflict.getMessage());
+	}
+
+	@Test
+	void trustedParserNeverFallsBackToRio() {
+		LmdbBulkLoader trusted = loader(temporaryDirectory.resolve("trusted"), LmdbBulkLoader.ParserMode.TRUSTED, 3);
+		IOException error = assertThrows(IOException.class,
+				() -> trusted.load(new ByteArrayInputStream(new byte[0]), "urn:test:", RDFFormat.TURTLE));
+		assertTrue(error.getMessage().contains("N-Triples and N-Quads"), error.getMessage());
 	}
 
 	@Test

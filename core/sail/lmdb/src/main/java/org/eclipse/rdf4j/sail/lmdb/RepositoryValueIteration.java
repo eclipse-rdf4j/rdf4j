@@ -37,10 +37,12 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.InternedIRI;
 import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.ResultSnapshotLayout;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.features.SailResultValueExtractor;
@@ -65,6 +67,8 @@ final class RepositoryValueIteration<T>
 		 *         {@link #PULL_UNAVAILABLE} when this pull has to go through {@code hasNext()} and {@code next()}
 		 */
 		Object pullRepositoryRow();
+
+		void drainWriterRows(WriterBindingSet view, WriterBindingSet.Batch destination, int maximumRows);
 	}
 
 	static final Object PULL_UNAVAILABLE = new Object();
@@ -113,6 +117,9 @@ final class RepositoryValueIteration<T>
 	private ValueResolutionScope flatScope;
 	private T row;
 	private boolean rowReady;
+	private BindingSet packedSnapshot;
+	private WriterBindingSet writerView;
+	private Value[] packedPreparation;
 
 	RepositoryValueIteration(CloseableIteration<? extends T> source, SailResultValueExtractor<T> extractor,
 			ValueStore store, ValueResolutionScope transactionScope, Consumer<RepositoryValueIteration<?>> onClose) {
@@ -151,7 +158,7 @@ final class RepositoryValueIteration<T>
 		if (ready != null && rowReady && !attention && !Thread.currentThread().isInterrupted()) {
 			row = null;
 			rowReady = false;
-			return ready;
+			return handOver(ready);
 		}
 		if (!beginCall()) {
 			throw new NoSuchElementException();
@@ -165,7 +172,7 @@ final class RepositoryValueIteration<T>
 			T result = row;
 			row = null;
 			rowReady = false;
-			return result;
+			return handOver(result);
 		} catch (RuntimeException | Error caught) {
 			failure = caught;
 			closeAfterFailure(caught);
@@ -173,6 +180,12 @@ final class RepositoryValueIteration<T>
 		} finally {
 			endCall(failure);
 		}
+	}
+
+	/** An application may take a row prepared by the reporting cursor through the original result instead. */
+	@SuppressWarnings("unchecked")
+	private T handOver(T result) {
+		return result instanceof WriterBindingSet view && !view.isPulling() ? (T) view.snapshot() : result;
 	}
 
 	/** Whether {@link #next()} only hands over the row that {@link #hasNext()} resolved and detached. */
@@ -223,6 +236,22 @@ final class RepositoryValueIteration<T>
 			sourceEnded = true;
 			close();
 			return false;
+		}
+		if (packedSnapshot != null) {
+			boolean owned = packedSnapshot == sourceRow;
+			Value[] roots = packedPreparation;
+			packedSnapshot = null;
+			packedPreparation = null;
+			if (owned) {
+				// This final projection already owns its array. Only newly captured handles may still be cold.
+				if (roots != null && !resolveFlat(roots)) {
+					resolveWaves(Arrays.asList(roots));
+				}
+				checkActive();
+				row = sourceRow;
+				rowReady = true;
+				return true;
+			}
 		}
 		NativeProjectedBindingSet projected = extractor == SailResultValueExtractor.BINDING_SETS
 				&& sourceRow instanceof NativeProjectedBindingSet nativeRow ? nativeRow : null;
@@ -300,6 +329,43 @@ final class RepositoryValueIteration<T>
 
 	boolean isClosed() {
 		return closed.get();
+	}
+
+	/** The corresponding pull must return this exact snapshot before it can use the preparation proof. */
+	void packedSnapshot(BindingSet snapshot, Value[] preparation) {
+		packedSnapshot = snapshot;
+		packedPreparation = preparation;
+	}
+
+	synchronized void enableWriterRows(WriterBindingSet view) {
+		// A nested report from the output stream must not overwrite the row the outer writer is still reading.
+		if (writerView == null && !closed.get()) {
+			writerView = view;
+			view.enableBatch(this::drainWriterRows);
+		}
+	}
+
+	private synchronized void drainWriterRows(WriterBindingSet.Batch destination, int maximumRows) {
+		DirectSource direct = directSource;
+		if (direct == null || rowReady || sourceEnded || activeCalls != 0 || sourcePull.inUse || !beginCall()) {
+			return;
+		}
+		Throwable failure = null;
+		try {
+			checkActive();
+			direct.drainWriterRows(writerView, destination, maximumRows);
+			checkActive();
+		} catch (RuntimeException | Error caught) {
+			failure = caught;
+			closeAfterFailure(caught);
+			throw caught;
+		} finally {
+			endCall(failure);
+		}
+	}
+
+	WriterBindingSet writerView() {
+		return writerView != null && activeCalls == 1 && writerView.isPulling() ? writerView : null;
 	}
 
 	/** A repository pull already owns cold values until its complete current-row wave finishes. */
@@ -1062,6 +1128,9 @@ final class RepositoryValueIteration<T>
 			retired = List.copyOf(scopes.values());
 			scopes.clear();
 			arraySnapshotLayout = null;
+			packedSnapshot = null;
+			packedPreparation = null;
+			writerView = null;
 			row = null;
 			rowReady = false;
 		}

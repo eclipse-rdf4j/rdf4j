@@ -597,6 +597,54 @@ class ValueStoreCountAuthorityTest {
 		assertEquals(-1L, ReferenceCountProof.trustedNextId(ByteBuffer.wrap(proof), generation, 42L));
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "invalidate", "clear", "batch", "exact" })
+	void retriesMapFullWhileWritingAllocationProof(String target) throws Exception {
+		File values = directory.resolve("values").toFile();
+		var config = new LmdbStoreConfig().setAutoGrow(true);
+		var factory = SimpleValueFactory.getInstance();
+		var iri = factory.createIRI("urn:authority:owner");
+		long id;
+		try (ClosingValueStore store = new ClosingValueStore(values, config)) {
+			store.startTransaction(true);
+			id = store.storeValue(iri);
+			store.storeValue(factory.createLiteral("owner", iri));
+			store.commit();
+			var armed = new AtomicBoolean(target.equals("invalidate"));
+			var injected = new AtomicBoolean();
+			store.setReferenceCountMaintenanceObserver(phase -> {
+				if ((target.equals("batch") && phase.equals("cleared"))
+						|| (target.equals("exact") && phase.equals("batch"))) {
+					armed.set(true);
+				}
+			});
+			try (MockedStatic<LMDB> ignored = mockStatic(LMDB.class, invocation -> {
+				String method = invocation.getMethod().getName();
+				if (target.equals("clear") && method.equals("mdb_drop")) {
+					armed.set(true);
+				}
+				if (armed.get() && method.equals("mdb_put")) {
+					MDBVal key = invocation.getArgument(2);
+					if (key.mv_data().duplicate().equals(ByteBuffer.wrap(ValueAllocationState.KEY))
+							&& injected.compareAndSet(false, true)) {
+						return LMDB.MDB_MAP_FULL;
+					}
+				}
+				return invocation.callRealMethod();
+			})) {
+				store.reconstructReferenceCountsOffline();
+			}
+			assertTrue(injected.get());
+			assertTrue(store.hasTrustedReferenceCounts());
+		}
+		byte[] count = LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", ValueStoreRecordCodec.idKey(id));
+		assertEquals(1L, Varint.readUnsigned(ByteBuffer.wrap(count)));
+		try (ClosingValueStore reopened = new ClosingValueStore(values, config)) {
+			assertTrue(reopened.hasTrustedReferenceCounts());
+			assertEquals(iri, reopened.getValue(id));
+		}
+	}
+
 	@Test
 	void unknownCountsStayUnknownThroughWritesAndCloseUntilExplicitVerification() throws Exception {
 		var vf = SimpleValueFactory.getInstance();
@@ -773,8 +821,10 @@ class ValueStoreCountAuthorityTest {
 		}
 	}
 
-	@Test
-	void reconstructionValidatesDeepSharedTermGraphsWithoutARecursiveJavaStack() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 512, 2050 })
+	void reconstructionValidatesDeepSharedTermGraphsWithoutARecursiveJavaStack(int transactionRecords)
+			throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(),
 				new LmdbStoreConfig())) {
@@ -804,7 +854,7 @@ class ValueStoreCountAuthorityTest {
 						tuple[position] = logical["spoc".indexOf(spec.charAt(position))];
 					}
 					return true;
-				}, 512);
+				}, transactionRecords);
 			}
 			assertFalse(store.hasTrustedReferenceCounts());
 			store.reconstructReferenceCountsOffline();

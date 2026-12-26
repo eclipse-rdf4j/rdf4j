@@ -33,7 +33,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  * <p>
  * {@link #FASTEST} is the base every other selection is written against: LZ4's fast compressor on the run-time files
  * and on the staged copies that later phases re-read, and no compression on the two tiny plan files.
- * {@link #level(int)} puts the same high-ratio level on everything, {@link #NONE} disables compression everywhere, and
+ * {@link #level(int)} selects fast LZ4 for every artifact, {@link #NONE} disables compression everywhere, and
  * {@link #parse(String)} reads a {@code key=codec} list that changes only what it names.
  * <p>
  * Compressed files remain readable regardless of the level they were written at, so changing an artifact between LZ4
@@ -44,22 +44,17 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 public final class BulkCompression {
 
 	/**
-	 * Lowest level accepted by {@code LZ4Factory.highCompressor(int)}.
+	 * Lowest numeric LZ4 selection accepted by the loader.
 	 */
 	public static final int MINIMUM_LEVEL = BulkCodec.MINIMUM_LEVEL;
 
 	/**
-	 * Highest level accepted by {@code LZ4Factory.highCompressor(int)}.
+	 * Highest numeric LZ4 selection accepted by the loader.
 	 */
 	public static final int MAXIMUM_LEVEL = BulkCodec.MAXIMUM_LEVEL;
 
-	/**
-	 * High-ratio level the loader applied to staged inputs under {@link #FASTEST} before staged inputs moved to the
-	 * fast compressor. Kept as the level a disk-bound load may select explicitly.
-	 */
-	static final int STAGED_INPUT_LEVEL = 9;
-
 	private static final String FASTEST_TOKEN = "fastest";
+	private static final String THROUGHPUT_TOKEN = "throughput";
 	private static final String NONE_TOKEN = "none";
 	private static final String ALL_KEY = "all";
 	/**
@@ -72,9 +67,12 @@ public final class BulkCompression {
 			BulkArtifact.Group.SPOOLS, BulkArtifact.Group.SORTERS, BulkArtifact.Group.INDEXES);
 
 	/**
-	 * The default, and the base every {@code key=codec} list is read against.
+	 * The base every {@code key=codec} list is read against.
 	 */
 	public static final BulkCompression FASTEST = fastest();
+
+	static final BulkCompression THROUGHPUT = FASTEST.with(BulkArtifact.RESOLVED_COMPONENTS, BulkCodec.NONE)
+			.with(BulkArtifact.STATEMENT_INDEXES, BulkCodec.NONE);
 
 	/**
 	 * No compression on any artifact; every intermediate file is written as raw bytes.
@@ -88,7 +86,7 @@ public final class BulkCompression {
 	}
 
 	/**
-	 * Applies LZ4's high-ratio compressor at {@code level} to every artifact.
+	 * Selects fast LZ4 for every artifact and retains the numeric setting in the configuration token.
 	 *
 	 * @param level a compression level between {@value #MINIMUM_LEVEL} and {@value #MAXIMUM_LEVEL}
 	 */
@@ -144,9 +142,12 @@ public final class BulkCompression {
 	}
 
 	/**
-	 * Parses {@code fastest}, {@code none}, a compression level applied to everything, or a comma-separated
-	 * {@code key=codec} list where each key is an artifact key, a group key, {@code runs} or {@code all}, and each
-	 * codec is {@code fast}, {@code none} or a level.
+	 * Parses {@code fastest}, {@code throughput}, {@code none}, a compression level applied to everything, or a
+	 * comma-separated {@code key=codec} list where each key is an artifact key, a group key, {@code runs} or
+	 * {@code all}, and each codec is {@code fast}, {@code none} or a level.
+	 * <p>
+	 * {@code throughput} starts from {@link #FASTEST} and leaves resolved components and statement indexes raw. It
+	 * trades temporary space for less CPU work. {@link #token()} records the expanded artifact settings.
 	 * <p>
 	 * A list is read left to right over {@link #FASTEST}, so a later entry wins over an earlier one that also covers
 	 * the artifact, and whatever the list does not name keeps its {@code fastest} default. Surrounding whitespace and
@@ -163,6 +164,9 @@ public final class BulkCompression {
 		String normalized = Objects.requireNonNull(token, "token").trim().toLowerCase(Locale.ROOT);
 		if (FASTEST_TOKEN.equals(normalized)) {
 			return FASTEST;
+		}
+		if (THROUGHPUT_TOKEN.equals(normalized)) {
+			return THROUGHPUT;
 		}
 		if (NONE_TOKEN.equals(normalized)) {
 			return NONE;
@@ -353,7 +357,8 @@ public final class BulkCompression {
 		for (BulkArtifact.Group group : BulkArtifact.Group.values()) {
 			groups.append(", ").append(group.key());
 		}
-		return "Compression must be " + FASTEST_TOKEN + ", " + NONE_TOKEN + ", a level between " + MINIMUM_LEVEL
+		return "Compression must be " + FASTEST_TOKEN + ", " + THROUGHPUT_TOKEN + ", " + NONE_TOKEN
+				+ ", a level between " + MINIMUM_LEVEL
 				+ " and " + MAXIMUM_LEVEL + ", or a comma-separated key=codec list where each key is " + groups
 				+ " or an artifact name and each codec is fast, none or a level, but was: " + token;
 	}

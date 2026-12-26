@@ -52,8 +52,8 @@ invalidated rather than allowed to proceed on a different native view.
 Existing LMDB format-2 stores keep reference-count repair disabled by default so opening and closing them preserves
 the marker schema understood by earlier versions. LMDB logs a warning with instructions to enable repair and a link to
 [issue #6095](https://github.com/eclipse-rdf4j/rdf4j/issues/6095), which describes historical component reference counts
-being reset across transactions. Corrected counting applies to new writes in either mode; repairing already persisted
-counts requires opting in:
+being reset across transactions. To allow dictionary reclamation once counts have been verified, opt in with
+the following setting.
 
 ```java
 LmdbStoreConfig config = new LmdbStoreConfig()
@@ -64,11 +64,15 @@ The corresponding RDF configuration property is
 `<http://rdf4j.org/config/sail/lmdb#legacyReferenceCountRepairEnabled> true`.
 
 While repair is disabled, RDF additions, removals, commits, and rollbacks retain their normal semantics. Dictionary
-reclamation is deferred because historical counts are unverified. With explicit `asyncValueCleanup=false`, removed-value
-candidates remain in the durable retirement queue. With the default asynchronous cleanup enabled, newly collected candidates retain
-its best-effort policy, and bounded producer capacity can fill while reclamation is disabled. Enabling repair reconstructs
-counts from live dictionary owners before checking statement liveness and reclaiming candidates. Deferred dictionary
-records can consume additional disk space.
+reclamation is deferred. With explicit `asyncValueCleanup=false`, removed-value candidates remain in the durable
+retirement queue. With the default asynchronous cleanup enabled, newly collected candidates follow a best-effort
+policy, and bounded producer capacity can fill while reclamation is disabled. Deferred dictionary records can
+consume additional disk space.
+
+Enabling repair does not rebuild counts on startup. If proof of exact counts is missing or stale, close the repository
+and run offline reconstruction before reopening it with repair enabled. RDF4J's internal maintenance entry point is
+`LmdbStore.reconstructReferenceCountsOffline(directory, config)`. It rebuilds counts from live dictionary owners.
+Reclamation also requires value GC to be enabled and checks that statements no longer use each candidate.
 
 Enabled repair uses integrity metadata that earlier reference-count readers cannot read. Before downgrading, close the
 store and reopen it once with `setLegacyReferenceCountRepairEnabled(false)`, then close it normally. Disabled mode
@@ -76,8 +80,9 @@ preserves an absent or historical one-byte marker. If a previous opener wrote re
 disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
 marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
 
-Format-8 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-8 store.
+Format-10 stores ignore the legacy repair setting. They also require verified counts for dictionary reclamation
+and offline reconstruction when proof is missing or stale. Changing the setting does not change the persisted format
+or let RDF4J 6.1.0 open a format-10 store.
 
 ## Map sizing and reader lifetime
 

@@ -72,7 +72,7 @@ import com.sun.management.ThreadMXBean;
  */
 public final class CanonicalIriStorageBenchmark {
 
-	private static final int CANONICAL_FORMAT = 8;
+	private static final int CANONICAL_FORMAT = 10;
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final ThreadMXBean ALLOCATIONS = allocations();
 	private static final String CSV_HEADER = "format,path,workload,java_cache,iteration,input_records,elapsed_ns,"

@@ -83,6 +83,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDistinctOrderMarker;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 /**
@@ -312,7 +313,7 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 			FederatedServiceResolver serviceResolver, long iterationCacheSyncTreshold,
 			EvaluationStatistics evaluationStatistics, boolean trackResultSize) {
 		this(tripleSource, dataset, serviceResolver, iterationCacheSyncTreshold, evaluationStatistics, trackResultSize,
-				Boolean.parseBoolean(System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true")));
+				LmdbRuntimeProperties.active().nativeQueryEngineEnabled());
 	}
 
 	private LmdbNativeEvaluationStrategy(TripleSource tripleSource, Dataset dataset,
@@ -328,7 +329,7 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 				? hostingSource
 				: null;
 		this.nativeEnabled = nativeEnabled;
-		this.forceRootGeneric = Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceRootGeneric");
+		this.forceRootGeneric = LmdbRuntimeProperties.active().nativeQueryEngineForceRootGeneric();
 		this.forcedExecutionStrategy = resolveForcedExecutionStrategy();
 		this.evaluationStatistics = evaluationStatistics;
 		this.tripleSourceArg = tripleSource;
@@ -565,8 +566,9 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 	protected QueryEvaluationStep precompileTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
 		QueryEvaluationStep step = precompileWithScopeRestrictions(expr, context);
 		if (expr.getParentNode() instanceof Join join && join.getLeftArg() == expr
-				&& join.getRightArg() instanceof Service && GenericRootPlan.usesInvocationTime(context)) {
-			return GenericRootPlan.carryInvocation(step);
+				&& join.getRightArg() instanceof Service) {
+			return GenericRootPlan.usesInvocationTime(context) ? GenericRootPlan.carryInvocation(step)
+					: bindings -> NativeContextClosingIteration.generic(() -> step.evaluate(bindings));
 		}
 		return step;
 	}

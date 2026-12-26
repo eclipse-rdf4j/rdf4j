@@ -15,7 +15,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScop
 
 /** One physical occurrence in the proposal's ordered input. LMDB chooses its own pinned scan index. */
 record PhysicalAccessPlan(int occurrence, PatternPlan pattern, boolean bySubject, SnapshotScope scope, Kind kind,
-		LmdbNativeAccessFacts.Quote scan) {
+		LmdbNativeAccessFacts.Quote scan, boolean pinnedDegree) {
+	PhysicalAccessPlan(int occurrence, PatternPlan pattern, boolean bySubject, SnapshotScope scope, Kind kind,
+			LmdbNativeAccessFacts.Quote scan) {
+		this(occurrence, pattern, bySubject, scope, kind, scan, false);
+	}
+
 	enum Kind {
 		ADJACENCY_PROBE,
 		ADJACENCY_ENUMERATION,
@@ -25,6 +30,10 @@ record PhysicalAccessPlan(int occurrence, PatternPlan pattern, boolean bySubject
 
 	/** Features shared by the access comparison and the quote of the selected serial producer. */
 	LmdbNativeCostVector work(double decodedRows, LmdbNativeWork.RowBounds bounds) {
+		if (pinnedDegree && kind == Kind.ADJACENCY_PROBE) {
+			decodedRows = scan.outputRows();
+			bounds = new LmdbNativeWork.RowBounds(decodedRows, decodedRows);
+		}
 		return switch (kind) {
 		case LMDB_AUTO -> scan.vector(1, 1);
 		case ADJACENCY_PROBE -> LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.ADJACENCY_PROBE, 1D)

@@ -19,6 +19,7 @@ import java.util.List;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorProjectionLayout;
 
 /** The ordinary native aggregate state, fed by demand-projected packed bag algebra. */
@@ -102,7 +103,7 @@ final class LmdbNativePackedAlgebraAggregate {
 		AggregateSpec[] effective = ordered ? aggregates
 				: LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
 		if (!ordered && row.exactValuesMetrics == null
-				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
+				&& LmdbRuntimeProperties.active().janinoFactorMarginals()
 				&& Arrays.stream(effective).allMatch(spec -> spec.reducer.supportsMarginal()))
 			return collectMarginals(plan, row, groupSlots, effective, owner);
 		long demanded = 0L;

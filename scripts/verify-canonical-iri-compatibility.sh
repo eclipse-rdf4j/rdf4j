@@ -14,11 +14,11 @@ usage() {
 Usage: $0 [--regenerate-fixtures] [--with-prechange-baseline] [--regenerate-unsupported-format6]
 
 Build the actual RDF4J 6.1.0 release and verify format-2 read/write/reopen compatibility,
-format-8 rejection by that release, and current rejection of unsupported format 6.
+format-10 rejection by that release, and current rejection of unsupported format 6.
 
   --regenerate-fixtures            Regenerate the positive format-2 compatibility fixture.
   --with-prechange-baseline        Also build the old format-6 binary for benchmarks and
-                                  its rejection of interrupted format-8 bulk publication.
+                                  its rejection of interrupted format-10 bulk publication.
   --regenerate-unsupported-format6 Regenerate the negative-only format-6 fixture; implies
                                   --with-prechange-baseline. No current format-6 support.
 

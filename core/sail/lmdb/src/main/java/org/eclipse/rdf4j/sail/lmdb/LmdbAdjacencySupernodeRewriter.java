@@ -298,22 +298,69 @@ final class LmdbAdjacencySupernodeRewriter {
 		}
 	}
 
+	// Only terminal slices have registry-independent offsets. Rebuild directory descriptors with
+	// destination IDs, bounding the walk by the work of two full levels regardless of hub degree.
+	private static final int MAX_REBASE_CHILDREN = LmdbAdjacencyRunCodec.PERSISTENT_FANOUT
+			* (LmdbAdjacencyRunCodec.PERSISTENT_FANOUT + 1);
+
+	static boolean canRebase(LmdbAdjacencyDeltaApplier.OldRun old, LmdbAdjacencySourceRegistry target) {
+		var registry = old.catalog.sourceRegistry();
+		if (!target.sameFamily(registry) || !LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
+			return false;
+		}
+		var root = LmdbAdjacencyRunCodec.persistentNode(old.catalog, old.handle);
+		int remaining = rebaseBudget(registry, root, MAX_REBASE_CHILDREN);
+		return remaining >= 0 && target.hasCapacityFor(MAX_REBASE_CHILDREN - remaining + 1);
+	}
+
+	private static int rebaseBudget(LmdbAdjacencySourceRegistry registry, LmdbAdjacencyRunCodec.PersistentNode node,
+			int remaining) {
+		remaining -= node.childCount();
+		if (remaining < 0) {
+			return -1;
+		}
+		for (int i = 0; i < node.childCount(); i++) {
+			var child = node.child(i);
+			if (child.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE) {
+				var nested = LmdbAdjacencyRunCodec.persistentNode(registry, child.sourceId, child.sourceRef);
+				if (nested.level() != node.level() - 1) {
+					return -1;
+				}
+				remaining = rebaseBudget(registry, nested, remaining);
+				if (remaining < 0) {
+					return -1;
+				}
+			} else if (child.kind != LmdbAdjacencyRunCodec.LEAF_CSF_SLICE
+					&& (child.kind != LmdbAdjacencyRunCodec.LEAF_RUN_SLICE
+							|| registry.deltaOwner(child.sourceId) == null)) {
+				return -1;
+			}
+		}
+		return remaining;
+	}
+
 	static RewritePlan plan(LmdbAdjacencyDeltaApplier.OldRun old, SortedMutationSource mutations,
 			ContextCatalog contexts, long targetLeafEdges, long targetLeafBytes,
 			LmdbAdjacencySourceRegistry targetRegistry) {
 		boolean foreignSources = old.catalog.sourceRegistry() != targetRegistry;
-		if (foreignSources) {
+		if (foreignSources && !canRebase(old, targetRegistry)) {
 			throw new IllegalArgumentException(
 					"foreign rows must use the streaming merge path before destination sizing");
 		}
 		if (LmdbAdjacencyRunCodec.persistentComposite(old.catalog, old.handle)) {
 			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.plan(old, mutations, contexts, targetLeafEdges,
-					targetLeafBytes));
+					targetLeafBytes, foreignSources));
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
 		long byteBoundEdges = Math.max(1, targetLeafBytes / (Long.BYTES * 2));
 		long effectiveEdges = Math.max(1, Math.min(Math.min(targetLeafEdges, byteBoundEdges),
 				LmdbAdjacencyRunCodec.BLOCK_FOR_MAX_EDGES));
+		if (oldCount > effectiveEdges && !LmdbAdjacencyRunCodec.structurallySliced(old.catalog, old.handle)) {
+			// A plain CSF or encoded run already provides indexed ordinal access. Split it only
+			// around actual edits, preserving untouched prefixes and suffixes as whole ranges.
+			return new RewritePlan(LmdbAdjacencyPersistentRowRewriter.planRange(old, mutations, contexts,
+					effectiveEdges, targetLeafBytes));
+		}
 		List<LmdbAdjacencyRunCodec.SourceSlice> source = LmdbAdjacencyRunCodec.directSlices(old.catalog, old.contexts,
 				old.handle, effectiveEdges);
 		int[] mutationLeaf = new int[mutations.size()];
@@ -353,7 +400,7 @@ final class LmdbAdjacencySupernodeRewriter {
 		for (int leaf = 0; leaf < source.size();) {
 			if (!rewrite[leaf]) {
 				output.add(new Leaf(source.get(leaf)));
-				ordered &= LmdbAdjacencyRunCodec.orderedIntegerDomain(source.get(leaf));
+				ordered = ordered && LmdbAdjacencyRunCodec.orderedIntegerDomain(source.get(leaf));
 				leaf++;
 				continue;
 			}
@@ -405,8 +452,6 @@ final class LmdbAdjacencySupernodeRewriter {
 		for (Leaf leaf : output) {
 			resultCount = Math.addExact(resultCount, leaf.count);
 			contextsPresent |= leaf.firstContext != 0;
-			ordered &= leaf.reused == null ? ValueIds.isOrderedInteger(leaf.firstNeighbor)
-					: LmdbAdjacencyRunCodec.orderedIntegerDomain(leaf.reused);
 		}
 		return new RewritePlan(true, resultCount == 0, output, resultCount, contextsPresent, ordered, decoded, encoded,
 				source.size());

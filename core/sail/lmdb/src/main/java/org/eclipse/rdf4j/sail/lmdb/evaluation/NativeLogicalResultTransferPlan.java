@@ -240,10 +240,19 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 	record ExclusiveInput(NativeSubqueryPlan lexical) implements SlotPlan {
 		@Override
 		public RowCursor open(RowState row) {
+			checkOwner(row);
+			return lexical.openSinglePassRows(row);
+		}
+
+		NativeResultCursor openCountRows(RowState row) {
+			checkOwner(row);
+			return lexical.openSinglePass(row, Set.of());
+		}
+
+		private void checkOwner(RowState row) {
 			if (!lexical.outputEvidence().validFor(row.source)) {
 				throw new IllegalStateException("Exclusive lexical input belongs to a different query or snapshot");
 			}
-			return lexical.openSinglePassRows(row);
 		}
 
 		@Override

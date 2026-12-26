@@ -17,7 +17,14 @@ import java.util.Set;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTBNodeRef;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTBlankNode;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTBlankNodePropertyList;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTCollection;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTDescribe;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTSelect;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTString;
 import org.eclipse.rdf4j.query.parser.sparql.ast.Node;
 
 /** Validates syntax policy and records identifiers without resolving or allocating repository terms. */
@@ -25,15 +32,41 @@ final class BNodeReferenceProcessor {
 	private BNodeReferenceProcessor() {
 	}
 
+	/** Identify the query rewrites that have work to do during the required reference validation walk. */
+	static final class QuerySyntax {
+		final Set<String> reservedIDs = new HashSet<>();
+		boolean stringEscapes;
+		boolean wildcardProjection;
+		boolean anonymousVariables;
+
+		private void inspect(Node node) {
+			if (node instanceof ASTString string && string.getValue().indexOf('\\') >= 0) {
+				stringEscapes = true;
+			} else if (node instanceof ASTSelect select && select.isWildcard()
+					|| node instanceof ASTDescribe describe && describe.isWildcard()) {
+				wildcardProjection = true;
+			} else if (node instanceof ASTBlankNode || node instanceof ASTBlankNodePropertyList
+					|| node instanceof ASTCollection) {
+				anonymousVariables = true;
+			}
+		}
+	}
+
+	static QuerySyntax inspectQuery(ASTQueryContainer query, QueryParseOptions options) {
+		var syntax = new QuerySyntax();
+		collect(query, options, syntax.reservedIDs, true, false, syntax);
+		return syntax;
+	}
+
 	static Set<String> process(Node node, QueryParseOptions options) {
 		Set<String> ids = new HashSet<>();
-		collect(node, options, ids, true, false);
+		collect(node, options, ids, true, false, null);
 		return ids;
 	}
 
 	static Set<String> ownedIDs(Node node) {
 		Set<String> ids = new HashSet<>();
-		collect(node, QueryParseOptions.DEFAULT, ids, true, true);
+		collect(node, QueryParseOptions.DEFAULT, ids, true, true, null);
 		return ids;
 	}
 
@@ -49,7 +82,12 @@ final class BNodeReferenceProcessor {
 		return false;
 	}
 
-	private static void collect(Node node, QueryParseOptions options, Set<String> ids, boolean local, boolean root) {
+	private static void collect(Node node, QueryParseOptions options, Set<String> ids, boolean local, boolean root,
+			QuerySyntax syntax) {
+		// SERVICE changes identifier ownership, but its body still participates in query rewrites.
+		if (syntax != null) {
+			syntax.inspect(node);
+		}
 		if (node instanceof ASTBNodeRef reference) {
 			if (!options.blankNodeReferences()) {
 				throw new MalformedQueryException("Blank node references are disabled in strict SPARQL mode");
@@ -62,7 +100,7 @@ final class BNodeReferenceProcessor {
 			local = false;
 		}
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
-			collect(node.jjtGetChild(i), options, ids, local, false);
+			collect(node.jjtGetChild(i), options, ids, local, false, syntax);
 		}
 	}
 }
