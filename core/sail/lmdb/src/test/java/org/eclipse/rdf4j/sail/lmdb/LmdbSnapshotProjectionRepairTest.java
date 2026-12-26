@@ -46,6 +46,61 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
 class LmdbSnapshotProjectionRepairTest {
 	@ParameterizedTest
+	@EnumSource(LmdbNodePredicateOptions.class)
+	void changesOnlyTheRequestedProjectionAcrossReplay(LmdbNodePredicateOptions written, @TempDir File directory)
+			throws Exception {
+		var writer = select(directory, written);
+		writer.seed();
+		writer.open(Opening.BUILD);
+		var image = Image.capture(directory);
+		for (var current : LmdbNodePredicateOptions.values()) {
+			if (current != written) {
+				select(directory, current).open(Opening.REPAIR);
+				image.unchanged();
+			}
+		}
+		select(directory, written.enabled() ? LmdbNodePredicateOptions.DISABLED : LmdbNodePredicateOptions.OUTGOING)
+				.open(Opening.REPAIR_AND_EDIT);
+		assertThat(Files.size(directory.toPath().resolve("adjacency.snapshot.redo"))).isPositive();
+		for (var current : LmdbNodePredicateOptions.values()) {
+			select(directory, current).open(Opening.REPLAY);
+			image.unchanged();
+		}
+	}
+
+	@Test
+	void changingProjectionCannotAuthorizeAnUnjournaledEdit(@TempDir File directory) throws Exception {
+		var writer = select(directory, LmdbNodePredicateOptions.OUTGOING);
+		writer.seed();
+		writer.open(Opening.BUILD);
+		var other = new SailRepository(writer.store(false));
+		try (var c = other.getConnection()) {
+			c.add(RDF.REST, RDF.VALUE, RDF.BAG, RDF.ALT);
+		} finally {
+			other.shutDown();
+		}
+		select(directory, LmdbNodePredicateOptions.ALL_PLANES).open(Opening.REBUILD_EDITED);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.other", value = "v1")
+	void changingProjectionDoesNotIgnoreNeighbourProperties(@TempDir File directory) throws Exception {
+		var writer = select(directory, LmdbNodePredicateOptions.ALL_PLANES);
+		writer.seed();
+		writer.open(Opening.BUILD);
+		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.other", "v2");
+		select(directory, LmdbNodePredicateOptions.DISABLED).open(Opening.BUILD);
+	}
+
+	private static Fixture select(File directory, LmdbNodePredicateOptions options) {
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY,
+				Boolean.toString(options.enabled()));
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY,
+				Boolean.toString(options.incoming()));
+		return new Fixture(directory, options);
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "clean", "prefix", "suffix", "truncated", "descriptor", "failedRelease" })
 	void refusalAfterAnExtentAuthenticatesEveryByteExactlyOnce(String mode, @TempDir Path directory)
 			throws Exception {
@@ -74,7 +129,7 @@ class LmdbSnapshotProjectionRepairTest {
 			// A posting codec mismatch does not alter the projection envelope.
 			try (var reader = new LmdbSnapshotSection.Reader(input, account, 2)) {
 				var refusal = new LmdbAdjacencyMemoryRefusedException("next extent");
-				LmdbSnapshotSection.Decoder partial = section -> {
+				LmdbSnapshotSection.Reader.Attempt partial = section -> {
 					assertThat(section.readInt()).isEqualTo(42);
 					var first = ByteBuffer.allocate(page);
 					while (first.hasRemaining()) {
@@ -172,6 +227,7 @@ class LmdbSnapshotProjectionRepairTest {
 
 	private enum Opening {
 		BUILD,
+		REBUILD_EDITED,
 		BUILD_WITH_REFUSAL,
 		REFUSE_AGAIN,
 		REFUSE_REPLAY,
@@ -180,7 +236,11 @@ class LmdbSnapshotProjectionRepairTest {
 		REPLAY
 	}
 
-	private record Fixture(File directory) {
+	private record Fixture(File directory, LmdbNodePredicateOptions options) {
+		Fixture(File directory) {
+			this(directory, LmdbNodePredicateOptions.ALL_PLANES);
+		}
+
 		private LmdbStore store(boolean enabled) {
 			return new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 					.setDirectAdjacencyEnabled(enabled)
@@ -240,10 +300,12 @@ class LmdbSnapshotProjectionRepairTest {
 		}
 
 		void open(Opening opening, MemoryKind refused) throws Exception {
-			boolean initial = opening == Opening.BUILD || opening == Opening.BUILD_WITH_REFUSAL;
+			boolean initial = opening == Opening.BUILD || opening == Opening.BUILD_WITH_REFUSAL
+					|| opening == Opening.REBUILD_EDITED;
 			boolean refuse = opening == Opening.BUILD_WITH_REFUSAL || opening == Opening.REFUSE_AGAIN
 					|| opening == Opening.REFUSE_REPLAY;
-			boolean edited = opening == Opening.REPLAY || opening == Opening.REFUSE_REPLAY;
+			boolean edited = opening == Opening.REPLAY || opening == Opening.REFUSE_REPLAY
+					|| opening == Opening.REBUILD_EDITED;
 			var store = store(true);
 			var repo = new SailRepository(store);
 			LmdbDirectAdjacencyStore direct;
@@ -262,7 +324,7 @@ class LmdbSnapshotProjectionRepairTest {
 				assertThat(ApplierStepping.awaitCondition(() -> !base.lexicalActiveForTest(), 30, TimeUnit.SECONDS))
 						.isTrue();
 				assertThat(direct.snapshotMetrics().buildsStarted).isOne();
-				assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(initial ? 12 : 0);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(initial ? (edited ? 14 : 12) : 0);
 				if (!initial) {
 					assertThat(base.lexicalDiagnostics())
 							.contains(edited ? "lexical=restored+replay" : "lexical=restored");
@@ -277,11 +339,13 @@ class LmdbSnapshotProjectionRepairTest {
 				assertThat(c.hasStatement(RDF.FIRST, RDF.TYPE, RDF.SEQ, true, RDF.ALT)).isTrue();
 				assertThat(c.hasStatement(RDF.FIRST, RDF.TYPE, RDF.SEQ, false, RDF.ALT)).isFalse();
 				assertThat(c.hasStatement(RDF.REST, RDF.VALUE, RDF.BAG, false, RDF.ALT)).isEqualTo(edited);
-				if (refuse) {
+				if (refuse || !options.enabled()) {
 					assertThat(base.nodePredicateIndexOrNull()).isNull();
 					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_JAVA)).isZero();
 					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE)).isZero();
-					assertThat(account.refusedCount()).as("projection allocation attempted").isPositive();
+					if (refuse) {
+						assertThat(account.refusedCount()).as("projection allocation attempted").isPositive();
+					}
 				} else {
 					assertThat(base.nodePredicateIndexOrNull()).as("reconstituted projection").isNotNull();
 					checkRows(base.nodePredicateIndex(), backing.valueStore(), edited);
@@ -302,8 +366,8 @@ class LmdbSnapshotProjectionRepairTest {
 						assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
 						try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision())) {
 							assertThat(fresh.servesSnapshot()).isTrue();
-							checkRows(fresh.base().nodePredicateIndex(), backing.valueStore(), true);
-							checkRows(pin.base().nodePredicateIndex(), backing.valueStore(), false);
+							checkRows(fresh.base().nodePredicateIndexOrNull(), backing.valueStore(), true);
+							checkRows(pin.base().nodePredicateIndexOrNull(), backing.valueStore(), false);
 						}
 					}
 				}
@@ -314,26 +378,35 @@ class LmdbSnapshotProjectionRepairTest {
 		}
 
 		private void checkRows(LmdbNodePredicateIndex index, ValueStore values, boolean edited) throws Exception {
+			if (!options.enabled()) {
+				assertThat(index).isNull();
+				return;
+			}
 			long first = values.getId(RDF.FIRST);
 			long rest = values.getId(RDF.REST);
 			long type = values.getId(RDF.TYPE);
 			long value = values.getId(RDF.VALUE);
 			long bag = values.getId(RDF.BAG);
 			long seq = values.getId(RDF.SEQ);
-			assertThat(index.planeMask()).isEqualTo(LmdbNodePredicateOptions.ALL_PLANES.planeMask());
+			assertThat(index.planeMask()).isEqualTo(options.planeMask());
 			long[] changing = edited ? new long[] { type, value } : new long[] { type };
 			assertThat(row(index, 0, first)).containsExactlyInAnyOrder(type, value);
 			assertThat(row(index, 0, rest)).containsExactlyInAnyOrder(changing);
-			assertThat(row(index, 1, bag)).containsExactlyInAnyOrder(changing);
-			assertThat(row(index, 1, seq)).containsExactly(value);
 			assertThat(row(index, 2, first)).containsExactlyInAnyOrder(type, value);
 			assertThat(row(index, 2, rest)).isEmpty();
-			assertThat(row(index, 3, bag)).containsExactly(value);
-			assertThat(row(index, 3, seq)).containsExactly(type);
 			assertThat(index.incidenceCount(0)).isEqualTo(edited ? 4 : 3);
-			assertThat(index.incidenceCount(1)).isEqualTo(edited ? 3 : 2);
 			assertThat(index.incidenceCount(2)).isEqualTo(2);
-			assertThat(index.incidenceCount(3)).isEqualTo(2);
+			if (options.incoming()) {
+				assertThat(row(index, 1, bag)).containsExactlyInAnyOrder(changing);
+				assertThat(row(index, 1, seq)).containsExactly(value);
+				assertThat(row(index, 3, bag)).containsExactly(value);
+				assertThat(row(index, 3, seq)).containsExactly(type);
+				assertThat(index.incidenceCount(1)).isEqualTo(edited ? 3 : 2);
+				assertThat(index.incidenceCount(3)).isEqualTo(2);
+			} else {
+				assertThat(index.supportsPlane(1)).isFalse();
+				assertThat(index.supportsPlane(3)).isFalse();
+			}
 		}
 
 		private long[] row(LmdbNodePredicateIndex index, int plane, long node) {

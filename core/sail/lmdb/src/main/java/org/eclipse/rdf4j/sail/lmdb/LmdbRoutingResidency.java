@@ -98,7 +98,8 @@ final class LmdbRoutingResidency implements RoutingBudget {
 	}
 
 	@Override
-	public Path projectionDirectory() {
+	public Path projectionDirectory(long bytes) throws IOException {
+		LmdbSnapshotFiles.requireProjectionSpace(directory, bytes);
 		return directory;
 	}
 

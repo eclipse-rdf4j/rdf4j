@@ -24,6 +24,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileStore;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -102,8 +103,18 @@ final class LmdbSnapshotFiles {
 	}
 
 	private static final LinkOption NO_LINKS = LinkOption.NOFOLLOW_LINKS;
-	private final long minFreeBytes = Math.max(0L, Long.getLong(
-			LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 1L << 30));
+	private final long minFreeBytes = configuredFreeBytes();
+
+	private static long configuredFreeBytes() {
+		return Math.max(0L, Long.getLong(LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 1L << 30));
+	}
+
+	static void requireProjectionSpace(Path directory, long bytes) throws IOException {
+		if (Files.getFileStore(directory).getUsableSpace() - bytes < configuredFreeBytes()) {
+			throw new LmdbRoutingResidency.Refused("Insufficient space for optional checkpoint routing");
+		}
+	}
+
 	private final Path payload;
 	volatile LmdbSnapshotRouting routing;
 	private final Path descriptor;
@@ -149,7 +160,9 @@ final class LmdbSnapshotFiles {
 		byte[] legacy = configuration.legacy() == configuration.scoped()
 				? scoped
 				: bind(configuration.legacy(), inputs);
-		return new Configuration(scoped, legacy, new WriterBinding(configuration.scoped(), inputs));
+		byte[] core = configuration.core() == null ? null : bind(configuration.core(), inputs);
+		return new Configuration(scoped, legacy, core, new WriterBinding(configuration.scoped(),
+				configuration.core(), inputs));
 	}
 
 	private static byte[] bind(byte[] configuration, String[] inputs) {
@@ -204,31 +217,35 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	// Only scoped is written. Older format-3 descriptors with an explicit worker count can still match
-	// the exact original fingerprint. Neither candidate replaces the native seal or live admission.
-	private record WriterBinding(byte[] scoped, String[] inputs) {
-		byte[] atLimit(long writerMaxBytes) {
+	private record WriterBinding(byte[] scoped, byte[] core, String[] inputs) {
+		byte[] atLimit(long writerMaxBytes, boolean independentProjection) {
 			// Only the authenticated writer's original setting is substituted, solely for comparison.
 			// The live account, heap, reserve, projection and file identities never come from the image.
 			String[] original = inputs.clone();
 			original[0] = Long.toString(writerMaxBytes);
-			return bind(scoped, original);
+			return bind(independentProjection ? core : scoped, original);
 		}
 	}
 
-	record Configuration(byte[] scoped, byte[] legacy, WriterBinding writer) {
+	// New writers use core. Both historical fingerprints retain the projection settings. Opaque
+	// fingerprints cannot authorize a change in either the configured budget or the projection.
+	record Configuration(byte[] scoped, byte[] legacy, byte[] core, WriterBinding writer) {
 		private Configuration(byte[] scoped, byte[] legacy) {
-			this(scoped, legacy, null);
+			this(scoped, legacy, null, null);
 		}
 
-		private boolean accepts(byte[] stored, long writerMaxBytes, long liveMaxBytes) {
+		private boolean accepts(byte[] stored, long writerMaxBytes, long liveMaxBytes, boolean independentProjection) {
+			if (independentProjection && core == null) {
+				return false;
+			}
 			if (writerMaxBytes == liveMaxBytes) {
-				return MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
+				return independentProjection ? MessageDigest.isEqual(stored, core)
+						: MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
 			}
 			// More headroom must permit a fresh build to recover coverage the smaller writer omitted.
 			// Format 3 and opaque low-level fingerprints have no independently verifiable budget.
 			return writer != null && writerMaxBytes > liveMaxBytes
-					&& MessageDigest.isEqual(stored, writer.atLimit(writerMaxBytes));
+					&& MessageDigest.isEqual(stored, writer.atLimit(writerMaxBytes, independentProjection));
 		}
 	}
 
@@ -236,10 +253,13 @@ final class LmdbSnapshotFiles {
 	static Configuration configuration(byte[] generation, LmdbNodePredicateOptions projection) {
 		var scoped = LmdbSnapshotCodec.sha256();
 		var legacy = LmdbSnapshotCodec.sha256();
+		var core = LmdbSnapshotCodec.sha256();
 		String locale = Locale.getDefault().toLanguageTag();
-		for (var hash : new MessageDigest[] { scoped, legacy }) {
+		for (var hash : new MessageDigest[] { scoped, legacy, core }) {
 			hash.update(generation);
-			hash.update((byte) projection.planeMask());
+			// No legal plane mask has this value. Only a separately framed projection may be
+			// discarded on a settings change and rebuilt from the verified final primary.
+			hash.update((byte) (hash == core ? 0xff : projection.planeMask()));
 			add(hash, ByteOrder.nativeOrder().toString());
 			add(hash, Runtime.version().toString());
 			add(hash, locale);
@@ -262,9 +282,17 @@ final class LmdbSnapshotFiles {
 			}
 			add(scoped, key);
 			add(scoped, value);
+			if ((key.equals(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY)
+					|| key.equals(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY))
+					&& (value.isEmpty() || value.trim().equalsIgnoreCase("true")
+							|| value.trim().equalsIgnoreCase("false"))) {
+				continue;
+			}
+			add(core, key);
+			add(core, value);
 		}
 		byte[] current = scoped.digest();
-		return new Configuration(current, tuned ? legacy.digest() : current);
+		return new Configuration(current, tuned ? legacy.digest() : current, core.digest(), null);
 	}
 
 	private static boolean positiveWorkers(String value) {
@@ -292,6 +320,7 @@ final class LmdbSnapshotFiles {
 		long descriptorBytes;
 		long payloadBytes;
 		Handover handover;
+		LmdbSnapshotRouting preferred;
 	}
 
 	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration) throws IOException {
@@ -389,6 +418,27 @@ final class LmdbSnapshotFiles {
 			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work,
 			LmdbAdjacencyMemoryAccount budget) throws IOException {
 		var policy = routing;
+		if (policy == null && work.preferred != null) {
+			var attempt = work.preferred.begin(budget, payload.getParent(), LmdbRoutingResidency.Policy.REQUIRED);
+			try {
+				if (LmdbRoutingResidency.systemLocks() == null) {
+					throw new LmdbRoutingResidency.Refused("Native routing locks unavailable");
+				}
+				return decode(expected, configuration, revision, coverage, regionBytes, projection, work, budget,
+						attempt);
+			} catch (LmdbRoutingResidency.Refused | LmdbSnapshotCodec.AdmissionRefusedException
+					| LmdbAdjacencyMemoryRefusedException | FileSystemException
+					| UnsupportedOperationException unavailable) {
+				attempt.refused();
+				LmdbSnapshotCodec.checkCancelled();
+				if (unavailable.getSuppressed().length != 0) {
+					throw unavailable;
+				}
+				logger.info("Checkpoint routing unavailable for {}: {}", account.repositoryId(),
+						unavailable.toString());
+				// Reauthenticate the canonical image from byte zero, with the ordinary live admission rules.
+			}
+		}
 		if (policy == null) {
 			return decode(expected, configuration, revision, coverage, regionBytes, projection, work, budget, null);
 		}
@@ -436,9 +486,17 @@ final class LmdbSnapshotFiles {
 				var stored = input.readNBytes(HASH);
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
-				LmdbSnapshotCodec.check(configuration.accepts(stored, writerMaxBytes, account.maxBytes()));
+				boolean independentProjection = format == FORMAT
+						&& configuration.accepts(stored, writerMaxBytes, account.maxBytes(), true);
+				LmdbSnapshotCodec.check(independentProjection
+						|| configuration.accepts(stored, writerMaxBytes, account.maxBytes(), false));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
+				if (routing != null && work.preferred != null) {
+					// Compressed neighbours are still copied into the aligned routing layout. Recheck each
+					// extent's exact length before writing it, since alignment and concurrent usage vary.
+					requireProjectionSpace(payload.getParent(), data.size());
+				}
 				var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
 				read(data, padding);
 				for (byte value : padding.array()) {
@@ -450,8 +508,8 @@ final class LmdbSnapshotFiles {
 						: null) {
 					input.postings = postings;
 					work.stalePostings = input.declinePostings();
-					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection,
-							routing);
+					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection, routing,
+							independentProjection);
 					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
 						// The codec has authenticated even the skipped posting bytes. Never carry
 						// parent lexical positions through replay. The final geometry gets fresh facts.

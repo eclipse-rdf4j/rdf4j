@@ -54,6 +54,10 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private StartupSeal startupSeal = StartupSeal.UNUSED;
+	// Protect only a clean restore. Never change the canonical writer, journal or live exchange policy.
+	private final LmdbSnapshotRouting preferred = Boolean.getBoolean(PREFIX + "protectRouting")
+			? new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC)
+			: null;
 
 	synchronized void routing(LmdbSnapshotRouting policy) {
 		if (startupSeal != StartupSeal.UNUSED || files.routing != null || journal != null || stopping) {
@@ -67,13 +71,23 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	boolean tracksRouting() {
-		return files.routing != null;
+		return files.routing != null || preferred != null;
 	}
 
 	void routingPublished(LmdbInMemoryAdjacencyIndex current) {
-		var policy = files.routing;
-		if (policy != null && policy.latest() != null) {
-			policy.latest().published(current);
+		var policy = files.routing != null ? files.routing : preferred;
+		var attempt = policy == null ? null : policy.latest();
+		if (attempt != null) {
+			var before = attempt.state();
+			attempt.published(current);
+			if (policy == preferred && before == LmdbSnapshotRouting.State.UNAVAILABLE
+					&& attempt.state() == LmdbSnapshotRouting.State.GUARANTEED) {
+				var primary = attempt.primary.usage();
+				var nodes = attempt.projection() == null ? null : attempt.projection().usage();
+				logger.info("Checkpoint routing protected for {}: primaryBytes={}, projectionBytes={}, mappedBytes={}",
+						account.repositoryId(), primary.guaranteed(), nodes == null ? 0 : nodes.guaranteed(),
+						primary.mapped() + (nodes == null ? 0 : nodes.mapped()));
+			}
 		}
 	}
 
@@ -145,6 +159,13 @@ final class LmdbAdjacencyCheckpoint {
 			work.hasReplay = replayBytes > 0;
 			if (files.routing != null && replayBytes != 0) {
 				throw new LmdbRoutingResidency.Refused("Clean routing image required");
+			}
+			if (files.routing == null && preferred != null) {
+				if (work.hasReplay) {
+					logger.info("Checkpoint routing skipped for replay in {}", account.repositoryId());
+				} else {
+					work.preferred = preferred;
+				}
 			}
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
@@ -487,7 +508,7 @@ final class LmdbAdjacencyCheckpoint {
 				written = files.saveRecovered(base, parent);
 				return;
 			}
-			written = files.save(base, configuration.scoped(), work);
+			written = files.save(base, configuration.core(), work);
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, statements={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,

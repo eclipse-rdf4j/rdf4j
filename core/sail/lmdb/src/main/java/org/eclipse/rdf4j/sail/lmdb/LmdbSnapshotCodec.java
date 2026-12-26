@@ -164,7 +164,7 @@ final class LmdbSnapshotCodec {
 
 	static LmdbInMemoryAdjacencyIndex read(LmdbSnapshotInput in, long revision, LmdbAdjacencyCoverage coverage,
 			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection,
-			LmdbSnapshotRouting.Attempt routing) throws IOException {
+			LmdbSnapshotRouting.Attempt routing, boolean independentProjection) throws IOException {
 		int encoded = in.readInt();
 		boolean direct = encoded < 0;
 		check(!direct || routing != null);
@@ -202,12 +202,16 @@ final class LmdbSnapshotCodec {
 					// can authenticate the rest of a refused projection without allocating it.
 					int tag = in.readUnsignedByte();
 					if (tag == 1) {
-						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection, routing, direct);
+						check(!independentProjection);
+						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection, routing, direct, false);
 					} else if (tag == 2 && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
-							in.postings.readProjection(section -> decoded[0] = LmdbNodePredicateIndex
-									.readSnapshot(section, account, projection, routing, direct));
+							in.postings.readProjection(section -> {
+								decoded[0] = LmdbNodePredicateIndex.readSnapshot(section, account, projection, routing,
+										direct, independentProjection);
+								return decoded[0] != null;
+							});
 						} finally {
 							// Keep the close obligation even when the trailing section digest fails.
 							nodes = decoded[0];

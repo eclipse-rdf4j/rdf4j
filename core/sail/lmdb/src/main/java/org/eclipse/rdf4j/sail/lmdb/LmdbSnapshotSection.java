@@ -192,7 +192,7 @@ final class LmdbSnapshotSection {
 		}
 
 		@FunctionalInterface
-		private interface Attempt {
+		interface Attempt {
 			boolean decode(LmdbSnapshotInput input) throws IOException;
 		}
 
@@ -208,13 +208,12 @@ final class LmdbSnapshotSection {
 			});
 		}
 
-		// The projection's own tag selects its codec, independently of the posting ABI. Only a
-		// clean allocation refusal may leave a partially decoded descriptor to drain.
-		void readProjection(Decoder decoder) throws IOException {
+		// The projection's own tag selects its codec, independently of the posting ABI. A requested
+		// shape change or clean allocation refusal still requires a verified drain of both streams.
+		void readProjection(Attempt decoder) throws IOException {
 			transfer(input -> {
 				try {
-					decoder.read(input);
-					return true;
+					return decoder.decode(input);
 				} catch (LmdbAdjacencyMemoryRefusedException refused) {
 					if (refused.getSuppressed().length != 0) {
 						throw refused;

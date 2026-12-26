@@ -416,13 +416,19 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 
 	static LmdbNodePredicateIndex readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			LmdbNodePredicateOptions options, LmdbSnapshotRouting.Attempt routing) throws IOException {
-		return readSnapshot(in, account, options, routing, false);
+		return readSnapshot(in, account, options, routing, false, false);
 	}
 
 	static LmdbNodePredicateIndex readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
-			LmdbNodePredicateOptions options, LmdbSnapshotRouting.Attempt routing, boolean direct) throws IOException {
+			LmdbNodePredicateOptions options, LmdbSnapshotRouting.Attempt routing, boolean direct,
+			boolean independentProjection) throws IOException {
 		int mask = in.readInt();
-		LmdbSnapshotCodec.check(options.enabled() && mask == options.planeMask());
+		LmdbSnapshotCodec.check(mask == LmdbNodePredicateOptions.OUTGOING.planeMask()
+				|| mask == LmdbNodePredicateOptions.ALL_PLANES.planeMask());
+		if (mask != options.planeMask()) {
+			LmdbSnapshotCodec.check(independentProjection);
+			return null;
+		}
 		var budget = new ProjectionBudget(account, ignored -> {
 		});
 		var routed = routing == null ? null : routing.projection(budget.incremental, budget);

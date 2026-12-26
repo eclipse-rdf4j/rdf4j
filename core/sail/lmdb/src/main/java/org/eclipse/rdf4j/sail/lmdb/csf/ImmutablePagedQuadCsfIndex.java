@@ -102,7 +102,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	/** Internal bridge between the store's placement policy and the verified checkpoint reader. */
 	@InternalUseOnly
 	public interface RoutingBudget extends MemoryBudget {
-		Path projectionDirectory();
+		Path projectionDirectory(long bytes) throws IOException;
 
 		ProtectedReservation reserveRouting(long nativeBytes, long modeledJavaBytes);
 	}

@@ -116,6 +116,9 @@ class LmdbPostingSectionTest {
 			long visits = direct.snapshotMetrics().pass3SourceVisits;
 			assertEquals(build ? (N + 3L) * 2 : 0, visits);
 			assertNotNull(base.nodePredicateIndexOrNull());
+			assertEquals(Boolean.parseBoolean(System.getProperty(
+					LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "true")),
+					base.nodePredicateIndexOrNull().supportsPlane(1));
 			var dict = store.getBackingStore().valueStore();
 			var label = c.getValueFactory().createIRI("urn:label");
 			var plane = base.eager(base.bindPredicate(dict.getId(label)), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
@@ -221,6 +224,11 @@ class LmdbPostingSectionTest {
 	}
 
 	static void writeImageForStore(File dir, boolean stale, int expected, int workers) throws Exception {
+		writeImageForStore(dir, stale, expected, workers, false);
+	}
+
+	private static void writeImageForStore(File dir, boolean stale, int expected, int workers, boolean independent)
+			throws Exception {
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
@@ -241,7 +249,7 @@ class LmdbPostingSectionTest {
 				long predicate = values.getId(connection.getValueFactory().createIRI("urn:label"));
 				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertTrue(plane.characters.hasTrigrams());
-				byte[] descriptor = files.save(base, lineage.scoped());
+				byte[] descriptor = files.save(base, independent ? lineage.core() : lineage.scoped());
 				byte[] revised = stale ? otherVersion(root.resolve("adjacency.snapshot.meta"), descriptor) : descriptor;
 				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
 			}
@@ -327,6 +335,9 @@ class LmdbPostingSectionTest {
 			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
 			assertNotNull(base.nodePredicateIndexOrNull());
+			assertEquals(Boolean.parseBoolean(System.getProperty(
+					LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "true")),
+					base.nodePredicateIndexOrNull().supportsPlane(1));
 			var before = base.eager(ordinal, plane);
 			assertNotNull(before);
 			assertFalse(before.characters.hasTrigrams());
@@ -656,5 +667,26 @@ class LmdbPostingSectionTest {
 			repo.shutDown();
 		}
 		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
+	void independentMaskChangeAndPostingReplacementSurviveTogether() throws Exception {
+		seed();
+		writeImageForStore(dir, true, N + 3, 1, true);
+		Path primary = dir.toPath().resolve("adjacency.snapshot");
+		Path descriptor = dir.toPath().resolve("adjacency.snapshot.meta");
+		var primaryKey = LmdbSnapshotFileKey.read(primary);
+		var metadataKey = LmdbSnapshotFileKey.read(descriptor);
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "false");
+		repairDeclinedPostings();
+		Path side = dir.toPath().resolve("adjacency.snapshot.postings");
+		var postingKey = LmdbSnapshotFileKey.read(side);
+		open(false, true);
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "true");
+		open(false, true);
+		assertEquals(primaryKey, LmdbSnapshotFileKey.read(primary));
+		assertEquals(metadataKey, LmdbSnapshotFileKey.read(descriptor));
+		assertEquals(postingKey, LmdbSnapshotFileKey.read(side));
 	}
 }

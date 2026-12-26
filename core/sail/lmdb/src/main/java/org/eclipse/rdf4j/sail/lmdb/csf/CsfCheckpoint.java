@@ -278,7 +278,7 @@ final class CsfCheckpoint {
 			}
 		}
 
-		// Diagnostic opt-in only. The canonical file is neither modified nor retained. The transient
+		// Opt-in only. The canonical file is neither modified nor retained. The transient
 		// file has no durable identity and may only be read through the new authenticated extent.
 		private void project(int first, int size, int used, RoutingBudget routing) throws IOException {
 			int routes = 0;
@@ -296,7 +296,8 @@ final class CsfCheckpoint {
 			try (var region = new Region(charge);
 					var scratch = reserve(ALIGNMENT, 2048);
 					var arena = Arena.ofConfined();
-					var channel = FileChannel.open(routing.projectionDirectory().resolve("route-" + UUID.randomUUID()),
+					var channel = FileChannel.open(
+							routing.projectionDirectory(total).resolve("route-" + UUID.randomUUID()),
 							StandardOpenOption.CREATE_NEW, StandardOpenOption.DELETE_ON_CLOSE,
 							StandardOpenOption.READ, StandardOpenOption.WRITE)) {
 				var sink = new Sink(channel, arena.allocate(ALIGNMENT, Long.BYTES), digest);
@@ -506,6 +507,7 @@ final class CsfCheckpoint {
 				}
 			}
 			check(MessageDigest.isEqual(expected, digest.digest()));
+			checkCancelled();
 			return extent;
 		}
 

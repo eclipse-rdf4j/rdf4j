@@ -633,4 +633,96 @@ class LmdbRoutingRestoreTest {
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 		assertThat(fundedRestore()).isEqualTo(working);
 	}
+
+	@ParameterizedTest
+	@EnumSource(Mode.class)
+	void incompatibleProjectionCannotClaimLockedCoverage(Mode mode) throws Exception {
+		checkpoint(true);
+		var descriptor = directory.resolve("adjacency.snapshot.meta");
+		var original = Files.readAllBytes(descriptor);
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "false");
+		var policy = new LmdbSnapshotRouting(mode);
+		var sail = store(true);
+		var repo = new SailRepository(sail);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = sail.getBackingStore().directAdjacencyStore();
+			direct.snapshotRouting(policy);
+			direct.memoryAccount().refuseKindForTest(MemoryKind.NODE_PREDICATE_NATIVE);
+			assertThat(direct.buildNowForTest()).isEqualTo(mode == Mode.AUTOMATIC);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(mode == Mode.MANDATORY ? 0 : 8);
+			var attempt = policy.denied();
+			assertThat(attempt).isNotNull().isSameAs(policy.latest());
+			assertThat(attempt.state()).isEqualTo(State.REFUSED);
+			assertThat(attempt.projection()).isNull();
+			var usage = attempt.primary.usage();
+			assertThat(usage.lockCalls()).isPositive().isEqualTo(usage.unlockCalls());
+			assertThat(usage.guaranteed()).isZero();
+			assertThat(usage.mapped()).isZero();
+			oracle(c);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		assertThat(Files.readAllBytes(descriptor)).isEqualTo(original);
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "true");
+		assertThat(fundedRestore()).isPositive();
+	}
+
+	@ParameterizedTest
+	@EnumSource(Mode.class)
+	void disabledProjectionRequiresOnlyPrimaryRouting(Mode mode) throws Exception {
+		checkpoint(true);
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY, "false");
+		var policy = new LmdbSnapshotRouting(mode);
+		var sail = store(true);
+		var repo = new SailRepository(sail);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = sail.getBackingStore().directAdjacencyStore();
+			direct.snapshotRouting(policy);
+			assertThat(direct.buildNowForTest()).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(policy.latest().state()).isEqualTo(State.GUARANTEED);
+			assertThat(policy.latest().primary.usage().guaranteed()).isPositive();
+			assertThat(policy.latest().projection()).isNull();
+			assertThat(direct.applierStateForTest().base().nodePredicateIndexOrNull()).isNull();
+			oracle(c);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	@ParameterizedTest
+	@EnumSource(Mode.class)
+	void dirtyStartupDeclinesProtectedMappingBeforeRepair(Mode mode) throws Exception {
+		checkpoint();
+		var writer = store(true);
+		var writeRepo = new SailRepository(writer);
+		try (var c = writeRepo.getConnection()) {
+			assertThat(writer.getBackingStore().directAdjacencyStore().buildNowForTest()).isTrue();
+			c.add(RDF.REST, RDF.VALUE, RDF.SEQ);
+		} finally {
+			writeRepo.shutDown();
+		}
+		assertThat(Files.size(directory.resolve("adjacency.snapshot.redo"))).isPositive();
+		System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "false");
+		var policy = new LmdbSnapshotRouting(mode);
+		var sail = store(true);
+		var repo = new SailRepository(sail);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = sail.getBackingStore().directAdjacencyStore();
+			direct.snapshotRouting(policy);
+			assertThat(direct.buildNowForTest()).isEqualTo(mode == Mode.AUTOMATIC);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(mode == Mode.MANDATORY ? 0 : 10);
+			assertThat(policy.latest()).isNull();
+			assertThat(c.size()).isEqualTo(5);
+			assertThat(c.hasStatement(RDF.REST, RDF.VALUE, RDF.SEQ, false)).isTrue();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
 }
