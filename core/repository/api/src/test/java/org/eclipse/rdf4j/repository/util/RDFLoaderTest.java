@@ -19,6 +19,7 @@ import static org.eclipse.rdf4j.model.util.Values.iri;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
@@ -50,6 +51,7 @@ import javax.net.ssl.X509TrustManager;
 
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.eclipse.rdf4j.common.net.RedirectPolicy;
 import org.eclipse.rdf4j.model.vocabulary.FOAF;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.rio.ParserConfig;
@@ -61,6 +63,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.mockserver.client.MockServerClient;
 import org.mockserver.junit.jupiter.MockServerExtension;
 import org.mockserver.model.HttpRequest;
@@ -74,7 +78,106 @@ import com.github.luben.zstd.ZstdOutputStream;
  * @author Manuel Fiorelli
  */
 @ExtendWith(MockServerExtension.class)
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 public class RDFLoaderTest {
+	@Test
+	public void explicitlyAllowsFileRedirect(MockServerClient client, @TempDir Path directory) throws Exception {
+		Path file = directory.resolve("redirect.ttl");
+		Files.writeString(file, "<urn:s> <urn:p> <urn:o> .");
+		client.when(request().withPath("/configured-file"))
+				.respond(response().withStatusCode(302).withHeader("Location", file.toUri().toString()));
+		String previous = System.getProperty(RedirectPolicy.ALLOWED_PROTOCOLS);
+		try {
+			System.setProperty(RedirectPolicy.ALLOWED_PROTOCOLS, "http,https,file");
+			RDFHandler handler = mock(RDFHandler.class);
+			new RDFLoader(new ParserConfig(), getValueFactory()).load(
+					new URL("http://localhost:" + client.getPort() + "/configured-file"), null, RDFFormat.TURTLE,
+					handler);
+			verify(handler).handleStatement(statement(iri("urn:s"), iri("urn:p"), iri("urn:o"), null));
+		} finally {
+			restoreProperty(RedirectPolicy.ALLOWED_PROTOCOLS, previous);
+		}
+	}
+
+	@Test
+	public void checksDomainAfterAnAllowedHop(MockServerClient client) throws Exception {
+		client.when(request().withPath("/allowed-hop"))
+				.respond(response().withStatusCode(302).withHeader("Location", "/blocked-hop"));
+		client.when(request().withPath("/blocked-hop"))
+				.respond(response().withStatusCode(302)
+						.withHeader("Location",
+								"http://127.0.0.1:" + client.getPort() + "/never-contacted"));
+		String previous = System.getProperty(RedirectPolicy.ALLOWED_DOMAINS);
+		try {
+			System.setProperty(RedirectPolicy.ALLOWED_DOMAINS, "LOCALHOST.");
+			RDFHandler handler = mock(RDFHandler.class);
+			assertThatThrownBy(() -> new RDFLoader(new ParserConfig(), getValueFactory()).load(
+					new URL("http://localhost:" + client.getPort() + "/allowed-hop"), null, RDFFormat.TURTLE, handler))
+							.isInstanceOf(ProtocolException.class)
+							.hasMessageContaining("domain");
+			verifyNoInteractions(handler);
+			client.verify(request().withPath("/never-contacted"), org.mockserver.verify.VerificationTimes.exactly(0));
+		} finally {
+			restoreProperty(RedirectPolicy.ALLOWED_DOMAINS, previous);
+		}
+	}
+
+	@Test
+	public void rejectsHttpsDowngradeUnlessExplicitlyEnabled(MockServerClient client) throws Exception {
+		client.when(request().withPath("/tls-downgrade"))
+				.respond(response().withStatusCode(302)
+						.withHeader("Location",
+								"http://localhost:" + client.getPort() + "/Socrates.ttl"));
+		SSLSocketFactory originalFactory = disableSSLCertificatCheck();
+		HostnameVerifier originalVerifier = disableHostnameVerifier();
+		String previous = System.getProperty(RedirectPolicy.ALLOW_HTTPS_TO_HTTP);
+		try {
+			System.clearProperty(RedirectPolicy.ALLOW_HTTPS_TO_HTTP);
+			URL source = new URL("https://localhost:" + client.getPort() + "/tls-downgrade");
+			RDFLoader loader = new RDFLoader(new ParserConfig(), getValueFactory());
+			RDFHandler handler = mock(RDFHandler.class);
+			assertThatThrownBy(() -> loader.load(source, null, RDFFormat.TURTLE, handler))
+					.isInstanceOf(ProtocolException.class)
+					.hasMessageContaining("HTTPS-to-HTTP");
+			verifyNoInteractions(handler);
+			System.setProperty(RedirectPolicy.ALLOW_HTTPS_TO_HTTP, "true");
+			loader.load(source, null, RDFFormat.TURTLE, handler);
+			verify(handler).handleStatement(statement(iri("http://example.org/Socrates"), RDF.TYPE, FOAF.PERSON, null));
+		} finally {
+			restoreProperty(RedirectPolicy.ALLOW_HTTPS_TO_HTTP, previous);
+			restoreHostnameVerifier(originalVerifier);
+			restoreSocketFactory(originalFactory);
+		}
+	}
+
+	private static void restoreProperty(String key, String value) {
+		if (value == null) {
+			System.clearProperty(key);
+		} else {
+			System.setProperty(key, value);
+		}
+	}
+
+	@Test
+	public void rejectsRedirectOutsideConfiguredDomains(MockServerClient client) throws Exception {
+		String property = "org.eclipse.rdf4j.http.redirect.allowedDomains";
+		String previous = System.getProperty(property);
+		try {
+			System.setProperty(property, "example.org");
+			RDFLoader loader = new RDFLoader(new ParserConfig(), getValueFactory());
+			RDFHandler handler = mock(RDFHandler.class);
+			assertThatThrownBy(() -> loader.load(new URL("http://localhost:" + client.getPort() + "/Socrates"),
+					null, RDFFormat.TURTLE, handler)).isInstanceOf(ProtocolException.class);
+			verifyNoInteractions(handler);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
 	@BeforeAll
 	static void defineMockServerBehavior(MockServerClient client) {
 		client.when(
@@ -311,6 +414,32 @@ public class RDFLoaderTest {
 				System.getProperties().remove("http.maxRedirects");
 			}
 		}
+	}
+
+	@Test
+	public void testRedirectToNonHttpProtocolIsRejected(MockServerClient client, @TempDir Path tempDir)
+			throws Exception {
+		Path local = tempDir.resolve("local.ttl");
+		Files.writeString(local, "<urn:local> <urn:p> \"local file contents\" .", StandardCharsets.UTF_8);
+		client.when(
+				request()
+						.withMethod("GET")
+						.withPath("/redirect-to-file")
+		)
+				.respond(
+						response()
+								.withStatusCode(302)
+								.withHeader("Location", local.toUri().toURL().toExternalForm())
+				);
+
+		RDFLoader rdfLoader = new RDFLoader(new ParserConfig(), getValueFactory());
+		RDFHandler rdfHandler = mock(RDFHandler.class);
+		URL url = new URL("http://localhost:" + client.getPort() + "/redirect-to-file");
+
+		assertThatThrownBy(() -> rdfLoader.load(url, null, RDFFormat.TURTLE, rdfHandler))
+				.isInstanceOf(ProtocolException.class)
+				.hasMessageContaining("file");
+		verifyNoInteractions(rdfHandler);
 	}
 
 	@Test

@@ -14,14 +14,18 @@ package org.eclipse.rdf4j.http.client.jdk;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.ProtocolException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublisher;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 
+import org.eclipse.rdf4j.common.net.RedirectPolicy;
 import org.eclipse.rdf4j.http.client.spi.HttpHeader;
 import org.eclipse.rdf4j.http.client.spi.HttpRequestBody;
 import org.eclipse.rdf4j.http.client.spi.RDF4JHttpClient;
@@ -36,6 +40,9 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 	private final RDF4JHttpClientConfig config;
 
 	public JdkRDF4JHttpClient(HttpClient httpClient, RDF4JHttpClientConfig config) {
+		if (httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
+			throw new IllegalArgumentException("The supplied JDK HttpClient must disable automatic redirects");
+		}
 		this.httpClient = httpClient;
 		this.config = config;
 	}
@@ -44,6 +51,7 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 	public org.eclipse.rdf4j.http.client.spi.HttpResponse execute(org.eclipse.rdf4j.http.client.spi.HttpRequest request)
 			throws IOException {
 		try {
+			RedirectPolicy policy = config.isFollowRedirects() ? RedirectPolicy.fromSystemProperties() : null;
 			HttpRequest.Builder builder = HttpRequest.newBuilder(request.getUri());
 
 			// Set default headers from config, then per-request headers
@@ -93,13 +101,74 @@ public class JdkRDF4JHttpClient implements RDF4JHttpClient {
 			builder.method(request.getMethod(), bodyPublisher);
 
 			HttpRequest jdkRequest = builder.build();
-			HttpResponse<java.io.InputStream> response = httpClient.send(jdkRequest, BodyHandlers.ofInputStream());
-			return new JdkHttpClientResponse(response);
+			Duration timeout = jdkRequest.timeout().orElse(null);
+			long started = System.nanoTime();
+			boolean repeatable = request.getBody().map(HttpRequestBody::isRepeatable).orElse(true);
+			for (int redirects = 0;; redirects++) {
+				HttpResponse<InputStream> response = httpClient.send(jdkRequest, BodyHandlers.ofInputStream());
+				int status = response.statusCode();
+				String location = response.headers().firstValue("Location").orElse(null);
+				boolean get = ((status == 301 || status == 302) && "POST".equals(jdkRequest.method()))
+						|| (status == 303 && !"HEAD".equals(jdkRequest.method()));
+				if (policy == null || !isRedirect(status) || location == null || (!repeatable && !get)) {
+					return new JdkHttpClientResponse(response);
+				}
+				// A redirect response belongs to this loop, including when validation or request construction fails.
+				try (InputStream ignored = response.body()) {
+					if (redirects >= config.getMaxRedirects()) {
+						throw new ProtocolException("Maximum redirects exceeded");
+					}
+					URI target = jdkRequest.uri().resolve(location);
+					policy.check(jdkRequest.uri().getScheme(), target.getScheme(), target.getHost());
+					boolean sameAuthority = sameAuthority(jdkRequest.uri(), target);
+					HttpRequest.Builder redirected = HttpRequest.newBuilder(jdkRequest,
+							(name, value) -> (sameAuthority || !isSensitiveHeader(name))
+									&& (!get || !(name.equalsIgnoreCase("Content-Type")
+											|| name.equalsIgnoreCase("Content-Length"))))
+							.uri(target);
+					if (get) {
+						redirected.method("GET", BodyPublishers.noBody());
+						// The redirected request has no body, so subsequent redirects no longer require replay.
+						repeatable = true;
+					}
+					if (timeout != null) {
+						Duration remaining = timeout.minusNanos(System.nanoTime() - started);
+						if (remaining.isNegative() || remaining.isZero()) {
+							throw new HttpTimeoutException("HTTP redirect chain timed out");
+						}
+						redirected.timeout(remaining);
+					}
+					jdkRequest = redirected.build();
+				} catch (IllegalArgumentException e) {
+					ProtocolException invalidRedirect = new ProtocolException("Invalid redirect location");
+					invalidRedirect.initCause(e);
+					throw invalidRedirect;
+				}
+			}
 
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new IOException("HTTP request interrupted", e);
 		}
+	}
+
+	private static boolean isRedirect(int status) {
+		return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+	}
+
+	private static boolean isSensitiveHeader(String name) {
+		return name.equalsIgnoreCase("Authorization") || name.equalsIgnoreCase("Proxy-Authorization")
+				|| name.equalsIgnoreCase("Cookie") || name.equalsIgnoreCase("Cookie2") || name.equalsIgnoreCase("Host");
+	}
+
+	private static boolean sameAuthority(URI source, URI target) {
+		return source.getScheme().equalsIgnoreCase(target.getScheme())
+				&& source.getHost() != null && source.getHost().equalsIgnoreCase(target.getHost())
+				&& effectivePort(source) == effectivePort(target);
+	}
+
+	private static int effectivePort(URI uri) {
+		return uri.getPort() >= 0 ? uri.getPort() : "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
 	}
 
 	@Override
