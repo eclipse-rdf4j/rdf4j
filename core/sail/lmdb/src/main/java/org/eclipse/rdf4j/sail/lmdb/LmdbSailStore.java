@@ -183,6 +183,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScop
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierProcessBuildBudget;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
@@ -3292,6 +3294,7 @@ class LmdbSailStore implements SailStore {
 
 	private final EstimatorPersistenceLocation estimatorPersistenceLocation;
 	private volatile LmdbStatisticsService statisticsService;
+	private volatile PublishedFanOuts publishedFanOuts;
 	private volatile FrontierStatisticsBuildConfig statisticsBuildConfig;
 	private volatile FrontierStatisticsHeapGovernor statisticsHeapGovernor;
 	private long frontierMutationTailSequence;
@@ -18091,28 +18094,119 @@ class LmdbSailStore implements SailStore {
 	 */
 	/**
 	 * Exact-first fan-out mean for the optimizer: the direct adjacency index (when the supplied read view serves the
-	 * snapshot) wins over the sampled {@link TripleStore#meanFanOut} statistics.
+	 * snapshot) wins over the {@link #sampledFanOut sampled} statistics.
 	 */
 	private OptionalDouble fanOutMean(long predicate, boolean bySubject, boolean explicit,
-			LmdbAdjacencyReadView adjacencyView) {
+			LmdbAdjacencyReadView adjacencyView, long snapshotEpoch) {
 		if (directAdjacency != null && adjacencyView != null) {
 			OptionalDouble exact = directAdjacency.meanFanOut(adjacencyView, predicate, bySubject, explicit);
 			if (exact.isPresent()) {
 				return exact;
 			}
 		}
-		return tripleStore.meanFanOut(predicate, bySubject, explicit);
+		return sampledFanOut(predicate, bySubject, explicit, snapshotEpoch).mean();
 	}
 
 	private OptionalDouble fanOutDistinct(long predicate, boolean bySubject, boolean explicit,
-			LmdbAdjacencyReadView adjacencyView) {
+			LmdbAdjacencyReadView adjacencyView, long snapshotEpoch) {
 		if (adjacencyView != null && LmdbDirectAdjacencyStore.plannerStatsEnabled()) {
 			OptionalLong exact = directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit);
 			if (exact.isPresent()) {
 				return OptionalDouble.of(exact.getAsLong());
 			}
 		}
-		return tripleStore.distinctFanOutKeys(predicate, bySubject, explicit);
+		return sampledFanOut(predicate, bySubject, explicit, snapshotEpoch).keys();
+	}
+
+	/** Rows per key and distinct keys of one side of a predicate, both from one source. */
+	private record SampledFanOut(OptionalDouble mean, OptionalDouble keys) {
+		private static final SampledFanOut UNKNOWN = new SampledFanOut(OptionalDouble.empty(), OptionalDouble.empty());
+	}
+
+	private record FanOutSide(long predicate, boolean bySubject, boolean explicit) {
+	}
+
+	/** What the published statistics said about the predicates of one snapshot. */
+	private record PublishedFanOuts(long snapshotEpoch, ConcurrentHashMap<FanOutSide, SampledFanOut> known) {
+	}
+
+	/**
+	 * The fan-out that this process has counted while it wrote the rows, else the one in the published Frontier
+	 * statistics. The counts live as long as the process and a rollback drops them, so a store that was opened with its
+	 * rows in place has only the published ones.
+	 */
+	private SampledFanOut sampledFanOut(long predicate, boolean bySubject, boolean explicit, long snapshotEpoch) {
+		OptionalDouble counted = tripleStore.meanFanOut(predicate, bySubject, explicit);
+		return counted.isPresent()
+				? new SampledFanOut(counted, tripleStore.distinctFanOutKeys(predicate, bySubject, explicit))
+				: publishedFanOut(new FanOutSide(predicate, bySubject, explicit), snapshotEpoch);
+	}
+
+	private SampledFanOut publishedFanOut(FanOutSide side, long snapshotEpoch) {
+		LmdbStatisticsService service = statisticsService;
+		if (service == null || side.predicate() <= 0L || snapshotEpoch < 0L
+				|| domainQualificationConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.AUTHORITATIVE) {
+			return SampledFanOut.UNKNOWN;
+		}
+		PublishedFanOuts cache = publishedFanOuts;
+		if (cache == null || cache.snapshotEpoch() != snapshotEpoch
+				|| cache.known().size() >= LmdbFanOutStats.DEFAULT_MAX_TRACKED_PREDICATES) {
+			cache = new PublishedFanOuts(snapshotEpoch, new ConcurrentHashMap<>());
+			publishedFanOuts = cache;
+		}
+		SampledFanOut known = cache.known().get(side);
+		if (known == null) {
+			known = readPublishedFanOut(service, side, snapshotEpoch);
+			if (known != SampledFanOut.UNKNOWN) {
+				// statistics that are missing now can be published for this same snapshot later
+				cache.known().put(side, known);
+			}
+		}
+		return known;
+	}
+
+	private static SampledFanOut readPublishedFanOut(LmdbStatisticsService service, FanOutSide side,
+			long snapshotEpoch) {
+		FrontierLeafProbe probe = new FrontierLeafProbe(
+				side.explicit() ? FrontierLeafProbe.EXPLICIT : FrontierLeafProbe.INFERRED,
+				FrontierLeafProbe.PREDICATE, 0L, side.predicate(), 0L, 0L);
+		FrontierLeafEstimate rows = service.estimateLeaf(snapshotEpoch, probe);
+		if (rows.fallbackReason() != FrontierFallbackReason.NONE) {
+			return SampledFanOut.UNKNOWN;
+		}
+		if (rows.upperRows() == 0D) {
+			return new SampledFanOut(OptionalDouble.of(0D), OptionalDouble.of(0D));
+		}
+		int component = Integer.numberOfTrailingZeros(
+				side.bySubject() ? FrontierLeafProbe.SUBJECT : FrontierLeafProbe.OBJECT);
+		double keys = service.estimateProjectedDistinct(snapshotEpoch, probe, component);
+		if (Double.isNaN(keys)) {
+			keys = keysBeforeRecentWrites(service, probe, component, rows.pointRows());
+		}
+		keys = Math.min(rows.pointRows(), keys);
+		return Double.isFinite(keys) && keys > 0D
+				? new SampledFanOut(OptionalDouble.of(rows.pointRows() / keys), OptionalDouble.of(keys))
+				: SampledFanOut.UNKNOWN;
+	}
+
+	/**
+	 * The rows of a snapshot include the writes that follow the published generation, its distinct keys do not. Until
+	 * the next generation the rows per key of the published one stand in, unless the later writes added more rows than
+	 * it holds or removed most of them. NaN when it says nothing.
+	 */
+	private static double keysBeforeRecentWrites(LmdbStatisticsService service, FrontierLeafProbe probe,
+			int component, double rows) {
+		long publishedEpoch = service.status().coveredEpoch();
+		if (publishedEpoch < 0L) {
+			return Double.NaN;
+		}
+		FrontierLeafEstimate published = service.estimateLeaf(publishedEpoch, probe);
+		double publishedRows = published.pointRows();
+		if (published.fallbackReason() != FrontierFallbackReason.NONE || !(publishedRows > 0D)
+				|| rows > 2D * publishedRows || rows < publishedRows / 2D) {
+			return Double.NaN;
+		}
+		return service.estimateProjectedDistinct(publishedEpoch, probe, component) * (rows / publishedRows);
 	}
 
 	private static boolean unrestrictedQuads(StorageRequest request) {
@@ -18140,8 +18234,9 @@ class LmdbSailStore implements SailStore {
 		if (!readView.isCurrentForStatistics()) {
 			return AccessMetadata.UNAVAILABLE.statistics(request);
 		}
-		OptionalDouble mean = tripleStore.meanFanOut(predicate, bySubject, explicit);
-		OptionalDouble distinct = tripleStore.distinctFanOutKeys(predicate, bySubject, explicit);
+		SampledFanOut sampled = sampledFanOut(predicate, bySubject, explicit, readView.tripleSnapshotEpoch);
+		OptionalDouble mean = sampled.mean();
+		OptionalDouble distinct = sampled.keys();
 		if (!readView.isCurrentForStatistics()) {
 			return AccessMetadata.UNAVAILABLE.statistics(request);
 		}
@@ -19975,7 +20070,8 @@ class LmdbSailStore implements SailStore {
 		public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
 			checkOpen();
 			return hasStatementsInSource()
-					? fanOutMean(predicate, bySubject, explicit, exactAdjacencyView(false))
+					? fanOutMean(predicate, bySubject, explicit, exactAdjacencyView(false),
+							lease.readView.tripleSnapshotEpoch)
 					: OptionalDouble.empty();
 		}
 
@@ -19983,7 +20079,8 @@ class LmdbSailStore implements SailStore {
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 			checkOpen();
 			return hasStatementsInSource()
-					? fanOutDistinct(predicate, bySubject, explicit, exactAdjacencyView(false))
+					? fanOutDistinct(predicate, bySubject, explicit, exactAdjacencyView(false),
+							lease.readView.tripleSnapshotEpoch)
 					: OptionalDouble.empty();
 		}
 
@@ -22423,7 +22520,7 @@ class LmdbSailStore implements SailStore {
 						return exact;
 					}
 				}
-				return tripleStore.meanFanOut(predicate, bySubject, explicit);
+				return sampledFanOut(predicate, bySubject, explicit, snapshotEpoch).mean();
 			});
 		}
 
@@ -22465,7 +22562,8 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 			return withNativeSourceRead(() -> hasStatementsInSource()
-					? fanOutDistinct(predicate, bySubject, explicit, directEligible() ? adjacencyView : null)
+					? fanOutDistinct(predicate, bySubject, explicit, directEligible() ? adjacencyView : null,
+							snapshotEpoch)
 					: OptionalDouble.empty());
 		}
 

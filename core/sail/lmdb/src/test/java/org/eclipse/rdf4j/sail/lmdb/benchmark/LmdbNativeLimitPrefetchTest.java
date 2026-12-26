@@ -17,16 +17,15 @@ import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
-import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.FoafCliqueQueryCatalog.QueryScenario;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.select.ExplainPath;
 import org.junit.jupiter.api.AfterAll;
@@ -68,21 +67,21 @@ class LmdbNativeLimitPrefetchTest {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			new FoafCliqueDataGenerator(200, 30, 3, 5, 600, 12345L).populate(connection);
 		}
-		// A reopened store has no per-predicate fan-out from the load. Its larger output estimates make a short LIMIT
-		// a very small share of the result, which is where a missing charge for reading ahead decides the choice.
+		// A reopened store without Frontier statistics has no per-predicate fan-out. Its larger output estimates make a
+		// short LIMIT a very small share of the result, which is where a missing charge for reading ahead decides the
+		// choice.
 		repository.shutDown();
-		LmdbStore store = open(directory);
-		assertThat(LmdbFrontierTestAccess.settle(store, 120, TimeUnit.SECONDS)).isTrue();
+		open(directory);
 	}
 
-	private LmdbStore open(File directory) {
+	private void open(File directory) {
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc,psoc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				.setForceSync(false));
 		repository = new SailRepository(store);
 		repository.init();
-		return store;
 	}
 
 	@AfterAll

@@ -836,6 +836,8 @@ class TripleStore implements Closeable {
 	private LmdbDirectAdjacencyCommitDelta.SealedDirectDelta sealedDirectAdjacencyDelta;
 	private volatile Throwable postCommitDerivedFailure;
 	private boolean fanOutStatsDirty;
+	/** Whether the fan-out statistics know how many rows the store held before they began to count. */
+	private boolean fanOutStatsStarted;
 	private boolean trackResizeChecks;
 	private int trackedResizeChecks;
 	private final Set<String> bulkAppendedExplicitIndexes = new HashSet<>();
@@ -11271,7 +11273,21 @@ class TripleStore implements Closeable {
 			explicitFanOutStats.clear();
 			inferredFanOutStats.clear();
 			fanOutStatsDirty = false;
+			fanOutStatsStarted = false;
 		}
+	}
+
+	/** Tells the empty fan-out statistics how many rows the new write transaction finds, which they never count. */
+	private void startFanOutStats() throws IOException {
+		try (MemoryStack stack = stackPush()) {
+			TripleIndex mainIndex = indexes.getFirst();
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(writeTxn, mainIndex.getDB(true), stat));
+			explicitFanOutStats.startAfter(stat.ms_entries());
+			E(mdb_stat(writeTxn, mainIndex.getDB(false), stat));
+			inferredFanOutStats.startAfter(stat.ms_entries());
+		}
+		fanOutStatsStarted = true;
 	}
 
 	private void captureDerivedEvent(long subject, long predicate, long object, long context,
@@ -12874,6 +12890,10 @@ class TripleStore implements Closeable {
 		}
 		beginNativeWriteTransaction();
 		replayProjectedUsedBytes = LmdbUtil.getNewSize(pageSize, writeTxn, 0L);
+		if (!fanOutStatsStarted && !indexes.isEmpty()) {
+			// the transactions that create the indexes come before there are rows to count
+			startFanOutStats();
+		}
 	}
 
 	void startTransaction(TxnReplayPolicy.Decision decision, WriterTransaction transaction) throws IOException {

@@ -79,4 +79,44 @@ class TripleStoreFanOutStatsTest {
 
 		assertThat(tripleStore.meanFanOut(11, true, true)).isEmpty();
 	}
+
+	@Test
+	void rowsOfAnEarlierProcessAreNotMistakenForAnEmptyPredicate() throws Exception {
+		storeRows(100, 0);
+		reopen();
+
+		tripleStore.startTransaction();
+		tripleStore.storeTriple(1, 7, 9_001, 0, true);
+		tripleStore.commit();
+		assertThat(tripleStore.meanFanOut(7, true, true)).as("1 counted row beside 100 rows never counted").isEmpty();
+		assertThat(tripleStore.distinctFanOutKeys(7, true, true)).isEmpty();
+
+		tripleStore.startTransaction();
+		tripleStore.removeTriplesByContext(1, 7, 9_001, 0, true, ignored -> {
+		});
+		tripleStore.commit();
+		assertThat(tripleStore.meanFanOut(7, true, true)).as("no counted row beside 100 rows never counted").isEmpty();
+	}
+
+	@Test
+	void countsThatOutweighTheRowsOfAnEarlierProcessAreUsed() throws Exception {
+		storeRows(10, 0);
+		reopen();
+		storeRows(100, 1_000);
+
+		assertThat(tripleStore.meanFanOut(7, true, true).orElseThrow()).isBetween(80D, 120D);
+	}
+
+	private void storeRows(int rows, long firstObject) throws Exception {
+		tripleStore.startTransaction();
+		for (int row = 0; row < rows; row++) {
+			tripleStore.storeTriple(1, 7, 101 + firstObject + row, 0, true);
+		}
+		tripleStore.commit();
+	}
+
+	private void reopen() throws Exception {
+		tripleStore.close();
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+	}
 }

@@ -24,6 +24,11 @@ import org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap;
  * colder tracked predicates without retaining an unbounded set of candidate ids.
  *
  * <p>
+ * Only the writes of this process are counted. A store that already held rows when counting began can hold more rows of
+ * a predicate than its summary has seen, so a summary answers only when it has counted at least as many rows as all
+ * those {@link #startAfter(long) uncounted} ones.
+ *
+ * <p>
  * Updates are serialized by LMDB's single-writer path. Reads are synchronized with them because estimates are consulted
  * only while planning/opening operators, not per emitted row.
  */
@@ -46,6 +51,7 @@ final class LmdbFanOutStats {
 	private final LongObjectHashMap<PredicateStats> predicates;
 	private final int[][] frequency = new int[FREQUENCY_ROWS][FREQUENCY_WIDTH];
 	private long minimumTrackedCount;
+	private long uncountedRows;
 
 	LmdbFanOutStats() {
 		this(DEFAULT_MAX_TRACKED_PREDICATES);
@@ -57,6 +63,11 @@ final class LmdbFanOutStats {
 		}
 		this.maxTrackedPredicates = maxTrackedPredicates;
 		this.predicates = new LongObjectHashMap<>(maxTrackedPredicates);
+	}
+
+	/** Counting begins in a store that holds this many rows. */
+	synchronized void startAfter(long storedRows) {
+		uncountedRows = storedRows;
 	}
 
 	synchronized void recordAdded(long subject, long predicate, long object) {
@@ -86,7 +97,7 @@ final class LmdbFanOutStats {
 
 	synchronized OptionalDouble meanFanOut(long predicate, boolean bySubject) {
 		PredicateStats stats = predicates.get(predicate);
-		if (stats == null) {
+		if (stats == null || stats.tripleCount < uncountedRows) {
 			return OptionalDouble.empty();
 		}
 		long triples = stats.tripleCount;
@@ -106,7 +117,7 @@ final class LmdbFanOutStats {
 	 */
 	synchronized OptionalDouble distinctKeys(long predicate, boolean bySubject) {
 		PredicateStats stats = predicates.get(predicate);
-		if (stats == null) {
+		if (stats == null || stats.tripleCount < uncountedRows) {
 			return OptionalDouble.empty();
 		}
 		if (stats.tripleCount == 0L) {
