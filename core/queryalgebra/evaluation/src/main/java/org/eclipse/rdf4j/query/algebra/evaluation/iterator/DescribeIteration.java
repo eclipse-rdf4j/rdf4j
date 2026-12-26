@@ -34,6 +34,9 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /**
  * Iteration that implements a simplified version of Symmetric Concise Bounded Description (omitting reified
@@ -231,9 +234,11 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 
 		// The ordinary binding route would turn a same-named caller binding into a constraint on a positional
 		// DESCRIBE output, so those input rows take the route below.
-		if (reuseStatementPreparation && (subject == null || object == null)
+		boolean reusablePattern = reuseStatementPreparation && (subject == null || object == null);
+		boolean unmodifiedInput = (reusablePattern || canPassThrough(parentBindings))
 				&& !parentBindings.hasBinding(VARNAME_SUBJECT) && !parentBindings.hasBinding(VARNAME_PREDICATE)
-				&& !parentBindings.hasBinding(VARNAME_OBJECT)) {
+				&& !parentBindings.hasBinding(VARNAME_OBJECT);
+		if (reusablePattern && unmodifiedInput) {
 			return evaluateExpansion(subject, object);
 		}
 
@@ -242,6 +247,9 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 		Var objVar = Var.of(VARNAME_OBJECT, object);
 
 		StatementPattern pattern = new StatementPattern(subjVar, predVar, objVar);
+		if (unmodifiedInput) {
+			return strategy.evaluate(pattern, parentBindings);
+		}
 		// These names are the positions of the described statements. A caller's binding of the same name belongs to a
 		// variable of the query and must not limit which statements describe a node.
 		QueryBindingSet input = new QueryBindingSet(parentBindings);
@@ -249,6 +257,15 @@ public class DescribeIteration extends LookAheadIteration<BindingSet> {
 		input.removeBinding(VARNAME_PREDICATE);
 		input.removeBinding(VARNAME_OBJECT);
 		return strategy.evaluate(pattern, input);
+	}
+
+	private static boolean canPassThrough(BindingSet bindings) {
+		// Probe only known rows with cheap name lookup. ArrayBindingSet scans its layout for absent names, and
+		// ListBindingSet or custom rows can advertise unbound columns that the strategy should not see.
+		// Graph frames can carry cleared positional inputs even when the visible name is absent.
+		Class<?> type = bindings.getClass();
+		return (type == EmptyBindingSet.class || type == QueryBindingSet.class || type == MapBindingSet.class)
+				&& GraphFrameBindings.from(bindings) == GraphFrameBindings.EMPTY;
 	}
 
 	private CloseableIteration<BindingSet> evaluateExpansion(Value subject, Value object) {

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.iterator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,7 +36,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +51,7 @@ class DescribeIterationTest {
 	private final IRI g = values.createIRI("urn:test:graph");
 	private final LinkedHashModel model = new LinkedHashModel();
 	private final AtomicInteger preparations = new AtomicInteger();
+	private final List<BindingSet> expansionInputs = new ArrayList<>();
 
 	@Test
 	void compilesOneExpansionAcrossRootsDirectionsAndBlankNodes() {
@@ -76,6 +80,40 @@ class DescribeIterationTest {
 		int legacyPreparations = preparations.getAndSet(0);
 		assertThat(drain(strategy, parent, true)).containsExactlyInAnyOrderElementsOf(expected);
 		assertThat(preparations.get()).isEqualTo(legacyPreparations);
+	}
+
+	@Test
+	void fallbackReusesParentBindingsWithoutPositionalNames() {
+		var parent = new QueryBindingSet();
+		parent.setBinding("unrelated", b);
+		drain(strategy(), parent, false);
+		// Two roots, each probed in both directions.
+		assertThat(expansionInputs).hasSize(4).allSatisfy(input -> assertThat(input).isSameAs(parent));
+	}
+
+	@Test
+	void fallbackDoesNotExposeUnboundColumnsToTheStrategy() {
+		var parent = new ListBindingSet(List.of("object", "unrelated"), null, b);
+		assertThat(parent.hasBinding("object")).isFalse();
+		assertThat(parent.getBindingNames()).contains("object");
+		drain(strategy(), parent, false);
+		assertThat(expansionInputs).hasSize(4).allSatisfy(input -> {
+			assertThat(input.getBindingNames()).containsExactly("unrelated");
+			assertThat(input.getValue("unrelated")).isEqualTo(b);
+		});
+	}
+
+	@Test
+	void fallbackRemovesHiddenPositionalInputWithoutChangingTheParent() {
+		var parent = new QueryBindingSet();
+		GraphFrameBindings.markSiblingInputCleared(parent, 1L, "object");
+		GraphFrameBindings.markSiblingInputCleared(parent, 1L, "unrelated");
+		drain(strategy(), parent, false);
+		assertThat(expansionInputs).hasSize(4).allSatisfy(input -> {
+			assertThat(GraphFrameBindings.isSiblingInputCleared(input, 1L, "object")).isFalse();
+			assertThat(GraphFrameBindings.isSiblingInputCleared(input, 1L, "unrelated")).isTrue();
+		});
+		assertThat(GraphFrameBindings.isSiblingInputCleared(parent, 1L, "object")).isTrue();
 	}
 
 	@Test
@@ -134,6 +172,11 @@ class DescribeIterationTest {
 			public QueryEvaluationStep precompile(TupleExpr expr) {
 				if (expr instanceof StatementPattern) {
 					preparations.incrementAndGet();
+					var step = super.precompile(expr);
+					return input -> {
+						expansionInputs.add(input);
+						return step.evaluate(input);
+					};
 				}
 				return super.precompile(expr);
 			}
