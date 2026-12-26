@@ -57,7 +57,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private boolean missing;
 	private boolean allocationRefused;
 	private boolean usedSmallRollover;
-	private boolean nativePostings = Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
+	private boolean nativePostings = nativePostingsEnabled();
 	private final int successorBits;
 	private final Charge regionOwner;
 	// Non-owning. Every populated slot owns one reference through its shared payload.
@@ -2031,7 +2031,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	private static final class Slab {
+	static boolean nativePostingsEnabled() {
+		return Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings");
+	}
+
+	static final class Slab {
 		private static final int SIZE = 1 << 20;
 		private final AtomicInteger references = new AtomicInteger(1);
 		private final SlabCharge charge;
@@ -2085,6 +2089,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		boolean full() {
 			return SIZE - used < Segment.PACKED_BYTES;
+		}
+
+		long bytes() {
+			return charge.bytes();
+		}
+
+		// Folded chains have their own slabs. Concurrent successors of one retained
+		// block must never write into the same unused part of the slab.
+		synchronized MemorySegment claimBatch(int length) {
+			if (length > data.byteSize() - used) {
+				return null;
+			}
+			var batch = data.asSlice(used, length);
+			used += length;
+			return batch;
 		}
 
 		void release() {
