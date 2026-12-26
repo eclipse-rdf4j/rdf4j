@@ -13,8 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -105,6 +107,59 @@ class ImmutablePagedQuadCsfLookupAcceleratorsTest {
 		assertFalse(lookup.neighborsDecoded());
 		assertTrue(work.get());
 		assertEquals(before, CsfAdaptiveMemory.claimedBytes());
+	}
+
+	@Test
+	void lastIndexReleaseCancelsInFlightPromotion() throws Exception {
+		long initial = CsfAdaptiveMemory.claimedBytes();
+		checkLastRelease(build(randomRows(1_024, 773)));
+		long[] dense = sequentialRows(1_024, 3_000_000);
+		dense[dense.length - 1] += 128;
+		checkLastRelease(build(dense));
+		checkLastRelease(buildWithWideFirstRow(new long[] { 258 }, 10_000));
+		assertEquals(initial, CsfAdaptiveMemory.claimedBytes());
+	}
+
+	private static void checkLastRelease(ImmutablePagedQuadCsfIndex index) throws Exception {
+		var cursor = index.keyDomain(0, 0).cursor();
+		var lookup = index.sharedPartitionLookup(0, 0);
+		long beforePromotion = CsfAdaptiveMemory.claimedBytes();
+		lookup.observeQuery(10_000, 1L, Runnable::run);
+		var close = new FutureTask<Void>(index::close, null);
+		Thread closer = new Thread(close);
+		var work = new FutureTask<Void>(() -> lookup.observeQuery(10_000, 2L, Runnable::run), null);
+		Thread worker = new Thread(work) {
+			@Override
+			public boolean isInterrupted() {
+				// Release the last owner inside a cancellation poll, after the close check but before
+				// the next cursor access. The closer must wait for promotion to release its monitor.
+				if (Thread.holdsLock(lookup) && CsfAdaptiveMemory.claimedBytes() > beforePromotion
+						&& closer.getState() == Thread.State.NEW) {
+					closer.start();
+					long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+					while (closer.getState() != Thread.State.BLOCKED && !close.isDone() && System.nanoTime() < limit) {
+						Thread.onSpinWait();
+					}
+					assertEquals(Thread.State.BLOCKED, closer.getState());
+				}
+				return super.isInterrupted();
+			}
+		};
+		try {
+			worker.start();
+			assertTrue(worker.join(Duration.ofSeconds(10)));
+			work.get();
+			assertNotEquals(Thread.State.NEW, closer.getState(), "close must race with a claimed lookup");
+		} finally {
+			if (closer.getState() == Thread.State.NEW) {
+				closer.start();
+			}
+			close.get(5, TimeUnit.SECONDS);
+		}
+		assertFalse(lookup.accelerated());
+		assertFalse(lookup.neighborsDecoded());
+		assertEquals("CSF index is already closed",
+				assertThrows(IllegalStateException.class, cursor::advance).getMessage());
 	}
 
 	@Test

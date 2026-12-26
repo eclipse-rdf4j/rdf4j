@@ -1204,7 +1204,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	private void ensureOpen() {
 		if (references.get() <= 0) {
-			throw new IllegalStateException("CSF index is already closed");
+			throw new IndexClosed();
+		}
+	}
+
+	private static final class IndexClosed extends IllegalStateException {
+		private static final long serialVersionUID = 1L;
+
+		private IndexClosed() {
+			super("CSF index is already closed");
 		}
 	}
 
@@ -3723,8 +3731,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private void promoteEligible(long total) {
 			try {
 				promoteIfActive(total);
-			} catch (PromotionCancelled cancelled) {
-				// Optional work only. Unpublished arrays have already refunded their claims. A later query can retry.
+			} catch (PromotionCancelled | IndexClosed cancelled) {
+				// The last release can invalidate a cursor between polls. It waits for the promotion
+				// monitor before freeing pages. Unpublished arrays have already refunded their claims.
 			}
 		}
 
