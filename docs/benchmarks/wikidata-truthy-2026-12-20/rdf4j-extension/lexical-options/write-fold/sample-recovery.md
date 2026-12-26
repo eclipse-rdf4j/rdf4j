@@ -51,6 +51,8 @@ The stream probe checks that the relevant fixture ID occurs exactly once wheneve
 
 ## Follow-up on merging parallel posting lists
 
+The [structural checkpoint exercise](structural-repair.md) uses the same two sample sizes and sentinel labels to check lexical reconstruction when the saved image contains only the structural index and projection.
+
 A second pair used the same 1% protocol with an independent full scan of all 7,399,396 label statements, including the 18 fixture edges. Here A is `b3f1730eb1aeb0d8721148e34cb8555a48f1a4c1` and B is `f793498d004b7969e592742c22c6d8a7a8c2ec38`. That change merges worker-local postings in unsigned object ID order. It restored streaming for all three preselected common trigrams that the control declined. The two control needles retained identical candidate IDs. No allocations were refused. Both arms used 12 lexical workers.
 
 | Needle | A candidates | B candidates | B batches | Exact original IDs | Exact original rows |
