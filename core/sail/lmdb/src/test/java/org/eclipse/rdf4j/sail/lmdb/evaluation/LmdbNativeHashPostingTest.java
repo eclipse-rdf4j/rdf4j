@@ -64,9 +64,10 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
-	void learnedPositionsScreenHashBatchesAfterTheJoin(@TempDir File directory) {
+	void learnedLanguageScreensFreshLabelsAfterHashJoin(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);
@@ -78,20 +79,104 @@ class LmdbNativeHashPostingTest {
 			var member = vf.createIRI("urn:member");
 			var company = vf.createIRI("urn:company");
 			var graph = vf.createIRI("urn:g");
-			var connections = List.of(actual, generic);
-			actual.begin();
-			generic.begin();
-			for (int i = 0; i < 12288; i++) {
-				var item = vf.createIRI("urn:i" + i);
-				boolean hit = i < 8192 && i % 128 == 127;
-				var value = vf.createLiteral((hit ? "가붷" : "other") + i, "ko");
-				for (var connection : connections) {
+			for (var connection : List.of(actual, generic)) {
+				connection.begin();
+				for (int i = 0; i < 12288; i++) {
+					var item = vf.createIRI("urn:i" + i);
+					var value = vf.createLiteral("Item " + i, i % 128 == 127 ? "fr" : "en");
 					connection.add(item, label, value);
 					if (i < 8192) {
 						connection.add(item, member, company);
 					}
 					if (i == 127) {
 						connection.add(item, member, company, graph);
+						connection.add(item, label, value, graph);
+					}
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?item <urn:label> ?label FILTER(LANG(?label) = 'fr')";
+			String query = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . " + body + " }";
+			var expected = reference(generic, query);
+			assertThat(expected).hasSize(67);
+			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
+			assertThat(verifyHash(actual, query, expected)).doesNotContain("lexicalMembershipRowsActual=");
+
+			var seed = (SailTupleQuery) actual.prepareTupleQuery("SELECT ?item ?label WHERE { " + body + " }");
+			seed.setLmdbResultCacheRequested(false);
+			seed.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = seed.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(97);
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
+					.contains("direction=object-to-subject")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			assertThat(verifyHash(actual, query, expected)).doesNotContain("lexicalMembershipRowsActual=");
+			assertThat(refused.usedBytes()).isZero();
+
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			// A necessary equality cannot prove a conjunction true.
+			String residual = query.replace("'fr'", "'fr' && CONTAINS(STR(?label), 'absent')");
+			assertThat(reference(generic, residual)).isEmpty();
+			verifyHash(actual, residual, List.of());
+			assertThat(verifyHash(actual, query, expected))
+					.containsPattern("lexicalMembershipProbesActual=[1-9]")
+					.containsPattern("lexicalMembershipRowsActual=[1-9]")
+					.doesNotContain("lexicalMembershipMissesActual=", "lexicalCandidateScansActual=")
+					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void learnedPositionsScreenHashBatchesAfterTheJoin(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var mirror = vf.createIRI("urn:mirror");
+			var member = vf.createIRI("urn:member");
+			var company = vf.createIRI("urn:company");
+			var graph = vf.createIRI("urn:g");
+			var connections = List.of(actual, generic);
+			actual.begin();
+			generic.begin();
+			for (int i = 0; i < 12288; i++) {
+				var item = vf.createIRI("urn:i" + i);
+				boolean hit = i < 8192 && i % 128 == 127;
+				var value = vf.createLiteral((hit ? "가붷가" : "other") + i, "ko");
+				for (var connection : connections) {
+					connection.add(item, label, value);
+					if (i < 8192) {
+						connection.add(item, member, company);
+						// Different ranks on purpose. Each predicate learns a different needle.
+						if (i % 4 != 0) {
+							connection.add(item, mirror, value);
+						}
+					}
+					if (i == 127) {
+						connection.add(item, member, company, graph);
+						connection.add(item, mirror, value, graph);
 						connection.add(item, label, value, graph);
 					}
 				}
@@ -122,13 +207,60 @@ class LmdbNativeHashPostingTest {
 					.doesNotContain("lexicalCandidateScansActual=")
 					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 
+			String shared = "SELECT ?item ?other ?label WHERE { ?other <urn:mirror> ?label . " + body + " }";
+			String reversed = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label FILTER(CONTAINS(STR(?label),'가붷')) }";
+			var joined = reference(generic, shared);
+			assertThat(joined).hasSize(67);
+			assertThat(joined).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
+			for (String text : List.of(shared, reversed)) {
+				assertThat(verifyHash(actual, text, joined)).as(text)
+						.containsPattern("lexicalMembershipProbesActual=[1-9]")
+						.containsPattern("lexicalMembershipRowsActual=[1-9]")
+						.doesNotContain("lexicalMembershipMissesActual=", "lexicalPostingFiltersActual=",
+								"lexicalCandidateScansActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				assertThat(budget.usedBytes()).isZero();
+			}
+
+			// Reversing the written join can still probe the larger label predicate both times.
+			// Learn a second condition only on the smaller build side, with the same four graph duplicates.
+			var mirrorSeed = (SailTupleQuery) actual.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?other <urn:mirror> ?label FILTER(CONTAINS(STR(?label),'붷가')) }");
+			mirrorSeed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = mirrorSeed.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("65");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String alternate = shared.replace("가붷", "붷가");
+			assertThat(reference(generic, alternate)).containsExactlyInAnyOrderElementsOf(joined);
+			assertThat(verifyHash(actual, alternate, joined))
+					.containsPattern("lexicalMembershipProbesActual=[1-9]")
+					.doesNotContain("lexicalMembershipMissesActual=", "lexicalPostingFiltersActual=",
+							"lexicalCandidateScansActual=");
+			assertThat(budget.usedBytes()).isZero();
+
+			// Byte admission for the join is disabled. Only the optional membership workspace is refused.
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			for (String text : List.of(shared, reversed, alternate)) {
+				assertThat(verifyHash(actual, text, joined)).as(text)
+						.doesNotContain("lexicalMembershipProbesActual=", "lexicalMembershipRowsActual=",
+								"lexicalPostingFiltersActual=", "lexicalCandidateScansActual=");
+				assertThat(refused.usedBytes()).isZero();
+			}
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			// A newly visible object has no learned coordinate. Its absence must not mean false.
 			for (var connection : connections) {
 				connection.add(vf.createIRI("urn:i1"), label, vf.createLiteral("가붷-new", "ko"));
+				connection.add(vf.createIRI("urn:i1"), mirror, vf.createLiteral("가붷-new", "ko"));
 			}
 			var fresh = reference(generic, query);
 			assertThat(fresh).hasSize(68);
 			verifyHash(actual, query, fresh);
+			var freshShared = reference(generic, shared);
+			assertThat(freshShared).hasSize(68);
+			verifyHash(actual, shared, freshShared);
 			assertThat(budget.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;

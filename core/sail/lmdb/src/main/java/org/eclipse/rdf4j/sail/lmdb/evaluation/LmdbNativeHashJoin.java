@@ -878,6 +878,17 @@ final class LmdbNativeHashJoin {
 				candidate = condition;
 			}
 			if (candidate == null) {
+				// An equality key can have a learned truth mask on either mandatory object
+				// domain. Keep the predicate after the join and translate through its own
+				// producer. The same value can have a different rank on the other side.
+				if (plan.filters.length == 1) {
+					var key = plan.filters[0];
+					int slot = Long.numberOfTrailingZeros(key.mask);
+					if (Long.bitCount(key.mask) == 1 && key.filter.batchReadMask() == key.mask
+							&& probe.o.slot == slot && other.o.slot == slot) {
+						return new FilterBatchCursor(cursor, key.filter, row, key.mask, probe, other);
+					}
+				}
 				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
 			}
 			PatternPlan labels = (probe.producedMask() & candidate.mask) != 0 ? probe : other;

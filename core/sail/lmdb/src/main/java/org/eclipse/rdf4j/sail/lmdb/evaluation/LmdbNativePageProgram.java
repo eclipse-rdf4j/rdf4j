@@ -503,6 +503,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		onlyIris = false;
 		lengthSum = reduceLengths ? view.lexicalLengthSum(pageOrdinal) : -1;
 		int result = lengthSum >= 0 ? 1 : classify(pageOrdinal, page);
+		// A decisive language page skips matchingRows and every per-row observation.
+		// The tag proof covers all its roots, including an uneven last page.
+		if (result != 0 && lengthSum < 0 && rowOnly && trigram != 0 && mask != null
+				&& predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language) {
+			int count = page.rowCount();
+			if (count > 0 && count <= mask.length * Long.SIZE) {
+				int words = (count + 63) >>> 6;
+				Arrays.fill(mask, 0, words, result > 0 ? -1L : 0L);
+				mask[words - 1] &= -1L >>> -count;
+				view.publishTrigramMatches(pageOrdinal, trigram, mask, count);
+			}
+		}
 		if (lengthSum >= 0) {
 			lengthPages++;
 		}

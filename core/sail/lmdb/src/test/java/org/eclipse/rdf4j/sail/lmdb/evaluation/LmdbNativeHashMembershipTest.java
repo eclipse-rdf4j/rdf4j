@@ -43,7 +43,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 final class LmdbNativeHashMembershipTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "covered", "missingPosition", "unknownDecision", "cancelLast", "cancelUnknown", "ordered",
-			"limited",
+			"limited", "lateUnknown",
 			"unlearned", "sweep", "noncanonical", "unavailable", "openFailure" })
 	void screensOnlyCompleteSelections(String path) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
@@ -100,7 +100,7 @@ final class LmdbNativeHashMembershipTest {
 				if (cancelLast) {
 					row.cancellation.requestCancellation();
 				}
-				if (path.equals("unknownDecision") || path.equals("cancelUnknown")) {
+				if (path.equals("unknownDecision") || path.equals("cancelUnknown") || path.equals("lateUnknown")) {
 					return 0;
 				}
 			}
@@ -126,6 +126,19 @@ final class LmdbNativeHashMembershipTest {
 			} else {
 				assertThat(mask).isNotNull();
 				assertThat(ledger.usedBytes()).isPositive();
+				if (path.equals("lateUnknown")) {
+					// First commit an exact selection. The next batch misses only on its last selected lane.
+					var prefix = new NativeBatch(2, 1024);
+					prefix.finishRows(512);
+					for (int i = 0; i < 512; i++) {
+						prefix.set(1, i, 1024 + i % 128);
+					}
+					assertThat(mask.screen(prefix, 1, row, filter)).isTrue();
+					assertThat(prefix.selectedCount).isEqualTo(256);
+					for (int i = 0; i < prefix.selectedCount; i++) {
+						assertThat(prefix.selection[i]).isEqualTo(2 * i + 1);
+					}
+				}
 				if (cancelLast) {
 					assertThatThrownBy(() -> mask.screen(batch, 1, row, filter))
 							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
@@ -139,7 +152,11 @@ final class LmdbNativeHashMembershipTest {
 		if (!bypass) {
 			verify(view).close();
 			verify(lookup).close();
-			verify(view, times(256)).trigramPosition(anyLong());
+			verify(view, times(path.equals("lateUnknown") ? 384 : 256)).trigramPosition(anyLong());
+		}
+		if (path.equals("lateUnknown")) {
+			assertThat(target.getLongMetricActual("lexicalMembershipRowsActual")).isEqualTo(512L);
+			assertThat(target.getLongMetricActual("lexicalMembershipMissesActual")).isEqualTo(1L);
 		}
 		if (path.equals("covered")) {
 			assertThat(target.getLongMetricActual("lexicalMembershipProbesActual")).isEqualTo(256L);

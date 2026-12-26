@@ -435,6 +435,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	long observedRows;
 	boolean closed;
 	private final PatternPlan labels;
+	private final PatternPlan sharedLabels;
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
 	private LmdbNativeLexicalCandidates.MembershipFilter membership;
 
@@ -447,7 +448,13 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	}
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask, PatternPlan labels) {
+		this(arg, filter, row, readMask, labels, null);
+	}
+
+	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask, PatternPlan labels,
+			PatternPlan sharedLabels) {
 		this.labels = labels;
+		this.sharedLabels = sharedLabels;
 		this.arg = arg;
 		this.filter = filter;
 		this.row = row;
@@ -485,6 +492,9 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			observedRows += batch.selectedCount;
 			if (first) {
 				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
+				if (membership == null && sharedLabels != null) {
+					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row, batch);
+				}
 			}
 			if (membership != null) {
 				if (membership.screen(batch, labels.o.slot, row, filter)) {
@@ -494,13 +504,13 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 					}
 					continue;
 				}
-				// Untouched input. Stop probing a partially covered domain and price the ordinary posting.
+				// The input is untouched. Only a fresh object slot may use an ordinary posting.
 				var declined = membership;
 				membership = null;
 				declined.close();
 				first = true;
 			}
-			if (first) {
+			if (first && sharedLabels == null) {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
 				if (posting != null) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);

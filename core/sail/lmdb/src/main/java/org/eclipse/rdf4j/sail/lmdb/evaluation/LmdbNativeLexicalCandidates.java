@@ -93,7 +93,7 @@ final class LmdbNativeLexicalCandidates {
 		return stream;
 	}
 
-	/** Exact learned outcomes on a fresh object slot. No selection changes until the entire batch is covered. */
+	/** Exact learned outcomes on a mandatory object slot. Stage decisions until the entire batch is covered. */
 	static final class MembershipFilter implements AutoCloseable {
 		private final MaskTree mask;
 		private final Reservation memory;

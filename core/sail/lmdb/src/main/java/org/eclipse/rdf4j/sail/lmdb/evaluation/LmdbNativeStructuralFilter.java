@@ -64,10 +64,14 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return new LmdbNativeStructuralFilter(slot, plan, accepted, null, null, false);
 	}
 
+	private static boolean canProbe(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		return row.source != null && pattern.p.isConstant() && pattern.o.hasSlot()
+				&& filter.capabilities().replaySafe();
+	}
+
 	/** Probe eligibility only. The reader still needs an exact membership decision at every position. */
 	static LmdbNativeStructuralFilter learnedFilter(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
-		if (row.source == null || !pattern.p.isConstant() || !pattern.o.hasSlot()
-				|| !filter.capabilities().replaySafe()) {
+		if (!canProbe(pattern, filter, row)) {
 			return null;
 		}
 		var single = tryCreate(LmdbNativeStructuralPlan.inspect(filter), pattern.o.slot);
@@ -84,10 +88,20 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	static MaskTree learnedMask(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
 		var learned = learnedFilter(pattern, filter, row);
-		if (learned == null) {
-			return null;
+		if (learned != null) {
+			return learned.tree != null ? learned.tree : MaskTree.leaf(learned.singleKey());
 		}
-		return learned.tree != null ? learned.tree : MaskTree.leaf(learned.singleKey());
+		// A join can accept a row on this evidence alone. A required language inside
+		// a conjunction would only prove rejection, so match the whole filter here.
+		if (canProbe(pattern, filter, row)
+				&& LmdbNativePagePredicate.languages(filter,
+						pattern.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
+			long key = LmdbNativePagePredicate.Language.membershipKey(equality.tag(), row);
+			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
+				return MaskTree.leaf(key);
+			}
+		}
+		return null;
 	}
 
 	long singleKey() {
