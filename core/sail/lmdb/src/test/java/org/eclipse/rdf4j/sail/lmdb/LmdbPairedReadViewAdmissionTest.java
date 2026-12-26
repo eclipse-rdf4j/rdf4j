@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -889,7 +890,10 @@ class LmdbPairedReadViewAdmissionTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
-	void digitPostingsSurvivePhysicalSplitAndMerge(@TempDir File directory) throws Exception {
+	void digitPostingsSurvivePhysicalSplitAndMerge(@TempDir File directory, TestInfo test) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var store = new LmdbStore(directory, dictionaryConfig().setAsyncValueCleanup(false)
 				.setDirectAdjacencyMaxBytes(4L << 30));
 		var repository = new SailRepository(store);

@@ -66,6 +66,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Year;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Rand;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -293,7 +294,9 @@ class LmdbNativeScalarPlanTest {
 		String regex = "café-([a-z]+)";
 		var expression = new Regex(new Str(Var.of("value")), new ValueConstant(literal(regex)),
 				new ValueConstant(literal("i")));
-		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+		// A cache hit still counts as a preparation request. Worker binding must reuse the prepared pattern.
+		RegexCache.compileSparqlRegex(regex, "i");
+		try (var compiler = mockStatic(RegexCache.class, CALLS_REAL_METHODS)) {
 			var filter = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
 			assertThat(filter).isNotNull();
 			var sibling = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), second, null);
@@ -302,12 +305,12 @@ class LmdbNativeScalarPlanTest {
 			assertThat(filter.accept(reader(42L))).isTrue();
 			assertThat(worker.accept(reader(42L))).isFalse();
 			assertThat(original.accept(reader(42L))).isTrue();
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compileSparqlRegex(regex, "i"));
 			expression.setFlagsArg(new ValueConstant(literal("")));
 			var fresh = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
 			assertThat(fresh.accept(reader(42L))).isFalse();
 			assertThat(original.accept(reader(42L))).isTrue();
-			compiler.verify(() -> Pattern.compile(regex, 0));
+			compiler.verify(() -> RegexCache.compileSparqlRegex(regex, ""));
 		}
 	}
 
@@ -320,11 +323,13 @@ class LmdbNativeScalarPlanTest {
 		var expression = new FunctionCall(FN.REPLACE.stringValue(), Var.of("value"),
 				new ValueConstant(literal(regex)), new ValueConstant(literal("$1")), Var.of("flags", literal("i")));
 		var plan = NativeScalarPlan.value(expression, name -> 0, false, 0L, false, false);
-		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+		int flags = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+		RegexCache.compile(regex, flags);
+		try (var compiler = mockStatic(RegexCache.class, CALLS_REAL_METHODS)) {
 			var step = plan.bindValue(worker);
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compile(regex, flags));
 			assertThat(LmdbNativeValueCodec.toValue(step.evaluator.eval(reader(42L)))).isEqualTo(literal("one"));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compile(regex, flags));
 		}
 	}
 

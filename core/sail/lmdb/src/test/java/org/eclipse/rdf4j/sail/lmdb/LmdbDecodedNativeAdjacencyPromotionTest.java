@@ -210,6 +210,8 @@ class LmdbDecodedNativeAdjacencyPromotionTest {
 			ProcessBuilder builder = new ProcessBuilder(
 					Path.of(System.getProperty("java.home"), "bin", "java").toString(),
 					"-ea", "-Xmx256m", "-XX:ActiveProcessorCount=2", "-Djava.io.tmpdir=" + temporary,
+					// Leave the quarter-heap reserve in force. The default 256 MiB floor consumes this entire VM.
+					"-Drdf4j.query.breaker.warn.free.mb=1",
 					"-Drdf4j.lmdb.csf.adaptiveAccelerators.enabled=true",
 					"-Drdf4j.lmdb.csf.adaptiveAccelerators.maxObjectBytes=1048576",
 					"-Drdf4j.lmdb.csf.adaptiveAccelerators.maxTotalBytes=67108864",

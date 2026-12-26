@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -39,7 +40,11 @@ class LmdbLexicalRunsSurplusTest {
 	private static final long ROOM = 2L << 20;
 
 	@Test
-	void denseDeferredRunsUseSpareCapacityWithoutPostingDemand(@TempDir File directory) throws Exception {
+	void denseDeferredRunsUseSpareCapacityWithoutPostingDemand(@TempDir File directory, TestInfo test)
+			throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var control = build(new File(directory, "control"), SMALL, ROOM * 2, 0);
 		var dense = build(new File(directory, "dense"), SMALL, ROOM, 0);
 		assertThat(control.runPages).isEqualTo(control.pages);
@@ -78,21 +83,30 @@ class LmdbLexicalRunsSurplusTest {
 	}
 
 	@Test
-	void pendingPublicationLeavesOnlyTheIncumbentAllowance(@TempDir File directory) throws Exception {
+	void pendingPublicationLeavesOnlyTheIncumbentAllowance(@TempDir File directory, TestInfo test) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var pressured = build(directory, SMALL, ROOM, ROOM / 2);
 		assertThat(pressured.runPages).as(pressured.toString()).isPositive().isLessThan(pressured.pages);
 		assertThat(pressured.runBytes).isLessThanOrEqualTo(ROOM / 64 + 80 + 8 * pressured.pages);
 	}
 
 	@Test
-	void parentPublicationAlsoProtectsItsAllowance(@TempDir File directory) throws Exception {
+	void parentPublicationAlsoProtectsItsAllowance(@TempDir File directory, TestInfo test) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var pressured = build(directory, SMALL, ROOM, ROOM / 2, true);
 		assertThat(pressured.runPages).as(pressured.toString()).isPositive().isLessThan(pressured.pages);
 		assertThat(pressured.runBytes).isLessThanOrEqualTo(ROOM / 64 + 80 + 8 * pressured.pages);
 	}
 
 	@Test
-	void competingPostingsKeepTheirCoverage(@TempDir File directory) throws Exception {
+	void competingPostingsKeepTheirCoverage(@TempDir File directory, TestInfo test) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		long room = 32L << 20;
 		var competing = build(directory, 262144, room, 0);
 		assertThat(competing.runPages).as(competing.toString()).isPositive().isLessThan(competing.pages);
@@ -102,11 +116,11 @@ class LmdbLexicalRunsSurplusTest {
 	private record Coverage(long pages, long runPages, long runBytes, long peak) {
 	}
 
-	private static Coverage build(File directory, int count, long room, long publication) throws Exception {
-		return build(directory, count, room, publication, false);
+	private static Coverage build(File directory, int count, long room, long held) throws Exception {
+		return build(directory, count, room, held, false);
 	}
 
-	private static Coverage build(File directory, int count, long room, long publication, boolean nested)
+	private static Coverage build(File directory, int count, long room, long held, boolean nested)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueDBSize(128L << 20);
 		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
@@ -123,11 +137,15 @@ class LmdbLexicalRunsSurplusTest {
 				ids[i] = store.storeValue(store.createLiteral(label));
 			}
 			store.commit();
-			try (var hold = root.tryCharge(MemoryKind.BUILD_COUNTERS, publication);
+			// Keep the initial run allowance fixed. Only pending counters need a second copy at publication.
+			long retained = held == 0 ? 0 : 304L << 10;
+			try (var existing = root.tryCharge(MemoryKind.BASE, retained);
+					var hold = root.tryCharge(MemoryKind.BUILD_COUNTERS, held - retained);
 					var index = index(ids);
 					var snapshot = store.tryLexicalBuildSnapshot();
 					var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, 1, System.nanoTime())) {
 				assertThat(hold).isNotNull();
+				assertThat(existing).isNotNull();
 				var base = mock(LmdbInMemoryAdjacencyIndex.class);
 				when(base.csfBase()).thenReturn(index);
 				for (int plane = 0; plane < 4; plane++) {
