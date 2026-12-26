@@ -52,6 +52,58 @@ There is one startup distinction. For a truly empty store, `triggerBuild()` chec
 
 Build failure, memory refusal, incomplete selected coverage, an unsupported requested plane, an old snapshot below the currently retained floor, a pending row touched by that snapshot, or a recorded gap prevents the direct representation from claiming a complete answer. Those are derived-index states; the corresponding persistent LMDB statement indexes remain available to the caller. `SHADOW` builds and can sample comparisons but does not answer the request. `PREFER` serves only shapes with the required coverage and snapshot proof, otherwise the query layer falls back. `DISABLED` does not schedule the index.
 
+## Reopening an immutable adjacency checkpoint
+
+An eligible persistent format-10 repository with full direct adjacency can reuse a completed
+index across process restarts. Saving and loading are enabled by default. The
+[checkpoint settings](query-configuration.md#reusing-a-saved-adjacency-index) include the
+JVM opt-out `-Drdf4j.lmdb.directAdjacency.snapshot.enabled=false`. Selected-predicate
+coverage, private temporary repositories and overflow stores skip checkpointing.
+
+1. The store publishes a usable structural index. Background work completes the lexical
+   pass when enabled. An eligible nonempty base with no overlays can then be saved. Readers
+   can continue to query the repository. The writer retains the base until it finishes.
+2. The applier records a bounded sequence of confirmed changes after that base. A clean
+   close can seal a completed image and its remaining changes together with the native
+   transaction identifiers. A `Saved LMDB adjacency checkpoint` log entry confirms the
+   background write only. Reuse requires the matching seal from a clean close. Closing
+   interrupts an unfinished write and never starts a synchronous full image write.
+   If the writer still owns the store after the five-second wait, shutdown reports an
+   error and retains the lock. Retry close after the writer releases its lease.
+3. At startup the builder pins the native snapshot and checks the clean-close record,
+   both file identities, dictionary generation, settings and format. It maps the large
+   native extents read-only, preloads and verifies their contents, reconstructs the
+   directories and applies any verified changes privately before publication.
+4. Missing evidence, an unclean exit, a gap or overflow in the change log, corruption,
+   reused dictionary IDs or insufficient resources can require a fresh build. Queries
+   continue to use the normal availability and fallback rules.
+
+The identities of both `triples/data.mdb` and `values/data.mdb` must match the saved
+generation. Replacing either file or restoring a backup under new file identities requires
+a new checkpoint, even if the paths and statement counts match. Changes to the Java runtime
+version, default locale, effective adjacency limit, maximum heap, lexical heap reserve or
+adjacency tuning properties can also invalidate an image.
+
+The derived files are `adjacency.snapshot` (payload), `adjacency.snapshot.meta` (descriptor)
+and, when needed, `adjacency.snapshot.redo` (confirmed changes). Protect them with the
+same permissions as the store. Never edit or truncate a file while any reader might
+have it mapped. The online backup skips recognized checkpoint files. The authoritative
+data remains in LMDB. Keep the repository root and `triples/` on the same filesystem
+so the writer can atomically rename each staged file from `triples/`. A conflicting
+file with an unrecognized header can block a save. Leave disk space for the new generation,
+the previous generation held by readers and ongoing LMDB growth. Mapped extents remain
+charged to the shared adjacency memory account until their last owner releases them.
+
+For a restore benchmark, build the image on the disposable repository used for that arm,
+wait for the save to finish and close cleanly. Reopen **the same repository** without
+replacing its files. Check for `Restored LMDB adjacency checkpoint` and record the replay
+byte count. A fresh process restoring a nonempty base should report `pass3SourceVisits=0`
+in the first `Built in-memory adjacency structures` entry. For construction benchmarks,
+disable checkpointing in every arm and verify positive source visits on the same nonempty
+dataset. Measure structural publication, the first successful native query, lexical
+readiness and shutdown separately. Distinguish unchanged from edited restarts and record
+the filesystem cache state independently. Restarting the JVM can leave the file cache warm.
+
 ## Commit capture and immutable publication
 
 Before the physical commit, `TripleStore` stages a record with the result of sealing the transaction’s changes. Sealing can finish on a worker. The writer retracts the staged record if the transaction aborts. After the physical commit succeeds, it confirms the record or records a gap before making the new revision visible. An empty delta can advance the revision without creating a generation. A failed seal or missing capture prevents direct serving across that revision until a rebuild recovers it.

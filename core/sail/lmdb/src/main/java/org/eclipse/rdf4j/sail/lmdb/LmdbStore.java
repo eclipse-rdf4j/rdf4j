@@ -751,9 +751,6 @@ public class LmdbStore extends AbstractNotifyingSail
 
 		try {
 			try {
-				if (!adjacencyClosePending() && format != null && !format.isLegacy()) {
-					backingStore.ensureNamespacePersistenceCertain();
-				}
 				backingStore.close();
 			} finally {
 				if (!adjacencyClosePending()) {
@@ -1008,7 +1005,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 			boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
 		return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format,
-				getQueryExecutionPolicy());
+				getQueryExecutionPolicy(), false, isTmpDatadir);
 	}
 
 	LmdbSailStore getBackingStore() {

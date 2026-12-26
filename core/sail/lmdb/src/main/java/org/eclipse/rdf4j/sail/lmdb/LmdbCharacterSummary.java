@@ -58,6 +58,44 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		return charge.bytes() + (trigrams == null ? 0 : trigrams.bytes());
 	}
 
+	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		out.writeLong(weight);
+		out.writeLong(length);
+		out.writeInt(mixedRoots);
+		// Exclude query-learned values. They can change under a reader and have a shorter lifetime.
+		for (int i = 0; i < ADDITIVE; i++) {
+			out.writeLong(sums[i]);
+		}
+		out.writeBoolean(trigrams != null);
+		if (trigrams != null) {
+			trigrams.writeSnapshot(out);
+		}
+	}
+
+	static LmdbCharacterSummary readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account)
+			throws IOException {
+		LmdbCharacterSummary result;
+		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, BYTES)) {
+			result = create(account, MemoryKind.JAVA_METADATA);
+		}
+		LmdbSnapshotCodec.check(result != null);
+		try {
+			result.weight = in.readLong();
+			result.length = in.readLong();
+			result.mixedRoots = in.readInt();
+			for (int i = 0; i < ADDITIVE; i++) {
+				result.sums[i] = in.readLong();
+			}
+			if (in.readBoolean()) {
+				result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
+			}
+			return result;
+		} catch (IOException | RuntimeException | Error failure) {
+			result.close();
+			throw failure;
+		}
+	}
+
 	long anchorBytes() {
 		return trigrams == null ? 0 : trigrams.anchorBytes();
 	}

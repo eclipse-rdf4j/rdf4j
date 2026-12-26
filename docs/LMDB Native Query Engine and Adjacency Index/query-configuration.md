@@ -14,6 +14,24 @@ These persisted `LmdbStoreConfig` settings are captured when a store is construc
 
 Set each option explicitly for repositories that should use it, for example `config.setNativeEvaluationEnabled(true)`, `config.setDirectAdjacencyEnabled(true)`, and `config.setValueOverlayEnabled(true)`. This separation allows a deployment to enable each accelerator independently while preserving the ordinary strict/standard query evaluation mode.
 
+### Reusing a saved adjacency index
+
+Eligible persistent format-10 stores with full direct adjacency enabled attempt to save and
+reuse an [immutable adjacency checkpoint](storage-adjacency-lifecycle.md#reopening-an-immutable-adjacency-checkpoint)
+by default. This leaves the three per-store accelerator defaults above unchanged. To skip
+restore and prevent checkpoint writes for all repositories in the JVM, start it with
+`-Drdf4j.lmdb.directAdjacency.snapshot.enabled=false`. Existing files stay in place.
+The ordinary build policy still applies, including `directAdjacencyBuildOnStart`.
+
+Set these JVM properties before opening the repository.
+
+| Property | Default | Effect |
+|---|---:|---|
+| `rdf4j.lmdb.directAdjacency.snapshot.enabled` | `true` | Allows checkpoint creation, restore and replay. Only a case-insensitive `true` enables the feature when a value is supplied. |
+| `rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes` | `4194304` | Limits the confirmed update log to 4 MiB by default. The range is 0 through 64 MiB. Zero still permits reuse after an unchanged clean close. |
+| `rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds` | `900` | Minimum wait after a successful restore or a full save attempt before another full save in the same open repository. A refresh also needs an eligible publication. No timer initiates a save. |
+| `rdf4j.lmdb.directAdjacency.snapshot.minFreeBytes` | `1073741824` | Best-effort free space floor during writes. The writer checks available space periodically. Other writers can consume it. Increase the floor on shared volumes. |
+
 ### Snapshot reads during LMDB map growth
 
 The current resize behavior depends on the read path. A map-backed reader whose LMDB snapshot is invalidated by environment growth fails safely with a `SNAPSHOT transaction invalidated` error that asks the caller to retry the transaction after the resize. Repository APIs may wrap that `SailException` in a `RepositoryException`. A query that can be served by a built immutable adjacency view can continue against its original `SNAPSHOT_READ` revision while a fresh query sees committed growth. Adjacency may decline a shape and fall back to mapped reads, so enabling it does not guarantee that every query avoids resize invalidation; callers should keep handling the retryable failure.

@@ -130,13 +130,23 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	void lexicalFinished(String status) {
+		if (status.startsWith("restored")) {
+			// Count once on the private restored base, including the new geometry after suffix replay.
+			var table = summaries;
+			status = table == null ? "unavailable"
+					: status + ", lexicalPages=" + table.knownPages() + "/" + csfBase.pageCount();
+		}
 		lexicalStatus = status;
 		pendingLexical = null;
 		var done = lexicalDone;
-		if (done != null) {
-			done.run();
+		lexicalDone = null;
+		try {
+			if (done != null) {
+				done.run();
+			}
+		} finally {
+			lexicalActive = false;
 		}
-		lexicalActive = false;
 	}
 
 	String lexicalDiagnostics() {
@@ -1461,16 +1471,24 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	 * Adds one owner reference; published states sharing this base retain it before publication (invariant I14).
 	 */
 	void retain() {
+		if (!tryRetain()) {
+			throw new IllegalStateException("base index already closed");
+		}
+	}
+
+	/** An optional background checkpoint may lose the race with final release. */
+	boolean tryRetain() {
 		long current;
 		do {
 			current = refs.get();
 			if (current <= 0) {
-				throw new IllegalStateException("base index already closed");
+				return false;
 			}
 			if (current == Long.MAX_VALUE) {
 				throw new IllegalStateException("base index reference count overflow");
 			}
 		} while (!refs.compareAndSet(current, current + 1));
+		return true;
 	}
 
 	/**

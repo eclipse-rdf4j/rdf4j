@@ -168,9 +168,7 @@ final class LmdbPagedCsfBaseBuilder {
 				sortedContexts);
 		long partitionCountLong = Math.multiplyExact((long) sortedPredicates.length,
 				ImmutablePagedQuadCsfIndex.PLANE_COUNT);
-		long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
-				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
-						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
+		long wrapperMetadataBytes = wrapperMetadataBytes(sortedPredicates.length);
 		boolean trackFanout = Boolean.parseBoolean(System.getProperty(EDGE_FANOUT_PROPERTY, "true"));
 		long extraWorkerBytes = 0;
 		if (trackFanout) {
@@ -302,12 +300,7 @@ final class LmdbPagedCsfBaseBuilder {
 					} else {
 						lexical.install(index, sortedPredicates.length);
 					}
-					index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0),
-							() -> {
-								if (Thread.currentThread().isInterrupted()) {
-									throw new CancellationException("adjacency degree synopsis build cancelled");
-								}
-							});
+					buildDegreeSynopses(index, account);
 				} catch (RuntimeException | Error failure) {
 					index.close();
 					throw failure;
@@ -341,6 +334,14 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 			}
 		}
+	}
+
+	static void buildDegreeSynopses(LmdbInMemoryAdjacencyIndex index, LmdbAdjacencyMemoryAccount account) {
+		index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0), () -> {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("adjacency degree synopsis build cancelled");
+			}
+		});
 	}
 
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
@@ -544,7 +545,14 @@ final class LmdbPagedCsfBaseBuilder {
 		}
 	}
 
-	private static LmdbAdjacencyArenaSizingPlan dictionaryPlan(long regionBytes, long[] predicates,
+	static long wrapperMetadataBytes(int predicates) {
+		long partitions = Math.multiplyExact((long) predicates, ImmutablePagedQuadCsfIndex.PLANE_COUNT);
+		return Math.addExact(arrayBytes(predicates, Long.BYTES),
+				Math.addExact(arrayBytes(partitions, REFERENCE_BYTES),
+						Math.addExact(Math.multiplyExact(partitions, 64L), 2_048L)));
+	}
+
+	static LmdbAdjacencyArenaSizingPlan dictionaryPlan(long regionBytes, long[] predicates,
 			long[] contexts) {
 		LmdbAdjacencyArenaSizingPlan plan = new LmdbAdjacencyArenaSizingPlan(regionBytes);
 		if (predicates.length > 0) {

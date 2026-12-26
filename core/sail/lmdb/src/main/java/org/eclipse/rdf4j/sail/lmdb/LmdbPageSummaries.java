@@ -59,12 +59,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 		bytes = charge.bytes();
 	}
 
+	static long directoryBytes(long predicates) {
+		return 136 + predicates * 32;
+	}
+
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
 		if (predicates <= 0 || predicates > (Integer.MAX_VALUE - 8) / 4
-				|| !LmdbAdjacencyMemoryAccount.fitsHeap(136 + predicates * 32)) {
+				|| !LmdbAdjacencyMemoryAccount.fitsHeap(directoryBytes(predicates))) {
 			return null;
 		}
-		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, 136 + predicates * 32);
+		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, directoryBytes(predicates));
 		if (charge == null) {
 			return null;
 		}
@@ -73,6 +77,210 @@ final class LmdbPageSummaries implements AutoCloseable {
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
+		}
+	}
+
+	// Each logical predicate direction contributes its pages even when two slots share the same proofs.
+	long knownPages() {
+		long known = 0;
+		for (var plane : planes) {
+			if (plane != null) {
+				known += plane.known;
+			}
+		}
+		return known;
+	}
+
+	// Physical page summaries, predicate proofs and postings are immutable. Per-query learned memberships and
+	// the prior completion table have independent lifetimes and must never be persisted with this generation.
+	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		out.writeLong(missingPages);
+		for (int slot = 0; slot < planes.length; slot++) {
+			LmdbSnapshotCodec.checkCancelled();
+			var plane = planes[slot];
+			if (plane == null) {
+				out.writeInt(-1);
+				continue;
+			}
+			int origin = plane.firstSlot;
+			if (origin >= 0 && origin < slot && planes[origin] == plane) {
+				out.writeInt(origin);
+				continue;
+			}
+			out.writeInt(slot);
+			out.writeInt(plane.pages);
+			out.writeLong(plane.min);
+			out.writeLong(plane.max);
+			for (var block : plane.blocks) {
+				if (block == null) {
+					out.writeInt(-1);
+					continue;
+				}
+				out.writeInt(block.width);
+				out.writeLong(block.incompatible);
+				out.writeInt(block.known);
+				out.writeInt(block.literals);
+				out.writeInt(block.resources);
+				out.writeLong(block.sum);
+				if (block.data != null) {
+					LmdbSnapshotCodec.write(out, block.data);
+				}
+			}
+			out.writeInt(Math.toIntExact(plane.runPages));
+			if (plane.runs != null) {
+				for (int i = 0; i < plane.runs.length; i++) {
+					if (plane.runs[i] != null) {
+						byte[] data = plane.runs[i].data;
+						out.writeInt(i);
+						out.writeInt(data.length);
+						out.write(data);
+					}
+				}
+			}
+			out.writeBoolean(plane.languages != null);
+			if (plane.languages != null) {
+				plane.languages.writeSnapshot(out);
+			}
+			var postings = LmdbLexicalChanges.postings(plane);
+			if (postings == null) {
+				out.writeInt(-1);
+			} else {
+				int source = plane.postingOrigin();
+				if (source < 0 || source >= slot || planes[source] == null
+						|| LmdbLexicalChanges.postings(planes[source]) != postings) {
+					source = slot;
+				}
+				out.writeInt(source);
+				if (source == slot) {
+					postings.writeSnapshot(out);
+				}
+				out.writeBoolean(plane.changes != null);
+				if (plane.changes != null) {
+					plane.changes.writeSnapshot(out);
+				}
+			}
+		}
+	}
+
+	static LmdbPageSummaries readSnapshot(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		var result = create(base.predicateCatalog().size(), account);
+		LmdbSnapshotCodec.check(result != null);
+		try {
+			result.missingPages = in.readLong();
+			for (int slot = 0; slot < result.planes.length; slot++) {
+				LmdbSnapshotCodec.checkCancelled();
+				int origin = in.readInt();
+				if (origin == -1) {
+					continue;
+				}
+				long pages = base.keyDomain(slot / 4, slot % 4).pageCount();
+				if (origin != slot) {
+					LmdbSnapshotCodec.check(origin >= 0 && origin < slot && origin % 4 == slot % 4
+							&& result.planes[origin] != null && result.planes[origin].pages == pages);
+					result.shareEquivalent(slot, origin);
+				} else {
+					LmdbSnapshotCodec.check(in.readInt() == pages);
+					result.readPlane(in, slot, pages, base.csfBase().quadCount(slot / 4, slot % 4));
+				}
+			}
+			return result;
+		} catch (IOException | RuntimeException | Error failure) {
+			result.close();
+			throw failure;
+		}
+	}
+
+	private void readPlane(LmdbSnapshotInput in, int slot, long pages, long quads) throws IOException {
+		Plane p;
+		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages))) {
+			p = allocate(slot, pages);
+		}
+		LmdbSnapshotCodec.check(p != null);
+		p.min = in.readLong();
+		p.max = in.readLong();
+		for (int i = 0; i < p.blocks.length; i++) {
+			int width = in.readInt();
+			if (width == -1) {
+				continue;
+			}
+			LmdbSnapshotCodec.check(width == 0 || width == BASIC_WORDS || width == LITERAL_WORDS || width == IRI_WORDS);
+			int count = Math.min(GROUP, p.pages - i * GROUP);
+			int length = (count + count / GROUP) * width;
+			long size = 224L + length * Long.BYTES;
+			Charge charge;
+			Block block;
+			try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
+				charge = reserve(size);
+				LmdbSnapshotCodec.check(charge != null);
+				try {
+					block = new Block(width, length, charge);
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+			}
+			try {
+				block.incompatible = in.readLong();
+				block.known = in.readInt();
+				block.literals = in.readInt();
+				block.resources = in.readInt();
+				block.sum = in.readLong();
+				LmdbSnapshotCodec.check(block.known <= count && block.known == block.literals + block.resources
+						+ Long.bitCount(block.incompatible));
+				if (block.data != null) {
+					LmdbSnapshotCodec.read(in, block.data);
+				}
+				p.attach(i, block);
+				bytes += charge.bytes();
+			} catch (IOException | RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+		int runs = in.readInt();
+		LmdbSnapshotCodec.check(runs >= 0 && runs <= pages);
+		int previous = -1;
+		for (int i = 0; i < runs; i++) {
+			int page = in.readInt();
+			LmdbSnapshotCodec.check(page > previous && page < pages);
+			var run = LmdbLexicalRuns.readSnapshot(in, account);
+			try (var heap = p.runs == null ? LmdbSnapshotCodec.reserveLexicalHeap(account, runsBytes(p.pages)) : null) {
+				attachRuns(p, page, run);
+				LmdbSnapshotCodec.check(!refused);
+			} finally {
+				run.charge.close();
+			}
+			previous = page;
+		}
+		if (in.readBoolean()) {
+			p.languages = LmdbLanguageHistogram.readSnapshot(in, account, quads);
+			p.bytes += p.languages.bytes();
+			bytes += p.languages.bytes();
+		}
+		int source = in.readInt();
+		if (source == -1) {
+			return;
+		}
+		LmdbSnapshotCodec.check(source >= 0 && source <= slot && source % 4 == slot % 4);
+		var original = source == slot ? null : planes[source];
+		LmdbSnapshotCodec.check(source == slot || original != null && LmdbLexicalChanges.postings(original) != null);
+		try (var index = source == slot ? LmdbCharacterSummary.readSnapshot(in, account)
+				: LmdbLexicalChanges.postings(original).retain()) {
+			long size;
+			if (in.readBoolean()) {
+				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
+				size = p.changes.bytes();
+			} else {
+				LmdbSnapshotCodec.check(index.covers(quads));
+				p.characters = index.retain();
+				size = index.bytes();
+			}
+			p.bytes += size;
+			if (source != slot) {
+				p.characterSource = source;
+			}
+			bytes += size - (source == slot ? 0 : index.bytes());
 		}
 	}
 
@@ -430,11 +638,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return charge;
 	}
 
+	private static long planeBytes(long count) {
+		return 160 + 8 * ((count + GROUP - 1) / GROUP);
+	}
+
 	private Plane allocate(int slot, long count) {
 		if (count <= 0 || count > Integer.MAX_VALUE - GROUP) {
 			return null;
 		}
-		var charge = reserve(160 + 8 * ((count + GROUP - 1) / GROUP));
+		var charge = reserve(planeBytes(count));
 		if (charge == null) {
 			return null;
 		}
@@ -453,9 +665,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		attachRuns(planes[slot], page, runs);
 	}
 
+	private static long runsBytes(int pages) {
+		return 80L + pages * 8L;
+	}
+
 	private void attachRuns(Plane target, int page, LmdbLexicalRuns runs) {
 		if (target.runs == null) {
-			var charge = reserve(80L + target.pages * 8L);
+			var charge = reserve(runsBytes(target.pages));
 			if (charge == null) {
 				return;
 			}

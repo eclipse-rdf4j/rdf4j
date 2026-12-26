@@ -7398,9 +7398,16 @@ class LmdbSailStore implements SailStore {
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			boolean temporaryOverflow) throws IOException, SailException {
+		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+				temporaryOverflow, false);
+	}
+
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
+			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean temporaryOverflow, boolean temporaryDataDir) throws IOException, SailException {
 		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy, null, null,
 				null, TripleStore::new, PersistentSetFactory::new, LmdbFilterSelectivityStats::new, 1024,
-				temporaryOverflow);
+				temporaryOverflow, temporaryDataDir);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
@@ -7441,7 +7448,7 @@ class LmdbSailStore implements SailStore {
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy(), null, null,
 				valueStoreFactory, tripleStoreFactory, PersistentSetFactory::new, LmdbFilterSelectivityStats::new,
-				asyncQueueCapacity, temporaryOverflow);
+				asyncQueueCapacity, temporaryOverflow, false);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
@@ -7473,7 +7480,7 @@ class LmdbSailStore implements SailStore {
 			int asyncQueueCapacity) throws IOException, SailException {
 		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, valueStoreFactory, tripleStoreFactory,
-				setFactoryFactory, statsFactory, asyncQueueCapacity, false);
+				setFactoryFactory, statsFactory, asyncQueueCapacity, false, false);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
@@ -7481,7 +7488,8 @@ class LmdbSailStore implements SailStore {
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory,
-			int asyncQueueCapacity, boolean temporaryOverflow) throws IOException, SailException {
+			int asyncQueueCapacity, boolean temporaryOverflow, boolean temporaryDataDir)
+			throws IOException, SailException {
 		this.temporaryOverflow = temporaryOverflow;
 		LmdbStoreConfig config = temporaryOverflow ? storeConfig.forTemporaryOverflow() : storeConfig;
 		this.opQueue = new CircularBuffer<>(asyncQueueCapacity);
@@ -7577,7 +7585,7 @@ class LmdbSailStore implements SailStore {
 			LmdbDirectAdjacencyOptions directAdjacencyOptions = LmdbDirectAdjacencyOptions.resolve(config);
 			directAdjacency = directAdjacencyOptions.mode() != DirectAdjacencyMode.DISABLED
 					? new LmdbDirectAdjacencyStore(tripleStore, valueStore, storeTxnStarted, storeTxnDirty,
-							directAdjacencyOptions)
+							directAdjacencyOptions, temporaryOverflow || temporaryDataDir ? null : dataDir.toPath())
 					: null;
 			if (directAdjacency != null) {
 				// install the complete commit collector before any build snapshot can be acquired (plan 27)
@@ -7844,7 +7852,7 @@ class LmdbSailStore implements SailStore {
 						|| PostCommitBackupPublisher.DIRECTORY.equals(name)
 						|| PostCommitBackupPublisher.ARCHIVE_DIRECTORY.equals(name)
 						|| "backup".equals(name) || name.startsWith("backup-records-")
-						|| name.startsWith(".tmp-backup-journal-")) {
+						|| name.startsWith(".tmp-backup-journal-") || LmdbSnapshotFiles.owned(child)) {
 					continue;
 				}
 				copyRecursively(child, targetDir.resolve(name));
@@ -9698,6 +9706,10 @@ class LmdbSailStore implements SailStore {
 			initialRunImportMonitor.notifyAll();
 		}
 		Throwable failure = null;
+		// An uncertain namespace commit prevents clean certification, but must not bypass native teardown.
+		if (valueStore != null && !valueStore.getFormat().isLegacy()) {
+			failure = attemptClose(failure, this::ensureNamespacePersistenceCertain);
+		}
 		LmdbInitialRunImport abandonedRunImport = initialRunImport;
 		if (abandonedRunImport != null) {
 			// The marker stays: the next start resets the store the import left half-written.
@@ -9776,6 +9788,9 @@ class LmdbSailStore implements SailStore {
 						tripleStore.syncEnvironment();
 					}
 					valueStore.prepareCleanClose(tripleStore.trustedTransactionId());
+					if (directAdjacency != null) {
+						valueStore.prepareAdjacencyCheckpoint(directAdjacency.closedCheckpoint());
+					}
 					if (durableSpool) {
 						valueStore.requestDurableCleanupClose();
 					}
