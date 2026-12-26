@@ -31,8 +31,9 @@ exit ${available ? 0 : 1}
     return { TMPDIR: dir, JAVA_HOME: path.dirname(bin), PATH: `${dir}:/usr/bin:/bin` };
 }
 
-for (const mode of ['available', 'absent', 'explicit']) {
+for (const mode of ['available', 'absent', 'explicit', 'restricted runtime', 'restricted server']) {
     const available = mode !== 'absent';
+    const expected = available && !mode.startsWith('restricted');
     for (const [server, options] of [['tomcat', 'CATALINA_OPTS'], ['jetty', 'JAVA_OPTIONS']]) {
         test(`${server} preserves container options with vector ${mode}`, t => {
             const env = fixture(t, available);
@@ -41,25 +42,28 @@ for (const mode of ['available', 'absent', 'explicit']) {
                 env.JAVA_HOME = path.join(env.TMPDIR, 'unused');
             }
             const extra = "'-Daccepted=/rdf4j-server http://host.docker.internal:' -Dother=true"
-                + (mode === 'explicit' ? ' ' + vector : '');
+                + (mode === 'explicit' ? ' ' + vector : '')
+                + (mode === 'restricted server' ? ' --limit-modules java.base' : '');
+            const jdkOptions = '-Dtest=2' + (mode === 'restricted runtime' ? ' --limit-modules=java.base' : '');
             const script = fs.readFileSync(path.resolve(__dirname, '../../docker', `entrypoint-${server}.sh`), 'utf8');
             // Stand in for the Jetty base image's absolute launcher path.
             const run = spawnSync('/bin/sh', ['-s', '--', '/bin/sh', '-c',
-                `printf '%s\\n' "$${options}" "$1"`, 'server', 'one argument'], {
+                `printf '%s\\n' "$${options}" "$1" "$JDK_JAVA_OPTIONS"`, 'server', 'one argument'], {
                 input: script.replace('exec /docker-entrypoint.sh ', 'exec '),
                 env: {
                     ...env, [options]: '-Xmx2g', RDF4J_OPTS: extra, OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector',
-                    JAVA_TOOL_OPTIONS: '-javaagent:example', _JAVA_OPTIONS: '-Dtest=1', JDK_JAVA_OPTIONS: '-Dtest=2'
+                    JAVA_TOOL_OPTIONS: '-javaagent:example', _JAVA_OPTIONS: '-Dtest=1', JDK_JAVA_OPTIONS: jdkOptions
                 },
                 encoding: 'utf8'
             });
             assert.equal(run.status, 0, run.stderr);
-            const [opts, arg] = run.stdout.split('\n');
+            const [opts, arg, inherited] = run.stdout.split('\n');
             assert.equal(arg, 'one argument');
+            assert.equal(inherited, jdkOptions);
             assert.ok(opts.includes('-Xmx2g'));
             assert.ok(opts.includes('-javaagent:/opt/otel/opentelemetry-javaagent.jar'));
             assert.ok(opts.includes(extra));
-            assert.equal(opts.split(/\s+/).filter(s => s === vector).length, available ? 1 : 0);
+            assert.equal(opts.split(/\s+/).filter(s => s === vector).length, expected ? 1 : 0);
         });
     }
 }

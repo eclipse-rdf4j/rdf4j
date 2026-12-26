@@ -20,8 +20,10 @@ export CATALINA_OPTS="$CATALINA_OPTS $RDF4J_OPTS"
 
 # Probe the server runtime without starting user-supplied agents. A stripped runtime uses scalar code.
 java_home=${JRE_HOME:-$JAVA_HOME}
-case " $JAVA_OPTS $CATALINA_OPTS " in
-	*" --add-modules=jdk.incubator.vector "*) ;;
+# An explicit --add-modules can expand a user-limited module graph. Leave that choice to the
+# deployment when limits are set, including in options deliberately stripped from the probe.
+case " $JAVA_OPTS $CATALINA_OPTS $JAVA_TOOL_OPTIONS $_JAVA_OPTIONS $JDK_JAVA_OPTIONS " in
+	*" --add-modules=jdk.incubator.vector "*|*--limit-modules*) ;;
 	*)
 		if (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
 			"${java_home:+$java_home/bin/}java" --describe-module jdk.incubator.vector) >/dev/null 2>&1; then
