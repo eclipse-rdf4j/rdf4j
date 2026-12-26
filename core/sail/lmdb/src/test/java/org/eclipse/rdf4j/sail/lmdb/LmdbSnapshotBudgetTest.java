@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfAdaptiveMemoryTestAccess;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,7 +34,7 @@ class LmdbSnapshotBudgetTest {
 	private static final String WARN = "rdf4j.query.breaker.warn.free.mb";
 
 	@ParameterizedTest
-	@ValueSource(strings = { "ample", "pressure", "reserve", "commit", "shared" })
+	@ValueSource(strings = { "ample", "pressure", "reserve", "domain", "commit", "shared" })
 	void reopensInIndependentProcesses(String phase, @TempDir Path root) throws Exception {
 		Path store = Files.createDirectory(root.resolve("store"));
 		run(root, "create");
@@ -98,9 +99,14 @@ class LmdbSnapshotBudgetTest {
 		String phase = args[0];
 		File root = new File(args[1]);
 		boolean small = switch (phase) {
-		case "ample", "pressure", "reserve", "commit", "shared" -> true;
+		case "ample", "pressure", "reserve", "domain", "commit", "shared" -> true;
 		default -> false;
 		};
+		boolean domain = phase.equals("domain");
+		if (domain) {
+			// One predicate and four planes. Admit the route array, then refuse the first root domain.
+			System.setProperty("rdf4j.lmdb.csf.adaptiveAccelerators.maxTotalBytes", "48");
+		}
 		long limit = small ? SMALL : LARGE;
 		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", small ? "2" : "1");
 		if (phase.equals("create")) {
@@ -122,7 +128,7 @@ class LmdbSnapshotBudgetTest {
 		boolean recycled = false;
 		boolean pressure = phase.equals("pressure");
 		boolean reserve = phase.equals("reserve");
-		boolean refused = pressure || reserve;
+		boolean refused = pressure || reserve || domain;
 		try {
 			repo.init();
 			var backing = store.getBackingStore();
@@ -154,6 +160,10 @@ class LmdbSnapshotBudgetTest {
 				}
 				if (pressure) {
 					assertThat(account.refusedCount()).isPositive();
+				}
+				if (domain) {
+					assertThat(CsfAdaptiveMemoryTestAccess.refusals()).isPositive();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(512);
 				}
 				if (refused) {
 					assertThat(direct.ownsCheckpointSeal()).as("refusal deferred seal").isFalse();

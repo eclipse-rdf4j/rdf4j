@@ -227,7 +227,7 @@ final class LmdbSnapshotSection {
 			transfer(input -> {
 				try {
 					return decoder.decode(input);
-				} catch (LmdbAdjacencyMemoryRefusedException refused) {
+				} catch (LmdbAdjacencyMemoryRefusedException | LmdbSnapshotCodec.AdmissionRefusedException refused) {
 					if (refused.getSuppressed().length != 0) {
 						throw refused;
 					}

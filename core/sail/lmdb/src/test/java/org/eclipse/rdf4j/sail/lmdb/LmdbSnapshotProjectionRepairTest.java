@@ -101,7 +101,7 @@ class LmdbSnapshotProjectionRepairTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "clean", "prefix", "suffix", "truncated", "descriptor", "failedRelease" })
+	@ValueSource(strings = { "clean", "domain", "prefix", "suffix", "truncated", "descriptor", "failedRelease" })
 	void refusalAfterAnExtentAuthenticatesEveryByteExactlyOnce(String mode, @TempDir Path directory)
 			throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
@@ -136,9 +136,12 @@ class LmdbSnapshotProjectionRepairTest {
 						assertThat(channel.read(first)).isPositive();
 					}
 					section.hashProjectionChunk(MemorySegment.ofBuffer(first.flip()));
+					if (mode.equals("domain")) {
+						LmdbSnapshotCodec.admit(false);
+					}
 					throw refusal;
 				};
-				if (mode.equals("clean")) {
+				if (mode.equals("clean") || mode.equals("domain")) {
 					reader.readProjection(partial);
 					assertThat(input.read()).isEqualTo(-1);
 					assertThat(channel.position()).isEqualTo(channel.size());

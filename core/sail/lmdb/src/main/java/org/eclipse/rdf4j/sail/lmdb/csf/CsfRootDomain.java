@@ -1052,8 +1052,7 @@ final class CsfRootDomain {
 		long base = in.readLong();
 		int words = in.readInt();
 		CsfCheckpoint.check(words > 0 && words <= Integer.MAX_VALUE - BLOCK_WORDS);
-		long claim = CsfAdaptiveMemory.tryClaim(membershipBytes(words));
-		CsfCheckpoint.check(claim != 0);
+		long claim = CsfCheckpoint.claimAdaptive(membershipBytes(words));
 		try {
 			long[] bits = new long[words];
 			for (int i = 0; i < words; i++) {
@@ -1197,8 +1196,7 @@ final class CsfRootDomain {
 			int groups = in.readInt();
 			int count = in.readInt();
 			CsfCheckpoint.check(groups >= 0 && (groups == 0 ? count >= -1 : count > 0));
-			long claim = CsfAdaptiveMemory.tryClaim(groups == 0 ? REGULAR_BYTES : locatorBytes(groups, count));
-			CsfCheckpoint.check(claim != 0);
+			long claim = CsfCheckpoint.claimAdaptive(groups == 0 ? REGULAR_BYTES : locatorBytes(groups, count));
 			Route route = null;
 			try {
 				if (groups == 0) {

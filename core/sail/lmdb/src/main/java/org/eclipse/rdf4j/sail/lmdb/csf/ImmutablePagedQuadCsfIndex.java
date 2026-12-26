@@ -2507,8 +2507,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			CsfCheckpoint.check(predicates >= 0 && count >= 0 && bytes >= modeledIndexBytes(predicates, 0, count, 0));
 			source.index = source.reserve(0, bytes);
 			if (input.readBoolean()) {
-				source.routeClaim = CsfAdaptiveMemory.tryClaim(16L + 8L * partitions);
-				CsfCheckpoint.check(source.routeClaim != 0);
+				source.routeClaim = CsfCheckpoint.claimAdaptive(16L + 8L * partitions);
 				source.routes = new CsfRootDomain.Route[partitions];
 			}
 			int[] starts = new int[partitions];

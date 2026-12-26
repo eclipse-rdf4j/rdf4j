@@ -68,6 +68,13 @@ final class CsfCheckpoint {
 		}
 	}
 
+	// The descriptor has already proved the shape. A missing claim says nothing about its integrity.
+	static long claimAdaptive(long bytes) throws IOException {
+		long claim = CsfAdaptiveMemory.tryClaim(bytes);
+		LmdbSnapshotInput.requireCsfMemory(claim != 0);
+		return claim;
+	}
+
 	static boolean moreInBand(int logicalBytes) {
 		return logicalBytes < TARGET_BYTES;
 	}
@@ -249,9 +256,7 @@ final class CsfCheckpoint {
 				var reservation = direct && budget instanceof RoutingBudget routing
 						? routing.reserveRouting(bytes, metadata)
 						: reserve(bytes, metadata);
-				if (reservation == null) {
-					throw new IOException("CSF routing budget refused");
-				}
+				LmdbSnapshotInput.requireCsfMemory(reservation != null);
 				try (var region = new Region(reservation)) {
 					MemorySegment extent = region.verified(channel, bytes, expected, digest, descriptor);
 					if (direct) {
@@ -294,9 +299,7 @@ final class CsfCheckpoint {
 			int total = Math.addExact(protectedBytes, align(used - routes));
 			check(total <= MAX_BYTES);
 			ProtectedReservation charge = routing.reserveRouting(total, 512L + size * CsfShard.MODELED_JAVA_BYTES);
-			if (charge == null) {
-				throw new IOException("CSF routing budget refused");
-			}
+			LmdbSnapshotInput.requireCsfMemory(charge != null);
 			try (var region = new Region(charge);
 					var scratch = reserve(ALIGNMENT, 2048);
 					var arena = Arena.ofConfined();
@@ -346,9 +349,7 @@ final class CsfCheckpoint {
 
 		ImmutablePagedQuadCsfIndex.MemoryReservation reserve(long bytes, long metadata) throws IOException {
 			var reservation = budget.reserve(bytes, metadata);
-			if (reservation == null) {
-				throw new IOException("CSF checkpoint budget refused");
-			}
+			LmdbSnapshotInput.requireCsfMemory(reservation != null);
 			return reservation;
 		}
 
@@ -374,8 +375,8 @@ final class CsfCheckpoint {
 						route.release();
 					}
 				}
-				CsfAdaptiveMemory.releaseClaim(routeClaim);
 			}
+			CsfAdaptiveMemory.releaseClaim(routeClaim);
 			for (var domain : domains) {
 				domain.release();
 			}

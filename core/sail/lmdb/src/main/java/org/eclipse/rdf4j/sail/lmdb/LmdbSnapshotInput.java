@@ -48,6 +48,12 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		this.payload = payload;
 	}
 
+	/** A live CSF memory refusal leaves the verified image eligible for another open. */
+	@InternalUseOnly
+	public static void requireCsfMemory(boolean granted) throws IOException {
+		LmdbSnapshotCodec.admit(granted);
+	}
+
 	/** For mapping authenticated CSF extents only. The store closes the file after the last extent is loaded. */
 	@InternalUseOnly
 	public FileChannel payload() {

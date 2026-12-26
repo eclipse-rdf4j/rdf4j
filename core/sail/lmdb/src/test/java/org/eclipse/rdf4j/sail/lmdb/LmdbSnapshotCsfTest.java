@@ -34,6 +34,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Builder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbSnapshotCsfTest {
 
@@ -118,6 +120,48 @@ class LmdbSnapshotCsfTest {
 		}
 		assertThat(mapped.totalChargedBytes()).isZero();
 		assertThat(changes.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void extentRefusalDiffersFromCorruption(boolean split, @TempDir Path directory) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		Path payload = directory.resolve("data");
+		var bytes = new ByteArrayOutputStream();
+		try (var original = fragments(budget);
+				var descriptor = new DataOutputStream(bytes);
+				var data = Files.newOutputStream(payload)) {
+			if (split) {
+				original.writeRoutingSnapshot(descriptor, data);
+			} else {
+				original.writeSnapshot(descriptor, data);
+			}
+		}
+		ImmutablePagedQuadCsfIndex.MemoryBudget limited = (nativeBytes, metadata) -> nativeBytes == 0
+				? budget.reserve(0, metadata)
+				: null;
+		try (var data = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(bytes.toByteArray()), data)) {
+			assertThatThrownBy(() -> {
+				try (var ignored = split ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, limited)
+						: ImmutablePagedQuadCsfIndex.readSnapshot(in, limited)) {
+				}
+			}).isInstanceOf(LmdbSnapshotCodec.AdmissionRefusedException.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		byte[] damaged = Files.readAllBytes(payload);
+		damaged[0] ^= 1;
+		Files.write(payload, damaged);
+		try (var data = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(bytes.toByteArray()), data)) {
+			assertThatThrownBy(() -> {
+				try (var ignored = split ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, budget)
+						: ImmutablePagedQuadCsfIndex.readSnapshot(in, budget)) {
+				}
+			}).isExactlyInstanceOf(IOException.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static long key(int i) {
