@@ -94,11 +94,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// workers that started before the second reader joined can only delay saturation.
 	static final class Saturation implements AutoCloseable {
 		private static final int SLOTS = 26 * 26 * (26 + 3);
-		private static final int CREDITS_PER_BATCH = POSTING_LIMIT / 256;
 		final int slot;
 		final Saturation next;
 		private final Charge charge;
-		private final AtomicIntegerArray batches = new AtomicIntegerArray(SLOTS);
+		private final AtomicIntegerArray roots = new AtomicIntegerArray(SLOTS);
 
 		private Saturation(int slot, Saturation next, Charge charge) {
 			this.slot = slot;
@@ -124,11 +123,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 
 		private boolean saturated(int position, int limit) {
-			return batches.get(position) > limit * CREDITS_PER_BATCH;
+			return roots.get(position) > limit * POSTING_LIMIT;
 		}
 
-		boolean exceeded(int position, int limit) {
-			return saturated(position, limit) || batches.incrementAndGet(position) > limit * CREDITS_PER_BATCH;
+		private boolean credit(int position, int limit, int count) {
+			return saturated(position, limit) || roots.addAndGet(position, count) > limit * POSTING_LIMIT;
 		}
 
 		@Override
@@ -1228,7 +1227,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				int limit = index < wildcardBase ? batchLimit : 1;
 				// The byte wraps every 256 IDs. Only the owner drops its private list.
 				if (interiorRoot && pending != null && ++pending[index - foldedBase] == 0
-						&& saturation.exceeded(index - foldedBase, limit)) {
+						&& saturation.credit(index - foldedBase, limit, 256)) {
 					block.invalidate(slot);
 				} else {
 					block.record(slot, id, limit, saturation, index - foldedBase);
@@ -1303,6 +1302,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return;
 		}
 		for (int index = foldedBase; index < mixedBase; index++) {
+			// A paused writer can resume. Credit its partial byte exactly once, even for inline IDs.
+			int position = index - foldedBase;
+			int limit = index < wildcardBase ? batchLimit : 1;
+			int remainder = Byte.toUnsignedInt(pending[position]);
+			if (remainder != 0) {
+				pending[position] = 0;
+				saturation.credit(position, limit, remainder);
+			}
 			int page = index >>> SHIFT;
 			Block block = blocks[page];
 			if (block == null || borrowed[page]) {
@@ -1310,8 +1317,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			int slot = index & (WIDTH - 1);
 			Posting list = block.postings[slot];
-			if (list != null && list.owner == block.owner
-					&& saturation.saturated(index - foldedBase, index < wildcardBase ? batchLimit : 1)) {
+			if (list != null && list.owner == block.owner && saturation.saturated(position, limit)) {
 				block.invalidate(slot);
 			}
 		}

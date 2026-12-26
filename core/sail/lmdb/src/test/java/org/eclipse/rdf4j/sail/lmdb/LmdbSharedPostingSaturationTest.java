@@ -408,6 +408,165 @@ class LmdbSharedPostingSaturationTest {
 
 	@ParameterizedTest
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	@CsvSource({ "257,false,false", "257,false,true", "257,true,false", "257,true,true",
+			"258,false,false", "258,false,true", "258,true,false", "258,true,true" })
+	void partialCreditsReclaimOnlyPastOneBatch(int peerIds, boolean seal, boolean mergeIntoFirst) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 16;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var first = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var peer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(first);
+			assertNotNull(peer);
+			long empty = first.bytes();
+			first.shareSaturation(shared);
+			peer.shareSaturation(shared);
+			long pending = first.bytes() - empty;
+			assertTrue(pending > 0);
+			assertEquals(empty + pending, peer.bytes());
+
+			// Only 15 whole credits. Remainders of 255 and 1 or 2 decide the one-batch boundary.
+			int local = 3839;
+			boolean over = local + peerIds > 4096;
+			long[] ids = new long[local + peerIds];
+			Arrays.setAll(ids, i -> i + 1L);
+			char[] label = "abc".toCharArray();
+			for (int i = 0; i < local; i++) {
+				first.adjust(ids[i], label, 3, 2, true, true);
+			}
+			// A continuation of the final local ID adds weight without another interior credit.
+			first.adjust(ids[local - 1], label, 3, 7, true, false);
+			for (int i = local; i < ids.length; i++) {
+				peer.adjust(ids[i], label, 3, 3, true, true);
+			}
+			String[] needles = { "abc", "ab.", "a.c", ".bc" };
+			long[] firstIds = Arrays.copyOf(ids, local);
+			for (String needle : needles) {
+				assertArrayEquals(firstIds, first.candidates(needle, false), needle);
+			}
+
+			// Only the owner may reclaim. Rechecking either remainder must not credit it twice.
+			peer.trimPausedPostings();
+			peer.trimPausedPostings();
+			long before = account.totalChargedBytes();
+			long firstBytes = first.bytes();
+			long peerBytes = peer.bytes();
+			long refund = (seal ? pending : 0) + (over ? 4L * (256 + 4096 * Long.BYTES) : 0);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				for (int pass = 0; pass < 2; pass++) {
+					if (seal) {
+						first.sealWorker();
+					} else {
+						first.trimPausedPostings();
+					}
+					assertEquals(before - refund, account.totalChargedBytes());
+					assertEquals(firstBytes - refund, first.bytes());
+					assertEquals(peerBytes, peer.bytes());
+					assertEquals(0, account.searchBudgetRefusals());
+				}
+			} finally {
+				account.clearRefusalForTest();
+			}
+			for (String needle : needles) {
+				if (over) {
+					assertNull(first.candidates(needle, false), needle);
+				} else {
+					assertArrayEquals(firstIds, first.candidates(needle, false), needle);
+				}
+			}
+			long folded = 0x5000_0000_0061_6263L;
+			assertEquals(2L * local + 7, first.count(ABC));
+			assertEquals(2L * local + 7, first.count(folded));
+			assertEquals(3L * peerIds, peer.count(folded));
+			first.sealWorker();
+			peer.sealWorker();
+			var merged = mergeIntoFirst ? first : peer;
+			merged.absorbWorker(mergeIntoFirst ? peer : first);
+			long total = 2L * local + 7 + 3L * peerIds;
+			assertEquals(total, merged.count(ABC));
+			assertEquals(total, merged.count(folded));
+			for (String needle : needles) {
+				if (over) {
+					assertNull(merged.candidates(needle, false), needle);
+					assertNull(merged.candidateBatches(needle, false, null), needle);
+				} else {
+					assertArrayEquals(ids, merged.candidates(needle, false), needle);
+				}
+			}
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	void resumedCreditsCrossWildcardLimitWithoutLosingFoldedBatch() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 8;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var writer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var peer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(writer);
+			assertNotNull(peer);
+			writer.shareSaturation(shared);
+			peer.shareSaturation(shared);
+			char[] label = "abc".toCharArray();
+			for (int id = 1; id <= 3838; id++) {
+				writer.adjust(id, label, 3, 2, true, true);
+			}
+			// Flush 254 residual IDs twice, then resume with a continuation and 256 + 1 new IDs.
+			writer.trimPausedPostings();
+			writer.trimPausedPostings();
+			writer.adjust(3838, label, 3, 7, true, false);
+			for (int id = 3839; id <= 4095; id++) {
+				writer.adjust(id, label, 3, 2, true, true);
+			}
+			peer.adjust(4096, label, 3, 3, true, true);
+			peer.trimPausedPostings();
+			peer.trimPausedPostings();
+			writer.trimPausedPostings();
+			writer.trimPausedPostings();
+			long[] ids = new long[4095];
+			Arrays.setAll(ids, i -> i + 1L);
+			String[] wildcards = { "ab.", "a.c", ".bc" };
+			for (String needle : wildcards) {
+				assertArrayEquals(ids, writer.candidates(needle, false), needle);
+			}
+
+			// The peer has inline IDs only. Its next partial credit must reach the idle owner.
+			long before = account.totalChargedBytes();
+			peer.adjust(4097, label, 3, 3, true, true);
+			peer.trimPausedPostings();
+			assertEquals(before, account.totalChargedBytes());
+			writer.trimPausedPostings();
+			writer.trimPausedPostings();
+			assertEquals(before - 3L * (256 + 4096 * Long.BYTES), account.totalChargedBytes());
+			for (String needle : wildcards) {
+				assertNull(writer.candidates(needle, false), needle);
+			}
+			assertArrayEquals(ids, writer.candidates("abc", false));
+			writer.sealWorker();
+			peer.sealWorker();
+			writer.absorbWorker(peer);
+			long total = 2L * 4095 + 7 + 2 * 3;
+			assertEquals(total, writer.count(ABC));
+			assertEquals(total, writer.count(0x5000_0000_0061_6263L));
+			assertNull(writer.candidateBatches("ab.", false, null));
+			assertFoldedRange(writer, 4097);
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
 	@CsvSource({ "true", "false" })
 	void peerSaturatingAfterFirstSealInvalidatesBothMergeOrders(boolean mergeIntoFirst) {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
@@ -475,7 +634,7 @@ class LmdbSharedPostingSaturationTest {
 			for (int i = 1; i <= 4; i++) {
 				local.adjust(i, label, 3, 2, true, true);
 			}
-			// The first peer contributes 15 credits. The second can reach 16 or cross to 17.
+			// The first peer credits 15 full batches. The second can reach 16 or cross to 17.
 			for (int i = 1; i <= peerIds; i++) {
 				(i <= 3840 ? first : second).adjust(5L + i, label, 3, 3, true, true);
 			}
@@ -509,7 +668,7 @@ class LmdbSharedPostingSaturationTest {
 			long total = 10L + 3L * peerIds;
 			assertEquals(total, local.count(ABC));
 			assertEquals(total, local.count(0x5000_0000_0061_6263L));
-			// At exactly 16 peer credits the five uncredited local IDs overflow only on merge.
+			// At 16 full peer batches the five local IDs cross the limit when the writer seals.
 			if (peerIds + 5 > 4096) {
 				assertNull(local.candidates("abc", false));
 				assertNull(local.candidateBatches("abc", false, null));
@@ -519,6 +678,65 @@ class LmdbSharedPostingSaturationTest {
 				assertArrayEquals(expected, local.candidates("abc", false));
 			}
 			assertEquals(0, account.searchHeapRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	@CsvSource({ "false,false", "true,false", "false,true" })
+	void shortPostingLossIsInvisibleToAnchorCounters(boolean refusePrivate, boolean refuseMerge) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 16;
+		try (var writer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var peer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(writer);
+			assertNotNull(peer);
+			char[] label = "abc".toCharArray();
+			for (int id = 1; id <= 4; id++) {
+				writer.adjust(id, label, 3, 2, true, true);
+			}
+			peer.adjust(6, label, 3, 3, true, true);
+			// Expand the four inline lists on the private writer or only when merging two complete inputs.
+			if (refusePrivate) {
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			}
+			try {
+				(refusePrivate ? writer : peer).adjust(5, label, 3, 2, true, true);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			writer.sealWorker();
+			peer.sealWorker();
+			assertEquals(refusePrivate ? 4 : 0, account.searchBudgetRefusals());
+			if (refuseMerge) {
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			}
+			try {
+				peer.absorbWorker(writer);
+			} finally {
+				account.clearRefusalForTest();
+			}
+
+			boolean lost = refusePrivate || refuseMerge;
+			assertEquals(lost ? 4 : 0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+			assertEquals(0, peer.missingBlocks());
+			var layout = new LmdbLexicalAnchors.Layout();
+			peer.recordAnchorLayout(layout);
+			assertEquals(0, layout.refusedBuckets);
+			assertEquals(0, layout.incompleteBuckets());
+			assertEquals(13, peer.count(ABC));
+			assertEquals(13, peer.count(0x5000_0000_0061_6263L));
+			for (String needle : new String[] { "abc", "ab.", "a.c", ".bc" }) {
+				if (lost) {
+					assertNull(peer.candidates(needle, false), needle);
+					assertNull(peer.candidateBatches(needle, false, null), needle);
+				} else {
+					assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 6 }, peer.candidates(needle, false), needle);
+				}
+			}
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
