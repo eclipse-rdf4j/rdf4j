@@ -117,10 +117,13 @@ record AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin,
 		}
 		boolean enumeration = PhysicalAccessPlanner.enumeration(pattern, mask);
 		if (enumeration || PhysicalAccessPlanner.domain(pattern, mask) || pattern.keyedProbe(mask, assuredMask)) {
-			boolean forward = enumeration || (pattern.physicalMask(mask) & LmdbNativeAccessFacts.SUBJECT) != 0;
+			int physicalMask = pattern.physicalMask(mask);
+			boolean forward = enumeration || (physicalMask & LmdbNativeAccessFacts.SUBJECT) != 0;
 			for (PhysicalAccessPlan plan : plans) {
-				if (plan.pattern() == pattern && (plan.bySubject() == forward
-						|| enumeration && plan.kind() == PhysicalAccessPlan.Kind.ADJACENCY_ENUMERATION)) {
+				// A forward enumeration and a subject probe share a direction even on the LMDB fallback.
+				if (plan.pattern() == pattern && plan.scan().physicalMask() == physicalMask
+						&& (plan.bySubject() == forward
+								|| enumeration && plan.kind() == PhysicalAccessPlan.Kind.ADJACENCY_ENUMERATION)) {
 					return plan;
 				}
 			}

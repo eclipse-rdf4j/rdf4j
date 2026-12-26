@@ -114,29 +114,60 @@ final class LmdbNativeLexicalPageBounds {
 	record ExtensionTotal(BigInteger value, String path) {
 	}
 
+	// Each fresh identity assignment preserves every occurrence of the same object, including
+	// repeated subjects and graph contexts. Neither a subset nor a matching value domain suffices.
+	private static PatternPlan wholeObjectOwner(SlotPlan input, int slot) {
+		while (input instanceof ExtensionPlan extension && extension.copies.length == 1) {
+			var alias = extension.copies[0];
+			if (alias.targetSlot != slot || alias.sourceSlot < 0 || alias.termChecked
+					|| alias.computed != null || alias.computedValue != null || alias.semanticValue != null
+					|| alias.setNullOnError || !alias.encounterOrderReplaySafe
+					|| (extension.arg.producedMask() & (1L << slot)) != 0) {
+				return null;
+			}
+			slot = alias.sourceSlot;
+			input = extension.arg;
+		}
+		return input instanceof PatternPlan pattern && pattern.o.slot == slot
+				&& LmdbNativeValueRunExtrema.unrestricted(pattern) ? pattern : null;
+	}
+
 	static ExtensionTotal extensionTotal(ExtensionPlan input, AggregateSpec[] aggregates, RowState row)
 			throws IOException {
 		if (aggregates.length != 1 || aggregates[0].distinct
 				|| aggregates[0].kind != AggKind.SUM && aggregates[0].kind != AggKind.COUNT
 				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
 				|| input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
-				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| input.arg instanceof ExtensionPlan && (input.arg.producedMask() & (1L << aggregates[0].slot)) != 0
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { pattern.o.slot });
-		if (!binding.registerInput || binding.scalarPlan().dependencyMask() != (1L << pattern.o.slot)) {
+		var scalar = input.copies[0].scalarPlan();
+		if (scalar == null || Long.bitCount(scalar.dependencyMask()) != 1) {
+			return null;
+		}
+		int slot = Long.numberOfTrailingZeros(scalar.dependencyMask());
+		var pattern = wholeObjectOwner(input.arg, slot);
+		if (pattern == null) {
+			return null;
+		}
+		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { slot });
+		if (!binding.registerInput) {
 			return null;
 		}
 		var recipe = binding.lexicalInteger();
 		if (recipe == null) {
+			// Integer and calendar reducers still require the original physical slot.
+			if (input.arg != pattern) {
+				return null;
+			}
 			var sum = aggregates[0].kind == AggKind.SUM
 					? LmdbNativeIntegerSummary.expressionSum(binding.scalarPlan(), pattern, row)
 					: null;
 			return sum == null ? calendarTotal(binding.scalarPlan(), pattern, aggregates[0].kind, row)
 					: new ExtensionTotal(sum, "adjacencyIntegerSummary");
 		}
-		if (aggregates[0].kind != AggKind.SUM || recipe.slot() != pattern.o.slot) {
+		if (aggregates[0].kind != AggKind.SUM || recipe.slot() != slot) {
 			return null;
 		}
 		var measure = recipe.operation().characterMeasure();
@@ -465,11 +496,19 @@ final class LmdbNativeLexicalPageBounds {
 						slot);
 				var operation = condition == null ? null : condition.pageOperation();
 				long key = operation == null ? 0 : operation.countKey();
+				double rejectedRows = 0;
 				if (key != 0) {
 					long hits = labels.trigramCount(key);
 					if (hits > check.size(handle)) {
 						try (var outgoing = probe.adjacency(start.labels().p.constant, true)) {
-							return countFromSubjects(row, start, check, handle, outgoing, hits, memory);
+							var result = countFromSubjects(row, start, check, handle, outgoing, hits, memory);
+							if (result == null) {
+								return null;
+							}
+							if (result.rejectedRows() == 0) {
+								return BigInteger.valueOf(result.total());
+							}
+							rejectedRows = result.rejectedRows();
 						}
 					}
 				}
@@ -479,8 +518,10 @@ final class LmdbNativeLexicalPageBounds {
 				long pairKey = LmdbNativeLexicalCandidates.pairRecipe(recipe)
 						? LmdbNativeLexicalCandidates.pairKey(condition)
 						: 0;
-				var candidates = LmdbNativeLexicalCandidates.resolveJoined(labels, recipe, row, memory,
-						check.size(handle), start.labels().p.constant, pairKey);
+				var candidates = rejectedRows > 0
+						? LmdbNativeLexicalCandidates.reconsiderJoined(labels, recipe, row, start, rejectedRows)
+						: LmdbNativeLexicalCandidates.resolveJoined(labels, recipe, row, memory,
+								check.size(handle), start.labels().p.constant, pairKey);
 				if (candidates == null) {
 					return null;
 				}
@@ -520,7 +561,7 @@ final class LmdbNativeLexicalPageBounds {
 
 	// A common substring can have far more hits than the fixed-object side has labels. Use
 	// its count only to bound work. It cannot tell us which joined labels satisfy the filter.
-	private static BigInteger countFromSubjects(RowState row, LmdbNativeLexicalCandidates.Start start,
+	private static SubjectCount countFromSubjects(RowState row, LmdbNativeLexicalCandidates.Start start,
 			NativeAdjacency check, long handle, NativeAdjacency outgoing, long hits, Reservation memory) {
 		long rows = check.size(handle);
 		if (outgoing == null || rows > 1 << 20
@@ -548,7 +589,8 @@ final class LmdbNativeLexicalPageBounds {
 			}
 			long size = outgoing.size(run);
 			if (size > hits - work) {
-				return null;
+				// Only indexed handle lookups have run. No label was consumed or filter evaluated.
+				return new SubjectCount(0, (double) work + size);
 			}
 			work += size;
 			handles[runs++] = run;
@@ -583,7 +625,10 @@ final class LmdbNativeLexicalPageBounds {
 		if (used != 0) {
 			total += countSortedLabels(row, start, ids, used);
 		}
-		return BigInteger.valueOf(total);
+		return new SubjectCount(total, 0);
+	}
+
+	private record SubjectCount(long total, double rejectedRows) {
 	}
 
 	// Scattered IDs alone do not justify giving up parallel dictionary reads. Sample a

@@ -3501,7 +3501,20 @@ public interface NativeLmdbQuerySource {
 	 */
 	@InternalUseOnly
 	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
-			long searchSteps, boolean independentDriver) {
+			long searchSteps, boolean independentDriver, int ordinalGaps) {
+		public LexicalPostingProfile {
+			if (ordinalGaps < 0 || ordinalGaps >= maximumIds || minimumReads != 0 || smallListEntries != maximumIds) {
+				ordinalGaps = -1;
+			}
+		}
+
+		// Only an ordered list of ordinary literal references supplies a locality hint.
+		// Unknown (-1) includes corrections and combinations, whose order can differ.
+		public LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+				long searchSteps, boolean independentDriver) {
+			this(maximumIds, minimumReads, smallListEntries, sortUnits, searchSteps, independentDriver, -1);
+		}
+
 		// A base stream may expose an independently visitable necessary posting. Corrected
 		// streams must explicitly decline it even when the underlying base has one.
 		public LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,

@@ -14,12 +14,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /**
@@ -35,6 +37,28 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 public final class AdjacencyEngagementTestAccess {
 
 	private AdjacencyEngagementTestAccess() {
+	}
+
+	/** Publish one complete list and verify the exact sorted result before retaining only its planning metadata. */
+	public static LexicalPostingProfile literalPosting(String needle, long[] ids) {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		LexicalPostingProfile profile;
+		try (var index = LmdbTrigramIndex.create(account)) {
+			for (int i = 0; i < ids.length; i++) {
+				char[] text = (needle + (char) (0x4e00 + i)).toCharArray();
+				index.add(ids[i], text, text.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			profile = index.profile(needle, false);
+			if (!Arrays.equals(ids, index.candidates(needle, false))) {
+				throw new AssertionError("Published IDs differ from the input");
+			}
+		}
+		if (account.totalChargedBytes() != 0) {
+			throw new AssertionError("Posting charge survived close");
+		}
+		return profile;
 	}
 
 	/** Exercise the actual direct page adapter with a counted physical cursor. */

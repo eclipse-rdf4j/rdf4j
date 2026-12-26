@@ -42,7 +42,8 @@ final class LmdbNativeCostVector {
 		OUTPUT_MATERIALIZATION,
 		GENERATED_SOURCE_BYTE_CACHE_MISS,
 		REPLAY_PUBLICATION_ROW,
-		ADJACENCY_PROBE
+		ADJACENCY_PROBE,
+		LEXICAL_ORDINAL_GAP
 	}
 
 	private static final Feature[] FEATURES = Feature.values();

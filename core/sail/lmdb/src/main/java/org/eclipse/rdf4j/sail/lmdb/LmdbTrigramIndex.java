@@ -1001,7 +1001,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!compatible || !supported(needle, lower)) {
 			return null;
 		}
-		var lists = smallLists(new SmallWindows(needle));
+		var windows = new SmallWindows(needle);
+		var lists = smallLists(windows);
 		var probe = digitProbe(needle, lists);
 		if (probe != null) {
 			int n = probe.entries();
@@ -1009,7 +1010,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return new LexicalPostingProfile(n, 0, n + other, sortUnits(n) + sortUnits(other), 0);
 		}
 		if (lists != null) {
-			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0);
+			int gaps = -1;
+			if (lists.first > LIMIT && lists.scratch == 0 && windows.positions[0] < wildcardBase) {
+				int position = windows.positions[0];
+				gaps = blocks[position >>> SHIFT].postings[position & (WIDTH - 1)].ordinalGaps;
+			}
+			return new LexicalPostingProfile(lists.bound, 0, lists.entries, lists.sorting, 0, false, gaps);
 		}
 		if (!hasText()) {
 			var posting = digits == null ? null : digits.large(needle);
@@ -1644,6 +1650,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					posting.sealed = LmdbLexicalPostingBlock.readSnapshot(in, account, sealed, scratch);
 					LmdbSnapshotCodec.check(!posting.extended() || posting.ordered());
+				} else if (index >= foldedBase && index < wildcardBase) {
+					posting.measureGaps();
 				}
 				block.postingBytes += posting.bytes();
 			}
@@ -1656,6 +1664,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		private final Object owner;
 		private LmdbLexicalPostingBlock sealed;
 		private int size;
+		private int ordinalGaps = -1;
+
+		// Count only monotone ordinary literal IDs. A gap above the short walk horizon is
+		// a weak locality signal, never a count of intervening records, seeks or pages.
+		private void measureGaps() {
+			ordinalGaps = ValueIds.getIdType(ids[0]) == ValueIds.T_LITERAL ? 0 : -1;
+			for (int i = 1; i < size && ordinalGaps >= 0; i++) {
+				recordGap(ids[i - 1], ids[i]);
+			}
+		}
+
+		private void recordGap(long previous, long id) {
+			if (id <= previous || ValueIds.getIdType(id) != ValueIds.T_LITERAL) {
+				ordinalGaps = -1;
+			} else if (ValueIds.getValue(id) - ValueIds.getValue(previous) > 16) {
+				ordinalGaps++;
+			}
+		}
 
 		Posting(Charge reservation, int capacity, Object owner) {
 			this.charge = new LmdbAdjacencySharedCharge(reservation);
@@ -1875,6 +1901,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					System.arraycopy(old == null ? ids : old.ids, old == null ? slot * LIMIT : 0, copy.ids, 0,
 							size);
 					copy.size = size;
+					if (old == null) {
+						copy.measureGaps();
+					} else {
+						copy.ordinalGaps = old.ordinalGaps;
+					}
 					if (old != null && old.sealed != null) {
 						old.sealed.retain();
 						copy.sealed = old.sealed;
@@ -1957,6 +1988,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			var list = postings[slot];
 			if (list != null) {
+				if (list.ordinalGaps >= 0) {
+					list.recordGap(list.ids[list.size - 1], id);
+				}
 				list.ids[list.size++] = id;
 			}
 		}

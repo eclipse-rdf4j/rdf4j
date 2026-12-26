@@ -1420,6 +1420,55 @@ class LmdbNativeValueRunAggregateTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	void joinedCountReconsidersSmallPostingBeforeReadingHubLabels(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var type = vf.createIRI("urn:type");
+			var graph = vf.createIRI("urn:g");
+			var heavy = vf.createIRI("urn:heavy");
+			var light = vf.createIRI("urn:light");
+			var hit = vf.createLiteral("common", "en");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				actual.add(heavy, label, vf.createLiteral("plain " + i, "en"));
+			}
+			actual.add(heavy, label, hit);
+			actual.add(heavy, label, hit, graph);
+			actual.add(heavy, label, vf.createLiteral("COM", "en"));
+			actual.add(light, label, hit);
+			for (var subject : List.of(light, heavy)) {
+				var kind = subject.equals(light) ? vf.createIRI("urn:small") : vf.createIRI("urn:big");
+				actual.add(subject, type, kind);
+				actual.add(subject, type, kind, graph);
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String small = "SELECT (COUNT(*) AS ?n) WHERE { ?item <urn:type> <urn:small> . "
+					+ "?item <urn:label> ?v FILTER(CONTAINS(STR(?v), 'com')) }";
+			String big = small.replace("<urn:small>", "<urn:big>");
+			// Both type runs contain two rows. Only the hub makes subject expansion expensive.
+			assertThat(languageCount(actual, small)).isEqualTo(2);
+			assertThat(languageCount(actual, big)).isEqualTo(4);
+			assertThat(actual.prepareTupleQuery(small).explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("joinedLabelBatchesActual=1\\b")
+					.doesNotContain("joinedPostingCountsActual=");
+			assertThat(actual.prepareTupleQuery(big).explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("joinedPostingCountsActual=1\\b")
+					.containsPattern("lexicalCandidateIdsActual=[12]\\b")
+					.doesNotContain("joinedLabelBatchesActual=");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 	void commonSubstringCountsCompanyLabelsInDictionaryOrder(@TempDir File dir) {
@@ -1733,6 +1782,132 @@ class LmdbNativeValueRunAggregateTest {
 				}
 			}
 		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageScreensRepeatedObjectsInLongNestedJoin(@TempDir File dir) {
+		checkLongNestedLanguage(dir, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageScreensObjectsAlreadyBoundByEarlierPredicate(@TempDir File dir) {
+		checkLongNestedLanguage(dir, true);
+	}
+
+	private static void checkLongNestedLanguage(File dir, boolean offered) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var connection = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(connection, generic)) {
+				var vf = con.getValueFactory();
+				var label = vf.createIRI("urn:label");
+				var gate = vf.createIRI("urn:g");
+				for (int start = 0; start < 8257; start += 512) {
+					con.begin();
+					if (start == 0) {
+						con.add(gate, vf.createIRI("urn:kind"), vf.createIRI("urn:k"));
+						for (int j = 0; j < 4; j++) {
+							con.add(gate, vf.createIRI("urn:gate"), vf.createIRI("urn:chosen" + j));
+						}
+					}
+					for (int i = start; i < Math.min(start + 512, 8257); i++) {
+						boolean french = i < 2048 || i >= 4096 && i % 64 < 32;
+						var value = vf.createLiteral((french ? "French " : "English ") + i, french ? "fr" : "en");
+						con.add(vf.createIRI("urn:s" + (i % 32)), label, value);
+						if (i < 16 || i >= 2048 && i < 2064) {
+							for (int j = 0; j < 4; j++) {
+								var chosen = vf.createIRI("urn:chosen" + j);
+								con.add(chosen, label, value);
+								for (int g = 1; g <= 3; g++) {
+									con.add(chosen, label, value, vf.createIRI("urn:graph" + g));
+								}
+							}
+						}
+					}
+					con.commit();
+				}
+				if (offered) {
+					var offer = vf.createIRI("urn:offer");
+					con.begin();
+					for (int i = 0; i < 16; i++) {
+						for (var value : List.of(vf.createLiteral("French " + i, "fr"),
+								vf.createLiteral("English " + (2048 + i), "en"))) {
+							con.add(gate, offer, value);
+							con.add(gate, offer, value, vf.createIRI("urn:offerGraph"));
+						}
+					}
+					// A genuine French label belonging only to an ungated subject and a different RDF term.
+					con.add(gate, offer, vf.createLiteral("French 16", "fr"));
+					con.add(gate, offer, vf.createLiteral("French 0", "fr-CA"));
+					con.commit();
+				}
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s <urn:label> ?o FILTER(LANG(?o) = 'fr')";
+			var seed = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?o WHERE { " + body + " }");
+			seed.setLmdbResultCacheRequested(false);
+			seed.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = seed.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(4385);
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
+					.contains("direction=object-to-subject")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+
+			String query = "SELECT ?g ?k ?s ?o WHERE { ?g <urn:kind> ?k . ?g <urn:gate> ?s . "
+					+ (offered ? "?g <urn:offer> ?o . " : "") + body + " }";
+			List<BindingSet> expected;
+			try (var rows = generic.prepareTupleQuery(query).evaluate()) {
+				expected = QueryResults.asList(rows);
+			}
+			assertThat(expected).hasSize(offered ? 512 : 256);
+			assertThat(expected.stream().distinct().count()).isEqualTo(64);
+			var join = (SailTupleQuery) connection.prepareTupleQuery(query);
+			join.setLmdbResultCacheRequested(false);
+			join.setForcedLmdbExecutionStrategy("nestedLoop");
+			var refused = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			LmdbNativeHashJoin.queryMemoryOverride = refused;
+			assertPostingResult(join, false, expected);
+			assertThat(join.explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("lexicalMembershipProbesActual=", "lexicalMembershipRowsActual=");
+			assertThat(refused.usedBytes()).isZero();
+
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			assertPostingResult(join, false, expected);
+			var plan = join.explain(Explanation.Level.Telemetry);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(plan.toString()).contains("nativeExecutionPath=nestedLoop,")
+					.doesNotContain("lexicalCandidateScansActual=", "lexicalMembershipPagesActual=");
+			if (offered) {
+				// FILTER runs on offers, before the final edge. Each of four prefixes sees 64 repeated offers,
+				// a known French label with no matching edge and one uncovered fr-CA term requiring scalar evaluation.
+				assertThat(plan.toJson()).contains("2: Pattern(s=?g#", "3: Pattern(s=?s#")
+						.containsPattern("\"lexicalMembershipRowsActual\"\\s*:\\s*260\\b")
+						.containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*37\\b")
+						.containsPattern("\"lexicalMembershipMissesActual\"\\s*:\\s*4\\b")
+						.containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*4\\b");
+			} else {
+				// Four contexts repeat each object adjacently. Four prefix bindings repeat the entire set.
+				assertThat(plan.toString()).doesNotContain("lexicalMembershipMissesActual=")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				assertThat(plan.toJson()).containsPattern("\"lexicalMembershipRowsActual\"\\s*:\\s*512\\b");
+				assertThat(plan.toJson()).containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*32\\b");
+			}
+			assertThat(plan.toString()).doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repo.shutDown();
 			oracle.shutDown();
 		}

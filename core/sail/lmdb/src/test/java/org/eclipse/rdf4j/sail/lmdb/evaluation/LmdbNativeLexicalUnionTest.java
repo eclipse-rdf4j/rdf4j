@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -137,6 +138,25 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@Test
+	void cancellationDuringMissingFirstArmCannotDecline() throws Exception {
+		var start = start();
+		when(view.lexicalCandidates("helmet", false)).thenAnswer(call -> {
+			row.cancellation.requestCancellation();
+			return null;
+		});
+		assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(start, row))
+				.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+						signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		verify(view).lexicalCandidates("helmet", false);
+		verify(view, never()).lexicalCandidates("widget", false);
+		verify(view, never()).find(anyLong());
+		verify(view).close();
+		verify(probe).close();
+		assertThat(tested).isEmpty();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
 	void cancellationDuringSecondArmClosesBothResources() throws Exception {
 		var start = start();
 		when(view.lexicalCandidates("widget", false)).thenThrow(new CancellationException());
@@ -196,6 +216,70 @@ final class LmdbNativeLexicalUnionTest {
 			try (var rows = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + alternatives).evaluate()) {
 				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("7");
 				assertThat(rows.hasNext()).isFalse();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void intersectsNestedAlternativesBeforeExpandingVisibleObjects(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				String suffix = i < 64 ? "helmet" : i < 128 ? "widget" : i < 256 ? "quartz" : "ordinary";
+				actual.add(p, p, vf.createLiteral(i + suffix, "en"));
+			}
+			// Overlap is one candidate with two quads. The final two IDs pass the necessary
+			// trigrams of both branches of the AND but fail different parts of the FILTER.
+			for (String text : List.of("Helmet Quartz", "Widget Quartz", "Helmet Widget Quartz",
+					"hel elm Quartz", "Helmet qua uar")) {
+				var value = vf.createLiteral(text, "en");
+				actual.add(p, p, value);
+				actual.add(p, p, value, p);
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String a = "CONTAINS(LCASE(STR(?o)), 'helm')";
+			String b = "CONTAINS(LCASE(STR(?o)), 'widg')";
+			String c = "CONTAINS(LCASE(STR(?o)), 'quar')";
+			String either = "(" + a + " || " + b + ")";
+			for (String condition : List.of(either + " && " + c, c + " && " + either)) {
+				String where = " WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+				var select = actual.prepareTupleQuery("SELECT ?o" + where);
+				var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().map(r -> r.getValue("o").stringValue()).toList())
+							.containsExactlyInAnyOrder("Helmet Quartz", "Helmet Quartz", "Widget Quartz",
+									"Widget Quartz", "Helmet Widget Quartz", "Helmet Widget Quartz");
+				}
+				try (var rows = count.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).isEqualTo("6");
+					assertThat(rows.hasNext()).isFalse();
+				}
+				for (var query : List.of(select, count)) {
+					String work = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(work).as(condition)
+							.containsPattern("lexicalCandidateScansActual=1\\b")
+							.containsPattern("lexicalCandidateIdsActual=5\\b")
+							.contains(query == select ? "LEXICAL_CANDIDATES[direction=object-to-subject]"
+									: "predicatePostingCountsActual=1");
+				}
+			}
+			// An unpriced alternative stays possible. Every genuine Quartz label contains z.
+			String broad = either.replace("'widg'", "'z'") + " && " + c;
+			try (var rows = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:gram> ?o FILTER("
+					+ broad + ") }").evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("136");
 			}
 		} finally {
 			repository.shutDown();
@@ -331,6 +415,80 @@ final class LmdbNativeLexicalUnionTest {
 		verify(view, never()).neighborAt(anyLong(), anyLong());
 		verify(view, never()).publishTrigramCount(anyLong(), anyLong());
 		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 35L);
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void cancellationOnLastNestedLookupMustNotBecomeFallback(boolean missingArm) throws Exception {
+		var either = start();
+		var required = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar("quartz"));
+		var both = new BooleanCombinationFilter(either.filter(), required, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(either.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		long[] ids = new long[64];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = 32 + i;
+		}
+		when(metadata.lexicalPostings(11, "quartz", false)).thenReturn(new LexicalPostingProfile(64, 0, 64, 384, 0));
+		when(view.lexicalCandidates("quartz", false)).thenReturn(ids);
+		if (missingArm) {
+			when(view.lexicalCandidates("helmet", false)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return null;
+			});
+		} else {
+			when(view.find(35)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return NativeAdjacency.NOT_COVERED;
+			});
+		}
+
+		assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+				.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+						signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		verify(view).lexicalCandidates("helmet", false);
+		if (missingArm) {
+			verify(view, never()).find(anyLong());
+		} else {
+			verify(view).lexicalCandidates("widget", false);
+			verify(view).find(35);
+		}
+		verify(view).close();
+		verify(probe).close();
+		assertThat(tested).isEmpty();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
+	void unavailableNestedArmRetainsFullConjunctAcrossProviderReuse() throws Exception {
+		var either = start();
+		var required = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar("quartz"));
+		var both = new BooleanCombinationFilter(either.filter(), required, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(either.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		long[] shared = new long[64];
+		for (int i = 0; i < shared.length; i++) {
+			shared[i] = 32 + i;
+		}
+		when(metadata.lexicalPostings(11, "quartz", false)).thenReturn(new LexicalPostingProfile(64, 0, 64, 384, 0));
+		when(view.lexicalCandidates("quartz", false)).thenReturn(shared);
+		when(view.find(longThat(id -> id >= 36))).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+			Arrays.fill(shared, 31);
+			return null;
+		});
+		var subjects = new ArrayList<Long>();
+		try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+			assertThat(cursor).isNotNull();
+			while (cursor.next()) {
+				subjects.add(row.slots[0]);
+			}
+		}
+		assertThat(subjects).containsExactlyInAnyOrder(132L, 132L, 133L, 135L);
+		assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		verify(view).lexicalCandidates("widget", false);
+		verify(view).close();
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
 	}
 
@@ -501,6 +659,50 @@ final class LmdbNativeLexicalUnionTest {
 		}
 		assertThat(pulls.get()).isOne();
 		assertThat(tested).containsExactly(32L);
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "missingList", "missingStream", "lastGap", "lastCovered" })
+	void cancellationDuringStreamingPreflightCannotEscape(String reason) throws Exception {
+		var start = start();
+		var pulls = new AtomicInteger();
+		stream("helmet", 70000, batches(pulls, new long[] { 32 }));
+		switch (reason) {
+		case "missingList" -> when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+			row.cancellation.requestCancellation();
+			return null;
+		});
+		case "missingStream" -> {
+			stream("widget", 5000, batches(pulls, new long[] { 35 }));
+			when(view.lexicalCandidateBatches(eq("widget"), eq(false), any())).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return null;
+			});
+		}
+		case "lastGap", "lastCovered" -> when(view.find(35)).thenAnswer(call -> {
+			row.cancellation.requestCancellation();
+			return reason.equals("lastGap") ? NativeAdjacency.NOT_COVERED : 35L;
+		});
+		default -> throw new AssertionError(reason);
+		}
+
+		assertThatThrownBy(() -> {
+			try (var ignored = LmdbNativePageFilterCursor.open(start, row)) {
+			}
+		})
+				.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+						signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		if (reason.startsWith("missing")) {
+			verify(view, never()).lexicalCandidateBatches(eq("helmet"), eq(false), any());
+			verify(view, never()).find(anyLong());
+		} else {
+			verify(view).find(35);
+		}
+		assertThat(pulls.get()).isZero();
+		assertThat(tested).isEmpty();
 		verify(view).close();
 		verify(probe).close();
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();

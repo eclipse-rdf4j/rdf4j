@@ -109,6 +109,7 @@ final class LmdbNativeLexicalCandidates {
 		private final int slot;
 		private int samples;
 		private int misses;
+		private int memoSize;
 		private long previous;
 		private int outcome;
 
@@ -119,7 +120,7 @@ final class LmdbNativeLexicalCandidates {
 			this.probe = probe;
 			this.view = view;
 			this.slot = slot;
-			memo = capacity > 0 ? new long[2 * PostingFilter.WINDOW] : null;
+			memo = new long[2 * (capacity > 0 ? PostingFilter.WINDOW : SAMPLE)];
 			accepted = capacity > 0 ? new int[capacity] : null;
 		}
 
@@ -149,7 +150,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			long bytes = 65536L + 256 + (capacity > 0
 					? 2L * PostingFilter.WINDOW * Long.BYTES + (long) capacity * Integer.BYTES
-					: 0L);
+					: 32L + 2L * SAMPLE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
@@ -181,12 +182,27 @@ final class LmdbNativeLexicalCandidates {
 			// Adjacent graph contexts share an object, but contribute one solution each.
 			// A miss may bypass a second lookup. It must never bypass the original filter.
 			if (id != previous) {
+				int index = PostingFilter.find(memo, id);
+				if (memo[index] != 0) {
+					previous = id;
+					outcome = memo[index] > 0 ? 1 : -1;
+					return outcome;
+				}
 				int result = mask.probe(view, id);
 				row.cursorCancellation().checkpointNow();
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
 				if (result == 0) {
 					misses++;
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipMissesActual", 1);
+				} else {
+					// Keep only exact outcomes for this pinned view. Never fill the linear probe table.
+					if (memoSize == SAMPLE) {
+						Arrays.fill(memo, 0);
+						memoSize = 0;
+						index = PostingFilter.find(memo, id);
+					}
+					memo[index] = result > 0 ? id : -id;
+					memoSize++;
 				}
 				previous = id;
 				outcome = result;
@@ -816,7 +832,7 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	/**
-	 * One small incoming lookup per distinct VALUES term. All lists are owned and every run is resolved before the
+	 * One small incoming lookup per distinct request term. All lists are owned and every run is resolved before the
 	 * first binding. Missing coverage leaves the ordinary join untouched.
 	 */
 	static final class NeedleValues implements FactorizedRowCursor {
@@ -826,7 +842,12 @@ final class LmdbNativeLexicalCandidates {
 		private final NativeBooleanFilter filter;
 		private final int slot;
 		private final long[] terms = new long[MAX_TERMS];
-		private final int[] copies = new int[MAX_TERMS];
+		// One bit per input row. Equal needles share a posting, even when their request IDs differ.
+		private final long[] occurrences = new long[MAX_TERMS];
+		private final int requestSlot;
+		private final long[] requests;
+		private long pending;
+		private long subject;
 		private final LmdbNativeLexicalCandidates[] lists = new LmdbNativeLexicalCandidates[MAX_TERMS];
 		private final Reservation memory;
 		private NativeProbe probe;
@@ -839,11 +860,13 @@ final class LmdbNativeLexicalCandidates {
 		private boolean closed;
 
 		private NeedleValues(RowState row, PatternPlan pattern, NativeBooleanFilter filter, int slot,
-				Reservation memory) {
+				int requestSlot, Reservation memory) {
 			this.row = row;
 			this.pattern = pattern;
 			this.filter = filter;
 			this.slot = slot;
+			this.requestSlot = requestSlot;
+			requests = requestSlot < 0 ? null : new long[Long.SIZE];
 			this.memory = memory;
 		}
 
@@ -857,32 +880,13 @@ final class LmdbNativeLexicalCandidates {
 			if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1) {
 				return null;
 			}
-			int i = join.children[0] instanceof ValuesPlan ? 0 : 1;
-			if (!(join.children[i] instanceof ValuesPlan values)
-					|| !(join.children[1 - i] instanceof PatternPlan pattern)) {
-				return null;
-			}
 			var condition = join.filters[0];
-			return open(pattern, values, condition.filter, condition.mask, row);
+			return open(join.children[0], join.children[1], condition.filter, condition.mask, row);
 		}
 
-		private static NeedleValues open(PatternPlan pattern, ValuesPlan values, NativeBooleanFilter filter,
-				long filterMask, RowState row) throws IOException {
-			if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow
-					|| values.rows.length == 0 || values.rows.length > Long.SIZE
-					|| Long.bitCount(values.producedMask) != 1 || values.producedMask <= 0
-					|| (pattern.producedMask() & values.producedMask) != 0
-					|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || !pattern.s.hasSlot()
-					|| row.remainingDemand().bounded()) {
-				return null;
-			}
-			long mask = values.producedMask | (1L << pattern.o.slot);
-			// Check the complete FILTER dependencies separately. Only the object is read
-			// from the incoming plane. The other slot comes from this VALUES table.
-			var proof = filter.capabilities();
-			if (mask < 0 || filterMask != mask || proof.effects() != EffectClass.PURE || proof.fixedPlacement()
-					|| proof.correlationReads() != mask
-					|| !LmdbNativePageFilterCursor.eligible(pattern, filter, 1L << pattern.o.slot, row)) {
+		private static NeedleValues open(SlotPlan left, SlotPlan right, NativeBooleanFilter filter,
+				long mask, RowState row) throws IOException {
+			if (mask <= 0 || Long.bitCount(mask) != 2 || row.remainingDemand().bounded()) {
 				return null;
 			}
 			var inspected = LmdbNativeStructuralPlan.inspect(filter);
@@ -892,18 +896,50 @@ final class LmdbNativeLexicalCandidates {
 			if (!(inspected instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != mask) {
 				return null;
 			}
-			int slot = Long.numberOfTrailingZeros(values.producedMask);
 			var plan = scalar.scalarPlan();
 			if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != mask
 					|| !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2
 					|| LmdbNativeFunctionLibrary.entry(call) == null
 					|| KernelScalar.operation(call) != KernelScalar.Operation.CONTAINS
-					|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()
-					|| plan.frozenSlotResolver().slot(needle.getName()) != slot) {
+					|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()) {
 				return null;
 			}
+			int slot = plan.frozenSlotResolver().slot(needle.getName());
+			if (slot < 0 || slot >= Long.SIZE - 1) {
+				return null;
+			}
+			// Only the RHS variable identifies the request side. Its optional payload
+			// must be disjoint from the labels and independent of the complete filter.
+			long needleMask = 1L << slot;
+			boolean first = (left.producedMask() & needleMask) != 0;
+			var source = first ? left : right;
+			long produced = source.producedMask();
+			if (!((first ? right : left) instanceof PatternPlan pattern)
+					|| (produced & needleMask) == 0 || produced <= 0 || (pattern.producedMask() & produced) != 0
+					|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || !pattern.s.hasSlot()
+					|| mask != (needleMask | (1L << pattern.o.slot))) {
+				return null;
+			}
+			if (source instanceof ValuesPlan values) {
+				if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow
+						|| values.rows.length == 0 || values.rows.length > Long.SIZE || Long.bitCount(produced) > 2) {
+					return null;
+				}
+			} else if (!(source instanceof PatternPlan requests)
+					|| !LmdbNativeValueRunExtrema.unrestricted(requests) || !requests.s.hasSlot()
+					|| requests.o.slot != slot) {
+				return null;
+			}
+			var proof = filter.capabilities();
+			if (proof.effects() != EffectClass.PURE || proof.fixedPlacement() || proof.correlationReads() != mask
+					|| !LmdbNativePageFilterCursor.eligible(pattern, filter, 1L << pattern.o.slot, row)) {
+				return null;
+			}
+			long payload = produced & ~needleMask;
+			int requestSlot = payload == 0 ? -1 : Long.numberOfTrailingZeros(payload);
 			// One probe and transient posting workspace, bounded recipes, plus retained ID/handle pairs.
-			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES;
+			long bytes = 65536L + WORKSPACE_BYTES + 4096L * MAX_TERMS + 2L * LIMIT * Long.BYTES
+					+ (requestSlot < 0 ? 0 : 64L + Long.SIZE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
 				return null;
@@ -912,8 +948,8 @@ final class LmdbNativeLexicalCandidates {
 			boolean opened = false;
 			Throwable primary = null;
 			try {
-				cursor = new NeedleValues(row, pattern, filter, slot, memory);
-				if (!cursor.prepare(values.rows, plan, call.getArgs().getFirst())) {
+				cursor = new NeedleValues(row, pattern, filter, slot, requestSlot, memory);
+				if (!cursor.prepare(source, plan, call.getArgs().getFirst())) {
 					row.cursorCancellation().checkpointNow();
 					return null;
 				}
@@ -931,25 +967,103 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
-		private boolean prepare(ValuesRow[] entries, NativeScalarPlan plan, ValueExpr input) throws IOException {
+		private boolean group(ValuesRow[] entries) {
+			for (int i = 0; i < entries.length; i++) {
+				var entry = entries[i];
+				if (entry.slots.length != (requests == null ? 1 : 2)) {
+					return false;
+				}
+				int column = entry.slots[0] == slot ? 0 : 1;
+				if (column >= entry.slots.length || entry.slots[column] != slot) {
+					return false;
+				}
+				if (requests != null) {
+					if (entry.slots[1 - column] != requestSlot) {
+						return false;
+					}
+					requests[i] = entry.values[1 - column];
+				}
+				long id = entry.values[column];
+				int term = 0;
+				while (term < size && terms[term] != id) {
+					term++;
+				}
+				if (term == size) {
+					if (size == MAX_TERMS) {
+						return false;
+					}
+					terms[size++] = id;
+				}
+				occurrences[term] |= 1L << i;
+			}
+			return true;
+		}
+
+		// Read the complete request plane without opening either child cursor. A declined
+		// proposal leaves both children and the caller's bindings untouched.
+		private boolean group(PatternPlan source) throws IOException {
+			row.cursorCancellation().checkpointNow();
+			try (var lookup = row.source.newProbe(row.cursorCancellation());
+					var incoming = lookup.adjacency(source.p.constant, false)) {
+				if (incoming == null || !incoming.supportsKeyEnumeration()) {
+					return false;
+				}
+				long keys = incoming.keyCount();
+				if (keys <= 0 || keys > MAX_TERMS) {
+					return false;
+				}
+				int used = 0;
+				for (; size < keys; size++) {
+					row.cursorCancellation().checkpointNow();
+					long id = incoming.keyAt(size);
+					if (ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
+						return false;
+					}
+					long handle = incoming.find(id);
+					if (handle <= 0) {
+						return false;
+					}
+					long weight = incoming.size(handle);
+					if (weight <= 0 || weight > Long.SIZE - used) {
+						return false;
+					}
+					terms[size] = id;
+					// Repeated subjects in different contexts are separate request rows.
+					for (int j = 0; j < weight; j++) {
+						occurrences[size] |= 1L << used;
+						requests[used++] = incoming.neighborAt(handle, j);
+					}
+				}
+				return true;
+			}
+		}
+
+		private boolean prepare(SlotPlan sourcePlan, NativeScalarPlan plan, ValueExpr input) throws IOException {
 			var metadata = row.source.accessMetadata();
 			long predicate = pattern.p.constant;
 			if (metadata == null || metadata.scope() == null) {
 				return false;
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0L);
+			if (keys <= 0 || !(sourcePlan instanceof ValuesPlan values
+					? group(values.rows)
+					: group((PatternPlan) sourcePlan))) {
+				return false;
+			}
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double additional = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			var residual = NativeScalarCosts.additionalFilter(filter);
+			double additional = prior.expected(residual);
+			boolean decodes = residual.expected(Feature.DECODED_ROW) > 0;
 			double scan = keys * (prior.coefficient(Feature.GENERATED_ROW) + additional);
+			if (sourcePlan instanceof PatternPlan) {
+				scan -= prior.coefficient(Feature.OPEN) + size * prior.coefficient(Feature.ADJACENCY_PROBE)
+						+ Long.SIZE * prior.coefficient(Feature.GENERATED_ROW);
+			}
 			var offers = new Posting[MAX_TERMS];
 			long capacity = LIMIT;
-			for (long left = -1L >>> (Long.SIZE - entries.length); left != 0; left &= left - 1) {
+			for (int i = 0; i < size; i++) {
 				row.cursorCancellation().checkpointNow();
-				var entry = entries[Long.numberOfTrailingZeros(left)];
-				if (size == MAX_TERMS || entry.slots.length != 1 || entry.slots[0] != slot) {
-					return false;
-				}
-				long id = entry.values[0];
+				long id = terms[i];
 				// Do not decode an arbitrarily large dictionary record merely to price a needle.
 				if (!(row.source instanceof SyntheticValueSource source && source.catalog.contains(id))
 						&& ValueIds.getIdType(id) != ValueIds.T_SHORTSTRING) {
@@ -966,15 +1080,11 @@ final class LmdbNativeLexicalCandidates {
 				}
 				var profile = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
 				if (!Union.valid(profile) || !smallPosting(profile) || profile.maximumIds() > capacity
-						|| !(Anchors.price(profile, additional) + prior.coefficient(Feature.OPEN) < scan)) {
+						|| !(Anchors.price(profile, additional, decodes) + prior.coefficient(Feature.OPEN) < scan)) {
 					return false;
 				}
 				capacity -= profile.maximumIds();
-				long same = PredicateValues.duplicates(entries, entry, left & (left - 1));
-				left &= ~same;
-				terms[size] = id;
-				copies[size] = 1 + Long.bitCount(same);
-				offers[size++] = new Posting(recipe, profile);
+				offers[i] = new Posting(recipe, profile);
 			}
 			probe = row.source.newProbe(row.cursorCancellation());
 			view = probe.adjacency(predicate, false);
@@ -1011,9 +1121,10 @@ final class LmdbNativeLexicalCandidates {
 				int saved = row.mark();
 				try {
 					if (!row.bind(slot, terms[current])) {
-						throw new IllegalStateException("Unexpected bound VALUES slot");
+						throw new IllegalStateException("Unexpected bound needle slot");
 					}
-					if (lists[current].advance(view, row, pattern.o.slot, filter, null, 0, copies[current])) {
+					if (lists[current].advance(view, row, pattern.o.slot, filter, null, 0,
+							Long.bitCount(occurrences[current]))) {
 						return true;
 					}
 				} finally {
@@ -1028,7 +1139,7 @@ final class LmdbNativeLexicalCandidates {
 			BigInteger total = BigInteger.ZERO;
 			while (advance()) {
 				var weight = BigInteger.valueOf(lists[current].weight());
-				total = total.add(weight.multiply(BigInteger.valueOf(copies[current])));
+				total = total.add(weight.multiply(BigInteger.valueOf(Long.bitCount(occurrences[current]))));
 			}
 			return total;
 		}
@@ -1049,24 +1160,34 @@ final class LmdbNativeLexicalCandidates {
 				row.cursorCancellation().checkpointNow();
 			}
 			var list = lists[current];
-			long subject = view.neighborAt(list.handle(), list.weight() - remaining);
+			if (pending == 0) {
+				subject = view.neighborAt(list.handle(), list.weight() - remaining);
+				if (requests != null) {
+					pending = occurrences[current];
+				}
+			}
 			mark = row.mark();
 			try {
 				if (!row.bind(slot, terms[current]) || !row.bind(pattern.o.slot, list.id())
-						|| !row.bind(pattern.s.slot, subject)) {
-					throw new IllegalStateException("Unexpected bound slot on a VALUES posting");
+						|| !row.bind(pattern.s.slot, subject)
+						|| (requests != null
+								&& !row.bind(requestSlot, requests[Long.numberOfTrailingZeros(pending)]))) {
+					throw new IllegalStateException("Unexpected bound slot on a needle posting");
 				}
 			} catch (RuntimeException | Error failure) {
 				restore();
 				throw failure;
 			}
-			remaining--;
+			pending &= pending - 1;
+			if (pending == 0) {
+				remaining--;
+			}
 			return true;
 		}
 
 		@Override
 		public long multiplicity() {
-			return copies[current];
+			return requests == null ? Long.bitCount(occurrences[current]) : 1;
 		}
 
 		private void restore() {
@@ -1286,6 +1407,23 @@ final class LmdbNativeLexicalCandidates {
 				return ids;
 			}
 			var choices = anchors(filter, labels.o.slot);
+			if (choices != null && choices.size == 1) {
+				var either = requiredUnion(filter, labels.o.slot, row, labels.p.constant);
+				if (either == null || either.streaming()
+						|| !worthIntersecting(row, ids.length, either.profile(), true)) {
+					return ids;
+				}
+				// Both alternatives are optional together. Neither provider may overwrite our fallback.
+				try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(Union.BYTES)) {
+					if (scratch == null) {
+						return ids;
+					}
+					long[] kept = ids.clone();
+					var other = either.smallUnion(view, row);
+					return other == null ? kept : intersect(row, kept, other.ids(), other.size());
+				}
+			}
 			if (choices == null || choices.size != 2) {
 				return ids;
 			}
@@ -1300,7 +1438,8 @@ final class LmdbNativeLexicalCandidates {
 			}
 			boolean lower = peer.mode() == CaseMode.LOWER;
 			var profile = metadata.lexicalPostings(labels.p.constant, peer.needle(), lower);
-			if (!smallPosting(profile) || !Union.valid(profile) || !worthIntersecting(row, ids.length, profile)) {
+			if (!smallPosting(profile) || !Union.valid(profile)
+					|| !worthIntersecting(row, ids.length, profile, false)) {
 				return ids;
 			}
 			// Hold a private driver across the second provider call, which can reuse its buffer.
@@ -1317,28 +1456,33 @@ final class LmdbNativeLexicalCandidates {
 				if (other == null || other.length > profile.maximumIds()) {
 					return kept;
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual",
-						kept.length + other.length);
 				long[] sorted = other.clone();
 				Arrays.sort(sorted);
-				cancellation.checkpointNow();
-				int count = 0;
-				for (int i = 0; i < kept.length; i++) {
-					row.cancellation.poll(i);
-					if (Arrays.binarySearch(sorted, kept[i]) >= 0) {
-						kept[count++] = kept[i];
-					}
-				}
-				if (count == kept.length) {
-					return kept;
-				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionPrunedIdsActual",
-						kept.length - count);
-				return Arrays.copyOf(kept, count);
+				return intersect(row, kept, sorted, sorted.length);
 			}
 		}
 
-		private boolean worthIntersecting(RowState row, int candidates, LexicalPostingProfile peer) {
+		private static long[] intersect(RowState row, long[] kept, long[] sorted, int size) {
+			row.cursorCancellation().checkpointNow();
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual",
+					kept.length + size);
+			int count = 0;
+			for (int i = 0; i < kept.length; i++) {
+				row.cancellation.poll(i);
+				if (Arrays.binarySearch(sorted, 0, size, kept[i]) >= 0) {
+					kept[count++] = kept[i];
+				}
+			}
+			if (count == kept.length) {
+				return kept;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionPrunedIdsActual",
+					kept.length - count);
+			return Arrays.copyOf(kept, count);
+		}
+
+		private boolean worthIntersecting(RowState row, int candidates, LexicalPostingProfile peer,
+				boolean includesSort) {
 			long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
 			long n = peer.maximumIds();
 			if (objects <= n) {
@@ -1351,8 +1495,9 @@ final class LmdbNativeLexicalCandidates {
 			double avoided = saved * (prior.coefficient(Feature.ADJACENCY_PROBE)
 					+ prior.coefficient(Feature.INTERPRETED_ROW)
 					+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
-			double setup = (peer.smallListEntries() + n + candidates) * prior.coefficient(Feature.SCANNED_ROW)
-					+ (peer.sortUnits() + (double) n * depth) * prior.coefficient(Feature.SORT_N_LOG2_N)
+			double sorting = peer.sortUnits() + (includesSort ? 0D : (double) n * depth);
+			double setup = (peer.smallListEntries() + (double) n + candidates) * prior.coefficient(Feature.SCANNED_ROW)
+					+ sorting * prior.coefficient(Feature.SORT_N_LOG2_N)
 					+ (peer.searchSteps() + (double) candidates * depth) * prior.coefficient(Feature.MEMBERSHIP_TEST);
 			return setup < avoided;
 		}
@@ -1532,11 +1677,16 @@ final class LmdbNativeLexicalCandidates {
 					.add(Feature.SCANNED_ROW, 0, profile.smallListEntries(), profile.smallListEntries());
 			var work = LmdbNativeCostVector.builder();
 			(streamed ? work : setup).add(Feature.SORT_N_LOG2_N, 0, profile.sortUnits(), profile.sortUnits());
+			var residual = NativeScalarCosts.additionalFilter(filter);
+			if (profile.ordinalGaps() >= 0 && residual.expected(Feature.DECODED_ROW) > 0) {
+				// Same envelope for every layout. Only the expected verification work varies.
+				work.add(Feature.LEXICAL_ORDINAL_GAP, 0, profile.ordinalGaps(), ids - 1);
+			}
 			work.add(Feature.SCANNED_ROW, profile.minimumReads())
 					.add(Feature.MEMBERSHIP_TEST, 0, profile.searchSteps(), profile.searchSteps())
 					.add(Feature.ADJACENCY_PROBE, 0, ids, ids)
 					.add(Feature.INTERPRETED_ROW, 0, ids, ids)
-					.add(NativeScalarCosts.additionalFilter(filter).scale(ids))
+					.add(residual.scale(ids))
 					.add(Feature.SCANNED_ROW, 0, rows, high);
 			double probes = 0;
 			double filterCost = 0;
@@ -1785,30 +1935,37 @@ final class LmdbNativeLexicalCandidates {
 		// No probe or posting reads during selection. Profile the same bounded set
 		// on each incoming plane, including planes with different coverage.
 		Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible) {
-			return choose(metadata, predicate, eligible, false, 0D);
+			return choose(metadata, predicate, eligible, false, 0D, false);
 		}
 
 		private Posting forRows(AccessMetadata metadata, long predicate, RowState row, NativeBooleanFilter residual) {
 			boolean preferSmall = size > 1 && row.remainingDemand().bounded();
 			// A row driver pays the full residual once per visible candidate, including false positives.
 			// Use the same per-ID estimate as Start.offer. Bounded VALUES keeps its small-list priority.
-			double additional = size > 1 && !preferSmall && residual != null
-					? LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(residual))
-					: 0D;
-			return choose(metadata, predicate, profile -> true, preferSmall, additional);
+			var work = size > 1 && !preferSmall && residual != null
+					? NativeScalarCosts.additionalFilter(residual)
+					: null;
+			double additional = work == null ? 0D : LmdbNativeStaticPrior.DEFAULT.expected(work);
+			return choose(metadata, predicate, profile -> true, preferSmall, additional,
+					work != null && work.expected(Feature.DECODED_ROW) > 0);
 		}
 
 		private Posting choose(AccessMetadata metadata, long predicate, Predicate<LexicalPostingProfile> eligible,
-				boolean preferSmall, double additional) {
+				boolean preferSmall, double additional, boolean decodes) {
 			Posting best = null;
 			double price = Double.POSITIVE_INFINITY;
+			// Retain the common-price winner in case a later eligible driver lacks dispersion evidence.
+			// Switching price models pairwise would make a three-way comparison order dependent.
+			boolean comparable = decodes && !preferSmall && size > 1;
+			Posting local = null;
+			double localPrice = Double.POSITIVE_INFINITY;
 			for (int i = 0; i < size; i++) {
 				var search = options[i];
 				var profile = metadata.lexicalPostings(predicate, search.needle(), search.mode() == CaseMode.LOWER);
 				if (profile == null || !eligible.test(profile)) {
 					continue;
 				}
-				double cost = size == 1 ? 0 : price(profile, additional);
+				double cost = size == 1 ? 0 : price(profile, additional, false);
 				boolean cheaper = best == null || cost < price || cost == price && earlier(search, best.recipe);
 				// Bounded VALUES only prices small lists. Keep the same priority when opening a
 				// fixed predicate, without disabling streaming for ordinary rows lacking a small list.
@@ -1819,8 +1976,17 @@ final class LmdbNativeLexicalCandidates {
 					best = new Posting(search, profile);
 					price = cost;
 				}
+				comparable &= profile.ordinalGaps() >= 0;
+				if (comparable) {
+					double adjusted = price(profile, additional, true);
+					if (local == null || adjusted < localPrice
+							|| adjusted == localPrice && earlier(search, local.recipe)) {
+						local = cheaper ? best : new Posting(search, profile);
+						localPrice = adjusted;
+					}
+				}
 			}
-			return best;
+			return comparable ? local : best;
 		}
 
 		private static boolean earlier(Recipe candidate, Recipe incumbent) {
@@ -1829,12 +1995,14 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		// Drivers produce the same result rows but can visit different numbers of candidates.
-		private static double price(LexicalPostingProfile profile, double additional) {
+		private static double price(LexicalPostingProfile profile, double additional, boolean decodes) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			return (profile.minimumReads() + (double) profile.smallListEntries())
 					* prior.coefficient(Feature.SCANNED_ROW)
 					+ profile.sortUnits() * prior.coefficient(Feature.SORT_N_LOG2_N)
 					+ profile.searchSteps() * prior.coefficient(Feature.MEMBERSHIP_TEST)
+					+ (decodes ? Math.max(0, profile.ordinalGaps()) * prior.coefficient(Feature.LEXICAL_ORDINAL_GAP)
+							: 0D)
 					+ profile.maximumIds() * (prior.coefficient(Feature.ADJACENCY_PROBE)
 							+ prior.coefficient(Feature.INTERPRETED_ROW) + additional);
 		}
@@ -1955,6 +2123,28 @@ final class LmdbNativeLexicalCandidates {
 		return plan == null ? null : unionArm(plan.expression(), plan, slot);
 	}
 
+	// Only a direct conjunct is necessary. Preserve the full OR, including when the
+	// optimizer split the conjunction into two separately compiled filters.
+	private static Union requiredUnion(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+		var expression = LmdbNativeStructuralPlan.inspect(filter);
+		if (expression instanceof FragmentTruthFilter fragment) {
+			expression = fragment.exactFilter();
+		}
+		if (expression instanceof BooleanCombinationFilter both && both.conjunction) {
+			var left = union(both.left, slot, row, predicate);
+			return left != null ? left : union(both.right, slot, row, predicate);
+		}
+		var plan = scalarPlan(expression, slot);
+		if (plan == null || !(plan.expression() instanceof And and)) {
+			return null;
+		}
+		var either = and.getLeftArg() instanceof Or ? and.getLeftArg() : and.getRightArg();
+		return either instanceof Or or
+				? union(filter, slot, row, predicate, unionArm(or.getLeftArg(), plan, slot),
+						unionArm(or.getRightArg(), plan, slot))
+				: null;
+	}
+
 	// Neither side is a necessary condition by itself. Keep this separate from the
 	// single-anchor API so that no other consumer can accidentally use just one arm.
 	static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
@@ -1975,6 +2165,11 @@ final class LmdbNativeLexicalCandidates {
 			left = unionArm(or.getLeftArg(), plan, slot);
 			right = unionArm(or.getRightArg(), plan, slot);
 		}
+		return union(filter, slot, row, predicate, left, right);
+	}
+
+	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate, Recipe left,
+			Recipe right) {
 		var proof = filter.capabilities();
 		if (left == null || right == null || proof.effects() != EffectClass.PURE
 				|| proof.correlationReads() != 1L << slot || !proof.replaySafe()) {
@@ -2048,10 +2243,19 @@ final class LmdbNativeLexicalCandidates {
 			if (streaming()) {
 				return resolveStreaming(view, row);
 			}
+			var merged = smallUnion(view, row);
+			return merged == null ? null : resolveHandles(view, row, merged.ids(), merged.size(), LIMIT, false);
+		}
+
+		private record SmallUnion(long[] ids, int size) {
+		}
+
+		private SmallUnion smallUnion(NativeAdjacency view, RowState row) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
 			var first = view.lexicalCandidates(left.recipe.needle(), left.recipe.mode() == CaseMode.LOWER);
 			if (first == null || first.length > left.profile.maximumIds()) {
+				cancellation.checkpointNow();
 				return null;
 			}
 			// Providers do not promise sorted results or independent backing storage.
@@ -2073,7 +2277,7 @@ final class LmdbNativeLexicalCandidates {
 					ids[distinct++] = ids[i];
 				}
 			}
-			return resolveHandles(view, row, ids, distinct, LIMIT, false);
+			return new SmallUnion(ids, distinct);
 		}
 
 		private LmdbNativeLexicalCandidates resolveStreaming(NativeAdjacency view, RowState row) {
@@ -2087,6 +2291,7 @@ final class LmdbNativeLexicalCandidates {
 			ToIntFunction<long[]> first = null;
 			if (left.profile.minimumReads() == 0) {
 				var list = view.lexicalCandidates(left.recipe.needle(), left.recipe.mode() == CaseMode.LOWER);
+				cancellation.checkpointNow();
 				if (list == null || list.length > capacity) {
 					return null;
 				}
@@ -2094,11 +2299,11 @@ final class LmdbNativeLexicalCandidates {
 				System.arraycopy(list, 0, retained, 0, prefix);
 			} else {
 				first = openBatches(view, left.recipe, row);
+				cancellation.checkpointNow();
 				if (first == null) {
 					return null;
 				}
 			}
-			cancellation.checkpointNow();
 			var second = openBatches(view, right.recipe, row);
 			cancellation.checkpointNow();
 			if (second == null || first == second) {
@@ -2112,10 +2317,14 @@ final class LmdbNativeLexicalCandidates {
 				long id = retained[i];
 				long handle = view.find(id);
 				if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
+					cancellation.checkpointNow();
 					return null;
 				}
 				candidates.ids[i] = id;
 				candidates.handles[i] = handle;
+			}
+			if (prefix > 0) {
+				cancellation.checkpointNow();
 			}
 			candidates.size = prefix;
 			candidates.checkedBatch = prefix > 0;
@@ -2393,6 +2602,40 @@ final class LmdbNativeLexicalCandidates {
 		return condition == null || condition.tree() != null ? 0 : condition.singleKey();
 	}
 
+	// The fixed-object preflight found a hub. Charge even a small posting for residuals
+	// and two ordered seeks per label occurrence before choosing it over a scan.
+	static LmdbNativeLexicalCandidates reconsiderJoined(NativeAdjacency view, Recipe recipe, RowState row,
+			Start start, double rejectedRows) {
+		var metadata = row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return null;
+		}
+		boolean lower = recipe.mode() == CaseMode.LOWER;
+		var profile = metadata.lexicalPostings(start.labels().p.constant, recipe.needle(), lower);
+		if (!Union.valid(profile) || !smallPosting(profile)) {
+			return null;
+		}
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		double scan = prior.coefficient(Feature.SCANNED_ROW);
+		var residual = NativeScalarCosts.additionalFilter(start.filter());
+		double setup = prior.coefficient(Feature.OPEN)
+				+ Anchors.price(profile, prior.expected(residual), residual.expected(Feature.DECODED_ROW) > 0);
+		double perRow = scan + 2 * prior.coefficient(Feature.ADJACENCY_PROBE);
+		int budget = (int) Math.min(LIMIT, (rejectedRows * scan - setup) / perRow);
+		if (budget <= 0) {
+			return null;
+		}
+		// The existing join workspace covers the bounded arrays. A profile is only
+		// a price. Require the complete array and all actual run weights before output.
+		var cancellation = row.cursorCancellation();
+		cancellation.checkpointNow();
+		long[] ids = view.lexicalCandidates(recipe.needle(), lower);
+		// A cancelled lookup can return a missing or empty list without entering the handle loop.
+		cancellation.checkpointNow();
+		return ids == null || ids.length > profile.maximumIds() ? null
+				: resolveHandles(view, row, ids, ids.length, budget, true);
+	}
+
 	static LmdbNativeLexicalCandidates resolveJoined(NativeAdjacency view, Recipe recipe, RowState row,
 			Reservation joinMemory, long checkRows, long predicate, long pairKey) {
 		var pair = pairKey == 0 ? null : new LearnedPair(predicate, pairKey);
@@ -2458,14 +2701,17 @@ final class LmdbNativeLexicalCandidates {
 			row.cancellation.poll(i);
 			long handle = view.find(ids[i]);
 			if (handle != NativeAdjacency.NOT_FOUND && handle <= 0) {
+				row.cursorCancellation().checkpointNow();
 				return null;
 			}
 			// A few labels may still be hubs. Bound subject probes before evaluating any filters.
 			if (joined && handle > 0 && (remaining -= view.size(handle)) < 0) {
+				row.cursorCancellation().checkpointNow();
 				return null;
 			}
 			handles[i] = handle;
 		}
+		row.cursorCancellation().checkpointNow();
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", count);
 		return new LmdbNativeLexicalCandidates(ids, handles, null);

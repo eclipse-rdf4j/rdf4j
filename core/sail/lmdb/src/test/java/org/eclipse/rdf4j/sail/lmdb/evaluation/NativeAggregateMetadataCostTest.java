@@ -731,6 +731,56 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void pureObjectAliasPreservesWeightedLengthButNotARestrictedPopulation() throws Exception {
+		property("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		var vf = SimpleValueFactory.getInstance();
+		var p = vf.createIRI(EX + "aliasLabel");
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			for (int i = 10; i < 74; i++) {
+				var s = vf.createIRI(EX + "s" + i);
+				var label = i % 2 == 0 ? vf.createLiteral("ocean🌐" + i, "en") : vf.createLiteral("sea" + i);
+				writer.add(s, p, label);
+				if (i % 2 == 0) {
+					writer.add(s, p, label, vf.createIRI(GRAPH));
+				}
+			}
+			writer.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String pattern = "?s <" + p + "> ?o";
+		String alias = " BIND(?o AS ?label)";
+		String query = "SELECT (SUM(STRLEN(?label)) AS ?n) WHERE { " + pattern + alias + " }";
+		String direct = query.replace(alias, "").replace("?label", "?o");
+		String path = "adjacencyLexicalLength";
+		// 32 eight-scalar labels in two contexts and 32 five-scalar labels in one.
+		var expected = List.of("n=\"672\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		assertEquals(expected, genericRows(query));
+		assertEquals(expected, rows(direct, null));
+		assertEquals(path, metric(explain(direct, null), LmdbNativeExplain.EXECUTION_PATH));
+		for (String changed : List.of(query.replace("SUM(", "SUM(DISTINCT "),
+				query.replace(pattern, "GRAPH <" + GRAPH + "> { " + pattern + " }"),
+				query.replace(pattern, pattern + " VALUES ?copy { 1 1 }"),
+				// Each even subject now has four joined occurrences, and the failed assignment
+				// in the next case leaves every plain label unbound.
+				query.replace(pattern, pattern + " . ?s <" + p + "> ?other"),
+				query.replace(alias, " BIND(IF(LANG(?o) = 'en', ?o, ?absent) AS ?label)"),
+				query.replace(alias, alias + " FILTER (LANG(?label) = 'en')"),
+				query.replace(alias, " BIND(CONCAT(STR(?o), 'x') AS ?label)"))) {
+			var reference = genericRows(changed);
+			assertFalse(expected.equals(reference), changed);
+			assertEquals(reference, rows(changed, null), changed);
+			assertFalse(path.equals(metric(explain(changed, null), LmdbNativeExplain.EXECUTION_PATH)), changed);
+		}
+		assertEquals(expected, rows(query, null));
+		var plan = explain(query, null);
+		assertEquals(path, metric(plan, LmdbNativeExplain.EXECUTION_PATH), plan::toString);
+		assertTrue(
+				positiveMetric(plan, "lexicalLengthPagesActual") || positiveMetric(plan, "predicateLengthSumsActual"),
+				plan::toString);
+	}
+
+	@Test
 	void weightedLengthPagesCoverBothParallelKernelsAndLanguageTaggedStrings() throws Exception {
 		property("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
 		property("rdf4j.lmdb.parallel.threads", "2");

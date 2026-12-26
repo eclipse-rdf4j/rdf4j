@@ -1036,6 +1036,137 @@ final class LmdbNativePageFilterCursorTest {
 		return new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "missing", "empty", "late" })
+	void reconsideredJoinChecksCancellationBeforeFallbackOrEmptyCount(String path) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(metadata.lexicalPostings(11, "com", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(2, 0, 2, 0, 0));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var labels = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 262144D);
+		var check = new PatternPlan(Term.slot(0), Term.constant(22), Term.constant(202), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 2D);
+		var filter = containsFilter("com");
+		var start = new LmdbNativeLexicalCandidates.Start(labels, filter, 2L, check,
+				LmdbNativeLexicalCandidates.Probe.JOIN);
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter, 1);
+		var view = mock(NativeAdjacency.class);
+		if (path.equals("late")) {
+			when(view.lexicalCandidates("com", false)).thenReturn(new long[] { 101, 102 });
+			when(view.find(101)).thenReturn(1L);
+			when(view.size(1)).thenReturn(1L);
+			when(view.find(102)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return NativeAdjacency.NOT_COVERED;
+			});
+		} else {
+			when(view.lexicalCandidates("com", false)).thenAnswer(call -> {
+				row.cancellation.requestCancellation();
+				return path.equals("empty") ? new long[0] : null;
+			});
+		}
+		assertThatThrownBy(() -> LmdbNativeLexicalCandidates.reconsiderJoined(view, recipe, row, start, 262144D))
+				.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+						signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+		verify(view).lexicalCandidates("com", false);
+		if (path.equals("late")) {
+			verify(view).find(102);
+		} else {
+			verify(view, never()).find(anyLong());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "aaabbb", "bbbaaa", "aaabbbccc", "aaacccbbb", "bbbaaaccc", "bbbcccaaa", "cccaaabbb",
+			"cccbbbaaa" })
+	void missingDispersionIsNotEvidenceOfClustering(String order) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var scattered = new NativeLmdbQuerySource.LexicalPostingProfile(128, 0, 128, 896, 0, false, 127);
+		var clustered = new NativeLmdbQuerySource.LexicalPostingProfile(128, 0, 128, 896, 0, false, 0);
+		var unknown = new NativeLmdbQuerySource.LexicalPostingProfile(128, 0, 128, 896, 0);
+		try {
+			var both = new And(containsExpr(order.substring(0, 3)), containsExpr(order.substring(3, 6)));
+			var condition = order.length() == 6 ? both : new And(both, containsExpr(order.substring(6)));
+			var scalar = NativeScalarPlan.create(condition, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+					false, 0L, false, false);
+			var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+			when(metadata.lexicalPostings(11, "aaa", false)).thenReturn(scattered);
+			when(metadata.lexicalPostings(11, "bbb", false)).thenReturn(clustered);
+			// An unavailable third posting does not participate. Without a residual, retain the legacy tie.
+			assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1, row, 11, true).needle()).isEqualTo("bbb");
+			assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1, row, 11, false).needle()).isEqualTo("aaa");
+			// Once an eligible driver lacks evidence, compare the full set on the common price.
+			when(metadata.lexicalPostings(11, order.length() == 6 ? "bbb" : "ccc", false)).thenReturn(unknown);
+			assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1, row, 11, true).needle()).isEqualTo("aaa");
+			verify(source, never()).newProbe(any());
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void pricesPostingDispersionWithoutChangingFanoutBounds() throws Exception {
+		var clustered = postingQuote(1);
+		var scattered = postingQuote(65536);
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		assertThat(prior.expected(clustered.startup())).isEqualTo(prior.expected(scattered.startup()));
+		// A locality prior can change the expected verification cost only. Both lists contain 128 unique IDs.
+		assertThat(prior.expected(clustered.streaming())).isLessThan(prior.expected(scattered.streaming()));
+	}
+
+	private static LmdbNativeCostQuote postingQuote(int stride) throws Exception {
+		var ids = new long[128];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = ValueIds.createId(ValueIds.T_LITERAL, 65536L + (long) i * stride);
+		}
+		var profile = AdjacencyEngagementTestAccess.literalPosting("aaa", ids);
+		assertThat(profile).isNotNull();
+		assertThat(profile.maximumIds()).isEqualTo(128);
+		assertThat(profile.minimumReads()).isZero();
+		assertThat(profile.smallListEntries()).isEqualTo(128);
+		assertThat(profile.sortUnits()).isEqualTo(128 * 7);
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(1000));
+		when(metadata.lexicalPostings(11, "aaa", false)).thenReturn(profile);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 5000D, null,
+				new PatternPlan.Population(5000, -1, -1));
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, containsFilter("aaa"), 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		var offer = start.offer(row);
+		assertThat(offer).isNotNull();
+		assertThat(offer.ids()).isEqualTo(128);
+		var quote = offer.quote();
+		assertThat(quote.distinct()).isFalse();
+		assertThat(quote.outputRows()).isEqualTo(640);
+		assertThat(quote.streaming().high(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION)).isEqualTo(4128);
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(start.offer(row)).isNull();
+		verify(source, never()).newProbe(any());
+		return quote;
+	}
+
 	@Test
 	void pricesWildcardSetupAndSavingsAcrossDisjointPredicatePlanes() {
 		var source = mock(NativeLmdbQuerySource.class);

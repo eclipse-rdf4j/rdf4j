@@ -45,6 +45,8 @@ final class LmdbNativeStaticPrior {
 		// 93 to 131 ns (the IR aggregates 86 to 87), a batch or factorized row 124 to 249 ns, a group update 105 to
 		// 455 ns, a hash probe 74 ns; the generic cursor chain's row measured 200 to 435 ns and is priced through
 		// LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM on top of the interpreted row
+		// Advisory only. Price a distant transition at one decoded-row unit, far below an index seek.
+		result[LmdbNativeCostVector.Feature.LEXICAL_ORDINAL_GAP.ordinal()] = 2D;
 		result[LmdbNativeCostVector.Feature.INTERPRETED_ROW.ordinal()] = 120D;
 		result[LmdbNativeCostVector.Feature.BATCH_ROW.ordinal()] = 150D;
 		result[LmdbNativeCostVector.Feature.GENERATED_ROW.ordinal()] = 110D;

@@ -168,6 +168,25 @@ class LmdbCorrelatedNeedleTest {
 			} finally {
 				LmdbNativeHashJoin.queryMemoryOverride = previous;
 			}
+
+			// Request identity is projected but independent of the filter. Keep both copies
+			// of the same request and a different request using the very same needle.
+			String requests = " WHERE { VALUES (?request ?needle) { ('a' 'helm') ('b' 'quar') "
+					+ "('c' 'helm') ('a' 'helm') } ?s <urn:large> ?o "
+					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
+			String projected = "SELECT ?request ?needle ?s ?o";
+			String invalid = requests.replace("urn:large", "urn:tiny")
+					.replace("('b' 'quar')", "('b' UNDEF) ('d' 'helm'@fr) ('e' 17)");
+			for (String select : List.of(projected, count)) {
+				check(actual, generic, select + invalid, 9);
+			}
+			// Three helm rows per occurrence plus four quartz rows. Scan the two
+			// posting lists once each even when the full VALUES tuples differ.
+			String requestedRows = check(actual, generic, projected + requests, 13);
+			String requestedCount = check(actual, generic, count + requests, 13);
+			assertAll(() -> assertWork(requestedRows, 2, 4), () -> assertWork(requestedCount, 2, 4),
+					() -> assertThat(requestedRows).contains("LEXICAL_CANDIDATES[direction=object-to-subject]"),
+					() -> assertThat(requestedCount).containsPattern("predicatePostingCountsActual=1\\b"));
 		} finally {
 			try {
 				repository.shutDown();
@@ -296,6 +315,79 @@ class LmdbCorrelatedNeedleTest {
 			long passed = overflow ? Long.MAX_VALUE : count ? 6L : 3L;
 			long filtered = overflow ? Long.MAX_VALUE : count ? 10L : 0L;
 			verify(statistics).recordFilterOutcome(target, passed, filtered);
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void sharesPostingsAcrossJoinedNeedles(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setInlineLiterals(true)
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			for (var c : List.of(actual, generic)) {
+				var vf = c.getValueFactory();
+				var large = vf.createIRI("urn:large");
+				c.begin();
+				// Qualify only the large plane for the production 262144-key posting threshold.
+				for (int i = 0; i < 262144; i++) {
+					c.add(vf.createIRI("urn:s" + (i % 4096)), large, vf.createLiteral(i + "ordinary", "en"));
+				}
+				var shared = vf.createLiteral("Helmet Quartz", "en");
+				c.add(vf.createIRI("urn:a"), large, shared);
+				c.add(vf.createIRI("urn:b"), large, shared);
+				c.add(vf.createIRI("urn:c"), large, shared, vf.createIRI("urn:g"));
+				c.add(vf.createIRI("urn:b"), large, vf.createLiteral("Quartz only", "en"));
+				c.add(vf.createIRI("urn:d"), large, vf.createLiteral("hel elm lme met", "en"));
+
+				// The same request occurs in two graphs, and a second request shares its term.
+				var search = vf.createIRI("urn:search");
+				var first = vf.createIRI("urn:first");
+				var helm = vf.createLiteral("helm");
+				c.add(first, search, helm);
+				c.add(first, search, helm, vf.createIRI("urn:requests"));
+				c.add(vf.createIRI("urn:second"), search, helm);
+				c.add(vf.createIRI("urn:third"), search, vf.createLiteral("quar"));
+
+				var invalid = vf.createIRI("urn:invalid");
+				c.add(first, invalid, helm);
+				c.add(first, invalid, vf.createLiteral(17));
+				c.add(first, invalid, vf.createLiteral("helm", "fr"));
+				for (String term : List.of("helm", "elme", "lmet", "quar", "uart", "artz", "hel", "met", "qua")) {
+					c.add(first, vf.createIRI("urn:many"), vf.createLiteral(term));
+				}
+				c.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?request <urn:search> ?needle . ?s <urn:large> ?o "
+					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
+			String rows = "SELECT ?request ?needle ?s ?o";
+			String count = "SELECT (COUNT(*) AS ?n)";
+			String control = body.replace("?request <urn:search> ?needle .", "VALUES ?needle { 'helm' 'quar' 'helm' }");
+			assertWork(check(actual, generic, "SELECT ?needle ?s ?o" + control, 10), 2, 4);
+			// Mixed operands must preserve FILTER errors. Nine distinct needles exceed
+			// the eight-term admission limit even though each term occurs in the labels.
+			assertThat(check(actual, generic, rows + body.replace("urn:search", "urn:invalid"), 3))
+					.doesNotContain("lexicalCandidateScansActual=");
+			assertThat(check(actual, generic, count + body.replace("urn:search", "urn:many"), 33))
+					.doesNotContain("lexicalCandidateScansActual=", "predicatePostingCountsActual=");
+
+			String rowWork = check(actual, generic, rows + body, 13);
+			String countWork = check(actual, generic, count + body, 13);
+			assertAll(() -> assertWork(rowWork, 2, 4), () -> assertWork(countWork, 2, 4),
+					() -> assertThat(rowWork).contains("LEXICAL_CANDIDATES[direction=object-to-subject]"),
+					() -> assertThat(countWork).containsPattern("predicatePostingCountsActual=1\\b"));
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
 		}
 	}
 

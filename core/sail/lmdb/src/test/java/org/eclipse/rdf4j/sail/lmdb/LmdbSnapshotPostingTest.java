@@ -118,6 +118,44 @@ class LmdbSnapshotPostingTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void restoresOrdinalGapsOnlyForOneOrderedLiteralList() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		// Four inline IDs, one ordinary list, then one sealed batch with a singleton tail.
+		for (int size : new int[] { 4, 128, 4097 }) {
+			var expected = new long[size];
+			int gaps = size == 128 ? 64 : -1;
+			byte[] descriptor;
+			try (var source = LmdbTrigramIndex.create(account)) {
+				for (int i = 0; i < size; i++) {
+					// Alternate ordinal distances of 17 and 16 across the hint threshold.
+					expected[i] = ValueIds.createId(ValueIds.T_LITERAL, 65_536L + 16L * i + (i + 1) / 2);
+					source.add(expected[i], label, label.length, 1);
+				}
+				source.sealWorker();
+				source.finishPublication();
+				assertThat(source.profile("lme", false).ordinalGaps()).isEqualTo(gaps);
+				descriptor = write(source::writeSnapshot);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			try (var restored = read(descriptor, in -> LmdbTrigramIndex.readSnapshot(in, account))) {
+				var profile = restored.profile("lme", false);
+				assertThat(profile.maximumIds()).isEqualTo(size);
+				assertThat(profile.ordinalGaps()).isEqualTo(gaps);
+				if (size == 4097) {
+					assertThat(restored.candidates("lme", false)).isNull();
+					assertThat(drain(restored.candidateBatches("lme", false, null)))
+							.containsExactlyInAnyOrderElementsOf(Arrays.stream(expected).boxed().toList());
+				} else {
+					assertThat(restored.candidates("lme", false)).containsExactly(expected);
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void restoredSingletonTailNeedsRoomForTheNextId() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		char[] label = "lme".toCharArray();
