@@ -29,7 +29,7 @@ RUN if [ "$SKIP_TOMCAT_APT_UPGRADE" != true ]; then \
 	fi
 
 ENV JAVA_OPTS="-Xmx2g"
-ENV CATALINA_OPTS="-Dorg.eclipse.rdf4j.appdata.basedir=/var/rdf4j -Dorg.eclipse.rdf4j.rio.jsonld_secure_mode=false -Drdf4j.query.breaker.enabled=true"
+ENV CATALINA_OPTS="-Dorg.eclipse.rdf4j.appdata.basedir=/var/rdf4j -Drdf4j.query.breaker.enabled=true"
 
 RUN adduser --system tomcat
 
