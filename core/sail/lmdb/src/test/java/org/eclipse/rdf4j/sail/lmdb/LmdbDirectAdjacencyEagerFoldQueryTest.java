@@ -304,7 +304,18 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 		verifySplitAndMerge(2048, 2L);
 	}
 
+	@Test
+	void splitLastTwoLetterTagAvoidsRereadingItsNeighbors() throws Exception {
+		System.setProperty(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "1");
+		// At 4,097 statements the predicate retains its histogram alongside the page tags.
+		verifySplitAndMerge(4096, 2L, "en");
+	}
+
 	private void verifySplitAndMerge(int suffix, long splitReadLimit) throws Exception {
+		verifySplitAndMerge(suffix, splitReadLimit, "en-gb");
+	}
+
+	private void verifySplitAndMerge(int suffix, long splitReadLimit, String englishTag) throws Exception {
 		System.setProperty(LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, Long.toString(32L << 20));
 		System.setProperty(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true");
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
@@ -316,7 +327,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				.setDirectAdjacencyMaxBytes(4L << 30));
 		repository = new SailRepository(store);
 		var p = iri("label");
-		var english = VF.createLiteral("🌲abc", "en-gb");
+		var english = VF.createLiteral("🌲abc", englishTag);
 		int in = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		try (var writer = repository.getConnection()) {
 			writer.begin();
@@ -345,7 +356,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 				var old = pinned.state().base();
 				long ordinal = old.bindPredicate(id);
 				long pages = old.keyDomain(ordinal, in).pageCount();
-				assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(initialWeight);
+				assertThat(old.languages(ordinal, in).count(englishTag)).isEqualTo(initialWeight);
 				long expanded = 0;
 				for (boolean split : List.of(true, false)) {
 					writer.begin();
@@ -370,7 +381,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					}
 					long weight = initialWeight + (split ? 80_000 : 0);
 					assertThat(next.languages(ordinal, in)).isNotNull();
-					assertThat(next.languages(ordinal, in).count("en-gb")).isEqualTo(weight);
+					assertThat(next.languages(ordinal, in).count(englishTag)).isEqualTo(weight);
 					assertThat(next.languages(ordinal, in).count("fr")).isEqualTo(suffix);
 					assertThat(next.characters(ordinal, in).covers(suffix + weight)).isTrue();
 					assertThat(next.characters(ordinal, in).sum('b', CharacterMeasure.CONTAINS)).isEqualTo(weight);
@@ -393,7 +404,15 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 								french += degree;
 							}
 						}
-						assertThat(bounds[10] >>> 42).isEqualTo(french);
+						if (englishTag.equals("en")) {
+							long englishWeight = (length - 8 * french) / 4;
+							long fr = french == 0 ? 0 : french << 10 | 5 * 26 + 17;
+							long en = englishWeight == 0 ? 0 : englishWeight << 10 | 4 * 26 + 13;
+							assertThat(bounds[10]).isEqualTo(Math.max(fr, en) << 32 | Math.min(fr, en));
+							assertThat(bounds[11]).isZero();
+						} else {
+							assertThat(bounds[10] >>> 42).isEqualTo(french);
+						}
 						if (french > 0 && length == french * 8) {
 							assertThat(bounds[8]).isNotEqualTo(englishId);
 							assertThat(bounds[9]).isNotEqualTo(englishId);
@@ -404,7 +423,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					}
 					assertThat(next.lexicalLengthSum(ordinal, in, domain.pageCount(), -1))
 							.isEqualTo(suffix * 8 + weight * 4);
-					assertThat(old.languages(ordinal, in).count("en-gb")).isEqualTo(initialWeight);
+					assertThat(old.languages(ordinal, in).count(englishTag)).isEqualTo(initialWeight);
 					assertThat(old.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(suffix * 8 + initialWeight * 4);
 				}
 				held = direct.memoryAccount().totalChargedBytes();

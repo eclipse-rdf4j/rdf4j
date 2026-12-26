@@ -263,8 +263,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 						long count = entry >>> 10;
 						if (count != limit) {
 							long updated = Math.min(limit, count + delta);
-							if (updated <= 0) {
+							if (updated < 0) {
 								return false;
+							}
+							if (updated == 0) {
+								return removePageTag(words, i);
 							}
 							words[word] = (words[word] & ~(0xffffffffL << shift))
 									| ((updated << 10 | code) << shift);
@@ -274,6 +277,23 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 				}
 			}
 		}
+		return true;
+	}
+
+	private static boolean removePageTag(long[] words, int slot) {
+		// An empty entry proves every remaining tag is listed. A full table may omit
+		// other tags, so it cannot acquire a hole without recomputing the page.
+		if ((int) words[11] != 0) {
+			return false;
+		}
+		// The three possible entries are packed high half first across words 10 and 11.
+		long third = words[11] >>> 32;
+		if (slot == 0) {
+			words[10] = words[10] << 32 | third;
+		} else if (slot == 1) {
+			words[10] = words[10] & 0xffffffff00000000L | third;
+		}
+		words[11] = 0;
 		return true;
 	}
 

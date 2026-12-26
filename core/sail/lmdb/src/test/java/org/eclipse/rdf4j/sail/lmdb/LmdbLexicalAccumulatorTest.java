@@ -4412,6 +4412,64 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void lastBoundaryTagCompactsOnlyCompleteWeights(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[5];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("x", "a" + (char) ('a' + i)));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false)) {
+				long[] words = new long[12];
+				worker.reset();
+				for (int i = 0; i < 3; i++) {
+					assertTrue(worker.accept(ids[i], 5 - i));
+				}
+				worker.write(words, 0);
+				// Removing the first entry must not leave a zero before the remaining tags.
+				assertTrue(worker.removeBoundaryRoot(ids[0], 5, words));
+				assertEquals((4L << 10 | 1) << 32 | (3L << 10 | 2), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(7, words[5]);
+
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[1], 4, words));
+				assertEquals((5L << 10) << 32 | (3L << 10 | 2), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(8, words[5]);
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[2], 3, words));
+				assertEquals((5L << 10) << 32 | (4L << 10 | 1), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(9, words[5]);
+				worker.write(words, 0);
+				assertFalse(worker.removeBoundaryRoot(ids[1], 5, words));
+
+				worker.reset();
+				int limit = (1 << 22) - 1;
+				assertTrue(worker.accept(ids[0], limit + 1));
+				assertTrue(worker.accept(ids[1], 1));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[0], limit, words));
+				assertEquals(limit, words[10] >>> 42);
+
+				worker.reset();
+				for (int i = 0; i < 5; i++) {
+					assertTrue(worker.accept(ids[i], 5 - i));
+				}
+				worker.write(words, 0);
+				// A zero in a formerly full table would falsely certify absence of the fifth tag.
+				assertFalse(worker.removeBoundaryRoot(ids[0], 5, words));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void boundaryRemovalPreservesOnlyProvenWinnersAndWeights(@TempDir File dir) throws Exception {
 		var store = newDictionary(dir);
 		try {
