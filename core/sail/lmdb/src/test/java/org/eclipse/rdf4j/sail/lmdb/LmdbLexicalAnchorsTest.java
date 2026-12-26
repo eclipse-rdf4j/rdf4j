@@ -17,11 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -168,7 +170,7 @@ class LmdbLexicalAnchorsTest {
 				assertEquals(expected, driver);
 			}
 			long[] batch = new long[3];
-			var actual = new HashSet<Long>();
+			var actual = new LinkedHashSet<Long>();
 			int size;
 			while ((size = cursor.applyAsInt(batch)) > 0) {
 				for (int i = 0; i < size; i++) {
@@ -177,6 +179,29 @@ class LmdbLexicalAnchorsTest {
 			}
 			assertEquals(0, size);
 			assertEquals(expected, actual);
+
+			// One-, two- and three-window cursors must resume in the same order after every short pull.
+			var shortPulls = anchors.candidates(needle, new LexicalPostingProbe() {
+				@Override
+				public int preferredBatchSize() {
+					return 1;
+				}
+
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+					throw new AssertionError("Unexpectedly skipped a funded window");
+				}
+
+				@Override
+				public void run() {
+				}
+			});
+			assertNotNull(shortPulls);
+			for (long id : actual) {
+				assertEquals(1, shortPulls.applyAsInt(batch));
+				assertEquals(id, batch[0]);
+			}
+			assertEquals(0, shortPulls.applyAsInt(batch));
 		}
 	}
 

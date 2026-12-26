@@ -2679,6 +2679,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	private static int batchSize(long[] ids, Runnable checkpoint) {
+		return checkpoint instanceof LexicalPostingProbe probe
+				? Math.min(ids.length, Math.max(1, probe.preferredBatchSize()))
+				: ids.length;
+	}
+
 	private abstract class PinnedMatches implements ToIntFunction<long[]> {
 		@Override
 		public final int applyAsInt(long[] ids) {
@@ -2760,7 +2766,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		// Untagged positions are unique. Keep the leading head across gaps and consume
 		// both on equality, so a full batch never leaves a decoded head behind.
-		private int readPair(long[] ids, int used, boolean opening) {
+		private int readPair(long[] ids, int used, int limit, boolean opening) {
 			int left = block.read(at[0]);
 			int right = block.read(at[1]);
 			if (opening && left != right) {
@@ -2786,7 +2792,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					if (at[0] == ends[0] || at[1] == ends[1]) {
 						break;
 					}
-					if (used == ids.length) {
+					if (used == limit) {
 						return used;
 					}
 					left = block.read(at[0]);
@@ -2825,8 +2831,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		@Override
 		int readBatch(long[] ids) {
+			int limit = batchSize(ids, checkpoint);
 			int used = 0;
-			outer: while (block != null && used < ids.length) {
+			outer: while (block != null && used < limit) {
 				boolean opening = !initialized;
 				if (opening) {
 					if (!proceed()) {
@@ -2840,7 +2847,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				// Without successor tags transpose already deduplicated each bucket by position.
 				if (keys.length == 1 && block.successors == null) {
-					while (at[0] < ends[0] && used < ids.length) {
+					while (at[0] < ends[0] && used < limit) {
 						int position = block.read(at[0]++);
 						if ((++work & 511) == 0 && !proceed()) {
 							return -1;
@@ -2854,7 +2861,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					continue;
 				}
 				if (keys.length == 2 && block.successors == null) {
-					used = readPair(ids, used, opening);
+					used = readPair(ids, used, limit, opening);
 					if (used < 0) {
 						return -1;
 					}
@@ -2931,8 +2938,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		@Override
 		int readBatch(long[] ids) {
+			int limit = batchSize(ids, checkpoint);
 			int used = 0;
-			while (used < ids.length) {
+			while (used < limit) {
 				if (word == bits.length) {
 					if (pending == null && groups.hasNext()) {
 						pending = groups.next();

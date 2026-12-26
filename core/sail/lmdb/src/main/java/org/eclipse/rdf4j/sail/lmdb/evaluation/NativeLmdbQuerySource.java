@@ -1567,10 +1567,16 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
-		/** Optional execution observer on the cancellation callback. Count windows examined during open only. */
+		/** Optional posting feedback on the cancellation callback. Count windows examined during open only. */
 		@InternalUseOnly
 		interface LexicalPostingProbe extends Runnable {
 			void skippedWindow(boolean saturated, boolean refused);
+
+			/** Advisory size of the next pull. A shorter batch must retain all remaining candidates for resumption. */
+			@InternalUseOnly
+			default int preferredBatchSize() {
+				return Integer.MAX_VALUE;
+			}
 		}
 
 		/** Optional traversal price for a full drain. Counts posting reads, never distinct IDs or matches. */

@@ -59,16 +59,37 @@ final class LmdbNativeLexicalCandidates {
 
 	// A rejected open need not imply a scan. A second posting, bound lookup or other strategy may still win.
 	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row) {
+		return openBatches(view, recipe, row, false);
+	}
+
+	private static ToIntFunction<long[]> openBatches(NativeAdjacency view, Recipe recipe, RowState row,
+			boolean bounded) {
 		boolean lower = recipe.mode() == CaseMode.LOWER;
 		var cancellation = row.cursorCancellation();
 		var target = row.telemetryTarget;
-		if (target == null || !target.isRuntimeTelemetryEnabled()) {
+		boolean observe = target != null && target.isRuntimeTelemetryEnabled();
+		if (!observe && !bounded) {
 			return view.lexicalCandidateBatches(recipe.needle(), lower, cancellation::checkpointNow);
 		}
 		var probe = new NativeAdjacency.LexicalPostingProbe() {
 			long skipped;
 			long saturated;
 			long refused;
+			private int previousDemand;
+			private int requested;
+
+			@Override
+			public int preferredBatchSize() {
+				if (!bounded) {
+					return LIMIT;
+				}
+				// Only the caller knows how many rows survived the residual and expansion. Grow
+				// geometrically through runs of misses, then follow the remaining demand again.
+				int remaining = Math.clamp(row.remainingDemand().rows(), 1, LIMIT);
+				requested = remaining == previousDemand ? Math.min(LIMIT, 2 * requested) : remaining;
+				previousDemand = remaining;
+				return requested;
+			}
 
 			@Override
 			public void run() {
@@ -83,6 +104,9 @@ final class LmdbNativeLexicalCandidates {
 			}
 		};
 		var stream = view.lexicalCandidateBatches(recipe.needle(), lower, probe);
+		if (!observe) {
+			return stream;
+		}
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalBatchAttemptsActual", 1);
 		if (stream == null) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalBatchUnavailableActual", 1);
@@ -3290,7 +3314,8 @@ final class LmdbNativeLexicalCandidates {
 				}
 				either = null;
 			}
-			var batches = openBatches(view, recipe, row);
+			boolean bounded = start != null && start.probe() == Probe.NONE && row.remainingDemand().bounded();
+			var batches = openBatches(view, recipe, row, bounded);
 			if (batches == null) {
 				if (either != null) {
 					return either.tryResolve(view, row);

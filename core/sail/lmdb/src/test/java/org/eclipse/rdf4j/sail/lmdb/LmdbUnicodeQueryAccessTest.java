@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -105,7 +107,7 @@ class LmdbUnicodeQueryAccessTest {
 			throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		try (var generic = oracle.getConnection()) {
-			seedFolded(directory, generic, subjects);
+			seedFolded(directory, generic, subjects, PREDICATE, LmdbUnicodeQueryAccessTest::foldedLabel);
 			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
 					.setInlineLiterals(false)
 					.setValueOverlayEnabled(false));
@@ -140,6 +142,91 @@ class LmdbUnicodeQueryAccessTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void unorderedLimitStopsAfterVerifiedLabelMatches(@TempDir File directory) throws Exception {
+		String predicate = "http://www.w3.org/2000/01/rdf-schema#label";
+		String query = """
+				SELECT ?item ?label WHERE {
+				  ?item <http://www.w3.org/2000/01/rdf-schema#label> ?label .
+				  FILTER(CONTAINS(LCASE(STR(?label)), "tromsø"))
+				}
+				""";
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seedFolded(directory, generic, LOWER_KEYS, predicate, i -> {
+				// A mixed window is necessary but insufficient. Interleave decoys within the matching run.
+				String label = i % 2 == 0 ? "TROMSØ" : "tro-rom-oms-xmsø";
+				return VF.createLiteral(i + "-" + (i == 0 || i >= LOWER_KEYS - 256 ? label : "tro rom oms "), "no");
+			});
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var reference = generic.prepareTupleQuery(query).evaluate()) {
+				var expected = new ArrayList<>(reference.stream().toList());
+				assertThat(expected).hasSize(131);
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var base = direct.publishedStateForTest().base();
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(predicate))),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var profile = plane.characters.profile("tromsø", true);
+				assertThat(profile).isNotNull();
+				assertThat(profile.minimumReads()).isPositive();
+				assertThat(profile.maximumIds()).isBetween(257L, 512L);
+				var limited = (SailTupleQuery) db.prepareTupleQuery(query + "LIMIT 25");
+				limited.setLmdbResultCacheRequested(false);
+				var report = limited.explain(Explanation.Level.Telemetry);
+				try (var result = limited.evaluate()) {
+					var rows = result.stream().toList();
+					assertThat(rows).hasSize(25);
+					// Unordered LIMIT admits any bag prefix. Check every occurrence independently.
+					for (var row : rows) {
+						assertThat(expected.remove(row)).as("Unexpected solution %s", row).isTrue();
+					}
+				}
+				var root = report.toGenericPlanNode();
+				assertThat(work(root, "lexicalCandidateScansActual")).as("%s", report).isOne();
+				assertThat(report.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isBetween(26L, 64L);
+				assertThat(work(root, "lexicalCandidateIdsActual")).isBetween(26L, 64L);
+				assertThat(work(root, "lexicalScanPagesActual")).isZero();
+				assertThat(work(root, "dictionaryBatchRootsActual")).isZero();
+				// Closing midway through a batch cannot truncate subsequent reads or lose duplicate contexts.
+				try (var prefix = limited.evaluate()) {
+					assertThat(prefix.hasNext()).isTrue();
+					prefix.next();
+				}
+				var ordered = query + "ORDER BY ?label ?item LIMIT 25";
+				for (var other : List.of(ordered, query.replace("SELECT ?item ?label", "SELECT DISTINCT ?label")
+						+ "ORDER BY ?label LIMIT 25",
+						"SELECT * WHERE { { " + ordered + " } } ORDER BY DESC(?item) ?label LIMIT 7",
+						query.replace("WHERE {", "WHERE { GRAPH ?graph {") + "} LIMIT 25")) {
+					try (var actual = db.prepareTupleQuery(other).evaluate();
+							var oracleRows = generic.prepareTupleQuery(other).evaluate()) {
+						assertThat(actual.stream().toList()).as(other)
+								.containsExactlyElementsOf(oracleRows.stream().toList());
+					}
+				}
+				try (var all = db.prepareTupleQuery(query + "LIMIT 500").evaluate();
+						var oracleRows = generic.prepareTupleQuery(query).evaluate()) {
+					assertThat(all.stream().toList()).containsExactlyInAnyOrderElementsOf(oracleRows.stream().toList());
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
 	private static Literal foldedLabel(int index) {
 		return VF.createLiteral(switch (index) {
 		case 0 -> "Tromsø";
@@ -158,18 +245,19 @@ class LmdbUnicodeQueryAccessTest {
 
 	// Give a small private checkpoint the actual large-predicate sampling geometry. Common ASCII windows
 	// exceed their single folded batch. The mixed msø window remains necessary and includes false positives.
-	private static void seedFolded(File directory, RepositoryConnection generic, int subjects) throws Exception {
+	private static void seedFolded(File directory, RepositoryConnection generic, int subjects, String iri,
+			IntFunction<Literal> labels) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(config.getDirectAdjacencyMaxBytes());
-		var predicate = VF.createIRI(PREDICATE);
+		var predicate = VF.createIRI(iri);
 		try (var db = repository.getConnection()) {
 			db.begin();
 			generic.begin();
 			var writers = List.of(db, generic);
 			for (int i = 0; i < LOWER_KEYS; i++) {
-				var label = foldedLabel(i);
+				var label = labels.apply(i);
 				var subject = VF.createIRI("urn:s:" + (i % subjects));
 				for (var writer : writers) {
 					writer.add(subject, predicate, label);
@@ -199,7 +287,7 @@ class LmdbUnicodeQueryAccessTest {
 				chars.enableTrigrams(account, new LmdbTrigramIndex.Sampling(2052, 0),
 						695_154_989L, LmdbTrigramIndex.Alphabet.of(""), false);
 				for (int i = 0; i < LOWER_KEYS; i++) {
-					var value = foldedLabel(i);
+					var value = labels.apply(i);
 					char[] text = value.getLabel().toCharArray();
 					chars.add(ids.getId(value), text, text.length, text.length, i == 0 ? 3 : 1);
 				}
