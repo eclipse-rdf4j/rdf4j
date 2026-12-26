@@ -43,6 +43,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+// Each arm changes the memory held between the scan and lexical publication on the same repository.
+@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 class LmdbDigitSiblingPublicationTest {
 	private static final int KEYS = 262_144;
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
@@ -200,6 +202,8 @@ class LmdbDigitSiblingPublicationTest {
 			try {
 				// Reserve after physical construction, before deferred forecast. Keep the charge through attachment.
 				ApplierStepping.holdBuildAfterScan(direct);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).as("fresh LMDB scan for each admission arm")
+						.isEqualTo(2L * (2L * KEYS + 2 + (mixed ? 2 : 0)));
 				assertThat(account.availableBytes()).isGreaterThan(room);
 				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
 					assertThat(hold).isNotNull();

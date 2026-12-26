@@ -136,8 +136,19 @@ class LmdbLexicalReadinessTest {
 
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		Level previous = logger.getLevel();
-		var events = new ListAppender<ILoggingEvent>();
 		var store = gatedStore(directory);
+		var events = new ListAppender<ILoggingEvent>() {
+			private volatile LmdbStore.DirectAdjacencyStatus statusAtLog;
+
+			@Override
+			protected void append(ILoggingEvent event) {
+				super.append(event);
+				// The background checkpoint writer can change both counters as soon as lexical work finishes.
+				if (event.getFormattedMessage().startsWith("Adjacency lexical memory: ")) {
+					statusAtLog = store.getStatus().directAdjacency().orElseThrow();
+				}
+			}
+		};
 		var repository = new SailRepository(store);
 		try {
 			events.start();
@@ -183,7 +194,8 @@ class LmdbLexicalReadinessTest {
 			assertThat(wasted).isBetween(misses, 16 * misses);
 			assertThat(metric(summary, "advances") - wasted).isBetween(hits, 16 * hits);
 			assertThat(metric(summary, "namespaceReads")).isPositive();
-			var status = store.getStatus().directAdjacency().orElseThrow();
+			var status = events.statusAtLog;
+			assertThat(status).isNotNull();
 			assertThat(messages.subList(messages.indexOf(summary) + 1, messages.size()))
 					.anySatisfy(line -> {
 						assertThat(line).startsWith("Adjacency lexical memory: ").contains("repository=", "byKind=");
