@@ -169,6 +169,10 @@ class MemorySailStore implements SailStore {
 
 	private static final class MutationOwner {
 		boolean cancelled;
+		/** Whether the flushes of both sources belong to one commit, which other readers must see as a whole. */
+		boolean committing;
+		/** The version that the flushes of a commit reached, not yet visible to other readers. */
+		int flushedVersion;
 	}
 
 	private static class OwnedSegment {
@@ -218,6 +222,11 @@ class MemorySailStore implements SailStore {
 			super.finish(completed);
 			originals.clear();
 		}
+	}
+
+	/** Caller holds the registry guard. */
+	private void publishFlushedVersion(MutationOwner owner) {
+		currentSnapshot = Math.max(currentSnapshot, owner.flushedVersion);
 	}
 
 	/** Caller owns the transaction lock and registry guard; no live sink can mutate an abandoned segment. */
@@ -321,6 +330,36 @@ class MemorySailStore implements SailStore {
 		return new MemorySailSource(false);
 	}
 
+	/**
+	 * The store version that a transaction at {@link IsolationLevels#SNAPSHOT} or higher reads and validates against.
+	 * The explicit and the inferred source share it, because a transaction can read one of them long before the other.
+	 */
+	private final class TransactionVersion {
+		private int version;
+		private SnapshotMonitor.ReservedSnapshot reservation;
+		private boolean ended;
+
+		/** The version of the first call, or the current one when the transaction has ended. */
+		synchronized int get() {
+			if (ended) {
+				return currentSnapshot;
+			}
+			if (reservation == null) {
+				version = currentSnapshot;
+				reservation = snapshotMonitor.reserve(version, this);
+			}
+			return version;
+		}
+
+		synchronized void end() {
+			ended = true;
+			if (reservation != null) {
+				reservation.release();
+				reservation = null;
+			}
+		}
+	}
+
 	/** Explicit ownership for a connection transaction or an import using both physical sources. */
 	SinkGroup newSinkGroup() {
 		return new SinkGroup();
@@ -330,19 +369,53 @@ class MemorySailStore implements SailStore {
 		private SailSource explicit;
 		private SailSource inferred;
 		private MutationOwner owner;
+		private TransactionVersion version;
 
 		SinkGroup() {
-			newTransaction();
+			newSources();
 		}
 
 		void newTransaction() {
+			endTransaction();
+			version = new TransactionVersion();
+			newSources();
+		}
+
+		/** Later reads through this group, outside a transaction, follow the store again. */
+		void endTransaction() {
+			if (version != null) {
+				version.end();
+				version = null;
+			}
+		}
+
+		/**
+		 * Runs a commit that flushes the explicit and the inferred changes one after the other, and makes them visible
+		 * together, when the last sink of the transaction gives up the write lock.
+		 */
+		void commitTogether(Runnable commit) {
+			MutationOwner committer = owner;
+			synchronized (preparedSinks) {
+				committer.committing = true;
+			}
+			try {
+				commit.run();
+			} finally {
+				synchronized (preparedSinks) {
+					committer.committing = false;
+					publishFlushedVersion(committer);
+				}
+			}
+		}
+
+		private void newSources() {
 			synchronized (preparedSinks) {
 				if (owner != null) {
 					owner.cancelled = true;
 				}
 				owner = new MutationOwner();
-				explicit = new MemorySailSource(true, owner);
-				inferred = new MemorySailSource(false, owner);
+				explicit = new MemorySailSource(true, owner, version);
+				inferred = new MemorySailSource(false, owner, version);
 			}
 		}
 
@@ -733,25 +806,35 @@ class MemorySailStore implements SailStore {
 
 		private final boolean explicit;
 		private final MutationOwner writeOwner;
+		private final TransactionVersion transactionVersion;
 
 		public MemorySailSource(boolean explicit) {
-			this(explicit, null);
+			this(explicit, null, null);
 		}
 
-		private MemorySailSource(boolean explicit, MutationOwner writeOwner) {
+		private MemorySailSource(boolean explicit, MutationOwner writeOwner, TransactionVersion transactionVersion) {
 			this.explicit = explicit;
 			this.writeOwner = writeOwner;
+			this.transactionVersion = transactionVersion;
 		}
 
 		@Override
 		public SailSink sink(IsolationLevel level) throws SailException {
-			return new MemorySailSink(explicit, level.isCompatibleWith(IsolationLevels.SERIALIZABLE), writeOwner);
+			return level.isCompatibleWith(IsolationLevels.SERIALIZABLE)
+					? new MemorySailSink(explicit, writeOwner, version(level))
+					: new MemorySailSink(explicit, writeOwner);
+		}
+
+		private int version(IsolationLevel level) {
+			return transactionVersion != null && level.isCompatibleWith(IsolationLevels.SNAPSHOT)
+					? transactionVersion.get()
+					: currentSnapshot;
 		}
 
 		@Override
 		public MemorySailDataset dataset(IsolationLevel level) throws SailException {
 			if (level.isCompatibleWith(IsolationLevels.SNAPSHOT_READ)) {
-				return new MemorySailDataset(explicit, currentSnapshot);
+				return new MemorySailDataset(explicit, version(level));
 			} else {
 				return new MemorySailDataset(explicit);
 			}
@@ -782,17 +865,19 @@ class MemorySailStore implements SailStore {
 		private MutationSegment segment;
 		private NamespaceSegment namespaces;
 
-		public MemorySailSink(boolean explicit, boolean serializable, MutationOwner writeOwner) throws SailException {
+		private MemorySailSink(boolean explicit, MutationOwner writeOwner) {
 			this.explicit = explicit;
 			this.writeOwner = writeOwner == null ? new MutationOwner() : writeOwner;
-			if (serializable) {
-				this.serializable = currentSnapshot;
-				this.reservedSnapshot = snapshotMonitor.reserve(this.serializable, this);
-			} else {
-				this.serializable = Integer.MAX_VALUE;
-				this.reservedSnapshot = null;
-			}
+			this.serializable = Integer.MAX_VALUE;
+			this.reservedSnapshot = null;
+		}
 
+		/** A sink that validates what it observes against changes made after the given version. */
+		private MemorySailSink(boolean explicit, MutationOwner writeOwner, int serializable) {
+			this.explicit = explicit;
+			this.writeOwner = writeOwner == null ? new MutationOwner() : writeOwner;
+			this.serializable = serializable;
+			this.reservedSnapshot = snapshotMonitor.reserve(serializable, this);
 		}
 
 		@Override
@@ -918,7 +1003,7 @@ class MemorySailStore implements SailStore {
 							|| namespaces != null && namespaces.state == SegmentState.PENDING;
 					if (pending && mutationSegment != null && mutationSegment.owner == writeOwner) {
 						invalidateCache();
-						currentSnapshot = mutationSegment.snapshot;
+						advanceTo(mutationSegment.snapshot);
 						flushedSnapshot = mutationSegment.snapshot;
 						requireCleanup |= !mutationSegment.deprecations.isEmpty();
 						// Only published statements admit their blank nodes as stored; an abandoned segment never does.
@@ -934,7 +1019,7 @@ class MemorySailStore implements SailStore {
 						flushedSnapshot = segment.snapshot;
 					} else if (mutationSegment == null) {
 						// Preserve empty preparation's snapshot boundary without publishing another sink's rows.
-						currentSnapshot = Math.max(currentSnapshot, nextSnapshot);
+						advanceTo(Math.max(currentSnapshot, nextSnapshot));
 					}
 					if (pending && namespaceSegment != null && namespaceSegment.owner == writeOwner) {
 						namespaceSegment.finish(SegmentState.COMMITTED);
@@ -948,6 +1033,28 @@ class MemorySailStore implements SailStore {
 					scheduleSnapshotCleanup();
 					requireCleanup = false;
 				}
+			}
+		}
+
+		/** Caller holds the registry guard. */
+		private void advanceTo(int version) {
+			if (writeOwner.committing) {
+				// A source without changes may have prepared at an older version than the one that has them.
+				writeOwner.flushedVersion = Math.max(writeOwner.flushedVersion, version);
+			} else {
+				currentSnapshot = version;
+			}
+		}
+
+		/** Caller holds the registry guard and, unless this sink never took it, still the write lock. */
+		private void publishCommitOfLastSink() {
+			if (writeOwner.committing) {
+				for (MemorySailSink sink : preparedSinks.keySet()) {
+					if (sink != this && sink.writeOwner == writeOwner) {
+						return;
+					}
+				}
+				publishFlushedVersion(writeOwner);
 			}
 		}
 
@@ -1005,6 +1112,7 @@ class MemorySailStore implements SailStore {
 							failure.addSuppressed(namespaceFailure);
 						}
 					}
+					publishCommitOfLastSink();
 				}
 			} catch (RuntimeException | Error undoFailure) {
 				failure = undoFailure;
