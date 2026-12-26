@@ -4,6 +4,11 @@ The [whole-subject sample tools](sample-cache/README.md) verify the nested 1% an
 inputs. On APFS they can prepare a disposable copy of a matching pre-adjacency store for
 each trial. Use a fresh import when measuring the loader.
 
+The [clean restart comparison](checkpoint-readiness.md) includes six matched pairs on
+these two samples, with separate results for fresh imports and reuse of verified seeds.
+Each restart uses the original files on which that checkpoint was created. Cloning a
+store changes file identities, so create the checkpoint **after** cloning the seed.
+
 The [structural build comparison](workspace-346.md) checks what happens when
 one more SPOC worker would displace every POSC worker. On two synthetic
 fixtures the revised scheduler kept all twelve workers busy at the first
