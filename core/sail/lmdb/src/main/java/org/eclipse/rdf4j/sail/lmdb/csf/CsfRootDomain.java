@@ -1010,21 +1010,29 @@ final class CsfRootDomain {
 		return changes == null;
 	}
 
-	// Both endpoints are known members of both domains. Compare only the inclusive slice in
-	// absolute IRI/blank-node slots, including when only one of the two bitmaps is mixed.
+	// Both endpoints are known members of both domains. Aligned bitmaps of the same resource kind
+	// can compare 64 ordinals directly. Otherwise compare absolute IRI/blank-node pairs.
 	void checkSnapshotSlice(CsfRootDomain other, long first, long last) throws IOException {
-		long from = (first >>> 7) * 2 + ((first >>> 2) & 1);
-		long to = (last >>> 7) * 2 + ((last >>> 2) & 1);
+		boolean direct = !mixedResources() && ((base ^ other.base) & 127) == 0
+				&& ((base | other.base) & (63L << 7)) == 0;
+		long from = direct ? first >>> 7 : (first >>> 7) * 2 + ((first >>> 2) & 1);
+		long to = direct ? last >>> 7 : (last >>> 7) * 2 + ((last >>> 2) & 1);
+		long origin = firstWordIndex() >>> 1;
+		long otherOrigin = other.firstWordIndex() >>> 1;
+		long start = from >>> 6;
 		long end = to >>> 6;
-		for (long word = from >>> 6; word <= end; word++) {
-			if ((word & 16383) == 0) {
+		long pollMask = direct ? 8191 : 16383;
+		for (long word = start; word <= end; word++) {
+			if ((word & pollMask) == 0) {
 				CsfCheckpoint.checkCancelled();
 			}
-			long mask = word == (from >>> 6) ? -1L << (from & 63) : -1L;
+			long mask = word == start ? -1L << (from & 63) : -1L;
 			if (word == end) {
 				mask &= -1L >>> (63 - (to & 63));
 			}
-			CsfCheckpoint.check(((logicalWord(word) ^ other.logicalWord(word)) & mask) == 0);
+			long difference = direct ? spanWord(word - origin) ^ other.spanWord(word - otherOrigin)
+					: logicalWord(word) ^ other.logicalWord(word);
+			CsfCheckpoint.check((difference & mask) == 0);
 		}
 	}
 
