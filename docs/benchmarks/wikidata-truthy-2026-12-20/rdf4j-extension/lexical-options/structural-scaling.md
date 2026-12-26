@@ -136,3 +136,36 @@ The supervisor stopped further measurement. A repeat was in flight and the JVM s
 watchdog fired, so there is no clean shutdown result or complete extension comparison.
 The temporary store was removed. Reclaiming unused capacity on pause requires separate
 measurement. None of the results above include that change.
+
+## Trimming writable heads on pause
+
+The follow-up at `2d72f39c2b` kept the same settings, using another fresh clone.
+See the local `d4-format10-2d72f39c2b-trim304/control/` logs. All 6,707,008 eligible pages
+installed. The first billion literal rows took 228.61 s after publication, but after
+292 pauses and 281 resumptions the worker limit again dropped from twelve to one.
+All eleven retirements occurred at 5,333,886 processed pages within 2 ms.
+The first retirement already reported 13,680 heap refusals. The 90 GiB account
+still had available capacity. These counters do not isolate why each allocation failed.
+
+| Measurement | trim304 |
+| --- | ---: |
+| Creation to structural publication | 496.596 s |
+| Publication to lexical summary | 1,070.174 s |
+| Retained / peak adjacency account | 83,114 / 88,183 MiB |
+| Sampling threshold out of 65,536 | 3,193 |
+| Unused anchor capacity | 81,146,624 bytes |
+| Anchor events | 446,659,006 |
+| Missing blocks / incomplete buckets | 61 / 400,057 |
+| Search heap / budget refusals | 673,938 / 0 |
+| Upstream first-pass sum / warm median sum | 32.210 / 13.582 s |
+| Arithmetic / geometric mean of warm medians | 129.353 / 15.300 ms |
+| First helmet SELECT | 109,953.180 ms |
+
+The first helmet response had 8,740 rows, 998,582 bytes and a different raw hash.
+Equality of unordered result bags remains unverified. The process registered 130,754,899,968
+read bytes and 7,854,455 page-ins during the request. All 420 upstream requests completed.
+The extension stopped early and shutdown hit the watchdog during a repeat. The temporary
+store was removed. This is a failed performance trial despite lower slack. The next comparison
+should isolate the cost of reopening writers, use separate heap and native growth estimates
+and verify the recovery margin before admitting another writer. Keep retire302 as the comparison
+for posting coverage and first-use search time.
