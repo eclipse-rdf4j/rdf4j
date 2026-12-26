@@ -200,7 +200,8 @@ public class QueryValueEvaluationStepSupplier {
 			QueryValueEvaluationStep langArg,
 			QueryValueEvaluationStep dirArg,
 			ValueFactory vf) {
-		return make(lexArg.isConstant(), "strLangDir called on constant that throws",
+		return make(lexArg.isConstant() && langArg.isConstant() && dirArg.isConstant(),
+				"strLangDir called on constant that throws",
 				bs -> strLangDir(lexArg, langArg, dirArg, bs, vf), null);
 	}
 
