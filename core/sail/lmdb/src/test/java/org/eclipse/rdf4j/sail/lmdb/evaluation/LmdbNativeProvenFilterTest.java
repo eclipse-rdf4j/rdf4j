@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -171,6 +172,53 @@ class LmdbNativeProvenFilterTest {
 		assertNoFilterWithoutTest(query, true);
 	}
 
+	/** The filter stays in the plan for the scope of its input, and only the native compiler can leave it out. */
+	@Test
+	void parallelRowsTakeAProvenFilterThatStaysForTheScopeOfItsInput() {
+		String query = "SELECT ?s ?value WHERE { { ?s ex:q ?value }" + PROVEN + " }";
+		List<String> expected = genericRows(query.replace(PROVEN, ""));
+		assertThat(expected).hasSize(288);
+		assertThat(filterConditions(query)).containsExactly(new ValueConstant(BooleanLiteral.TRUE));
+		long before = LmdbNativePackedMorsels.ROW_RUNS.get();
+		assertThat(rows(query, LmdbNativePackedFtree.ROWS_PARALLEL)).isEqualTo(expected);
+		assertThat(LmdbNativePackedMorsels.ROW_RUNS.get()).isGreaterThan(before);
+		assertThat(genericRows(query)).isEqualTo(expected);
+	}
+
+	/**
+	 * The counterpart: no stored object passes. The arm becomes the empty set, not a filter, and the other arms go to
+	 * the workers without it. Two of them, because the parallel aggregate does not take a pattern alone.
+	 */
+	@Test
+	void parallelAggregateTakesTheOtherArmsOfAUnionWithAnArmProvenEmpty() {
+		String others = "{ ?s ex:p ?value } UNION { ?s ex:q ?value }";
+		String select = "SELECT (SUM(?value) AS ?sum) (COUNT(*) AS ?n) WHERE { ";
+		String query = select + others + " UNION { ?s ex:q ?value FILTER(?value > 13) } }";
+		List<String> expected = rows(select + others + " }", LmdbNativePackedFtree.AGGREGATE_PARALLEL);
+		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		assertThat(rows(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL)).isEqualTo(expected);
+		assertThat(LmdbNativePackedMorsels.AGGREGATE_RUNS.get()).isGreaterThan(before);
+		assertThat(genericRows(query)).isEqualTo(expected);
+		assertThat(filterConditions(query)).isEmpty();
+	}
+
+	/** The proof holds for one constant. The plan without the filter must not serve the same query with another one. */
+	@Test
+	void planWithoutTheFilterServesNoOtherConstant() {
+		Map<Integer, Integer> rowsAbove = new LinkedHashMap<>();
+		rowsAbove.put(10, 288);
+		rowsAbove.put(11, 192);
+		rowsAbove.put(12, 96);
+		rowsAbove.put(13, 0);
+		for (int round = 0; round < 2; round++) {
+			rowsAbove.forEach((bound, count) -> {
+				String query = "SELECT ?s ?value WHERE { ?s ex:q ?value FILTER(?value > " + bound + ") }";
+				assertThat(rows(query, null)).as(query).hasSize(count);
+				assertThat(genericRows(query)).as(query).hasSize(count);
+			});
+		}
+	}
+
 	/** The plans for OPTIONAL and HAVING keep the comparison, so nothing without a test is left there either. */
 	static Stream<Arguments> positions() {
 		return Stream.of(
@@ -270,6 +318,23 @@ class LmdbNativeProvenFilterTest {
 		}
 		assertThat(result).isNotEmpty();
 		return result;
+	}
+
+	private List<ValueExpr> filterConditions(String query) {
+		List<ValueExpr> conditions = new ArrayList<>();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			Explanation explanation = connection.prepareTupleQuery(PREFIX + query)
+					.explain(Explanation.Level.Optimized);
+			((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+				@Override
+				public void meet(Filter filter) {
+					conditions.add(filter.getCondition());
+					super.meet(filter);
+				}
+			});
+		}
+		return conditions;
 	}
 
 	private void assertNoFilterWithoutTest(String query, boolean dropsComparison) {
