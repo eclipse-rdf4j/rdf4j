@@ -1738,6 +1738,86 @@ class LmdbNativeValueRunAggregateTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageScreensFactorizedTailAcrossSnapshots(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection(); var pinned = repo.getConnection()) {
+			var vf = writer.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var expected = new ArrayList<BindingSet>();
+			// Separate commits keep the French and English runs apart even with buffered ID assignment.
+			// The mixed suffix includes a partial page. Each of the four gates visits every 32nd label.
+			for (int start = 0; start < 8257; start += 512) {
+				writer.begin();
+				for (int i = start; i < Math.min(start + 512, 8257); i++) {
+					var subject = vf.createIRI("urn:s" + (i % 32));
+					boolean french = i < 2048 || i >= 4096 && i % 64 < 32;
+					var value = vf.createLiteral((french ? "French " : "English ") + i, french ? "fr" : "en");
+					writer.add(subject, label, value);
+					if (i < 4) {
+						writer.add(subject, vf.createIRI("urn:gate"), vf.createIRI("urn:g"));
+					}
+					if (french && i % 32 < 4) {
+						expected.add(new ListBindingSet(List.of("s"), subject));
+					}
+				}
+				writer.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s <urn:label> ?o FILTER(LANG(?o) = 'fr')";
+			var seed = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?s ?o WHERE { " + body + " }");
+			seed.setLmdbResultCacheRequested(false);
+			seed.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = seed.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(4129);
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
+					.contains("direction=object-to-subject")
+					.containsPattern("lexicalPagesAcceptedActual=[1-9]")
+					.containsPattern("lexicalPagesRejectedActual=[1-9]")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+
+			String query = "SELECT ?s WHERE { ?s <urn:gate> ?g . " + body + " }";
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var join = (SailTupleQuery) pinned.prepareTupleQuery(query);
+			join.setForcedLmdbExecutionStrategy("factorizedRows");
+			join.setLmdbResultCacheRequested(false);
+			assertPostingResult(join, false, expected);
+			var plan = join.explain(Explanation.Level.Telemetry);
+			// 4 * 256 complete visits plus nine gated labels in the 65-row suffix.
+			assertThat(plan.toJson()).containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*1033\\b");
+			assertThat(plan.toString()).contains("strategy: factorizedRows")
+					.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]")
+					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			var residual = (SailTupleQuery) pinned.prepareTupleQuery(
+					query.replace("'fr'", "'fr' && CONTAINS(STR(?o), 'English')"));
+			residual.setForcedLmdbExecutionStrategy("factorizedRows");
+			assertPostingResult(residual, false, List.of());
+
+			var extra = vf.createIRI("urn:s0");
+			writer.add(extra, label, vf.createLiteral("French new", "fr"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			var fresh = (SailTupleQuery) writer.prepareTupleQuery(query);
+			fresh.setForcedLmdbExecutionStrategy("factorizedRows");
+			fresh.setLmdbResultCacheRequested(false);
+			var updated = new ArrayList<>(expected);
+			updated.add(new ListBindingSet(List.of("s"), extra));
+			assertPostingResult(fresh, false, updated);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertPostingResult(fresh, false, updated);
+			assertPostingResult(join, false, expected);
+			pinned.rollback();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "ask", "join", "batch" })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")

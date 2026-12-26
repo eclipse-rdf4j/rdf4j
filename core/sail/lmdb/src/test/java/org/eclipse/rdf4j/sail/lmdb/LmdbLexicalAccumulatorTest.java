@@ -1076,6 +1076,57 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void mergedTagMismatchRefusalPreservesSiblingAndBothSources() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long abc = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		long abd = abc + 1;
+		char[] text = "abc".toCharArray();
+		long first = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING);
+		long sibling = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.STRING);
+		long local = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.STRING);
+		long incoming = ValueIds.createCoreLiteralReferenceId(4, CoreDatatype.XSD.TOKEN);
+		long[] ids = new long[4];
+		for (boolean closeSourceFirst : new boolean[] { false, true }) {
+			try (var survivor = LmdbTrigramIndex.create(account, 0)) {
+				try (var other = LmdbTrigramIndex.create(account, 0);
+						var right = LmdbTrigramIndex.create(account, 0)) {
+					var left = closeSourceFirst ? other : survivor;
+					var merged = closeSourceFirst ? survivor : other;
+					left.add(first, text, 3, 2);
+					left.add(sibling, "abd".toCharArray(), 3, 3);
+					right.add(incoming, text, 3, 5);
+					left.sealWorker();
+					right.sealWorker();
+					// Non-consuming merges keep both sources pinned. Detach before denying only the promotion.
+					merged.merge(left);
+					merged.add(local, text, 3, 7);
+					long before = account.searchBudgetRefusals();
+					try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+						assertNotNull(held);
+						merged.merge(right);
+						assertEquals(before + 1, account.searchBudgetRefusals());
+					}
+					assertEquals(0, merged.missingBlocks());
+					assertEquals(14, merged.count(abc));
+					assertEquals(-1, merged.candidates(abc, ids));
+					assertArrayEquals(new long[] { first, local, incoming }, merged.candidates("abc", false));
+					assertEquals(1, merged.candidates(abd, ids));
+					assertEquals(sibling, ids[0]);
+					assertEquals(1, left.candidates(abc, ids));
+					assertEquals(first, ids[0]);
+					assertEquals(1, right.candidates(abc, ids));
+					assertEquals(incoming, ids[0]);
+				}
+				assertEquals(closeSourceFirst ? 14 : 2, survivor.count(abc));
+				assertEquals(1, survivor.candidates(abd, ids));
+				assertEquals(sibling, ids[0]);
+				assertEquals(survivor.bytes(), account.totalChargedBytes());
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void reweightRetainsInlinePostingIdsUnderPressure() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
