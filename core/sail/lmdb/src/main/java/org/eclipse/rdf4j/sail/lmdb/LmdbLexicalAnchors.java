@@ -72,6 +72,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final int REFUSED = 1 << 19;
 	private Charge tracking;
 	private int[] frequencies;
+	private RegionBounds regionBounds;
 	// A populated worker may lose a group before it can afford the frequency directory.
 	// Keep one hole inline, or charge a bitmap instead of the counters. Never retain both arrays.
 	private int refusedBucket = -1;
@@ -519,6 +520,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing || units < 2 || coverage == 0) {
 			return;
 		}
+		dropRegionBounds();
 		writer.reset();
 		int shift = offsetShift(id);
 		long base = id & ~((long) MASK << shift);
@@ -1011,6 +1013,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Terminal worker union only. Keep the original representation for small populations,
 	// and every group that cannot pay for its own directory.
 	void finishPublication() {
+		if (regionBounds != null) {
+			return;
+		}
+		transposeGroups();
+		if (canPriceRegions() && largeRegions()) {
+			priceRegions();
+		}
+	}
+
+	private void transposeGroups() {
 		if (frequencies == null || allocationRefused || groups.isEmpty()
 				|| !Boolean.getBoolean("rdf4j.lmdb.adjacency.featureFirstPostings")) {
 			return;
@@ -1203,6 +1215,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				|| account != part.account) {
 			throw new IllegalStateException("Cannot consume shared lexical segments");
 		}
+		dropRegionBounds();
+		part.dropRegionBounds();
 		restrict(part.coverage);
 		if (missing || part.missing || !mergeCoverage(part, true)) {
 			discard();
@@ -1234,6 +1248,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing) {
 			return;
 		}
+		dropRegionBounds();
 		restrict(part.coverage);
 		if (part.missing || !mergeCoverage(part, false)) {
 			discard();
@@ -1456,15 +1471,153 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return unicode() ? regionProfile(keys) : null;
 	}
 
+	// Per published Unicode directory, not per worker. Count the actual physical entries,
+	// including collisions, repeats and overlapping workers. These upper bounds remain
+	// independent of admission counters that started late or clipped during a merge.
+	private static final class RegionBounds {
+		static final long BYTES = 256L + Character.BYTES * BUCKETS;
+		private final Charge charge;
+		private final char[] entries = new char[BUCKETS];
+		private long segments;
+		private long lookups;
+		private long events;
+
+		RegionBounds(Charge charge) {
+			this.charge = charge;
+		}
+
+		private void count(int bucket) {
+			if (entries[bucket] < Character.MAX_VALUE) {
+				entries[bucket]++;
+			}
+		}
+
+		boolean include(Segment part) {
+			if (!part.sealed) {
+				return false;
+			}
+			segments++;
+			lookups += 1 + Integer.SIZE - Integer.numberOfLeadingZeros(part.size);
+			events += part.size;
+			if (part.ids != null) {
+				for (int i = 0; i < part.size; ++i) {
+					count(part.ids[i] >>> SHIFT);
+				}
+				return true;
+			}
+			int at = 0;
+			for (int prefix = 0; prefix < 256; ++prefix) {
+				int end = part.end(prefix);
+				if (end < at || end > part.size) {
+					return false;
+				}
+				int high = (prefix ^ 128) << (24 - SHIFT);
+				while (at < end) {
+					count(high | part.suffix(at++) >>> SHIFT);
+				}
+			}
+			return at == part.size;
+		}
+
+		LexicalPostingProfile profile(int[] keys, int complete, int groups) {
+			int maximum = Character.MAX_VALUE;
+			long steps = keys.length * lookups + (2L * keys.length - 1) * groups * ((MASK + 1) / Long.SIZE);
+			for (int i = 0; i < complete; ++i) {
+				int count = entries[keys[i] >>> SHIFT];
+				maximum = Math.min(maximum, count);
+				steps += count == Character.MAX_VALUE ? events : count;
+			}
+			// An overflow or a partial key cannot bound an intersection. Its work
+			// still counts when another complete key supplies the ceiling.
+			if (maximum == Character.MAX_VALUE) {
+				return null;
+			}
+			if (complete < keys.length) {
+				steps += events;
+			}
+			return new LexicalPostingProfile(maximum, segments, 0, 0, steps, false);
+		}
+	}
+
+	private boolean largeRegions() {
+		if (groups.size() > MAX_RESIDUAL_CHECKS) {
+			return true;
+		}
+		int remaining = 4 * MAX_RESIDUAL_CHECKS;
+		for (var head : groups.values()) {
+			for (var part = head; part != null; part = part.next) {
+				if (--remaining < 0) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private boolean canPriceRegions() {
+		return unicode() && runs == null && frequencies != null && !missing && coverage > 0;
+	}
+
+	private void reserveRegionBounds() {
+		if (!account.fitsSearchGrowth(RegionBounds.BYTES)) {
+			return;
+		}
+		var charge = LmdbTrigramIndex.reserve(account, RegionBounds.BYTES);
+		if (charge != null) {
+			try {
+				regionBounds = new RegionBounds(charge);
+				bytes += charge.bytes();
+			} catch (RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+	}
+
+	private void dropRegionBounds() {
+		if (regionBounds != null) {
+			bytes -= regionBounds.charge.bytes();
+			regionBounds.charge.close();
+			regionBounds = null;
+		}
+	}
+
+	private void priceRegions() {
+		reserveRegionBounds();
+		if (regionBounds == null) {
+			return;
+		}
+		try {
+			for (var head : groups.values()) {
+				for (var part = head; part != null; part = part.next) {
+					checkBuild();
+					if (!regionBounds.include(part)) {
+						dropRegionBounds();
+						return;
+					}
+				}
+			}
+		} catch (RuntimeException | Error failure) {
+			dropRegionBounds();
+			throw failure;
+		}
+	}
+
 	// Small Unicode domains often cannot amortize the feature-first directory. Price their
 	// existing segment streams with a bounded number of lookups. Saturation counters begin
 	// after promotion and can clamp during merge, so they cannot bound candidate storage.
 	private LexicalPostingProfile regionProfile(int[] keys) {
-		if (runs != null || groups.isEmpty() || groups.size() > MAX_RESIDUAL_CHECKS) {
+		if (runs != null || groups.isEmpty()) {
 			return null;
 		}
 		int complete = keys.length - (partialLast(keys) ? 1 : 0);
 		if (complete == 0) {
+			return null;
+		}
+		if (regionBounds != null) {
+			return regionBounds.profile(keys, complete, groups.size());
+		}
+		if (groups.size() > MAX_RESIDUAL_CHECKS) {
 			return null;
 		}
 		int remaining = MAX_RESIDUAL_CHECKS;
@@ -1743,6 +1896,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private void clear() {
+		dropRegionBounds();
 		writerSlab = null;
 		while (runs != null) {
 			for (var block = runs.first; block != null; block = block.next) {
@@ -2060,6 +2214,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				int read = 0;
 				int size = in.readInt();
 				LmdbSnapshotCodec.check(size >= 0);
+				// Reconstruct only from verified segments. Mapped slot and group counts
+				// usually tell us up front whether a large directory is needed. A heap-only
+				// chain can cross the threshold later, requiring a bounded prefix revisit.
+				int remaining = 4 * MAX_RESIDUAL_CHECKS;
+				boolean watch = canPriceRegions();
+				if (watch && (size > MAX_RESIDUAL_CHECKS || slots > remaining)) {
+					reserveRegionBounds();
+					watch = false;
+				}
 				for (int i = 0; i < size; i++) {
 					long base = in.readLong();
 					LmdbSnapshotCodec.check(groups.isEmpty() || base > groups.lastKey());
@@ -2086,6 +2249,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							slab.used += Segment.PACKED_BYTES;
 							read++;
 						}
+						if (regionBounds != null) {
+							LmdbSnapshotCodec.checkCancelled();
+							if (!regionBounds.include(current)) {
+								dropRegionBounds();
+							}
+						} else if (watch && --remaining < 0) {
+							watch = false;
+							priceRegions();
+						}
 					} while (more);
 				}
 				LmdbSnapshotCodec.check(read == slots);
@@ -2107,6 +2279,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		long retained = 256L + (mode == 0 ? size * 4L : mode == 1 ? Segment.PACKED_BYTES : 0)
 				+ Successors.bytes(bits, size);
 		var charge = LmdbTrigramIndex.reserve(account, retained);
+		if (charge == null && regionBounds != null) {
+			// Only the reservation observes the current parent mapping headroom atomically.
+			// Give up optional planning metadata before declining a required segment.
+			dropRegionBounds();
+			charge = LmdbTrigramIndex.reserve(account, retained);
+		}
 		LmdbSnapshotCodec.admit(charge != null);
 		try {
 			var segment = new Segment(charge, mode == 0 ? new int[size] : null,
