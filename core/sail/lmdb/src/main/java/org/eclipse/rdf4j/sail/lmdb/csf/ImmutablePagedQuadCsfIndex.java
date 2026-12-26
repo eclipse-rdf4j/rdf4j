@@ -2450,7 +2450,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			CsfCheckpoint.check(index != null);
 			boolean adopted = false;
 			try {
-				var reservation = budget.reserve(part.bytes,
+				// The writer sealed this canonical extent before opening it read-only. The scanned shards
+				// keep their original charges until their last reader releases them.
+				var reservation = budget.reserve(budget.mappedPageCharge(part.bytes),
 						1024L + (long) part.size * (CsfShard.MODELED_JAVA_BYTES + 8));
 				CsfCheckpoint.check(reservation != null);
 				try (var region = new CsfCheckpoint.Region(reservation)) {

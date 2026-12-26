@@ -26,7 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbSnapshotExtentTest {
@@ -187,8 +187,11 @@ class LmdbSnapshotExtentTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 8, 2048 })
-	void unchangedExtentGeometryAndSingleBodyPass(int size, @TempDir Path root) throws Exception {
+	@CsvSource({ "8, 100", "2048, 100", "8, 25", "2048, 25" })
+	@RestoreSystemProperties
+	void unchangedExtentGeometryAndSingleBodyPass(int size, int percent, @TempDir Path root) throws Exception {
+		System.setProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, Integer.toString(percent));
+		long headroom = FREE * percent / 100;
 		predicates = size;
 		rows = (1 << 21) / predicates;
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
@@ -216,7 +219,7 @@ class LmdbSnapshotExtentTest {
 				}
 				try (var file = files.openSealedPayload(work.payloadBytes);
 						var pressure = account.tryCharge(MemoryKind.JAVA_METADATA,
-								account.availableBytes() - FLOOR - FREE);
+								account.availableBytes() - FLOOR - headroom);
 						var readers = Executors.newSingleThreadExecutor()) {
 					assertThat(pressure).isNotNull();
 					long projection = account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE);
@@ -240,6 +243,7 @@ class LmdbSnapshotExtentTest {
 							return true;
 						});
 						long before = account.chargedBytes(MemoryKind.BASE);
+						assertThat(before).isPositive();
 						long held;
 						try {
 							assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
@@ -255,8 +259,14 @@ class LmdbSnapshotExtentTest {
 							if (work.handover.hasNext()) {
 								assertThat(mapped).isGreaterThanOrEqualTo(32L << 20);
 							}
+							if (steps == 0 && percent == 25) {
+								assertThat(mapped).as("whole extent cannot fit above the update reserve")
+										.isGreaterThan(headroom);
+							}
 							held = account.chargedBytes(MemoryKind.BASE);
-							assertThat(held).isEqualTo(before + mapped);
+							long billed = percent == 100 ? mapped : mapped / 4;
+							assertThat(budget.chargedBytes(MemoryKind.BASE)).isEqualTo(billed);
+							assertThat(held).isEqualTo(before + billed);
 							assertThat(account.availableBytes()).isGreaterThanOrEqualTo(FLOOR);
 							assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE)).isEqualTo(projection);
 							previousPosition = file.position();
