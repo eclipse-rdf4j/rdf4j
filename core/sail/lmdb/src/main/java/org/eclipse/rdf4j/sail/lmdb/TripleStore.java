@@ -5865,6 +5865,12 @@ class TripleStore implements Closeable {
 						maximumPrefixes);
 	}
 
+	/**
+	 * Empty when there are more than {@code maximumPrefixes} distinct prefixes, and also when the walk of the explicit
+	 * or of the inferred statements has read {@link LmdbStatementPatternCardinalitySource#PLANNING_EXACT_SCAN_MAX_ROWS}
+	 * entries without an answer: an index that does not start with the constants of the pattern leads past every
+	 * unrelated prefix of the store.
+	 */
 	private OptionalLong boundedDistinctCursorSkipCardinality(StatementPattern statementPattern,
 			LmdbDistinctCursorSkipSupport.Plan plan, long subj, long pred, long obj, long context, int maximumPrefixes)
 			throws IOException {
@@ -5881,10 +5887,15 @@ class TripleStore implements Closeable {
 					return OptionalLong.empty();
 				}
 				try (RecordIterator iterator = records.orElseThrow()) {
-					while (iterator.next() != null) {
+					LmdbRecordIterator walk = (LmdbRecordIterator) iterator;
+					walk.limitSourceReads(LmdbStatementPatternCardinalitySource.PLANNING_EXACT_SCAN_MAX_ROWS);
+					while (walk.next() != null) {
 						if (++prefixes > maximumPrefixes) {
 							return OptionalLong.empty();
 						}
+					}
+					if (walk.sourceReadLimitReached()) {
+						return OptionalLong.empty();
 					}
 				}
 			}

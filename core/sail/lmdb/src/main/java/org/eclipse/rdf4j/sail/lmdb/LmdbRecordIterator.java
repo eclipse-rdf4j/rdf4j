@@ -182,6 +182,8 @@ class LmdbRecordIterator implements RecordIterator {
 	private long cursorStepCallsActual;
 	/** Physical positioning calls (MDB_SET_RANGE, MDB_FIRST) issued on the cursor for the current probe open. */
 	private long cursorSeekCallsActual;
+	private long sourceReadLimit = Long.MAX_VALUE;
+	private boolean sourceReadLimitReached;
 	/** Physical cursor calls that returned a key, counted where the call is made, independent of the row filters. */
 	private long cursorKeysReadActual;
 	private int cancellationTick;
@@ -521,7 +523,8 @@ class LmdbRecordIterator implements RecordIterator {
 							if (!idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
 								sourceRowsFilteredActual++;
 								cursorStepCallsActual++;
-								lastResult = mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
+								lastResult = endAtSourceReadLimit() ? MDB_NOTFOUND
+										: mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
 								continue;
 							}
 							sourceRowsMatchedActual++;
@@ -1337,7 +1340,33 @@ class LmdbRecordIterator implements RecordIterator {
 		return readCandidate(MDB_NEXT);
 	}
 
+	/**
+	 * Ends a walk with {@link #next()} once it has made {@code limit} cursor reads and the last one gave no row. For a
+	 * planning estimate, which must not read the store without a bound; {@link #sourceReadLimitReached()} tells the
+	 * early end from a real one.
+	 */
+	void limitSourceReads(long limit) {
+		sourceReadLimit = limit;
+	}
+
+	/** Whether the walk ended at its read limit, so that the rows it returned are not all there are. */
+	boolean sourceReadLimitReached() {
+		return sourceReadLimitReached;
+	}
+
+	/** Asked only after a rejected entry: a walk without rejections is bounded by the rows its caller takes. */
+	private boolean endAtSourceReadLimit() {
+		if (cursorStepCallsActual + cursorSeekCallsActual < sourceReadLimit) {
+			return false;
+		}
+		sourceReadLimitReached = true;
+		return true;
+	}
+
 	private int fetchNextFilteredCursorPosition() {
+		if (endAtSourceReadLimit()) {
+			return MDB_NOTFOUND;
+		}
 		if (distinctPrefixLength > 0) {
 			index.keyToQuad(keyData.mv_data(), quad);
 			int suffixComparison = LmdbDistinctCursorSkipSupport.compareFixedSuffixAfterPrefix(index.getFieldSeq(),
