@@ -65,6 +65,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private int active;
 	// Unlike active, a writer slot stays assigned between completing a page and claiming its successor.
 	private int writers;
+	private boolean retiring;
+	private long lastRetirementPage = -1;
 	private long nextWake;
 	private boolean reducing;
 	private long pages;
@@ -856,7 +858,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				long minimum = limit * LmdbLexicalAccumulator.WORKER_BYTES;
 				long forecast = Math.max(minimum, perWriter * peers);
 				if (!account.fitsSearchGrowth(forecast)) {
-					if (forecast > minimum && account.fitsSearchGrowth(minimum)) {
+					// One shortage can wake every parked writer. Give the retiring reader time
+					// to seal and close, and require new page progress before another permanent
+					// cut. A paused writer relinquishes its slot so the last reader can advance.
+					boolean soft = forecast > minimum && account.fitsSearchGrowth(minimum);
+					if (soft || retiring || processed == lastRetirementPage) {
 						if (!window.paused) {
 							window.pause();
 							return null;
@@ -870,6 +876,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 							account.searchBudgetRefusals() - initialSearchBudgetRefusals);
 					limit--;
 					window.releaseSlot();
+					retiring = true;
+					lastRetirementPage = processed;
 					window.retired = true;
 					return null;
 				}
@@ -1034,6 +1042,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private void run() {
+		boolean retired = false;
 		long cpu = cpuTime();
 		try (LmdbLexicalAccumulator acc = snapshot.openWorker(() -> stop);
 				var runs = new LmdbLexicalRuns.Builder(runsBudget);
@@ -1135,6 +1144,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			if (window.retired) {
+				retired = true;
 				languages.sealPostings();
 			}
 			boolean reduce;
@@ -1169,6 +1179,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					failure = e;
 				}
 				notifyAll();
+			}
+		} finally {
+			if (retired) {
+				synchronized (this) {
+					retiring = false;
+					notifyAll();
+				}
 			}
 		}
 	}

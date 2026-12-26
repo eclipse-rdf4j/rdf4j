@@ -290,13 +290,35 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	private static void checkRetirement(int readers, boolean heapPressure) throws Exception {
+		checkRetirement(readers, heapPressure, false);
+	}
+
+	@Test
+	void reassessPressureAfterTheFirstRetiringReaderCloses() throws Exception {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 3);
+		checkRetirement(3, true, true);
+	}
+
+	private static void checkRetirement(int readers, boolean heapPressure, boolean transientPressure) throws Exception {
 		int width = Math.min(readers, LmdbLexicalBuildCoordinator.workerLimit());
 		assumeTrue(width >= 2, "needs two permitted lexical workers");
 		int survivors = Math.min(2, width - 1);
 		int retiring = width - survivors;
 		int pages = width + survivors;
 		long counters = Runtime.getRuntime().maxMemory() / 2 + 1;
-		var account = new LmdbAdjacencyMemoryAccount((128L << 20) + (heapPressure ? 2 * counters : 0));
+		var budget = new LmdbAdjacencyMemoryAccount((128L << 20) + (heapPressure ? 2 * counters : 0));
+		var account = transientPressure ? spy(budget) : budget;
+		var finishClose = new CountDownLatch(1);
+		var pressureDuringClose = new CountDownLatch(1);
+		if (transientPressure) {
+			doAnswer(call -> {
+				boolean fits = (boolean) call.callRealMethod();
+				if (!fits && (long) call.getArgument(0) == survivors * LmdbLexicalAccumulator.WORKER_BYTES) {
+					pressureDuringClose.countDown();
+				}
+				return fits;
+			}).when(account).fitsSearchGrowth(anyLong());
+		}
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(readers);
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
@@ -369,6 +391,9 @@ class LmdbAdaptiveRetirementTest {
 						if (lane < retiring) {
 							decisions.add("reclaimed " + lane);
 						}
+						if (transientPressure) {
+							decisions.add("continued");
+						}
 						secondWave.countDown();
 						await(releaseLast);
 					}
@@ -383,6 +408,9 @@ class LmdbAdaptiveRetirementTest {
 			}).when(acc).write(any(long[].class), anyInt());
 			doAnswer(call -> {
 				decisions.add("closed " + lane);
+				if (transientPressure && lane == 0) {
+					await(finishClose);
+				}
 				return null;
 			}).when(acc).close();
 			return acc;
@@ -415,7 +443,16 @@ class LmdbAdaptiveRetirementTest {
 					}
 					assertThat(reductions.get()).isZero();
 					assertThat(attached.get()).isNull();
-					if (heapPressure) {
+					if (transientPressure) {
+						// Both survivors can observe one shortage while the first reader is still closing.
+						releaseSurvivors.countDown();
+						await(pressureDuringClose);
+						hold.close();
+						finishClose.countDown();
+						for (int i = 0; i < survivors; i++) {
+							assertThat(decisions.poll(15, TimeUnit.SECONDS)).isEqualTo("continued");
+						}
+					} else if (heapPressure) {
 						hold.close();
 					}
 					releaseSurvivors.countDown();
@@ -454,6 +491,7 @@ class LmdbAdaptiveRetirementTest {
 				assertThat(size).isZero();
 				assertThat(seen.cardinality()).isEqualTo(pages * ROWS);
 			} finally {
+				finishClose.countDown();
 				for (var gate : releases) {
 					gate.countDown();
 				}
