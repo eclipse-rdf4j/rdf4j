@@ -356,6 +356,23 @@ final class LmdbAdjacencyMemoryAccount {
 			return adjustTo(targetBytes, 0);
 		}
 
+		// During restore, the wrapper owns admitted columns until attachBase splits them out. Apply
+		// the same admission policy as a rebuild without transferring ownership on a partial read.
+		synchronized boolean tryGrowStatistics(MemoryKind column, long growth) {
+			ensureOpen();
+			if (kind != MemoryKind.JAVA_METADATA
+					|| column != MemoryKind.EDGE_FANOUT && column != MemoryKind.INTEGER_SUMS) {
+				throw new IllegalArgumentException("Expected a statistics column in base metadata");
+			}
+			long target = Math.addExact(bytes, growth);
+			if (!account.tryReserve(column, growth)) {
+				return false;
+			}
+			account.reclassify(column, kind, growth);
+			bytes = target;
+			return true;
+		}
+
 		synchronized boolean tryGrowSearchHeap(long growth) {
 			ensureOpen();
 			if (kind != MemoryKind.LEXICAL_SEARCH || growth < 0) {

@@ -12,13 +12,20 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -27,8 +34,10 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -58,6 +67,23 @@ class LmdbSnapshotNumericRepairTest {
 			// Refresh after two edits, so the first refused column cannot trigger an earlier save.
 			System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", "132");
 		}
+		seed(saveMoments);
+		open(Opening.BUILD);
+		open(Opening.DROP);
+		var payload = directory.toPath().resolve("adjacency.snapshot");
+		var key = identity(payload);
+		var descriptor = directory.toPath().resolve("adjacency.snapshot.meta");
+		var bytes = Files.readAllBytes(descriptor);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", "900");
+		open(Opening.REPAIR);
+		assertThat(Files.size(directory.toPath().resolve("adjacency.snapshot.redo"))).isPositive();
+		open(Opening.DECLINE);
+		open(Opening.REPLAY);
+		assertThat(identity(payload)).isEqualTo(key);
+		assertThat(Files.readAllBytes(descriptor)).isEqualTo(bytes);
+	}
+
+	private void seed(boolean saveMoments) {
 		var seed = new SailRepository(store(false));
 		try (var c = seed.getConnection()) {
 			var vf = c.getValueFactory();
@@ -73,19 +99,115 @@ class LmdbSnapshotNumericRepairTest {
 		} finally {
 			seed.shutDown();
 		}
+	}
+
+	@Test
+	void admitsOnlyFundedStatisticsAndValidatesSkippedRows() throws Exception {
+		seed(true);
+		var store = store(true);
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.triggerBuild();
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				var base = pin.base();
+				var stats = base.planeStatistics();
+				var catalog = base.predicateCatalog();
+				long[] raw = new long[Math.toIntExact(catalog.size())];
+				Arrays.setAll(raw, catalog::rawForOrdinal);
+				var bytes = new ByteArrayOutputStream();
+				stats.writeSnapshot(new DataOutputStream(bytes), catalog);
+				assertThat(stats.summaryBytes()).isGreaterThan(stats.squareBytes());
+				assertThat(stats.squareBytes()).isPositive();
+				var budget = new LmdbAdjacencyMemoryAccount(64 + stats.squareBytes());
+				try (var charge = budget.tryCharge(MemoryKind.JAVA_METADATA, 64)) {
+					var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+					var restored = LmdbAdjacencyPlaneStatistics.readSnapshot(in, raw, base.csfBase(), charge);
+					assertThat(restored.tracksFanout()).isTrue();
+					assertThat(restored.tracksIntegers()).isFalse();
+					assertThat(in.read()).isEqualTo(-1);
+					assertThat(budget.totalChargedBytes()).isEqualTo(budget.maxBytes());
+					assertThat(budget.refusedCount()).isPositive();
+				}
+				byte[] wrong = bytes.toByteArray();
+				ByteBuffer.wrap(wrong).putLong(stats.summaryBytes() + 1);
+				for (byte[] broken : new byte[][] { wrong, Arrays.copyOf(bytes.toByteArray(), bytes.size() - 1) }) {
+					try (var charge = budget.tryCharge(MemoryKind.JAVA_METADATA, 64)) {
+						var in = new DataInputStream(new ByteArrayInputStream(broken));
+						assertThatIOException().isThrownBy(() -> LmdbAdjacencyPlaneStatistics.readSnapshot(in, raw,
+								base.csfBase(), charge));
+					}
+				}
+				assertThat(budget.totalChargedBytes()).isZero();
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = MemoryKind.class, names = { "EDGE_FANOUT", "INTEGER_SUMS" })
+	void declinesPresentColumnIndependentlyBeforeAndAfterReplay(MemoryKind refused) throws Exception {
+		seed(true);
 		open(Opening.BUILD);
-		open(Opening.DROP);
 		var payload = directory.toPath().resolve("adjacency.snapshot");
 		var key = identity(payload);
 		var descriptor = directory.toPath().resolve("adjacency.snapshot.meta");
 		var bytes = Files.readAllBytes(descriptor);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", "900");
-		open(Opening.REPAIR);
+		restore(refused, true);
 		assertThat(Files.size(directory.toPath().resolve("adjacency.snapshot.redo"))).isPositive();
-		open(Opening.DECLINE);
-		open(Opening.REPLAY);
+		restore(refused, false);
+		restore(null, false);
 		assertThat(identity(payload)).isEqualTo(key);
 		assertThat(Files.readAllBytes(descriptor)).isEqualTo(bytes);
+	}
+
+	private void restore(MemoryKind refused, boolean edit) throws Exception {
+		var store = store(true);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			var account = direct.memoryAccount();
+			if (refused != null) {
+				account.refuseKindForTest(refused);
+			}
+			direct.triggerBuild();
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			long value = backing.valueStore().getId(RDF.VALUE);
+			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+				assertThat(pin.servesSnapshot()).isTrue();
+				assertThat(c.size()).isEqualTo(edit ? 4 : 5);
+				var stats = pin.state().planeStatistics();
+				if (refused != null) {
+					assertThat(account.refusedCount()).isPositive();
+					assertThat(account.chargedBytes(refused)).isZero();
+				}
+				if (refused == MemoryKind.EDGE_FANOUT) {
+					assertThat(direct.exactDegreeSquareSum(pin, value, false, true)).isEmpty();
+				} else {
+					assertThat(direct.exactDegreeSquareSum(pin, value, false, true)).hasValue(edit ? 5 : 10);
+				}
+				if (refused == MemoryKind.INTEGER_SUMS) {
+					assertThat(stats.integerSum(value, false)).isNull();
+				} else {
+					checkTotals(stats, value, edit ? 3 : 4, edit ? 11 : 18);
+				}
+				if (edit) {
+					c.add(RDF.REST, RDF.VALUE, c.getValueFactory().createLiteral(7));
+					direct.awaitCommitCleanupForTest();
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
 	private LmdbStore store(boolean enabled) {

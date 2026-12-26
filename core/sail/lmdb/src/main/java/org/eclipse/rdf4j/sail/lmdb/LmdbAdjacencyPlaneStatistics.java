@@ -133,25 +133,60 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	static LmdbAdjacencyPlaneStatistics readSnapshot(DataInput in, long[] predicates, ImmutablePagedQuadCsfIndex csf,
 			Charge metadata) throws IOException {
-		long bytes = in.readLong();
-		LmdbSnapshotCodec.check(bytes >= 0 && LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
-				&& metadata.adjustTo(Math.addExact(metadata.bytes(), bytes)));
-		long[] squares = in.readBoolean() ? new long[Math.multiplyExact(predicates.length, PLANE_COUNT)] : null;
-		if (squares != null) {
-			LmdbSnapshotCodec.read(in, squares);
+		// Refusal can drop either proof, never the corresponding validation or descriptor bytes.
+		long remaining = in.readLong();
+		long initialCharge = metadata.bytes();
+		boolean bothFit = LmdbAdjacencyMemoryAccount.fitsHeap(remaining);
+		long[] squares = null;
+		if (in.readBoolean()) {
+			int length = Math.multiplyExact(predicates.length, PLANE_COUNT);
+			long bytes = 16L + Long.BYTES * (long) length;
+			LmdbSnapshotCodec.check(remaining >= bytes);
+			remaining -= bytes;
+			boolean admitted = LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
+					&& metadata.tryGrowStatistics(MemoryKind.EDGE_FANOUT, bytes);
+			squares = readColumn(in, length, admitted);
 		}
-		long[][] integers = in.readBoolean() ? new long[predicates.length][] : null;
-		if (integers != null) {
+		long[][] integers = null;
+		if (in.readBoolean()) {
+			long headers = 16L + 24L * predicates.length;
+			long rowBytes = Long.BYTES * (long) predicates.length;
+			LmdbSnapshotCodec.check(remaining >= headers + rowBytes
+					&& remaining <= headers + rowBytes * LmdbIntegerSums.WORDS);
+			if ((squares == null || bothFit) && LmdbAdjacencyMemoryAccount.fitsHeap(remaining)
+					&& metadata.tryGrowStatistics(MemoryKind.INTEGER_SUMS, remaining)) {
+				integers = new long[predicates.length][];
+			}
+			remaining -= headers;
 			for (int i = 0; i < predicates.length; i++) {
 				int length = in.readInt();
 				LmdbSnapshotCodec.check(length > 0 && length <= LmdbIntegerSums.WORDS);
-				integers[i] = new long[length];
-				LmdbSnapshotCodec.read(in, integers[i]);
+				remaining -= Long.BYTES * (long) length;
+				LmdbSnapshotCodec.check(remaining >= 0);
+				long[] row = readColumn(in, length, integers != null);
+				if (integers != null) {
+					integers[i] = row;
+				}
 			}
 		}
+		LmdbSnapshotCodec.check(remaining == 0);
 		var result = fromCsf(predicates, csf, squares, integers);
-		LmdbSnapshotCodec.check(result.summaryBytes() == bytes);
+		LmdbSnapshotCodec.check(result.summaryBytes() == metadata.bytes() - initialCharge);
 		return result;
+	}
+
+	private static long[] readColumn(DataInput in, int length, boolean admitted) throws IOException {
+		long[] values = admitted ? new long[length] : null;
+		for (int i = 0; i < length; i++) {
+			if ((i & 4095) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
+			long value = in.readLong();
+			if (values != null) {
+				values[i] = value;
+			}
+		}
+		return values;
 	}
 
 	LmdbAdjacencyPlaneStatistics with(Update update) {
