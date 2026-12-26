@@ -6,6 +6,9 @@ number of object IDs represented by a posting and longer anchors. For `helmet` o
 four trigrams, yet reduced the list entries consulted from 1,653,088 to 3,742.
 The study separates traversal work from verification and physical page reads.
 
+The [precision and locality check](precision-locality.md) shows how dictionary
+placement can reverse which refinement saves more page visits per extra KiB.
+
 The [whole-subject sample tools](sample-cache/README.md) verify the nested 1% and 10% Truthy
 inputs. On APFS they can prepare a disposable copy of a matching pre-adjacency store for
 each trial. Use a fresh import when measuring the loader.
