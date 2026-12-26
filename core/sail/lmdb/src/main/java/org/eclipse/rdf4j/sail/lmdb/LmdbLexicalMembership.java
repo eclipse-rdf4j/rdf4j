@@ -156,6 +156,19 @@ final class LmdbLexicalMembership {
 			}
 		}
 		int exceptions = Math.min(hits, rows - hits);
+		boolean majority = hits > rows / 2;
+		if (exceptions == 0 && entry != null) {
+			// Uniform decisions are immutable. The directory already owns both slots and
+			// the original decision for the entire lifetime of this feature.
+			for (Positions positions : entry.pages) {
+				if (positions != null && positions.rows == rows && positions.majority == majority
+						&& positions.exceptions != null && positions.exceptions.length == 0) {
+					entry.install(index, positions, hits);
+					entry.lastUse = ++head.clock;
+					return head;
+				}
+			}
+		}
 		boolean sparse = exceptions * Short.BYTES < words * Long.BYTES;
 		long bytes = 96L + (sparse ? exceptions * Short.BYTES : words * Long.BYTES);
 		long previous = entry == null ? 0 : entry.charge.bytes();
@@ -176,9 +189,7 @@ final class LmdbLexicalMembership {
 			if (entry == null) {
 				entry = new LmdbLexicalMembership(key, charge, head);
 			}
-			entry.pages[index] = new Positions(data, packed, rows, hits > rows / 2, sparse ? exceptions : -1);
-			entry.rejectedRows += rows - hits;
-			entry.coveredRows += rows;
+			entry.install(index, new Positions(data, packed, rows, majority, sparse ? exceptions : -1), hits);
 		} catch (RuntimeException | Error failure) {
 			if (previous == 0) {
 				charge.close();
@@ -202,6 +213,12 @@ final class LmdbLexicalMembership {
 			victim.charge.close();
 		}
 		return head;
+	}
+
+	private void install(int index, Positions positions, int hits) {
+		pages[index] = positions;
+		rejectedRows += positions.rows - hits;
+		coveredRows += positions.rows;
 	}
 
 	void close() {

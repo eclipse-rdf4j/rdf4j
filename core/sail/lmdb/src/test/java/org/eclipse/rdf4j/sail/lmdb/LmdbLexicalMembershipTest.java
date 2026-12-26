@@ -210,6 +210,57 @@ class LmdbLexicalMembershipTest {
 	}
 
 	@Test
+	void uniformPagesCanReuseTheSameFeatureWithoutGrowingUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var summaries = LmdbPageSummaries.create(1, account)) {
+			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			for (int page : new int[] { 0, 1, 2, 3, 4, 5, 62, 63, 64 }) {
+				assertThat(summaries.install(0, 65, page, header, 0)).isTrue();
+			}
+			// Learn the two opposite outcomes out of order. The unused high bits are dirty.
+			summaries.publishTrigramMatches(0, 63, 1, new long[] { -1, -1 }, 65);
+			summaries.publishTrigramMatches(0, 62, 1, new long[] { 0, -2 }, 65);
+			summaries.publishTrigramMatches(0, 5, 1, new long[] { -1, 0 }, 65);
+			long bytes = account.chargedBytes(LEXICAL_SEARCH);
+			assertThat(bytes).isPositive();
+			account.refuseKindForTest(LEXICAL_SEARCH);
+			var weights = new long[65];
+			Arrays.fill(weights, 7);
+			summaries.filterTrigram(0, 0, 1, weights, 65, true);
+			summaries.publishTrigramMatches(0, 1, 1, new long[] { 0, 0 }, 65);
+			// Re-publication must leave the first decision and its sample contribution intact.
+			summaries.publishTrigramMatches(0, 0, 1, new long[] { 0, 0 }, 65);
+			assertThat(summaries.trigramDecision(0, 0, 1, 64)).isOne();
+			assertThat(summaries.trigramDecision(0, 0, 1, 65)).isZero();
+			assertThat(summaries.trigramDecision(0, 1, 1, 64)).isEqualTo(-1);
+			assertThat(summaries.trigramDecision(0, 1, 1, 65)).isZero();
+			var mask = new long[2];
+			assertThat(summaries.copyTrigramMatches(0, 0, 1, mask, 65)).isTrue();
+			assertThat(mask).containsExactly(-1, 1);
+			assertThat(summaries.filterTrigram(0, 1, 1, weights, 65, false)).isTrue();
+			assertThat(weights).containsOnly(0L);
+			// New shapes, keys and blocks would need new ownership. Leave them uncovered.
+			summaries.publishTrigramMatches(0, 2, 1, new long[] { -1 }, 64);
+			summaries.publishTrigramMatches(0, 3, 1, new long[] { 0, 1 }, 65);
+			summaries.publishTrigramMatches(0, 4, 2, new long[] { -1, 1 }, 65);
+			summaries.publishTrigramMatches(0, 64, 1, new long[] { 0, 0 }, 65);
+			assertThat(summaries.trigramDecision(0, 2, 1, 1)).isZero();
+			assertThat(summaries.trigramDecision(0, 3, 1, 64)).isZero();
+			assertThat(summaries.trigramDecision(0, 4, 2, 0)).isZero();
+			assertThat(summaries.trigramDecision(0, 64, 1, 0)).isZero();
+			assertThat(summaries.trigramDecision(0, 5, 1, 64)).isEqualTo(-1);
+			var sample = new LmdbLexicalMembership.Sample();
+			summaries.sampleTrigram(0, 0, 1, 0, sample);
+			assertThat(sample.rejected).isEqualTo(131);
+			assertThat(sample.covered).isEqualTo(325);
+			assertThat(account.chargedBytes(LEXICAL_SEARCH)).isEqualTo(bytes);
+			account.clearRefusalForTest();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void refusedGrowthLeavesPriorHitsAndUncoveredPagesIntact() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		try (var summaries = LmdbPageSummaries.create(1, account)) {
