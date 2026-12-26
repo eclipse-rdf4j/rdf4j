@@ -21,11 +21,48 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Physical direction of one standalone, freely enumerable pattern. Never carries an open view. */
 record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, boolean bySubject,
-		int rootFilters, double run) {
+		int rootFilters, double run, LmdbNativeLexicalCandidates.PostingWork posting) {
+
+	LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, boolean bySubject,
+			int rootFilters, double run) {
+		this(pattern, filters, bySubject, rootFilters, run, null);
+	}
 
 	static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches) {
+		return choose(plan, row, seenInputs, seenMatches, Use.STANDALONE);
+	}
+
+	/** A complete folded condition on the driving object, shared by IR and factorized joins. */
+	static LmdbNativeStringMatcher.Recipe incomingFoldedDriver(PatternPlan pattern, MaskedFilter filter, RowState row) {
+		if (filter.mask != 1L << pattern.o.slot) {
+			return null;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, pattern.o.slot);
+		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
+			return null;
+		}
+		var scan = choose(new FilterPlan(pattern, filter.filter, filter.mask), row, 0, 0, Use.FOLDED_JOIN);
+		return scan != null && !scan.bySubject() ? recipe : null;
+	}
+
+	/** A wildcard VALUES arm has no independent IR producer to choose postings for it. */
+	static LmdbNativeFilteredScan wildcardArm(FilterPlan plan, RowState row) {
+		var scan = choose(plan, row, 0, 0, Use.WILDCARD_ARM);
+		return scan != null && scan.posting != null ? scan : null;
+	}
+
+	private enum Use {
+		STANDALONE,
+		WILDCARD_ARM,
+		FOLDED_JOIN
+	}
+
+	private static LmdbNativeFilteredScan choose(SlotPlan plan, RowState row, long seenInputs, long seenMatches,
+			Use use) {
+		boolean elided = plan instanceof PatternPlan standalone && standalone.p.isConstant();
 		if (row.source == null || row.encounterOrderRequired || row.directLmdbSweep
-				|| !(plan instanceof FilterPlan || plan instanceof MultiJoinPlan join && join.children.length == 1)
+				|| !(elided || plan instanceof FilterPlan
+						|| plan instanceof MultiJoinPlan join && join.children.length == 1)
 				|| (plan.producedMask() & row.boundMask()) != 0L) {
 			return null;
 		}
@@ -41,7 +78,7 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 			}
 			plan = join.children[0];
 		}
-		if (filters.isEmpty() || !(plan instanceof PatternPlan pattern) || !pattern.s.hasSlot()
+		if (!elided && filters.isEmpty() || !(plan instanceof PatternPlan pattern) || !pattern.s.hasSlot()
 				|| !pattern.o.hasSlot() || pattern.s.isConstant() || pattern.o.isConstant()
 				|| pattern.p.bindConstant || pattern.statementOrder != null || pattern.range != null
 				|| pattern.hasRepeatedSlot() || pattern.contexts.isEmpty() || pattern.contexts.isFixed()
@@ -64,7 +101,9 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 					|| (filter.mask & ~pattern.producedMask) != 0L) {
 				return null;
 			}
-			double ratio = LmdbNativeFilteredScanQuote.passFraction(filter.filter);
+			double ratio = original instanceof FilterPlan single && single.arg == pattern
+					&& Double.isFinite(single.snapshotPassFraction) ? single.snapshotPassFraction
+							: LmdbNativeFilteredScanQuote.passFraction(filter.filter);
 			if (Double.isFinite(ratio)) {
 				pass *= ratio;
 			}
@@ -76,10 +115,18 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		var both = List.copyOf(filters);
 		var forward = side(pattern, both, true, rows, row.source);
 		var reverse = side(pattern, both, false, rows, row.source);
-		if (forward == null || reverse == null || forward.rootFilters == 0 && reverse.rootFilters == 0) {
+		if (forward == null || reverse == null || !elided && forward.rootFilters == 0 && reverse.rootFilters == 0) {
 			return null;
 		}
 		var demand = row.remainingDemand();
+		if ((use == Use.WILDCARD_ARM || demand.bounded()) && !pattern.p.isConstant() && reverse.rootFilters == 1
+				&& both.size() == 1
+				&& both.getFirst().mask == (1L << pattern.o.slot) && LmdbNativeStructuralPlan.cleanInput(row)) {
+			var posting = LmdbNativeLexicalCandidates.Start.incoming(both.getFirst().filter, pattern.o.slot, row, true);
+			if (posting != null) {
+				return new LmdbNativeFilteredScan(pattern, both, false, 1, reverse.run, posting);
+			}
+		}
 		double requested = demand.bounded() ? Math.min(rows * pass, demand.rows()) : rows * pass;
 		double inputs = pass > 0D ? Math.min(rows, Math.ceil(requested / pass)) : rows;
 		double forwardInputs = inputs;
@@ -92,6 +139,49 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		}
 		double subjectCost = forward.price(Math.max(rows, seenInputs), forwardInputs, requested);
 		double objectCost = reverse.price(rows, inputs, requested);
+		// Unbounded wildcard IR can also consume corrected streams. Discount only the filter
+		// evaluations avoided on the priced incoming planes, leaving all other predicates untouched.
+		if (subjectCost <= objectCost && use == Use.STANDALONE && !demand.bounded() && !pattern.p.isConstant()
+				&& reverse.rootFilters == 1 && both.size() == 1 && both.getFirst().mask == 1L << pattern.o.slot
+				&& LmdbNativeStructuralPlan.cleanInput(row)) {
+			var filter = both.getFirst().filter;
+			var posting = LmdbNativeLexicalCandidates.Start.incoming(filter, pattern.o.slot, row, false);
+			if (posting != null) {
+				var prior = LmdbNativeStaticPrior.DEFAULT;
+				double saved = Math.min(Math.ceil(rows / reverse.run), posting.savedRoots());
+				objectCost += prior.expected(posting.setup()) - saved * (prior.coefficient(Feature.INTERPRETED_ROW)
+						+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
+			}
+		}
+		if (subjectCost < objectCost && !demand.bounded() && pattern.p.isConstant()
+				&& both.size() == 1 && reverse.rootFilters == 1) {
+			var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(both.getFirst().filter),
+					pattern.o.slot);
+			long key = filter == null ? 0 : filter.singleKey();
+			if (key != 0 && LmdbNativePageFilterCursor.eligible(pattern, both.getFirst().filter,
+					both.getFirst().mask, row)) {
+				var learned = row.source.estimatedTrigramWork(pattern.p.constant, key);
+				double covered = learned.covered();
+				double rejected = learned.rejected();
+				if (covered > 0 && covered <= 1 && rejected >= 0 && rejected <= covered) {
+					// A learned match still visits the root and expands its payload. Only uncovered roots
+					// require scalar verification. Sampling changes direction, never coverage or output bounds.
+					var prior = LmdbNativeStaticPrior.DEFAULT;
+					double roots = Math.ceil(rows / reverse.run);
+					double words = Math.ceil(roots / Long.SIZE);
+					double verification = prior.coefficient(Feature.INTERPRETED_ROW)
+							+ prior.expected(NativeScalarCosts.additionalFilter(both.getFirst().filter));
+					objectCost = (words + (1 - rejected) * roots) * prior.coefficient(Feature.SCANNED_ROW)
+							+ requested * prior.coefficient(Feature.DECODED_ROW)
+							+ (1 - covered) * roots * verification;
+				}
+			}
+		}
+		// One identifier per subject can tie the scalar estimates. Only the incoming driver
+		// can batch the object checks and retain complete page masks for later joins.
+		if (use == Use.FOLDED_JOIN && !demand.bounded() && Double.isFinite(objectCost) && objectCost == subjectCost) {
+			return reverse;
+		}
 		return subjectCost < objectCost ? forward : objectCost < subjectCost ? reverse : null;
 	}
 

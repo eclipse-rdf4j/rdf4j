@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -27,14 +28,19 @@ import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated("Changes the native engine property")
 class LmdbNativeCalendarParityTest {
@@ -44,6 +50,266 @@ class LmdbNativeCalendarParityTest {
 	private static final IRI FIRST = VF.createIRI("urn:calendar:first");
 	private static final IRI SECOND = VF.createIRI("urn:calendar:second");
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+
+	// Keep both bounds on a mixed page so these checks exercise the residual primitive comparison.
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void temporalBoundsFollowOffsetChangesAndPreserveJoinBags(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var graph = VF.createIRI("urn:g");
+		var labels = VF.createIRI("urn:labels");
+		var first = VF.createLiteral("2023-12-31T23:59:59.999+05:30", XSD.DATETIME);
+		var last = VF.createLiteral("2024-01-01T00:00:00+05:30", XSD.DATETIME);
+		var different = VF.createLiteral("2024-01-01T00:00:00+05:45", XSD.DATETIME);
+		var absent = VF.createLiteral("2024-01-01T00:00:00", XSD.DATETIME);
+		var earlier = VF.createLiteral("2023-12-30T00:00:00+05:30", XSD.DATETIME);
+		String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:calendar:value> ?o FILTER (%s) }";
+		String type = "^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+		String lower = "'2023-12-31T23:59:59.999+05:30'" + type;
+		String upper = "'2024-01-01T00:00:00+05:30'" + type;
+		String join = "SELECT ?s ?o ?l WHERE { ?s <urn:calendar:value> ?o . ?s <urn:labels> ?l FILTER (?o >= " + lower
+				+ ") }";
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection(); var pin = repo.getConnection()) {
+			var connections = List.of(actual, generic);
+			for (var con : connections) {
+				con.begin();
+				con.add(FIRST, PREDICATE, first);
+				con.add(FIRST, PREDICATE, first, graph);
+				con.add(SECOND, PREDICATE, last);
+				con.add(FIRST, labels, FIRST);
+				con.add(FIRST, labels, SECOND);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pin.begin(IsolationLevels.SNAPSHOT);
+			String before = count.formatted("?o < " + lower);
+			var original = result(pin, before);
+			for (int stage = 0; stage <= 7; stage++) {
+				if (stage == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				} else if (stage > 0) {
+					for (var con : connections) {
+						con.begin();
+						switch (stage) {
+						case 1 -> {
+							con.remove(SECOND, PREDICATE, last);
+							con.add(SECOND, PREDICATE, different);
+						}
+						case 2 -> {
+							con.remove(SECOND, PREDICATE, different);
+							con.add(SECOND, PREDICATE, last);
+						}
+						case 3 -> con.add(SECOND, PREDICATE, absent);
+						case 4 -> con.remove(SECOND, PREDICATE, absent);
+						case 5 -> con.add(SECOND, PREDICATE, earlier);
+						case 6 -> con.remove(SECOND, PREDICATE, earlier);
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				}
+				boolean uniform = stage != 1 && stage != 3;
+				for (String filter : List.of("?o <= " + upper, upper + " < ?o", "?o < " + lower, "?o >= " + lower,
+						"?o = " + upper, "?o != " + upper, lower + " < ?o",
+						"?o = " + lower + " || ?o > " + upper,
+						"?o < '2023-12-31T23:59:59.9995+05:30'" + type, "?o > '2024-01-01T00:00:00Z'" + type)) {
+					String query = count.formatted(filter);
+					assertThat(result(actual, query)).as("%s at %d", filter, stage).isEqualTo(result(generic, query));
+					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					if (uniform && (filter.startsWith("?o =") || filter.startsWith("?o !=") || filter.startsWith(lower)
+							|| filter.contains(".9995"))) {
+						assertThat(plan).as("%s at %d", filter, stage)
+								.contains("calendarFusedRootsActual=" + (stage == 5 ? 3 : 2));
+					} else if (!uniform || filter.contains("00Z")) {
+						assertThat(plan).as("%s at %d", filter, stage).doesNotContain("calendarFusedRootsActual=");
+					}
+					if (uniform && (filter.startsWith(upper) || filter.startsWith("?o <=")
+							|| stage < 5 && filter.endsWith(lower))) {
+						assertThat(plan).as("%s at %d", filter, stage).contains("calendarRangeProofsActual=1");
+					} else if (!uniform || stage == 5 || !filter.endsWith(lower)) {
+						assertThat(plan).as("%s at %d", filter, stage).doesNotContain("calendarRangeProofsActual=");
+					}
+				}
+				for (String partial : List.of(join.replace("?o >= " + lower, "?o != " + upper),
+						"SELECT ?s ?o WHERE { ?s <urn:calendar:value> ?o FILTER (?o = " + lower + " || ?o > " + upper
+								+ ") }",
+						"SELECT ?s ?o WHERE { ?s <urn:calendar:value> ?o FILTER (" + upper + " > ?o) }")) {
+					var prepared = actual.prepareTupleQuery(partial);
+					try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(partial).evaluate()) {
+						assertThat(QueryResults.asList(a)).as("%s at %d", partial, stage)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+					}
+					if (stage == 0 && !partial.contains("urn:labels")) {
+						for (String strategy : List.of("nestedLoop", "batch", "irKernelInterpreted", "irKernel")) {
+							var forced = (SailTupleQuery) actual.prepareTupleQuery(partial);
+							forced.setForcedLmdbExecutionStrategy(strategy);
+							try (var a = forced.evaluate(); var b = generic.prepareTupleQuery(partial).evaluate()) {
+								assertThat(QueryResults.asList(a)).as(strategy)
+										.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+							}
+							String execution = forced.explain(Explanation.Level.Telemetry).toString();
+							if (strategy.startsWith("irKernel")) {
+								assertThat(execution).as(strategy).contains("calendarDirectComparisonsActual=");
+							}
+							assertThat(execution).as(strategy)
+									.contains("calendarFusedValuesActual=", "nativeExecutionPath=" + strategy)
+									.doesNotContain("nativeExecutionPath=" + strategy + "Interpreted");
+						}
+					}
+					String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					if (uniform) {
+						assertThat(plan).as("%s at %d", partial, stage)
+								.contains("calendarFusedFiltersActual=1",
+										"calendarFusedValuesActual=");
+					} else {
+						assertThat(plan).as("%s at %d", partial, stage).doesNotContain("calendarFusedFiltersActual=");
+					}
+				}
+				try (var a = actual.prepareTupleQuery(join).evaluate();
+						var b = generic.prepareTupleQuery(join).evaluate()) {
+					assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				if (uniform && stage < 5) {
+					assertThat(actual.prepareTupleQuery(join).explain(Explanation.Level.Telemetry).toString())
+							.contains("predicateFiltersElidedActual=1", "calendarRangeProofsActual=1");
+				}
+			}
+			assertThat(result(pin, before)).isEqualTo(original);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void calendarPageProofsAvoidResidualComparisons(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var graph = VF.createIRI("urn:g");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			// Keep the higher packed fields fixed so each page lies entirely on one side of 2024.
+			for (int year = 1000; year < 3048; year++) {
+				var value = VF.createLiteral(year + "-01-01T00:00:00+05:30", XSD.DATETIME);
+				connection.add(FIRST, PREDICATE, value);
+				connection.add(FIRST, PREDICATE, value, graph);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery("""
+					PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+					SELECT ?s ?o WHERE {
+					  ?s <urn:calendar:value> ?o
+					  FILTER (?o < "2024-01-01T00:00:00+05:30"^^xsd:dateTime)
+					}
+					""");
+			query.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = query.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(2048)
+						.allMatch(row -> row.getValue("o").stringValue().compareTo("2024-01-01") < 0);
+			}
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("calendarFusedFiltersActual=1", "lexicalPagesAcceptedActual=1",
+							"lexicalPagesRejectedActual=1", "nativeExecutionPath=nestedLoop")
+					.doesNotContain("calendarFusedValuesActual=");
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	void localFieldTotalsFollowVisibleWeightsAndTimezonePresence(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var old = VF.createLiteral("2024-01-01T00:01:00+14:00", XSD.DATETIME);
+		var next = VF.createLiteral("2023-12-31T23:59:59-10:00", XSD.DATETIME);
+		var invalid = VF.createLiteral("2024-02-29T12:34:56", XSD.DATETIMESTAMP);
+		var external = VF.createLiteral("1234567890-02-03T04:05:06.123456-05:30", XSD.DATETIME);
+		var graph = VF.createIRI("urn:g");
+		String query = "SELECT (%s AS ?n) WHERE { ?s <urn:calendar:value> ?o }";
+		try (var actual = repo.getConnection();
+				var generic = oracle.getConnection();
+				var pinned = repo.getConnection()) {
+			var connections = List.of(actual, generic);
+			for (var con : connections) {
+				con.begin();
+				con.add(FIRST, PREDICATE, old);
+				con.add(SECOND, PREDICATE, VF.createLiteral("2020-02-29", XSD.DATE));
+				con.add(SECOND, PREDICATE, VF.createLiteral("2020-03-01T00:00:00.00Z", XSD.DATETIMESTAMP));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var year = query.formatted("SUM(YEAR(?o))");
+			var original = result(pinned, year);
+			for (int step = 0; step <= 7; step++) {
+				for (var con : connections) {
+					con.begin();
+					switch (step) {
+					case 1 -> {
+						con.remove(FIRST, PREDICATE, old);
+						con.add(FIRST, PREDICATE, next);
+					}
+					case 2 -> con.add(FIRST, PREDICATE, next, graph);
+					case 3 -> con.add(FIRST, PREDICATE, invalid);
+					case 4 -> con.remove(FIRST, PREDICATE, invalid);
+					case 5 -> con.add(FIRST, PREDICATE, external);
+					case 6 -> con.remove(FIRST, PREDICATE, external);
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				if (step == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (String operation : List.of("SUM(YEAR(?o))", "SUM(MONTH(?o))", "SUM(DAY(?o))",
+						"COUNT(TIMEZONE(?o))", "SUM(DISTINCT YEAR(?o))")) {
+					String text = query.formatted(operation);
+					assertThat(result(actual, text)).as("%s stage %d", operation, step)
+							.isEqualTo(result(generic, text));
+					var plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					if (step == 3 || step == 5 || operation.contains("DISTINCT")) {
+						assertThat(plan).doesNotContain("calendarSummariesActual=");
+					} else {
+						assertThat(plan).as("%s stage %d", operation, step)
+								.contains("calendarSummariesActual=1", "nativeExecutionPath=adjacencyCalendarSummary");
+					}
+				}
+			}
+			assertThat(result(pinned, year)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static BindingSet result(SailRepositoryConnection connection, String text) {
+		try (var rows = connection.prepareTupleQuery(text).evaluate()) {
+			return QueryResults.singleResult(rows);
+		}
+	}
 
 	@ParameterizedTest
 	@CsvSource({ "true, false", "false, false", "true, true", "false, true" })

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -127,6 +128,7 @@ final class LmdbNativeFactorizedRows {
 	int mergeStages;
 	boolean engagementRecorded;
 	boolean prefixOnlyTailFiltersClosed;
+	LmdbNativeJoinPrefix prefixObservation;
 
 	private LmdbNativeFactorizedRows(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
 			PrefixDepth[] prefixDepths, TailBranch[] branches, NativeBooleanFilter[] prefixOnlyTailFilters) {
@@ -384,6 +386,12 @@ final class LmdbNativeFactorizedRows {
 			branches[d - flatCount] = new TailBranch(pattern, role, keySlots, freshSlots, freshQuadPos, valueSlots,
 					valueQuadPos, branchFilters.toArray(new NativeBooleanFilter[0]),
 					pattern != null && pattern.rejectsNullContextAtBind());
+			if (n == 2 && flatCount == 1 && minimumFlatCount == 0 && seedMask == 0 && filters.length == 1
+					&& branchFilters.size() == 1 && order[0] instanceof PatternPlan driver
+					&& driver.o.isConstant() && driver.p.isConstant() && driver.s.hasSlot()
+					&& pattern != null && pattern.s.slot == driver.s.slot) {
+				branches[0].driverRows = driver.population.objectDegree();
+			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
 				branches[d - flatCount].lexicalMemory = KernelRuntime.AggregateMemory.forLedger(
@@ -767,14 +775,14 @@ final class LmdbNativeFactorizedRows {
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				derived.firstEdgeUnfiltered());
+				derived.firstEdgeUnfiltered(), branches);
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows, derived.firstEdgeUnfiltered());
+				emitCap, outputRows, derived.firstEdgeUnfiltered(), branches);
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
@@ -970,6 +978,9 @@ final class LmdbNativeFactorizedRows {
 							throw failure;
 						}
 						continue nextLoop;
+					}
+					if (owner.prefixObservation != null && !sawRefusal) {
+						owner.prefixObservation.counted(result.count);
 					}
 					if (result.count == 0L) {
 						clearEnumSlots();
@@ -1298,10 +1309,23 @@ final class LmdbNativeFactorizedRows {
 		final int[] valueQuadPos;
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
+		private boolean checkedMembership;
+		private long driverRows = -1;
+		private int probesBeforeFilter;
+		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
+		private LmdbNativeStructuralFilter.MaskTree membership;
+		private NativeLmdbQuerySource.NativeAdjacency incoming;
+		private LmdbQueryMemoryManager.Reservation membershipMemory;
+		private long pairMask;
+		private int sampledPairs;
+		private long pairSketch;
+		private long[] pairAnswers;
+		private LmdbQueryMemoryManager.Reservation pairMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
 		final GroupKey probeKey;
 		FactorizedTail.MemoBudget memoBudget;
 		NativeLmdbQuerySource.NativeProbe probe;
+		private PatternCursor probeCursor;
 		long[] enumScratch;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
@@ -1324,6 +1348,51 @@ final class LmdbNativeFactorizedRows {
 			this.filters = filters;
 			this.rejectNullContext = rejectNullContext;
 			this.probeKey = new GroupKey(new long[keySlots.length]);
+			if (pattern != null && filters.length == 1 && pattern.o.hasSlot()
+					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0
+					&& LmdbNativeStructuralPlan.inspect(filters[0]) instanceof LmdbNativeCompiledBoolean scalar) {
+				long reads = scalar.lexicalPairMask();
+				long prefix = reads & ~(1L << pattern.o.slot);
+				if (Long.bitCount(prefix) == 1
+						&& Arrays.binarySearch(keySlots, Long.numberOfTrailingZeros(prefix)) >= 0
+						&& filters[0].batchReadMask() == reads) {
+					pairMask = reads;
+				}
+			}
+		}
+
+		private void openProbe(RowState row) throws IOException {
+			if (probe == null) {
+				probe = row.source.newProbe(row.cursorCancellation());
+				// Sequential tail scans close each iterator before the next probe resets this wrapper.
+				probeCursor = new PatternCursor();
+			}
+			if (checkedMembership) {
+				if (probesBeforeFilter > 0 && --probesBeforeFilter == 0) {
+					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
+					if (postingFilter != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+					}
+				}
+				return;
+			}
+			checkedMembership = true;
+			if (filters.length != 1 || !pattern.o.hasSlot() || pattern.o.isConstant()
+					|| Arrays.binarySearch(freshSlots, pattern.o.slot) < 0) {
+				return;
+			}
+			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);
+			if (membership == null) {
+				// A known small prefix can be nearly exhausted by the time a posting opens.
+				// For larger drivers still require real probes, since the memo may serve repeated keys.
+				// Unknown or partitioned inputs retain the conservative delay.
+				probesBeforeFilter = driverRows < 0 ? 256 : driverRows >= 512 ? 64 : 0;
+			} else {
+				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
+				if (membershipMemory != null) {
+					incoming = probe.adjacency(pattern.p.constant, false);
+				}
+			}
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
@@ -1418,11 +1487,9 @@ final class LmdbNativeFactorizedRows {
 			if (!ensureEnumScratch(initialCapacity)) {
 				return TailResult.REFUSED;
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
+			openProbe(row);
 			long count = 0L;
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
 				while (true) {
 					int rows = cursor.fill(buffer, BATCH_ROWS);
 					if (rows == 0) {
@@ -1646,10 +1713,8 @@ final class LmdbNativeFactorizedRows {
 			if (lexical != null) {
 				return collectLexical(row);
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			openProbe(row);
+			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
 				boolean existsOnly = role == ROLE_EXISTS;
 				// without per-quad checks an existence probe needs exactly one record
 				int batchRows = existsOnly && filters.length == 0 && !rejectNullContext ? 1 : BATCH_ROWS;
@@ -1691,6 +1756,22 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
+				if (ok && postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
+					filters[0].recordPageOutcome(false, 1);
+					return false;
+				}
+				if (ok && incoming != null) {
+					int decision = membership.probe(incoming, row.slots[pattern.o.slot]);
+					if (decision != 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
+						filters[0].recordPageOutcome(decision > 0, 1);
+						return decision > 0;
+					}
+				}
+				if (ok && pairMask != 0) {
+					return acceptPair(row);
+				}
 				for (int f = 0; f < filters.length && ok; f++) {
 					ok = filters[f].accept(row);
 				}
@@ -1698,6 +1779,42 @@ final class LmdbNativeFactorizedRows {
 			} finally {
 				row.rollback(mark);
 			}
+		}
+
+		// Tail results depend on the subject too. Only reuse the pure FILTER outcome, never the
+		// matching bindings or their multiplicity. The first 32 actual pairs price the optional table.
+		private boolean acceptPair(RowState row) {
+			var filter = filters[0];
+			int left = Long.numberOfTrailingZeros(pairMask);
+			int right = Long.numberOfTrailingZeros(pairMask & (pairMask - 1));
+			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.hashedExpressionDomains
+					|| row.summaryCell(left) != null || row.summaryCell(right) != null
+					|| (row.boundMask() & pairMask) != pairMask) {
+				pairMask = 0;
+				return filter.accept(row);
+			}
+			long x = row.slots[left];
+			long y = row.slots[right];
+			int bucket = LmdbNativeCompiledBoolean.pairBucket(x, y);
+			if (pairAnswers == null) {
+				if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+					pairSketch |= 1L << bucket;
+					if (!LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch)) {
+						pairMask = 0;
+					}
+					return filter.accept(row);
+				}
+				pairMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(NativeLexicalPairMemo.BYTES);
+				if (pairMemory == null) {
+					pairMask = 0;
+					return filter.accept(row);
+				}
+				pairAnswers = new long[NativeLexicalPairMemo.WORDS];
+			}
+			int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, x, y);
+			return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, row, filter)
+					: NativeLexicalPairMemo.store(pairAnswers, at, x, y, filter.accept(row));
 		}
 
 		private void dropEnumScratch() {
@@ -1721,6 +1838,7 @@ final class LmdbNativeFactorizedRows {
 			Throwable failure = null;
 			NativeLmdbQuerySource.NativeProbe ownedProbe = probe;
 			probe = null;
+			probeCursor = null;
 			if (ownedProbe != null) {
 				try {
 					ownedProbe.close();
@@ -1728,6 +1846,12 @@ final class LmdbNativeFactorizedRows {
 					failure = addCloseFailure(failure, problem);
 				}
 			}
+			incoming = null;
+			failure = KernelRuntime.closeResource(postingFilter, failure);
+			postingFilter = null;
+			failure = KernelRuntime.closeResource(membershipMemory, failure);
+			pairAnswers = null;
+			failure = KernelRuntime.closeResource(pairMemory, failure);
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;
 			long ownedReservedValues = reservedValues;

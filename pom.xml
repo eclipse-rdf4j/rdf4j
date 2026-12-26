@@ -108,8 +108,22 @@
 		<rdf4j.test.tmpDirectory>${project.build.directory}/tmp</rdf4j.test.tmpDirectory>
 		<skipTests>false</skipTests>
 		<argLine />
+		<rdf4j.vector.args />
 	</properties>
 	<profiles>
+		<!-- JDK 25 distributions may omit jmods. Use the installed module's legal directory
+		     as a conservative hint. Override with -Drdf4j.vector.args= for a different fork JDK. -->
+		<profile>
+			<id>vector-api</id>
+			<activation>
+				<file>
+					<exists>${java.home}/legal/jdk.incubator.vector</exists>
+				</file>
+			</activation>
+			<properties>
+				<rdf4j.vector.args>--add-modules=jdk.incubator.vector</rdf4j.vector.args>
+			</properties>
+		</profile>
 		<profile>
 			<id>workspace-build-root</id>
 			<activation>
@@ -1456,7 +1470,7 @@
 					<version>3.6.1</version>
 					<configuration>
 						<!-- Prepend JaCoCo agent args when profile 'jacoco' sets @{argLine} -->
-						<argLine>@{argLine} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
+						<argLine>@{argLine} ${rdf4j.vector.args} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
 						<systemPropertyVariables>
 							<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 							<rdf4j.test.tmpDirectory>${rdf4j.test.tmpDirectory}</rdf4j.test.tmpDirectory>
@@ -1471,7 +1485,7 @@
 						<forkCount>1</forkCount>
 						<reuseForks>true</reuseForks>
 						<!-- Prepend JaCoCo agent args when profile 'jacoco' sets @{argLine} -->
-						<argLine>@{argLine} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
+						<argLine>@{argLine} ${rdf4j.vector.args} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
 						<systemPropertyVariables>
 							<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 							<rdf4j.test.tmpDirectory>${rdf4j.test.tmpDirectory}</rdf4j.test.tmpDirectory>

@@ -169,9 +169,9 @@ class LmdbAdjacencyApplierCutoverTest {
 		var options = LmdbDirectAdjacencyOptions.resolve(config, 8L << 30, name -> null, 1);
 		try (var triples = new TripleStore(dataDir, config, null) {
 			@Override
-			boolean hasTriples(TxnManager.Txn txn, long subj, long pred, long obj, long context, boolean explicit)
+			long countTriples(TxnManager.Txn txn, long subj, long pred, long obj, long context, boolean explicit)
 					throws IOException {
-				boolean present = super.hasTriples(txn, subj, pred, obj, context, explicit);
+				long count = super.countTriples(txn, subj, pred, obj, context, explicit);
 				if (explicit && subj == -1 && pred == -1 && obj == -1 && context == -1
 						&& armed.compareAndSet(true, false)) {
 					// The build family has pinned every sibling and read the explicit plane.
@@ -183,7 +183,7 @@ class LmdbAdjacencyApplierCutoverTest {
 						throw new IOException(e);
 					}
 				}
-				return present;
+				return count;
 			}
 		}; var direct = new LmdbDirectAdjacencyStore(triples, null, new AtomicBoolean(false), options)) {
 			tripleStore = triples;

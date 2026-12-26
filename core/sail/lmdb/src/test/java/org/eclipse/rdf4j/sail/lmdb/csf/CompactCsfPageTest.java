@@ -24,6 +24,46 @@ import org.junit.jupiter.api.Test;
 class CompactCsfPageTest {
 
 	@Test
+	void pendingPageDoesNotRetainIndependentHighWaterMarks() {
+		var data = new CsfPageData();
+		for (int phase = 0; phase < 4; phase++) {
+			long[] neighbors = data.neighbors;
+			long[] contexts = data.contexts;
+			boolean wide = phase % 2 == 0;
+			int rows = wide ? 4 : 16;
+			for (int row = 0; row < rows; row++) {
+				data.beginRow(row + 1);
+				for (int i = 0; i < 1024; i++) {
+					data.appendPair(wide ? i + 1 : 1, wide ? 0 : i, wide || i == 0);
+				}
+				data.endRow();
+				long capacity = data.rows.length * 20L + data.neighbors.length * 16L + data.contexts.length * 8L + 8;
+				assertThat(capacity).as("page payload bytes after phase %s row %s", phase, row)
+						.isLessThanOrEqualTo(200L << 10);
+			}
+			assertThat(data.roughBytes()).isGreaterThanOrEqualTo(128L << 10);
+			var view = new CsfPageData.View();
+			view.whole(data);
+			assertThat(view.quadCount).isEqualTo(rows * 1024);
+			for (int row = 0; row < rows; row++) {
+				assertThat(view.row(row)).isEqualTo(row + 1);
+				assertThat(view.rowQuadCount(row)).isEqualTo(1024);
+				int fiber = view.rowFiberStart(row) + view.rowFiberCount(row) - 1;
+				assertThat(view.neighbor(fiber)).isEqualTo(wide ? 1024 : 1);
+				assertThat(view.fiberContextCount(fiber)).isEqualTo(wide ? 1 : 1024);
+				assertThat(view.context(view.fiberContextStart(fiber) + view.fiberContextCount(fiber) - 1))
+						.isEqualTo(wide ? 0 : 1023);
+			}
+			if (phase >= 2) {
+				// Both shapes fit together once we drop excess geometric growth.
+				assertThat(data.neighbors == neighbors).as("reused neighbor storage").isTrue();
+				assertThat(data.contexts == contexts).as("reused context storage").isTrue();
+			}
+			data.clear();
+		}
+	}
+
+	@Test
 	void rewriteEncoderBorrowsOnlyWholePages() {
 		CsfPageData source = new CsfPageData();
 		for (int i = 1; i <= 2; i++) {

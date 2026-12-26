@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
@@ -433,12 +434,27 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	final long readMask;
 	long observedRows;
 	boolean closed;
+	private final PatternPlan labels;
+	private final PatternPlan sharedLabels;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	private LmdbNativeLexicalCandidates.MembershipFilter membership;
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row) {
 		this(arg, filter, row, LmdbNativeSpecialization.allSlotsMask(row.slots.length));
 	}
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask) {
+		this(arg, filter, row, readMask, null);
+	}
+
+	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask, PatternPlan labels) {
+		this(arg, filter, row, readMask, labels, null);
+	}
+
+	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask, PatternPlan labels,
+			PatternPlan sharedLabels) {
+		this.labels = labels;
+		this.sharedLabels = sharedLabels;
 		this.arg = arg;
 		this.filter = filter;
 		this.row = row;
@@ -453,6 +469,35 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		return arg;
 	}
 
+	// Keep the filter after both mandatory producers. A learned truth mask is local to
+	// one object domain, even when both sides bind the same ID at different ranks.
+	static BatchCursor wrapSharedKey(BatchCursor arg, MaskedFilter[] filters, RowState row,
+			long keys, PatternPlan left, PatternPlan right) {
+		if (filters.length == 1 && !row.encounterOrderRequired && !row.hashedExpressionDomains
+				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row)) {
+			var key = filters[0];
+			int slot = Long.numberOfTrailingZeros(key.mask);
+			if (Long.bitCount(key.mask) == 1 && (key.mask & keys) != 0 && left.o.slot == slot
+					&& right.o.slot == slot && key.filter.capabilities().replaySafe()
+					&& key.filter.capabilities().correlationReads() == key.mask
+					&& key.filter.batchReadMask() == key.mask) {
+				return new FilterBatchCursor(arg, key.filter, row, key.mask, left, right);
+			}
+		}
+		return wrapAll(arg, filters, row);
+	}
+
+	// A preceding key filter can thin or fully reject batches. Price against the first
+	// nonempty surviving selection and never start a posting on a hash fallback.
+	private boolean activeJoin() {
+		BatchCursor input = arg;
+		while (input instanceof FilterBatchCursor preceding) {
+			input = preceding.arg;
+		}
+		return input instanceof MergeJoinBatchCursor
+				|| input instanceof HashJoinBatchCursor hash && hash.fallback == null;
+	}
+
 	@Override
 	public int fill(NativeBatch batch) throws IOException {
 		if (closed) {
@@ -462,7 +507,40 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
+			boolean first = observedRows == 0 && labels != null && activeJoin();
 			observedRows += batch.selectedCount;
+			if (first) {
+				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
+				if (membership == null && sharedLabels != null) {
+					membership = LmdbNativeLexicalCandidates.MembershipFilter.open(sharedLabels, filter, row, batch);
+				}
+			}
+			if (membership != null) {
+				if (membership.screen(batch, labels.o.slot, row, filter)) {
+					NativeBatch.FILTER_BATCHES.incrementAndGet();
+					if (batch.selectedCount > 0) {
+						return batch.selectedCount;
+					}
+					continue;
+				}
+				// The input is untouched. Only a fresh object slot may use an ordinary posting.
+				var declined = membership;
+				membership = null;
+				declined.close();
+				first = true;
+			}
+			if (first && sharedLabels == null) {
+				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
+				if (posting != null) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+				}
+			}
+			if (posting != null) {
+				posting.screen(batch, labels.o.slot, row, filter);
+				if (batch.selectedCount == 0) {
+					continue;
+				}
+			}
 			int accepted = LmdbNativeSpecialization.applyFilter(batch, row, filter, observedRows, readMask, threshold);
 			NativeBatch.FILTER_BATCHES.incrementAndGet();
 			if (accepted > 0) {
@@ -501,6 +579,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		} finally {
 			System.arraycopy(entrySlots, 0, row.slots, 0, entrySlots.length);
 			row.recomputeBoundMask();
+			failure = KernelRuntime.closeResource(membership, failure);
+			failure = KernelRuntime.closeResource(posting, failure);
 		}
 		if (failure instanceof RuntimeException runtimeException) {
 			throw runtimeException;

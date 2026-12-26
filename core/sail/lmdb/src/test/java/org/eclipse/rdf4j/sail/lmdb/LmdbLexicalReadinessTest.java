@@ -17,23 +17,35 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbLexicalReadinessTest {
-	private final CountDownLatch started = new CountDownLatch(1);
+	private CountDownLatch started = new CountDownLatch(1);
 	private final CountDownLatch release = new CountDownLatch(1);
 
 	private boolean fail;
@@ -89,19 +101,176 @@ class LmdbLexicalReadinessTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalProgressValues", value = "512")
+	void reportsLiteralRowsAtChunkBoundaries(@TempDir File directory) throws Exception {
+		checkProgress(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalProgressValues", value = "0")
+	void disabledProgressStillReportsFinalLiteralRows(@TempDir File directory) throws Exception {
+		checkProgress(directory, false);
+	}
+
+	private static long metric(String summary, String name) {
+		return Long.parseLong(summary.split(" " + name + "=")[1].split(" ")[0]);
+	}
+
+	private void checkProgress(File directory, boolean enabled) throws Exception {
+		// A live seed commit can start another build and retain an earlier snapshot
+		// while the lexical worker logs the repository's shared memory account.
+		var seed = new SailRepository(new LmdbStore(directory,
+				new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false)));
+		try (var connection = seed.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 3000; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				connection.add(subject, RDF.TYPE, RDF.BAG);
+				connection.add(subject, RDF.VALUE, vf.createLiteral("label-" + i, "en"));
+				connection.add(subject, RDF.VALUE, vf.createLiteral("label-" + i, "en"), RDF.BAG);
+			}
+			connection.commit();
+		} finally {
+			seed.shutDown();
+		}
+
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var store = gatedStore(directory);
+		var events = new ListAppender<ILoggingEvent>() {
+			private volatile LmdbStore.DirectAdjacencyStatus statusAtLog;
+
+			@Override
+			protected void append(ILoggingEvent event) {
+				super.append(event);
+				// The background checkpoint writer can change both counters as soon as lexical work finishes.
+				if (event.getFormattedMessage().startsWith("Adjacency lexical memory: ")) {
+					statusAtLog = store.getStatus().directAdjacency().orElseThrow();
+				}
+			}
+		};
+		var repository = new SailRepository(store);
+		try {
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			repository.init();
+			assertThat(store.awaitDirectAdjacencyReady(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+			var base = direct.applierStateForTest().base();
+			release.countDown();
+			base.awaitLexicalForTest();
+			var messages = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+			var progress = messages.stream()
+					.filter(line -> line.startsWith("Adjacency lexical progress: "))
+					.map(line -> Long.parseLong(line.split("literalRows=")[1].split(" ")[0]))
+					.toList();
+			if (enabled) {
+				assertThat(progress).isNotEmpty()
+						.isSorted()
+						.doesNotHaveDuplicates()
+						.allMatch(rows -> rows >= 512 && rows <= 3000);
+			} else {
+				assertThat(progress).isEmpty();
+			}
+			String summary = messages.stream()
+					.filter(line -> line.startsWith("Adjacency lexical: ") && line.endsWith(" literalRows=3000"))
+					.findFirst()
+					.orElseThrow();
+			assertThat(summary).contains(" seekStarts=", " seekRewinds=", " seekWarmup=", " seekBackoff=",
+					" seekMisses=", " advanceHits=", " failedAdvances=", " namespaceReads=", " overlayHits=");
+			assertThat(summary).contains(" anchorFeatureBlocks=0 anchorFeatureGroups=0 anchorFeatureEvents=0 ",
+					"anchorResidualGroups=0 anchorResidualEvents=0 ");
+			long starts = metric(summary, "seekStarts");
+			long hits = metric(summary, "advanceHits");
+			long misses = metric(summary, "seekMisses");
+			long wasted = metric(summary, "failedAdvances");
+			assertThat(metric(summary, "seeks")).isEqualTo(starts + metric(summary, "seekRewinds")
+					+ metric(summary, "seekWarmup") + metric(summary, "seekBackoff") + misses);
+			assertThat(metric(summary, "dictionaryReads")).isEqualTo(metric(summary, "seeks") + hits
+					+ metric(summary, "recordReuses") + metric(summary, "overlayHits"));
+			assertThat(wasted).isBetween(misses, 16 * misses);
+			assertThat(metric(summary, "advances") - wasted).isBetween(hits, 16 * hits);
+			assertThat(metric(summary, "namespaceReads")).isPositive();
+			var status = events.statusAtLog;
+			assertThat(status).isNotNull();
+			assertThat(messages.subList(messages.indexOf(summary) + 1, messages.size()))
+					.anySatisfy(line -> {
+						assertThat(line).startsWith("Adjacency lexical memory: ").contains("repository=", "byKind=");
+						assertThat(metric(line, "memoryUsedBytes")).isEqualTo(status.totalChargedBytes());
+						assertThat(metric(line, "highWaterBytes")).isEqualTo(status.highWaterBytes());
+						assertThat(metric(line, "maxBytes")).isEqualTo(status.effectiveMaxBytes());
+					});
+			assertThat(messages)
+					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
+							&& line.contains(" trigramIndexes=0 missingBlocks=0 anchorBytes=0 ")
+							&& line.contains(" incompleteBuckets=0 searchHeapRefusals=0 searchBudgetRefusals=0 ")
+							&& line.contains(" anchorGroups=0 anchorEvents=0 anchorPackedSegments=0 ")
+							&& line.contains(" anchorPackedBytes=0 anchorArrayBytes=0 anchorSlackBytes=0 ")
+							&& line.contains(" saturatedBuckets=0 refusedBuckets=0 bothCauses=0 discardedBuckets=0 ")
+							&& line.endsWith(" literalRows=3000"));
+		} finally {
+			release.countDown();
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(1, directory);
+		assertReplacementIsSummarized(1, directory, Replacement.LENGTH);
 	}
 
 	/** The rewritten row spans whole pages, whose raw IDs all stay the same. */
 	@Test
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void coalescedReplacementOfWholePagesCannotReuseLexicalFacts(@TempDir File directory) throws Exception {
-		assertReplacementIsSummarized(12_000, directory);
+		assertReplacementIsSummarized(12_000, directory, Replacement.LENGTH);
 	}
 
-	private static void assertReplacementIsSummarized(int subjects, File directory) throws Exception {
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void recycledLanguageWinnerMovesFromMaximumToMinimum(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, Replacement.LANGUAGE);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void recycledDigitIdCannotHideANewMatch(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, Replacement.DIGITS);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void recycledIdMovesBetweenHanPairsAndDigitWindows(@TempDir File directory) throws Exception {
+		assertReplacementIsSummarized(1, directory, Replacement.DIGITS_AND_HAN);
+	}
+
+	private enum Replacement {
+		LENGTH,
+		LANGUAGE,
+		DIGITS,
+		DIGITS_AND_HAN
+	}
+
+	private static void assertReplacementIsSummarized(int subjects, File directory, Replacement kind) throws Exception {
+		boolean language = kind == Replacement.LANGUAGE;
+		boolean han = kind == Replacement.DIGITS_AND_HAN;
+		boolean digits = kind == Replacement.DIGITS || han;
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
@@ -109,7 +278,7 @@ class LmdbLexicalReadinessTest {
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
-				.setDirectAdjacencyMaxBytes(256L << 20);
+				.setDirectAdjacencyMaxBytes((digits ? 512L : 256L) << 20);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -117,12 +286,24 @@ class LmdbLexicalReadinessTest {
 			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			var vf = connection.getValueFactory();
 			var property = vf.createIRI("urn:p");
-			var original = vf.createLiteral("original label");
-			var replacement = vf.createLiteral("!replacement, this is a longer label");
+			var original = language ? vf.createLiteral("original label", "en")
+					: vf.createLiteral(digits ? "inventory-8884-old" : "original label");
+			var replacement = language ? vf.createLiteral("!replacement", "en")
+					: vf.createLiteral(digits ? "inventory-7773-new" : "!replacement, this is a longer label");
+			if (han) {
+				original = vf.createLiteral("inventory-8884-old東京");
+				replacement = vf.createLiteral("inventory-7773-new京都");
+			}
 			int expected = subjects * replacement.getLabel().length();
 			connection.begin();
-			for (int i = 1; i <= 32; i++) {
-				var label = vf.createLiteral("initial label " + i);
+			int labels = digits ? 262_144 : language ? 65_536 : 32;
+			for (int i = 1; i <= labels; i++) {
+				var label = language ? vf.createLiteral("initial label " + i, "en")
+						: vf.createLiteral(digits ? "inventory-0000-" + Integer.toString(i, 36) : "initial label " + i);
+				if (han && i == 1) {
+					// Both probes have a real posting before replacement, so a stale list can hide the new hit.
+					label = vf.createLiteral("inventory-0000-東京都");
+				}
 				connection.add(vf.createIRI("urn:s:" + i), property, label);
 				expected += label.getLabel().length();
 			}
@@ -135,6 +316,14 @@ class LmdbLexicalReadinessTest {
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
 			assertThat(direct.rebuildNowForTest()).isTrue();
+			if (digits) {
+				assertDigitReplacement(connection, false);
+				if (han) {
+					assertHanReplacement(connection, false);
+				}
+			} else if (language) {
+				assertLanguageWinners(connection, vf.createLiteral("initial label 1", "en"), original, true);
+			}
 			long id = values.getId(original);
 			assertThat(id).isPositive();
 			// Apply the two commits together. Their raw quads match, but the label has changed.
@@ -164,12 +353,221 @@ class LmdbLexicalReadinessTest {
 			}
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-			assertReplacementFacts(connection, expected, subjects);
-			direct.consolidateNowForTest();
-			assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
-			assertReplacementFacts(connection, expected, subjects);
+			for (boolean fold : new boolean[] { false, true }) {
+				if (fold) {
+					direct.consolidateNowForTest();
+					assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				}
+				if (digits) {
+					assertDigitReplacement(connection, true);
+					if (han) {
+						assertHanReplacement(connection, true);
+					}
+				} else if (language) {
+					assertLanguageWinners(connection, replacement, vf.createLiteral("initial label 9999", "en"), false);
+				} else {
+					assertReplacementFacts(connection, expected, subjects);
+				}
+			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
+	void soleRefusedHanPairDrivesAnUnpricedFilter(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account = null;
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:p");
+			var first = vf.createIRI("urn:first");
+			var second = vf.createIRI("urn:second");
+			var known = vf.createLiteral("東京!", "ja");
+			var missed = vf.createLiteral("東京", "ja");
+			connection.add(first, label, known);
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				// One scalar per distinct dictionary value. No sibling pair or triple can drive this query.
+				connection.add(first, label, vf.createLiteral(String.valueOf((char) (0x4e00 + i)), "ja"));
+			}
+			connection.commit();
+			connection.begin();
+			connection.add(first, label, missed);
+			connection.add(second, label, missed);
+			// Keep decoys on both sides even if the failed ID starts a tile.
+			for (int i = 2048; i < 2560; i++) {
+				connection.add(first, label, vf.createLiteral(String.valueOf((char) (0x4e00 + i)), "ja"));
+			}
+			connection.commit();
+
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			var values = backing.valueStore();
+			long failed = values.getId(missed);
+			long funded = values.getId(known);
+			int shift = ValueIds.physicalType(failed) == ValueIds.T_CORE_LITERAL
+					? ValueIds.CORE_LITERAL_ORDINAL_SHIFT
+					: 8;
+			long tileMask = ~(255L << shift);
+			assertThat(failed & tileMask).isNotEqualTo(funded & tileMask);
+			assertThat(direct.buildNowForTest()).isTrue();
+			int expected = 1;
+			try (var dictionary = values.tryLexicalBuildSnapshot();
+					var pin = direct.acquire(direct.snapshotMetrics().currentDataRevision);
+					var reader = dictionary.openWorker(() -> false)) {
+				var base = pin.base();
+				assertThat(base.summaries()).isNull();
+				int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				long ordinal = base.bindPredicate(values.getId(label));
+				assertThat(ordinal).isZero();
+				var keys = base.keyDomain(ordinal, plane);
+				assertThat(keys.keyCount()).isEqualTo(2562);
+				// Assemble the real lexical table before attaching it. The isolated writer has no
+				// preallocated segment, so its first pair needs a fresh charge even in the same group.
+				var table = LmdbPageSummaries.create(1, account);
+				boolean attached = false;
+				try {
+					var ordinary = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+					try (var isolated = new LmdbLanguageHistogram.Worker(account, 4, ordinary, slot -> true)) {
+						var complete = ordinary.characters(plane);
+						var partial = isolated.characters(plane);
+						var pages = keys.pageCursor();
+						int page = 0;
+						while (pages.advance()) {
+							reader.reset();
+							for (int i = 0; i < pages.roots(); i++) {
+								long id = pages.rootAt(i);
+								if ((id & tileMask) == (failed & tileMask)) {
+									expected++;
+								}
+								reader.collectCharacters(id == failed ? partial : complete);
+								if (id == failed) {
+									account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+								}
+								try {
+									assertThat(reader.accept(id, pages.rootQuadCount(i))).isTrue();
+								} finally {
+									account.clearRefusalForTest();
+								}
+							}
+							long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+							reader.write(words, 0);
+							assertThat(table.install(plane, keys.pageCount(), page++, words, 0)).isTrue();
+						}
+						var domain = table.plane(plane);
+						domain.characters = isolated.combineCharacters(plane, 2563);
+						assertThat(domain.characters).isNotNull();
+						domain.bytes += domain.characters.bytes();
+						table.bytes += domain.characters.bytes();
+						var layout = new LmdbLexicalAnchors.Layout();
+						domain.characters.recordAnchorLayout(layout);
+						assertThat(layout.refusedBuckets).isOne();
+						assertThat(domain.characters.profile("東京", false)).isNull();
+						assertThat(domain.characters.candidates("東京", false)).isNull();
+						assertThat(domain.characters.candidateBatches("東京", false, null)).isNull();
+					}
+					base.attachSummaries(table);
+					attached = true;
+				} finally {
+					if (!attached) {
+						table.close();
+					}
+				}
+			}
+			assertThat(expected).isBetween(3, 257);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?v WHERE { ?s <urn:p> ?v FILTER(CONTAINS(STR(?v), '東京')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			var plan = query.explain(Explanation.Level.Telemetry);
+			assertThat(plan.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			var metrics = plan.toGenericPlanNode();
+			assertThat(metrics.getLongMetricActual("lexicalRefusedWindowsActual")).isOne();
+			assertThat(metrics.getLongMetricActual("lexicalIncompleteWithStreamActual")).isOne();
+			assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo((long) expected);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> List.of(row.getValue("s"), row.getValue("v"))).toList())
+						.containsExactlyInAnyOrder(List.of(first, known), List.of(first, missed),
+								List.of(second, missed));
+			}
+		} finally {
+			repository.shutDown();
+			if (account != null) {
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		}
+	}
+
+	private static void assertHanReplacement(SailRepositoryConnection connection, boolean replaced) {
+		for (String token : List.of("東京", "京都")) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?v WHERE { ?s <urn:p> ?v "
+					+ "FILTER(CONTAINS(STR(?v), '" + token + "')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			boolean hit = replaced == token.equals("京都");
+			String stable = "urn:s:1 inventory-0000-東京都";
+			String current = "urn:same:0 " + (replaced ? "inventory-7773-new京都" : "inventory-8884-old東京");
+			if (!replaced) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateIdsActual=" + (hit ? 2 : 1) + "\\b");
+			}
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream()
+						.map(row -> row.getValue("s").stringValue() + " "
+								+ row.getValue("v").stringValue())
+						.toList())
+								.containsExactlyInAnyOrderElementsOf(hit ? List.of(stable, current) : List.of(stable));
+			}
+		}
+	}
+
+	private static void assertDigitReplacement(SailRepositoryConnection connection, boolean replaced) {
+		for (String token : List.of("8884", "7773")) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s WHERE { ?s <urn:p> ?v "
+					+ "FILTER(CONTAINS(LCASE(STR(?v)), '-" + token + "-')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			if (!replaced && token.equals("8884")) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.contains("LEXICAL_CANDIDATES", "lexicalCandidateIdsActual=1");
+			}
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("s").stringValue()).toList())
+						.isEqualTo(replaced == token.equals("7773") ? List.of("urn:same:0") : List.of());
+			}
+		}
+	}
+
+	private static void assertLanguageWinners(SailRepositoryConnection connection, Literal low, Literal high,
+			boolean requireSummary) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(
+				"SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) WHERE { ?s <urn:p> ?o }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		if (requireSummary) {
+			assertThat(query.explain(Explanation.Level.Telemetry).toString())
+					.contains("adjacencyLanguageExtremaHitsActual=1");
+		}
+		try (var rows = query.evaluate()) {
+			var row = rows.next();
+			assertThat(row.getValue("lo")).isEqualTo(low);
+			assertThat(row.getValue("hi")).isEqualTo(high);
+			assertThat(rows.hasNext()).isFalse();
 		}
 	}
 
@@ -231,6 +629,200 @@ class LmdbLexicalReadinessTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void overlappingIriPagesDecodeSharedSubjectsOnce(@TempDir File directory) throws Exception {
+		checkSharedIriPages(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void denseOutgoingPagesExtendToOverlappingSubjects(@TempDir File directory) throws Exception {
+		checkSharedIriPages(directory, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void staggeredSubjectPagesBoundScratchByActiveInputs(@TempDir File directory) throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var config = new LmdbStoreConfig("spoc,posc").setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			// Each successive page starts inside a different predicate's previous page.
+			for (int i = 0; i < 4096 + 3 * 128; i++) {
+				var subject = vf.createIRI("urn:d:" + (10000 + i));
+				for (int j = 0; j < 4; j++) {
+					if (i >= j * 128 && i < j * 128 + 4096) {
+						connection.add(subject, vf.createIRI("urn:p:" + j), RDF.BAG);
+					}
+				}
+			}
+			connection.commit();
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			assertThat(store.getBackingStore().directAdjacencyStore().rebuildNowForTest())
+					.isTrue();
+			String result = events.list.stream()
+					.map(ILoggingEvent::getFormattedMessage)
+					.filter(line -> line.startsWith("Adjacency lexical: ") && line.contains(" keys=16388 "))
+					.findFirst()
+					.orElseThrow();
+			assertThat(Long.parseLong(result.split("sharedIriRows=")[1].split(" ")[0])).isPositive();
+			assertThat(Long.parseLong(result.split("scratchBytes=")[1].split(" ")[0])).isLessThan(1L << 20);
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	private void checkSharedIriPages(File directory, boolean dense) throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
+		Level previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setValueOverlayEnabled(!dense)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			String low = "urn:a:" + "ø".repeat(300);
+			String high = "urn:z:😀";
+			connection.begin();
+			// Three dense pages cover [0,31], [16,47], [32,63]. The last page is disjoint.
+			for (int i = 0; i < (dense ? 96 : 64); i++) {
+				var subject = vf
+						.createIRI(dense ? "urn:d:" + (100 + i) : i == 17 ? low : i == 35 ? high : "urn:m:" + i);
+				for (int j = 0; j < 4; j++) {
+					if (dense && !(j == 3 ? i >= 64 : i >= 16 * j && i < 16 * j + 32)) {
+						continue;
+					}
+					connection.add(subject, vf.createIRI("urn:shared:" + j), RDF.BAG);
+				}
+				for (int j = 0; !dense && j < 40; j++) {
+					connection.add(RDF.BAG, RDF.VALUE, vf.createIRI("urn:gap:" + i + ":" + j));
+				}
+			}
+			connection.commit();
+			events.start();
+			logger.setLevel(Level.INFO);
+			logger.addAppender(events);
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			var base = direct.applierStateForTest().base();
+			var values = backing.valueStore();
+			for (int i = 0; i < 4; i++) {
+				var predicate = vf.createIRI("urn:shared:" + i);
+				long ordinal = base.bindPredicate(values.getId(predicate));
+				assertThat(base.keyDomain(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT).pageCount()).isOne();
+				long[] winners = new long[2];
+				assertThat(base.iriBounds(ordinal, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 0, winners)).isTrue();
+				if (dense) {
+					int start = i == 3 ? 164 : 100 + i * 16;
+					low = "urn:d:" + start;
+					high = "urn:d:" + (start + 31);
+				}
+				assertThat(winners).containsExactly(values.getId(vf.createIRI(low)), values.getId(vf.createIRI(high)));
+			}
+			assertThat(events.list.stream().map(ILoggingEvent::getFormattedMessage).toList())
+					.anyMatch(line -> line.startsWith("Adjacency lexical: ")
+							&& line.contains(dense ? " sharedIriRows=32 " : " sharedIriRows=192 "));
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	void equalWeightedLiteralPagesShareUntilOnePredicateChanges(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var extra = vf.createIRI("urn:extra");
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				for (int j = 0; j < 5; j++) {
+					var predicate = vf.createIRI("urn:p:" + j);
+					// Keep page fences and totals equal. Change one interior ID or move one extra copy.
+					var value = vf.createLiteral(j == 3 && i == 42 ? "different" : "name" + (1000 + i), "en");
+					connection.add(subject, predicate, value);
+					if (i == (j == 4 ? 94 : 93)) {
+						connection.add(extra, predicate, value);
+					}
+				}
+			}
+			connection.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(direct.snapshotMetrics().currentDataRevision)) {
+				var base = pin.state().base();
+				var table = base.summaries();
+				int[] slots = new int[5];
+				for (int j = 0; j < slots.length; j++) {
+					long id = backing.valueStore().getId(vf.createIRI("urn:p:" + j));
+					slots[j] = Math.toIntExact(base.bindPredicate(id)) * 4 + LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				}
+				for (int slot : slots) {
+					assertThat(base.keyDomain(slot / 4, slot % 4).pageCount()).isEqualTo(2);
+				}
+				var shared = table.plane(slots[0]);
+				assertThat(shared.sum).isEqualTo(2049L * 8);
+				assertThat(table.plane(slots[1])).isSameAs(shared);
+				assertThat(table.plane(slots[2])).isSameAs(shared);
+				assertThat(table.plane(slots[3])).isNotSameAs(shared);
+				assertThat(table.plane(slots[3]).sum).isEqualTo(shared.sum + 1);
+				assertThat(table.plane(slots[4])).isNotSameAs(shared);
+				assertThat(table.plane(slots[4]).sum).isEqualTo(shared.sum);
+
+				connection.add(extra, vf.createIRI("urn:p:1"), vf.createLiteral("name1000", "en"));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.consolidateNowForTest();
+				assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+				var next = direct.applierStateForTest().base().summaries();
+				assertThat(next.plane(slots[0])).isSameAs(shared);
+				assertThat(next.plane(slots[2])).isSameAs(shared);
+				assertThat(next.plane(slots[1]).sum).isEqualTo(2050L * 8);
+				assertThat(table.plane(slots[1]).sum).isEqualTo(2049L * 8);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void sparsePredicatePagesRetainTheirOwnWeightsAndWinners(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setValueOverlayEnabled(false)
 				.setInlineLiterals(false)
@@ -266,12 +858,41 @@ class LmdbLexicalReadinessTest {
 				long ordinal = base.bindPredicate(values.getId(vf.createIRI("urn:p:" + predicate)));
 				String prefix = "☃🌳" + "x".repeat(predicate) + "-";
 				long[] winners = new long[2];
-				assertThat(base.lexicalBounds(ordinal, in, 1, -1, winners, false)).isTrue();
+				// Parallel range boundaries can split even a small predicate across physical pages.
+				long pages = base.keyDomain(ordinal, in).pageCount();
+				assertThat(pages).isPositive();
+				assertThat(base.lexicalBounds(ordinal, in, pages, -1, winners, false)).isTrue();
 				assertThat(winners).containsExactly(values.getId(vf.createLiteral(prefix + 100)),
 						values.getId(vf.createLiteral(prefix + 131)));
-				assertThat(base.lexicalLengthSum(ordinal, in, 1, -1)).isEqualTo(33L * (6 + predicate));
+				assertThat(base.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(33L * (6 + predicate));
 			}
 		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@ClearSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY)
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "4")
+	void deferredWorkersCanOutnumberStructuralProducers(@TempDir File directory) throws Exception {
+		int processors = Runtime.getRuntime().availableProcessors();
+		System.setProperty(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY,
+				Integer.toString(Math.min(3, processors)));
+		seed(directory);
+		int expected = Math.min(4, LmdbDirectAdjacencyOptions.buildWorkerLimit(processors));
+		started = new CountDownLatch(expected);
+		var store = gatedStore(directory);
+		var repository = new SailRepository(store);
+		try {
+			repository.init();
+			assertThat(store.awaitDirectAdjacencyReady(10, TimeUnit.SECONDS)).isTrue();
+			started.await(10, TimeUnit.SECONDS);
+			assertThat(expected - started.getCount()).as("concurrent deferred workers").isEqualTo(expected);
+			release.countDown();
+			var base = store.getBackingStore().directAdjacencyStore().applierStateForTest().base();
+			assertThat(ApplierStepping.awaitCondition(() -> base.summaries() != null, 10, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			release.countDown();
 			repository.shutDown();
 		}
 	}

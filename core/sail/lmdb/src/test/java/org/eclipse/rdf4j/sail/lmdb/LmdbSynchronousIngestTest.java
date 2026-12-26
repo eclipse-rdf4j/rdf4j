@@ -1464,12 +1464,14 @@ class LmdbSynchronousIngestTest {
 				blocked.rollback();
 			}
 			fixture.store.getBackingStore().rollback();
+			var backing = fixture.store.getBackingStore();
 			shutdownAttempted = true;
 			RepositoryException shutdown = assertThrows(RepositoryException.class, fixture.repository::shutDown,
 					"an uncertain store must still close native resources before it is reopened");
 			SailException shutdownCause = cause(shutdown, SailException.class);
 			assertNotNull(shutdownCause);
 			assertTrue(shutdownCause.getMessage().contains("namespace commit outcome is uncertain"));
+			assertTrue(backing.nativeStoresClosed(), "both native stores must close before reopening");
 		} finally {
 			if (!shutdownAttempted) {
 				fixture.close();

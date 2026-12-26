@@ -54,7 +54,7 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 		this.rightSparse = rightSparse;
 		this.rightDoubles = rightDoubles;
 		List<Partition> built = new ArrayList<>();
-		long work = addSparsePartitions(built, DOUBLE_SPARSE, TYPE_SLOTS, leftDoubles.length);
+		long work = addSparsePartitions(built, DOUBLE_SPARSE, TYPE_SLOTS, 0, leftDoubles.length);
 		for (int type = 0; type < TYPE_SLOTS; type++) {
 			long[] ld = leftDense[type];
 			long[] rd = rightDense[type];
@@ -69,11 +69,13 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 					work = Math.addExact(work, addDensePartitions(built, type, start, end, words));
 				}
 			} else if (ls != null && rd != null) {
-				work = Math.addExact(work, addSparsePartitions(built, SPARSE_DENSE, type, ls.length));
+				work = Math.addExact(work,
+						addMixedPartitions(built, SPARSE_DENSE, type, ls, rightFirst[type], rightSpans[type]));
 			} else if (ld != null && rs != null) {
-				work = Math.addExact(work, addSparsePartitions(built, DENSE_SPARSE, type, rs.length));
+				work = Math.addExact(work,
+						addMixedPartitions(built, DENSE_SPARSE, type, rs, leftFirst[type], leftSpans[type]));
 			} else if (ls != null && rs != null) {
-				work = Math.addExact(work, addSparsePartitions(built, SPARSE_SPARSE, type, ls.length));
+				work = Math.addExact(work, addSparsePartitions(built, SPARSE_SPARSE, type, 0, ls.length));
 			}
 		}
 		partitions = built.toArray(new Partition[0]);
@@ -135,14 +137,32 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 		return words;
 	}
 
-	private static long addSparsePartitions(List<Partition> target, int mode, int type, int length) {
+	private static long addMixedPartitions(List<Partition> target, int mode, int type, long[] ids,
+			long first, int span) {
+		int end = ids.length;
+		// Unsigned ID order is ordinal order only within a single sign half. The ordinal drops the sign bit.
+		if (end == 0 || (ids[0] ^ ids[end - 1]) < 0) {
+			return addSparsePartitions(target, mode, type, 0, end);
+		}
+		long sign = ids[0] & Long.MIN_VALUE;
+		int from = lowerBound(ids, 0, end, sign | ValueIds.createId(type, first));
+		long limit = first + span;
+		if (limit < (1L << 56)) {
+			end = lowerBound(ids, from, end, sign | ValueIds.createId(type, limit));
+		}
+		return addSparsePartitions(target, mode, type, from, end);
+	}
+
+	private static long addSparsePartitions(List<Partition> target, int mode, int type, int start, int end) {
+		int length = end - start;
 		if (length == 0) {
 			return 0L;
 		}
-		int count = Math.min(MAX_PARTITIONS_PER_TYPE, length);
-		int stride = (length + count - 1) / count;
-		for (int from = 0; from < length; from += stride) {
-			target.add(new Partition(mode, type, from, Math.min(length, from + stride)));
+		int stride = 1 + (length - 1) / MAX_PARTITIONS_PER_TYPE;
+		for (int from = start; from < end;) {
+			int to = from + Math.min(end - from, stride);
+			target.add(new Partition(mode, type, from, to));
+			from = to;
 		}
 		return length;
 	}
@@ -178,9 +198,15 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 				rightDense[p.type], Math.toIntExact(p.from), Math.toIntExact(p.to));
 		case DENSE_SPARSE -> countSparseDense(rightSparse[p.type], leftFirst[p.type], leftSpans[p.type],
 				leftDense[p.type], Math.toIntExact(p.from), Math.toIntExact(p.to));
-		case SPARSE_SPARSE -> countSparseSparse(leftSparse[p.type], rightSparse[p.type], Math.toIntExact(p.from),
-				Math.toIntExact(p.to));
-		default -> countSparseSparse(leftDoubles, rightDoubles, Math.toIntExact(p.from), Math.toIntExact(p.to));
+		case SPARSE_SPARSE, DOUBLE_SPARSE -> {
+			PartitionCursor cursor = new PartitionCursor(p);
+			long count = 0L;
+			while (cursor.nextSparse()) {
+				count++;
+			}
+			yield count;
+		}
+		default -> throw new IllegalStateException("Unknown partition mode " + p.mode);
 		};
 	}
 
@@ -192,15 +218,19 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 	private long countDenseDense(int type, long start, long end) {
 		long count = 0L;
 		for (long ordinal = start; ordinal < end; ordinal += Long.SIZE) {
-			int width = Math.toIntExact(Math.min(Long.SIZE, end - ordinal));
-			long word = shiftedWord(leftDense[type], ordinal - leftFirst[type])
-					& shiftedWord(rightDense[type], ordinal - rightFirst[type]);
-			if (width != Long.SIZE) {
-				word &= (1L << width) - 1L;
-			}
-			count += Long.bitCount(word);
+			count += Long.bitCount(intersectionWord(type, ordinal, start, end));
 		}
 		return count;
+	}
+
+	private long intersectionWord(int type, long ordinal, long start, long end) {
+		if (((ordinal - start) & 0x3fff) == 0L) {
+			NativeLmdbQuerySource.checkpointCancellation();
+		}
+		long word = shiftedWord(leftDense[type], ordinal - leftFirst[type])
+				& shiftedWord(rightDense[type], ordinal - rightFirst[type]);
+		long remaining = end - ordinal;
+		return remaining >= Long.SIZE ? word : word & ((1L << remaining) - 1L);
 	}
 
 	private static long shiftedWord(long[] words, long bitOffset) {
@@ -216,6 +246,9 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 	private static long countSparseDense(long[] sparse, long first, int span, long[] dense, int from, int to) {
 		long count = 0L;
 		for (int i = from; i < to; i++) {
+			if (((i - from) & 255) == 0) {
+				NativeLmdbQuerySource.checkpointCancellation();
+			}
 			long offset = valueOrdinal(sparse[i]) - first;
 			if (offset >= 0L && offset < span && bitIsSet(dense, offset)) {
 				count++;
@@ -224,14 +257,30 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 		return count;
 	}
 
-	private static long countSparseSparse(long[] left, long[] right, int from, int to) {
-		long count = 0L;
-		for (int i = from; i < to; i++) {
-			if (unsignedBinarySearch(right, left[i]) >= 0) {
-				count++;
+	/** Skip a known smaller key. Stay linear for near peers and bracket longer gaps exponentially. */
+	private static int advance(long[] ids, int index, int end, long target) {
+		int low = index + 1;
+		if (low == end || Long.compareUnsigned(ids[low], target) >= 0) {
+			return low;
+		}
+		int step = 1;
+		while (step < end - low && Long.compareUnsigned(ids[low + step], target) < 0) {
+			low += step;
+			step <<= 1;
+		}
+		return lowerBound(ids, low + 1, low + Math.min(step, end - low), target);
+	}
+
+	private static int lowerBound(long[] ids, int low, int high, long target) {
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (Long.compareUnsigned(ids[mid], target) < 0) {
+				low = mid + 1;
+			} else {
+				high = mid;
 			}
 		}
-		return count;
+		return low;
 	}
 
 	private static long valueOrdinal(long id) {
@@ -266,48 +315,78 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 		private final Partition partition;
 		private long position;
 		private long nodeId;
+		private long pending;
+		private int opposite;
+		private int comparisons;
 
 		private PartitionCursor(Partition partition) {
 			this.partition = partition;
-			position = partition.from - 1L;
+			position = partition.from;
+			if (partition.mode == SPARSE_SPARSE || partition.mode == DOUBLE_SPARSE) {
+				long[] left = partition.mode == DOUBLE_SPARSE ? leftDoubles : leftSparse[partition.type];
+				long[] right = partition.mode == DOUBLE_SPARSE ? rightDoubles : rightSparse[partition.type];
+				opposite = lowerBound(right, 0, right.length, left[(int) position]);
+			}
+		}
+
+		private boolean nextSparse() {
+			long[] left = partition.mode == DOUBLE_SPARSE ? leftDoubles : leftSparse[partition.type];
+			long[] right = partition.mode == DOUBLE_SPARSE ? rightDoubles : rightSparse[partition.type];
+			while (position < partition.to && opposite < right.length) {
+				if ((comparisons++ & 255) == 0) {
+					NativeLmdbQuerySource.checkpointCancellation();
+				}
+				long a = left[(int) position];
+				long b = right[opposite];
+				int order = Long.compareUnsigned(a, b);
+				if (order < 0) {
+					position = advance(left, (int) position, (int) partition.to, b);
+				} else if (order > 0) {
+					opposite = advance(right, opposite, right.length, a);
+				} else {
+					nodeId = a;
+					position++;
+					opposite++;
+					return true;
+				}
+			}
+			return false;
 		}
 
 		@Override
 		public boolean next() {
-			while (++position < partition.to) {
-				switch (partition.mode) {
-				case DENSE_DENSE:
-					long leftOffset = position - leftFirst[partition.type];
-					long rightOffset = position - rightFirst[partition.type];
-					if (bitIsSet(leftDense[partition.type], leftOffset)
-							&& bitIsSet(rightDense[partition.type], rightOffset)) {
-						nodeId = ValueIds.createId(partition.type, position);
-						return true;
+			if (partition.mode == DENSE_DENSE) {
+				while (pending == 0L) {
+					if (position >= partition.to) {
+						return false;
 					}
-					break;
+					pending = intersectionWord(partition.type, position, partition.from, partition.to);
+					position += Long.SIZE;
+				}
+				nodeId = ValueIds.createId(partition.type, position - Long.SIZE + Long.numberOfTrailingZeros(pending));
+				pending &= pending - 1L;
+				return true;
+			}
+			if (partition.mode == SPARSE_SPARSE || partition.mode == DOUBLE_SPARSE) {
+				return nextSparse();
+			}
+			while (position < partition.to) {
+				if (((position - partition.from) & 255) == 0L) {
+					NativeLmdbQuerySource.checkpointCancellation();
+				}
+				int index = (int) position++;
+				switch (partition.mode) {
 				case SPARSE_DENSE:
-					nodeId = leftSparse[partition.type][Math.toIntExact(position)];
+					nodeId = leftSparse[partition.type][index];
 					if (containsDense(nodeId, rightFirst[partition.type], rightSpans[partition.type],
 							rightDense[partition.type])) {
 						return true;
 					}
 					break;
 				case DENSE_SPARSE:
-					nodeId = rightSparse[partition.type][Math.toIntExact(position)];
+					nodeId = rightSparse[partition.type][index];
 					if (containsDense(nodeId, leftFirst[partition.type], leftSpans[partition.type],
 							leftDense[partition.type])) {
-						return true;
-					}
-					break;
-				case SPARSE_SPARSE:
-					nodeId = leftSparse[partition.type][Math.toIntExact(position)];
-					if (unsignedBinarySearch(rightSparse[partition.type], nodeId) >= 0) {
-						return true;
-					}
-					break;
-				default:
-					nodeId = leftDoubles[Math.toIntExact(position)];
-					if (unsignedBinarySearch(rightDoubles, nodeId) >= 0) {
 						return true;
 					}
 					break;

@@ -14,23 +14,32 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atMostOnce;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
@@ -125,6 +134,288 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void alignedJoinConsumesSharedRanksWithoutCopyingRootKeys() {
+		try (var index = build()) {
+			assertThat(index.rootDomain(0, 0)).isNotNull().isSameAs(index.rootDomain(1, 0));
+			for (int left : new int[] { 0, 1 }) {
+				try (var a = directCursor(index, left, 0); var b = directCursor(index, 1 - left, 0)) {
+					var first = a.observePageCopies();
+					var second = b.observePageCopies();
+					assertThat(StructuralCountCursor.degreePlaneProduct(a, b)).isEqualTo(index.quadCount(1, 0));
+					assertThat(a.refill()).isFalse();
+					assertThat(b.refill()).isFalse();
+					assertThat(first.copiedRows).isZero();
+					assertThat(second.copiedRows).isZero();
+					assertThat(a.alignedBatches).isPositive();
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	void alignedJoinDotsPackedStartsWithoutRewritingBothColumns() {
+		try (var index = varyingWeights(1283, false)) {
+			var a = index.keyDomain(0, 0).pageCursor();
+			var b = index.keyDomain(1, 0).pageCursor();
+			long[] left = new long[1024];
+			long[] right = new long[1024];
+			int base = 0;
+			while (a.advance()) {
+				assertThat(b.advance()).isTrue();
+				assertThat(a.roots()).isEqualTo(b.roots());
+				long expected = 0;
+				for (int i = base; i < base + a.roots(); i++) {
+					expected += (1 + i % 2) * (1 + i / 2 % 2);
+				}
+				assertThat(a.alignedDegreeProduct(b, left, right)).isEqualTo(expected);
+				// The bulk decoder writes the original offsets once. Neither column needs another row-wise write.
+				long x = 0;
+				long y = 0;
+				for (int i = 0; i < a.roots(); i++) {
+					assertThat(left[i]).isEqualTo(x);
+					assertThat(right[i]).isEqualTo(y);
+					x += 1 + (base + i) % 2;
+					y += 1 + (base + i) / 2 % 2;
+				}
+				base += a.roots();
+			}
+			assertThat(b.advance()).isFalse();
+			assertThat(base).isEqualTo(1283);
+			checkDirectProduct(index, 320 * 9 + 5, 2);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "true")
+	void alignedDegreePlanesRetainExactWeights() {
+		checkVaryingProduct(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.degreePlanes", value = "false")
+	void alignedSeparateContextCountsRetainExactWeights() {
+		checkVaryingProduct(true);
+	}
+
+	private static void checkVaryingProduct(boolean contexts) {
+		try (var index = varyingWeights(259, contexts)) {
+			var b = index.keyDomain(1, 0).pageCursor();
+			assertThat(b.advance()).isTrue();
+			assertThat(b.hasUnitFiberWeights()).isEqualTo(!contexts);
+			if (!contexts) {
+				assertThat(b.copyRootDegreePlanes(new long[259], new long[259])).isOne();
+			}
+			// Every four rows contribute 1 + 2 + 2 + 4, with the last three contributing 5.
+			checkDirectProduct(index, 64 * 9 + 5, 1);
+		}
+	}
+
+	private static void checkDirectProduct(ImmutablePagedQuadCsfIndex index, int expected, int batches) {
+		for (int left = 0; left < 2; left++) {
+			try (var first = directCursor(index, left, 0); var second = directCursor(index, 1 - left, 0)) {
+				var firstCopies = first.observePageCopies();
+				var secondCopies = second.observePageCopies();
+				assertThat(StructuralCountCursor.degreePlaneProduct(first, second)).isEqualTo(expected);
+				assertThat(first.alignedBatches).isEqualTo(batches);
+				assertThat(firstCopies.copiedRows).isZero();
+				assertThat(secondCopies.copiedRows).isZero();
+			}
+		}
+	}
+
+	private static ImmutablePagedQuadCsfIndex varyingWeights(int rows, boolean contexts) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
+			feedVaryingWeights(sizing, rows, contexts);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedVaryingWeights(builder, rows, contexts);
+				return builder.finishIndex();
+			}
+		}
+	}
+
+	private static void feedVaryingWeights(ImmutablePagedQuadCsfIndex.Builder builder, int rows, boolean contexts) {
+		for (int p = 0; p < 2; p++) {
+			for (int i = 0; i < rows; i++) {
+				builder.beginRow(p, 0, key(i + 1));
+				builder.pair(key(1), 0);
+				if ((i & (1 << p)) != 0) {
+					if (p == 1 && contexts) {
+						builder.pair(key(1), key(3));
+					} else {
+						builder.pair(key(2), 0);
+					}
+				}
+				builder.endRow();
+			}
+		}
+	}
+
+	@Test
+	void alignedReductionRejectsMismatchedOffsetsDomainsAndClips() {
+		try (var index = build()) {
+			var a = index.keyDomain(0, 0).pageCursor();
+			var b = index.keyDomain(1, 0).pageCursor();
+			var c = index.keyDomain(2, 0).pageCursor();
+			assertThat(a.advance()).isTrue();
+			assertThat(b.advance()).isTrue();
+			assertThat(c.advance()).isTrue();
+			long[] left = new long[1024];
+			long[] right = new long[1024];
+			// The missing key is later in the partition. Even matching bounds do not certify the domain.
+			assertThat(c.firstRoot()).isEqualTo(a.firstRoot());
+			assertThat(c.lastRoot()).isEqualTo(a.lastRoot());
+			assertThat(a.alignedDegreeProduct(c, left, right)).isNegative();
+			assertThat(b.advance()).isTrue();
+			assertThat(a.alignedDegreeProduct(b, left, right)).isNegative();
+			assertThat(a.advance()).isTrue();
+			assertThat(a.alignedDegreeProduct(b, left, right)).isEqualTo(b.quads());
+			try (var full = directCursor(index, 0, 0); var clipped = directCursor(index, 1, key(4))) {
+				assertThat(StructuralCountCursor.degreePlaneProduct(full, clipped)).isZero();
+				assertThat(full.refill()).isTrue();
+				assertThat(clipped.refill()).isTrue();
+				assertThat(full.keys[0]).isEqualTo(key(1));
+				assertThat(clipped.keys[0]).isEqualTo(key(4));
+			}
+		}
+	}
+
+	private static StructuralCountCursor directCursor(ImmutablePagedQuadCsfIndex index, int predicate, long lower) {
+		var view = mock(NativeAdjacency.class);
+		when(view.openPageCursor()).thenReturn(AdjacencyEngagementTestAccess.directPage(
+				index.keyDomain(predicate, 0).pageCursor()));
+		return StructuralCountCursor.open(view, lower, -1L, false, null);
+	}
+
+	@Test
+	void weightedPairsUseUniformPageDegreesWithoutPerRootReads() {
+		checkUniformWords(false);
+	}
+
+	@Test
+	void weightedStarsUseUniformPageDegreesWithoutPerRootReads() {
+		checkUniformWords(true);
+	}
+
+	private static void checkUniformWords(boolean star) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
+			feedUniformWords(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedUniformWords(builder);
+				try (var index = builder.finishIndex()) {
+					for (int mode = 0; mode < (star ? 2 : 3); mode++) {
+						checkUniformReduction(index, star, mode);
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedUniformWords(ImmutablePagedQuadCsfIndex.Builder builder) {
+		for (int p = 0; p < 3; p++) {
+			for (int i = 1; i <= 8192; i++) {
+				if (p == 1 && i % 4 == 0 || p == 2 && i % 3 == 0) {
+					continue;
+				}
+				builder.beginRow(p, 0, key(i));
+				for (int context = 1; context <= p + 2; context++) {
+					builder.pair(key(1), key(context));
+				}
+				builder.endRow();
+			}
+		}
+	}
+
+	private static void checkUniformReduction(ImmutablePagedQuadCsfIndex index, boolean star, int mode) {
+		long expected = 0;
+		long matched = 0;
+		for (int i = 29; i < 191; i++) {
+			int b = i % 4 == 0 ? 0 : 3;
+			int c = i % 3 == 0 ? 0 : 4;
+			int factor = star ? (mode == 0 ? b * c : b + c)
+					: mode == 0 ? Math.max(1, b) : (mode == 1) == (b != 0) ? 1 : 0;
+			expected += 2L * factor;
+			if (factor != 0) {
+				matched++;
+			}
+		}
+		var words = new NativeAdjacency.RootWordCursor[star ? 3 : 2];
+		var inputs = new StructuralCountCursor[words.length];
+		try {
+			for (int p = 0; p < words.length; p++) {
+				var view = mock(NativeAdjacency.class);
+				var domain = index.keyDomain(p, 0);
+				words[p] = spy(domain.openRootWordCursor(key(29), key(191), null));
+				when(view.openPageCursor()).thenReturn(mock(NativeAdjacency.AdjacencyPageCursor.class));
+				when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+				when(view.keyCount()).thenReturn(domain.keyCount());
+				when(view.quadCount()).thenReturn(index.quadCount(p, 0));
+				when(view.openRootWordCursor(key(29), key(191), null)).thenReturn(words[p]);
+				inputs[p] = StructuralCountCursor.open(view, key(29), key(191), false, null);
+			}
+			inputs[0].countEntries = new StructuralCountCursor.CountEntries();
+			var actual = star ? StructuralCountCursor.countRootWords(inputs, 0, mode == 1)
+					: StructuralCountCursor.countLeftWords(inputs, 0, mode == 0, mode == 2);
+			assertThat(actual).isEqualTo(BigInteger.valueOf(expected));
+			assertThat(inputs[0].countEntries.rootWordRows).isEqualTo(matched);
+			for (var word : words) {
+				verify(word, never()).degree(anyLong());
+			}
+		} finally {
+			for (var input : inputs) {
+				if (input != null) {
+					input.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	void uniformWordProofStopsAtThePhysicalPageBoundary() {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+			feedDegreeBoundary(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedDegreeBoundary(builder);
+				try (var index = builder.finishIndex()) {
+					var domain = index.keyDomain(0, 0);
+					var pages = domain.pageCursor();
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.roots()).isEqualTo(1024);
+					try (var words = domain.openRootWordCursor(key(1024), key(1056), null)) {
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.advance()).isTrue();
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.degree(1023)).isEqualTo(2);
+						assertThat(words.degree(1024)).isEqualTo(3);
+						assertThat(words.uniformDegree()).isZero();
+						assertThat(words.advance()).isFalse();
+						assertThat(words.uniformDegree()).isZero();
+					}
+					for (int start : new int[] { 1024, 1025 }) {
+						int end = start == 1024 ? 1025 : 1056;
+						try (var words = domain.openRootWordCursor(key(start), key(end), null)) {
+							assertThat(words.advance()).isTrue();
+							assertThat(words.uniformDegree()).isEqualTo(start == 1024 ? 2 : 3);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedDegreeBoundary(ImmutablePagedQuadCsfIndex.Builder builder) {
+		for (int row = 1; row <= 8192; row++) {
+			builder.beginRow(0, 0, key(row));
+			builder.pair(key(1), 0);
+			builder.pair(key(2), 0);
+			if (row > 1024) {
+				builder.pair(key(3), 0);
+			}
+			builder.endRow();
+		}
+	}
+
+	@Test
 	void clippedWordTotalsArePartitionRelativeAcrossPagesAndContexts() {
 		try (var index = ImmutablePagedQuadCsfIndex.sizingBuilder(2)) {
 			feedContexts(index);
@@ -142,6 +433,7 @@ class CsfRootDomainTest {
 								assertThat(words.exactQuadCount()).isEqualTo(expected);
 								long observed = 0;
 								while (words.advance()) {
+									assertThat(words.uniformDegree()).isZero();
 									for (int i = 0; i < Long.bitCount(words.membership()); i++) {
 										observed += words.degree(words.firstRank() + i);
 									}
@@ -600,6 +892,13 @@ class CsfRootDomainTest {
 		}), (nativeBytes, javaBytes) -> () -> {
 		}); var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor(true)) {
 			assertThat(index.rootDomain(0, 0)).isNotNull();
+			var first = index.keyDomain(0, 0).pageCursor();
+			var second = index.keyDomain(0, 0).pageCursor();
+			for (int i = 0; i < 2; i++) {
+				assertThat(first.advance()).isTrue();
+				assertThat(second.advance()).isTrue();
+				assertThat(first.alignedDegreeProduct(second, new long[256], new long[256])).isNegative();
+			}
 			var polls = new AtomicInteger();
 			long ref = index.findLocalReference(0, 0, key(256), lookup);
 			assertThat(ref).isPositive();
@@ -880,6 +1179,56 @@ class CsfRootDomainTest {
 	}
 
 	@Test
+	void emptyBlocksNeedOnlyDescriptors() {
+		long[] bits = new long[7 * 64];
+		Arrays.fill(bits, 0, 64, -1L);
+		Arrays.fill(bits, 6 * 64, bits.length, -1L);
+		var domain = new CsfRootDomain(2, bits);
+		long before = CsfAdaptiveMemory.claimedBytes();
+		long routeBytes = CsfRootDomain.Route.REGULAR_BYTES;
+		assertThat(CsfAdaptiveMemory.tryClaim(CsfRootDomain.membershipBytes(bits.length) + routeBytes)).isPositive();
+		var route = new CsfRootDomain.Route(domain, 0);
+		try {
+			// Seven descriptors, directory and eight sampled rank intervals.
+			assertThat(CsfAdaptiveMemory.claimedBytes() - before).isLessThanOrEqualTo(7 * 48L + 200 + 80 + routeBytes);
+			assertThat(domain.select(4096)).isEqualTo(key(6 * 4096));
+			assertThat(domain.rank(key(3 * 4096))).isEqualTo(-1);
+			long[] changed = bits.clone();
+			changed[3 * 64] = 1;
+			var edited = new CsfRootDomain(2, changed, null, domain);
+			assertThat(edited.blockAt(2)).isSameAs(domain.blockAt(2));
+			assertThat(edited.blockAt(3)).isNotSameAs(domain.blockAt(3));
+			assertThat(edited.select(4096)).isEqualTo(key(3 * 4096));
+			assertThat(edited.select(4097)).isEqualTo(domain.select(4096));
+		} finally {
+			route.release();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void selectCrossesRepeatedBlockPrefixesAndUnsampledTail() {
+		for (long base : new long[] { 0, 2, 6 }) {
+			for (int length : new int[] { 449, 1025 }) {
+				long[] bits = new long[length];
+				Arrays.fill(bits, 0, 33, -1L);
+				Arrays.fill(bits, length - 65, length - 1, 0x5555555555555555L);
+				bits[length - 1] = Long.MIN_VALUE;
+				var domain = new CsfRootDomain(base, bits);
+				int rank = 0;
+				for (int word = 0; word < length; word++) {
+					for (long rest = bits[word]; rest != 0; rest &= rest - 1) {
+						int slot = 64 * word + Long.numberOfTrailingZeros(rest);
+						long expected = base == 0 ? key(slot / 2) + 4 * (slot & 1) : base + 128L * slot;
+						assertThat(domain.select(rank)).isEqualTo(expected);
+						assertThat(domain.rank(expected)).isEqualTo(rank++);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	void fullBlocksNeedOnlyDescriptors() {
 		for (int blocks : new int[] { 1, 2, 16 }) {
 			for (long base : new long[] { 0, 2 }) {
@@ -986,6 +1335,25 @@ class CsfRootDomainTest {
 		assertThat(domain.lowerBound(key(0), 8192)).isZero();
 		assertThat(domain.lowerBound(key(2048) + 1, 8192)).isEqualTo(4096);
 		assertThat(domain.lowerBound(key(4097), 8192)).isEqualTo(8192);
+	}
+
+	@Test
+	void sharedBlockProofIsBoundedAndCannotMixRankAndSlotOrigins() {
+		var interner = new CsfDomainInterner();
+		long[] bits = new long[66 * 64];
+		Arrays.fill(bits, -1L);
+		var consecutive = new CsfRootDomain(2, bits, interner, null);
+		bits[0] = 1;
+		var first = new CsfRootDomain(2, bits, interner, null);
+		bits[0] = 3;
+		var second = new CsfRootDomain(2, bits, interner, null);
+		long width = 4096L * 2;
+		assertThat(first.blockAt(1)).isSameAs(consecutive.blockAt(1)).isSameAs(second.blockAt(1));
+		assertThat(first.contiguousStart(second, 4096 - 63, width, 65 * width)).isZero();
+		assertThat(second.contiguousStart(first, 4096 - 62, width, 65 * width)).isZero();
+		assertThat(first.contiguousStart(second, 4096 - 63, width, 65 * width + 1)).isNegative();
+		assertThat(first.contiguousStart(consecutive, 4096 - 63, width, 2 * width)).isNegative();
+		assertThat(consecutive.contiguousStart(first, 4096, width, 2 * width)).isNegative();
 	}
 
 	@Test

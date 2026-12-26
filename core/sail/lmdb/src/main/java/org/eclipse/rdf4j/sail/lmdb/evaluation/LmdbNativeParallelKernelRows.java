@@ -266,10 +266,7 @@ final class LmdbNativeParallelKernelRows {
 			// A partitioned open carries no StatementOrder.
 			return "root-scan-ordered";
 		}
-		if (bindings.scanSites[scan].range() != null) {
-			// Root partitioning would replace the semantic filter bounds instead of intersecting them.
-			return "root-scan-already-ranged";
-		}
+
 		return LmdbNativeParallelPipelines.rangePartitionEnabled() ? null : "range-partition-disabled";
 	}
 
@@ -305,7 +302,7 @@ final class LmdbNativeParallelKernelRows {
 			LmdbNativeKernelBindings.BoundDomains domains, SlotPlan arg, RowState row,
 			TupleExpr explainTarget, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> kernelFactory) {
 		return tryOpen(lowered, queryViews, queryVariableViews, domains, arg, row, explainTarget, kernelFactory, null,
-				null);
+				null, null);
 	}
 
 	static RowCursor tryOpen(LmdbNativeKernelLowering.Lowered lowered,
@@ -313,7 +310,8 @@ final class LmdbNativeParallelKernelRows {
 			LmdbNativeKernelBindings.VariablePredicateViews queryVariableViews,
 			LmdbNativeKernelBindings.BoundDomains domains, SlotPlan arg, RowState row,
 			TupleExpr explainTarget, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> kernelFactory,
-			LmdbNativeParallelPipelines.TaskReservation quotedReservation, NativeParallelRank rank) {
+			LmdbNativeParallelPipelines.TaskReservation quotedReservation, NativeParallelRank rank,
+			NativeLmdbQuerySource.NativeProbe probe) {
 		if (!enabled() || !LmdbNativeParallelPipelines.enabled()) {
 			return null;
 		}
@@ -425,6 +423,8 @@ final class LmdbNativeParallelKernelRows {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);
 			}
+			scanPartitions = LmdbNativeKernelPartitions.restrictRanges(scanPartitions,
+					bindings.scanSites[rootScan].range());
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
@@ -441,7 +441,7 @@ final class LmdbNativeParallelKernelRows {
 					return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 				}
 				desiredWorkers = (int) Math.min(desiredWorkers, rootKeys);
-			} else if (rootKeys < 2L * desiredWorkers) {
+			} else if (rootKeys < (composedForced ? desiredWorkers : 2L * desiredWorkers)) {
 				return debugDecline(explainTarget, "root-too-small");
 			}
 		}
@@ -501,6 +501,7 @@ final class LmdbNativeParallelKernelRows {
 			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		boolean transferred = false;
+		LmdbNativeKernelHooks.SharedDomain shared = null;
 		try {
 			LmdbNativeParallelPipelines.TaskReservation reservation = quotedReservation == null
 					? LmdbNativeParallelPipelines.tryReserveTasks(false, desiredWorkers)
@@ -525,6 +526,16 @@ final class LmdbNativeParallelKernelRows {
 				// Page windows expose complete shard bounds. Ranked or bounded streams retain key order.
 				pageWindows = false;
 				ranges = null;
+				// A plain domain probe has neither a composed source nor private hash/page buffers.
+				// Hand the reduced array's charge to the same owner as those buffers on success.
+				if (rootDomain == 0 && rank == null && composedWork == null && subquery == null
+						&& hashBytesPerWorker == 0L && unrestrictedRows(row, emit)) {
+					shared = LmdbNativeKernelHooks.sharedLexicalDomain(lowered, domains, probe, row, threads);
+					if (shared != null) {
+						domains = shared.domains();
+						rootKeys = domains.length(0);
+					}
+				}
 				if (rootScan < 0 && composedWork == null) {
 					var view = rootAdjacency < 0 || rank != null ? null : queryViews[rootAdjacency];
 					if (view != null && hashBytesPerWorker == 0L && unrestrictedRows(row, emit)
@@ -539,10 +550,16 @@ final class LmdbNativeParallelKernelRows {
 								view);
 					}
 				}
-				sources = row.source.openParallelSources(threads);
+				try {
+					sources = row.source.openParallelSources(threads);
+				} catch (IOException unavailable) {
+					// Only opening sibling snapshots is optional. Propagate failures reading the query snapshot.
+					reservation.close();
+					return debugDecline(explainTarget, "snapshot-unavailable-" + unavailable);
+				}
 			} catch (IOException e) {
 				reservation.close();
-				return debugDecline(explainTarget, "snapshot-unavailable-" + e);
+				throw new QueryEvaluationException(e);
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
@@ -553,7 +570,8 @@ final class LmdbNativeParallelKernelRows {
 			}
 			// Hash-build kernels replicate the table per worker. Reserve the conservative physical ceiling for every
 			// replica before starting a worker, so an underestimated input cannot exceed the shared ledger later.
-			Reservation workerMemory = subquery == null ? null : subquery.memory();
+			Reservation workerMemory = shared != null ? shared.reservation()
+					: subquery == null ? null : subquery.memory();
 			if (pageWindows) {
 				// A worker that is refused its buffer enumerates keys instead, which a page window cannot do, and by
 				// then other workers have delivered rows. Hold one buffer per worker, or hand out key windows.
@@ -593,6 +611,9 @@ final class LmdbNativeParallelKernelRows {
 			transferred = cursor != null;
 			return cursor;
 		} finally {
+			if (!transferred && shared != null) {
+				shared.close();
+			}
 			if (!transferred && subquery != null) {
 				subquery.close();
 			}

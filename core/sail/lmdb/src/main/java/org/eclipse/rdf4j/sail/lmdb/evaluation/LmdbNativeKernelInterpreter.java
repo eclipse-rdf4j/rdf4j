@@ -344,6 +344,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private LmdbNativeKernelInterpreter(Kernel kernel, PullRestoreTestMode pullRestoreTestMode) {
 		this.kernel = kernel;
+		this.slicedValues = kernel.slicedBinds == null ? null : new long[Math.min(kernel.columnCount, Long.SIZE)];
 		this.pullRestoreTestMode = pullRestoreTestMode;
 		this.factorCountFold = LmdbNativeKernelIr.foldFactorCounts(kernel);
 		factorRegions = kernel.countSpecialization ? kernel.factorCountGuards.fusedRegions() : null;
@@ -404,6 +405,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.factorCandidates = 0L;
 		this.factorRejected = 0L;
 		this.pullAccepted = 0L;
+		this.slicedPending = 0L;
 		this.pullDone = false;
 		this.hooks = context.hooks;
 		this.keyHooks = hooks == null ? null : hooks.keySemantics();
@@ -691,6 +693,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private PullPipeline pullRows;
 	private LmdbNativeDirectKernelRows directRows;
 	private long pullAccepted;
+	private final long[] slicedValues;
+	private long slicedPending;
 	private int pullRemaining;
 	private boolean pullDone;
 
@@ -791,6 +795,18 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (pullRows.outputVector != null) {
 				count = pullRows.outputVector.writeSelected(target, count, maximum);
 				continue;
+			}
+			if (kernel.slicedBinds != null && pullAccepted >= emit.mods.offset) {
+				for (BindHook bind : kernel.slicedBinds) {
+					int col = bind.dstCol;
+					if ((slicedPending & (1L << col)) != 0L) {
+						workCounters.recordBind();
+						int source = kernel.slicedInputColumn(bind);
+						slicedValues[col] = hooks.computeBind(bind.bindId, slicedValues[source], -1L);
+						slicedPending &= ~(1L << col);
+					}
+					v[col] = slicedValues[col];
+				}
 			}
 			if (!prepareEmitRow())
 				continue;
@@ -1480,13 +1496,18 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 					return KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency], hooks, keys.adjacency,
 							pageSite.filter(), pageSite.bind(), pageSite.reduce());
 				}
-				return keys.wildcard
-						? KernelProjectionCursor.wildcardKeys(context.wildcardAdjacencies[keys.adjacency],
-								read(keys.runtimePredicate))
-						: KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency]);
+				if (keys.wildcard) {
+					int filter = schedule.wildcardFilter();
+					return KernelProjectionCursor.wildcardKeys(context.wildcardAdjacencies[keys.adjacency],
+							read(keys.runtimePredicate), filter < 0 ? null : hooks, filter);
+				}
+				return KernelProjectionCursor.fixed(context.adjacencies[keys.adjacency]);
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
-				return KernelProjectionCursor.wildcard(context.wildcardAdjacencies[wildcard.view]);
+				int filter = schedule.wildcardFilter();
+				var view = context.wildcardAdjacencies[wildcard.view];
+				return filter < 0 ? KernelProjectionCursor.wildcard(view)
+						: KernelProjectionCursor.wildcard(view, hooks, filter);
 			}
 			if (producer instanceof Probe probe) {
 				return reusableOwner != null
@@ -1536,11 +1557,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				return true;
 			}
 			if (entry[level] != null && !(canBypassRootTest && level == LmdbNativeProducerSchedule.ROOT
-					&& physical.wholePageMatches())) {
+					&& physical.rootFilterMatches())) {
 				ProjectionProgram previous = activeProjection;
 				activeProjection = this;
 				try {
-					if (!entry[level].run()) {
+					boolean accepted = entry[level].run();
+					if (canBypassRootTest && level == LmdbNativeProducerSchedule.ROOT) {
+						physical.observeRootFilter(accepted);
+					}
+					if (!accepted) {
 						return false;
 					}
 				} finally {
@@ -3295,6 +3320,20 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof BindHook) {
 			BindHook bind = (BindHook) node;
+			if (kernel.slicedBinds != null) {
+				if (kernel.slicedInputColumn(bind) != bind.dstCol) {
+					return () -> {
+						slicedPending |= 1L << bind.dstCol;
+						return next.run();
+					};
+				}
+				// Advancing a neighbor must not invalidate a result already computed for its root.
+				return () -> {
+					slicedValues[bind.dstCol] = read(bind.args[0]);
+					slicedPending |= 1L << bind.dstCol;
+					return next.run();
+				};
+			}
 			if (bind.args.length > 2) {
 				return () -> {
 					for (int i = 0; i < bind.args.length; i++) {
@@ -5911,11 +5950,12 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		long a1 = filter.args.length > 1 ? read(filter.args[1]) : -1L;
 		long a2 = filter.args.length > 2 ? read(filter.args[2]) : -1L;
 		workCounters.recordValueFilter();
-		if (filter.direct != null) {
+		if (filter.direct != null || filter.packed != null) {
 			if (!directScalarEvaluation) {
 				return hooks.testFilter(filter.filterId, a0, a1, a2);
 			}
-			boolean accepted = filter.direct.test(a0, a1, a2);
+			boolean accepted = filter.packed == null ? filter.direct.test(a0, a1, a2)
+					: filter.packed.test(a0, a1, a2, context.constants);
 			return filter.observed ? hooks.recordScalarOutcome(filter.filterId, accepted) : accepted;
 		}
 		return filter.scalar == null ? hooks.testFilter(filter.filterId, a0, a1, a2)

@@ -343,7 +343,21 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				return total;
 			}
 		}
-		return execute(row, workers, route, null);
+		var result = execute(row, workers, route, null);
+		// A single physical leaf may also implement repeated patterns. Require a single
+		// logical occurrence and the full multiset before sharing its filtered weight.
+		if (result != null && result.signum() >= 0 && result.bitLength() <= 63
+				&& program instanceof LmdbNativeStructuralKernel scalar && !scalar.distinct()
+				&& scalar.expression() instanceof Input && leaves.size() == 1) {
+			var leaf = leaves.getFirst();
+			if (!leaf.bySubject() && leaf.filterRoot() && leaf.filter() != null && !leaf.diagonal()
+					&& !leaf.complement() && leaf.graph() == null && LmdbAdjacencyAggregatePlan.enabled()) {
+				var operation = leaf.filter().pageOperation();
+				long key = operation == null ? 0 : operation.countKey();
+				LmdbNativeLexicalPageBounds.publishTrigram(row, leaf.predicate(), key, result);
+			}
+		}
+		return result;
 	}
 
 	boolean executeGroups(RowState row, StructuralCountKernel.GroupConsumer groups) throws IOException {
@@ -850,7 +864,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					}
 					var filter = leaf.filter();
 					if (filter != null && filters[i] == null) {
-						filters[i] = filter.bind(owner, source, cancellation);
+						filters[i] = filter.bind(owner, source, cancellation, views[i]);
 						if (filters[i] == null) {
 							return null;
 						}
@@ -934,6 +948,10 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				}
 				for (var cursor : cursors) {
 					if (cursor != null) {
+						if (cursor.lexicalMembershipPages > 0) {
+							LmdbNativeExplain.addRuntimeMetric(target, "lexicalMembershipPagesActual",
+									cursor.lexicalMembershipPages);
+						}
 						if (cursor.iriPrefixPagesResolved > 0) {
 							LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual",
 									cursor.iriPrefixPagesResolved);

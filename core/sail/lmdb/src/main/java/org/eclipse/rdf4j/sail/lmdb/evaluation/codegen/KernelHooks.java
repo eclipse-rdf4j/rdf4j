@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
@@ -29,7 +30,18 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 @InternalUseOnly
 public interface KernelHooks {
 
-	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
+	/** Generated per Boolean shape. All operands cover the same complete page, with the result in operand zero. */
+	@InternalUseOnly
+	interface MaskReducer {
+		void reduce(long[][] inputs, int words);
+	}
+
+	/** Worker-local pruning on the currently bound plane. Never replaces the original filter. */
+	default PageProgram wildcardProgram(NativeLmdbQuerySource.WildcardAdjacency view, int filter) {
+		return null;
+	}
+
+	/** A partial traversal must close without publishing its unfinished page. */
 	@InternalUseOnly
 	interface PageProgram extends AutoCloseable {
 		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
@@ -41,6 +53,24 @@ public interface KernelHooks {
 		 */
 		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
 			return 0;
+		}
+
+		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
+		default void specializeMask(String shape, MaskReducer reducer) {
+		}
+
+		/** Observe the sole pure root test, before any neighbor or context expansion. */
+		default void observeRootFilter(int offset, boolean accepted) {
+		}
+
+		/** Borrow exact first-filter bits until the next page, or null for ordinary evaluation. */
+		default long[] matchingRows(long ordinal, int rows) {
+			return null;
+		}
+
+		/** Optional necessary condition only. Every set bit still requires the original root test. */
+		default long[] candidateRows(AdjacencyPageCursor page, int rows) {
+			return null;
 		}
 
 		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */

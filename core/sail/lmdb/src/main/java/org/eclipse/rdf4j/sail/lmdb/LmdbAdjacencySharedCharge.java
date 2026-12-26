@@ -21,15 +21,23 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 final class LmdbAdjacencySharedCharge implements AutoCloseable {
 
 	private final Charge charge;
+	private final LmdbAdjacencyArena ownedArena;
 	private final AtomicLong references = new AtomicLong(1);
 
 	LmdbAdjacencySharedCharge(Charge charge) {
 		this.charge = Objects.requireNonNull(charge, "charge");
+		this.ownedArena = null;
+	}
+
+	/** Takes the builder's arena reference and reservation together. The catalog retains its own reference. */
+	LmdbAdjacencySharedCharge(Charge reservation, LmdbAdjacencyArena arena) {
+		this.ownedArena = Objects.requireNonNull(arena, "arena");
+		this.charge = reservation.transfer();
 	}
 
 	/** Becomes the first shared owner of a slice of an existing workspace charge. */
 	LmdbAdjacencySharedCharge(Charge workspace, long bytes) {
-		this.charge = workspace.split(bytes);
+		this(workspace.split(bytes));
 	}
 
 	long bytes() {
@@ -59,7 +67,7 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 	/** Reclassifies the charge for the remaining owners while the caller still holds its reference. */
 	void closeReclassifying(MemoryKind retainedKind) {
 		if (references.compareAndSet(1, 0)) {
-			charge.close();
+			releaseAllocation();
 			return;
 		}
 		charge.reclassify(retainedKind);
@@ -68,6 +76,11 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 
 	@Override
 	public void close() {
+		releaseLast();
+	}
+
+	/** True only for the owner responsible for releasing any attached allocations. */
+	boolean releaseLast() {
 		long current;
 		do {
 			current = references.get();
@@ -76,7 +89,17 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 			}
 		} while (!references.compareAndSet(current, current - 1));
 		if (current == 1) {
+			releaseAllocation();
+			return true;
+		}
+		return false;
+	}
+
+	private void releaseAllocation() {
+		if (ownedArena == null) {
 			charge.close();
+		} else {
+			ownedArena.retireDelta(charge);
 		}
 	}
 }

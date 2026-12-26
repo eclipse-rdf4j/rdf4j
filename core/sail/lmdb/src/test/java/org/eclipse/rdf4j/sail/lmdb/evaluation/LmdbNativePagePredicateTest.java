@@ -14,9 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Values.packLiteral;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -24,6 +27,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -38,7 +42,9 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
@@ -47,6 +53,163 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 class LmdbNativePagePredicateTest {
+	@Test
+	void onlyCompleteWeightedScansPublishPositionsAtTheOriginalPage() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		when(view.pageCount()).thenReturn(12L);
+		var window = new LmdbNativeKernelPartitions.PageWindowView(view, 7, 10);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(2);
+		when(page.quadCount()).thenReturn(3L);
+		// The complete page has weight-two 'y' and weight-one 'x'. First omit a row, then supply one too many.
+		byte[][] data = { { 5, 2, 'x' }, { 5, 2, 'x', 4, 'x', 4, 'x' }, { 5, 2, 'y', 4, 'x' } };
+		when(view.reduceLexicalRuns(anyLong(), any())).thenAnswer(call -> {
+			long ordinal = call.getArgument(0);
+			ToLongFunction<byte[]> reducer = call.getArgument(1);
+			return reducer.applyAsLong(data[(int) ordinal - 7]);
+		});
+		long[] words = { -1L };
+		try (var program = LmdbNativePageProgram.create(window, row, null)) {
+			program.membership(73, words);
+			program.scan(NativeLexicalOps.contains("x"), mock(NativeBooleanFilter.class));
+			assertThat(program.reducedWeight(0, page)).isNegative();
+			program.finishPage();
+			assertThat(program.reducedWeight(1, page)).isNegative();
+			program.finishPage();
+			verify(view, never()).publishTrigramMatches(anyLong(), anyLong(), any(), anyInt());
+			assertThat(program.reducedWeight(2, page)).isEqualTo(1);
+			assertThat(words).containsExactly(2L);
+			verify(view).publishTrigramMatches(9, 73, words, 2);
+			verify(view, times(3)).reduceLexicalRuns(anyLong(), any());
+		}
+	}
+
+	@Test
+	void uniformLearnedCountsReadNoRowWeights() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(65);
+		when(page.quadCount()).thenReturn(195L);
+		when(page.headerMaxRowDegree()).thenReturn(3L);
+		when(page.rowQuadCount(anyInt())).thenReturn(3L);
+		long[] words = { 7L, 1L };
+		when(view.copyTrigramMatches(0, 73, words, 65)).thenReturn(true);
+		var filter = mock(NativeBooleanFilter.class);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.membership(73, words);
+			program.scan(NativeLexicalOps.contains("com"), filter);
+			assertThat(program.reducedWeight(0, page)).isEqualTo(12);
+			verify(filter).recordPageOutcome(true, 12);
+			verify(filter).recordPageOutcome(false, 183);
+			words[0] = ~7L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(186);
+			verify(page, never()).rowQuadCount(anyInt());
+		}
+	}
+
+	@Test
+	void learnedRunsUseFiberOffsetsOnlyWhenEveryFiberHasOneQuad() {
+		for (boolean contexts : new boolean[] { false, true }) {
+			ImmutablePagedQuadCsfIndex.BuildPlan plan;
+			try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+				feedWeightedPage(builder, contexts);
+				plan = builder.finishPlan();
+			}
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+				feedWeightedPage(builder, contexts);
+				try (var index = builder.finishIndex()) {
+					var physical = index.keyDomain(0, 0).pageCursor();
+					assertThat(physical.advance()).isTrue();
+					try (var page = spy(AdjacencyEngagementTestAccess.directPage(physical))) {
+						assertThat(page.rowCount()).isEqualTo(129);
+						var layout = new NativeSlotLayout(Map.of("v", 0), null);
+						layout.freeze(List.of("v"));
+						var row = new RowState(mock(NativeLmdbQuerySource.class), layout,
+								EmptyBindingSet.getInstance());
+						var view = mock(NativeAdjacency.class);
+						long[] mask = { -1L << 48, 0xffffL, 0L };
+						when(view.copyTrigramMatches(0, 73, mask, 129)).thenReturn(true);
+						try (var program = LmdbNativePageProgram.create(view, row, null)) {
+							program.membership(73, mask);
+							program.scan(NativeLexicalOps.contains("com"), mock(NativeBooleanFilter.class));
+							assertThat(program.reducedWeight(0, page)).isEqualTo(48);
+							mask[0] = ~mask[0];
+							mask[1] = ~mask[1];
+							mask[2] = 1L;
+							assertThat(program.reducedWeight(0, page)).isEqualTo(145);
+							verify(page, times(contexts ? 64 : 0)).rowQuadCount(anyInt());
+							mask[0] = -1L;
+							mask[1] = mask[2] = 0L;
+							assertThat(program.reducedWeight(0, page)).isEqualTo(96);
+							mask[0] = 0L;
+							mask[1] = -1L << 60;
+							mask[2] = 1L;
+							assertThat(program.reducedWeight(0, page)).isEqualTo(7);
+							assertThat(page.rowRangeQuadCount(124, 129)).isEqualTo(contexts ? -1 : 7);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedWeightedPage(ImmutablePagedQuadCsfIndex.Builder builder, boolean contexts) {
+		for (int i = 0; i < 129; i++) {
+			builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_URI, 1L + i));
+			builder.pair(130, 0);
+			if ((i & 1) != 0) {
+				builder.pair(contexts ? 130 : 258, contexts ? 386 : 0);
+			}
+			builder.endRow();
+		}
+	}
+
+	@Test
+	void denseLearnedCountsReadOnlyRejectedWeights() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(65);
+		when(page.quadCount()).thenReturn(70L);
+		when(page.rowQuadCount(anyInt())).thenAnswer(call -> {
+			int index = call.getArgument(0);
+			assertThat(index).isBetween(0, 64);
+			return index == 63 ? 6L : 1L;
+		});
+		long[] words = { Long.MAX_VALUE, 1L };
+		when(view.copyTrigramMatches(0, 73, words, 65)).thenReturn(true);
+		var filter = mock(NativeBooleanFilter.class);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.membership(73, words);
+			program.scan(NativeLexicalOps.contains("com"), filter);
+			assertThat(program.reducedWeight(0, page)).isEqualTo(64);
+			verify(filter).recordPageOutcome(true, 64);
+			verify(filter).recordPageOutcome(false, 6);
+			verify(page, times(1)).rowQuadCount(anyInt());
+			verify(page).rowQuadCount(63);
+			words[0] = -1L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(70);
+			words[1] = 0L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(69);
+			verify(page).rowQuadCount(64);
+			words[0] = 0L;
+			assertThat(program.reducedWeight(0, page)).isZero();
+			when(page.quadCount()).thenReturn(65L);
+			words[0] = -1L;
+			assertThat(program.reducedWeight(0, page)).isEqualTo(64);
+			verify(page, times(2)).rowQuadCount(anyInt());
+			verify(view, never()).reduceLexicalRuns(anyLong(), any());
+		}
+	}
+
 	@Test
 	void incompleteAndSaturatedTagCountsRequireExactFallback() {
 		var predicate = compile(
@@ -65,6 +228,46 @@ class LmdbNativePagePredicateTest {
 		assertThat(language.weight(bounds)).isEqualTo(4);
 		assertThat(compile(new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("en-US")),
 				CompareOp.EQ))).isNull();
+	}
+
+	@Test
+	void onlyPublishUninterruptedRootCoverageAtPageEnd() {
+		var layout = new NativeSlotLayout(Map.of("v", 0), null);
+		layout.freeze(List.of("v"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		long[] words = { -1L, -1L };
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.membership(73, words);
+			assertThat(program.matchingRows(0, 3)).isNull();
+			program.observeRootFilter(0, true);
+			program.finishPage();
+			assertThat(program.matchingRows(1, 3)).isNull();
+			program.observeRootFilter(0, true);
+			program.observeRootFilter(2, true);
+			program.observeRootFilter(1, false);
+			program.finishPage();
+			assertThat(program.matchingRows(2, 2)).isNull();
+			program.observeRootFilter(0, true);
+			program.observeRootFilter(0, false);
+			program.observeRootFilter(1, false);
+			program.finishPage();
+			assertThat(program.matchingRows(3, 65)).isNull();
+			for (int i = 0; i < 65; i++) {
+				program.observeRootFilter(i, i >= 63);
+			}
+			program.finishPage();
+			program.finishPage();
+			assertThat(words).containsExactly(Long.MIN_VALUE, 1L);
+			verify(view).publishTrigramMatches(3, 73, words, 65);
+			assertThat(program.matchingRows(4, 1)).isNull();
+			program.observeRootFilter(0, true);
+			// An interrupted owner closes without a page-end callback.
+		}
+		verify(view, never()).publishTrigramMatches(0, 73, words, 3);
+		verify(view, never()).publishTrigramMatches(1, 73, words, 3);
+		verify(view, never()).publishTrigramMatches(2, 73, words, 2);
+		verify(view, never()).publishTrigramMatches(4, 73, words, 1);
 	}
 
 	@Test

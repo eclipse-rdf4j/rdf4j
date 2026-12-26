@@ -20,6 +20,8 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+
 /**
  * Chunked shared native allocation for the strictly in-memory direct adjacency index (plan 27).
  * <p>
@@ -60,6 +62,10 @@ final class LmdbAdjacencyArena implements AutoCloseable {
 	private volatile MemorySegment[] regions = new MemorySegment[0];
 
 	private final AtomicLong owners = new AtomicLong(1);
+
+	// Published through the owner decrement, even when a separate catalog reference closes last.
+	private LmdbAdjacencyMemoryAccount retiringAccount;
+	private long retiringBytes;
 
 	private long partitionAllocatedBytes;
 
@@ -384,6 +390,12 @@ final class LmdbAdjacencyArena implements AutoCloseable {
 		return Math.max(0, owners.get());
 	}
 
+	void retireDelta(Charge charge) {
+		retiringBytes = capacityBytes();
+		retiringAccount = charge.retireDelta(retiringBytes);
+		close();
+	}
+
 	/**
 	 * Releases one owner reference; the arena is closed to its users when the final owner releases, and its native
 	 * memory is freed right after on the {@link LmdbAdjacencyArenaReaper}, since closing a shared native arena
@@ -400,7 +412,7 @@ final class LmdbAdjacencyArena implements AutoCloseable {
 		} while (!owners.compareAndSet(current, current - 1));
 		if (current == 1) {
 			closed = true;
-			LmdbAdjacencyArenaReaper.closeLater(nativeArena);
+			LmdbAdjacencyArenaReaper.closeLater(nativeArena, retiringAccount, retiringBytes);
 		}
 	}
 

@@ -96,8 +96,15 @@ final class LmdbNativeKernelExecution {
 
 	/** Limit single-scan read-ahead without imposing a semantic limit on a worker or a residual filter. */
 	static int boundedScanFill(SlotPlan plan, RowState row, int capacity) {
+		return boundedFill(row, capacity, !hasFusionOpportunity(plan));
+	}
+
+	private static int boundedFill(RowState row, int capacity, boolean followDemand) {
+		if (!followDemand) {
+			return capacity;
+		}
 		NativeRowDemand demand = row.remainingDemand();
-		return demand.bounded() && demand.rows() < capacity && !hasFusionOpportunity(plan)
+		return demand.bounded() && demand.rows() < capacity
 				? (int) Math.max(1L, demand.rows())
 				: capacity;
 	}
@@ -425,7 +432,6 @@ final class LmdbNativeKernelExecution {
 			}
 			int scan = LmdbNativeKernelPartitions.partitionableRootScan(pipeline);
 			if (scan >= 0 && lowered.bindings.scanOrders[scan] == null
-					&& lowered.bindings.scanSites[scan].range() == null
 					&& LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 				return new LmdbNativeStaticPrior.ParallelShape(true, shape.rootRows(), true, shape.groups(),
 						shape.rowsOut());
@@ -985,12 +991,19 @@ final class LmdbNativeKernelExecution {
 									: LmdbNativeKernelInterpreter.forAggregate(variant),
 							compiledParallelRoute);
 			parallelAttempt = parallelExecution != ParallelExecution.DISABLE;
-			List<BindingSet> parallel = parallelExecution == ParallelExecution.DISABLE ? null
-					: LmdbNativeParallelKernelAggregate.tryEvaluate(lowered, views, variableViews,
-							nodeDomainIntersections, typeMatrices, domains, arg, row,
-							emitter, explainTarget,
-							workers, parallelAggregateRoute(interpretedTier, lowered.kernel.requirements),
-							quotedReservation);
+			List<BindingSet> parallel = null;
+			if (parallelAttempt) {
+				int width = quotedReservation == null ? LmdbNativeParallelPipelines.configuredThreads()
+						: quotedReservation.grantedWorkers();
+				// The aggregate joins all workers before returning, including on width retries.
+				try (var shared = LmdbNativeKernelHooks.sharedLexicalDomain(lowered, domains, probe, row, width)) {
+					parallel = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered, views, variableViews,
+							nodeDomainIntersections, typeMatrices, shared == null ? domains : shared.domains(), arg,
+							row,
+							emitter, explainTarget, workers,
+							parallelAggregateRoute(interpretedTier, lowered.kernel.requirements), quotedReservation);
+				}
+			}
 			parallelAttempt = false;
 			if (parallel != null) {
 				String parallelRoute = parallelAggregateRoute(workers.interpreted, lowered.kernel.requirements);
@@ -1015,6 +1028,11 @@ final class LmdbNativeKernelExecution {
 			if (hooks != null) {
 				// MIN/MAX extrema must order under the consumer's strict/extended mode, like AggContext's comparator
 				hooks.orderComparatorStrict(lowered.strictOrderCompare);
+				// Only the serial aggregate owns this domain after the parallel attempt.
+				var restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
+				if (restriction != null) {
+					domains = restriction.afterBinding(domains);
+				}
 			}
 			scanner = lowered.kernel.requirements.scans > 0
 					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites, lowered.kernel,
@@ -1378,8 +1396,9 @@ final class LmdbNativeKernelExecution {
 					rows, workers, true));
 		}
 		return Boolean.FALSE.equals(wildcardFamily)
-				? proposal.withDominates(ordinaryKernelDominates(interpretedTier))
-				: proposal;
+				&& !LmdbNativeLexicalCandidates.Start.prefersWildcard(arg, row)
+						? proposal.withDominates(ordinaryKernelDominates(interpretedTier))
+						: proposal;
 	}
 
 	/**
@@ -1567,6 +1586,7 @@ final class LmdbNativeKernelExecution {
 		final long offset;
 		final boolean strictCompare;
 		final Boolean wildcardFamily;
+		final boolean requireSlicedBind;
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare) {
 			this(orderSlots, ascending, limit, offset, strictCompare, null);
@@ -1574,6 +1594,12 @@ final class LmdbNativeKernelExecution {
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
 				Boolean wildcardFamily) {
+			this(orderSlots, ascending, limit, offset, strictCompare, wildcardFamily, false);
+		}
+
+		private OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
+				Boolean wildcardFamily, boolean requireSlicedBind) {
+			this.requireSlicedBind = requireSlicedBind;
 			this.orderSlots = orderSlots;
 			this.ascending = ascending;
 			this.limit = limit;
@@ -1593,6 +1619,14 @@ final class LmdbNativeKernelExecution {
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare) throws IOException {
 		return tryOpenOrderedRows(arg, row, originalExpr, orderSlots, orderAscending, limit, offset, strictCompare,
 				ParallelExecution.PREFER, KernelTier.AUTO, null);
+	}
+
+	static RowCursor tryOpenSlicedBind(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
+			boolean[] ascending, long limit, long offset, boolean strictCompare, boolean interpreted)
+			throws IOException {
+		var mods = new OrderedMods(orderSlots, ascending, limit, offset, strictCompare, false, true);
+		return openWithFusedRuntime(arg, row, () -> tryOpenRows(arg, row, originalExpr, false, null,
+				mods, ParallelExecution.DISABLE, interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, null));
 	}
 
 	/** Ordered candidates pin their quoted tier, physical family, and serial worker ownership. */
@@ -1863,6 +1897,23 @@ final class LmdbNativeKernelExecution {
 		}
 	}
 
+	// An assigned access path still needs hook memory before the first row.
+	// Only a clean reservation refusal here can safely return to the proposal ladder.
+	private static LmdbNativeKernelHooks tryOpenRowHooks(RowState row, LmdbNativeKernelBindings bindings) {
+		try {
+			return new LmdbNativeKernelHooks(row, bindings);
+		} catch (LmdbNativeKernelPartitions.ParallelKernelDecline refusal) {
+			if (!refusal.memoryRefusal || refusal.getSuppressed().length != 0) {
+				throw refusal;
+			}
+			DECLINED.incrementAndGet();
+			if (row.runtimePlan != null) {
+				row.runtimePlan.janinoDeclined(refusal.getMessage());
+			}
+			return null;
+		}
+	}
+
 	private static RowCursor tryOpenRowsAttempt(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
 			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
@@ -1908,6 +1959,10 @@ final class LmdbNativeKernelExecution {
 					row.runtimePlan.janinoDeclined("IR_LOWERING_DECLINED[preferScans=" + preferScans
 							+ "; see nativeStrategyDeclines for the lowering gate]");
 				}
+				return null;
+			}
+			// A scan fallback or an eager hook cannot deliver the quoted clipped work. Decline before binding.
+			if (ordered != null && ordered.requireSlicedBind && semantic.kernel.slicedBinds == null) {
 				return null;
 			}
 			if (!suppressHash && !hashBuildPrefixReplaySafe(semantic.kernel)) {
@@ -2116,8 +2171,18 @@ final class LmdbNativeKernelExecution {
 				return null;
 			}
 
+			boolean needsHooks = lowered.bindings.needsHooks() || lowered.kernel.requirements.hooks;
+			LmdbNativeLexicalCandidates.SubjectRestriction restriction = null;
+			if (parallelExecution == ParallelExecution.DISABLE && needsHooks
+					&& lowered.bindings.keyDomains.length == 1) {
+				hooks = tryOpenRowHooks(row, lowered.bindings);
+				if (hooks == null) {
+					return null;
+				}
+				restriction = hooks.restrictLexicalJoin(lowered.kernel, 1, probe, row);
+			}
 			LmdbNativeKernelBindings.BoundDomains domains = lowered.bindings.bindDomains(probe, row, route,
-					lowered.trace);
+					lowered.trace, restriction);
 			if (!orderedInputsAvailable(lowered, views, domains)) {
 				// The aligned dedup tier is compiled against grouped emission; a bind-time input that cannot promise
 				// its order must not run that shape. The ordinary ladder remains exact.
@@ -2138,7 +2203,7 @@ final class LmdbNativeKernelExecution {
 							LmdbNativeKernelInterpreter::forRows, compiledParallelRoute);
 			RowCursor parallel = parallelExecution == ParallelExecution.DISABLE ? null
 					: LmdbNativeParallelKernelRows.tryOpen(lowered, views, variableViews, domains, arg, row,
-							originalExpr, workers, quotedReservation, rank);
+							originalExpr, workers, quotedReservation, rank, probe);
 			parallelAttempt = false;
 			if (parallel != null) {
 				String parallelRoute = parallelRowRoute(workers.interpreted, distinctSlots != null);
@@ -2158,9 +2223,16 @@ final class LmdbNativeKernelExecution {
 				return null;
 			}
 
-			hooks = lowered.bindings.needsHooks() || lowered.kernel.requirements.hooks
-					? new LmdbNativeKernelHooks(row, lowered.bindings)
-					: null;
+			if (hooks == null && needsHooks) {
+				hooks = tryOpenRowHooks(row, lowered.bindings);
+				if (hooks == null) {
+					return null;
+				}
+				restriction = hooks.restrictLexicalJoin(lowered.kernel, domains.count(), probe, row);
+			}
+			if (restriction != null) {
+				domains = restriction.afterBinding(domains);
+			}
 			if (hooks != null) {
 				LmdbNativeKernelIr.OutputMods mods = lowered.kernel.terminal.mods;
 				if (mods.orderKeys != null && mods.valueOrder) {
@@ -2206,7 +2278,12 @@ final class LmdbNativeKernelExecution {
 			}
 			// Preserve the bound kernel's query/private-probe control before publishing a buffered row owner.
 			KernelRuntime.checkCancelled(kernelContext.cancellation);
-			int fillRows = boundedScanFill(arg, row, rowFillSize(SlotPlan.encounterOrderReplaySafe(arg)));
+			// Fully fused filters emit accepted rows. A short slice need not keep probing the join
+			// to fill a whole page. The buffer size is a request, never a stop condition.
+			boolean followDemand = !hasFusionOpportunity(arg)
+					|| (arg instanceof MultiJoinPlan join && join.filters.length > 0 && hashReservation == null
+							&& distinctSlots == null && ordered == null && lowered.bindings.residualFilters.isEmpty());
+			int fillRows = boundedFill(row, rowFillSize(SlotPlan.encounterOrderReplaySafe(arg)), followDemand);
 			boolean dictionaryInput = lowered.bindings.mayReadDictionary();
 			long[] initialBuffer = null;
 			int initialRows = 0;
@@ -2225,10 +2302,12 @@ final class LmdbNativeKernelExecution {
 			}
 			OPENED.incrementAndGet();
 			if (row.runtimePlan != null) {
-				activateKernel(row, arg, lowered, ordered == null ? route : route + "TopK", pathTag);
+				activateKernel(row, arg, lowered, ordered == null || ordered.requireSlicedBind ? route : route + "TopK",
+						pathTag);
 			}
 
-			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row, arg,
+			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,
+					followDemand,
 					lowered.bindings.columnEngineSlots, lowered.bindings.residualFilters, hashReservation, route,
 					fillRows, dictionaryInput && fillRows > 1, initialBuffer, initialRows);
 			// Ownership has moved to the cursor. Null every local so the finally block cannot double-close it.
@@ -2877,7 +2956,7 @@ final class LmdbNativeKernelExecution {
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final LmdbNativeKernelScanner scanner;
 		private final RowState row;
-		private final SlotPlan plan;
+		private final boolean followDemand;
 		private final LmdbNativeKernelHooks hooks;
 		private final NativeLmdbQuerySource.NativeAdjacency[] views;
 		private final int[] columnSlots;
@@ -2898,7 +2977,7 @@ final class LmdbNativeKernelExecution {
 
 		KernelRowCursor(JaninoKernel kernel, LmdbNativeKernelIr.Kernel program, NativeLmdbQuerySource.NativeProbe probe,
 				LmdbNativeKernelScanner scanner, LmdbNativeKernelHooks hooks,
-				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, SlotPlan plan, int[] columnSlots,
+				NativeLmdbQuerySource.NativeAdjacency[] views, RowState row, boolean followDemand, int[] columnSlots,
 				List<MaskedFilter> residualFilters,
 				org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation hashReservation, String route,
 				int fillRows, boolean dictionaryFills, long[] initialBuffer, int initialRows) {
@@ -2910,7 +2989,7 @@ final class LmdbNativeKernelExecution {
 			this.hooks = hooks;
 			this.views = views;
 			this.row = row;
-			this.plan = plan;
+			this.followDemand = followDemand;
 			this.columnSlots = columnSlots;
 			this.residualFilters = residualFilters;
 			this.terminalRow = residualFilters.isEmpty() ? TerminalPackedRow.prove(row, columnSlots) : null;
@@ -2989,7 +3068,7 @@ final class LmdbNativeKernelExecution {
 			try (var dictionaryReader = dictionaryFills ? row.source.openWorkerDictionaryReader() : null) {
 				// The consumer accounts for accepted and offset rows. Residual rejections leave demand intact,
 				// and a subsequent request may still make progress after a planning target has been met.
-				int requested = boundedScanFill(plan, row, fillRows);
+				int requested = boundedFill(row, fillRows, followDemand);
 				int budget = Math.min(skipBudget, requested);
 				int filled = LmdbNativeJaninoCodegen.fill(kernel, buffer, requested, route, budget);
 				if (filled < 0) {

@@ -600,6 +600,43 @@ final class LmdbNativeHashJoin {
 		if (!safeContextKeys(left, right, keyMask)) {
 			return null;
 		}
+		if (row.kernelPricing != null && row.boundMask() == 0L && multiJoin.children.length == 2
+				&& multiJoin.children[0] == left && multiJoin.children[1] == right) {
+			return row.kernelPricing.choose(multiJoin, left, right, row, keyMask, schedule);
+		}
+		return chooseKernel(multiJoin, left, right, row, keyMask, schedule);
+	}
+
+	/**
+	 * Generated and interpreted peers compare the same orientations against the same chain. Keep only the last
+	 * comparison, including a decline. The surrounding admission round pins the source and restores this scope before
+	 * the opener can bind any access. The serial gate also depends on the remaining query budget.
+	 */
+	static final class KernelPricing {
+		private MultiJoinPlan join;
+		private KernelSchedule schedule;
+		private boolean ordered;
+		private long remaining;
+		private KernelHashPlan decision;
+
+		private KernelHashPlan choose(MultiJoinPlan input, PatternPlan left, PatternPlan right, RowState row,
+				long keyMask, KernelSchedule requested) {
+			long bytes = requested.workers() == 1 ? row.memoryScope.regularRemainingBytes() : 0L;
+			if (join != input || !requested.equals(schedule) || ordered != row.encounterOrderRequired
+					|| remaining != bytes) {
+				var chosen = chooseKernel(input, left, right, row, keyMask, requested);
+				join = input;
+				schedule = requested;
+				ordered = row.encounterOrderRequired;
+				remaining = bytes;
+				decision = chosen;
+			}
+			return decision;
+		}
+	}
+
+	private static KernelHashPlan chooseKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right,
+			RowState row, long keyMask, KernelSchedule schedule) {
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
 		if (!(Math.max(leftRows, rightRows) >= row.properties().hashJoinMinRows())) {
@@ -818,7 +855,40 @@ final class LmdbNativeHashJoin {
 		BatchCursor open(MultiJoinPlan plan, RowState row, int capacity) {
 			BatchCursor cursor = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
 					probe, build, row, keySlots, capacity, maxBuildRows, buildRowsEstimate);
-			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			if (plan.filters.length == 0 || !(build instanceof PatternPlan other) || row.encounterOrderRequired
+					|| row.hashedExpressionDomains || row.remainingDemand().bounded()
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			// Keep all key predicates at their original positions. At most one remaining condition
+			// can own a posting, and only for a fresh object from one mandatory producer.
+			long keys = HashJoinBatchCursor.maskOf(keySlots);
+			MaskedFilter candidate = null;
+			for (var condition : plan.filters) {
+				if (condition.mask != 0 && (condition.mask & ~keys) == 0
+						&& condition.filter.capabilities().replaySafe()
+						&& condition.filter.capabilities().correlationReads() == condition.mask) {
+					continue;
+				}
+				if (candidate != null || Long.bitCount(condition.mask) != 1
+						|| ((probe.producedMask() ^ other.producedMask()) & condition.mask) == 0
+						|| condition.filter.batchReadMask() != condition.mask) {
+					return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+				}
+				candidate = condition;
+			}
+			if (candidate == null) {
+				return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keys, probe, other);
+			}
+			PatternPlan labels = (probe.producedMask() & candidate.mask) != 0 ? probe : other;
+			if (labels.o.slot != Long.numberOfTrailingZeros(candidate.mask)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			for (var condition : plan.filters) {
+				cursor = new FilterBatchCursor(cursor, condition.filter, row, condition.mask,
+						condition == candidate ? labels : null);
+			}
+			return cursor;
 		}
 
 		BatchCursor openBushy(JoinPlan plan, RowState row, int capacity) {

@@ -401,11 +401,7 @@ final class LmdbNativeParallelKernelAggregate {
 			// order-dependent consumer sees
 			return debugDecline(explainTarget, "root-scan-ordered");
 		}
-		if (rootScan >= 0 && bindings.scanSites[rootScan].range() != null) {
-			// The scan already owns semantic filter bounds. Root partitioning would replace rather than intersect
-			// those bounds, so retain the exact sequential kernel until bounded-range intersection is represented.
-			return debugDecline(explainTarget, "root-scan-already-ranged");
-		}
+
 		if (rootScan >= 0 && !LmdbNativeParallelPipelines.rangePartitionEnabled()) {
 			return debugDecline(explainTarget, "range-partition-disabled");
 		}
@@ -436,6 +432,8 @@ final class LmdbNativeParallelKernelAggregate {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);
 			}
+			scanPartitions = LmdbNativeKernelPartitions.restrictRanges(scanPartitions,
+					bindings.scanSites[rootScan].range());
 			if (scanPartitions == null || scanPartitions.length < 2) {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
@@ -444,10 +442,13 @@ final class LmdbNativeParallelKernelAggregate {
 				quotedReservation.limitTo(desiredWorkers);
 			}
 		} else if (!composedRoot) {
+			long minimumPages = pageProducer && rootAdjacency >= 0
+					? minimumPageUnits(lowered, rootProducer, queryViews[rootAdjacency].pageCount(), desiredWorkers)
+					: 2L * desiredWorkers;
 			try {
 				if (rootAdjacency >= 0) {
 					partitionPlan = LmdbNativeKernelPartitions.planAdjacency(rootAdjacency, queryViews[rootAdjacency],
-							pageProducer, requireContexts, 2L * desiredWorkers);
+							pageProducer, requireContexts, minimumPages);
 				} else if (rootWildcard >= 0 && rootWildcardWindow) {
 					NativeLmdbQuerySource.WildcardAdjacency wildcard = queryVariableViews.wildcards()[rootWildcard];
 					LmdbNativeKernelIr.Operand runtimePredicate = LmdbNativeKernelPartitions
@@ -477,7 +478,7 @@ final class LmdbNativeParallelKernelAggregate {
 				if (rootAdjacency >= 0) {
 					int adjacencyIndex = rootAdjacency;
 					NativeLmdbQuerySource.NativeAdjacency adjacency = queryViews[adjacencyIndex];
-					partitionPlan = preferRootPartitions(partitionPlan, 2L * desiredWorkers,
+					partitionPlan = preferRootPartitions(partitionPlan, minimumPages,
 							() -> LmdbNativeKernelPartitions.planAdjacency(adjacencyIndex, adjacency, false,
 									requireContexts));
 				} else if (rootWildcard >= 0 && rootWildcardWindow) {
@@ -518,8 +519,13 @@ final class LmdbNativeParallelKernelAggregate {
 					return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
 				}
 				desiredWorkers = (int) Math.min(desiredWorkers, rootKeys);
-			} else if (rootKeys < 2L * desiredWorkers) {
-				return debugDecline(explainTarget, "root-too-small");
+			} else {
+				long minimumUnits = partitionPlan != null && partitionPlan.usesPages() ? minimumPages
+						: 2L * desiredWorkers;
+				// An explicit request needs one independent unit per worker, even below the automatic cost floor.
+				if (rootKeys < (composedForced ? desiredWorkers : minimumUnits)) {
+					return debugDecline(explainTarget, "root-too-small");
+				}
 			}
 		}
 		// The workers re-seed from the entry bindings; a live row carrying additional correlated slots would not be
@@ -654,8 +660,55 @@ final class LmdbNativeParallelKernelAggregate {
 	static boolean usesPagePartitions(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelIr.Node root) {
 		LmdbNativeProducerSchedule schedule = root == null ? null : kernel.producerSchedules.forNode(root);
 		LmdbNativeWeightedPipeline weighted = kernel.countPlan.weights();
-		return schedule != null && schedule.aggregate && schedule.layout.additivePageWeights()
+		return schedule != null && schedule.layout.additivePageWeights()
+				&& (schedule.aggregate || groupedWildcardCount(kernel, schedule))
 				&& (weighted == null || !weighted.overlaps(kernel.pipeline, schedule.firstIndex, schedule.nextIndex));
+	}
+
+	// Predicate grouping can stream without a folded schedule. Every physical quad contributes once
+	// to its predicate, even when a logical object continues across two workers' pages.
+	private static boolean groupedWildcardCount(LmdbNativeKernelIr.Kernel kernel, LmdbNativeProducerSchedule schedule) {
+		return schedule.firstIndex == 0 && schedule.nextIndex == kernel.pipeline.size()
+				&& schedule.layout.deliveryGrain() == LmdbNativeProducerSchedule.QUAD
+				&& schedule.wildcardFilter() >= 0
+				&& kernel.terminal instanceof Aggregate aggregate && aggregate.groupCols.length == 1
+				&& aggregate.groupCols[0] == schedule.layout.predicateCol()
+				&& aggregate.outputs.length == 1 && aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+				&& !aggregate.outputs[0].hookDistinct;
+	}
+
+	// Splitting a lexical page into root ordinals loses its learned mask and prevents
+	// first-use learning. One intact page per worker is enough for these filters.
+	static long minimumPageUnits(LmdbNativeKernelLowering.Lowered lowered, LmdbNativeKernelIr.Node root,
+			long pages, int workers) {
+		long ordinary = 2L * workers;
+		if (pages < workers || pages >= ordinary) {
+			return ordinary;
+		}
+		var schedule = lowered.kernel.producerSchedules.forNode(root);
+		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
+		if (site == null || site.filter() < 0) {
+			return ordinary;
+		}
+		var hook = lowered.bindings.filterHooks[site.filter()];
+		if (hook.argSlots.length != 1) {
+			return ordinary;
+		}
+		int slot = hook.argSlots[0];
+		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, slot);
+		if (predicate != null) {
+			return predicate.requiresLexicalBounds() ? workers : ordinary;
+		}
+		// The incoming folded STR path batches dictionary spills and learns a mask on intact pages.
+		if (root instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys && !keys.bySubject) {
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, slot);
+			if (recipe != null && LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
+				return workers;
+			}
+		}
+		// Learning a membership mask does not require a static lexical bound.
+		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter), slot);
+		return filter != null && (filter.pageOperation() != null || filter.tree() != null) ? workers : ordinary;
 	}
 
 	static boolean ownsCompleteAdjacencyGroups(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
@@ -2384,6 +2437,9 @@ final class LmdbNativeParallelKernelAggregate {
 		PartitionedGroups groups = null;
 		CompletedRanges completed = null;
 		LmdbNativeKernelHooks mergeHooks = null;
+		var sharedPosting = rootWildcard >= 0 && lowered.bindings.filterHooks.length > 0
+				? LmdbNativeLexicalCandidates.SharedPosting.create(row)
+				: null;
 		OrderedCollector orderedCollector = null;
 		Throwable primaryFailure = null;
 		List<BindingSet> retainedResults = null;
@@ -2452,7 +2508,7 @@ final class LmdbNativeParallelKernelAggregate {
 										ranges, taskQueue, kernelFactory, morselFactory, failure, peerStop, worker,
 										telemetry,
 										row.memoryScope, memory, workerKernel.stride(), collector, exchange,
-										workerCompletion, donation);
+										workerCompletion, donation, sharedPosting);
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
@@ -2480,6 +2536,10 @@ final class LmdbNativeParallelKernelAggregate {
 					emitter, submissionFailure, failure, peerStop);
 			if (firstProblem != null) {
 				return recoverOrRethrow(firstProblem, emitter.explainTarget, true);
+			}
+			// No cursor survives drainWorkers. Return the posting budget before the merge starts.
+			if (sharedPosting != null) {
+				sharedPosting.close();
 			}
 			telemetry.beginMerge();
 			closeWorkerMemories(workerMemory);
@@ -2561,6 +2621,7 @@ final class LmdbNativeParallelKernelAggregate {
 			throw problem;
 		} finally {
 			Throwable cleanupFailure = null;
+			cleanupFailure = KernelRuntime.closeResource(sharedPosting, cleanupFailure);
 			cleanupFailure = KernelRuntime.closeResource(orderedCollector, cleanupFailure);
 			if (mergeHooks != null) {
 				try {
@@ -3043,7 +3104,8 @@ final class LmdbNativeParallelKernelAggregate {
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
-			PartialExchange exchange, CompletedRanges completion, KeyWindows donation)
+			PartialExchange exchange, CompletedRanges completion, KeyWindows donation,
+			LmdbNativeLexicalCandidates.SharedPosting sharedPosting)
 			throws IOException, InterruptedException {
 		var physical = lowered.trace == null ? null : lowered.trace.worker(worker);
 		boolean completeRanges = completion != null;
@@ -3182,6 +3244,7 @@ final class LmdbNativeParallelKernelAggregate {
 										cancellationPoll)
 								: null;
 						if (hooks != null) {
+							hooks.sharedPosting = sharedPosting;
 							// Worker-side MIN/MAX winners must order under the consumer's strict/extended mode too.
 							hooks.orderComparatorStrict(lowered.strictOrderCompare);
 						}

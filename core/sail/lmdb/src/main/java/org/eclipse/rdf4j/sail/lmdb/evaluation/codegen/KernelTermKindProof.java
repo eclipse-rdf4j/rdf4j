@@ -146,6 +146,11 @@ public final class KernelTermKindProof {
 				.bits();
 	}
 
+	/** Evaluate a single input with the same three-valued logic as a page or generated ID guard. */
+	public int evaluateDomain(int kindMask, int tag, boolean validatedInline) {
+		return node.evaluate(ignored -> kindMask, ignored -> tag, ignored -> validatedInline).bits();
+	}
+
 	/**
 	 * Emits a header-only outcome mask for Janino. The layout and proof tree are known at generation time, so the scan
 	 * needs neither an argument reader nor a runtime walk of the proof. Both variable names are supplied by the

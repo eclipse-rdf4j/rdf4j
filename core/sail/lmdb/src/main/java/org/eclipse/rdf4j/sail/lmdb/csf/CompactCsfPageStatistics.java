@@ -16,6 +16,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 
 /** Reused by one encoder. Every proof is computed from the physical page slice, without dictionary lookups. */
 final class CompactCsfPageStatistics {
@@ -33,6 +34,7 @@ final class CompactCsfPageStatistics {
 	static final int BYTES = 88;
 	private static final int KINDS = 3;
 	private final int[] counts = new int[2 * KINDS];
+	private final CsfIntegerSum total = new CsfIntegerSum();
 	private long minNeighbor;
 	private long maxNeighbor;
 	private long minValueId;
@@ -50,6 +52,8 @@ final class CompactCsfPageStatistics {
 		if (uniformNeighbors) {
 			count(KINDS, data.neighbor(0), data.quadCount);
 		}
+		boolean integer = uniformRows && ValueIds.isOrderedInteger(data.row(0));
+		total.low = total.high = 0;
 		minDegree = Integer.MAX_VALUE;
 		maxDegree = 0;
 		for (int i = 0; i < data.rowCount; i++) {
@@ -58,6 +62,12 @@ final class CompactCsfPageStatistics {
 			maxDegree = Math.max(maxDegree, degree);
 			if (!uniformRows) {
 				count(0, data.row(i), degree);
+			} else if (integer) {
+				long id = data.row(i);
+				integer = ValueIds.isOrderedInteger(id) && Values.hasValidInlineIntegerRange(id);
+				if (integer) {
+					total.product(ValueIds.orderedIntegerValue(id), degree);
+				}
 			}
 		}
 		minNeighbor = maxNeighbor = data.neighbor(0);
@@ -73,7 +83,7 @@ final class CompactCsfPageStatistics {
 				count(KINDS, neighbor, data.fiberContextCount(i));
 			}
 		}
-		int extrema = measureExtrema(data, flags);
+		int extrema = measureExtrema(data, flags, integer);
 		LeBytes.putLong(summary, FIRST_ROW_AT, data.row(0));
 		LeBytes.putLong(summary, LAST_ROW_AT, data.row(data.rowCount - 1));
 		LeBytes.putLong(summary, MIN_NEIGHBOR_AT, minNeighbor);
@@ -86,17 +96,29 @@ final class CompactCsfPageStatistics {
 		for (int i = 0; i < counts.length; i++) {
 			LeBytes.putInt(summary, KIND_COUNTS_AT + i * Integer.BYTES, counts[i]);
 		}
+		// Uniform literal roots have implicit counts (0, 0, quads). Reuse those three words.
+		// The weighted sum of at most Integer.MAX_VALUE 56-bit values fits in signed 96 bits.
+		if (integer && extrema == CompactCsfPageFormat.FLAG_ROW_EXTREMA) {
+			LeBytes.putLong(summary, KIND_COUNTS_AT, total.low);
+			LeBytes.putInt(summary, KIND_COUNTS_AT + Long.BYTES, Math.toIntExact(total.high));
+		}
 		return extrema | (minDegree == maxDegree ? CompactCsfPageFormat.FLAG_UNIFORM_DEGREE : 0);
 	}
 
-	private int measureExtrema(CsfPageData.View data, int flags) {
+	private int measureExtrema(CsfPageData.View data, int flags, boolean integer) {
 		boolean uniformRows = (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0;
 		boolean uniformNeighbors = (flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0;
 		// At most one coordinate in an RDF statement is a literal. Cover both orientations with one pair.
 		if (uniformNeighbors && extrema(data, false)) {
 			return CompactCsfPageFormat.FLAG_NEIGHBOR_EXTREMA;
 		}
-		if (uniformRows && extrema(data, true)) {
+		if (integer) {
+			// The biased numeric payload precedes the facet tag. Keep both physical fences even for ties.
+			minValueId = data.row(0);
+			maxValueId = data.row(data.rowCount - 1);
+			return CompactCsfPageFormat.FLAG_ROW_EXTREMA;
+		}
+		if (uniformRows && !ValueIds.isOrderedInteger(data.row(0)) && extrema(data, true)) {
 			return CompactCsfPageFormat.FLAG_ROW_EXTREMA;
 		}
 		minValueId = maxValueId = 0;
@@ -193,18 +215,39 @@ final class CompactCsfPageStatistics {
 			throw new IllegalStateException("malformed CSF page bounds");
 		}
 		int kinds = offset + KIND_COUNTS_AT;
-		validateKindCounts(summary, kinds, quadCount, firstRow,
-				(flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0);
+		boolean integers = (flags & CompactCsfPageFormat.FLAG_ROW_EXTREMA) != 0 && ValueIds.isOrderedInteger(firstRow);
+		if (integers) {
+			long bits = LeBytes.getLong(summary, kinds);
+			long upper = LeBytes.getInt(summary, kinds + Long.BYTES);
+			if ((flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) == 0
+					|| firstRow != LeBytes.getLong(summary, offset + MIN_VALUE_ID_AT)
+					|| lastRow != LeBytes.getLong(summary, offset + MAX_VALUE_ID_AT)
+					|| compareProduct(upper, bits, firstRow, quadCount) < 0
+					|| compareProduct(upper, bits, lastRow, quadCount) > 0) {
+				throw new IllegalStateException("malformed CSF integer total");
+			}
+		} else {
+			validateKindCounts(summary, kinds, quadCount, firstRow,
+					(flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_TERM_KIND) != 0);
+		}
 		validateKindCounts(summary, kinds + KINDS * Integer.BYTES, quadCount, firstNeighbor,
 				(flags & CompactCsfPageFormat.FLAG_UNIFORM_NEIGHBOR_TERM_KIND) != 0);
 		long first = LeBytes.getLong(summary, offset + MIN_VALUE_ID_AT);
 		long last = LeBytes.getLong(summary, offset + MAX_VALUE_ID_AT);
 		int extrema = flags & CompactCsfPageFormat.EXTREMA;
+		boolean mixedIntegers = integers && ValueIds.isOrderedInteger(last)
+				&& (flags & CompactCsfPageFormat.FLAG_UNIFORM_ROW_LITERAL_DATATYPE) == 0;
 		if (extrema == 0 ? first != 0 || last != 0
 				: extrema == CompactCsfPageFormat.EXTREMA || valueType(first) == 0
-						|| ValueIds.getIdType(first) != ValueIds.getIdType(last)) {
+						|| !mixedIntegers && ValueIds.getIdType(first) != ValueIds.getIdType(last)) {
 			throw new IllegalStateException("malformed CSF value extrema");
 		}
+	}
+
+	private static int compareProduct(long upper, long bits, long id, long weight) {
+		long value = ValueIds.orderedIntegerValue(id);
+		int cmp = Long.compare(upper, Math.multiplyHigh(value, weight));
+		return cmp != 0 ? cmp : Long.compareUnsigned(bits, value * weight);
 	}
 
 	private static void validateKindCounts(byte[] summary, int offset, int quadCount, long first, boolean uniform) {

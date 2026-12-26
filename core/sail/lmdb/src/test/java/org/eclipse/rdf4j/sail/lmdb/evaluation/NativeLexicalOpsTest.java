@@ -54,6 +54,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
@@ -408,6 +409,87 @@ final class NativeLexicalOpsTest {
 			assertEquals(needle.isEmpty() ? 1 : 0, reducer.applyAsLong(new byte[] { 0 }), needle);
 			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
 		}
+	}
+
+	@Test
+	void simpleUnicodeRunsAvoidPerLabelAllocation(@TempDir File directory) throws Exception {
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.FOLDED_RUN, directory);
+	}
+
+	static void assertFoldedRunAllocation() {
+		Locale.setDefault(Locale.ROOT);
+		var bean = ManagementFactory.getThreadMXBean();
+		assumeTrue(bean instanceof ThreadMXBean);
+		var allocations = (ThreadMXBean) bean;
+		assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+		var page = new ByteArrayOutputStream();
+		for (int i = 0; i < 1024; i++) {
+			byte[] bytes = ("Å東京ЭРЖ" + i).getBytes(StandardCharsets.UTF_8);
+			writeUnsigned(page, bytes.length << 2);
+			page.writeBytes(bytes);
+		}
+		byte[] data = page.toByteArray();
+		var reducer = NativeLexicalOps.foldedContainsReducer("京эрж1");
+		for (int i = 0; i < 32; i++) {
+			assertEquals(135, reducer.applyAsLong(data));
+		}
+		long before = allocations.getCurrentThreadAllocatedBytes();
+		long matches = 0;
+		for (int i = 0; i < 32; i++) {
+			matches += reducer.applyAsLong(data);
+		}
+		long allocated = (allocations.getCurrentThreadAllocatedBytes() - before) / 32;
+		assertEquals(32 * 135, matches);
+		assertTrue(allocated < 1024, "Bytes allocated per folded page: " + allocated);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void foldedRunsCompareCompleteLabelsAndDeclineLongRecords() {
+		var page = new ByteArrayOutputStream();
+		var labels = List.of("abc🌲Z", "abc🌳Z", "ABCΟΣ", "ABCΟΣΑ", "i", "İ", "HELmEt", "Kelvin", "AAAAÅ東京ЭРЖ",
+				"𐐀𐐀𐐀𐐁", "AΣ.İ", "AAABÅ", "");
+		byte[] previous = new byte[0];
+		for (int i = 0; i < labels.size(); i++) {
+			byte[] current = labels.get(i).getBytes(StandardCharsets.UTF_8);
+			int prefix = Math.max(0, Arrays.mismatch(previous, current));
+			writeUnsigned(page, (current.length - prefix) << 2 | (prefix == 0 ? 1 : 3));
+			if (prefix > 0) {
+				page.write(prefix);
+			}
+			writeUnsigned(page, 257 + i);
+			page.write(current, prefix, current.length - prefix);
+			previous = current;
+		}
+		for (String needle : List.of("🌳z", "ος", "οσ", "i\u0307", "helmet", "HELMET", "kelvin", "aaå東", "京эрж",
+				"𐐨𐐨𐐩", "aabå", "aς.i", "absent")) {
+			long expected = 0;
+			for (int i = 0; i < labels.size(); i++) {
+				if (labels.get(i).toLowerCase(Locale.ROOT).contains(needle)) {
+					expected += 257 + i;
+				}
+			}
+			var reducer = NativeLexicalOps.foldedContainsReducer(needle);
+			for (String label : labels) {
+				try (var stack = MemoryStack.stackPush()) {
+					byte[] raw = label.getBytes(StandardCharsets.UTF_8);
+					var data = stack.malloc(raw.length + 1);
+					data.put(raw).put((byte) 0xc2).flip();
+					long address = MemoryUtil.memAddress(data);
+					assertEquals(label.toLowerCase(Locale.ROOT).contains(needle) ? 1 : 0,
+							reducer.foldedLiteral(address, raw.length), needle);
+					// Even a hit before the incomplete final scalar must decline the batch.
+					assertEquals(-1, reducer.foldedLiteral(address, raw.length + 1), needle);
+				}
+			}
+			assertEquals(expected, reducer.applyAsLong(page.toByteArray()), needle);
+			assertEquals(0, reducer.applyAsLong(new byte[] { 0 }), needle);
+		}
+		var oversized = new ByteArrayOutputStream();
+		int length = LmdbNativeStringMatcher.CHUNK_BYTES + 1;
+		writeUnsigned(oversized, length << 2);
+		oversized.writeBytes("A".repeat(length).getBytes(StandardCharsets.UTF_8));
+		assertEquals(-1, NativeLexicalOps.foldedContainsReducer("aa").applyAsLong(oversized.toByteArray()));
 	}
 
 	@Test

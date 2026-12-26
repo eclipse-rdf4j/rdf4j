@@ -26,6 +26,61 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	private static final long REGION_BYTES = 1L << 12;
 
 	@Test
+	void coalescedRowsCannotProveStableKeysOrWeights() {
+		var transitions = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+		var rows = new ArrayList<Row>();
+		for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+			for (int p = 1; p <= 3; p++) {
+				transitions.transition(p, plane, 1L, 3 - p, 1);
+				rows.add(new Row(1L, plane, p, runRef(p)));
+			}
+		}
+		try (var fixture = new GenerationFixture(rows, transitions)) {
+			var generation = fixture.generation;
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				assertThat(generation.preservesRowKeys(plane, 1)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 1)).isFalse();
+				assertThat(generation.preservesRowWeights(plane, 2)).isTrue();
+				assertThat(generation.preservesRowKeys(plane, 3)).isFalse();
+			}
+			// The applier records the first covered revision after constructing the generation.
+			generation.coversFrom(generation.revision() - 1);
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				for (int p = 1; p <= 3; p++) {
+					assertThat(generation.hasRows(plane, p)).isTrue();
+					assertThat(generation.preservesRowKeys(plane, p)).isFalse();
+					assertThat(generation.preservesRowWeights(plane, p)).isFalse();
+				}
+				assertThat(generation.preservesRowKeys(plane, 4)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 4)).isTrue();
+			}
+		}
+	}
+
+	@Test
+	void integerBoundsIgnoreTombstonesAndRejectInteriorExceptions() {
+		long low = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 11);
+		long other = ValueIds.createId(ValueIds.T_URI, ValueIds.ORDERED_BIAS);
+		long high = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		List<Row> changes = List.of(new Row(low, incoming, 1, 1L),
+				new Row(low, incoming, 2, 2L),
+				new Row(other, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 1, 3L),
+				new Row(other, incoming, 1, 0), new Row(other, incoming, 2, 4L),
+				new Row(other, incoming, 3, 0),
+				new Row(other, LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, 1, 5L),
+				new Row(high, incoming, 1, 6L), new Row(high, incoming, 2, 7L));
+		try (var fixture = new GenerationFixture(changes)) {
+			var domain = fixture.generation.explicitIntegerDomain(1, "posc");
+			assertThat(domain.minValue()).isEqualTo(-11);
+			assertThat(domain.maxValue()).isEqualTo(7);
+			assertThat(fixture.generation.explicitIntegerDomain(2, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(3, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(4, "posc")).isNull();
+		}
+	}
+
+	@Test
 	void predicateSummaryIncludesTombstonesAndSeparatesPlanesAcrossUnsignedIds() {
 		List<Row> rows = List.of(new Row(1L, 0, Long.MIN_VALUE, 0L),
 				new Row(2L, 1, Long.MAX_VALUE, runRef(0)), new Row(3L, 3, Long.MIN_VALUE, runRef(1)),
@@ -201,6 +256,10 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 		private final LmdbAdjacencyDeltaGeneration generation;
 
 		private GenerationFixture(List<Row> rows) {
+			this(rows, null);
+		}
+
+		private GenerationFixture(List<Row> rows, LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 			LmdbAdjacencyArena deltaArena = new LmdbAdjacencyArena(REGION_BYTES);
 			LmdbAdjacencyArenaCatalog baseCatalog = LmdbAdjacencyArenaCatalog.of(baseArena);
 			LmdbAdjacencyArenaCatalog generationCatalog;
@@ -246,8 +305,8 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 				deltaArena.close();
 				throw new IllegalStateException("test generation metadata charge refused");
 			}
-			generation = new LmdbAdjacencyDeltaGeneration(8, deltaArena, generationCatalog, charge, metadataCharge,
-					keys, planes, predicates, runRefs);
+			generation = new LmdbAdjacencyDeltaGeneration(8, new LmdbAdjacencyDeltaArenaOwner(deltaArena, charge),
+					generationCatalog, metadataCharge, keys, planes, predicates, runRefs, null, transitions);
 		}
 
 		@Override

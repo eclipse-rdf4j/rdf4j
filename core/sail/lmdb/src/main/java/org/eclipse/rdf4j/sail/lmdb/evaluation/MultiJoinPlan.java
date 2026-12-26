@@ -127,7 +127,46 @@ final class MultiJoinPlan implements SlotPlan {
 			}
 			return cursor;
 		}
-		return openChain(derivedPlan(row), children.length, row);
+		OrderedPlan plan = derivedPlan(row);
+		// Only the complete serial chain owns a screen. Never reopen one per suffix or partition.
+		int last = children.length - 1;
+		int depth = filters.length == 1 ? plan.filterDepth[0] : -1;
+		boolean screenable = depth > 0 && depth >= last - 1
+				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
+				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row);
+		var screen = screenable && last == 1 ? FilterCursor.JoinedPosting.prepare(this, plan) : null;
+		RowCursor result = openChain(plan, children.length, row);
+		if (!screenable) {
+			return result;
+		}
+		RowCursor filtered = result;
+		if (depth < last) {
+			// The preceding pattern supplies the same object. Only borrow the last predicate's lexical
+			// evidence. Missing positions still run the filter, and the final join still checks every edge.
+			if (!(result instanceof JoinCursor join) || !(plan.order[depth] instanceof PatternPlan producer)
+					|| !LmdbNativeValueRunExtrema.unrestricted(producer)
+					|| !(plan.order[last] instanceof PatternPlan peer) || producer.o.slot != peer.o.slot) {
+				return result;
+			}
+			filtered = join.leftCursor;
+		}
+		if (filtered instanceof FilterCursor cursor) {
+			cursor.joinedPosting = screen;
+			if (plan.order[last] instanceof PatternPlan labels && LmdbNativeValueRunExtrema.unrestricted(labels)
+					&& labels.s.hasSlot() && filters[0].mask == (1L << labels.o.slot)) {
+				long prefix = 0;
+				for (int i = 0; i < depth; i++) {
+					if (!(plan.order[i] instanceof PatternPlan driver)) {
+						return result;
+					}
+					prefix |= driver.producedMask();
+				}
+				if ((prefix & (1L << labels.s.slot)) != 0 && (prefix & (1L << labels.o.slot)) == 0) {
+					cursor.membershipLabels = labels;
+				}
+			}
+		}
+		return result;
 	}
 
 	@Override

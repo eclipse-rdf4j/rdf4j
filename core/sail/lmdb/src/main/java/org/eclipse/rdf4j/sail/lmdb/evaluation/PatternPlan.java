@@ -602,7 +602,12 @@ final class PatternPlan implements SlotPlan {
 
 	/** Fixed predicate and no graph, range, equality or ordering that needs separate lowering. */
 	boolean plainPredicate() {
-		return p.isConstant() && !p.hasSlot() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
+		return !p.hasSlot() && fixedPredicateScan();
+	}
+
+	/** Also permits a named constant when the producer emits the predicate binding. */
+	boolean fixedPredicateScan() {
+		return p.isConstant() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
 				&& !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
 				&& statementOrder == null && range == null;
 	}
@@ -1023,7 +1028,8 @@ final class PatternRowCursor implements RowCursor {
 	final PatternCursor cursor;
 	private NativeLmdbQuerySource.CursorCancellation cancellation;
 	int activeMark = -1;
-	int cancellationPollTick;
+	// Count raw pulls before binding. A successful current row includes its own pull.
+	long rawPulls;
 
 	PatternRowCursor(PatternPlan pattern, RowState row, PatternCursor cursor) {
 		this.pattern = pattern;
@@ -1035,11 +1041,11 @@ final class PatternRowCursor implements RowCursor {
 	@Override
 	public boolean next() throws IOException {
 		release();
-		if (cancellationPollTick == 0) {
+		if (rawPulls == 0) {
 			checkpointCancellation();
 		}
 		while (true) {
-			if ((++cancellationPollTick & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+			if ((++rawPulls & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 				row.cancellation.check();
 				cancellation.checkpointProbeDeadline();
 			}

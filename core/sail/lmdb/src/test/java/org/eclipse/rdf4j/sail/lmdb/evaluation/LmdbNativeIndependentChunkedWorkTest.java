@@ -21,6 +21,18 @@ import org.junit.jupiter.api.Test;
 class LmdbNativeIndependentChunkedWorkTest {
 
 	@Test
+	void observedExhaustionChangesOnlyExpectedWork() {
+		var phase = new ChunkedWork(LmdbNativeCostVector.point(Feature.BATCH_ROW, 4096D), 4096D, 1024);
+		var prior = phase.forSlice(10D, 4096D);
+		var exhausted = phase.withFilteredConsumer(1, 1D, 4096D, 10D, 0);
+		var priced = exhausted.forSlice(10D, 4096D);
+		assertThat(priced.expected(Feature.BATCH_ROW)).isEqualTo(4096D);
+		assertThat(priced.low(Feature.BATCH_ROW)).isEqualTo(prior.low(Feature.BATCH_ROW));
+		assertThat(priced.high(Feature.BATCH_ROW)).isEqualTo(prior.high(Feature.BATCH_ROW));
+		assertThat(exhausted.vector().low(Feature.BATCH_ROW)).isEqualTo(4096D);
+	}
+
+	@Test
 	void shortRootEarlyReturnDoesNotDrainIndependentReplay() {
 		LmdbNativeCostQuote quote = quote(rootAndReplay());
 		LmdbNativeCostVector first = quote.forSlice(1D);

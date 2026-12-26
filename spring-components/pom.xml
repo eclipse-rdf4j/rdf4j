@@ -14,6 +14,7 @@
 	</modules>
 	<properties>
 		<spring.boot.version>4.1.2</spring.boot.version>
+		<spring-boot.run.jvmArguments></spring-boot.run.jvmArguments>
 	</properties>
 	<artifactId>rdf4j-spring-components</artifactId>
 	<name>RDF4J: Spring components</name>
@@ -137,6 +138,14 @@
 				<groupId>org.springframework.boot</groupId>
 				<artifactId>spring-boot-maven-plugin</artifactId>
 				<version>${spring.boot.version}</version>
+				<executions>
+					<execution>
+						<id>default-cli</id>
+						<configuration>
+							<jvmArguments>${rdf4j.vector.args} ${spring-boot.run.jvmArguments}</jvmArguments>
+						</configuration>
+					</execution>
+				</executions>
 			</plugin>
 		</plugins>
 	</build>

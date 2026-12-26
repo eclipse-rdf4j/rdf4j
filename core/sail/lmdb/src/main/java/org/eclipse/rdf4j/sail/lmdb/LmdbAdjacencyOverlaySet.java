@@ -210,6 +210,29 @@ final class LmdbAdjacencyOverlaySet {
 		return false;
 	}
 
+	boolean preservesRowWeights(long snapshotRevision, int plane, long predicate) {
+		return preservesRows(snapshotRevision, plane, predicate, true);
+	}
+
+	boolean preservesRowKeys(long snapshotRevision, int plane, long predicate) {
+		return preservesRows(snapshotRevision, plane, predicate, false);
+	}
+
+	private boolean preservesRows(long snapshotRevision, int plane, long predicate, boolean weights) {
+		for (int index = 0; index < generationCount(); index++) {
+			var generation = generation(index);
+			if (generation.revision() > snapshotRevision) {
+				break;
+			}
+			boolean preserved = weights ? generation.preservesRowWeights(plane, predicate)
+					: generation.preservesRowKeys(plane, predicate);
+			if (!preserved) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	LmdbAdjacencyDeltaGeneration[] generationsSnapshot() {
 		LmdbAdjacencyDeltaGeneration[] snapshot = new LmdbAdjacencyDeltaGeneration[generations.size];
 		generations.copyTo(snapshot);

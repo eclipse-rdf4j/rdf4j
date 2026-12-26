@@ -156,6 +156,12 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (base == null || !base.p.isConstant()) {
 			return null;
 		}
+		// Acquiring the domain can visit thousands of pages. An empty common prefix leaves the
+		// physical LMDB order unknown, so still check the index returned with the proof below.
+		String order = LmdbNativeOrderPlanner.rangeOrderComponents(base.indexName);
+		if (!order.isEmpty() && firstVaryingField(order, base) != varyingField) {
+			return null;
+		}
 		long subj = constant(base.s);
 		long pred = constant(base.p);
 		long obj = constant(base.o);
@@ -174,8 +180,10 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (range == null) {
 			return null;
 		}
-		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
-				filter.operator, filter.constant);
+		long rows = exactObjectRangeRows(base, range);
+		double estimate = rows >= 0 ? rows
+				: rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
+						filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
 				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population);
 	}
@@ -372,6 +380,13 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
+	static LmdbKeyRange incomingIntegerInterval(PatternPlan pattern, long low, long high) {
+		byte[] prefix = rangePrefix("posc", pattern, TripleIndex.OBJ_IDX);
+		return new LmdbKeyRange(orderedIntegerBoundary(prefix, low),
+				high == ValueIds.ORDERED_BIAS ? null : orderedIntegerBoundary(prefix, high), "posc",
+				TripleIndex.OBJ_IDX);
+	}
+
 	private static byte[] orderedIntegerBoundary(byte[] prefix, long value) {
 		long rawValue = (value + ValueIds.ORDERED_BIAS) << 7;
 		ByteBuffer buffer = ByteBuffer.allocate(prefix.length + Long.BYTES + 1);
@@ -390,6 +405,19 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 		}
 		return null;
+	}
+
+	private long exactObjectRangeRows(PatternPlan base, LmdbKeyRange range) {
+		if (range.firstVaryingField() != TripleIndex.OBJ_IDX || !LmdbNativeValueRunExtrema.unrestricted(base)) {
+			return -1L;
+		}
+		var metadata = source.accessMetadata();
+		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
+			return -1L;
+		}
+		var stats = metadata.statistics(new StorageRequest(UNKNOWN, base.p.constant, UNKNOWN, UNKNOWN, false,
+				GraphScope.QUADS, null, range));
+		return stats.evidence() == NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT ? stats.rows().orElse(-1L) : -1L;
 	}
 
 	private double rangedEstimate(double base, long min, long max, Compare.CompareOp operator, long constant) {

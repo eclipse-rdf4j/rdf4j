@@ -781,6 +781,80 @@ class TripleStoreBackgroundReindexTest {
 		}
 	}
 
+	@Test
+	void adjacencyScansUsePinnedIndexGenerationAcrossCutover(@TempDir Path directory) throws Exception {
+		seed(directory, 600, "spoc,posc");
+		try (ControlledStore store = new ControlledStore(directory, "psoc,posc")) {
+			try (Txn old = store.getTxnManager().createReadTxnPinned(store::getDataRevision)) {
+				var pinned = new LmdbAdjacencyTripleStoreScanner(store, old, old.snapshotRevision());
+				assertEquals("spoc", store.getIndexName(old, StatementOrder.S, -1, 2, -1, -1));
+				store.startBackgroundIndexRebuild();
+				await(store.published);
+				try (Txn fresh = store.getTxnManager().createReadTxnPinned(store::getDataRevision)) {
+					assertEquals("spoc", store.getIndexName(old, StatementOrder.S, -1, 2, -1, -1));
+					assertEquals("psoc", store.getIndexName(fresh, StatementOrder.S, -1, 2, -1, -1));
+					var current = new LmdbAdjacencyTripleStoreScanner(store, fresh, fresh.snapshotRevision());
+					assertTrue(pinned.snapshotId() < current.snapshotId());
+					// Plan while both generations are live, including a new scanner over the old transaction.
+					assertFalse(pinned.supportsPredicatePartitionedScan(true));
+					assertTrue(current.supportsPredicatePartitionedScan(true));
+					verifyAdjacencyGeneration(pinned, "spoc");
+					verifyAdjacencyGeneration(new LmdbAdjacencyTripleStoreScanner(store, old, old.snapshotRevision()),
+							"spoc");
+					verifyAdjacencyGeneration(current, "psoc");
+				}
+			}
+			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS), store.indexRebuildStatus());
+			assertEquals(Set.of("psoc", "posc"), store.explicitIndexEntryCounts().keySet());
+		}
+	}
+
+	private static void verifyAdjacencyGeneration(AdjacencySourceScanner scanner, String outgoingIndex)
+			throws IOException {
+		scanner.ensureSnapshotValid();
+		List<Long> predicates = new ArrayList<>();
+		scanner.scanPredicates(predicates::add);
+		assertEquals(List.of(2L), predicates);
+		var coverage = LmdbAdjacencyCoverage.full();
+		for (int plane : new int[] { LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT,
+				LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT }) {
+			boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+			assertTrue(scanner.supportsOrderedScan(outgoing));
+			var ranges = scanner.planRanges(plane, coverage, new long[] { 2 }, 4);
+			assertTrue(ranges.length > 1);
+			var rows = new AdjacencySourceScanner.GroupConsumer() {
+				int count;
+
+				@Override
+				public void begin(long key, long predicate, int sourcePlane) {
+					assertEquals(plane, sourcePlane);
+					assertEquals(2L, predicate);
+					assertEquals(count + (outgoing ? 1L : 1001L), key);
+				}
+
+				@Override
+				public void pair(long neighbor, long context) {
+					assertEquals(count + (outgoing ? 1001L : 1L), neighbor);
+					assertEquals(0L, context);
+					count++;
+				}
+
+				@Override
+				public void end() {
+				}
+			};
+			for (var range : ranges) {
+				assertEquals(outgoing ? outgoingIndex : "posc", range.keyRange().indexFieldSeq());
+				scanner.scanRange(plane, coverage, range, rows);
+			}
+			assertEquals(600, rows.count);
+			rows.count = 0;
+			scanner.scanRange(plane, coverage, null, rows);
+			assertEquals(600, rows.count);
+		}
+		scanner.ensureSnapshotValid();
+	}
+
 	private static void seed(Path directory, int count) throws Exception {
 		seed(directory, count, "spoc");
 	}

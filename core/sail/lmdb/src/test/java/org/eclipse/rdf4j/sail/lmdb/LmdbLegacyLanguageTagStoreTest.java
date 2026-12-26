@@ -122,6 +122,14 @@ public class LmdbLegacyLanguageTagStoreTest {
 					.toList();
 			// byte-preserving legacy encoding: the store must NOT have lowercased "EN" on write
 			assertThat(languages).containsExactly("EN", "en");
+
+			// The compact two-letter page counters assume canonical lowercase dictionary bytes.
+			// An alias must never disappear from the count when LANG formats both tags as "en".
+			var dictionary = ((LmdbStore) repository.getSail()).getBackingStore().valueStore();
+			assertThat(dictionary.usesCanonicalLanguageTags()).isFalse();
+			try (var snapshot = dictionary.tryLexicalBuildSnapshot()) {
+				assertThat(snapshot).isNull();
+			}
 		}
 	}
 

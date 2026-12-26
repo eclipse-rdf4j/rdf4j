@@ -20,6 +20,7 @@ import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Sink;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalPipeline.Stage;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.lwjgl.system.MemoryUtil;
@@ -98,6 +99,129 @@ final class NativeLexicalOps {
 
 	int kind() {
 		return pipeline == null ? kind.ordinal() : Kind.values().length;
+	}
+
+	// Three 21-bit Unicode scalars, with the sign bit distinguishing unflagged
+	// regex dot from literal dot. Reserve zero for unsupported operations.
+	long countKey() {
+		// A leading scalar above U+10FFFF cannot collide with an encoded triple. Ten nonzero
+		// six-bit digits preserve length, spelling and case without retaining a query string.
+		if (hasMandatoryTriples() && needle.length <= 10) {
+			long digits = 0;
+			for (int c : needle) {
+				int digit = c >= 'a' && c <= 'z' ? c - 'a' + 1
+						: c >= 'A' && c <= 'Z' ? c - 'A' + 27
+								: c >= '0' && c <= '9' ? c - '0' + 53 : 0;
+				if (digit == 0) {
+					return 0;
+				}
+				digits = (digits << 6) | digit;
+			}
+			return 0x6000000000000000L | digits;
+		}
+		if (pipeline != null || needle.length != 3 || kind != Kind.CONTAINS && kind != Kind.DOT) {
+			return 0;
+		}
+		long literal = ((long) needle[0] << 42) | ((long) needle[1] << 21) | needle[2];
+		return kind == Kind.DOT ? literal | Long.MIN_VALUE : literal + 1;
+	}
+
+	boolean hasMandatoryTriples() {
+		return kind == Kind.CONTAINS && needle.length > 3;
+	}
+
+	long literalTriple(int start) {
+		return (((long) needle[start] << 42) | ((long) needle[start + 1] << 21) | needle[start + 2]) + 1;
+	}
+
+	// Small interior predicates can lack a weighted count summary. Allow a complete reduction
+	// to learn the same exact positions as enumeration, bounded to one physical page.
+	static boolean learnRowKeyOnReduction(NativeLmdbQuerySource.NativeAdjacency view) {
+		return view != null && view.pageCount() == 1;
+	}
+
+	// Row enumeration still needs positions when a weighted count is available. The count key
+	// packs 4–10 ASCII letters or digits in 60 bits. Tag 7 is disjoint from punctuation (6)
+	// and the shorter scalar keys below. Keep the high bit for STR coercion.
+	long rowMembershipKey(boolean str) {
+		if (pipeline == null && hasMandatoryTriples()) {
+			long key = countKey();
+			if (key != 0) {
+				return key | 0x1000_0000_0000_0000L | (str ? Long.MIN_VALUE : 0L);
+			}
+		}
+		return membershipKey(str);
+	}
+
+	// Membership is independent of the predicate's weighted character and trigram counts.
+	// Nonzero digits distinguish lengths and leading NULs. Four tags times (0x110001)^3 fits
+	// below the sign bit, which distinguishes STR coercion from literal-only evaluation.
+	long membershipKey(boolean str) {
+		if (pipeline != null || needle.length == 0 || needle.length > 7) {
+			return 0;
+		}
+		if (needle.length > 3) {
+			// Keep longer alphanumeric needles on their existing weighted-count path.
+			if (kind != Kind.CONTAINS || countKey() != 0) {
+				return 0;
+			}
+			// Short keys below use less than 0x5000_0000_0000_0000 before STR. In a separate
+			// range, pack up to seven ASCII or General Punctuation characters losslessly.
+			// The leading one preserves length even for leading NULs. Never hash exact masks.
+			long bytes = 1;
+			for (int point : needle) {
+				if (point >= 128 && (point < 0x2000 || point > 0x207f)) {
+					return sharedPrefixKey(str);
+				}
+				bytes = (bytes << 8) | (point < 128 ? point : point - 0x2000 + 128);
+			}
+			return 0x6000_0000_0000_0000L | bytes | (str ? Long.MIN_VALUE : 0L);
+		}
+		int tag = switch (kind) {
+		case CONTAINS -> 0;
+		case STARTS -> 1;
+		case ENDS -> 2;
+		case DOT -> 3;
+		default -> -1;
+		};
+		if (tag < 0) {
+			return 0;
+		}
+		long digits = 0;
+		for (int point : needle) {
+			digits = digits * (Character.MAX_CODE_POINT + 2L) + point + 1;
+		}
+		return (digits << 2) | tag | (str ? Long.MIN_VALUE : 0L);
+	}
+
+	// For 4–7 code points, tag 5 leaves 60 bits. Keep two length bits and the full first
+	// code point (21 bits). The others must share its high bits so that the remaining
+	// 37 bits encode their suffixes losslessly, including zeroes and supplementary text.
+	private long sharedPrefixKey(boolean str) {
+		int width = 37 / (needle.length - 1);
+		int mask = (1 << width) - 1;
+		long packed = needle[0];
+		for (int i = 1; i < needle.length; i++) {
+			if (((needle[0] ^ needle[i]) & ~mask) != 0) {
+				return 0;
+			}
+			packed = (packed << width) | (needle[i] & mask);
+		}
+		return 0x5000_0000_0000_0000L | (packed << 2) | (needle.length - 4) | (str ? Long.MIN_VALUE : 0L);
+	}
+
+	CharacterMeasure characterMeasure() {
+		if (pipeline != null || needle.length != 1 || needle[0] >= 128) {
+			return null;
+		}
+		return switch (kind) {
+		case BEFORE -> CharacterMeasure.BEFORE;
+		case AFTER -> CharacterMeasure.AFTER;
+		case STARTS -> CharacterMeasure.STARTS;
+		case ENDS -> CharacterMeasure.ENDS;
+		case CONTAINS -> CharacterMeasure.CONTAINS;
+		default -> null;
+		};
 	}
 
 	String startsNeedle() {
@@ -201,40 +325,86 @@ final class NativeLexicalOps {
 			return null;
 		}
 		if (kind == Kind.STARTS) {
-			return new PageReducer(startsBytes, -1);
+			return new PageReducer(startsBytes, -1, null);
 		}
 		byte[] bytes = new String(needle, 0, needle.length).getBytes(StandardCharsets.UTF_8);
 		int dot = kind == Kind.DOT ? new String(needle, 0, 1).getBytes(StandardCharsets.UTF_8).length : -1;
-		return new PageReducer(bytes, dot);
+		return new PageReducer(bytes, dot, null);
+	}
+
+	static PageReducer foldedContainsReducer(String text) {
+		return contains(text).new PageReducer(text.getBytes(StandardCharsets.UTF_8), -1, text);
 	}
 
 	final class PageReducer implements ToLongFunction<byte[]> {
 		private final byte[] bytes;
 		private final int dot;
+		private final String foldedNeedle;
 		private final byte[] label = new byte[kind == Kind.ENDS ? 255 : 4096];
 		private long[] output;
+		private int maskRows;
 
-		private PageReducer(byte[] bytes, int dot) {
+		private PageReducer(byte[] bytes, int dot, String foldedNeedle) {
+			this.foldedNeedle = foldedNeedle;
 			this.bytes = bytes;
 			this.dot = dot;
 		}
 
+		int foldedPacked(long payload) {
+			if (KernelRuntime.packedStringLength(payload) < 0) {
+				return -1;
+			}
+			int size = (int) payload & 255;
+			for (int i = 0; i < size; i++) {
+				label[i] = (byte) (payload >>> ((size - i) * 8));
+			}
+			return foldedMatch(label, 0, size, foldedNeedle) >= 0 ? 1 : 0;
+		}
+
+		// Unlike a sealed run, the dictionary bytes still need validation, including the suffix
+		// after an early hit. Reuse the bounded reconstruction buffer for this single label.
+		int foldedLiteral(long address, int size) {
+			if (size > label.length || LENGTH.scan(address, size, null, null) < 0) {
+				return -1;
+			}
+			for (int i = 0; i < size; i++) {
+				label[i] = MemoryUtil.memGetByte(address + i);
+			}
+			return foldedMatch(label, 0, size, foldedNeedle) >= 0 ? 1 : 0;
+		}
+
 		boolean filter(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] weights) {
-			output = weights;
+			return reducePage(view, ordinal, weights, 0) >= 0;
+		}
+
+		long reducePage(NativeLmdbQuerySource.NativeAdjacency view, long ordinal, long[] target, int rows) {
+			output = target;
+			maskRows = rows;
 			try {
-				return view.reduceLexicalRuns(ordinal, this) >= 0;
+				return view.reduceLexicalRuns(ordinal, this);
 			} finally {
 				output = null;
+				maskRows = 0;
 			}
 		}
 
 		@Override
 		public long applyAsLong(byte[] data) {
-			return reduce(data, bytes, dot, output, label);
+			return reduce(data, bytes, dot, output, label, maskRows, foldedNeedle);
 		}
 	}
 
-	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label) {
+	// A zero mask size requests ordinary per-root weights. Positive sizes request packed acceptance.
+	private static void record(long[] output, int maskRows, int row, long contribution) {
+		if (maskRows == 0) {
+			output[row] = contribution;
+		} else if (row < maskRows && contribution != 0) {
+			output[row >>> 6] |= 1L << row;
+		}
+	}
+
+	private long reduce(byte[] data, byte[] bytes, int dot, long[] output, byte[] label, int maskRows,
+			String foldedNeedle) {
 		int row = 0;
 		long sum = 0;
 		int untilCheck = 0;
@@ -273,7 +443,7 @@ final class NativeLexicalOps {
 				}
 				int contribution = matchedPrefix == bytes.length ? weight : 0;
 				if (output != null) {
-					output[row++] = contribution;
+					record(output, maskRows, row++, contribution);
 				}
 				sum += contribution;
 				untilCheck -= size + prefix + 1;
@@ -294,7 +464,7 @@ final class NativeLexicalOps {
 						&& (shared == 0 || Arrays.equals(label, prefix - shared, prefix, bytes, 0, shared));
 				int contribution = match ? weight : 0;
 				if (output != null) {
-					output[row++] = contribution;
+					record(output, maskRows, row++, contribution);
 				}
 				sum += contribution;
 				untilCheck -= size + prefix + 1;
@@ -315,7 +485,12 @@ final class NativeLexicalOps {
 			// Bound cancellation by expanded work even for repeated labels and empty strings.
 			untilCheck -= size + 1;
 			int end = start + size;
-			int match = first(text, start, end, bytes, dot);
+			if (foldedNeedle != null && size > LmdbNativeStringMatcher.CHUNK_BYTES) {
+				// Let the streaming matcher poll within a long, uncompressed label.
+				return -1;
+			}
+			int match = foldedNeedle == null ? first(text, start, end, bytes, dot)
+					: foldedMatch(text, start, end, foldedNeedle);
 			int contribution = match < 0 ? 0 : switch (kind) {
 			case BEFORE -> points(text, start, match);
 			case AFTER -> points(text, match + bytes.length, end);
@@ -324,11 +499,48 @@ final class NativeLexicalOps {
 			// Each page has an int-sized quad count and each contribution is at most the int-sized label length.
 			long weighted = (long) contribution * weight;
 			if (output != null) {
-				output[row++] = weighted;
+				record(output, maskRows, row++, weighted);
 			}
 			sum += weighted;
 		}
-		return sum;
+		return maskRows == 0 || row == maskRows ? sum : -1;
+	}
+
+	// Only CONTAINS consumes this result, so no byte offset into the transformed label is needed.
+	private int foldedMatch(byte[] data, int start, int end, String text) {
+		if (needle.length == 0) {
+			return start;
+		}
+		int matched = 0;
+		for (int i = start; i < end;) {
+			int point = data[i++];
+			if (point >= 0) {
+				point = asciiLower(point);
+			} else {
+				// The run has already passed UTF-8 validation, including scalars split across prefixes.
+				int width = point < -32 ? 2 : point < -16 ? 3 : 4;
+				point &= 127 >>> width;
+				for (int j = 1; j < width; j++) {
+					point = (point << 6) | (data[i++] & 63);
+				}
+				// English and ROOT need context for final sigma and expand dotted capital I.
+				if (point == 0x03a3 || point == 0x0130) {
+					return new String(data, start, end - start, StandardCharsets.UTF_8).toLowerCase().contains(text)
+							? start
+							: -1;
+				}
+				point = Character.toLowerCase(point);
+			}
+			matched = advance(matched, point);
+			if (matched == needle.length) {
+				return start;
+			}
+		}
+		return -1;
+	}
+
+	private static int asciiLower(int c) {
+		return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 	}
 
 	private static int first(byte[] data, int at, int end, byte[] bytes, int dot) {

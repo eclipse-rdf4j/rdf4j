@@ -3518,7 +3518,9 @@ final class LmdbNativeKernelLowering {
 			bindHooks.add(new LmdbNativeKernelBindings.BindHook(copy, argSlots));
 			boolean effectful = scalarPlan == null || !scalarCanReuseAcrossSolutions(scalarPlan)
 					|| !copy.encounterOrderReplaySafe;
-			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful));
+			// Only a pure, worker-bindable inline expression reads registers without solution or interning state.
+			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful,
+					bindHooks.getLast().registerInput));
 			rememberReusableScalar(copy, scalarPlan, args, target);
 			BIND_HOOK_LOWERINGS.incrementAndGet();
 			return true;
@@ -3955,11 +3957,13 @@ final class LmdbNativeKernelLowering {
 			if (subject == null && object == null && physicalPattern.s.hasSlot() && physicalPattern.o.hasSlot()) {
 				// Both endpoints fresh: enumerate the predicate's key domain. Valid at any depth — nested loops
 				// make a cartesian with earlier producers exact (e.g. a single-row VALUES seed before this).
-				int adj = adjacency(selected, physicalPattern.p.constant, true, true);
+				boolean forward = selected == null || selected.bySubject();
+				int adj = adjacency(selected, physicalPattern.p.constant, forward, true);
 				int keyColumn = newColumn(physicalPattern.s.slot);
 				int valueColumn = newColumn(physicalPattern.o.slot);
-				currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
-						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude));
+				var keys = new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
+						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude);
+				currentDepthNodes().add(forward ? keys : keys.reversed());
 				witnessCtxLowering(ctxActive);
 				return appendPhysicalBindings(physical, true);
 			}
@@ -4550,9 +4554,32 @@ final class LmdbNativeKernelLowering {
 						orderedCompare.constantOnLeft), filterDepth);
 				return true;
 			}
+			var binding = filterHooks.get(filterId).scalar;
+			KernelScalar.PackedInstruction instruction = null;
+			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.PackedFilter packed
+					&& packed.slot() == argSlots[0] && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				instruction = packed.proof().lower(this::constantIndex);
+			} else if ((bits == 2 || bits == 3) && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
+					&& pair.batchReadMask() == mask && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				instruction = pair.proof().lower(this::constantIndex);
+			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), filterHooks.get(filterId).scalar), filterDepth);
+					delegate.pageProof(argSlots), binding, instruction, maskShape(delegate, argSlots)), filterDepth);
 			return true;
+		}
+
+		private static String maskShape(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			if (filter instanceof FragmentTruthFilter fragment) {
+				filter = fragment.exactFilter();
+			}
+			return filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
+					? scalar.scalarPlan().lexicalMaskShape(slots[0])
+					: null;
 		}
 
 		/** Worker rebinding and replay across different mappings are independent proofs. */
@@ -6173,7 +6200,8 @@ final class LmdbNativeKernelLowering {
 			NativeBooleanFilter delegate = inspectFilter(masked.filter);
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
-					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar));
+					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
+					maskShape(delegate, argSlots)));
 			return true;
 		}
 

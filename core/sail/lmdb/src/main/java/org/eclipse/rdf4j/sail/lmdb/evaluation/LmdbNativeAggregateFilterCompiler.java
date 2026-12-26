@@ -34,6 +34,7 @@ import java.util.function.Supplier;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -47,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
@@ -72,6 +74,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValuesCompiler {
@@ -495,6 +498,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		// unintrospectable generic predicate, hiding both its ordinary local conditions and its witness sub-plan.
 		if (!syntheticVarNames.isEmpty() && !containsExists(expr)
 				&& !Collections.disjoint(VarNameCollector.process(expr), syntheticVarNames)) {
+			var contains = decodedNeedle(expr, assuredMask);
+			if (contains != null) {
+				return contains;
+			}
 			// raw-id shortcuts (IN, sameTerm, = against constants) must never compare a plan-local
 			// synthetic id against a real store id; the generic path materializes values instead
 			return compileSemanticBoolean(expr);
@@ -580,6 +587,43 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 
 		return guardConstantFalse(expr, fragmentBacked(expr, compileSemanticBoolean(expr)));
+	}
+
+	// A bare RHS variable uses decoded RDF values, including the plan's synthetic string literals.
+	// Keep this outside the raw-ID and fragment paths. Only specialize the complete two-slot call.
+	private LmdbNativeCompiledBoolean decodedNeedle(ValueExpr expr, long assuredMask) {
+		if (!(expr instanceof FunctionCall call) || !FN.CONTAINS.stringValue().equals(call.getURI())
+				|| call.getArgs().size() != 2 || LmdbNativeFunctionLibrary.entry(call) == null
+				|| !(call.getArgs().get(1) instanceof Var needle) || needle.hasValue()
+				|| !syntheticVarNames.contains(needle.getName())) {
+			return null;
+		}
+		ValueExpr input = call.getArgs().getFirst();
+		if (input instanceof FunctionCall lower) {
+			if (!FN.LOWER_CASE.stringValue().equals(lower.getURI()) || lower.getArgs().size() != 1
+					|| LmdbNativeFunctionLibrary.entry(lower) == null) {
+				return null;
+			}
+			input = lower.getArgs().getFirst();
+		}
+		if (input instanceof Str str) {
+			input = str.getArg();
+		}
+		if (!(input instanceof Var object) || object.hasValue() || syntheticVarNames.contains(object.getName())) {
+			return null;
+		}
+		int left = existingSlot(object.getName());
+		int right = existingSlot(needle.getName());
+		if (left < 0 || right < 0 || left >= Long.SIZE - 1 || right >= Long.SIZE - 1 || left == right) {
+			return null;
+		}
+		var compiled = LmdbNativeExpressionCompiler.compileBoolean(expr, source, this::existingSlot, strictCompare(),
+				assuredMask);
+		long mask = (1L << left) | (1L << right);
+		return compiled != null && compiled.requiredMask() == mask && compiled.scalarPlan() != null
+				&& compiled.scalarPlan().dependencyMask() == mask && compiled.scalarPlan().effect() == EffectClass.PURE
+						? compiled
+						: null;
 	}
 
 	/** Keep a dedicated ID comparison available when it is a leaf in the planner's Boolean tree. */
@@ -706,9 +750,52 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		// Preserve both the slot-aware reads and the evaluation source when semantic expressions re-enter native
 		// EXISTS.
+		long reads = genericReadMask(expr);
+		LmdbNativePredicateProof.InputProof membership = null;
+		ValueExpr candidate = expr instanceof Not not ? not.getArg() : expr;
+		if (Long.bitCount(reads) == 1 && candidate instanceof ListMemberOperator list
+				&& list.getArguments().size() >= 2 && list.getArguments().size() <= 65
+				&& list.getArguments().getFirst() instanceof FunctionCall) {
+			var plan = NativeScalarPlan.create(descriptor.pinnedExpr(), this::existingSlot,
+					NativeScalarPlan.ResultKind.BOOLEAN, strictCompare(), 0L, false, false);
+			if (plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == reads) {
+				membership = plan.comparisonProof(Long.numberOfTrailingZeros(reads),
+						LmdbNativePredicateProof.MAX_LOGIC_DEPTH);
+			}
+		}
 		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
 				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
-				genericReadMask(expr));
+				reads, constantMembership(expr), membership);
+	}
+
+	private NativeValueOutcomeBooleanFilter.ConstantMembership constantMembership(ValueExpr expr) {
+		if (!(expr instanceof ListMemberOperator list)) {
+			return null;
+		}
+		var args = list.getArguments();
+		if (args.size() < 2 || args.size() - 1 > LmdbNativeIntegerSummary.MAX_PROBES) {
+			return null;
+		}
+		var operand = args.getFirst();
+		boolean language = operand instanceof Lang;
+		if (language) {
+			operand = ((Lang) operand).getArg();
+		}
+		if (!(operand instanceof Var var) || var.hasValue()) {
+			return null;
+		}
+		int slot = existingSlot(var.getName());
+		if (slot < 0) {
+			return null;
+		}
+		Value[] constants = new Value[args.size() - 1];
+		for (int i = 1; i < args.size(); i++) {
+			constants[i - 1] = constantValue(args.get(i));
+			if (constants[i - 1] == null) {
+				return null;
+			}
+		}
+		return new NativeValueOutcomeBooleanFilter.ConstantMembership(slot, constants, language);
 	}
 
 	/** A pinned condition projection cannot be represented by raw slot reads or fragment-local correlation. */

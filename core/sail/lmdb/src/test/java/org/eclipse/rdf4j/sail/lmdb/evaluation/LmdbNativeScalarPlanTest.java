@@ -21,6 +21,7 @@ import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -65,8 +66,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Year;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.numeric.Rand;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.eclipse.rdf4j.sail.base.SailDataset;
@@ -86,6 +89,84 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @Isolated("Temporarily replaces a built-in function in the shared registry")
 class LmdbNativeScalarPlanTest {
+
+	@ParameterizedTest
+	@ValueSource(ints = { 253, 1024, 1277 })
+	void scatteredLiteralFilterVisitsDistinctKeysInOrder(int count) {
+		var layout = new NativeSlotLayout(Map.of("x", 0), null);
+		layout.freeze(List.of("x"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var batch = new NativeBatch(1, 2048);
+		var visits = new ArrayList<Long>();
+		var expected = new ArrayList<Integer>();
+		var plan = NativeScalarPlan.create(new FunctionCall(FN.CONTAINS.stringValue(), new Str(new Var("x")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("abc"))), name -> 0,
+				NativeScalarPlan.ResultKind.TRUTH, false, 1L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(1L, reader -> {
+			long ordinal = ValueIds.referenceOrdinal(reader.id(0));
+			visits.add(ordinal);
+			return ordinal % 3 == 0 ? LmdbNativeTruth.TRUE : LmdbNativeTruth.FALSE;
+		}, plan);
+		for (int i = 0; i < count; i++) {
+			int physical = (i * 13) & 2047;
+			int ordinal = 1 + (i * 29 % 73);
+			batch.selection[i] = physical;
+			batch.slots[physical] = ValueIds.createId(ValueIds.T_LITERAL, ordinal);
+			if (ordinal % 3 == 0) {
+				expected.add(physical);
+			}
+		}
+		batch.selectedCount = count;
+		int kept = count == 253 ? filter.selectBatch(batch, batch.selection, count, row)
+				: LmdbNativeSpecialization.applyFilter(batch, row, filter, Long.MAX_VALUE, 1L, 0L);
+		assertThat(kept).isEqualTo(expected.size());
+		for (int i = 0; i < kept; i++) {
+			assertThat(batch.selection[i]).isEqualTo(expected.get(i));
+		}
+		assertThat(visits).hasSize(count > 1024 ? 146 : 73);
+		for (int i = 0; i < visits.size(); i += 73) {
+			assertThat(visits.subList(i, i + 73)).isSorted().doesNotHaveDuplicates();
+		}
+	}
+
+	@Test
+	void scatteredLiteralFilterPreservesFallbackAndReleasesOnFailure() {
+		var layout = new NativeSlotLayout(Map.of("s", 0, "x", 1), null);
+		layout.freeze(List.of("s", "x"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var batch = new NativeBatch(2, 128);
+		var visits = new AtomicInteger();
+		var plan = NativeScalarPlan.create(new Regex(new Str(new Var("x")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("a.c")), null), name -> 1,
+				NativeScalarPlan.ResultKind.TRUTH, false, 2L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, reader -> {
+			visits.incrementAndGet();
+			return LmdbNativeTruth.ERROR;
+		}, plan);
+		for (int i = 0; i < 128; i++) {
+			batch.selection[i] = i;
+			batch.slots[128 + i] = ValueIds.createId(ValueIds.T_LITERAL, 1 + i % 8);
+		}
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(filter.selectBatch(batch, batch.selection, 128, row)).isZero();
+		assertThat(visits.getAndSet(0)).isEqualTo(128);
+		row.demand = NativeRowDemand.ALL;
+		batch.slots[255] = LmdbNativeAggregateCompiler.UNKNOWN;
+		assertThat(filter.selectBatch(batch, batch.selection, 128, row)).isZero();
+		assertThat(visits.getAndSet(0)).isEqualTo(128);
+		batch.slots[255] = batch.slots[128];
+		assertThat(filter.selectBatch(batch, batch.selection, 128, row)).isZero();
+		assertThat(visits.get()).isEqualTo(8);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		long before = ledger.usedBytes();
+		var failure = new IllegalStateException("failed label");
+		var throwing = new LmdbNativeCompiledBoolean(2L, reader -> {
+			assertThat(ledger.usedBytes()).isGreaterThan(before);
+			throw failure;
+		}, plan);
+		assertThatThrownBy(() -> throwing.selectBatch(batch, batch.selection, 128, row)).isSameAs(failure);
+		assertThat(ledger.usedBytes()).isEqualTo(before);
+	}
 
 	@Test
 	void nativeCalendarConstantReadsSuppliedCalendar() {
@@ -213,7 +294,9 @@ class LmdbNativeScalarPlanTest {
 		String regex = "café-([a-z]+)";
 		var expression = new Regex(new Str(Var.of("value")), new ValueConstant(literal(regex)),
 				new ValueConstant(literal("i")));
-		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+		// A cache hit still counts as a preparation request. Worker binding must reuse the prepared pattern.
+		RegexCache.compileSparqlRegex(regex, "i");
+		try (var compiler = mockStatic(RegexCache.class, CALLS_REAL_METHODS)) {
 			var filter = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
 			assertThat(filter).isNotNull();
 			var sibling = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), second, null);
@@ -222,12 +305,12 @@ class LmdbNativeScalarPlanTest {
 			assertThat(filter.accept(reader(42L))).isTrue();
 			assertThat(worker.accept(reader(42L))).isFalse();
 			assertThat(original.accept(reader(42L))).isTrue();
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compileSparqlRegex(regex, "i"));
 			expression.setFlagsArg(new ValueConstant(literal("")));
 			var fresh = LmdbNativeExpressionCompiler.compileBoolean(expression, source, name -> 0, false);
 			assertThat(fresh.accept(reader(42L))).isFalse();
 			assertThat(original.accept(reader(42L))).isTrue();
-			compiler.verify(() -> Pattern.compile(regex, 0));
+			compiler.verify(() -> RegexCache.compileSparqlRegex(regex, ""));
 		}
 	}
 
@@ -240,11 +323,13 @@ class LmdbNativeScalarPlanTest {
 		var expression = new FunctionCall(FN.REPLACE.stringValue(), Var.of("value"),
 				new ValueConstant(literal(regex)), new ValueConstant(literal("$1")), Var.of("flags", literal("i")));
 		var plan = NativeScalarPlan.value(expression, name -> 0, false, 0L, false, false);
-		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+		int flags = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+		RegexCache.compile(regex, flags);
+		try (var compiler = mockStatic(RegexCache.class, CALLS_REAL_METHODS)) {
 			var step = plan.bindValue(worker);
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compile(regex, flags));
 			assertThat(LmdbNativeValueCodec.toValue(step.evaluator.eval(reader(42L)))).isEqualTo(literal("one"));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> RegexCache.compile(regex, flags));
 		}
 	}
 

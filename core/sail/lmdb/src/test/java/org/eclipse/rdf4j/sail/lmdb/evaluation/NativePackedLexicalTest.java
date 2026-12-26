@@ -33,8 +33,70 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.DefaultLocale;
 
 final class NativePackedLexicalTest {
+	@Test
+	@DefaultLocale("en")
+	void foldedAsciiFiltersUsePackedIds(@TempDir File directory) throws Exception {
+		checkPackedCase(directory, true);
+	}
+
+	@Test
+	@DefaultLocale("tr")
+	void localeSensitivePackedFiltersDecline(@TempDir File directory) throws Exception {
+		checkPackedCase(directory, false);
+	}
+
+	private static void checkPackedCase(File directory, boolean supported) throws Exception {
+		var store = new ValueStore(directory, new LmdbStoreConfig().setInlineLiterals(true));
+		try {
+			store.startTransaction(true);
+			var labels = List.of("HeLmEt", "I", "@AZ[", "`az{", "\0I\177", "İ");
+			long[] ids = new long[labels.size()];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(Values.literal(labels.get(i)));
+				assertEquals(ValueIds.T_SHORTSTRING, ValueIds.getIdType(ids[i]));
+			}
+			store.commit();
+			var codec = new LmdbNativeValueCodec(store);
+			var raw = mock(NativeLmdbQuerySource.class);
+			when(raw.idSpace()).thenReturn(store);
+			when(raw.nativeValueCodec()).thenReturn(codec);
+			var source = new SyntheticValueSource(raw, PlanValueCatalog.EMPTY).forEvaluation();
+			try (var context = source.executionContext()) {
+				var reader = mock(LmdbNativeSlotReader.class);
+				when(reader.termAuthority()).thenReturn(source.authority());
+				when(reader.evaluationScope()).thenReturn(source);
+				for (int i = 0; i < ids.length; i++) {
+					when(reader.id(0)).thenReturn(ids[i]);
+					String label = labels.get(i);
+					for (var mode : List.of(CaseMode.LOWER, CaseMode.UPPER)) {
+						String text = mode == CaseMode.LOWER ? label.toLowerCase() : label.toUpperCase();
+						for (var kind : Kind.values()) {
+							for (String needle : List.of(text, "hel", "MET", "Lm", "i", "I", "", "helmets", "é")) {
+								boolean matches = switch (kind) {
+								case STARTS_WITH -> text.startsWith(needle);
+								case ENDS_WITH -> text.endsWith(needle);
+								case CONTAINS -> text.contains(needle);
+								};
+								Decision expected = !supported || label.equals("İ") ? Decision.DECLINE
+										: matches ? Decision.TRUE : Decision.FALSE;
+								var recipe = LmdbNativeStringMatcher.compile(needle, kind, mode);
+								assertEquals(expected, codec.matchStoredLiteral(reader, 0, true, recipe),
+										label + " " + mode + " " + kind + " " + needle);
+								assertEquals(expected,
+										codec.matchStoredLiteral(reader, 1, ids[i], false, recipe, null, 0));
+							}
+						}
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
 	@Test
 	void filterAcceptsPackedStringsWithoutDecoding(@TempDir File directory) throws Exception {
 		var store = new ValueStore(directory, new LmdbStoreConfig().setInlineLiterals(true));
@@ -88,6 +150,7 @@ final class NativePackedLexicalTest {
 			when(raw.idSpace()).thenReturn(store);
 			long invalid = ValueIds.createId(ValueIds.T_SHORTSTRING, 0x804101L);
 			assertEquals(-1, LmdbNativeValueCodec.lexical(raw, invalid, false, NativeLexicalOps.LENGTH));
+			assertEquals(-1, NativeLexicalOps.foldedContainsReducer("a").foldedPacked(ValueIds.getValue(invalid)));
 		} finally {
 			store.close();
 		}
@@ -110,6 +173,8 @@ final class NativePackedLexicalTest {
 				assertEquals(before, NativeLexicalOps.before(needle).packed(payload));
 				assertEquals(after, NativeLexicalOps.after(needle).packed(payload));
 				assertEquals(first >= 0 ? 1 : 0, NativeLexicalOps.contains(needle).packed(payload));
+				assertEquals(label.toLowerCase().contains(needle) ? 1 : 0,
+						NativeLexicalOps.foldedContainsReducer(needle).foldedPacked(payload));
 				assertEquals(label.startsWith(needle) ? 1 : 0, NativeLexicalOps.starts(needle).packed(payload));
 				assertEquals(label.endsWith(needle) ? 1 : 0, NativeLexicalOps.ends(needle).packed(payload));
 			}
@@ -145,6 +210,7 @@ final class NativePackedLexicalTest {
 		for (long bad : new long[] { 0xe09f8003L, 0xeda08003L, 0xf08f808004L, 0xf490808004L,
 				0xf580808004L, 0x80c24103L, 0x41f09f988004L }) {
 			assertEquals(-1, NativeLexicalOps.contains("a").packed(bad));
+			assertEquals(-1, NativeLexicalOps.foldedContainsReducer("a").foldedPacked(bad));
 		}
 	}
 

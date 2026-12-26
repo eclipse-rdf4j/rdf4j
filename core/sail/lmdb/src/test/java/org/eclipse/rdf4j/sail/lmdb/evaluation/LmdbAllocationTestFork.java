@@ -30,7 +30,9 @@ final class LmdbAllocationTestFork {
 	enum Probe {
 		ASCII_MATCHER,
 		COMPRESSED_SUFFIX,
-		STORED_FILTER
+		FOLDED_RUN,
+		STORED_FILTER,
+		STORED_FILTER_NO_INLINE
 	}
 
 	static void verify(Probe probe, File directory) throws IOException, InterruptedException {
@@ -44,6 +46,12 @@ final class LmdbAllocationTestFork {
 						.redirectOutput(outputFile.toFile());
 		List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach(builder.environment()::remove);
 
+		if (probe == Probe.STORED_FILTER_NO_INLINE) {
+			// A different compilation order can leave the header decoder outside the hot filter loop.
+			builder.command()
+					.add(1, "-XX:CompileCommand=dontinline," + LmdbNativeValueCodec.class.getName()
+							+ "::readLiteralHeader");
+		}
 		Process child = builder.start();
 		try {
 			if (!child.waitFor(45, TimeUnit.SECONDS)) {
@@ -66,8 +74,10 @@ final class LmdbAllocationTestFork {
 		try {
 			switch (Probe.valueOf(args[0])) {
 			case ASCII_MATCHER -> LmdbNativeStringMatcherTest.assertAsciiMatcherAllocation(directory);
+			case FOLDED_RUN -> NativeLexicalOpsTest.assertFoldedRunAllocation();
 			case COMPRESSED_SUFFIX -> NativeLexicalOpsTest.assertCompressedSuffixAllocation();
-			case STORED_FILTER -> LmdbNativeValueAllocationTest.assertStoredFilterAllocation(directory);
+			case STORED_FILTER, STORED_FILTER_NO_INLINE ->
+				LmdbNativeValueAllocationTest.assertStoredFilterAllocation(directory);
 			}
 		} catch (TestAbortedException unsupportedAccounting) {
 			System.out.println(UNSUPPORTED);

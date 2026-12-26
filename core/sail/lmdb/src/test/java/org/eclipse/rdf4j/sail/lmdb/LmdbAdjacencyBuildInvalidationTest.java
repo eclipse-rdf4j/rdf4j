@@ -94,9 +94,9 @@ class LmdbAdjacencyBuildInvalidationTest {
 		}
 
 		@Override
-		boolean hasTriples(TxnManager.Txn txn, long subject, long predicate, long object, long context,
+		long countTriples(TxnManager.Txn txn, long subject, long predicate, long object, long context,
 				boolean explicit) throws IOException {
-			boolean present = super.hasTriples(txn, subject, predicate, object, context, explicit);
+			long count = super.countTriples(txn, subject, predicate, object, context, explicit);
 			// BuildTxnFamily has captured all scanner versions before checking active planes. No cursor remains
 			// open here. Renewal after the explicit plane reaches the native read-version guard on the next
 			// plane; renewal after the inferred plane reaches the scanner version guard instead.
@@ -118,7 +118,7 @@ class LmdbAdjacencyBuildInvalidationTest {
 					manager.lockManager().unlockWrite(stamp);
 				}
 			}
-			return present;
+			return count;
 		}
 	}
 }

@@ -636,12 +636,31 @@ class NativeAggregateMetadataCostTest {
 		checkIntegerShards("?year >= 7777", 8607, 2, 1, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void mixedIntegerPageLeavesOtherGroupsEligible() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, true, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void floatExceptionLeavesOtherIntegerGroupsEligible() throws Exception {
+		checkIntegerShards("?year >= 7777", 8607, 2, 1, false, false, true);
+	}
+
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed) throws Exception {
 		checkIntegerShards(condition, matches, accepted, mixed, false);
 	}
 
 	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named)
 			throws Exception {
+		checkIntegerShards(condition, matches, accepted, mixed, named, false, false);
+	}
+
+	private void checkIntegerShards(String condition, int matches, int accepted, int mixed, boolean named,
+			boolean mixedFacet, boolean exception) throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var year = values.createIRI(EX + "year");
 		var graph = values.createIRI(GRAPH);
@@ -649,7 +668,10 @@ class NativeAggregateMetadataCostTest {
 			connection.begin();
 			for (int i = 0; i < 16_384; i++) {
 				connection.add(values.createIRI(EX + "record" + i), year,
-						values.createLiteral(BigInteger.valueOf(i)), named && (i & 1) != 0 ? graph : null);
+						exception && i == 0 ? values.createLiteral(0.0f)
+								: mixedFacet && i == 0 ? values.createLiteral(i)
+										: values.createLiteral(BigInteger.valueOf(i)),
+						named && (i & 1) != 0 ? graph : null);
 			}
 			connection.commit();
 		}
@@ -681,11 +703,17 @@ class NativeAggregateMetadataCostTest {
 				var result = explain(query, route);
 				assertEquals(route, metric(result, LmdbNativeExplain.EXECUTION_PATH), result::toString);
 				assertEquals(1L, longMetric(result, "nativeAdjacencyShardsRejectedActual"), result::toString);
+				if (route.equals(serial) && accepted == 2) {
+					assertEquals(2L, longMetric(result, "nativeIntegerRangeDecisionsActual"), result::toString);
+				}
 				assertEquals((long) accepted, longMetric(result, "nativeAdjacencyShardsReducedActual"),
 						result::toString);
-				assertEquals(4L * mixed, longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
-						: "nativeIrParallelPagesVisitedActual"), result::toString);
-				assertEquals((long) mixed, longMetric(result, "lexicalPagesAmbiguousActual"), result::toString);
+				assertEquals(4L * mixed + (exception ? 1 : 0),
+						longMetric(result, route.equals(serial) ? "nativeIrPagesVisitedActual"
+								: "nativeIrParallelPagesVisitedActual"),
+						result::toString);
+				assertEquals((long) mixed + (exception ? 1 : 0), longMetric(result, "lexicalPagesAmbiguousActual"),
+						result::toString);
 				assertTrue(positiveMetric(result, interpreted ? "nativeIrInterpretedFillEntriesActual"
 						: "nativeIrGeneratedFillEntriesActual"), result::toString);
 				assertEquals(0L, longMetric(result, interpreted ? "nativeIrGeneratedFillEntriesActual"
@@ -700,6 +728,56 @@ class NativeAggregateMetadataCostTest {
 	private static boolean positiveMetric(GenericPlanNode result, String key) {
 		Long count = longMetric(result, key);
 		return count != null && count > 0;
+	}
+
+	@Test
+	void pureObjectAliasPreservesWeightedLengthButNotARestrictedPopulation() throws Exception {
+		property("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		var vf = SimpleValueFactory.getInstance();
+		var p = vf.createIRI(EX + "aliasLabel");
+		try (var writer = repository.getConnection()) {
+			writer.begin();
+			for (int i = 10; i < 74; i++) {
+				var s = vf.createIRI(EX + "s" + i);
+				var label = i % 2 == 0 ? vf.createLiteral("ocean🌐" + i, "en") : vf.createLiteral("sea" + i);
+				writer.add(s, p, label);
+				if (i % 2 == 0) {
+					writer.add(s, p, label, vf.createIRI(GRAPH));
+				}
+			}
+			writer.commit();
+		}
+		assertTrue(AdjacencyEngagementTestAccess.buildNow((LmdbStore) repository.getSail()));
+		String pattern = "?s <" + p + "> ?o";
+		String alias = " BIND(?o AS ?label)";
+		String query = "SELECT (SUM(STRLEN(?label)) AS ?n) WHERE { " + pattern + alias + " }";
+		String direct = query.replace(alias, "").replace("?label", "?o");
+		String path = "adjacencyLexicalLength";
+		// 32 eight-scalar labels in two contexts and 32 five-scalar labels in one.
+		var expected = List.of("n=\"672\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		assertEquals(expected, genericRows(query));
+		assertEquals(expected, rows(direct, null));
+		assertEquals(path, metric(explain(direct, null), LmdbNativeExplain.EXECUTION_PATH));
+		for (String changed : List.of(query.replace("SUM(", "SUM(DISTINCT "),
+				query.replace(pattern, "GRAPH <" + GRAPH + "> { " + pattern + " }"),
+				query.replace(pattern, pattern + " VALUES ?copy { 1 1 }"),
+				// Each even subject now has four joined occurrences, and the failed assignment
+				// in the next case leaves every plain label unbound.
+				query.replace(pattern, pattern + " . ?s <" + p + "> ?other"),
+				query.replace(alias, " BIND(IF(LANG(?o) = 'en', ?o, ?absent) AS ?label)"),
+				query.replace(alias, alias + " FILTER (LANG(?label) = 'en')"),
+				query.replace(alias, " BIND(CONCAT(STR(?o), 'x') AS ?label)"))) {
+			var reference = genericRows(changed);
+			assertFalse(expected.equals(reference), changed);
+			assertEquals(reference, rows(changed, null), changed);
+			assertFalse(path.equals(metric(explain(changed, null), LmdbNativeExplain.EXECUTION_PATH)), changed);
+		}
+		assertEquals(expected, rows(query, null));
+		var plan = explain(query, null);
+		assertEquals(path, metric(plan, LmdbNativeExplain.EXECUTION_PATH), plan::toString);
+		assertTrue(
+				positiveMetric(plan, "lexicalLengthPagesActual") || positiveMetric(plan, "predicateLengthSumsActual"),
+				plan::toString);
 	}
 
 	@Test

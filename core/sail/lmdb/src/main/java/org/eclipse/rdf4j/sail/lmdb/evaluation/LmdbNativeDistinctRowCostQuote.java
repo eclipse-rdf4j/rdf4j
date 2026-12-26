@@ -238,7 +238,7 @@ final class LmdbNativeDistinctRowCostQuote {
 	private static long[] scanPartitionRequest(LmdbNativeKernelLowering.Lowered lowered, RowState row) {
 		int scan = LmdbNativeKernelPartitions.partitionableRootScan(lowered.kernel.pipeline);
 		if (scan >= 0) {
-			return lowered.bindings.scanOrders[scan] == null && lowered.bindings.scanSites[scan].range() == null
+			return lowered.bindings.scanOrders[scan] == null
 					? LmdbNativeKernelPartitions.rootScanQuad(
 							LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), lowered.bindings, row)
 					: null;

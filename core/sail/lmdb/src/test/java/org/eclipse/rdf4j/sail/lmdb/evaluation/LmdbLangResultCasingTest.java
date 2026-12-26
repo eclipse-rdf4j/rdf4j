@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -29,8 +30,11 @@ import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,6 +45,60 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLangResultCasingTest {
+
+	@ParameterizedTest
+	@CsvSource({ "BCP47, zh-Hans, fr-CA", "PRESERVE, zh-hans, fr-ca", "LOWERCASE, zh-hans, fr-ca" })
+	void histogramsRespectLanguageCase(LangTagCase policy, String chinese, String french, @TempDir Path dir) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		config.setLangTagCase(policy);
+		var store = new LmdbStore(dir.toFile(), config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:labels");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var label = vf.createLiteral("label" + i, i % 2 == 0 ? "zh-hans" : "fr-ca");
+				connection.add(p, p, label);
+				if (i % 4 == 0) {
+					connection.add(p, p, label, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var grouped = connection.prepareTupleQuery("SELECT ?tag (COUNT(*) AS ?n) WHERE { ?s <urn:labels> ?o }"
+					+ " GROUP BY (LANG(?o) AS ?tag)");
+			assertAll(
+					() -> assertLanguageCount(connection, "LANG(?o) = '" + chinese + "'", "3072"),
+					() -> assertLanguageCount(connection, "LANG(?o) IN ('" + chinese + "', 'es')", "3072"),
+					() -> assertLanguageCount(connection, "LANG(?o) = 'zh-hans'",
+							policy == LangTagCase.BCP47 ? "0" : "3072"),
+					() -> {
+						try (var rows = grouped.evaluate()) {
+							assertThat(rows.stream()
+									.map(r -> r.getValue("tag").stringValue() + "="
+											+ r.getValue("n").stringValue()))
+													.containsExactlyInAnyOrder(chinese + "=3072", french + "=2048");
+						}
+						assertThat(grouped.explain(Explanation.Level.Telemetry).toString())
+								.contains("predicateLanguageGroupsActual=2");
+					});
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertLanguageCount(RepositoryConnection connection, String condition, String expected) {
+		var query = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:labels> ?o FILTER("
+				+ condition + ") }");
+		try (var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).as(condition).isEqualTo(expected);
+		}
+		assertThat(query.explain(Explanation.Level.Telemetry).toString()).contains("predicateLanguageCountsActual=1");
+	}
 
 	@Test
 	void programmaticPolicyAppliesToAStoredNativeLangFilter(@TempDir Path dataDir) {

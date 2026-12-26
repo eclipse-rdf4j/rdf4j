@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 
 /**
  * One committed revision's immutable row versions (plan 27): complete replacement runs (or tombstones) for every
@@ -30,8 +31,11 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 final class LmdbAdjacencyDeltaGeneration {
 
 	private static final int LOCAL_SCAN_ROWS = 8;
-	// Conservative aligned shell: 16-byte header, 12 references, four longs, one int and one boolean.
-	private static final long GENERATION_OBJECT_BYTES = 152;
+
+	private static final int KEYS_MAY_CHANGE = 1;
+	private static final int KEYS_AND_WEIGHTS_PRESERVED = 0x11;
+	// Conservative aligned shell: 16-byte header, 13 references, four longs, one int and one boolean.
+	private static final long GENERATION_OBJECT_BYTES = 160;
 
 	static final long NO_VERSION = -3L;
 	static final long ROW_TOMBSTONE = -4L;
@@ -54,6 +58,8 @@ final class LmdbAdjacencyDeltaGeneration {
 	/** Compact predicate-plane directory; includes replacements and tombstones, irrespective of their row size. */
 	private final long[] touchedPredicates;
 	private final byte[] touchedPredicatePlanes;
+	// One-based first and last live incoming explicit row offsets. Zero means empty, -1 mixed.
+	private final int[] integerBounds;
 	private final int touchedPlanes;
 
 	private final AtomicLong refs = new AtomicLong(1);
@@ -109,10 +115,11 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long[] rowKeys, byte[] rowPlanes,
-			long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
+			long[] rowPredicates, long[] runRefs, long[] distinctCounts,
+			LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 		this(revision, arenaOwner, catalog, metadataCharge,
 				saturatingAdd(arenaOwner.bytes(), metadataCharge.bytes()), rowKeys, rowPlanes, rowPredicates, runRefs,
-				distinctCounts);
+				distinctCounts, transitions);
 	}
 
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
@@ -132,6 +139,14 @@ final class LmdbAdjacencyDeltaGeneration {
 	LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
 			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
 			byte[] rowPlanes, long[] rowPredicates, long[] runRefs, long[] distinctCounts) {
+		this(revision, arenaOwner, catalog, metadataCharge, compactionWeightBytes, rowKeys, rowPlanes,
+				rowPredicates, runRefs, distinctCounts, null);
+	}
+
+	private LmdbAdjacencyDeltaGeneration(long revision, LmdbAdjacencyDeltaArenaOwner arenaOwner,
+			LmdbAdjacencyArenaCatalog catalog, Charge metadataCharge, long compactionWeightBytes, long[] rowKeys,
+			byte[] rowPlanes, long[] rowPredicates, long[] runRefs, long[] distinctCounts,
+			LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 		this.revision = revision;
 		this.firstRevision = revision;
 		this.arenaOwner = arenaOwner;
@@ -161,6 +176,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			this.distinctCounts = distinctCounts == null ? new long[rowKeys.length] : distinctCounts;
 			touchedPredicates = distinctPredicates(rowPredicates);
 			touchedPredicatePlanes = new byte[touchedPredicates.length];
+			integerBounds = new int[Math.multiplyExact(2, touchedPredicates.length)];
 			int planes = 0;
 			for (int i = 0; i < runRefs.length; i++) {
 				int planeMask = 1 << rowPlanes[i];
@@ -168,6 +184,18 @@ final class LmdbAdjacencyDeltaGeneration {
 				int predicate = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
 				touchedPredicatePlanes[predicate] |= (byte) planeMask;
 				if (runRefs[i] != 0) {
+					if (rowPlanes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+						int offset = 2 * predicate;
+						if (!ValueIds.isOrderedInteger(rowKeys[i])) {
+							integerBounds[offset] = -1;
+						} else if (integerBounds[offset] >= 0) {
+							// The directory is sorted by unsigned key even across interleaved predicates.
+							if (integerBounds[offset] == 0) {
+								integerBounds[offset] = i + 1;
+							}
+							integerBounds[offset + 1] = i + 1;
+						}
+					}
 					if (distinctCounts == null) {
 						this.distinctCounts[i] = countNeighbors(catalog, handleAt(i));
 					}
@@ -176,6 +204,17 @@ final class LmdbAdjacencyDeltaGeneration {
 				}
 			}
 			touchedPlanes = planes;
+			// Pair corresponding bits of the two nibbles. 00 is untouched, 01 may change keys,
+			// 10 preserves keys and 11 also preserves every weight. Without transition evidence
+			// only the low bit is set for each touched plane.
+			if (transitions != null) {
+				for (int i = 0; i < touchedPredicates.length; i++) {
+					int touched = touchedPredicatePlanes[i];
+					int sameKeys = touched & ~transitions.changedKeyMask(touchedPredicates[i]);
+					int sameWeights = touched & ~transitions.changedWeightMask(touchedPredicates[i]);
+					touchedPredicatePlanes[i] = (byte) ((sameKeys << 4) | sameWeights | (touched & ~sameKeys));
+				}
+			}
 			// The peak reservation covered sorting and trimming. Only the distinct predicate columns survive.
 			metadataCharge.adjustTo(retainedJavaBytes(rowKeys.length, touchedPredicates.length));
 		} catch (RuntimeException | Error failure) {
@@ -217,11 +256,27 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	/** Exact predicate-plane membership without scanning the row directory or decoding replacement runs. */
 	boolean hasRows(int plane, long rawPredicateId) {
+		return rowChanges(plane, rawPredicateId) != 0;
+	}
+
+	boolean preservesRowKeys(int plane, long rawPredicateId) {
+		return rowChanges(plane, rawPredicateId) != KEYS_MAY_CHANGE;
+	}
+
+	boolean preservesRowWeights(int plane, long rawPredicateId) {
+		int changes = rowChanges(plane, rawPredicateId);
+		return changes == 0 || changes == KEYS_AND_WEIGHTS_PRESERVED;
+	}
+
+	private int rowChanges(int plane, long rawPredicateId) {
 		if (!hasRows(plane)) {
-			return false;
+			return 0;
 		}
 		int predicate = Arrays.binarySearch(touchedPredicates, rawPredicateId);
-		return predicate >= 0 && (touchedPredicatePlanes[predicate] & 1 << plane) != 0;
+		int state = predicate < 0 ? 0 : (touchedPredicatePlanes[predicate] >>> plane) & KEYS_AND_WEIGHTS_PRESERVED;
+		// coversFrom can widen the generation after construction. Equal endpoints across
+		// revisions can hide a removal followed by reuse of the same dictionary ID.
+		return state != 0 && firstRevision != revision ? KEYS_MAY_CHANGE : state;
 	}
 
 	long chargedBytes() {
@@ -319,8 +374,9 @@ final class LmdbAdjacencyDeltaGeneration {
 	}
 
 	static long modeledJavaBytes(long rowCount) {
-		// Construction may retain the row-sized sort buffer while copying its distinct prefix.
-		return Math.addExact(retainedJavaBytes(rowCount, rowCount), arrayBytes(rowCount, Long.BYTES));
+		// The row-sized long sort buffer dies before integerBounds is allocated. Its peak while
+		// copying the distinct prefix fits in the same reservation as two ints per possible predicate.
+		return retainedJavaBytes(rowCount, rowCount);
 	}
 
 	private static long retainedJavaBytes(long rowCount, long predicateCount) {
@@ -331,7 +387,20 @@ final class LmdbAdjacencyDeltaGeneration {
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Long.BYTES));
-		return Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
+		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
+		return Math.addExact(bytes, arrayBytes(predicateCount, 2 * Integer.BYTES));
+	}
+
+	/** Covers live explicit object rows in this generation only. */
+	OrderedIntegerDomain explicitIntegerDomain(long predicate, String indexName) {
+		int ordinal = Arrays.binarySearch(touchedPredicates, predicate);
+		if (ordinal < 0 || integerBounds[2 * ordinal] <= 0) {
+			return null;
+		}
+		long first = rowKeys[integerBounds[2 * ordinal] - 1];
+		long last = rowKeys[integerBounds[2 * ordinal + 1] - 1];
+		return new OrderedIntegerDomain(indexName, ValueIds.orderedIntegerValue(first),
+				ValueIds.orderedIntegerValue(last));
 	}
 
 	private static long[] distinctPredicates(long[] rowPredicates) {
@@ -552,7 +621,7 @@ final class LmdbAdjacencyDeltaGeneration {
 			LmdbAdjacencyArenaCatalog catalog, GenerationCharges charges, long[] rowKeys, byte[] rowPlanes,
 			long[] rowPredicates, long[] runRefs) {
 		this(revision, new LmdbAdjacencyDeltaArenaOwner(arena, charges.nativeCharge), catalog, charges.metadataCharge,
-				rowKeys, rowPlanes, rowPredicates, runRefs, null);
+				rowKeys, rowPlanes, rowPredicates, runRefs, null, null);
 	}
 
 	private static GenerationCharges adoptCharges(LmdbAdjacencyMemoryAccount account, long nativeBytes,

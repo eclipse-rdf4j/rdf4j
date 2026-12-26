@@ -113,7 +113,8 @@ final class LmdbPagedCsfConsolidator {
 			int partitionCount = Math.multiplyExact(Math.toIntExact(predicates.size()),
 					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
 			long metadataBytes = modeledBaseMetadataBytes(predicates, oldContexts, coverage, partitionCount);
-			long reservedMetadata = Math.addExact(metadataBytes, state.planeStatistics().squareBytes());
+			long reservedSummary = state.planeStatistics().summaryBytes();
+			long reservedMetadata = Math.addExact(metadataBytes, reservedSummary);
 			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, reservedMetadata);
 			if (metadataCharge == null) {
 				if (contextCharge != null) {
@@ -181,7 +182,13 @@ final class LmdbPagedCsfConsolidator {
 
 				sharedDictionaryCharge = oldBase.retainSharedBaseCharge();
 				var statistics = state.planeStatistics().flattened();
-				metadataCharge.adjustTo(Math.addExact(metadataBytes, statistics.squareBytes()));
+				// A copied context catalog already owns its metadata. Replace only the summary reservation.
+				long retainedMetadata = Math.addExact(Math.subtractExact(metadataCharge.bytes(), reservedSummary),
+						statistics.summaryBytes());
+				if (!metadataCharge.adjustTo(retainedMetadata)) {
+					throw new LmdbAdjacencyMemoryRefusedException(
+							"paged-CSF replacement-base metadata adjustment to " + retainedMetadata + " bytes refused");
+				}
 				persistentMetadata = metadataCharge.transfer();
 				long statements = Math.addExact(newCsf.totalQuadCount(0), newCsf.totalQuadCount(2));
 				long incidences = 0;
@@ -228,9 +235,7 @@ final class LmdbPagedCsfConsolidator {
 				if (catalog != null) {
 					catalog.close();
 				}
-				if (contextArena != null) {
-					contextArena.close();
-				}
+				LmdbAdjacencyContextCatalog.releaseArena(contextArena, contextCharge);
 				if (contexts != null) {
 					contexts.release();
 				}
@@ -242,9 +247,6 @@ final class LmdbPagedCsfConsolidator {
 				}
 				if (sharedDictionaryCharge != null) {
 					sharedDictionaryCharge.close();
-				}
-				if (contextCharge != null) {
-					contextCharge.close();
 				}
 			}
 		}

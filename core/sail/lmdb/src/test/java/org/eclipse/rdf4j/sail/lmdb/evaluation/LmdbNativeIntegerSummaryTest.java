@@ -18,6 +18,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -31,6 +33,706 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbNativeIntegerSummaryTest {
+	@Test
+	void distinguishesTotalBooleanAggregatesFromMissingInput(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var oracle = generic.getConnection(); var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("http://schema.org/version");
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var other = vf.createLiteral("not numeric");
+			var connections = new SailRepositoryConnection[] { actual, oracle };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, vf.createLiteral(-1));
+				con.add(s, p, vf.createLiteral(2));
+				con.add(s, p, vf.createLiteral(2), g);
+				con.add(s, vf.createIRI("urn:text"), other);
+				con.add(s, vf.createIRI("urn:short"), vf.createLiteral("abc"));
+				con.add(s, vf.createIRI("urn:date"), vf.createLiteral("2024-02-29Z", XSD.DATE));
+				con.add(s, vf.createIRI("urn:decimal"), vf.createLiteral("3.50", XSD.DECIMAL));
+				con.add(s, vf.createIRI("urn:float"), vf.createLiteral(1.25f));
+				con.add(s, vf.createIRI("urn:double"), vf.createLiteral(1.25d));
+				con.add(s, vf.createIRI("urn:boolean"), vf.createLiteral(true));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (%s AS ?n) WHERE { ?s <http://schema.org/version> ?o }";
+			String sum = template.formatted("SUM(?o > 0)");
+			for (String aggregate : new String[] { "SUM(?o > 0)", "AVG(0 < ?o)", "SUM(?o > 10)",
+					"COUNT(?o > 0)", "COUNT(?o > 10)", "SUM(DISTINCT ?o = 2)", "COUNT(?o > 0 && ?o < 3)" }) {
+				String query = template.formatted(aggregate);
+				var result = one(actual, query);
+				assertThat(result).as(aggregate).isEqualTo(one(oracle, query));
+				if (aggregate.startsWith("COUNT")) {
+					assertThat(result.getValue("n").stringValue()).isEqualTo("3");
+				} else {
+					assertThat(result.hasBinding("n")).isFalse();
+				}
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as(aggregate)
+						.contains("nativeExecutionPath=adjacencyBooleanSummary", "booleanSummariesActual=1");
+			}
+			for (var example : new String[][] { { "short", "CONTAINS(?o, 'x')" }, { "date", "YEAR(?o) = 2024" },
+					{ "decimal", "?o > 3.4" }, { "float", "?o < 1" }, { "double", "?o = 1.25" },
+					{ "boolean", "false = ?o" } }) {
+				for (String operation : new String[] { "COUNT", "SUM" }) {
+					String query = template.replace(p.stringValue(), "urn:" + example[0])
+							.formatted(operation + "(" + example[1] + ")");
+					assertThat(one(actual, query)).as(query).isEqualTo(one(oracle, query));
+					assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+							.as(query)
+							.contains("booleanSummariesActual=1", "nativeRowTermDomainInputRowsActual=0");
+				}
+			}
+			for (String query : new String[] { template.formatted("COUNT(DISTINCT ?o > 0)"),
+					sum.replace(p.stringValue(), "urn:missing"), sum.replace(p.stringValue(), "urn:text"),
+					sum.replace("?s", "<urn:none>"), sum.replace("?o }", "?o FILTER(?o > 10) }"),
+					template.formatted("SUM(?o > (1/0))") }) {
+				assertThat(one(actual, query)).as(query).isEqualTo(one(oracle, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("booleanSummariesActual=");
+			}
+			pin.begin(IsolationLevels.SNAPSHOT);
+			String count = template.formatted("COUNT(?o > 0)");
+			var before = one(pin, count);
+			for (var con : connections) {
+				con.add(s, p, other);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(one(actual, count)).isEqualTo(one(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("booleanSummariesActual=");
+			for (var con : connections) {
+				con.remove(s, p, other);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(one(actual, count)).isEqualTo(one(oracle, count));
+			assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+					.contains("booleanSummariesActual=1");
+			assertThat(one(pin, count)).isEqualTo(before);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void reducesIntegerExpressionsWithSignedWeights(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var oracle = generic.getConnection(); var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var s = vf.createIRI("urn:s");
+			var negative = vf.createLiteral("-128", XSD.BYTE);
+			var decimal = vf.createLiteral("3.50", XSD.DECIMAL);
+			var connections = new SailRepositoryConnection[] { actual, oracle };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, vf.createIRI("http://schema.org/version"),
+						vf.createLiteral(BigInteger.valueOf(2147882675L)));
+				con.add(s, p, negative);
+				con.add(s, p, negative, g);
+				con.add(s, p, vf.createLiteral(128));
+				con.add(s, p, vf.createLiteral(0));
+				con.add(s, p, vf.createLiteral("-9", XSD.NEGATIVE_INTEGER));
+				for (int i = 0; i < 300; i++) {
+					con.add(vf.createIRI("urn:s" + i), p, vf.createLiteral(BigInteger.ONE.shiftLeft(55).negate()));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String query = "SELECT (SUM(%s) AS ?n) WHERE { ?s <urn:score> ?o }";
+			String abs = query.formatted("ABS(?o)");
+			for (String expr : new String[] { "ABS(?o)", "CEIL(?o)", "FLOOR(?o)", "ROUND(?o)", "?o + ?o" }) {
+				summarized(actual, oracle, query.formatted(expr));
+			}
+			assertThat(actual.prepareTupleQuery(abs).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerRangeSumsActual=1")
+					.contains("nativeRowTermDomainInputRowsActual=0");
+			summarized(actual, oracle, abs.replace("urn:score", "http://schema.org/version"));
+			for (String restricted : new String[] { query.formatted("DISTINCT ABS(?o)"),
+					abs.replace("?s", "<urn:s>"), abs.replace("?o }", "?o FILTER(?o < 0) }"),
+					query.formatted("ABS(?o + 1)"), query.formatted("?o + 1") }) {
+				fallback(actual, oracle, restricted);
+			}
+			pin.begin(IsolationLevels.SNAPSHOT);
+			var before = one(pin, abs);
+			for (var con : connections) {
+				con.remove(s, p, negative, g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, oracle, abs);
+			for (var con : connections) {
+				con.add(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, oracle, abs);
+			for (var con : connections) {
+				con.remove(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, oracle, abs);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, oracle, abs);
+			assertThat(one(pin, abs)).isEqualTo(before);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void derivedIntegerSummariesSurviveChangesAndFolds(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:score> ?o }";
+		String range = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (COUNT(DISTINCT ?o) AS ?d)"
+				+ " WHERE { ?s <urn:score> ?o FILTER (?o >= -0.5) }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pin = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var initial = vf.createLiteral("7", XSD.BYTE);
+			var other = vf.createLiteral("7", XSD.SHORT);
+			var exception = vf.createLiteral("1.25", XSD.DECIMAL);
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, initial);
+				con.add(s, p, initial, g);
+				con.add(s, p, other);
+				con.add(s, p, vf.createLiteral("-32768", XSD.SHORT));
+				con.add(s, p, vf.createLiteral("1", XSD.POSITIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("-1", XSD.NEGATIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("0", XSD.NON_NEGATIVE_INTEGER));
+				con.add(s, p, vf.createLiteral("0", XSD.NON_POSITIVE_INTEGER));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			summarized(actual, expected, query);
+			assertThat(one(actual, range)).isEqualTo(one(expected, range));
+			assertThat(actual.prepareTupleQuery(range).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerRangeSumsActual=1");
+			for (String filter : new String[] { "(?o >= 0 && ?o < 7) || ?o >= 1",
+					"?o >= 0 || ?o = 7", "?o < 1 || ?o >= 7" }) {
+				String combined = range.replace("?o >= -0.5", filter);
+				assertThat(one(actual, combined)).isEqualTo(one(expected, combined));
+				int intervals = filter.startsWith("?o <") ? 2 : 1;
+				assertThat(actual.prepareTupleQuery(combined).explain(Explanation.Level.Telemetry).toString())
+						.as(filter)
+						.contains("integerRangeSumsActual=" + intervals);
+			}
+			pin.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pin, query);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, initial, g);
+				con.add(s, p, vf.createLiteral("-128", XSD.BYTE), g);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			for (var con : connections) {
+				con.add(s, p, exception);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			fallback(actual, expected, query);
+			for (var con : connections) {
+				con.remove(s, p, exception);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, expected, query);
+			assertThat(one(pin, query)).isEqualTo(original);
+			pin.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void decimalPointsRetainEveryEqualTermAndWeight(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:price");
+			var graph = vf.createIRI("urn:g");
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.begin();
+				for (int i = -512; i < 512; i++) {
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(i, 2)));
+				}
+				for (var label : new String[] { "1.2", "1.200", "1.2000", "-1.2000", "0.0", "0.000",
+						"-140737488355328", "140737488355327" }) {
+					con.add(s, p, vf.createLiteral(new BigDecimal(label)));
+				}
+				con.add(s, p, vf.createLiteral(new BigDecimal("1.20")), graph);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			for (String filter : new String[] { "?o = 1.20", "-1.2 = ?o", "?o = 0", "?o = 1.20001",
+					"?o = -140737488355328", "?o = 140737488355327", "?o = 140737488355328",
+					"?o IN (1.2, -1.20, 1.200, 0, 1.20001)", "?o != 1.2000" }) {
+				String body = " WHERE { ?s <urn:price> ?o FILTER (" + filter + ") }";
+				String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+				assertThat(one(actual, count)).as(filter).isEqualTo(one(expected, count));
+				assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+						.as(filter)
+						.contains("decimalRangeCountsActual=1")
+						.doesNotContain("packedFusedRootsActual=");
+				String rows = "SELECT ?s ?o" + body;
+				var prepared = actual.prepareTupleQuery(rows);
+				try (var a = prepared.evaluate(); var b = expected.prepareTupleQuery(rows).evaluate()) {
+					assertThat(a.stream().toList()).as(filter).containsExactlyInAnyOrderElementsOf(b.stream().toList());
+				}
+				if (!filter.contains("!=")) {
+					String plan = prepared.explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as(filter)
+							.containsAnyOf("decimalProbeKeysActual=", "predicateInputsRejectedActual=1");
+					if (filter.equals("?o = 1.20")) {
+						assertThat(plan).contains("decimalProbeKeysActual=4", "decimalProbeRowsActual=5");
+					}
+				}
+			}
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <urn:price> ?o FILTER (%s) }";
+			for (String condition : new String[] { "?o = 1.2E0", "?o IN (1.20, 1.2E0)", "?o IN (1.20, 'bad')" }) {
+				String text = template.formatted(condition);
+				assertThat(one(actual, text)).as(condition).isEqualTo(one(expected, text));
+				assertThat(actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("decimalRangeCountsActual=");
+			}
+			var outside = vf.createLiteral(new BigDecimal("1.20000"));
+			String text = template.formatted("?o = 1.2");
+			try (var pinned = repo.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				var original = one(pinned, text);
+				for (int step = 0; step < 3; step++) {
+					if (step == 2) {
+						AdjacencyEngagementTestAccess.foldHead(store);
+					} else {
+						for (var con : new SailRepositoryConnection[] { actual, expected }) {
+							if (step == 0) {
+								con.add(s, p, outside);
+							} else {
+								con.remove(s, p, outside);
+							}
+						}
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					}
+					assertThat(one(actual, text)).isEqualTo(one(expected, text));
+					assertThat(one(pinned, text)).isEqualTo(original);
+					String plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan.contains("decimalRangeCountsActual=1")).as("step %d", step).isEqualTo(step > 0);
+				}
+				pinned.commit();
+			}
+			// The scale mask covers literals only. An IRI must not enter the complement of the equal terms.
+			for (var con : new SailRepositoryConnection[] { actual, expected }) {
+				con.add(s, p, graph);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			String mixed = template.formatted("?o != 1.20");
+			assertThat(one(actual, mixed)).isEqualTo(one(expected, mixed));
+			assertThat(actual.prepareTupleQuery(mixed).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("decimalRangeCountsActual=");
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void mixedDecimalCutsOnlyInspectTheAmbiguousBand(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var expected = generic.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var graph = vf.createIRI("urn:g");
+			for (int sign : new int[] { 1, -1 }) {
+				var p = vf.createIRI("urn:price" + sign);
+				for (var con : new SailRepositoryConnection[] { actual, expected }) {
+					con.begin();
+					for (int i = 1; i <= 1024; i++) {
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * i, 2)));
+					}
+					for (int i : new int[] { 10, 11, 12, 20, 30 }) {
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * i, 3)));
+					}
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 11, 3)), graph);
+					con.commit();
+				}
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				String bound = sign > 0 ? "0.012" : "-0.012";
+				for (String filter : new String[] { "?o < " + bound, "?o <= " + bound, "?o > " + bound,
+						"?o >= " + bound, bound + " < ?o", bound + "5 >= ?o", "?o < 0", "?o > 0" }) {
+					String body = " WHERE { ?s <" + p + "> ?o FILTER (" + filter + ") }";
+					String query = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+					var result = one(actual, query);
+					assertThat(result).as(filter).isEqualTo(one(expected, query));
+					String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+					assertThat(plan).as(filter)
+							.contains("decimalBandCountsActual=1")
+							.doesNotContain("packedFusedRootsActual=");
+					if (filter.equals("?o < 0.012")) {
+						assertThat(plan).contains("decimalBandRootsActual=12,");
+					}
+					String projected = "SELECT ?s ?o" + body;
+					var prepared = actual.prepareTupleQuery(projected);
+					try (var a = prepared.evaluate(); var b = expected.prepareTupleQuery(projected).evaluate()) {
+						assertThat(a.stream().toList()).as(filter)
+								.containsExactlyInAnyOrderElementsOf(b.stream().toList());
+					}
+					String route = prepared.explain(Explanation.Level.Telemetry).toString();
+					long n = Long.parseLong(result.getValue("d").stringValue());
+					if (n == 0) {
+						assertThat(route).contains("predicateInputsRejectedActual=1");
+					} else if (n <= 32) {
+						assertThat(route).contains("decimalProbeKeysActual=" + n);
+					} else {
+						assertThat(route).doesNotContain("decimalProbeKeysActual=");
+					}
+				}
+				for (int roots : new int[] { 32, 33 }) {
+					String threshold = BigDecimal.valueOf(sign * (roots - (sign > 0 ? 1 : 2)), 3).toPlainString();
+					String text = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <" + p
+							+ "> ?o FILTER (?o < " + threshold + ") }";
+					assertThat(one(actual, text)).as(text).isEqualTo(one(expected, text));
+					String plan = actual.prepareTupleQuery(text).explain(Explanation.Level.Telemetry).toString();
+					if (roots == 32) {
+						assertThat(plan).as(text).contains("decimalBandRootsActual=32,", "decimalBandCountsActual=1");
+					} else {
+						assertThat(plan).as(text)
+								.contains("packedFusedRootsActual=")
+								.doesNotContain("decimalBandCountsActual=", "decimalBandRootsActual=");
+					}
+				}
+				String dense = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + p + "> ?o FILTER (?o < "
+						+ (sign > 0 ? "0.1" : "-0.1") + ") }";
+				assertThat(one(actual, dense)).isEqualTo(one(expected, dense));
+				assertThat(actual.prepareTupleQuery(dense).explain(Explanation.Level.Telemetry).toString())
+						.contains("packedFusedRootsActual=")
+						.doesNotContain("decimalBandCountsActual=");
+
+				AdjacencyEngagementTestAccess.eagerFolding(store, false);
+				String body = " WHERE { ?s <" + p + "> ?o FILTER (?o " + (sign > 0 ? "< " : "> ") + bound + ") }";
+				String count = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d)" + body;
+				try (var pinned = repo.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					var original = one(pinned, count);
+					for (var con : new SailRepositoryConnection[] { actual, expected }) {
+						con.begin();
+						con.remove(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 11, 3)));
+						con.add(s, p, vf.createLiteral(BigDecimal.valueOf(sign * 9, 3)));
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					for (boolean fold : new boolean[] { false, true }) {
+						if (fold) {
+							AdjacencyEngagementTestAccess.foldHead(store);
+						}
+						assertThat(one(actual, count)).isEqualTo(one(expected, count)).isNotEqualTo(original);
+						assertThat(one(pinned, count)).isEqualTo(original);
+						assertThat(actual.prepareTupleQuery(count).explain(Explanation.Level.Telemetry).toString())
+								.contains("decimalBandCountsActual=1");
+						try (var a = actual.prepareTupleQuery("SELECT ?o" + body).evaluate();
+								var b = expected.prepareTupleQuery("SELECT ?o" + body).evaluate()) {
+							assertThat(a.stream().toList()).containsExactlyInAnyOrderElementsOf(b.stream().toList());
+						}
+					}
+					pinned.commit();
+				}
+			}
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void decimalRankCountsRequireMonotoneCoefficients(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var g = vf.createIRI("urn:g");
+			var p = vf.createIRI("urn:price");
+			var negative = vf.createIRI("urn:loss");
+			var opposite = vf.createLiteral(new BigDecimal("-0.01"));
+			var otherScale = vf.createLiteral(new BigDecimal("2.000"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				for (int i = 0; i < 1024; i++) {
+					con.add(s, p, vf.createLiteral(BigDecimal.valueOf(i, 2)));
+					con.add(s, negative, vf.createLiteral(BigDecimal.valueOf(-1 - i, 2)));
+				}
+				con.add(s, p, vf.createLiteral(new BigDecimal("2.00")), g);
+				con.add(s, negative, vf.createLiteral(new BigDecimal("-2.00")), g);
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String template = "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { ?s <%s> ?o FILTER (%s) }";
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var snapshot = template.formatted(p, "?o < 0");
+			var original = one(pinned, snapshot);
+			for (int step = 0; step <= 5; step++) {
+				if (step > 0 && step < 5) {
+					for (var con : connections) {
+						con.begin();
+						switch (step) {
+						case 1 -> con.add(s, p, opposite);
+						case 2 -> con.remove(s, p, opposite);
+						case 3 -> con.add(s, p, otherScale);
+						case 4 -> con.remove(s, p, otherScale);
+						}
+						con.commit();
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				} else if (step == 5) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				for (var predicate : step == 0 ? new IRI[] { p, negative } : new IRI[] { p }) {
+					var sign = predicate == negative ? "-" : "";
+					for (String condition : new String[] { "?o >= " + sign + "2.00", "?o < " + sign + "2.001",
+							sign + "2.0 <= ?o",
+							"?o = " + sign + "2", "?o != " + sign + "2.009", "?o < 0", "?o > 9999999999999999.0",
+							"?o != " + sign + "2.00", "?o > " + sign + "2.00",
+							"9999999999999999.0 > ?o", "?o <= " + sign + "2.00" }) {
+						String query = template.formatted(predicate, condition);
+						assertThat(one(actual, query)).as("%s at %d", query, step).isEqualTo(one(expected, query));
+						String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+						boolean point = condition.contains(" = ") || condition.contains(" != ");
+						if (step == 3 && (condition.equals("?o < 0") || condition.contains("9999999999999999"))) {
+							assertThat(plan).as(condition)
+									.contains("decimalBandCountsActual=1")
+									.doesNotContain("packedFusedRootsActual=");
+						} else if ((step == 1 || step == 3) && !point) {
+							assertThat(plan).contains("packedFusedRootsActual=")
+									.doesNotContain("decimalRangeCountsActual=");
+						} else {
+							assertThat(plan).as("%s at %d", query, step)
+									.contains("decimalRangeCountsActual=1",
+											"nativeExecutionPath=adjacencyDecimalSummary");
+						}
+					}
+				}
+			}
+			for (String condition : new String[] { "?o = 2E0", "?o < 2.25E0",
+					"?o > \"invalid\"^^<http://www.w3.org/2001/XMLSchema#decimal>" }) {
+				String query = template.formatted(p, condition);
+				assertThat(one(actual, query)).isEqualTo(one(expected, query));
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("decimalRangeCountsActual=");
+			}
+			assertThat(one(pinned, snapshot)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void decimalScaleAndContributionsSurviveReplacementAndFold(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:price> ?o }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:price");
+			var g = vf.createIRI("urn:g");
+			var old = vf.createLiteral(new BigDecimal("1.20"));
+			var next = vf.createLiteral(new BigDecimal("-3.50"));
+			var bad = vf.createLiteral(new BigDecimal("1000000000000000000000.001"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, old);
+				con.add(s, p, vf.createLiteral(new BigDecimal("2.3")));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, query);
+			assertThat(original.getValue("n").stringValue()).isEqualTo("3.50");
+			for (int step = 0; step <= 7; step++) {
+				for (var con : connections) {
+					con.begin();
+					switch (step) {
+					case 1 -> {
+						con.remove(s, p, old);
+						con.add(s, p, next);
+					}
+					case 2 -> con.add(s, p, next, g);
+					case 3 -> con.add(s, p, bad);
+					case 4 -> con.remove(s, p, bad);
+					case 5 -> con.remove(s, p, next);
+					case 6 -> con.add(s, p, vf.createLiteral(-5));
+					}
+					con.commit();
+				}
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				if (step == 7) {
+					AdjacencyEngagementTestAccess.foldHead(store);
+				}
+				assertThat(one(actual, query)).as("step %d", step).isEqualTo(one(expected, query));
+				var plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+				if (step == 3) {
+					assertThat(plan).doesNotContain("decimalSummariesActual=");
+				} else {
+					assertThat(plan).as("step %d", step)
+							.contains("decimalSummariesActual=1",
+									"nativeExecutionPath=adjacencyDecimalSummary");
+				}
+			}
+			assertThat(one(pinned, query)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	@Test
+	void replacementsAndLastExceptionSurvivePublicationAndFold(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var generic = new SailRepository(new MemoryStore());
+		String query = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (SUM(DISTINCT ?o) AS ?d)"
+				+ " (AVG(DISTINCT ?o) AS ?b) WHERE { ?s <urn:score> ?o }";
+		try (var actual = repo.getConnection();
+				var expected = generic.getConnection();
+				var pinned = repo.getConnection()) {
+			var vf = actual.getValueFactory();
+			var s = vf.createIRI("urn:s");
+			var p = vf.createIRI("urn:score");
+			var g = vf.createIRI("urn:g");
+			var old = vf.createLiteral(7);
+			var next = vf.createLiteral(-3);
+			var decimal = vf.createLiteral(new BigDecimal("2.50"));
+			var connections = new SailRepositoryConnection[] { actual, expected };
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, old);
+				con.add(g, p, vf.createLiteral(12));
+				for (int i = 0; i < 2048; i++) {
+					con.add(g, p, vf.createLiteral(100 + i));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			summarized(actual, expected, query);
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = one(pinned, query);
+			for (var con : connections) {
+				con.begin();
+				con.remove(s, p, old);
+				con.add(s, p, next);
+				con.commit();
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			for (var con : connections) {
+				con.begin();
+				con.add(s, p, next, g);
+				con.add(s, p, decimal);
+				con.add(s, p, decimal, g);
+				con.commit();
+				con.remove(s, p, decimal, g);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			fallback(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			fallback(actual, expected, query);
+			for (var con : connections) {
+				con.remove(s, p, decimal);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			summarized(actual, expected, query);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			summarized(actual, expected, query);
+			assertThat(one(pinned, query)).isEqualTo(original);
+			pinned.commit();
+			actual.begin();
+			actual.add(s, p, decimal);
+			actual.rollback();
+			summarized(actual, expected, query);
+		} finally {
+			repo.shutDown();
+			generic.shutDown();
+		}
+	}
+
+	private static void summarized(SailRepositoryConnection con, SailRepositoryConnection oracle, String query) {
+		assertThat(one(con, query)).isEqualTo(one(oracle, query));
+		assertThat(con.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+				.contains("integerSummariesActual=1", "nativeExecutionPath=adjacencyIntegerSummary");
+	}
+
 	@Test
 	void sumsAndAveragesUseOneWholePlaneSummary(@TempDir File dir) {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
@@ -54,6 +756,8 @@ class LmdbNativeIntegerSummaryTest {
 					}
 				}
 				con.add(g, p, vf.createLiteral(-8));
+				// Numerically equal to the xsd:int above but a different term for DISTINCT.
+				con.add(g, p, vf.createLiteral(BigInteger.valueOf(-8)));
 				var mixed = vf.createIRI("urn:mixed");
 				con.add(g, mixed, vf.createLiteral(3));
 				con.add(g, mixed, vf.createLiteral(new BigDecimal("2.5")));
@@ -64,27 +768,34 @@ class LmdbNativeIntegerSummaryTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String body = " WHERE { ?s <http://schema.org/version> ?o }";
-			for (String operation : new String[] { "SUM(?o)", "AVG(?o)" }) {
+			for (String operation : new String[] { "SUM(?o)", "AVG(?o)", "SUM(DISTINCT ?o)", "AVG(DISTINCT ?o)" }) {
 				String query = "SELECT (" + operation + " AS ?n)" + body;
 				assertThat(one(actual, query)).isEqualTo(one(expected, query));
 				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 						.contains("integerSummariesActual=1", "nativeExecutionPath=adjacencyIntegerSummary")
-						.doesNotContain("rowsScannedActual: 3076");
+						.doesNotContain("rowsScannedActual: 3077");
 			}
 			String sum = "SELECT (SUM(?o) AS ?n)" + body;
 			for (String excluded : new String[] { "urn:mixed", "urn:invalid", "urn:missing" }) {
 				fallback(actual, expected, sum.replace(p.stringValue(), excluded));
 			}
-			fallback(actual, expected, sum.replace("SUM(?o)", "SUM(DISTINCT ?o)"));
+			String combined = "SELECT (SUM(?o) AS ?weighted) (SUM(DISTINCT ?o) AS ?unique)"
+					+ " (AVG(?o) AS ?mean) (AVG(DISTINCT ?o) AS ?uniqueMean)" + body;
+			assertThat(one(actual, combined)).isEqualTo(one(expected, combined));
+			assertThat(actual.prepareTupleQuery(combined).explain(Explanation.Level.Telemetry).toString())
+					.contains("integerSummariesActual=1");
+			fallback(actual, expected, combined.replace(p.stringValue(), "urn:mixed"));
 			fallback(actual, expected, sum.replace("?o }", "?o FILTER (?o > 0) }"));
 			fallback(actual, expected, sum.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }");
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			actual.begin(IsolationLevels.SNAPSHOT);
 			var old = one(actual, sum);
 			try (var writer = repo.getConnection()) {
 				var next = vf.createLiteral(13);
 				writer.add(g, p, next);
 				expected.add(g, p, next);
-				fallback(writer, expected, sum);
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				summarized(writer, expected, sum);
 				assertThat(one(actual, sum)).isEqualTo(old);
 			}
 			actual.commit();

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
@@ -21,9 +22,12 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -806,6 +810,23 @@ public interface NativeLmdbQuerySource {
 		}
 
 		/**
+		 * Warm reusable root metadata before pricing an unrestricted intersection. Returns whether preparation was
+		 * attempted. A probe may skip one-use overlay repairs without declining execution.
+		 */
+		@InternalUseOnly
+		default boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+				throws IOException {
+			if (outerBySubject == existsBySubject) {
+				nodeDomainSynopsis(outerBySubject);
+			} else {
+				// Prefer the incoming multiplicities shared with datatype aggregates under a tight budget.
+				nodeDomainSynopsis(false);
+				nodeDomainPresence(true);
+			}
+			return true;
+		}
+
+		/**
 		 * Returns an exact, partitionable intersection of two all-predicate root domains, or {@code null} when either
 		 * direction is unavailable for the complete visible snapshot. The view and all cursors borrowed from it are
 		 * confined to this probe and must not escape its lifetime.
@@ -1445,6 +1466,11 @@ public interface NativeLmdbQuerySource {
 
 		int boundPredicateOrdinal();
 
+		/** Borrow the current complete plane for lexical pruning only. Invalid after bind or close. */
+		default NativeAdjacency lexicalPlane() {
+			return null;
+		}
+
 		long keyCount();
 
 		/** Largest unsigned root in the bound plane, or zero when the visible plane is empty. */
@@ -1532,6 +1558,48 @@ public interface NativeLmdbQuerySource {
 		long NOT_COVERED = -2L;
 
 		/**
+		 * Complete superset of incoming object IDs whose text contains the literal needle, optionally after lowercasing
+		 * the text with the root locale. Returns at most 4096 distinct IDs, an empty array for proven absence, or null
+		 * for unavailable or incomplete coverage. Check visibility and the original filter before using a candidate.
+		 */
+		@InternalUseOnly
+		default long[] lexicalCandidates(String needle, boolean lower) {
+			return null;
+		}
+
+		/** Optional execution observer on the cancellation callback. Count windows examined during open only. */
+		@InternalUseOnly
+		interface LexicalPostingProbe extends Runnable {
+			void skippedWindow(boolean saturated, boolean refused);
+		}
+
+		/** Optional traversal price for a full drain. Counts posting reads, never distinct IDs or matches. */
+		@InternalUseOnly
+		interface LexicalPostingBatches extends ToIntFunction<long[]> {
+			long minimumPostingReads();
+
+			/**
+			 * Visit one complete necessary posting list without sorting or deduplication. A true result permits
+			 * rejecting absent IDs only. On refusal or failure discard all callbacks. Does not advance the stream.
+			 */
+			@InternalUseOnly
+			default boolean visitDriver(LongConsumer visitor) {
+				return false;
+			}
+		}
+
+		/**
+		 * Optional continuation for a search too large for one array. Each call fills the start of a 4096-ID buffer and
+		 * returns its size, or zero at exhaustion. The complete stream contains each candidate once. Only views
+		 * guaranteeing covered lookups until close may supply this cursor. The caller checks visibility and evaluates
+		 * the original expression. All storage is borrowed from this view or query-local.
+		 */
+		@InternalUseOnly
+		default ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
+			return null;
+		}
+
+		/**
 		 * Copies an exact lexical summary of an immutable incoming page into five longs (minimum and maximum term IDs,
 		 * lower and upper lexical prefixes, packed length bounds). Zero in the first word marks a range without winner
 		 * IDs. In that case the second word is -1 for plain strings or -2 if language tags occur. Page -1 addresses the
@@ -1610,10 +1678,224 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		@InternalUseOnly
+		record IntegerRangeTotals(ObjectRangeCounts counts, BigInteger sum) {
+		}
+
+		/** Physical totals for one interval. Caller must establish the logical integer domain first. */
+		@InternalUseOnly
+		default IntegerRangeTotals integerRangeTotals(LmdbKeyRange range) {
+			return null;
+		}
+
+		/** Every visible object has a validated ordered integer encoding. Does not certify physical base order. */
+		@InternalUseOnly
+		default boolean hasOrderedIntegerDomain() {
+			return false;
+		}
+
 		/** Exact quad-weighted integer sum for this entire view, or null without complete integer coverage. */
 		@InternalUseOnly
 		default BigInteger integerSum() {
 			return null;
+		}
+
+		/** Distinct sums count each physical key once. The caller must separately prove canonical term IDs. */
+		@InternalUseOnly
+		default BigInteger integerSum(boolean distinct) {
+			return distinct ? null : integerSum();
+		}
+
+		/** Inclusive conservative civil bounds for one validated datatype and one explicit timezone. */
+		@InternalUseOnly
+		record CalendarBounds(int type, int zone, long lower, long upper) {
+		}
+
+		@InternalUseOnly
+		default CalendarBounds calendarBounds() {
+			return null;
+		}
+
+		/** Civil calendar fields before timezone normalization. Missing offsets contribute no TIMEZONE value. */
+		@InternalUseOnly
+		record CalendarTotals(BigInteger years, BigInteger months, BigInteger days, long withTimezone) {
+		}
+
+		@InternalUseOnly
+		default CalendarTotals calendarTotals() {
+			return null;
+		}
+
+		/** All visible objects are packed decimals at one scale, in increasing or decreasing value order. */
+		@InternalUseOnly
+		record DecimalOrder(int scale, boolean negative) {
+		}
+
+		@InternalUseOnly
+		default DecimalOrder decimalOrder() {
+			return null;
+		}
+
+		/** Exact decimal sum including integer contributions. Distinct requires canonical term IDs. */
+		@InternalUseOnly
+		default BigDecimal decimalSum(boolean distinct) {
+			return null;
+		}
+
+		/** Complete literal subset of a predicate. Nonliteral objects may still be present. */
+		@InternalUseOnly
+		record LiteralDomain(int tag, boolean validatedInline) {
+			@InternalUseOnly
+			public static LiteralDomain uniform(LiteralHistogram histogram) {
+				return histogram == null || Long.bitCount(histogram.tags()) != 1 ? null
+						: new LiteralDomain(Long.numberOfTrailingZeros(histogram.tags()), histogram.validatedInline());
+			}
+		}
+
+		/** Exact literal subset of the incoming snapshot. Borrowed only while this view is open. */
+		@InternalUseOnly
+		interface LiteralHistogram {
+			long tags();
+
+			boolean validatedInline();
+
+			/** Bit s denotes scale s. Zero unless checked 48-bit decimals at scales 0..4 cover all literals. */
+			@InternalUseOnly
+			default int packedDecimalScales() {
+				return 0;
+			}
+
+			/** For a certified packed decimal population, +1 for all nonnegative, -1 for all negative, else zero. */
+			@InternalUseOnly
+			default int packedDecimalDirection() {
+				return 0;
+			}
+
+			long count(long selectedTags, boolean distinct);
+		}
+
+		/** Invocation-owned dictionary ID/weight pairs plus the histogram of remaining literals, null if empty. */
+		@InternalUseOnly
+		record LiteralExceptions(long[] pairs, LiteralHistogram remaining, boolean orderedIntegerRemainder) {
+		}
+
+		/** Alternating IDs and visible weights outside the ordered integer domain, or null if incomplete. */
+		@InternalUseOnly
+		default long[] integerExceptions() {
+			var sparse = literalExceptions();
+			return sparse != null && sparse.orderedIntegerRemainder() ? sparse.pairs() : null;
+		}
+
+		/** Null unless the pairs and remaining histogram together cover every literal in this snapshot. */
+		@InternalUseOnly
+		default LiteralExceptions literalExceptions() {
+			return null;
+		}
+
+		/** Null if even one visible literal lacks an authoritative encoded tag. */
+		@InternalUseOnly
+		default LiteralHistogram literalHistogram() {
+			return null;
+		}
+
+		/** Null when no single encoded datatype covers every visible literal object. */
+		@InternalUseOnly
+		default LiteralDomain literalDomain() {
+			return LiteralDomain.uniform(literalHistogram());
+		}
+
+		/** Exact matching quads or physical object keys by term-kind mask, or -1 without complete coverage. */
+		@InternalUseOnly
+		default long objectKindCount(int acceptedKinds, boolean distinct) {
+			return -1L;
+		}
+
+		/** Denominator from the same complete population as the requested integer sum. */
+		@InternalUseOnly
+		default long integerSummaryCount(boolean distinct) {
+			return distinct ? keyCount() : quadCount();
+		}
+
+		/** Whole-domain RDF term winners for undirected language literals only. Never valid for STR. */
+		@InternalUseOnly
+		default boolean readLanguageExtrema(long[] result) {
+			return false;
+		}
+
+		/** Exact visible quad count for a case-sensitive LANG result, or -1 without complete coverage. */
+		@InternalUseOnly
+		default long languageCount(String tag) {
+			return -1;
+		}
+
+		/** Visit each distinct LANG result with its visible quad count. False declines before any callbacks. */
+		@InternalUseOnly
+		default boolean visitLanguageCounts(ObjLongConsumer<String> visitor) {
+			return false;
+		}
+
+		@InternalUseOnly
+		enum CharacterMeasure {
+			BEFORE,
+			AFTER,
+			STARTS,
+			ENDS,
+			CONTAINS
+		}
+
+		/**
+		 * Apply exact FILTER membership to one complete incoming page, leaving positive weights intact. With publish
+		 * set, learn from already filtered weights and return false. A miss never changes weights.
+		 */
+		@InternalUseOnly
+		default boolean filterTrigramPage(long page, long key, long[] weights, int rows, boolean publish) {
+			return false;
+		}
+
+		/** Opaque position valid only on this binding of this view. Negative if uncovered. */
+		@InternalUseOnly
+		default long trigramPosition(long object) {
+			return -1L;
+		}
+
+		/** Positive accepts the object, negative rejects it, zero leaves this FILTER leaf undecided. */
+		@InternalUseOnly
+		default int trigramDecisionAt(long key, long position) {
+			return 0;
+		}
+
+		/** Offer a complete page of FILTER acceptance bits. Implementations must not retain the scratch array. */
+		@InternalUseOnly
+		default void publishTrigramMatches(long page, long key, long[] mask, int rows) {
+		}
+
+		/** Copy exact FILTER acceptance bits for the current page. A miss leaves the caller's mask untouched. */
+		@InternalUseOnly
+		default boolean copyTrigramMatches(long page, long key, long[] mask, int rows) {
+			return false;
+		}
+
+		/** Copy a complete superset of candidate object IDs, or return -1. Recheck visibility and the full filter. */
+		@InternalUseOnly
+		default int trigramCandidates(long key, long[] output) {
+			return -1;
+		}
+
+		/** Weighted occurrences of a three-scalar pattern, or -1 without a complete scan. */
+		@InternalUseOnly
+		default long trigramCount(long key) {
+			return -1;
+		}
+
+		/** Record only a completed, unrestricted incoming bag reduction on this snapshot. */
+		@InternalUseOnly
+		default void publishTrigramCount(long key, long matches) {
+		}
+
+		/** Exact weighted sum for a single ASCII delimiter, or -1 without full incoming coverage. */
+		@InternalUseOnly
+		default long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
+			return -1;
 		}
 
 		/** Exact sum of code point lengths weighted by quads. Page -1 addresses the entire incoming domain. */
@@ -1776,6 +2058,12 @@ public interface NativeLmdbQuerySource {
 				return 0;
 			}
 
+			/** Physical shards covered by a successful integer classification, including a partial shard. */
+			@InternalUseOnly
+			default int consumedShardCount() {
+				return 1;
+			}
+
 			int rowCount();
 
 			int fiberCount();
@@ -1783,6 +2071,12 @@ public interface NativeLmdbQuerySource {
 			long quadCount();
 
 			long firstRow();
+
+			/** Exact first/last fences and strictly increasing unsigned IDs within this physical page. */
+			@InternalUseOnly
+			default boolean orderedRowIds() {
+				return false;
+			}
 
 			/** Last physical root, including the prefix of any run continuing on the next page. */
 			@InternalUseOnly
@@ -1884,6 +2178,15 @@ public interface NativeLmdbQuerySource {
 			}
 
 			/**
+			 * Exact dot product of two complete pages with provably identical ordered roots. Neither cursor advances.
+			 * The two distinct scratch arrays may be overwritten. Return -1 when alignment cannot be established.
+			 */
+			@InternalUseOnly
+			default long alignedDegreeProduct(AdjacencyPageCursor other, long[] left, long[] right) {
+				return -1;
+			}
+
+			/**
 			 * Copies all ordered root IDs and complete physical quad degrees minus one in groups of 64 ranks. Each
 			 * group stores the low plane first, with rank zero in the least significant bit. Ignore tail padding.
 			 * Returns one or two planes per group, or zero to decline without advancing. A fragmented root must
@@ -1928,6 +2231,12 @@ public interface NativeLmdbQuerySource {
 			}
 
 			long rowAt(int rowIndex);
+
+			/** Exact quads in the nonempty physical row range [from, to), or -1 if no shortcut is available. */
+			@InternalUseOnly
+			default long rowRangeQuadCount(int from, int to) {
+				return -1L;
+			}
 
 			long rowQuadCount(int rowIndex);
 
@@ -2824,6 +3133,35 @@ public interface NativeLmdbQuerySource {
 		/** Ordered, absolute membership coordinates with dense ranks local to this predicate and direction. */
 		@InternalUseOnly
 		interface RootWordCursor extends AutoCloseable {
+			/** Optional exact rank bounds for borrowed immutable word ranges, independent of traversal state. */
+			@InternalUseOnly
+			interface Ranked extends RootWordCursor {
+				/** Number of distinct keys in the entire clipped range. */
+				int exactKeyCount();
+
+				/**
+				 * First clipped position in a common consecutive coordinate system, or -1 without proof. All
+				 * participants must share one snapshot, resource encoding, base and clip. Use resource slots for
+				 * consecutive domains. For domains with holes, only identical membership permits using dense ranks
+				 * instead. The exclusive end is the start plus exactKeyCount(). Neither cursor is advanced.
+				 */
+				long contiguousStart(Ranked reference);
+
+				/** Counts over clipped keys only. An overlapping pair of alternatives contributes one extra copy. */
+				@InternalUseOnly
+				record SpanCount(int matches, int duplicates) {
+				}
+
+				/**
+				 * Count this membership intersected with the first and optionally second membership, without advancing
+				 * any cursor. Alternatives combine the two peers by bag union. Return null unless every participant
+				 * shares the snapshot, encoding, origin and bounded clip.
+				 */
+				default SpanCount countAligned(Ranked first, Ranked second, boolean alternatives) {
+					return null;
+				}
+			}
+
 			/** Emit one complete nonzero mask per strictly increasing absolute index. False only at exhaustion. */
 			boolean advance();
 
@@ -2840,6 +3178,11 @@ public interface NativeLmdbQuerySource {
 
 			/** Partition rank of the lowest set bit in this clipped word. */
 			long firstRank();
+
+			/** Positive quad degree shared by every member of the current word, or zero without proof. */
+			default int uniformDegree() {
+				return 0;
+			}
 
 			/** Exact quad count at a partition rank belonging to the current word. */
 			long degree(long rank);
@@ -3081,6 +3424,35 @@ public interface NativeLmdbQuerySource {
 		return false;
 	}
 
+	/** Fraction of incoming pages summarized as literals. A batch cost hint only, zero when unavailable. */
+	@InternalUseOnly
+	default double estimatedLiteralPageFraction(long predicate) {
+		return 0;
+	}
+
+	/** Probe hint only. Every page or object still requires an exact decision, including on all-positive masks. */
+	@InternalUseOnly
+	default boolean hasTrigramMembership(long predicate, long key) {
+		return estimatedTrigramRejection(predicate, key) > 0;
+	}
+
+	/** Sampling hint for incoming FILTER work only. Zero also covers unknown membership. */
+	@InternalUseOnly
+	default double estimatedTrigramRejection(long predicate, long key) {
+		return estimatedTrigramWork(predicate, key).rejected();
+	}
+
+	/** Estimated fractions of incoming keys. Covered keys include both known matches and known misses. */
+	@InternalUseOnly
+	record TrigramWork(double rejected, double covered) {
+		public static final TrigramWork UNKNOWN = new TrigramWork(0, 0);
+	}
+
+	@InternalUseOnly
+	default TrigramWork estimatedTrigramWork(long predicate, long key) {
+		return TrigramWork.UNKNOWN;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();
@@ -3140,6 +3512,35 @@ public interface NativeLmdbQuerySource {
 		return AccessMetadata.UNAVAILABLE;
 	}
 
+	/**
+	 * Snapshot-local posting work, independent of solution cardinality. Small lists may stop intersecting early, so
+	 * their total entries estimate preparation work separately from mandatory streaming reads.
+	 */
+	@InternalUseOnly
+	record LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+			long searchSteps, boolean independentDriver, int ordinalGaps) {
+		public LexicalPostingProfile {
+			if (ordinalGaps < 0 || ordinalGaps >= maximumIds || minimumReads != 0 || smallListEntries != maximumIds) {
+				ordinalGaps = -1;
+			}
+		}
+
+		// Only an ordered list of ordinary literal references supplies a locality hint.
+		// Unknown (-1) includes corrections and combinations, whose order can differ.
+		public LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+				long searchSteps, boolean independentDriver) {
+			this(maximumIds, minimumReads, smallListEntries, sortUnits, searchSteps, independentDriver, -1);
+		}
+
+		// A base stream may expose an independently visitable necessary posting. Corrected
+		// streams must explicitly decline it even when the underlying base has one.
+		public LexicalPostingProfile(long maximumIds, long minimumReads, long smallListEntries, long sortUnits,
+				long searchSteps) {
+			this(maximumIds, minimumReads, smallListEntries, sortUnits, searchSteps,
+					minimumReads > 0 && smallListEntries == 0);
+		}
+	}
+
 	@InternalUseOnly
 	interface AccessMetadata {
 		AccessMetadata UNAVAILABLE = new AccessMetadata() {
@@ -3161,6 +3562,27 @@ public interface NativeLmdbQuerySource {
 		 */
 		default OptionalLong exactDegreeSquareSum(StorageRequest request) {
 			return OptionalLong.empty();
+		}
+
+		/** Exact number of (predicate, object ID) pairs in this snapshot's incoming plane, if cached. */
+		@InternalUseOnly
+		default OptionalLong incomingPairCount() {
+			return OptionalLong.empty();
+		}
+
+		/** Advisory predicate with most object keys in the cached full catalog. Never a coverage proof. */
+		default OptionalLong largestIncomingPredicate() {
+			return OptionalLong.empty();
+		}
+
+		/** Zero-based rank within the same cached plane. Empty ends the bounded pricing sample. */
+		default OptionalLong largestIncomingPredicate(int rank) {
+			return rank == 0 ? largestIncomingPredicate() : OptionalLong.empty();
+		}
+
+		/** Incoming object postings without opening a cursor. Null when no complete driver can be priced. */
+		default LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+			return null;
 		}
 
 		default AccessCapabilities capabilities(StorageRequest request) {

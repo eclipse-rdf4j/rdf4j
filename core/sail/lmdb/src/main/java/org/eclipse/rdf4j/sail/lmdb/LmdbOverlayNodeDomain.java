@@ -103,6 +103,9 @@ final class LmdbOverlayNodeDomain {
 		}
 		long[] candidates = new long[(int) rows];
 		int candidateCount = 0;
+		// Every changed root has a surviving predicate if all visible replacements in this plane
+		// are live. A later tombstone can erase an earlier witness, so retain the ordered merge then.
+		boolean allPresent = !multiplicities && projection != null;
 		for (int generationIndex = 0; generationIndex < applicable; generationIndex++) {
 			LmdbAdjacencyDeltaGeneration generation = overlays.generation(generationIndex);
 			if (!generation.hasRows(plane)) {
@@ -114,6 +117,7 @@ final class LmdbOverlayNodeDomain {
 				}
 				if (generation.rowPlaneAt(row) == plane) {
 					candidates[candidateCount++] = generation.rowKeyAt(row);
+					allPresent = allPresent && !generation.tombstoneAt(row);
 				}
 			}
 		}
@@ -145,7 +149,7 @@ final class LmdbOverlayNodeDomain {
 				if (before[i] < 0L) {
 					return null;
 				}
-				after[i] = lookup.visibleMultiplicity(keys[i], !multiplicities);
+				after[i] = allPresent ? 1L : lookup.visibleMultiplicity(keys[i], !multiplicities);
 				if (after[i] < 0L) {
 					return null;
 				}

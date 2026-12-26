@@ -42,7 +42,8 @@ final class LmdbNativeCostVector {
 		OUTPUT_MATERIALIZATION,
 		GENERATED_SOURCE_BYTE_CACHE_MISS,
 		REPLAY_PUBLICATION_ROW,
-		ADJACENCY_PROBE
+		ADJACENCY_PROBE,
+		LEXICAL_ORDINAL_GAP
 	}
 
 	private static final Feature[] FEATURES = Feature.values();
@@ -76,11 +77,33 @@ final class LmdbNativeCostVector {
 	}
 
 	static LmdbNativeCostVector point(Feature feature, double count) {
-		return builder().add(feature, count).build();
+		return bounds(feature, count, count, count);
 	}
 
 	static LmdbNativeCostVector bounds(Feature feature, double low, double expected, double high) {
-		return builder().add(feature, low, expected, high).build();
+		checkBounds(feature, low, expected, high);
+		if (high == 0D) {
+			return ZERO;
+		}
+		// A single feature needs only one immutable array per distinct nonzero count.
+		// Equal bounds also resolve an unknown midpoint, just as Builder.add does.
+		int index = feature.ordinal();
+		double[] lower = single(index, low);
+		if (low == high) {
+			return new LmdbNativeCostVector(lower, lower, lower);
+		}
+		double[] upper = single(index, high);
+		double[] middle = expected == low ? lower : expected == high ? upper : single(index, expected);
+		return new LmdbNativeCostVector(lower, middle, upper);
+	}
+
+	private static double[] single(int index, double count) {
+		if (count == 0D) {
+			return ZERO.low;
+		}
+		double[] counts = new double[FEATURES.length];
+		counts[index] = count;
+		return counts;
 	}
 
 	double low(Feature feature) {
@@ -115,6 +138,12 @@ final class LmdbNativeCostVector {
 
 	LmdbNativeCostVector plus(LmdbNativeCostVector other) {
 		Objects.requireNonNull(other, "other");
+		if (other == ZERO) {
+			return this;
+		}
+		if (this == ZERO) {
+			return other;
+		}
 		double[] resultLow = new double[FEATURES.length];
 		double[] resultExpected = new double[FEATURES.length];
 		double[] resultHigh = new double[FEATURES.length];
@@ -269,6 +298,13 @@ final class LmdbNativeCostVector {
 		}
 	}
 
+	private static void checkBounds(Feature feature, double low, double expected, double high) {
+		Objects.requireNonNull(feature, "feature");
+		if (!validCounts(low, expected, high)) {
+			throw new IllegalArgumentException("invalid bounds " + low + "/" + expected + "/" + high);
+		}
+	}
+
 	private static boolean validCounts(double low, double expected, double high) {
 		return Double.isFinite(low) && low >= 0D && high >= low
 				&& (Double.isNaN(expected) || Double.isFinite(expected) && expected >= low && expected <= high);
@@ -363,10 +399,7 @@ final class LmdbNativeCostVector {
 		}
 
 		Builder add(Feature feature, double lower, double expectedCount, double upper) {
-			Objects.requireNonNull(feature, "feature");
-			if (!validCounts(lower, expectedCount, upper)) {
-				throw new IllegalArgumentException("invalid bounds " + lower + "/" + expectedCount + "/" + upper);
-			}
+			checkBounds(feature, lower, expectedCount, upper);
 			prepareForWrite();
 			int index = feature.ordinal();
 			low[index] = saturatedAdd(low[index], lower);

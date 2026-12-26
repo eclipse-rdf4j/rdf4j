@@ -1,0 +1,32 @@
+{
+  "wdqs": {
+    "raw": "7f00c923f73a27e4e4461592e9597c0e8ad134903d9e8a745995efa4e495c911",
+    "wrapped": "361981ce0337a5f5e18b76c042c92636c6e56bf0639e28290e7485245fc02b68",
+    "rows": 298,
+    "unique": 296
+  },
+  "single_pattern": {
+    "raw": "8fd0335796c8df4c96d659d82c4183e50b6b128b376dfcc652eff85ef6999d33",
+    "wrapped": "7c4b2199344a639b5eaf55144808a7573c36cae15ef97002b62c476a756ecd1b",
+    "rows": 399,
+    "unique": 399
+  },
+  "multiple_pattern": {
+    "raw": "2e81f33c9311bced4c49f49f4809aa4080a3d98d69b544e822fdc418c1705475",
+    "wrapped": "82473b0d5da190ee0a54a5fb5a3e2ad7fdfd24150f791fb7575170dc644418f7",
+    "rows": 436,
+    "unique": 436
+  },
+  "synthetic_bgps": {
+    "raw": "a3cf386de685b8ffd3ddf38e7b9a11fa2a122f5090c55fdd6c09ccc686f7abc5",
+    "wrapped": "e468fcbec3f41b74a01abd33a8ade436927b4d50e291d531efd864d18b21c7fd",
+    "rows": 850,
+    "unique": 849
+  },
+  "property_paths": {
+    "raw": "c278a1adee30627f907748572c2d2d413159e2ad8f28ecbb4d858113c62344b5",
+    "wrapped": "da0e4dcfc46ef9eda7c4be799958b9801db3d5aa3e04324576f7e5d65855e70c",
+    "rows": 1683,
+    "unique": 1680
+  }
+}

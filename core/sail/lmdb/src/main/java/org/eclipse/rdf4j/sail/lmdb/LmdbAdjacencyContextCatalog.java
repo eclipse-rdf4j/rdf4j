@@ -201,11 +201,8 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 				if (parentRetained) {
 					release();
 				}
-				if (extensionArena != null) {
-					extensionArena.close();
-				}
 				reservedMetadata.close();
-				reservedNative.close();
+				releaseArena(extensionArena, reservedNative);
 			}
 		}
 	}
@@ -367,18 +364,29 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 			throw new IllegalStateException("context catalog released more times than retained");
 		}
 		if (remaining == 0) {
-			if (ownedArena != null) {
-				ownedArena.close();
-			}
+			releaseArena(ownedArena, nativeCharge);
 			if (metadataCharge != null) {
 				metadataCharge.close();
-			}
-			if (nativeCharge != null) {
-				nativeCharge.close();
 			}
 			if (retainedParent != null) {
 				retainedParent.release();
 			}
+		}
+	}
+
+	/**
+	 * A failed allocation may leave just the reservation. After a successful copy the caller retains just an arena
+	 * reference. When both are owned together, return materialized capacity only after the last reference closes.
+	 */
+	static void releaseArena(LmdbAdjacencyArena arena, Charge nativeCharge) {
+		if (nativeCharge == null) {
+			if (arena != null) {
+				arena.close();
+			}
+		} else if (arena == null) {
+			nativeCharge.close();
+		} else {
+			arena.retireDelta(nativeCharge);
 		}
 	}
 

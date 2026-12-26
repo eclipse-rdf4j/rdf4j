@@ -14,7 +14,22 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.function.ObjLongConsumer;
 
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -96,18 +111,59 @@ final class LmdbNativeLexicalPageBounds {
 
 	// A cached total is usable only for a complete, unrestricted domain. Filtered, partial and disjoint
 	// worker domains may still reduce individual pages via the shared kernel page program.
-	static BigInteger lengthSum(ExtensionPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
-		if (aggregates.length != 1 || aggregates[0].kind != AggKind.SUM || aggregates[0].distinct
+	record ExtensionTotal(BigInteger value, String path, LmdbNativeCostQuote quote) {
+		private ExtensionTotal(BigInteger value, String path) {
+			this(value, path, null);
+		}
+
+		private static ExtensionTotal lexical(BigInteger value, String path) {
+			// A successful whole-predicate lookup reads one metadata entry, just like a predicate count.
+			var seek = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, 1D);
+			var quote = new LmdbNativeCostQuote(seek, LmdbNativeCostVector.zero(), 1D, true, true);
+			return new ExtensionTotal(value, path, quote);
+		}
+	}
+
+	static ExtensionTotal extensionTotal(ExtensionPlan input, AggregateSpec[] aggregates, RowState row)
+			throws IOException {
+		if (aggregates.length != 1 || aggregates[0].distinct
+				|| aggregates[0].kind != AggKind.SUM && aggregates[0].kind != AggKind.COUNT
 				|| aggregates[0].resultDemand != NativeAggregateResultDemand.FULL_VALUE
 				|| input.copies.length != 1 || input.copies[0].targetSlot != aggregates[0].slot
-				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+				|| input.arg instanceof ExtensionPlan && (input.arg.producedMask() & (1L << aggregates[0].slot)) != 0
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { pattern.o.slot });
+		var scalar = input.copies[0].scalarPlan();
+		if (scalar == null || Long.bitCount(scalar.dependencyMask()) != 1) {
+			return null;
+		}
+		int slot = Long.numberOfTrailingZeros(scalar.dependencyMask());
+		var pattern = NativeSubqueryPlan.wholeObjectPopulation(input.arg, slot, row);
+		if (pattern == null) {
+			return null;
+		}
+		var binding = new LmdbNativeKernelBindings.BindHook(input.copies[0], new int[] { slot });
+		if (!binding.registerInput) {
+			return null;
+		}
 		var recipe = binding.lexicalInteger();
-		if (!binding.registerInput || recipe == null || recipe.operation() != NativeLexicalOps.LENGTH
-				|| recipe.slot() != pattern.o.slot || binding.scalarPlan().dependencyMask() != (1L << recipe.slot())) {
+		if (recipe == null) {
+			// Integer and calendar reducers still require the original physical slot.
+			if (input.arg != pattern) {
+				return null;
+			}
+			var sum = aggregates[0].kind == AggKind.SUM
+					? LmdbNativeIntegerSummary.expressionSum(binding.scalarPlan(), pattern, row)
+					: null;
+			return sum == null ? calendarTotal(binding.scalarPlan(), pattern, aggregates[0].kind, row)
+					: new ExtensionTotal(sum, "adjacencyIntegerSummary");
+		}
+		if (aggregates[0].kind != AggKind.SUM || recipe.slot() != slot) {
+			return null;
+		}
+		var measure = recipe.operation().characterMeasure();
+		if (measure == null && recipe.operation() != NativeLexicalOps.LENGTH) {
 			return null;
 		}
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
@@ -117,20 +173,177 @@ final class LmdbNativeLexicalPageBounds {
 			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
-				if (!LmdbNativeDistinctRootCount.eligible(view)) {
-					return null;
+				if (measure != null) {
+					long sum = view == null ? -1 : view.lexicalCharacterSum(recipe.operation().point(0), measure);
+					if (sum < 0) {
+						return null;
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterSumsActual", 1);
+					return ExtensionTotal.lexical(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
 				}
-				long total = view.lexicalLengthSum(-1);
+				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
+				long total = view == null ? -1 : view.lexicalLengthSum(-1);
 				if (total < 0) {
 					return null;
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", view.pageCount());
-				return BigInteger.valueOf(total);
+				if (row.telemetryTarget != null) {
+					long pages = view.lexicalPageCount();
+					if (pages > 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", pages);
+					} else {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLengthSumsActual", 1);
+					}
+				}
+				return ExtensionTotal.lexical(BigInteger.valueOf(total), "adjacencyLexicalLength");
 			}
 		}
 	}
 
-	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+	private static ExtensionTotal calendarTotal(NativeScalarPlan plan, PatternPlan pattern, AggKind kind,
+			RowState row) throws IOException {
+		if (!(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Var var) || var.hasValue()
+				|| plan.frozenSlotResolver().slot(var.getName()) != pattern.o.slot
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		boolean year = FN.YEAR_FROM_DATETIME.stringValue().equals(uri);
+		boolean month = FN.MONTH_FROM_DATETIME.stringValue().equals(uri);
+		boolean zone = FN.TIMEZONE_FROM_DATETIME.stringValue().equals(uri);
+		if (kind == AggKind.COUNT ? !zone : !year && !month && !FN.DAY_FROM_DATETIME.stringValue().equals(uri)) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				var totals = view == null ? null : view.calendarTotals();
+				if (totals == null) {
+					return null;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarSummariesActual", 1);
+				return new ExtensionTotal(zone ? BigInteger.valueOf(totals.withTimezone())
+						: year ? totals.years() : month ? totals.months() : totals.days(), "adjacencyCalendarSummary");
+			}
+		}
+	}
+
+	static List<BindingSet> languageGroups(SlotPlan input, int group, String name, AggregateSpec[] aggregates,
+			RowState row) throws IOException {
+		if (!(input instanceof ExtensionPlan extension) || extension.copies.length != 1
+				|| extension.copies[0].targetSlot != group) {
+			return null;
+		}
+		var filter = extension.arg instanceof FilterPlan filtered ? filtered : null;
+		if (!((filter == null ? extension.arg : filter.arg) instanceof PatternPlan pattern)
+				|| !LmdbNativeValueRunExtrema.unrestricted(pattern) || group == pattern.o.slot
+				|| group == pattern.s.slot
+				|| aggregates.length == 0 || !LmdbAdjacencyAggregatePlan.enabled()
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var binding = new LmdbNativeKernelBindings.BindHook(extension.copies[0], new int[] { pattern.o.slot });
+		var plan = binding.scalarPlan();
+		if (!binding.registerInput || plan == null || plan.dependencyMask() != (1L << pattern.o.slot)
+				|| !(plan.expression() instanceof Lang lang) || !(lang.getArg() instanceof Var var)
+				|| var.hasValue() || plan.frozenSlotResolver().slot(var.getName()) != pattern.o.slot) {
+			return null;
+		}
+		for (var count : aggregates) {
+			if (count.kind != AggKind.COUNT || count.distinct
+					|| count.resultDemand != NativeAggregateResultDemand.FULL_VALUE
+					|| !count.isWildcardCount() && (count.slot < 0 || count.slot != pattern.o.slot
+							&& count.slot != pattern.s.slot && count.slot != group)) {
+				return null;
+			}
+		}
+		int slot = pattern.o.slot;
+		var recipe = filter != null && filter.filterMask == (1L << slot)
+				? LmdbNativeLexicalCandidates.recipe(filter.filter, slot, row, pattern.p.constant)
+				: null;
+		if (filter != null && recipe == null) {
+			return null;
+		}
+		// Bound materialized output independently of the number of dictionary records.
+		int limit = 1024;
+		// Reserve one extra entry to detect a larger provider and decline without partial output.
+		long bytes = 65536L + (limit + 1L) * (768L + 128L * aggregates.length)
+				+ (filter == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 384L * limit);
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
+			if (memory == null) {
+				return null;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				var results = new ArrayList<BindingSet>();
+				if (view == null) {
+					return null;
+				}
+				ObjLongConsumer<String> emit = (tag, weight) -> {
+					row.cancellation.check();
+					if (results.size() <= limit) {
+						var result = new QueryBindingSet(1 + aggregates.length);
+						result.addBinding(name, SimpleValueFactory.getInstance().createLiteral(tag));
+						var value = AggContext.integerLiteral(weight);
+						for (var count : aggregates) {
+							result.addBinding(count.name, value);
+						}
+						results.add(result);
+					}
+				};
+				if (filter == null) {
+					// Lexical snapshots require canonical lowercase tag bytes. BCP 47 formatting
+					// changes only case, so two distinct histogram keys cannot merge here.
+					var casing = row.source.queryExecutionPolicy().langTagCase();
+					if (!view.visitLanguageCounts((tag, weight) -> emit.accept(casing.format(tag), weight))
+							|| results.size() > limit) {
+						return null;
+					}
+				} else if (!LmdbNativeLexicalCandidates.absentLanguage(view, filter.filter, slot, row)) {
+					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+					if (candidates == null) {
+						return null;
+					}
+					candidates.useLanguageMembership(pattern, filter.filter, row);
+					if (!groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
+						return null;
+					}
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageGroupsActual",
+						results.size());
+				return results;
+			}
+		}
+	}
+
+	// The posting only identifies possible roots. Evaluate the complete filter first, then count
+	// every visible statement of a verified literal once, including repeated contexts.
+	private static boolean groupCandidates(LmdbNativeLexicalCandidates candidates, NativeAdjacency view, RowState row,
+			FilterPlan filter, int slot, int limit, ObjLongConsumer<String> emit) {
+		var counts = new LinkedHashMap<String, Long>();
+		var tagCase = row.source.queryExecutionPolicy().langTagCase();
+		while (candidates.advance(view, row, slot, filter.filter)) {
+			if (!(row.source.lazyValue(candidates.id(), ValuePosition.OBJECT) instanceof Literal literal)) {
+				return false;
+			}
+			String language = tagCase.format(literal.getLanguage().orElse(""));
+			if (language.length() > 63 || counts.size() == limit && !counts.containsKey(language)) {
+				return false;
+			}
+			counts.merge(language, candidates.weight(), Math::addExact);
+		}
+		row.cancellation.check();
+		counts.forEach(emit::accept);
+		return true;
+	}
+
+	static PatternPlan countPattern(FilterPlan input, AggregateSpec[] aggregates, RowState row) {
 		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
 				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
@@ -139,6 +352,359 @@ final class LmdbNativeLexicalPageBounds {
 		var count = aggregates[0];
 		if (!count.isWildcardCount()
 				&& (count.slot < 0 || count.slot != pattern.o.slot && count.slot != pattern.s.slot)) {
+			return null;
+		}
+		return row.pageProgram == null ? pattern : null;
+	}
+
+	static void learnCount(RowState row, FilterPlan input, PatternPlan pattern, String name, List<BindingSet> results)
+			throws IOException {
+		if (input.filterMask != (1L << pattern.o.slot) || results.size() != 1) {
+			return;
+		}
+		var filter = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter),
+				pattern.o.slot);
+		var operation = filter == null ? null : filter.pageOperation();
+		long key = operation == null ? 0 : operation.countKey();
+		if (key != 0 && results.getFirst().getValue(name) instanceof Literal count) {
+			publishTrigram(row, pattern.p.constant, key, count.integerValue());
+		}
+	}
+
+	static void publishTrigram(RowState row, long predicate, long key, BigInteger matches) throws IOException {
+		if (key == 0 || matches.signum() < 0 || matches.bitLength() > 63) {
+			return;
+		}
+		row.cancellation.check();
+		try (var probe = row.source.newProbe(row.cursorCancellation());
+				var view = probe.adjacency(predicate, false)) {
+			if (view != null) {
+				view.publishTrigramCount(key, matches.longValueExact());
+			}
+		}
+	}
+
+	// Every matching label must contain every consecutive triple. Lists can include deleted IDs,
+	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
+	private static long countCandidates(RowState row, NativeAdjacency view, LmdbNativeStructuralFilter filter,
+			NativeLexicalOps operation) {
+		long[] candidates = new long[4];
+		long[] next = new long[4];
+		int size = -1;
+		for (int i = 0; i + 2 < operation.width(); i++) {
+			int count = view.trigramCandidates(operation.literalTriple(i), size < 0 ? candidates : next);
+			if (count < 0) {
+				continue;
+			}
+			if (size < 0) {
+				size = count;
+			} else {
+				int kept = 0;
+				for (int j = 0; j < size; j++) {
+					for (int k = 0; k < count; k++) {
+						if (candidates[j] == next[k]) {
+							candidates[kept++] = candidates[j];
+							break;
+						}
+					}
+				}
+				size = kept;
+			}
+			if (size == 0) {
+				return 0;
+			}
+		}
+		if (size < 0) {
+			return -1;
+		}
+		try (var bound = filter.bind(row, row.source, row.cancellation)) {
+			if (bound == null) {
+				return -1;
+			}
+			long total = 0;
+			for (int i = 0; i < size; i++) {
+				row.cancellation.check();
+				long handle = view.find(candidates[i]);
+				if (handle == NativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				if (handle <= 0) {
+					return -1;
+				}
+				long weight = view.size(handle);
+				if (weight <= 0) {
+					return -1;
+				}
+				if (bound.test(candidates[i])) {
+					total = Math.addExact(total, weight);
+				}
+			}
+			return total;
+		}
+	}
+
+	/** A selective label posting can also drive a count over a fixed-object subject join. */
+	static BigInteger joinedCount(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
+				|| !aggregates[0].isWildcardCount() || row.pageProgram != null
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		try (var needles = LmdbNativeLexicalCandidates.NeedleValues.open(input, row)) {
+			if (needles != null) {
+				var total = needles.count();
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+				return total;
+			}
+		}
+		var start = LmdbNativeLexicalCandidates.Start.match(input);
+		if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
+				|| !LmdbNativeValueRunExtrema.unrestricted(start.labels())
+				|| !start.filter().capabilities().replaySafe()
+				|| start.check().p.constant <= 0 || start.check().o.constant <= 0 || start.check().o.hasSlot()) {
+			return null;
+		}
+		int slot = start.labels().o.slot;
+		var recipe = LmdbNativeLexicalCandidates.recipe(start.filter(), slot, row, start.labels().p.constant);
+		if (recipe == null) {
+			return null;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+				.reserveIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+			if (memory == null) {
+				return null;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var labels = probe.adjacency(start.labels().p.constant, false);
+					var check = probe.adjacency(start.check().p.constant, false)) {
+				if (labels == null || check == null || !check.runsNeighborOrdered()) {
+					return null;
+				}
+				long handle = check.find(start.check().o.constant);
+				if (handle <= 0) {
+					return null;
+				}
+				var condition = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(start.filter()),
+						slot);
+				var operation = condition == null ? null : condition.pageOperation();
+				long key = operation == null ? 0 : operation.countKey();
+				double rejectedRows = 0;
+				if (key != 0) {
+					long hits = labels.trigramCount(key);
+					if (hits > check.size(handle)) {
+						try (var outgoing = probe.adjacency(start.labels().p.constant, true)) {
+							var result = countFromSubjects(row, start, check, handle, outgoing, hits, memory);
+							if (result == null) {
+								return null;
+							}
+							if (result.rejectedRows() == 0) {
+								return BigInteger.valueOf(result.total());
+							}
+							rejectedRows = result.rejectedRows();
+						}
+					}
+				}
+				if (LmdbNativeLexicalCandidates.absentLanguage(labels, start.filter(), slot, row)) {
+					return BigInteger.ZERO;
+				}
+				long pairKey = LmdbNativeLexicalCandidates.pairRecipe(recipe)
+						? LmdbNativeLexicalCandidates.pairKey(condition)
+						: 0;
+				var candidates = rejectedRows > 0
+						? LmdbNativeLexicalCandidates.reconsiderJoined(labels, recipe, row, start, rejectedRows)
+						: LmdbNativeLexicalCandidates.resolveJoined(labels, recipe, row, memory,
+								check.size(handle), start.labels().p.constant, pairKey);
+				if (candidates == null) {
+					return null;
+				}
+				candidates.useLanguageMembership(start.labels(), start.filter(), row);
+				// Each label context contributes the entire matching subject range on the other side.
+				// The check run is sorted by unsigned subject then context, so two seeks include all graphs.
+				BigInteger total = BigInteger.ZERO;
+				long last = -1L;
+				long copies = 0;
+				int probes = 0;
+				while (candidates.advance(labels, row, slot, start.filter())) {
+					for (long i = 0; i < candidates.weight(); i++) {
+						row.cancellation.poll(probes++);
+						long subject = labels.neighborAt(candidates.handle(), i);
+						if (subject != last) {
+							long first = check.lowerBound(handle, 0, subject, 0);
+							if (first < 0) {
+								return null;
+							}
+							long after = check.lowerBound(handle, first, subject + 1, 0);
+							if (after < first) {
+								return null;
+							}
+							copies = after - first;
+							last = subject;
+						}
+						if (copies != 0) {
+							total = total.add(BigInteger.valueOf(copies));
+						}
+					}
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "joinedPostingCountsActual", 1);
+				return total;
+			}
+		}
+	}
+
+	// A common substring can have far more hits than the fixed-object side has labels. Use
+	// its count only to bound work. It cannot tell us which joined labels satisfy the filter.
+	private static SubjectCount countFromSubjects(RowState row, LmdbNativeLexicalCandidates.Start start,
+			NativeAdjacency check, long handle, NativeAdjacency outgoing, long hits, Reservation memory) {
+		long rows = check.size(handle);
+		if (outgoing == null || rows > 1 << 20
+				|| !memory.tryGrowIfAvailable(rows * Long.BYTES + 32L)) {
+			return null;
+		}
+		// Retain one handle per subject occurrence, including every matching graph.
+		// Reject an uncovered key or excessive fanout before reading a single literal.
+		long[] handles = new long[(int) rows];
+		if (rows >= 2 * LmdbNativeParallelPipelines.MIN_PARTITION_ROWS
+				&& LmdbNativeParallelPipelines.enabled() && LmdbNativeParallelPipelines.configuredThreads() >= 2
+				&& !reusesLabels(row, check, handle, outgoing, handles)) {
+			return null;
+		}
+		int runs = 0;
+		long work = 0;
+		for (int i = 0; i < rows; i++) {
+			row.cancellation.poll(i);
+			long run = outgoing.find(check.neighborAt(handle, i));
+			if (run == NativeAdjacency.NOT_FOUND) {
+				continue;
+			}
+			if (run <= 0) {
+				return null;
+			}
+			long size = outgoing.size(run);
+			if (size > hits - work) {
+				// Only indexed handle lookups have run. No label was consumed or filter evaluated.
+				return new SubjectCount(0, (double) work + size);
+			}
+			work += size;
+			handles[runs++] = run;
+		}
+		int capacity = (int) Math.min(work, 1 << 16);
+		// Include the temporary workspace for sorting. ID proximity is only a locality hint.
+		if (!memory.tryGrowIfAvailable(2L * capacity * Long.BYTES + 128L)) {
+			return null;
+		}
+		long[] ids = new long[capacity];
+		int used = 0;
+		long total = 0;
+		for (int i = 0; i < runs; i++) {
+			row.cancellation.poll(i);
+			long run = handles[i];
+			long size = outgoing.size(run);
+			for (long at = 0; at < size;) {
+				row.cursorCancellation().checkpointNow();
+				int length = (int) Math.min(size - at, capacity - used);
+				int copied = outgoing.copyNeighbors(run, at, length, ids, used);
+				if (copied <= 0) {
+					return null;
+				}
+				at += copied;
+				used += copied;
+				if (used == capacity) {
+					total += countSortedLabels(row, start, ids, used);
+					used = 0;
+				}
+			}
+		}
+		if (used != 0) {
+			total += countSortedLabels(row, start, ids, used);
+		}
+		return new SubjectCount(total, 0);
+	}
+
+	private record SubjectCount(long total, double rejectedRows) {
+	}
+
+	// Scattered IDs alone do not justify giving up parallel dictionary reads. Sample a
+	// prefix before the full preflight, borrowing the still empty handle buffer. Keep
+	// half free for sort workspace. This prices the plan only, never the result.
+	private static boolean reusesLabels(RowState row, NativeAdjacency check, long handle,
+			NativeAdjacency outgoing, long[] scratch) {
+		int limit = Math.min(scratch.length / 2, 1 << 14);
+		int used = 0;
+		for (int i = 0; i < limit && used < limit; i++) {
+			row.cancellation.poll(i);
+			long run = outgoing.find(check.neighborAt(handle, i));
+			if (run == NativeAdjacency.NOT_FOUND) {
+				continue;
+			}
+			if (run <= 0) {
+				return false;
+			}
+			long size = outgoing.size(run);
+			for (long at = 0; at < size && used < limit;) {
+				row.cancellation.poll(used);
+				int length = (int) Math.min(size - at, limit - used);
+				int copied = outgoing.copyNeighbors(run, at, length, scratch, used);
+				if (copied <= 0) {
+					return false;
+				}
+				used += copied;
+				at += copied;
+			}
+		}
+		if (used == 0) {
+			return false;
+		}
+		Arrays.sort(scratch, 0, used);
+		int distinct = 1;
+		for (int i = 1; i < used; i++) {
+			row.cancellation.poll(i);
+			if (scratch[i] != scratch[i - 1]) {
+				distinct++;
+			}
+		}
+		// Allow at most one parallel worker's share of residual work after grouping.
+		return distinct <= used / LmdbNativeParallelPipelines.configuredThreads();
+	}
+
+	private static long countSortedLabels(RowState row, LmdbNativeLexicalCandidates.Start start, long[] ids, int used) {
+		Arrays.sort(ids, 0, used);
+		long total = 0;
+		int at = 0;
+		while (at < used) {
+			int first = at;
+			long id = ids[at++];
+			while (at < used && ids[at] == id) {
+				row.cancellation.poll(at);
+				at++;
+			}
+			row.cancellation.poll(first);
+			int mark = row.mark();
+			try {
+				if (row.bind(start.labels().o.slot, id) && start.filter().acceptRun(row, at - first)) {
+					total += at - first;
+				}
+			} finally {
+				row.rollback(mark);
+			}
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "joinedLabelBatchesActual", 1);
+		return total;
+	}
+
+	// LANG equality compares the formatted result case-sensitively. A lowercase lookup alone
+	// would accept "zh-hans" even when the query sees "zh-Hans". Preserve unknown coverage.
+	private static long languageCount(NativeAdjacency view, String expected, LangTagCase casing) {
+		if (casing != LangTagCase.BCP47) {
+			return view.languageCount(expected);
+		}
+		String stored = LangTagCase.LOWERCASE.format(expected);
+		long count = view.languageCount(stored);
+		return count > 0 && !casing.format(stored).equals(expected) ? 0 : count;
+	}
+
+	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		var pattern = countPattern(input, aggregates, row);
+		if (pattern == null) {
 			return null;
 		}
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
@@ -153,15 +719,121 @@ final class LmdbNativeLexicalPageBounds {
 		} else {
 			compound = null;
 		}
-		if (predicate == null || bySubject && predicate.iriPrefix() == null || row.pageProgram != null) {
+		var languages = predicate == null && !bySubject ? LmdbNativePagePredicate.languages(input.filter, slot) : null;
+		var filter = !bySubject && compound == null && languages == null
+				? LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter), slot)
+				: null;
+		var operation = filter == null ? null : filter.pageOperation();
+		var measure = operation == null ? null : operation.characterMeasure();
+		long trigram = operation == null ? 0 : operation.countKey();
+		boolean postings = operation != null && operation.hasMandatoryTriples();
+		var recipe = !bySubject && input.filterMask == 1L << slot
+				? LmdbNativeLexicalCandidates.recipe(input.filter, slot, row, pattern.p.constant)
+				: null;
+		var union = recipe == null && !bySubject && input.filterMask == 1L << slot
+				? LmdbNativeLexicalCandidates.union(input.filter, slot, row, pattern.p.constant)
+				: null;
+		if (trigram == 0 && recipe != null) {
+			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);
+		}
+		if (recipe == null && union == null && !postings && trigram == 0 && measure == null && languages == null
+				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
-		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
+				+ (union != null ? union.bytes()
+						: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
+				if (view == null) {
+					return null;
+				}
+				if (recipe != null && LmdbNativeLexicalCandidates.absentLanguage(view, input.filter, slot, row)) {
+					return BigInteger.ZERO;
+				}
+				// A direct lexical filter contributes one boolean per statement, even when
+				// the same delimiter occurs several times in a matching label.
+				if (recipe != null || union != null || postings || measure != null || trigram != 0) {
+					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
+					if (hits < 0 && (recipe != null || union != null)) {
+						var candidates = union != null ? union.resolve(view, row)
+								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0,
+										LmdbNativeLexicalCandidates.Start.countDriver(input));
+						if (candidates != null) {
+							candidates.useLanguageMembership(pattern, input.filter, row);
+							long total = 0;
+							while (candidates.advance(view, row, slot, input.filter)) {
+								total = Math.addExact(total, candidates.weight());
+							}
+							// A complete streamed reduction replaces the scan that used to teach the exact
+							// literal count. Publish only after the full filter has checked every candidate.
+							if (union == null && candidates.streamed() && trigram != 0) {
+								row.cancellation.check();
+								view.publishTrigramCount(trigram, total);
+							}
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
+							return BigInteger.valueOf(total);
+						}
+					}
+					String metric;
+					if (postings && hits < 0) {
+						hits = countCandidates(row, view, filter, operation);
+						metric = "predicatePostingCountsActual";
+					} else if (measure != null) {
+						hits = view.lexicalCharacterSum(operation.point(0), measure);
+						metric = "predicateCharacterCountsActual";
+					} else {
+						metric = postings ? "predicateLearnedLiteralCountsActual" : "predicateTrigramCountsActual";
+					}
+					long quads = hits >= 0 ? view.quadCount() : -1;
+					if (hits >= 0 && quads >= hits) {
+						row.cancellation.check();
+						input.filter.recordPageOutcome(true, hits);
+						input.filter.recordPageOutcome(false, quads - hits);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, 1);
+						return BigInteger.valueOf(hits);
+					}
+					if (predicate == null) {
+						return null;
+					}
+				}
+				var exact = predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag
+						: null;
+				if (languages != null || exact != null) {
+					var casing = row.source.queryExecutionPolicy().langTagCase();
+					long hits;
+					if (languages instanceof LmdbNativePagePredicate.TagEquality equality) {
+						hits = languageCount(view, equality.tag(), casing);
+					} else if (languages != null) {
+						long[] countByTag = new long[1];
+						if (!view.visitLanguageCounts((tag, weight) -> {
+							row.cancellation.check();
+							if (languages.test(casing.format(tag))) {
+								countByTag[0] = Math.addExact(countByTag[0], weight);
+							}
+						})) {
+							return null;
+						}
+						hits = countByTag[0];
+					} else {
+						hits = languageCount(view, exact.tag(), casing);
+					}
+					long quads = hits >= 0 ? view.quadCount() : -1;
+					if (hits >= 0 && quads >= hits) {
+						row.cancellation.check();
+						input.filter.recordPageOutcome(true, hits);
+						input.filter.recordPageOutcome(false, quads - hits);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLanguageCountsActual", 1);
+						return BigInteger.valueOf(hits);
+					}
+					if (exact == null) {
+						return null;
+					}
+				}
 				if (!LmdbNativeDistinctRootCount.eligible(view)
 						|| !worthReducing(view, predicate, row.source.nativeValueCodec())) {
 					return null;
@@ -171,13 +843,8 @@ final class LmdbNativeLexicalPageBounds {
 					if (pages == null || program == null) {
 						return null;
 					}
-					if (!bySubject && compound == null) {
-						var filter = LmdbNativeStructuralFilter.tryCreate(
-								LmdbNativeStructuralPlan.inspect(input.filter), slot);
-						var operation = filter == null ? null : filter.pageOperation();
-						if (operation != null) {
-							program.scan(operation, input.filter);
-						}
+					if (operation != null) {
+						program.scan(operation, input.filter);
 					}
 					long ordinal = 0, total = 0;
 					long languagePages = 0;

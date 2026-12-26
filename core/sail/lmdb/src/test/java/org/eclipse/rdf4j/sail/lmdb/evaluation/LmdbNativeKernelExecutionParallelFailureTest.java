@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -34,9 +37,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
@@ -92,6 +100,72 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 			} else {
 				System.setProperty(entry.getKey(), entry.getValue());
 			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void parallelRowsDeclineOnlyWorkerSnapshotIoFailure(boolean reverseFailure) throws IOException {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		setProperty(LmdbNativeKernelIr.RESUMABLE_PROPERTY, "true");
+		setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		var failure = new IOException("reverse adjacency lookup");
+		if (reverseFailure) {
+			when(probe.adjacency(PREDICATE, false)).thenThrow(failure);
+		}
+		when(source.openParallelSources(2)).thenThrow(new IOException("worker snapshots unavailable"));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		assertThat(NativeRowSeeder.seed(row.slots, layout, row.base, source)).isTrue();
+		row.recomputeBoundMask();
+		assertThat(LmdbNativeKernelPartitions.entryReseedable(source, layout, row.base, row)).isTrue();
+		var contains = new FunctionCall(FN.CONTAINS.stringValue(), new Str(Var.of("o")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("xy")));
+		var scalar = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		long[] ids = new long[8192];
+		Arrays.setAll(ids, index -> index + 1L);
+		var domains = new LmdbNativeKernelBindings.BoundDomains(new long[][] { ids }, new int[1],
+				new int[] { ids.length });
+		var bindings = new LmdbNativeKernelBindings(
+				new LmdbNativeKernelBindings.AdjacencyRequest[] {
+						new LmdbNativeKernelBindings.AdjacencyRequest(PREDICATE, true, false) },
+				new long[0], new int[0],
+				new LmdbNativeKernelBindings.DomainRequest[] { new LmdbNativeKernelBindings.DomainRequest(ids) },
+				new LmdbNativeKernelBindings.FilterHook[] {
+						new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(filter, 2L), new int[] { 1 }) },
+				new int[] { 0, 1 }, List.of());
+		var kernel = new Kernel(2, List.of(new LmdbNativeKernelIr.SipDomainProbe(0, 0, 0, 1, -1, null, false),
+				new LmdbNativeKernelIr.FilterValue(0,
+						new LmdbNativeKernelIr.Operand[] { LmdbNativeKernelIr.Operand.col(1) }, true)),
+				new LmdbNativeKernelIr.Emit(new int[] { 0, 1 }, false, LmdbNativeKernelIr.OutputMods.none()));
+		var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+		Throwable problem = catchThrowable(() -> {
+			try (var cursor = LmdbNativeParallelKernelRows.tryOpen(lowered,
+					new NativeLmdbQuerySource.NativeAdjacency[] { mock(NativeLmdbQuerySource.NativeAdjacency.class) },
+					LmdbNativeKernelBindings.VariablePredicateViews.NONE, domains, aggregatePlan(), row, null,
+					LmdbNativeKernelInterpreter::forRows, null, null, probe)) {
+				assertThat(cursor).isNull();
+			}
+		});
+		verify(probe).adjacency(PREDICATE, false);
+		if (reverseFailure) {
+			verify(source, never()).openParallelSources(anyInt());
+			assertThat(LmdbNativeWorkerLifecycleTest.hasCause(problem, failure))
+					.as("reverse lookup failure must escape before worker snapshots open: %s", problem)
+					.isTrue();
+		} else {
+			verify(source).openParallelSources(2);
+			assertThat(problem).isNull();
+		}
+		try (var reservation = LmdbNativeParallelPipelines.tryReserveTasks(false, 2)) {
+			assertThat(reservation).isNotNull();
+			assertThat(reservation.grantedWorkers()).isEqualTo(2);
 		}
 	}
 

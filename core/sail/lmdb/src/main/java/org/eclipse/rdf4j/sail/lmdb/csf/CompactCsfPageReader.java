@@ -471,24 +471,44 @@ class CompactCsfPageReader {
 
 	/** Most pages store the cumulative quad rank directly as the first fiber of a row. */
 	int quadsBeforeRow(int rowIndex) {
-		if (flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
-			return rowFiberStart(rowIndex);
+		checkRow(rowIndex);
+		return trustedQuadsBeforeRow(address, rowIndex);
+	}
+
+	/** Reads the degree section of a validated page without binding neighbor or context columns. */
+	static int trustedQuadsBeforeRow(long header, int rowIndex) {
+		int rows = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ROW_COUNT_AT);
+		if (rowIndex < 0 || rowIndex >= rows) {
+			throw new IllegalArgumentException("row index out of range: " + rowIndex + " of " + rows);
 		}
-		if (flag(CompactCsfPageFormat.FLAG_QUAD_PLANES)) {
-			checkRow(rowIndex);
-			return CsfDegreeBlock.before(rowQuadCountsAddress(), rowCount, rowIndex);
+		if (rowIndex == 0) {
+			return 0;
+		}
+		int flags = UnsafeAccess.getUnsignedShortLE(header + CompactCsfPageFormat.FLAGS_AT);
+		boolean fibers = hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR);
+		if (fibers && hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
+			return rowIndex;
+		}
+		int section = fibers ? CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT
+				: CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT;
+		long vector = header + CompactCsfPageFormat.vectorOffset(header, section);
+		if (hasFlag(flags, fibers ? CompactCsfPageFormat.FLAG_FIBER_PLANES : CompactCsfPageFormat.FLAG_QUAD_PLANES)) {
+			return CsfDegreeBlock.before(vector, rows, rowIndex);
+		}
+		if (fibers) {
+			return Math.toIntExact(PackedLongVector.nativeGet(vector, rowIndex));
 		}
 		// Multi-context pages encode counts, not offsets. Sum the shorter end of this one bounded page.
-		if (rowIndex <= rowCount / 2) {
+		if (rowIndex <= rows / 2) {
 			int quads = 0;
 			for (int row = 0; row < rowIndex; row++) {
-				quads += rowQuadCount(row);
+				quads += Math.toIntExact(PackedLongVector.nativeGet(vector, row));
 			}
 			return quads;
 		}
-		int quads = quadCount();
-		for (int row = rowIndex; row < rowCount; row++) {
-			quads -= rowQuadCount(row);
+		int quads = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.QUAD_COUNT_AT);
+		for (int row = rowIndex; row < rows; row++) {
+			quads -= Math.toIntExact(PackedLongVector.nativeGet(vector, row));
 		}
 		return quads;
 	}

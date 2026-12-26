@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'assembly/src/main/dist/lmdb-bulk-load.bat'
+      - 'assembly/src/main/dist/console.bat'
+      - 'assembly/src/test/python/test_launchers.py'
       - 'core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/bulk/LmdbBulkLoadWindowsLauncherTest.java'
       - '.github/workflows/lmdb-bulk-load-launcher-windows.yml'
   push:
@@ -11,6 +13,8 @@ on:
       - optimize-lmdb
     paths:
       - 'assembly/src/main/dist/lmdb-bulk-load.bat'
+      - 'assembly/src/main/dist/console.bat'
+      - 'assembly/src/test/python/test_launchers.py'
       - 'core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/bulk/LmdbBulkLoadWindowsLauncherTest.java'
       - '.github/workflows/lmdb-bulk-load-launcher-windows.yml'
   workflow_dispatch:
@@ -28,6 +32,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 25
+      - name: Verify installed SDK launchers with and without the Vector API
+        run: python -B -m unittest discover -s assembly/src/test/python -p test_launchers.py -v
       - name: Install Node.js
         uses: actions/setup-node@v7.0.0
         with:

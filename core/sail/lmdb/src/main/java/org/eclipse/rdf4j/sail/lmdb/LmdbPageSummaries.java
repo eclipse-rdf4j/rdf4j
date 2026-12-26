@@ -26,11 +26,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
  * reference each, changed directions retain complete aligned blocks and repack only their boundary fragments. A missing
- * entry is unknown. Only physical page identity permits reuse across a changed direction.
+ * entry is unknown. A rewrite can also retain root facts when every weight and page boundary is preserved.
  */
 final class LmdbPageSummaries implements AutoCloseable {
 	private static final int GROUP = LEXICAL_GROUP_PAGES;
@@ -45,6 +46,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long sharedPages;
 	long copiedPages;
 	long rebuiltPages;
+	long reweightedRoots;
+	long incomingFoldReads;
 	long missingPages;
 	private boolean refused;
 	private LmdbPageSummaries replaced;
@@ -56,12 +59,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 		bytes = charge.bytes();
 	}
 
+	static long directoryBytes(long predicates) {
+		return 136 + predicates * 32;
+	}
+
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
 		if (predicates <= 0 || predicates > (Integer.MAX_VALUE - 8) / 4
-				|| !LmdbAdjacencyMemoryAccount.fitsHeap(128 + predicates * 32)) {
+				|| !LmdbAdjacencyMemoryAccount.fitsHeap(directoryBytes(predicates))) {
 			return null;
 		}
-		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, 128 + predicates * 32);
+		var charge = account.tryCharge(MemoryKind.JAVA_METADATA, directoryBytes(predicates));
 		if (charge == null) {
 			return null;
 		}
@@ -73,9 +80,440 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// Each logical predicate direction contributes its pages even when two slots share the same proofs.
+	long knownPages() {
+		long known = 0;
+		for (var plane : planes) {
+			if (plane != null) {
+				known += plane.known;
+			}
+		}
+		return known;
+	}
+
+	// Physical page summaries, predicate proofs and postings are immutable. Per-query learned memberships and
+	// the prior completion table have independent lifetimes and must never be persisted with this generation.
+	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
+		out.writeLong(missingPages);
+		for (int slot = 0; slot < planes.length; slot++) {
+			LmdbSnapshotCodec.checkCancelled();
+			var plane = planes[slot];
+			if (plane == null) {
+				out.writeInt(-1);
+				continue;
+			}
+			int origin = plane.firstSlot;
+			if (origin >= 0 && origin < slot && planes[origin] == plane) {
+				out.writeInt(origin);
+				continue;
+			}
+			out.writeInt(slot);
+			out.writeInt(plane.pages);
+			out.writeLong(plane.min);
+			out.writeLong(plane.max);
+			for (var block : plane.blocks) {
+				if (block == null) {
+					out.writeInt(-1);
+					continue;
+				}
+				out.writeInt(block.width);
+				out.writeLong(block.incompatible);
+				out.writeInt(block.known);
+				out.writeInt(block.literals);
+				out.writeInt(block.resources);
+				out.writeLong(block.sum);
+				if (block.data != null) {
+					LmdbSnapshotCodec.write(out, block.data);
+				}
+			}
+			out.writeInt(Math.toIntExact(plane.runPages));
+			if (plane.runs != null) {
+				for (int i = 0; i < plane.runs.length; i++) {
+					if (plane.runs[i] != null) {
+						byte[] data = plane.runs[i].data;
+						out.writeInt(i);
+						out.writeInt(data.length);
+						out.write(data);
+					}
+				}
+			}
+			out.writeBoolean(plane.languages != null);
+			if (plane.languages != null) {
+				plane.languages.writeSnapshot(out);
+			}
+			var postings = LmdbLexicalChanges.postings(plane);
+			if (postings == null) {
+				out.writeInt(-1);
+			} else {
+				int source = plane.postingOrigin();
+				if (source < 0 || source >= slot || planes[source] == null
+						|| LmdbLexicalChanges.postings(planes[source]) != postings) {
+					source = slot;
+				}
+				out.writeInt(source);
+				if (source == slot) {
+					postings.writeSnapshot(out);
+				}
+				out.writeBoolean(plane.changes != null);
+				if (plane.changes != null) {
+					plane.changes.writeSnapshot(out);
+				}
+			}
+		}
+	}
+
+	// Store one replacement per physical index, including when the borrowers have different page cuts.
+	private boolean postingOwner(int slot) {
+		var plane = planes[slot];
+		return plane != null && plane.characters != null && plane.changes == null
+				&& (plane.postingOrigin() < 0 || plane.postingOrigin() == slot);
+	}
+
+	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
+		boolean any = false;
+		for (int slot = 0; slot < planes.length; slot++) {
+			LmdbSnapshotCodec.checkCancelled();
+			var p = planes[slot];
+			if (!postingOwner(slot) || !p.characters.hasTrigrams()) {
+				continue;
+			}
+			out.writeInt(slot);
+			p.characters.writeRecovered(out);
+			any = true;
+		}
+		LmdbSnapshotCodec.check(any);
+		out.writeInt(-1);
+	}
+
+	boolean needsPostings() {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (postingOwner(slot) && planes[slot].characters.needsPostings()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Repair against the exact restored geometry. Keep the published planes intact while old readers or a fold
+	// may still be borrowing them. Only the incoming object IDs of the originally indexed predicates are read.
+	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbPostingRepair repair) throws IOException {
+		var table = create(base.predicateCatalog().size(), account);
+		if (table == null) {
+			return false;
+		}
+		boolean published = false;
+		try {
+			// Allocate only the original owners. Borrowers may have different page boundaries.
+			for (int slot = 0; slot < planes.length; slot++) {
+				if (!postingOwner(slot) || !planes[slot].characters.needsPostings()) {
+					continue;
+				}
+				var source = planes[slot];
+				if (LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.known != source.pages || !repair.current()) {
+					return false;
+				}
+				var target = table.allocate(slot, source.pages);
+				if (target == null) {
+					return false;
+				}
+				target.characters = source.characters.copyForPostingRepair(account);
+				if (target.characters == null || !repair.add(base.keyDomain(slot / 4, slot % 4), target.characters)) {
+					return false;
+				}
+			}
+			if (!repair.finish()) {
+				return false;
+			}
+			boolean recovered = false;
+			for (int slot = 0; slot < planes.length; slot++) {
+				Plane source = planes[slot];
+				if (source == null) {
+					continue;
+				}
+				if (source.characters == null || !source.characters.needsPostings()) {
+					table.share(slot, source);
+					continue;
+				}
+				if (source.firstSlot >= 0 && source.firstSlot < slot && planes[source.firstSlot] == source) {
+					table.shareEquivalent(slot, source.firstSlot);
+					continue;
+				}
+				if (table.refused || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
+						|| source.known != source.pages || !repair.current()) {
+					return false;
+				}
+				var domain = base.keyDomain(slot / 4, slot % 4);
+				var target = source.sharesCharacters() ? table.allocate(slot, source.pages) : table.planes[slot];
+				if (target == null) {
+					return false;
+				}
+				long retained = 0;
+				if (source.sharesCharacters()) {
+					int owner = source.characterSource;
+					if (owner >= slot || planes[owner].characters != source.characters
+							|| table.planes[owner].characters == null
+							|| !table.planes[owner].characters.hasTrigrams()) {
+						return false;
+					}
+					target.retainCharacters(table.planes[owner], owner);
+				} else {
+					if (target.characters == null || !target.characters.hasTrigrams()) {
+						return false;
+					}
+					retained = target.characters.bytes();
+				}
+				target.firstSlot = source.firstSlot;
+				target.min = source.min;
+				target.max = source.max;
+				if (source.languages != null) {
+					target.languages = source.languages.retain();
+					retained += target.languages.bytes();
+				}
+				target.bytes += retained;
+				table.bytes += retained;
+				// Identity copy of complete pages never needs a dictionary reader or gap scratch.
+				table.new Merger(target, domain, null, null).copy(source, 0, 0, source.pages);
+				if (table.refused || target.known != source.known || target.runPages != source.runPages) {
+					return false;
+				}
+				recovered = true;
+			}
+			if (!recovered || table.refused || base.summaries() != this || !repair.current()) {
+				return false;
+			}
+			table.replaced = this;
+			base.attachSummaries(table);
+			published = true;
+			return true;
+		} finally {
+			if (!published) {
+				table.close();
+			}
+		}
+	}
+
+	// Stage each owner once. Keep the primary proofs on any failure.
+	void readRecovered(LmdbSnapshotInput in) throws IOException {
+		long staging = 32L + 8L * planes.length;
+		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
+				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
+			var pending = new LmdbTrigramIndex[planes.length];
+			try {
+				int last = -1;
+				long total = bytes;
+				for (int slot = in.readInt(); slot != -1; slot = in.readInt()) {
+					LmdbSnapshotCodec.checkCancelled();
+					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
+					var plane = planes[slot];
+					LmdbSnapshotCodec.check(postingOwner(slot));
+					plane.characters.verifyRecovered(in);
+					int at = slot;
+					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
+					long size = pending[at].bytes();
+					LmdbSnapshotCodec.check(size > 0 && total <= Long.MAX_VALUE - size);
+					total += size;
+					last = slot;
+				}
+				LmdbSnapshotCodec.check(last >= 0 && in.read() == -1 && in.payload().position() == in.payload().size());
+				LmdbSnapshotCodec.checkCancelled();
+				// Borrowers follow their owner in the descriptor. Visit them before transferring
+				// ownership so each distinct plane includes the index in its local size exactly once.
+				for (int i = planes.length - 1; i >= 0; i--) {
+					var plane = planes[i];
+					if (plane != null && plane.sharesCharacters() && (plane.firstSlot < 0 || plane.firstSlot == i)
+							&& pending[plane.characterSource] != null) {
+						plane.bytes += pending[plane.characterSource].bytes();
+					}
+					if (pending[i] != null) {
+						planes[i].bytes += pending[i].bytes();
+						planes[i].characters.adoptRecovered(pending[i]);
+						pending[i] = null;
+					}
+				}
+				bytes = total;
+			} finally {
+				for (var recovered : pending) {
+					if (recovered != null) {
+						recovered.close();
+					}
+				}
+			}
+		}
+	}
+
+	static LmdbPageSummaries readSnapshot(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		long predicates = base.predicateCatalog().size();
+		LmdbSnapshotCodec.check(predicates > 0 && predicates <= (Integer.MAX_VALUE - 8) / 4);
+		var result = create(predicates, account);
+		LmdbSnapshotCodec.admit(result != null);
+		try {
+			result.missingPages = in.readLong();
+			for (int slot = 0; slot < result.planes.length; slot++) {
+				LmdbSnapshotCodec.checkCancelled();
+				int origin = in.readInt();
+				if (origin == -1) {
+					continue;
+				}
+				long pages = base.keyDomain(slot / 4, slot % 4).pageCount();
+				if (origin != slot) {
+					LmdbSnapshotCodec.check(origin >= 0 && origin < slot && origin % 4 == slot % 4
+							&& result.planes[origin] != null && result.planes[origin].pages == pages);
+					result.shareEquivalent(slot, origin);
+				} else {
+					LmdbSnapshotCodec.check(in.readInt() == pages);
+					result.readPlane(in, slot, pages, base.csfBase().quadCount(slot / 4, slot % 4));
+				}
+			}
+			return result;
+		} catch (IOException | RuntimeException | Error failure) {
+			result.close();
+			throw failure;
+		}
+	}
+
+	private void readPlane(LmdbSnapshotInput in, int slot, long pages, long quads) throws IOException {
+		LmdbSnapshotCodec.check(pages > 0 && pages <= Integer.MAX_VALUE - GROUP);
+		Plane p;
+		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages))) {
+			p = allocate(slot, pages);
+		}
+		LmdbSnapshotCodec.admit(p != null);
+		p.min = in.readLong();
+		p.max = in.readLong();
+		for (int i = 0; i < p.blocks.length; i++) {
+			int width = in.readInt();
+			if (width == -1) {
+				continue;
+			}
+			LmdbSnapshotCodec.check(width == 0 || width == BASIC_WORDS || width == LITERAL_WORDS || width == IRI_WORDS);
+			int count = Math.min(GROUP, p.pages - i * GROUP);
+			int length = (count + count / GROUP) * width;
+			long size = 224L + length * Long.BYTES;
+			Charge charge;
+			Block block;
+			try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
+				charge = LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, size);
+				try {
+					block = new Block(width, length, charge);
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+			}
+			try {
+				block.incompatible = in.readLong();
+				block.known = in.readInt();
+				block.literals = in.readInt();
+				block.resources = in.readInt();
+				block.sum = in.readLong();
+				LmdbSnapshotCodec.check(block.known <= count && block.known == block.literals + block.resources
+						+ Long.bitCount(block.incompatible));
+				if (block.data != null) {
+					LmdbSnapshotCodec.read(in, block.data);
+				}
+				p.attach(i, block);
+				bytes += charge.bytes();
+			} catch (IOException | RuntimeException | Error failure) {
+				charge.close();
+				throw failure;
+			}
+		}
+		int runs = in.readInt();
+		LmdbSnapshotCodec.check(runs >= 0 && runs <= pages);
+		int previous = -1;
+		for (int i = 0; i < runs; i++) {
+			int page = in.readInt();
+			LmdbSnapshotCodec.check(page > previous && page < pages);
+			var run = LmdbLexicalRuns.readSnapshot(in, account);
+			try (var heap = p.runs == null ? LmdbSnapshotCodec.reserveLexicalHeap(account, runsBytes(p.pages)) : null) {
+				attachRuns(p, page, run);
+				LmdbSnapshotCodec.admit(!refused);
+			} finally {
+				run.charge.close();
+			}
+			previous = page;
+		}
+		if (in.readBoolean()) {
+			p.languages = LmdbLanguageHistogram.readSnapshot(in, account, quads);
+			p.bytes += p.languages.bytes();
+			bytes += p.languages.bytes();
+		}
+		int source = in.readInt();
+		if (source == -1) {
+			return;
+		}
+		LmdbSnapshotCodec.check(source >= 0 && source <= slot && source % 4 == slot % 4);
+		var original = source == slot ? null : planes[source];
+		LmdbSnapshotCodec.check(source == slot || original != null && LmdbLexicalChanges.postings(original) != null);
+		try (var index = source == slot ? LmdbCharacterSummary.readSnapshot(in, account)
+				: LmdbLexicalChanges.postings(original).retain()) {
+			long size;
+			if (in.readBoolean()) {
+				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
+				index.excludeCorrectedPostings();
+				size = p.changes.bytes();
+			} else {
+				LmdbSnapshotCodec.check(index.covers(quads));
+				p.characters = index.retain();
+				size = index.bytes();
+			}
+			p.bytes += size;
+			if (source != slot) {
+				p.characterSource = original.sharesCharacters() ? original.characterSource : source;
+				// Different page cuts can share the same weighted index. Mark the lender even
+				// if the borrower is a correction, whose own weight is deliberately unknown.
+				if (original.firstSlot < 0) {
+					original.firstSlot = source;
+				}
+			}
+			bytes += size - (source == slot ? 0 : index.bytes());
+		}
+	}
+
 	// One bit per incompatible page distinguishes it from an unknown gap, even without a payload.
 	// Only blocks containing resource summaries need room for packed UTF-16 prefixes.
 	static final class Block {
+		private LmdbLexicalMembership membership;
+
+		synchronized boolean hasMembership(long key) {
+			return LmdbLexicalMembership.feature(membership, key) != null;
+		}
+
+		synchronized void sample(long page, long key, long weight, LmdbLexicalMembership.Sample sample) {
+			if (weight == 0) {
+				sample.group(LmdbLexicalMembership.feature(membership, key));
+			} else {
+				sample.page(LmdbLexicalMembership.find(membership, page, key, false), weight);
+			}
+		}
+
+		synchronized int decision(long page, long key, int row) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions == null ? 0 : positions.decision(row);
+		}
+
+		synchronized boolean copyMatches(long page, long key, long[] mask, int rows) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions != null && positions.copyMatches(mask, rows);
+		}
+
+		synchronized boolean apply(long page, long key, long[] weights, int rows) {
+			var positions = LmdbLexicalMembership.find(membership, page, key, true);
+			return positions != null && positions.apply(weights, rows);
+		}
+
+		synchronized void learn(LmdbAdjacencyMemoryAccount account, long page, long key, long[] data, int rows,
+				boolean packed) {
+			membership = LmdbLexicalMembership.learn(account, membership, page, key, data, rows, packed);
+		}
+
+		private void close() {
+			if (charge.releaseLast() && membership != null) {
+				membership.close();
+			}
+		}
+
 		private final int width;
 		private long incompatible;
 		private final LmdbAdjacencySharedCharge charge;
@@ -132,6 +570,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static final class Plane {
+		private int firstSlot = -1;
+		private int characterSource = -1;
+
+		void retainCharacters(Plane source, int slot) {
+			characters = source.characters.retain();
+			characterSource = slot;
+			bytes += characters.bytes();
+		}
+
+		boolean sharesCharacters() {
+			return characterSource >= 0;
+		}
+
+		private int postingOrigin() {
+			return sharesCharacters() ? characterSource : firstSlot;
+		}
+
+		LmdbLanguageHistogram languages;
+		LmdbCharacterSummary characters;
+		LmdbLexicalChanges changes;
 		private final AtomicInteger refs = new AtomicInteger(1);
 		private final Charge directory;
 		private final Block[] blocks;
@@ -155,11 +613,95 @@ final class LmdbPageSummaries implements AutoCloseable {
 			bytes = reservation.bytes();
 		}
 
+		// Only called on an unpublished incoming plane with a dictionary pinned at the fold head.
+		void repairExtrema(LmdbLexicalAccumulator worker, long[] scratch) {
+			if (min != 0 || literals != pages || worker.unavailable()) {
+				return;
+			}
+			try {
+				long low = endpoint(0, worker, scratch);
+				long high = low == 0 ? 0 : endpoint(1, worker, scratch);
+				if (high != 0) {
+					min = low;
+					max = high;
+				}
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		}
+
+		private long endpoint(int side, LmdbLexicalAccumulator worker, long[] scratch) throws IOException {
+			long best = side == 0 ? -1L : 0L;
+			for (Block block : blocks) {
+				if (worker.stopped()) {
+					return 0;
+				}
+				// A full group's padded UTF-16 bounds cover every page. A partial tail has no header.
+				int start = block.literals == GROUP ? block.summary() : 0;
+				for (int at = start; at < block.data.length; at += block.width) {
+					if (block.data[at + 1] == -2) {
+						return 0;
+					}
+					long prefix = block.data[at + 2 + side];
+					int order = Long.compareUnsigned(prefix, best);
+					if (side == 0 ? order < 0 : order > 0) {
+						best = prefix;
+					}
+				}
+			}
+			int candidates = 0;
+			for (Block block : blocks) {
+				if (worker.stopped()) {
+					return 0;
+				}
+				if (block.literals == GROUP && block.data[block.summary() + 2 + side] != best) {
+					continue;
+				}
+				for (int at = 0; at < block.literals * block.width; at += block.width) {
+					if (block.data[at + 2 + side] != best) {
+						continue;
+					}
+					if (block.data[at] == 0) {
+						return 0;
+					}
+					long id = block.data[at + side];
+					if (candidates > 0 && scratch[candidates - 1] == id) {
+						continue;
+					}
+					if (candidates == scratch.length) {
+						return 0;
+					}
+					scratch[candidates++] = id;
+				}
+			}
+			if (candidates <= 1) {
+				return candidates == 0 ? 0 : scratch[0];
+			}
+			// Only break prefix ties after proving that the entire candidate set fits.
+			worker.reset();
+			for (int i = 0; i < candidates; i++) {
+				if (!worker.accept(scratch[i], 0)) {
+					return 0;
+				}
+			}
+			worker.write(scratch, 0);
+			return scratch[0] == 0 ? 0 : scratch[side];
+		}
+
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (changes != null) {
+					changes.close();
+				}
+				if (characters != null) {
+					characters.close();
+				}
+				if (languages != null) {
+					languages.close();
+				}
 				for (Block b : blocks) {
 					if (b != null) {
-						b.charge.close();
+						b.close();
 					}
 				}
 				if (runs != null) {
@@ -226,6 +768,56 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return slot < 0 || slot >= planes.length ? null : planes[slot];
 	}
 
+	private Block membershipBlock(int slot, long page) {
+		var plane = plane(slot);
+		return plane == null ? null : plane.block(page);
+	}
+
+	boolean hasTrigramMembership(int slot, long page, long key) {
+		var block = membershipBlock(slot, page);
+		return block != null && block.hasMembership(key);
+	}
+
+	// A zero weight requests the whole block. Individual pages represent positive key strata.
+	void sampleTrigram(int slot, long page, long key, long weight, LmdbLexicalMembership.Sample sample) {
+		var block = membershipBlock(slot, page);
+		if (block != null) {
+			block.sample(page, key, weight, sample);
+		}
+	}
+
+	int trigramDecision(int slot, long page, long key, int row) {
+		var block = membershipBlock(slot, page);
+		return block == null ? 0 : block.decision(page, key, row);
+	}
+
+	boolean copyTrigramMatches(int slot, long page, long key, long[] mask, int rows) {
+		var block = membershipBlock(slot, page);
+		return block != null && block.copyMatches(page, key, mask, rows);
+	}
+
+	void publishTrigramMatches(int slot, long page, long key, long[] mask, int rows) {
+		var plane = plane(slot);
+		var block = plane == null ? null : plane.block(page);
+		if (block != null && block.literal(block.offset(page))) {
+			block.learn(account, page, key, mask, rows, true);
+		}
+	}
+
+	boolean filterTrigram(int slot, long page, long key, long[] weights, int rows, boolean publish) {
+		var block = membershipBlock(slot, page);
+		// A complete root filter also proves positions on IRI and mixed pages. The key includes
+		// STR coercion. Missing and incompatible summaries remain uncovered.
+		if (block == null || block.pageWidth((int) page) <= 0 || key == 0) {
+			return false;
+		}
+		if (publish) {
+			block.learn(account, page, key, weights, rows, false);
+			return false;
+		}
+		return block.apply(page, key, weights, rows);
+	}
+
 	private Charge reserve(long size) {
 		var charge = LmdbAdjacencyMemoryAccount.fitsHeap(size) ? account.tryCharge(MemoryKind.JAVA_METADATA, size)
 				: null;
@@ -233,11 +825,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return charge;
 	}
 
+	private static long planeBytes(long count) {
+		return 160 + 8 * ((count + GROUP - 1) / GROUP);
+	}
+
 	private Plane allocate(int slot, long count) {
 		if (count <= 0 || count > Integer.MAX_VALUE - GROUP) {
 			return null;
 		}
-		var charge = reserve(160 + 8 * ((count + GROUP - 1) / GROUP));
+		var charge = reserve(planeBytes(count));
 		if (charge == null) {
 			return null;
 		}
@@ -256,9 +852,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		attachRuns(planes[slot], page, runs);
 	}
 
+	private static long runsBytes(int pages) {
+		return 80L + pages * 8L;
+	}
+
 	private void attachRuns(Plane target, int page, LmdbLexicalRuns runs) {
 		if (target.runs == null) {
-			var charge = reserve(80L + target.pages * 8L);
+			var charge = reserve(runsBytes(target.pages));
 			if (charge == null) {
 				return;
 			}
@@ -337,7 +937,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long delta = charge.bytes();
 			if (b != null) {
 				delta -= b.charge.bytes();
-				b.charge.close();
+				b.close();
 			}
 			p.blocks[index] = b = replacement;
 			p.bytes += delta;
@@ -372,13 +972,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
 		long[] scratch = new long[IRI_WORDS];
+		long[] endpoints = worker == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
 		for (int slot = 0; slot < planes.length; slot++) {
 			int ordinal = slot / 4;
 			int direction = slot % 4;
 			Plane source = old == null ? null : old.plane(slot);
 			long predicate = next.predicateCatalog().rawForOrdinal(ordinal);
-			if (!prefix.hasApplicableRows(next.baseRevision(), direction, predicate)) {
+			boolean untouched = !prefix.hasApplicableRows(next.baseRevision(), direction, predicate);
+			boolean stable = !untouched && source != null
+					&& prefix.preservesRowWeights(next.baseRevision(), direction, predicate);
+			if (untouched || stable && sameWeightedPages(previous.keyDomain(ordinal, direction),
+					next.keyDomain(ordinal, direction))) {
 				if (source != null) {
 					share(slot, source);
 				} else if (old != null && old.missingPages > 0) {
@@ -393,10 +998,30 @@ final class LmdbPageSummaries implements AutoCloseable {
 				missingPages += pages;
 				continue;
 			}
+			if (stable) {
+				retainPredicateFacts(slot, source, target);
+			}
+			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
 			if (source != null) {
+				var before = previous.keyDomain(ordinal, direction);
+				// Only a pinned head dictionary and one non-coalesced revision can certify that a
+				// surviving numeric ID still identifies the same literal.
+				if (!stable && worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)
+						&& source.literals == source.pages && before.keyCount() == domain.keyCount()
+						&& prefix.generationCount() == 1
+						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
+					merger.before = before;
+					merger.original = source;
+					if (source.characters != null) {
+						target.characters = source.characters.copyForFold(account);
+					}
+					if (source.languages != null) {
+						target.languages = source.languages.copyForFold(account);
+					}
+				}
 				var changed = changes.containsKey(slot) ? changes.get(slot).pages : new BitSet();
-				domain.forEachSharedPageRange(previous.keyDomain(ordinal, direction), (from, to, count) -> {
+				domain.forEachSharedPageRange(before, (from, to, count) -> {
 					int start = to;
 					for (int page = changed.nextSetBit(to); page >= 0
 							&& page < to + count; page = changed.nextSetBit(page + 1)) {
@@ -406,9 +1031,98 @@ final class LmdbPageSummaries implements AutoCloseable {
 					merger.copy(source, from + start - to, start, to + count - start);
 				});
 			}
-			merger.fill(target.pages);
+			merger.fill(source == null ? 0 : source.pages, target.pages);
+			if (merger.before != null) {
+				if (!worker.unavailable()) {
+					target.min = source.min;
+					target.max = source.max;
+					long quads = domain.quadsBeforeKey(domain.keyCount());
+					if (target.characters != null) {
+						if (target.characters.covers(quads)) {
+							target.characters.retainReweightedDigits(source.characters);
+							target.bytes += target.characters.bytes();
+							bytes += target.characters.bytes();
+						} else {
+							target.characters.close();
+							target.characters = null;
+						}
+					}
+					if (target.languages != null) {
+						if (target.languages.covers(quads)) {
+							target.bytes += target.languages.bytes();
+							bytes += target.languages.bytes();
+						} else {
+							target.languages.close();
+							target.languages = null;
+						}
+					}
+				} else {
+					merger.discardAdjustment();
+				}
+			}
+			if (source != null && target.characters == null && target.changes == null
+					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				// After the final gap, a surviving adjustment proves the same logical keys even
+				// across splits and merges. Corrections retain IDs only, so weights may change.
+				target.changes = source.changes != null && merger.before != null
+						&& !worker.unavailable() && !worker.stopped()
+								? source.changes.retain()
+								: LmdbLexicalChanges.fold(source, prefix, predicate, account);
+				if (target.changes != null) {
+					target.characterSource = source.postingOrigin();
+					target.bytes += target.changes.bytes();
+					bytes += target.changes.bytes() - sharedCharacterBytes(slot, target);
+				}
+			}
+			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
+				// Limit recovery to one metadata block, independent of the size of the old domain.
+				if (target.languages == null && target.pages <= GROUP && target.literals == target.pages
+						&& !worker.unavailable() && !worker.stopped()) {
+					long quads = domain.quadsBeforeKey(domain.keyCount());
+					target.languages = LmdbLanguageHistogram.fromPageTags(account, target, quads, endpoints);
+					if (target.languages != null) {
+						target.bytes += target.languages.bytes();
+						bytes += target.languages.bytes();
+					}
+				}
+				target.repairExtrema(worker, endpoints);
+				incomingFoldReads += worker.dictionaryReads() - reads;
+			}
 			missingPages += pages - target.known;
 		}
+	}
+
+	// The ordered root sequence and every logical degree are already proven identical.
+	// Inside a physical page only its boundary roots can be split across adjacent pages.
+	private static boolean sameWeightedPages(KeyDomain before, KeyDomain after) {
+		if (before.pageCount() != after.pageCount()) {
+			return false;
+		}
+		int[] position = { 0 };
+		after.forEachSharedPageRange(before, (from, to, count) -> {
+			if (position[0] >= 0) {
+				position[0] = from == to && sameBoundaries(before, after, position[0], to) ? to + count : -1;
+			}
+		});
+		return position[0] >= 0 && sameBoundaries(before, after, position[0], after.pageCount());
+	}
+
+	private static boolean sameBoundaries(KeyDomain before, KeyDomain after, int start, long end) {
+		if (start == end) {
+			return true;
+		}
+		var old = before.pageCursor(start, end);
+		var current = after.pageCursor(start, end);
+		while (old.advance()) {
+			int last = old.roots() - 1;
+			if (!current.advance() || current.roots() != old.roots()
+					|| old.firstRoot() != current.firstRoot() || old.lastRoot() != current.lastRoot()
+					|| old.rootQuadCount(0) != current.rootQuadCount(0)
+					|| old.rootQuadCount(last) != current.rootQuadCount(last)) {
+				return false;
+			}
+		}
+		return !current.advance();
 	}
 
 	/**
@@ -437,6 +1151,28 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return table;
 	}
 
+	// Repartitioning unchanged weighted roots or filling missing pages changes only physical facts.
+	private void retainPredicateFacts(int slot, Plane source, Plane target) {
+		target.min = source.min;
+		target.max = source.max;
+		long retained = 0;
+		if (source.characters != null) {
+			target.characters = source.characters.retain();
+			retained += target.characters.bytes();
+		}
+		if (source.languages != null) {
+			target.languages = source.languages.retain();
+			retained += target.languages.bytes();
+		}
+		if (source.changes != null) {
+			target.changes = source.changes.retain();
+			retained += target.changes.bytes();
+		}
+		target.characterSource = source.postingOrigin();
+		target.bytes += retained;
+		bytes += retained - sharedCharacterBytes(slot, target);
+	}
+
 	private void complete(LmdbInMemoryAdjacencyIndex base, LmdbPageSummaries old, LmdbLexicalAccumulator worker) {
 		long[] scratch = new long[IRI_WORDS];
 		for (int slot = 0; slot < planes.length; slot++) {
@@ -454,6 +1190,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				continue;
 			}
+			if (source != null) {
+				retainPredicateFacts(slot, source, target);
+			}
 			var merger = new Merger(target, domain, worker, scratch);
 			for (int page = 0; page < target.pages;) {
 				int from = page;
@@ -465,7 +1204,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (known) {
 					merger.copy(source, from, from, page - from);
 				} else if (!mustStop(worker)) {
-					merger.fill(page);
+					merger.fill(page, page);
 				} else {
 					merger.position = page;
 				}
@@ -478,14 +1217,42 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return refused || worker.unavailable() || worker.stopped();
 	}
 
+	// Called only during initial publication, before any readers can observe the representative.
+	void shareEquivalent(int slot, int original) {
+		Plane source = planes[original];
+		source.firstSlot = original;
+		share(slot, source);
+	}
+
+	// A correction owns its keys but retains the same posting index as an unchanged sibling.
+	// Compare the actual payload because the first slot may itself have changed since publication.
+	private long sharedCharacterBytes(int slot, Plane source) {
+		var postings = LmdbLexicalChanges.postings(source);
+		if (postings == null) {
+			return 0;
+		}
+		for (int i = source.postingOrigin(); i >= 0 && i < slot; i += 4) {
+			if (planes[i] != null && LmdbLexicalChanges.postings(planes[i]) == postings) {
+				return postings.bytes();
+			}
+		}
+		return 0;
+	}
+
 	private void share(int slot, Plane source) {
 		source.refs.incrementAndGet();
 		planes[slot] = source;
-		bytes += source.bytes;
-		runBytes += source.runBytes;
-		runPages += source.runPages;
 		sharedPages += source.known;
 		missingPages += source.pages - source.known;
+		// Every slot owns a reference. Count the payload once even after a fold detaches the first slot.
+		for (int i = source.firstSlot; i >= 0 && i < slot; i += 4) {
+			if (planes[i] == source) {
+				return;
+			}
+		}
+		bytes += source.bytes - sharedCharacterBytes(slot, source);
+		runBytes += source.runBytes;
+		runPages += source.runPages;
 	}
 
 	/**
@@ -540,6 +1307,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private final LmdbLexicalAccumulator worker;
 		private final long[] words;
 		private int position;
+		private int oldPosition;
+		private KeyDomain before;
+		private Plane original;
 
 		Merger(Plane target, KeyDomain domain, LmdbLexicalAccumulator worker, long[] words) {
 			this.target = target;
@@ -548,8 +1318,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 			this.words = words;
 		}
 
+		void discardAdjustment() {
+			before = null;
+			if (target.characters != null) {
+				target.characters.close();
+				target.characters = null;
+			}
+			if (target.languages != null) {
+				target.languages.close();
+				target.languages = null;
+			}
+		}
+
 		void copy(Plane source, int from, int to, int count) {
-			fill(to);
+			fill(from, to);
+			oldPosition = from + count;
 			if (source.runs != null) {
 				for (int i = 0; i < count; i++) {
 					var entry = source.runs[from + i];
@@ -586,12 +1369,145 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
-		void fill(int end) {
+		// Rewritten gaps are bounded by identical physical ranges. Compare their logical roots,
+		// combining each contiguous stretch of continuation fragments before applying a delta.
+		private boolean adjustGap(int oldEnd, int end) throws IOException {
+			var left = new Roots(before.pageCursor(oldPosition, oldEnd));
+			var right = new Roots(domain.pageCursor(position, end));
+			while (left.ready && right.ready) {
+				long key = left.key();
+				if (worker.stopped() || key != right.key()) {
+					return false;
+				}
+				long delta = right.take(key) - left.take(key);
+				if (worker.stopped()) {
+					return false;
+				}
+				if (delta != 0) {
+					if (!worker.reweightPredicate(key, delta, target.languages, target.characters)) {
+						return false;
+					}
+					reweightedRoots++;
+				}
+			}
+			return !left.ready && !right.ready;
+		}
+
+		private final class Roots {
+			private final PageCursor cursor;
+			private int row;
+			private boolean ready;
+
+			Roots(PageCursor cursor) {
+				this.cursor = cursor;
+				ready = cursor.advance();
+			}
+
+			long key() {
+				return cursor.rootAt(row);
+			}
+
+			long take(long key) {
+				long weight = 0;
+				do {
+					weight += cursor.rootQuadCount(row);
+					if (++row == cursor.roots()) {
+						row = 0;
+						ready = cursor.advance();
+					}
+				} while (ready && key() == key && !worker.stopped());
+				return weight;
+			}
+		}
+
+		// One old page split into a residual page and continuation fragments.
+		// An interior split cannot distribute page totals across both residuals.
+		private boolean reuseBoundary(PageCursor old, PageCursor current) throws IOException {
+			int rows = current.roots();
+			if (rows == 0) {
+				return false;
+			}
+			int skip = old.firstRoot() == current.firstRoot() ? 0 : 1;
+			for (int i = 0; i < rows; i++) {
+				if ((i % 128 == 0 && worker.stopped()) || old.rootAt(i + skip) != current.rootAt(i)
+						|| old.rootQuadCount(i + skip) != current.rootQuadCount(i)) {
+					return false;
+				}
+			}
+			int removed = skip == 0 ? rows : 0;
+			var block = original.block(oldPosition);
+			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
+			return worker.removeBoundaryRoot(old.rootAt(removed), old.rootQuadCount(removed), words);
+		}
+
+		private boolean adjustPage(PageCursor old, PageCursor current) throws IOException {
+			var block = original.block(oldPosition);
+			System.arraycopy(block.data, block.offset(oldPosition), words, 0, block.literalWidth());
+			int rows = current.roots();
+			for (int i = 0; i < rows; i++) {
+				long key = current.rootAt(i);
+				if (key != old.rootAt(i)) {
+					return false;
+				}
+				long delta = current.rootQuadCount(i) - old.rootQuadCount(i);
+				if (delta != 0) {
+					worker.collectCharacters(target.characters);
+					boolean adjusted = worker.reweight(key, delta, words, target.languages);
+					worker.collectCharacters(null);
+					if (!adjusted) {
+						return false;
+					}
+					reweightedRoots++;
+				}
+			}
+			return true;
+		}
+
+		void fill(int oldEnd, int end) {
+			if (end == position && before != null && oldEnd != oldPosition) {
+				discardAdjustment();
+			}
 			if (end > position && worker != null && !worker.unavailable()) {
 				var cursor = domain.pageCursor(position, end);
+				var old = before == null ? null : before.pageCursor(oldPosition, oldEnd);
+				PageCursor split = null;
 				try {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
+						if (old != null) {
+							boolean hasOld = old.advance();
+							if (!hasOld || oldEnd - oldPosition != end - position
+									|| old.roots() != cursor.roots() || old.firstRoot() != cursor.firstRoot()
+									|| old.lastRoot() != cursor.lastRoot()) {
+								if (!adjustGap(oldEnd, end)) {
+									discardAdjustment();
+								} else if (hasOld && oldEnd == oldPosition + 1 && end > position + 1) {
+									split = old;
+								}
+							} else if (!worker.stopped() && adjustPage(old, cursor)) {
+								if (write(target, position, words, 0)) {
+									copiedPages++;
+								}
+								position++;
+								oldPosition++;
+								continue;
+							} else {
+								discardAdjustment();
+								Arrays.fill(words, 0L);
+							}
+							old = null;
+						}
+						if (split != null && split.roots() == cursor.roots() + 1) {
+							if (reuseBoundary(split, cursor)) {
+								if (write(target, position, words, 0)) {
+									copiedPages++;
+								}
+								position++;
+								split = null;
+								continue;
+							}
+							Arrays.fill(words, 0L);
+						}
 						if (LmdbLexicalBuildCoordinator.reducePage(cursor, worker, words)
 								&& write(target, position, words, 0)) {
 							rebuiltPages++;

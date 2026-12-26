@@ -1029,7 +1029,7 @@ final class LmdbNativeScalarExpressionCompiler {
 						value.coreDatatype);
 	}
 
-	private static boolean numericBuiltin(String uri) {
+	static boolean numericBuiltin(String uri) {
 		return FN.NUMERIC_ABS.stringValue().equals(uri) || roundingBuiltin(uri);
 	}
 

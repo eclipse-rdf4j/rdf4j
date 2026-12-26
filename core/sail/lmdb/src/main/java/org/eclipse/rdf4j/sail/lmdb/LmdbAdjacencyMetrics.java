@@ -145,7 +145,13 @@ final class LmdbAdjacencyMetrics {
 	}
 
 	void recordBuildStarted() {
+		// A checkpoint restore bypasses beginParallelBuild and the source scan entirely.
+		recordPass3(0, 0);
 		buildsStarted.increment();
+	}
+
+	long pass3SourceVisits() {
+		return pass3SourceVisits.get();
 	}
 
 	void recordBuildCompleted() {

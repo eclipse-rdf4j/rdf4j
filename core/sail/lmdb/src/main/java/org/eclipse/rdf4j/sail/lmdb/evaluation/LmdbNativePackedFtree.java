@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -161,8 +162,14 @@ final class LmdbNativePackedFtree {
 
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
+		return proposeRows(input, row, retainedSlots, distinct, explainTarget, null);
+	}
+
+	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(SlotPlan input, RowState row,
+			int[] retainedSlots, boolean distinct, TupleExpr explainTarget,
+			LmdbNativeJoinPrefix.Sample sample) {
 		if (input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input))
-			return proposeRows(multi, row, retainedSlots, distinct, explainTarget);
+			return proposeRows(multi, row, retainedSlots, distinct, explainTarget, sample);
 		if (!LmdbNativeFactorAlgebra.candidate(input)) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, ROWS_SERIAL, "unsupported-shape");
 			return null;
@@ -215,6 +222,12 @@ final class LmdbNativePackedFtree {
 	 */
 	static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(MultiJoinPlan multiJoin, RowState row,
 			int[] retainedSlots, boolean distinct, TupleExpr explainTarget) {
+		return proposeRows(multiJoin, row, retainedSlots, distinct, explainTarget, null);
+	}
+
+	private static LmdbNativeStrategyProposal<NativeUnorderedInput> proposeRows(MultiJoinPlan multiJoin, RowState row,
+			int[] retainedSlots, boolean distinct, TupleExpr explainTarget,
+			LmdbNativeJoinPrefix.Sample sample) {
 		if (!row.properties().packedFtreeEnabled()) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, ROWS_SERIAL, "disabled");
 			return null;
@@ -235,6 +248,10 @@ final class LmdbNativePackedFtree {
 			return null;
 		}
 		LmdbNativeWork work = plan.estimateRowWork(row.source);
+		var quote = rowQuote(plan, multiJoin, row);
+		if (sample != null && LmdbNativePackedFtreeQuote.streamsDriver(plan, row, multiJoin.children[0])) {
+			quote = sample.packed(quote);
+		}
 		return new LmdbNativeStrategyProposal<>(() -> {
 			FactorizedRowCursor cursor = PackedRowCursor.open(plan, row);
 			if (cursor == null) {
@@ -248,7 +265,7 @@ final class LmdbNativePackedFtree {
 			LmdbNativeExplain.recordExecutionPath(explainTarget, ROWS_SERIAL);
 			return NativeUnorderedInput.rows(row, cursor);
 		}, work, ROWS_SERIAL, () -> {
-		}).withCostQuote(rowQuote(plan, multiJoin, row));
+		}).withCostQuote(quote);
 	}
 
 	/** The parallel opener is independent of the serial candidate and must bind the worker group it quotes. */
@@ -1855,6 +1872,7 @@ final class LmdbNativePackedFtree {
 		EdgePlan[] constraintEdges = new EdgePlan[0];
 		UnaryPlan[] unary = new UnaryPlan[0];
 		MaskedFilter[] filters = new MaskedFilter[0];
+		LongPredicate directFilter;
 		/** Single-pattern EXISTS/NOT-EXISTS conditions keyed by this node's slot, evaluated as long-keyed probes. */
 		WitnessPlan[] witnesses = new WitnessPlan[0];
 		RootSeed seed;
@@ -2449,6 +2467,29 @@ final class LmdbNativePackedFtree {
 			return Double.isFinite(best) ? best : 1024D;
 		}
 
+		// A single proven filter on this lane needs neither parent bindings nor a mutable row.
+		// Keep the owned filter for closing and notify the same lease and feedback observers as IR.
+		private static LongPredicate directFilter(NativeBooleanFilter filter, int slot) {
+			if (!(LmdbNativeStructuralPlan.inspect(filter) instanceof LmdbNativePredicateProof.PackedFilter packed)
+					|| packed.slot() != slot) {
+				return null;
+			}
+			var binding = filter.scalarBinding();
+			if (binding == null || binding.operation() != KernelScalar.Operation.PACKED) {
+				return null;
+			}
+			var proof = packed.proof();
+			var observer = binding.outcome();
+			if (observer == null) {
+				return proof::matches;
+			}
+			return id -> {
+				boolean accepted = proof.matches(id);
+				observer.accept(accepted);
+				return accepted;
+			};
+		}
+
 		private static boolean placeFilters(MultiJoinPlan join, Map<Integer, NodePlan> nodes, NodePlan root,
 				RowState row) {
 			Map<NodePlan, List<MaskedFilter>> placed = new HashMap<>();
@@ -2491,7 +2532,11 @@ final class LmdbNativePackedFtree {
 				placed.computeIfAbsent(deepest, ignored -> new ArrayList<>()).add(filter);
 			}
 			for (Map.Entry<NodePlan, List<MaskedFilter>> entry : placed.entrySet()) {
-				entry.getKey().filters = entry.getValue().toArray(MaskedFilter[]::new);
+				var node = entry.getKey();
+				node.filters = entry.getValue().toArray(MaskedFilter[]::new);
+				if (node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)) {
+					node.directFilter = directFilter(node.filters[0].filter, node.slot);
+				}
 			}
 			for (Map.Entry<NodePlan, List<WitnessPlan>> entry : placedWitnesses.entrySet()) {
 				entry.getKey().witnesses = entry.getValue().toArray(WitnessPlan[]::new);
@@ -4541,6 +4586,9 @@ final class LmdbNativePackedFtree {
 			if (node.filters.length == 0) {
 				return true;
 			}
+			if (node.directFilter != null) {
+				return node.directFilter.test(value);
+			}
 			int mark = row.mark();
 			try {
 				for (int i = 0; i < plan.fixedSlots.length; i++) {
@@ -5869,9 +5917,9 @@ final class LmdbNativePackedFtree {
 
 		void reset(int size) {
 			ensureCapacity(size);
-			Arrays.fill(selector, 0L);
 			int words = (int) (((long) size + 63L) >>> 6);
 			Arrays.fill(selector, 0, words, -1L);
+			Arrays.fill(selector, words, selector.length, 0L);
 			if (size > 0) {
 				selector[words - 1] &= lowMaskExclusive(size);
 			}

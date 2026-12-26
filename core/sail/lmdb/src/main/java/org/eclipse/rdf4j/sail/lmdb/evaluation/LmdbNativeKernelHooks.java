@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.NO_INLINE_INTEGER;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
@@ -70,12 +72,18 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
+	private boolean samplePairs;
+	private int sampledPairs;
+	private long pairSketch;
+	private long[] pairAnswers;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
 	private final boolean orderedArithmetic;
 	private final KernelHooks keyHooks;
 	private final LmdbNativeValueCodec codec;
+	private long[] matchingRows;
+	private long[][] maskInputs;
 	private boolean pageMemoryReserved;
 	private boolean dictionaryBatchReserved;
 	private int pageSumBind = -1;
@@ -87,6 +95,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final MaskedFilter[] residuals;
 	private final ValueComparator comparator;
 	private final HookMemory memory;
+	LmdbNativeLexicalCandidates.SharedPosting sharedPosting;
 	private long stringExtremaIncumbentId;
 	private int stringExtremaIncumbentPosition;
 	private long stringExtremaIncumbentBytes;
@@ -204,6 +213,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scalarInput = new KernelScalarInput(scratch);
 			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
+			this.samplePairs = filterHooks.length == 1 && pairCandidate(filterHooks[0], liveRow);
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
@@ -385,6 +395,123 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return store == null ? null : store.getFormat();
 	}
 
+	// Bind only the final, mandatory domain-probe shape. A matching slot number alone
+	// cannot prove provenance across a union, optional arm or correlated subplan.
+	LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
+			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row) {
+		return restrictLexicalJoin(kernel, domainCount, probe, row, adjacencyRequests, filters, memory);
+	}
+
+	private static LmdbNativeLexicalCandidates.SubjectRestriction restrictLexicalJoin(LmdbNativeKernelIr.Kernel kernel,
+			int domainCount, NativeLmdbQuerySource.NativeProbe probe, RowState row,
+			LmdbNativeKernelBindings.AdjacencyRequest[] adjacencyRequests,
+			LmdbNativeKernelBindings.FilterHook[] filters, KernelRuntime.MemoryAccount memory) {
+		if (domainCount != 1 || kernel.pipeline.size() != 2
+				|| !(kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join)
+				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !filter.reusable || filter.args.length != 1
+				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL || filter.args[0].index != join.valueCol
+				|| !adjacencyRequests[join.probeAdjacency].bySubject || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var hook = filters[filter.filterId];
+		var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], row,
+				adjacencyRequests[join.probeAdjacency].predicate);
+		if (recipe == null) {
+			return null;
+		}
+		long pairKey = 0;
+		if (LmdbNativeLexicalCandidates.pairRecipe(recipe)) {
+			var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
+					hook.argSlots[0]);
+			pairKey = LmdbNativeLexicalCandidates.pairKey(single);
+		}
+		return new LmdbNativeLexicalCandidates.SubjectRestriction(recipe, row, probe,
+				adjacencyRequests[join.probeAdjacency].predicate, memory, pairKey);
+	}
+
+	// Reduce the coordinator's validated input once. Workers borrow slices of this array, so its
+	// reservation must outlive both the coordinator probe and any individual worker's hooks.
+	static SharedDomain sharedLexicalDomain(LmdbNativeKernelLowering.Lowered lowered, BoundDomains domains,
+			NativeLmdbQuerySource.NativeProbe probe, RowState row, int workers) throws IOException {
+		if (probe == null || domains.count() != 1 || lowered.kernel.pipeline.size() != 2
+				|| !(lowered.kernel.pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe)) {
+			return null;
+		}
+		var owner = new SharedDomain(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+		boolean accepted = false;
+		try {
+			var restriction = restrictLexicalJoin(lowered.kernel, 1, probe, row, lowered.bindings.adjacencies,
+					lowered.bindings.filterHooks, owner);
+			if (restriction == null) {
+				return null;
+			}
+			var reduced = restriction.afterBinding(domains);
+			// Preserve parallel eligibility for very small outputs. The original domain is untouched.
+			if (reduced == domains || reduced.length(0) < 2L * workers) {
+				return null;
+			}
+			owner.domains = reduced;
+			accepted = true;
+			return owner;
+		} finally {
+			if (!accepted) {
+				owner.close();
+			}
+		}
+	}
+
+	static final class SharedDomain implements KernelRuntime.MemoryAccount, AutoCloseable {
+		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private LmdbQueryMemoryManager.Reservation reservation;
+		private BoundDomains domains;
+
+		private SharedDomain(LmdbQueryMemoryManager.QueryLedger ledger) {
+			this.ledger = ledger;
+		}
+
+		BoundDomains domains() {
+			return domains;
+		}
+
+		LmdbQueryMemoryManager.Reservation reservation() {
+			return reservation;
+		}
+
+		@Override
+		public boolean tryReserve(long bytes) {
+			if (reservation != null) {
+				return reservation.tryGrowIfAvailable(bytes);
+			}
+			reservation = ledger.reserveIfAvailable(bytes);
+			return reservation != null;
+		}
+
+		@Override
+		public void release(long bytes) {
+			reservation.release(bytes);
+		}
+
+		@Override
+		public void close() {
+			if (reservation != null) {
+				reservation.close();
+			}
+		}
+	}
+
+	@Override
+	public PageProgram wildcardProgram(NativeLmdbQuerySource.WildcardAdjacency view, int filter) {
+		var hook = filters[filter];
+		if (hook.argSlots.length != 1 || !hook.source.filter.capabilities().replaySafe()
+				|| !LmdbNativeStructuralPlan.cleanInput(scratch)) {
+			return null;
+		}
+		var choices = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
+		return choices == null ? null
+				: new LmdbNativeLexicalCandidates.WildcardCandidates(view, choices, scratch, memory, sharedPosting);
+	}
+
 	@Override
 	public PageProgram pageProgram(NativeLmdbQuerySource.NativeAdjacency view, int adjacency, int filter, int bind) {
 		if (scratch.pageProgram != null || view.pageCount() <= 0
@@ -395,6 +522,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
+		long membershipKey = 0;
+		long rowKey = 0;
+		LmdbNativeStructuralFilter.MaskTree tree = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -409,9 +539,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				var single = LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(hook.source.filter),
 						hook.argSlots[0]);
 				scan = single == null ? null : single.pageOperation();
+				if (scan != null) {
+					membershipKey = scan.membershipKey(single.str());
+					rowKey = membershipKey != 0 ? membershipKey : scan.rowMembershipKey(single.str());
+				}
+				tree = single == null ? null : single.tree();
 			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (predicate == null && scan == null && (hook.scalar == null || hook.scalar.tree() == null
+			if (predicate == null && scan == null && tree == null && (hook.scalar == null || hook.scalar.tree() == null
 					|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
 			}
@@ -448,16 +583,57 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
-		if (program != null && scan != null) {
+		if (program != null && predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
+			long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), scratch);
+			if (key != 0) {
+				program.rowMembership(key, matchingRows());
+			}
+		} else if (program != null && tree != null) {
+			if (maskInputs == null && memory.tryReserve(64L + 160L * LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES)) {
+				maskInputs = new long[LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES][16];
+			}
+			if (maskInputs != null) {
+				program.membership(tree, maskInputs, filters[filter].source.filter);
+			}
+		} else if (program != null && scan != null) {
+			if (rowKey != 0 || filter >= 0 && !adjacencyRequests[adjacency].bySubject
+					&& scan.hasMandatoryTriples() && !scratch.remainingDemand().bounded()) {
+				// Keep the original membership key for deciding whether to offer posting candidates below.
+				if (membershipKey != 0 || rowKey != 0 && NativeLexicalOps.learnRowKeyOnReduction(view)) {
+					program.membership(rowKey, matchingRows());
+				} else {
+					program.rowMembership(rowKey, matchingRows());
+				}
+			}
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
 			if (!adjacencyRequests[adjacency].bySubject) {
 				program.dictionary(this, scan);
 			}
 		}
+		if (program != null && filter >= 0 && tree == null && membershipKey == 0
+				&& !adjacencyRequests[adjacency].bySubject) {
+			var hook = filters[filter];
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch,
+					adjacencyRequests[adjacency].predicate);
+			if (recipe != null) {
+				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
+					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);
+				}
+				program.candidates(adjacencyRequests[adjacency].predicate, recipe, memory);
+			}
+		}
 		return program;
 	}
 
-	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation) {
+	private long[] matchingRows() {
+		if (matchingRows == null && memory.tryReserve(160L)) {
+			matchingRows = new long[16];
+		}
+		return matchingRows;
+	}
+
+	LmdbNativeValueCodec.DictionaryBatch dictionaryBatch(NativeLexicalOps operation,
+			NativeLexicalOps.PageReducer folded) {
 		ValueStore store = LmdbNativeValueCodec.storeForSource(source, codec);
 		if (store == null || store.getFormat().isLegacy()
 				|| !(scratch.termAuthority() instanceof LmdbNativeTermAuthority owned) || !owned.ownsStoreIds(store)
@@ -465,7 +641,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		dictionaryBatchReserved = true;
-		return new LmdbNativeValueCodec.DictionaryBatch(store, operation);
+		return new LmdbNativeValueCodec.DictionaryBatch(store, operation, folded);
 	}
 
 	@Override
@@ -536,10 +712,47 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return testFilter(filterId, a0, a1, a2);
 		}
 		try {
+			if (samplePairs && a0 != UNKNOWN && a1 != UNKNOWN) {
+				return testPair(hook, a0, a1);
+			}
 			return hook.scalar.evaluate().test(scalarInput);
 		} finally {
 			scalarInput.leave();
 		}
+	}
+
+	private static boolean pairCandidate(LmdbNativeKernelBindings.FilterHook hook, RowState row) {
+		if (hook.scalar == null || hook.argSlots.length != 2 || row.encounterOrderRequired
+				|| row.hashedExpressionDomains || row.remainingDemand().bounded()
+				|| !(LmdbNativeStructuralPlan
+						.inspect(hook.source.filter) instanceof LmdbNativeCompiledBoolean scalar)) {
+			return false;
+		}
+		long reads = scalar.lexicalPairMask();
+		int first = hook.argSlots[0];
+		int second = hook.argSlots[1];
+		return reads != 0 && reads == hook.source.mask && reads == (1L << first | 1L << second)
+				&& row.summaryCell(first) == null && row.summaryCell(second) == null;
+	}
+
+	// Only one scalar site is admitted. Register IDs and outcomes never cross workers or evaluations.
+	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, long left, long right) {
+		int bucket = LmdbNativeCompiledBoolean.pairBucket(left, right);
+		if (pairAnswers == null) {
+			if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+				pairSketch |= 1L << bucket;
+				samplePairs = LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch);
+				return hook.scalar.evaluate().test(scalarInput);
+			}
+			if (!memory.tryGrowIfAvailable(NativeLexicalPairMemo.BYTES)) {
+				samplePairs = false;
+				return hook.scalar.evaluate().test(scalarInput);
+			}
+			pairAnswers = new long[NativeLexicalPairMemo.WORDS];
+		}
+		int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, left, right);
+		return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, scalarInput, hook.source.filter)
+				: NativeLexicalPairMemo.store(pairAnswers, at, left, right, hook.scalar.evaluate().test(scalarInput));
 	}
 
 	@Override
@@ -1619,6 +1832,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 		}
 
+		private boolean tryGrowIfAvailable(long bytes) {
+			return reservation != null && reservation.tryGrowIfAvailable(bytes);
+		}
+
 		private void reserveOrThrow(long bytes, String reason) {
 			if (!tryReserve(bytes)) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory(reason);
@@ -1640,6 +1857,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	/** Releases state owned by this hook set without closing the query-plan filter instances. */
 	void closeState() {
 		stringExtremaIncumbent = null;
+		pairAnswers = null;
+		samplePairs = false;
 		Throwable failure = null;
 		try {
 			scratch.closeDecodedInputs();

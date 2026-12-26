@@ -52,6 +52,72 @@ There is one startup distinction. For a truly empty store, `triggerBuild()` chec
 
 Build failure, memory refusal, incomplete selected coverage, an unsupported requested plane, an old snapshot below the currently retained floor, a pending row touched by that snapshot, or a recorded gap prevents the direct representation from claiming a complete answer. Those are derived-index states; the corresponding persistent LMDB statement indexes remain available to the caller. `SHADOW` builds and can sample comparisons but does not answer the request. `PREFER` serves only shapes with the required coverage and snapshot proof, otherwise the query layer falls back. `DISABLED` does not schedule the index.
 
+## Reopening an immutable adjacency checkpoint
+
+An eligible persistent format-10 repository with full direct adjacency can reuse a completed
+index across process restarts. Saving and loading are enabled by default. The
+[checkpoint settings](query-configuration.md#reusing-a-saved-adjacency-index) include the
+JVM opt-out `-Drdf4j.lmdb.directAdjacency.snapshot.enabled=false`. Selected-predicate
+coverage, private temporary repositories and overflow stores skip checkpointing.
+
+1. The store publishes a usable structural index. Background work completes the lexical
+   pass when enabled. An eligible nonempty base with no overlays can then be saved. Readers
+   can continue to query the repository. The writer retains the base until it finishes.
+2. The applier records a bounded sequence of confirmed changes after that base. A clean
+   close can seal a completed image and its remaining changes together with the native
+   transaction identifiers. A `Saved LMDB adjacency checkpoint` log entry confirms the
+   background write only. Reuse requires the matching seal from a clean close. Closing
+   interrupts an unfinished write and never starts a synchronous full image write.
+   If the writer still owns the store after the five-second wait, shutdown reports an
+   error and retains the lock. Retry close after the writer releases its lease.
+3. At startup the builder pins the native snapshot and checks the clean-close record,
+   both file identities, dictionary generation, settings and format. It maps the large
+   native extents read-only, preloads and verifies their contents, reconstructs the
+   directories and applies any verified changes privately before publication.
+4. Missing evidence, an unclean exit, a gap or overflow in the change log, corruption,
+   reused dictionary IDs or insufficient resources can require a fresh build. Queries
+   continue to use the normal availability and fallback rules.
+
+The identities of both `triples/data.mdb` and `values/data.mdb` must match the saved
+generation. Replacing either file or restoring a backup under new file identities requires
+a new checkpoint, even if the paths and statement counts match. On 64-bit Windows the store
+identifies files by the volume serial number and 128-bit file ID. If the
+filesystem or runtime cannot provide a stable identity, the store rebuilds adjacency
+from LMDB and skips checkpointing. Changes to the Java runtime
+version, default locale, effective adjacency limit, maximum heap, lexical heap reserve or
+adjacency tuning properties can also invalidate an image.
+
+The derived files are `adjacency.snapshot` (payload), `adjacency.snapshot.meta` (descriptor)
+and, when needed, `adjacency.snapshot.redo` (confirmed changes). Protect them with the
+same permissions as the store. Never edit or truncate a file while any reader might
+have it mapped. The online backup skips recognized checkpoint files. The authoritative
+data remains in LMDB. Keep the repository root and `triples/` on the same filesystem
+so the writer can atomically rename each staged file from `triples/`. A conflicting
+file with an unrecognized header can block a save. Leave disk space for the new generation,
+the previous generation held by readers and ongoing LMDB growth. Mapped extents remain
+charged to the shared adjacency memory account until their last owner releases them.
+
+On Windows a reader can keep an earlier image mapped during a refresh. If the normal
+atomic move is denied, the writer requests a replacement that leaves existing handles
+on the old file. If the filesystem does not support this operation, the writer logs the
+failure and skips the refresh. The next open may need to rebuild the index from LMDB.
+
+Restore a complete, consistent backup in a fresh directory while the repository is
+closed. Never overwrite a native file in place or mix files from separate backups.
+An in-place rewrite can preserve a file identity and transaction number even when
+the statements have changed. Those checks cannot establish consistency after such
+an external edit.
+
+For a restore benchmark, build the image on the disposable repository used for that arm,
+wait for the save to finish and close cleanly. Reopen **the same repository** without
+replacing its files. Check for `Restored LMDB adjacency checkpoint` and record the replay
+byte count. A fresh process restoring a nonempty base should report `pass3SourceVisits=0`
+in the first `Built in-memory adjacency structures` entry. For construction benchmarks,
+disable checkpointing in every arm and verify positive source visits on the same nonempty
+dataset. Measure structural publication, the first successful native query, lexical
+readiness and shutdown separately. Distinguish unchanged from edited restarts and record
+the filesystem cache state independently. Restarting the JVM can leave the file cache warm.
+
 ## Commit capture and immutable publication
 
 Before the physical commit, `TripleStore` stages a record with the result of sealing the transaction’s changes. Sealing can finish on a worker. The writer retracts the staged record if the transaction aborts. After the physical commit succeeds, it confirms the record or records a gap before making the new revision visible. An empty delta can advance the revision without creating a generation. A failed seal or missing capture prevents direct serving across that revision until a rebuild recovers it.
@@ -138,7 +204,8 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `.supernodeEdges` | 4,096 edges | Supernode/chunk sizing input. |
 | `.supernodeChunkEdges` | 4,096 edges | Chunk sizing input for supernode construction. |
 | `.supernodeTargetBytes` | 65,536 bytes | Target byte size used by supernode/chunk construction. |
-| `.buildThreads` | `max(1, processors − 1)` | Worker request, capped at the default and then by readers, useful ranges, and adjacency memory. |
+| `.buildThreads` | JVM-visible processors minus foreground capacity, minimum 1 | Reserve one processor below 12, two at 12–15, and four at 16 or more. Explicit requests obey the same ceiling. Reader slots, useful ranges and workspace memory can further reduce parallelism. |
+| `rdf4j.lmdb.adjacency.lexicalWorkers` | 4 | Zero disables lexical construction. The same CPU ceiling applies. Lexical workers are also limited to one fewer than the effective structural worker count, with a minimum of one when enabled. |
 | `.buildTargetMillis` | 43,200,000 ms (12 hours) | Positive target duration input to build policy. |
 | `.buildRetryMillis` | 60,000 ms | Positive retry delay after recoverable build failure. |
 | `.shadowSampleEvery` | 10,000 probes | Compare cadence in `SHADOW`; source can only sample requests with a transaction. |
@@ -149,6 +216,19 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `.nodePredicateProjection.serve.enabled` | true | **Read on every serving call**, so it is an immediate serving kill switch, not a memory-release control. |
 
 The names/defaults are resolved in [`LmdbDirectAdjacencyOptions.resolve()`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyOptions.java). CSF shard allocation and retained ownership are described in [CSF allocation and ownership](storage-csf-format.md#shards-allocation-classes-and-retained-page-ownership). Query and experiment toggles under `LmdbDirectAdjacencyStore` are documented with their query consumers, rather than treated as storage contracts here. Exact property mapping to public Sail config is in [`LmdbStoreConfig`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/config/LmdbStoreConfig.java); adjacency tuning system properties are not themselves serialized into `store.properties`.
+
+### Reading lexical posting coverage
+
+The `Adjacency lexical` completion line reports page installation separately from search coverage. A fully installed page can contain values whose search fingerprints have incomplete posting lists. The engine skips those fingerprints when choosing search candidates. It can use another complete fingerprint or evaluate the original filter directly. Surviving candidates still require verification.
+
+- `saturatedBuckets` counts buckets where a worker reached 262,144 tracked posting events and stopped recording entries. Tracking starts when a builder grows large enough to allocate counters. Repeated values and colliding features can contribute. Combining complete worker lists preserves coverage even when their total exceeds the cutoff.
+- `refusedBuckets` counts buckets where a worker could not reserve space to grow the list. `bothCauses` counts buckets affected by both causes across workers.
+- `discardedBuckets` counts all 262,144 buckets for each entirely discarded anchor index. Individual reasons are unavailable after discard.
+- `incompleteBuckets` sums saturated, refused and discarded buckets across indexes, subtracting the overlap once. The separate `anchorCoverage` fraction describes feature sampling.
+
+For an executed query with runtime telemetry, `lexicalBatchAttemptsActual` counts completed attempts to open a candidate stream. `lexicalBatchUnavailableActual` counts the attempts that returned no stream. Planning, small arrays and interrupted opens do not increment either metric.
+
+When the search skips incomplete fingerprint windows, `lexicalIncompleteWindowsActual` counts each skipped occurrence examined during selection, including repeats. `lexicalSaturatedWindowsActual` and `lexicalRefusedWindowsActual` can overlap. `lexicalIncompleteWithStreamActual` and `lexicalIncompleteWithoutStreamActual` count the affected opens by outcome. A successful open may still lose to another strategy. An unavailable stream alone does not prove a dictionary scan. Check the selected route and actual row and ID counts alongside these metrics.
 
 ## Developer checklist and contract sources
 

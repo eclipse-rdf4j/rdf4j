@@ -98,19 +98,27 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	record Recipe(String needle, int utf8Length, Kind kind, CaseMode mode, NativePackedLexical packed) {
 		Recipe(String needle, int utf8Length, Kind kind, CaseMode mode) {
-			this(needle, utf8Length, kind, mode, mode == CaseMode.NONE ? NativePackedLexical.compile(switch (kind) {
+			this(needle, utf8Length, kind, mode, NativePackedLexical.compile(switch (kind) {
 			case STARTS_WITH -> NativeLexicalOps.Kind.STARTS;
 			case ENDS_WITH -> NativeLexicalOps.Kind.ENDS;
 			case CONTAINS -> NativeLexicalOps.Kind.CONTAINS;
-			}, needle) : null);
+			}, needle));
+		}
+
+		int matchPacked(long payload) {
+			if (mode != CaseMode.NONE) {
+				// Only transform the label bytes. The constant and the low length byte stay unchanged.
+				long bytes = payload >>> 8;
+				if ((bytes & HIGH_BITS) != 0 || !supportsDefaultLocale()) {
+					return -1;
+				}
+				payload = (foldAsciiWord(bytes, mode) << 8) | (payload & 0xff);
+			}
+			return packed.evaluate(payload);
 		}
 
 		boolean supportsDefaultLocale() {
-			if (mode == CaseMode.NONE) {
-				return true;
-			}
-			Locale current = Locale.getDefault();
-			return Locale.ROOT.equals(current) || "en".equals(current.getLanguage());
+			return mode == CaseMode.NONE || simpleCaseLocale();
 		}
 
 		LmdbNativeStringMatcher prepare(LmdbQueryMemoryManager.QueryLedger ledger) {
@@ -204,13 +212,22 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return match(null, 0, 0, record.lexicalByteLength(), record, scratch);
 	}
 
+	record ContainsPair(Recipe first, Recipe second, boolean conjunction) {
+	}
+
+	/** Both nonempty needles consume the same validated input, including across overlay chunk boundaries. */
+	Decision matchPair(LmdbNativeStringMatcher second, boolean conjunction, long address, int length,
+			ValueStoreRecordVisitor.Record record, byte[] scratch) {
+		return scan(null, 0, address, length, record, scratch, 0, -1, 0, false, second, conjunction);
+	}
+
 	private Decision match(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record,
 			byte[] scratch) {
 		if (shortNeedle != NO_SHORT_NEEDLE) {
 			return scanShortAscii(buffer, offset, address, length, record, scratch);
 		}
-		return scan(buffer, offset, address, length, record, scratch, 0, -1, 0, needle.length == 0);
+		return scan(buffer, offset, address, length, record, scratch, 0, -1, 0, needle.length == 0, null, false);
 	}
 
 	private Decision scanShortAscii(ByteBuffer buffer, int offset, long address, int length,
@@ -234,7 +251,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 							found);
 				}
 				if (!found) {
-					word = foldAsciiWord(word);
+					word = foldAsciiWord(word, mode);
 					found = containsInWord(word, previousWord, mask, lastByte, precedingBytes - base - i);
 					previousWord = word;
 				}
@@ -275,7 +292,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return false;
 	}
 
-	private long foldAsciiWord(long word) {
+	private static long foldAsciiWord(long word, CaseMode mode) {
 		return switch (mode) {
 		case NONE -> word;
 		case LOWER -> word | asciiCaseBits(word, 'A', 'Z');
@@ -289,10 +306,15 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 		return ((atOrAboveFirst ^ aboveLast) & HIGH_BITS) >>> 2;
 	}
 
+	private static boolean simpleCaseLocale() {
+		Locale current = Locale.getDefault();
+		return Locale.ROOT.equals(current) || "en".equals(current.getLanguage());
+	}
+
 	private Decision resumeContains(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record, byte[] scratch, int base, int from, long previousWord,
 			boolean found) {
-		if (mode != CaseMode.NONE) {
+		if (mode == CaseMode.UPPER || mode == CaseMode.LOWER && !simpleCaseLocale()) {
 			return Decision.DECLINE;
 		}
 		// At most this many preceding ASCII bytes can contribute to the first match in the scalar scan.
@@ -303,7 +325,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				matched = advancePrefix((byte) (previousWord >>> shift), matched, needle, prefix);
 			}
 		}
-		return scan(buffer, offset, address, length, record, scratch, base, from, matched, found);
+		return scan(buffer, offset, address, length, record, scratch, base, from, matched, found, null, false);
 	}
 
 	private static long readWord(ByteBuffer buffer, int offset, long address, byte[] scratch, int base, int index) {
@@ -327,9 +349,13 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 
 	private Decision scan(ByteBuffer buffer, int offset, long address, int length,
 			ValueStoreRecordVisitor.Record record,
-			byte[] scratch, int base, int from, int matched, boolean found) {
-		boolean possible = needle.length <= length;
+			byte[] scratch, int base, int from, int matched, boolean found,
+			LmdbNativeStringMatcher second, boolean conjunction) {
+		int other = 0;
+		boolean possible = second != null || needle.length <= length;
 		int start = kind == Kind.ENDS_WITH ? length - needle.length : 0;
+		boolean lowerSubstring = mode == CaseMode.LOWER && (shortNeedle != NO_SHORT_NEEDLE || second != null);
+		int codePoint = 0;
 		int continuations = 0;
 		int minimum = 0x80;
 		int maximum = 0xbf;
@@ -344,7 +370,7 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				from = 0;
 			}
 			for (int i = from; i < count; i++) {
-				// Once the answer is fixed only validation remains, including the ASCII-only casing guard.
+				// Once the answer is fixed only validation remains, including casing eligibility.
 				if ((found || !possible) && continuations == 0) {
 					while (i <= count - Long.BYTES
 							&& (readWord(buffer, offset, address, scratch, base, i) & HIGH_BITS) == 0) {
@@ -356,16 +382,19 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 				}
 				byte next = readByte(buffer, offset, address, scratch, base, i);
 				int unsigned = next & 0xff;
-				// The ASCII answer is definitive only when the entire label can use ASCII casing. In the
-				// ordinary byte path, completing UTF-8 validation also preserves malformed-input fallback.
-				if (mode != CaseMode.NONE) {
-					if (next < 0) {
+				if (mode != CaseMode.NONE && next >= 0) {
+					if (continuations != 0) {
 						return Decision.DECLINE;
 					}
 					next = foldAscii(next);
+				} else if (mode != CaseMode.NONE && !lowerSubstring) {
+					return Decision.DECLINE;
 				} else if (continuations != 0) {
 					if (unsigned < minimum || unsigned > maximum) {
 						return Decision.DECLINE;
+					}
+					if (lowerSubstring) {
+						codePoint = (codePoint << 6) | (unsigned & 0x3f);
 					}
 					continuations--;
 					minimum = 0x80;
@@ -384,9 +413,43 @@ final class LmdbNativeStringMatcher implements AutoCloseable {
 					} else {
 						return Decision.DECLINE;
 					}
+					if (lowerSubstring) {
+						codePoint = unsigned & (0x3f >>> continuations);
+					}
+				}
+				if (lowerSubstring && next < 0) {
+					if (continuations != 0) {
+						continue;
+					}
+					// Expanding dotted I and context-sensitive sigma require whole-string casing.
+					if (codePoint == 0x0130 || codePoint == 0x03a3) {
+						return Decision.DECLINE;
+					}
+					// Only an ASCII result (e.g. Kelvin sign → k) can extend the ASCII needle.
+					int lower = Character.toLowerCase(codePoint);
+					if (lower >= 0x80) {
+						// Break partial ASCII prefixes without losing a completed conjunct.
+						if (matched < needle.length) {
+							matched = 0;
+						}
+						if (second != null && other < second.needle.length) {
+							other = 0;
+						}
+						continue;
+					}
+					next = (byte) lower;
 				}
 				if (!found && possible) {
-					if (prefix != null) {
+					if (second != null) {
+						if (matched < needle.length) {
+							matched = advancePrefix(next, matched, needle, prefix);
+						}
+						if (other < second.needle.length) {
+							other = advancePrefix(next, other, second.needle, second.prefix);
+						}
+						found = conjunction ? matched == needle.length && other == second.needle.length
+								: matched == needle.length || other == second.needle.length;
+					} else if (prefix != null) {
 						matched = advancePrefix(next, matched, needle, prefix);
 						found = matched == needle.length;
 					} else if (base + i >= start) {

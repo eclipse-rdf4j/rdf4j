@@ -29,7 +29,8 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 
 	private final Txn[] transactions;
 	private final LmdbAdjacencyTripleStoreScanner[] scanners;
-	private final boolean[] activePlanes = new boolean[STREAM_COUNT];
+	private final long explicitStatements;
+	private final long inferredStatements;
 	private final AtomicBoolean closed = new AtomicBoolean();
 
 	private final long snapshotRevision;
@@ -73,19 +74,10 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 							+ snapshotId + ", worker " + worker + "=" + scanners[worker].snapshotId());
 				}
 			}
-			activePlanes[LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT] = tripleStore.hasTriples(transactions[0],
-					-1, -1, -1, -1, true);
-			activePlanes[LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT] = activePlanes[LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT];
-			activePlanes[LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED] = tripleStore.hasTriples(transactions[0],
-					-1, -1, -1, -1, false);
-			activePlanes[LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED] = activePlanes[LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED];
-			int streams = 0;
-			for (boolean activePlane : activePlanes) {
-				if (activePlane) {
-					streams++;
-				}
-			}
-			activeStreamCount = streams;
+			// The wildcard count reads MDB_stat from the same pinned index as the former presence check.
+			explicitStatements = tripleStore.countTriples(transactions[0], -1, -1, -1, -1, true);
+			inferredStatements = tripleStore.countTriples(transactions[0], -1, -1, -1, -1, false);
+			activeStreamCount = (explicitStatements > 0 ? 2 : 0) + (inferredStatements > 0 ? 2 : 0);
 		} catch (IOException | RuntimeException | Error e) {
 			for (int i = transactions.length - 1; i >= 0; i--) {
 				transactions[i].close();
@@ -123,10 +115,12 @@ final class LmdbAdjacencyBuildTxnFamily implements AdjacencySourceFamily {
 
 	@Override
 	public boolean isPlaneActive(int plane) {
-		if (plane < 0 || plane >= STREAM_COUNT) {
-			throw new IllegalArgumentException("plane out of range: " + plane);
-		}
-		return activePlanes[plane];
+		return planeStatementCount(plane) > 0;
+	}
+
+	@Override
+	public long planeStatementCount(int plane) {
+		return LmdbAdjacencyPlane.isExplicit(plane) ? explicitStatements : inferredStatements;
 	}
 
 	@Override

@@ -405,6 +405,10 @@ final class LmdbNativeRuntimePlan {
 							: "subject-first prefix[inputs=" + inputs + ",matches=" + matches + "]");
 		}
 
+		synchronized void lexicalCandidatePairsUpper(long upper) {
+			filteredScanEstimate += ", lexicalCandidatePairsUpper=" + upper;
+		}
+
 		synchronized void filteredScanWork(String strategy, double expected, double run) {
 			filteredScanEstimate += ", " + strategy + (run == 1D ? " candidatesToDemand=" : " rootsToDemand=")
 					+ expected + (run == 1D ? "" : " meanRun=" + run) + " upper=full-scan";

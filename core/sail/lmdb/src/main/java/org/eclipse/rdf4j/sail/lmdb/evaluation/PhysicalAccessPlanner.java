@@ -52,6 +52,11 @@ final class PhysicalAccessPlanner {
 	}
 
 	static List<PhysicalAccessPlan> alternatives(AccessRequest request, AccessMetadata metadata) {
+		return alternatives(request, metadata, false);
+	}
+
+	private static List<PhysicalAccessPlan> alternatives(AccessRequest request, AccessMetadata metadata,
+			boolean incomingEnumeration) {
 		if (!request.eligible() || metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
 			return List.of();
 		}
@@ -64,7 +69,7 @@ final class PhysicalAccessPlanner {
 		int mask = pattern.physicalMask(request.mask());
 		boolean enumeration = enumeration(pattern, request.mask());
 		boolean domain = request.occurrence() == 0 && domain(pattern, request.mask());
-		boolean forward = enumeration || (mask & LmdbNativeAccessFacts.SUBJECT) != 0;
+		boolean forward = enumeration ? !incomingEnumeration : (mask & LmdbNativeAccessFacts.SUBJECT) != 0;
 		Term driver = forward ? pattern.s : pattern.o;
 		long key = driver.isConstant() ? driver.constant
 				: !enumeration && (row.boundMask() & 1L << driver.slot) != 0L ? row.slots[driver.slot] : UNKNOWN_ID;
@@ -102,6 +107,26 @@ final class PhysicalAccessPlanner {
 				enumeration ? Kind.ADJACENCY_ENUMERATION : domain ? Kind.ADJACENCY_DOMAIN : Kind.ADJACENCY_PROBE,
 				fallback.scan(), pinnedDegree >= 0);
 		return allowScan ? List.of(probe, fallback) : List.of(probe);
+	}
+
+	/** A root filter can reject an entire incoming run before opening its subject rows. */
+	static PhysicalAccessPlan filteredDriver(AccessRequest request, MultiJoinPlan join,
+			Set<NativeAccessRequirement> denied) {
+		var pattern = request.pattern();
+		var row = request.row();
+		if (request.occurrence() != 0 || join.filters.length != 1 || !enumeration(pattern, request.mask())
+				|| !request.eligible() || !SlotPlan.encounterOrderReplaySafe(join)) {
+			return null;
+		}
+		if (LmdbNativeFilteredScan.incomingFoldedDriver(pattern, join.filters[0], row) == null) {
+			return null;
+		}
+		for (var choice : alternatives(request, row.source.accessMetadata(), true)) {
+			if (choice.kind() == Kind.ADJACENCY_ENUMERATION && !denied.contains(choice.requirement())) {
+				return choice;
+			}
+		}
+		return null;
 	}
 
 	static PhysicalAccessPlan select(AccessRequest request) {

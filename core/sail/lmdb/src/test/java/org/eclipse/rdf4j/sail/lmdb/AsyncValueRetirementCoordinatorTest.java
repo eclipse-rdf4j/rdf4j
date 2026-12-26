@@ -405,6 +405,110 @@ class AsyncValueRetirementCoordinatorTest {
 	}
 
 	@Test
+	void shutdownCoalescesQueuedMemoryStreamsWithinOneWorkerBatchPerForce() throws Exception {
+		List<Path> attempts = new ArrayList<>();
+		List<Path> forced = new ArrayList<>();
+		AtomicInteger published = new AtomicInteger();
+		try (Fixture first = new Fixture(directory, config(), collecting(new ArrayList<>()))) {
+			publish(first.cleanup, 1, 2);
+			publish(first.cleanup, 2, 2);
+			publish(first.cleanup, 10, 2);
+			publish(first.cleanup, 12, 2);
+			assertEquals(4, first.cleanup.metrics().batchSize());
+			assertEquals(4, first.cleanup.metrics().queuedBatches());
+			assertEquals(0L, first.cleanup.metrics().spilledCandidates());
+			first.cleanup.spoolObserverForTest((event, file) -> {
+				switch (event) {
+				case DATA_FORCE:
+					attempts.add(file);
+					break;
+				case DATA_FORCED:
+					forced.add(file);
+					break;
+				case MANIFEST_PUBLISHED:
+					published.incrementAndGet();
+					break;
+				default:
+					break;
+				}
+			});
+			first.closeWithSpool();
+			assertEquals(2, attempts.size(), "four two-ID streams fit two independent four-ID forces");
+			assertEquals(attempts, forced);
+			assertEquals(1, published.get());
+			assertEquals(0, first.cleanup.metrics().activeProducers());
+		}
+		assertEquals(2, streamFiles(directory).size());
+		for (Path file : forced) {
+			assertEquals(4L * Long.BYTES, Files.size(file));
+		}
+		List<Long> processed = new CopyOnWriteArrayList<>();
+		try (Fixture reopened = new Fixture(directory, smallestConfig(), collecting(processed))) {
+			assertEquals(8L, reopened.cleanup.metrics().unacknowledgedCandidates());
+			assertBounds(reopened.cleanup, 16, 4096);
+			reopened.cleanup.start();
+			assertTrue(reopened.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			assertEquals(List.of(candidate(1), candidate(2), candidate(2), candidate(3),
+					candidate(10), candidate(11), candidate(12), candidate(13)), processed);
+			assertTrue(streamFiles(directory).isEmpty());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "force", "corruption" })
+	void failedCoalescedGroupPreservesHealthySiblingAndCommittedProducerPrefix(String failure) throws Exception {
+		List<Path> attempts = new ArrayList<>();
+		var settings = config().setAsyncValueCleanupMaxPendingProducers(5);
+		try (Fixture first = new Fixture(directory, settings, collecting(new ArrayList<>()))) {
+			publish(first.cleanup, 1, 2);
+			publish(first.cleanup, 3, 2);
+			publish(first.cleanup, 10, 2);
+			publish(first.cleanup, 12, 1);
+			// A queued group has one free slot. An unfinished producer must remain independently recoverable.
+			Object owner = new Object();
+			first.cleanup.admit(owner, true);
+			Set<Long> candidates = first.cleanup.candidates(owner);
+			candidates.add(candidate(20));
+			first.cleanup.recordBeforePublication(candidates, 0L);
+			first.cleanup.published(owner);
+			candidates.add(candidate(21));
+			assertEquals(0L, first.cleanup.metrics().spilledCandidates());
+			first.cleanup.spoolObserverForTest((event, file) -> {
+				if (event == AsyncValueRetirementCoordinator.SpoolEvent.DATA_FORCE) {
+					attempts.add(file);
+					if (attempts.size() == 1 && failure.equals("force")) {
+						throw new IOException("injected coalesced data force failure");
+					}
+				}
+			});
+			first.closeWithSpool();
+			assertEquals(3, attempts.size());
+			assertEquals(0, first.cleanup.metrics().activeProducers());
+		}
+		assertTrue(Files.exists(manifest(directory)));
+		assertEquals(3L * Long.BYTES, Files.size(attempts.get(1)));
+		assertEquals(Long.BYTES, Files.size(attempts.get(2)));
+		Path damaged = attempts.get(0);
+		if (failure.equals("force")) {
+			assertFalse(Files.exists(damaged));
+		} else {
+			byte[] bytes = Files.readAllBytes(damaged);
+			assertEquals(4 * Long.BYTES, bytes.length);
+			bytes[bytes.length - 1] ^= 1;
+			Files.write(damaged, bytes);
+		}
+		List<Long> processed = new CopyOnWriteArrayList<>();
+		try (Fixture reopened = new Fixture(directory, smallestConfig(), collecting(processed))) {
+			assertEquals(4L, reopened.cleanup.metrics().unacknowledgedCandidates());
+			reopened.cleanup.start();
+			assertTrue(reopened.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			assertEquals(List.of(candidate(10), candidate(11), candidate(12), candidate(20)), processed);
+			assertFalse(Files.exists(manifest(directory)));
+			assertTrue(streamFiles(directory).isEmpty());
+		}
+	}
+
+	@Test
 	void validSpoolResumesEvenWhenTheNewProducerAndMemoryBoundsAreSmaller() throws Exception {
 		try (Fixture first = new Fixture(directory, config(), collecting(new ArrayList<>()))) {
 			publish(first.cleanup, 1, 1);
@@ -588,6 +692,30 @@ class AsyncValueRetirementCoordinatorTest {
 			});
 			fixture.closeWithSpool();
 			throw new AssertionError("Crash phase was not reached: " + args[1]);
+		}
+	}
+
+	@Test
+	void groupDeadlineStopsBeforeNextForceAndDropsUnpublishedFiles() throws Exception {
+		try (Fixture fixture = new Fixture(directory, config(), collecting(new ArrayList<>()))) {
+			for (int i = 0; i < 4; i++) {
+				publish(fixture.cleanup, 1 + i * 2, 2);
+			}
+			AtomicInteger attempts = new AtomicInteger();
+			fixture.cleanup.spoolObserverForTest((event, file) -> {
+				if (event == AsyncValueRetirementCoordinator.SpoolEvent.DATA_FORCE) {
+					attempts.incrementAndGet();
+				} else if (event == AsyncValueRetirementCoordinator.SpoolEvent.DATA_FORCED) {
+					assertEquals(4L * Long.BYTES, Files.size(file));
+					fixture.cleanup.spoolTimeForTest(() -> Long.MAX_VALUE);
+				}
+			});
+			fixture.closeWithSpool();
+			assertEquals(1, attempts.get());
+			assertEquals(0, fixture.cleanup.metrics().activeProducers());
+			assertEquals(0, fixture.cleanup.metrics().queuedBatches());
+			assertFalse(Files.exists(manifest(directory)));
+			assertTrue(streamFiles(directory).isEmpty());
 		}
 	}
 

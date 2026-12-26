@@ -1144,6 +1144,12 @@ final class LmdbNativeKernelBindings {
 
 	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route,
 			LmdbNativePhysicalAccessTrace.Attempt trace) throws IOException {
+		return bindDomains(probe, row, route, trace, null);
+	}
+
+	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route,
+			LmdbNativePhysicalAccessTrace.Attempt trace, LmdbNativeLexicalCandidates.SubjectRestriction restriction)
+			throws IOException {
 		long[][] values = new long[keyDomains.length][];
 		int[] offsets = new int[keyDomains.length];
 		int[] lengths = new int[keyDomains.length];
@@ -1165,7 +1171,7 @@ final class LmdbNativeKernelBindings {
 				if (request.requirement != null) {
 					row.cancellation.check();
 				}
-				nativeDomain = adjacency == null ? null : readNativeDomain(adjacency, request);
+				nativeDomain = adjacency == null ? null : readNativeDomain(adjacency, request, restriction);
 				if (nativeDomain == null && request.requirement != null) {
 					throw new IOException("Certified key domain lost coverage during execution");
 				}
@@ -1214,12 +1220,18 @@ final class LmdbNativeKernelBindings {
 	}
 
 	private static BoundDomain readNativeDomain(NativeLmdbQuerySource.NativeAdjacency adjacency,
-			DomainRequest request) throws IOException {
+			DomainRequest request, LmdbNativeLexicalCandidates.SubjectRestriction restriction) throws IOException {
 		NativeLmdbQuerySource.NativeAdjacency.NeighborSlice borrowed = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
 		if (adjacency.borrowNeighbors(request.key, borrowed)) {
 			long[] borrowedValues = borrowed.values();
 			if (borrowedValues == null) {
 				return new BoundDomain(NO_DOMAIN_VALUES, 0, 0);
+			}
+			if (restriction != null && adjacency.runsNeighborOrdered()) {
+				BoundDomains reduced = restriction.beforeCopy(adjacency, 0, borrowed.length(), borrowed);
+				if (reduced != null) {
+					return new BoundDomain(reduced.values[0], 0, reduced.length(0));
+				}
 			}
 			return new BoundDomain(borrowedValues, borrowed.offset(), borrowed.length());
 		}
@@ -1233,6 +1245,12 @@ final class LmdbNativeKernelBindings {
 		long size = adjacency.size(handle);
 		if (size < 0L || size > Integer.MAX_VALUE) {
 			throw new java.io.IOException("native key domain is too large to materialize: " + size);
+		}
+		if (restriction != null && adjacency.runsNeighborOrdered()) {
+			BoundDomains reduced = restriction.beforeCopy(adjacency, handle, (int) size, null);
+			if (reduced != null) {
+				return new BoundDomain(reduced.values[0], 0, reduced.length(0));
+			}
 		}
 		long[] values = new long[(int) size];
 		int copied = 0;

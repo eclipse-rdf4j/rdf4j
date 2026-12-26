@@ -19,7 +19,6 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,6 +44,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
@@ -261,6 +261,65 @@ class LmdbOverlayFastPathQueryTest {
 						.containsExactlyInAnyOrderElementsOf(evaluate(connection, shape, false, false));
 			}
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void cleanMixedIntersectionPreparesTheIncomingMultiplicitySynopsis(boolean generated) {
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		var base = direct.publishedStateForTest().base();
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		assertThat(base.cachedNodeDomainPresence(incoming)).isNull();
+		Shape shape = nodeIntersection(generated);
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			assertThat(base.cachedNodeDomainSynopsis(incoming)).as("shared with datatype aggregates").isNotNull();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void liveOverlayRowsProveNodeMembershipWithoutReadingBasePredicates(boolean generated) {
+		Shape shape = nodeIntersection(generated);
+		commit(connection -> {
+			connection.add(A, P, C);
+			connection.add(E, P, E, G1, G2);
+		});
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(3L);
+			long before = CsfPageTestAccess.decodes();
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			assertThat(CsfPageTestAccess.decodes() - before).as(shape.strategy).isZero();
+		}
+
+		// A later tombstone invalidates the earlier witness. Restoring one graph restores exactly one node.
+		commit(connection -> connection.remove(E, P, E));
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(2L);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+		}
+		commit(connection -> connection.add(E, P, E, G1));
+		try (var connection = repository.getConnection()) {
+			var expected = evaluate(connection, shape, false, false);
+			assertThat(((Literal) expected.get(0).getValue("n")).longValue()).isEqualTo(3L);
+			assertThat(evaluate(connection, shape, true, true)).containsExactlyElementsOf(expected);
+			setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+			setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "false");
+			assertThat(evaluate(connection, SHAPES.get(3), true, true)).containsExactlyElementsOf(expected);
+		}
+	}
+
+	private Shape nodeIntersection(boolean generated) {
+		setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(generated));
+		setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
+		setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
+		setProperty("rdf4j.lmdb.kernelInterpreter.enabled", Boolean.toString(!generated));
+		String route = "irAggregateNodeDomainIntersection" + (generated ? "" : "Interpreted");
+		Shape shape = SHAPES.get(3);
+		return new Shape(shape.name, shape.query, route);
 	}
 
 	@Test
@@ -611,12 +670,14 @@ class LmdbOverlayFastPathQueryTest {
 		long keys = 4097L * 1024;
 		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
 				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
-					stubLargeDomain(binding, keys, BigInteger.ZERO);
+					stubLargeDomain(binding, keys, true);
 				})) {
 			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
 			assertThat(bindings.constructed()).as("no outgoing scan for a certified incoming domain").hasSize(1);
 			var incoming = bindings.constructed().get(0);
 			verify(incoming, never()).openPageCursor();
+			verify(incoming, never()).integerSum();
+			verify(incoming, never()).integerSum(false);
 			verify(incoming).keyAt(0);
 			verify(incoming).keyAt(keys - 1);
 			assertThat(domain).isNotNull();
@@ -631,7 +692,7 @@ class LmdbOverlayFastPathQueryTest {
 		long keys = 4097L * 1024;
 		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
 				var bindings = mockConstruction(LmdbDirectNativeAdjacency.class, (binding, context) -> {
-					stubLargeDomain(binding, keys, null);
+					stubLargeDomain(binding, keys, false);
 				})) {
 			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true)).isNull();
 			assertThat(bindings.constructed()).hasSize(2);
@@ -639,16 +700,48 @@ class LmdbOverlayFastPathQueryTest {
 		}
 	}
 
-	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, BigInteger total) {
+	private static void stubLargeDomain(LmdbDirectNativeAdjacency binding, long keys, boolean certified) {
 		when(binding.hasPageDirectory()).thenReturn(true);
 		when(binding.keysImplyNonEmptyRuns()).thenReturn(true);
 		when(binding.pageCount()).thenReturn(4097L);
 		when(binding.keyCount()).thenReturn(keys);
-		when(binding.integerSum()).thenReturn(total);
+		when(binding.hasOrderedIntegerBase()).thenReturn(certified);
 		when(binding.keyAt(0))
 				.thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 5_000_000));
 		when(binding.keyAt(keys - 1))
 				.thenReturn(ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 5_000_000));
+	}
+
+	@Test
+	void speculativeIntegerProofDeclinesLargeOutgoingOverlay() throws IOException {
+		var numbers = iri("many-subjects");
+		commit(connection -> {
+			for (int i = 0; i < 4097; i++) {
+				connection.add(iri("subject/" + i), numbers, VF.createLiteral(i));
+			}
+		});
+		long predicate = backing.valueStore().getId(numbers);
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision());
+				var outgoing = direct.bindRetainedAdjacency(view, predicate, true, true)) {
+			assertThat(outgoing.orderedIntegerDomain("posc")).isNull();
+			var domain = direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true);
+			assertThat(domain).isNotNull();
+			assertThat(domain.minValue()).isZero();
+			assertThat(domain.maxValue()).isEqualTo(4096);
+		}
+		// The previous generation's proof alone cannot cover a replacement.
+		commit(connection -> connection.add(A, numbers, VF.createLiteral("outside")));
+		try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+			assertThat(direct.orderedIntegerDomain(view, -1, predicate, -1, -1, TripleIndex.OBJ_IDX, true))
+					.as("optional planning must decline before traversing 4097 outgoing roots")
+					.isNull();
+		}
+		try (var connection = repository.getConnection();
+				var rows = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <" + numbers
+						+ "> ?v FILTER (?v >= 4095) }").evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("2");
+			assertThat(rows.hasNext()).isFalse();
+		}
 	}
 
 	@Test

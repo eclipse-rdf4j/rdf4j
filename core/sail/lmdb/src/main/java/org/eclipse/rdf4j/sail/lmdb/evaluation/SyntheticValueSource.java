@@ -867,6 +867,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 			}
 
 			@Override
+			public boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+					throws IOException {
+				return inner.prepareNodeDomainIntersection(outerBySubject, existsBySubject);
+			}
+
+			@Override
 			public NodeDomainIntersection nodeDomainIntersection(boolean leftBySubject, boolean rightBySubject)
 					throws IOException {
 				return inner.nodeDomainIntersection(leftBySubject, rightBySubject);
@@ -970,6 +976,21 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public double estimatedLiteralPageFraction(long predicate) {
+		return synthetic(predicate) ? 0 : delegate.estimatedLiteralPageFraction(predicate);
+	}
+
+	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		return !synthetic(predicate) && delegate.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
+		return synthetic(predicate) ? TrigramWork.UNKNOWN : delegate.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);
@@ -1020,6 +1041,26 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public AccessStatistics statistics(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public OptionalLong largestIncomingPredicate() {
+		return backingAccessMetadata().largestIncomingPredicate();
+	}
+
+	@Override
+	public OptionalLong incomingPairCount() {
+		return backingAccessMetadata().incomingPairCount();
+	}
+
+	@Override
+	public OptionalLong largestIncomingPredicate(int rank) {
+		return backingAccessMetadata().largestIncomingPredicate(rank);
+	}
+
+	@Override
+	public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().lexicalPostings(predicate, needle, lower);
 	}
 
 	@Override

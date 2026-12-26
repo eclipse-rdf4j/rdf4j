@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -73,7 +74,8 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 			final ValueExpr flagsArg = node.getFlagsArg();
 			if (flagsArg == null || flagsArg.toString().isEmpty()) {
 				// if we have no flags then we can not be in case insensitive mode
-				if (node.getPatternArg() instanceof ValueConstant vc) {
+				if (node.getPatternArg() instanceof ValueConstant vc
+						&& QueryEvaluationUtility.isSimpleLiteral(vc.getValue())) {
 					String regex = vc.getValue().stringValue();
 					final boolean anchoredAtStart = regex.startsWith("^");
 					final boolean anchoredAtEnd = regex.endsWith("$");
@@ -102,7 +104,7 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 		// If we are willing to peek in a Pattern object we could be sure
 		// this seems a valid start with no regexes marked as simple strings
 		private boolean plain(String potential) {
-			for (int not : new char[] { '?', '*', '+', '{', '|', '\\', '.', '[', ']', '&', '(', ')' }) {
+			for (int not : new char[] { '^', '$', '?', '*', '+', '{', '|', '\\', '.', '[', ']', '&', '(', ')' }) {
 				if (potential.indexOf(not) != -1) {
 					return false;
 				}
@@ -140,6 +142,12 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 		}
 
 		private void equalsCandidate(Regex node, String regex) {
+			// REGEX accepts language-tagged text and raises an error on IRIs. Equality with a simple
+			// string preserves both the value and error semantics only for a proven string operand.
+			if (!(node.getArg() instanceof Str || node.getArg() instanceof ValueConstant text
+					&& QueryEvaluationUtility.isSimpleLiteral(text.getValue()))) {
+				return;
+			}
 			final String potential = regex.substring(1, regex.length() - 1);
 			if (plain(potential) && mayConstructLiteralBeforeGraphMembership(node)) {
 				ValueConstant vc = new ValueConstant(vf.createLiteral(potential));

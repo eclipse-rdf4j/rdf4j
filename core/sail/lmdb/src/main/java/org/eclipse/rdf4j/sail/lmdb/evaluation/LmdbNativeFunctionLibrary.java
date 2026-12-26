@@ -16,8 +16,6 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.NO
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedCalendar.timezoneBits;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.temporal.IsoFields;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -186,6 +184,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 
@@ -547,13 +546,11 @@ final class LmdbNativeFunctionLibrary {
 			case QUARTER:
 				return integerResult((((bits >>> 13) & 0x0F) + 2) / 3);
 			case DAY_OF_WEEK:
+				return integerResult(KernelRuntime.packedDayOfWeek(bits));
 			case DAY_OF_YEAR:
+				return integerResult(KernelRuntime.packedDayOfYear(bits));
 			case WEEK:
-				LocalDate date = LocalDate.of((int) (bits & 0x1FFF), (int) ((bits >>> 13) & 15),
-						(int) ((bits >>> 17) & 31));
-				return integerResult(field == DateField.DAY_OF_WEEK ? date.getDayOfWeek().getValue()
-						: field == DateField.DAY_OF_YEAR ? date.getDayOfYear()
-								: date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
+				return integerResult(KernelRuntime.packedIsoWeek(bits));
 			case YEAR:
 				return integerResult(bits & 0x1FFF);
 			case MONTH:
@@ -612,24 +609,34 @@ final class LmdbNativeFunctionLibrary {
 			}
 			case TZ: {
 				int tzBits = timezoneBits(bits);
-				String tz;
-				if (tzBits == NO_TIMEZONE_BITS) {
-					tz = "";
-				} else {
-					int offsetMinutes = (tzBits - 64) * 15;
-					if (offsetMinutes == 0) {
-						tz = original != null && original.calendarHasNegativeZeroOffset() ? "-00:00" : "Z";
-					} else {
-						int minutes = Math.abs(offsetMinutes);
-						tz = (offsetMinutes < 0 ? "-" : "+") + pad2(minutes / 60) + ":" + pad2(minutes % 60);
-					}
-				}
+				String tz = tzBits == 64 && original != null && original.calendarHasNegativeZeroOffset()
+						? "-00:00"
+						: packedTimezone(tzBits);
 				return LmdbNativeValueCodec.DecodedValue.literal(tz, null,
 						CoreDatatype.XSD.STRING.getIri().stringValue(), CoreDatatype.XSD.STRING);
 			}
 			}
 			return null;
 		};
+	}
+
+	/** The lexical TZ result for a stored, validated packed value. Unused codes have no label. */
+	static String packedTimezone(int code) {
+		return ZoneLabels.LABELS[code];
+	}
+
+	private static final class ZoneLabels {
+		private static final String[] LABELS = new String[128];
+
+		static {
+			LABELS[NO_TIMEZONE_BITS] = "";
+			LABELS[64] = "Z";
+			for (int step = 1; step <= 56; step++) {
+				String offset = pad2(step / 4) + ":" + pad2(step % 4 * 15);
+				LABELS[64 + step] = "+" + offset;
+				LABELS[64 - step] = "-" + offset;
+			}
+		}
 	}
 
 	private static String pad2(int value) {

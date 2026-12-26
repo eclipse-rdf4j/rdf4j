@@ -197,6 +197,9 @@ class TripleStore implements Closeable {
 		boolean next(long[] contextAndCount) throws IOException;
 	}
 
+	// Native schedulers allow up to 64 workers and 16 ranges per worker.
+	private static final int MAX_RANK_PARTITIONS = 64 * 16;
+
 	/**
 	 * Emergency JVM switch for replacing the page-walking estimator with the RDF4J 5.3.2 cursor sampler. The value is
 	 * read when a {@link TripleStore} is constructed; only {@code true} disables page walking.
@@ -4893,6 +4896,11 @@ class TripleStore implements Closeable {
 		});
 	}
 
+	/** Look up the exact physical order on the reader's side of a background reindex cutover. */
+	TripleIndex indexNamed(Txn txn, String name) {
+		return selectGeneration(txn, selected -> indexNamed(selected, name));
+	}
+
 	private static TripleIndex indexNamed(IndexGeneration generation, String name) {
 		for (TripleIndex index : generation.indexes) {
 			if (index.toString().equals(name)) {
@@ -4984,8 +4992,10 @@ class TripleStore implements Closeable {
 		if (plan.usesAdjacency()) {
 			return null;
 		}
+		char[] fields = plan.index().getFieldSeq();
+		int rankWidth = fields[0] == 'p' && (fields[1] == 'o' || fields[1] == 's') ? tupleLength : 0;
 		List<byte[]> splitKeys = planBalancedSplitKeys(txnRef, plan.index(), subj, pred, obj, context, explicit,
-				targetPartitions);
+				targetPartitions, rankWidth);
 		if (splitKeys.isEmpty()) {
 			return new long[0][];
 		}
@@ -5024,7 +5034,7 @@ class TripleStore implements Closeable {
 			throw new IllegalArgumentException("adjacency row field must be subject or object: " + rowField);
 		}
 		List<byte[]> splitKeys = planBalancedSplitKeys(txnRef, plan.index(), subj, pred, obj, context, explicit,
-				targetSplits);
+				targetSplits, 0);
 		if (splitKeys.isEmpty()) {
 			return List.of();
 		}
@@ -5079,13 +5089,13 @@ class TripleStore implements Closeable {
 	}
 
 	/**
-	 * Recursive-bisection split planner: starting from the first and last existing key of the pattern's range, each
-	 * round snaps the interpolated midpoint of every adjacent boundary pair to an existing key, doubling the boundary
+	 * Use estimated ranks for predicate-first object runs when the pinned view supports them. Otherwise, starting from
+	 * the first and last existing keys, snap the midpoint of each interval to an existing key, doubling the boundary
 	 * count until {@code targetSplits} interior splits exist or a round makes no progress. Snapped keys are existing
 	 * keys, strictly ascending, strictly inside (firstKey, lastKey].
 	 */
 	private List<byte[]> planBalancedSplitKeys(Txn txnRef, TripleIndex index, long subj, long pred, long obj,
-			long context, boolean explicit, int targetSplits) throws IOException {
+			long context, boolean explicit, int targetSplits, int rankWidth) throws IOException {
 		List<byte[]> result = new ArrayList<>();
 		if (targetSplits < 1) {
 			return result;
@@ -5140,6 +5150,21 @@ class TripleStore implements Closeable {
 					return result;
 				}
 
+				// Subject and object IDs can have large gaps within one predicate. A numeric midpoint
+				// can land on the last key even when thousands of distinct rows precede it.
+				if (rankWidth > 0 && targetSplits < MAX_RANK_PARTITIONS) {
+					List<RankedRange> ranked = rankedPartitions(txnRef, index, explicit, firstKey, lastKey,
+							targetSplits + 1);
+					if (ranked != null) {
+						List<RankedRange> runs = alignRuns(ranked, rankWidth, cursor, keyBuf, keyData, valueData,
+								lastKey);
+						for (int i = 1; i < runs.size(); i++) {
+							result.add(runs.get(i).firstKey());
+						}
+						return result;
+					}
+				}
+
 				ArrayList<byte[]> boundaries = new ArrayList<>();
 				boundaries.add(firstKey);
 				boundaries.add(lastKey);
@@ -5176,10 +5201,14 @@ class TripleStore implements Closeable {
 						break;
 					}
 				}
-				// interior boundaries plus lastKey are valid split points (a split == lastKey yields a
-				// non-empty final partition holding exactly that key); firstKey is the scan start, not a split
-				for (int i = 1; i < boundaries.size() - 1 && result.size() < targetSplits; i++) {
-					result.add(boundaries.get(i));
+				// A bisection round can overshoot the requested number of cuts. Taking the first cuts
+				// would strand every surplus interval in the final range. Spread the cuts by interval
+				// rank, retaining the original snapped keys and excluding both endpoints.
+				int intervals = boundaries.size() - 1;
+				int partitions = Math.min(targetSplits, intervals - 1) + 1;
+				for (int i = 1; i < partitions; i++) {
+					int boundary = (int) (((long) i * intervals + partitions / 2) / partitions);
+					result.add(boundaries.get(boundary));
 				}
 				return result;
 			} finally {
@@ -5190,10 +5219,19 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	private List<RankedRange> rankedPartitions(Txn txn, TripleIndex index, boolean explicit, byte[] firstKey,
+			byte[] lastKey, int partitions) throws IOException {
+		if (exactIndexReader == null || !txn.isReadOnly()) {
+			return null;
+		}
+		try (var view = exactReadView(txn)) {
+			return view == null ? null : view.partitionByRank(index.getName(explicit), firstKey, lastKey, partitions);
+		}
+	}
+
 	private List<RankedRange> planScanRanges(Txn txnRef, TripleIndex index, long subj, long pred, long obj,
 			long context, boolean explicit, int targetPartitions, int tupleLength) throws IOException {
-		// At most 64 workers with 16 ranges per worker in the native schedulers. Bound hostile target sizes too.
-		targetPartitions = Math.min(targetPartitions, 64 * 16);
+		targetPartitions = Math.min(targetPartitions, MAX_RANK_PARTITIONS);
 		List<RankedRange> unsplit = List.of(new RankedRange(null, -1L));
 		if (targetPartitions < 2) {
 			return unsplit;
@@ -5250,16 +5288,10 @@ class TripleStore implements Closeable {
 				if (Arrays.equals(firstKey, lastKey)) {
 					return List.of(new RankedRange(firstKey, 1L));
 				}
-				if (exactIndexReader != null && txnRef.isReadOnly()) {
-					try (var view = exactReadView(txnRef)) {
-						if (view != null) {
-							List<RankedRange> ranked = view.partitionByRank(index.getName(explicit), firstKey, lastKey,
-									targetPartitions);
-							if (ranked != null) {
-								return alignRuns(ranked, tupleLength, cursor, keyBuf, keyData, valueData, lastKey);
-							}
-						}
-					}
+				List<RankedRange> ranked = rankedPartitions(txnRef, index, explicit, firstKey, lastKey,
+						targetPartitions);
+				if (ranked != null) {
+					return alignRuns(ranked, tupleLength, cursor, keyBuf, keyData, valueData, lastKey);
 				}
 
 				// An old reader can outlive both LMDB meta pages. Seek only on its own pinned cursor.

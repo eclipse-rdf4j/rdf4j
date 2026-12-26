@@ -192,6 +192,11 @@ final class LmdbNativePackedFtreeQuote {
 		return roots == null ? Double.NaN : roots.count;
 	}
 
+	static boolean streamsDriver(LmdbNativePackedFtree.Plan plan, RowState row, SlotPlan driver) {
+		Roots roots = roots(plan, row, row.boundMask());
+		return roots != null && !roots.eager && roots.coveredPattern == driver;
+	}
+
 	private static Roots roots(LmdbNativePackedFtree.Plan plan, RowState row, long boundMask) {
 		NodePlan root = plan.root;
 		if (row.slots[root.slot] != UNKNOWN) {

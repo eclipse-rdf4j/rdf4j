@@ -706,6 +706,7 @@ class LmdbNativeStructuralCountTest {
 			var a = vf.createIRI("urn:ex:left");
 			var b = vf.createIRI("urn:ex:right");
 			var sparse = vf.createIRI("urn:ex:sparse");
+			var unit = vf.createIRI("urn:ex:unit");
 			var g1 = vf.createIRI("urn:ex:g1");
 			var g2 = vf.createIRI("urn:ex:g2");
 			var x = vf.createIRI("urn:ex:x");
@@ -714,6 +715,9 @@ class LmdbNativeStructuralCountTest {
 				var root = vf.createIRI("urn:ex:outer" + i);
 				connection.add(root, a, x, g1);
 				connection.add(root, a, x, g2);
+				if (i < 224) {
+					connection.add(root, unit, x, g1);
+				}
 				if (i % 2 == 1) {
 					connection.add(root, sparse, x, g1);
 					connection.add(root, sparse, x, g2);
@@ -730,6 +734,7 @@ class LmdbNativeStructuralCountTest {
 			String optional = "?s :left ?a OPTIONAL { ?s :right ?b }";
 			String exists = "?s :left ?a FILTER EXISTS { ?s :right ?b }";
 			String minus = "?s :left ?a MINUS { ?s :right ?b }";
+			String unitOptional = "?s :left ?a OPTIONAL { ?s :unit ?b }";
 			int total = 192 * 6 + 65 * 2;
 			checkFallback(connection, "?s :left ?a MINUS { ?other :right ?b }", 514);
 			checkFallback(connection, "GRAPH :g1 { " + optional + " }", 257);
@@ -741,6 +746,9 @@ class LmdbNativeStructuralCountTest {
 					checkStarRoute(connection, optional, backend, total, 257, route);
 					checkStarRoute(connection, exists, backend, 384, 192, route);
 					checkStarRoute(connection, minus, backend, 130, 65, route);
+					checkStarRoute(connection, unitOptional, backend, 514, 257, route);
+					checkStarRoute(connection, "?s :unit ?a FILTER EXISTS { ?s :right ?b }", backend, 192, 192, route);
+					checkStarRoute(connection, "?s :unit ?a MINUS { ?s :right ?b }", backend, 32, 32, route);
 					checkStarRoute(connection, "?s :left ?a OPTIONAL { ?s :sparse ?b }", backend,
 							128 * 4 + 129 * 2, 257, route);
 					checkStarRoute(connection, "?s :left ?a MINUS { ?s :sparse ?b }", backend,
@@ -749,7 +757,10 @@ class LmdbNativeStructuralCountTest {
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			try {
+				connection.begin();
 				connection.add(vf.createIRI("urn:ex:outer256"), b, x, g2);
+				connection.add(vf.createIRI("urn:ex:outer192"), unit, x, g2);
+				connection.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 				for (boolean compiled : new boolean[] { false, true }) {
@@ -757,6 +768,7 @@ class LmdbNativeStructuralCountTest {
 					String backend = compiled ? "Generated" : "Interpreted";
 					checkStar(connection, minus, backend, 128, 0);
 					checkStar(connection, exists, backend, 386, 0);
+					checkStar(connection, unitOptional, backend, 516, 0);
 				}
 			} finally {
 				AdjacencyEngagementTestAccess.eagerFolding(store, true);
@@ -892,6 +904,79 @@ class LmdbNativeStructuralCountTest {
 					.containsPattern("structuralCountCopiedRowsActual=0\\b")
 					.containsPattern("structuralCountBatchRowsActual=0\\b")
 					.containsPattern("structuralCountPageNeighborsActual=0\\b");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void sharedRanksRespectPinnedWeightsRollbackAndRebuild() {
+		try (var reader = repository.getConnection(); var writer = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var a = vf.createIRI("urn:ex:rankA");
+			var b = vf.createIRI("urn:ex:rankB");
+			var x = vf.createIRI("urn:ex:one");
+			var y = vf.createIRI("urn:ex:two");
+			var graph = vf.createIRI("urn:ex:g2");
+			var edited = vf.createIRI("urn:ex:shared0");
+			writer.begin();
+			int expected = 0;
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:ex:shared" + i);
+				writer.add(subject, a, x);
+				writer.add(subject, b, y);
+				if (i % 2 == 0) {
+					writer.add(subject, a, y);
+				}
+				if (i % 3 == 0) {
+					writer.add(subject, b, y, graph);
+				}
+				expected += (i % 2 == 0 ? 2 : 1) * (i % 3 == 0 ? 2 : 1);
+			}
+			writer.commit();
+			var store = (LmdbStore) repository.getSail();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s :rankA ?x ; :rankB ?y";
+			assertThat(count(body, "nestedLoop")).isEqualTo(expected);
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkSharedRanks(reader, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.rollback();
+			checkSharedRanks(writer, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.commit();
+			checkSharedRanks(reader, body, expected, false);
+			checkSharedRanks(writer, body, expected - 2, false);
+			reader.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			checkSharedRanks(writer, body, expected - 2, true);
+		}
+	}
+
+	private static void checkSharedRanks(SailRepositoryConnection connection, String body, int expected,
+			boolean shared) {
+		for (boolean compiled : new boolean[] { false, true }) {
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + LmdbNativeStructuralCount.SERIAL)
+					.contains("structuralCount" + (compiled ? "Generated" : "Interpreted") + "EntriesActual=1");
+			if (shared) {
+				assertThat(plan).contains("structuralCountCopiedRowsActual=0")
+						.containsPattern("structuralCountAlignedBatchesActual=[1-9]");
+			}
 		}
 	}
 

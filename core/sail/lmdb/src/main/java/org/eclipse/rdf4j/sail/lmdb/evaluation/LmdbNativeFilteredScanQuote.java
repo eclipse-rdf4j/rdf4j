@@ -118,8 +118,8 @@ final class LmdbNativeFilteredScanQuote {
 		this.prefix = prefix;
 	}
 
-	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row) {
-		if (row.source == null || !(plan instanceof FilterPlan)
+	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row, boolean elided) {
+		if (row.source == null || !elided && !(plan instanceof FilterPlan)
 				&& !(plan instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length > 0)) {
 			return null;
 		}
@@ -130,15 +130,20 @@ final class LmdbNativeFilteredScanQuote {
 		}
 		var direction = LmdbNativeFilteredScan.choose(plan, row, prefix == null ? 0L : prefix.inputs,
 				prefix == null ? 0L : prefix.matches);
+		if (elided && direction == null) {
+			return null;
+		}
 		if (direction == null
 				&& !(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
 				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row)) {
 			return null;
 		}
 		SlotPlan input = plan;
-		double pass = Double.NaN;
+		double pass = elided ? 1D : Double.NaN;
 		while (input instanceof FilterPlan filter) {
-			pass = combine(pass, passFraction(filter.filter));
+			pass = combine(pass, Double.isFinite(filter.snapshotPassFraction)
+					? filter.snapshotPassFraction
+					: passFraction(filter.filter));
 			input = filter.arg;
 		}
 		if (input instanceof MultiJoinPlan join) {
@@ -148,6 +153,12 @@ final class LmdbNativeFilteredScanQuote {
 			input = join.children[0];
 		}
 		double rows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+		if (direction != null && direction.posting() != null && rows > 0D && Double.isFinite(rows)) {
+			// Each rejected object accounts for at least one statement. Price all other predicates as
+			// possible hits. This estimate cannot prove emptiness or reduce the full-scan ceiling.
+			double possible = Math.max(0D, rows - direction.posting().savedRoots()) / rows;
+			pass = Double.isFinite(pass) ? Math.min(pass, possible) : possible;
+		}
 		if (row.runtimePlan != null) {
 			row.runtimePlan.filteredScanEstimate(prefix == null ? rows : Math.max(rows, prefix.inputs), pass,
 					prefix == null ? 0L : prefix.inputs,
@@ -237,8 +248,32 @@ final class LmdbNativeFilteredScanQuote {
 					&& (direction.pattern().p.isConstant() || LmdbWildcardPredicateBatch.enabled());
 			boolean fused = oriented && direction.rootFilters() == direction.filters().size();
 			boolean same = !oriented || direction.bySubject() && direction.rootFilters() == 0;
-			proposal.withCostQuote(quote(original.startup(), scaled(original.streaming()), candidates, pass,
-					fused ? 1 : width, fused ? first : 1, fused ? direction.run() : 1D, batch, fused,
+			var startup = original.startup();
+			var streaming = scaled(original.streaming());
+			double inspected = candidates;
+			double residualPass = pass;
+			double meanRun = fused ? direction.run() : 1D;
+			if (fused && direction.posting() != null) {
+				startup = startup.plus(direction.posting().setup());
+				// Only the batch seek skips whole runs. Preserve the common expected output population
+				// when scaling its input work, including the cost of packing and returning every match.
+				inspected = Math.min(candidates, Math.max(1D, candidates - direction.posting().savedRoots()));
+				residualPass = Math.min(1D, pass * candidates / inspected);
+				// A surviving ID may have many more subjects than a skipped ID. Bound only
+				// the expected object checks for this posting route, never its output or fallback.
+				long pairs = row.source.accessMetadata().incomingPairCount().orElse(-1);
+				if (pairs >= direction.posting().savedRoots()) {
+					long upper = pairs - direction.posting().savedRoots();
+					meanRun = Math.max(meanRun, inspected / Math.max(1L, upper));
+					if (row.runtimePlan != null) {
+						row.runtimePlan.lexicalCandidatePairsUpper(upper);
+					}
+				}
+				streaming = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(), streaming,
+						inspected / candidates);
+			}
+			proposal.withCostQuote(quote(startup, streaming, inspected, residualPass,
+					fused ? 1 : width, fused ? first : 1, meanRun, batch, fused,
 					same ? prefix : null, first, Feature.GENERATED_ROW,
 					LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero()));
 		}

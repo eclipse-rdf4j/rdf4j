@@ -501,6 +501,19 @@ final class LmdbNativeProducerSchedule {
 		return site != null && site.filter() >= 0 && programs.get(ROOT).size() == 1;
 	}
 
+	/** Only the first reusable test on an incoming root can prune before the wildcard loop. */
+	int wildcardFilter() {
+		boolean incoming = producer instanceof EnumerateWildcard wildcard && !wildcard.bySubject
+				|| producer instanceof EnumerateAdjKeys keys && keys.wildcard && !keys.bySubject;
+		if (incoming && layout.rootCol >= 0 && instructionGrains.length > 0 && instructionGrains[0] == ROOT
+				&& programs.get(ROOT).getFirst() instanceof FilterValue filter && filter.reusable
+				&& filter.args.length == 1 && filter.args[0].kind == Operand.COL
+				&& filter.args[0].index == layout.rootCol) {
+			return filter.filterId;
+		}
+		return -1;
+	}
+
 	PageSite pageSite(Kernel kernel) {
 		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.keyCol < 0) {
 			return null;

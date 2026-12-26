@@ -30,6 +30,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.temporal.IsoFields;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -47,9 +50,12 @@ import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
@@ -88,6 +94,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentNode;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -672,6 +679,681 @@ class LmdbNativeKernelIrEmitterTest {
 	private static long orderedIntId(long value) {
 		return org.eclipse.rdf4j.sail.lmdb.ValueIds.createId(org.eclipse.rdf4j.sail.lmdb.ValueIds.T_ORD_INTEGER,
 				value + org.eclipse.rdf4j.sail.lmdb.ValueIds.ORDERED_BIAS);
+	}
+
+	@Test
+	void packedLengthsRebindAllCodePointMasks() throws Exception {
+		var labels = List.of("", "a", "a\0", "abc", "abcd", "abcde", "abcdef", "éa", "😀", "a😀b", "ééé", "界界");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var instruction = new KernelScalar.PackedLength(0);
+		var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+		var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+		String source = LmdbNativeKernelEmitter.emit(ir);
+		assertTrue(source.contains("Long.bitCount("));
+		assertFalse(source.contains("hooks.testScalar("));
+		var execution = KernelCompilationTestSupport.compile(ir);
+		try {
+			for (int mask = 0; mask < 128; mask++) {
+				long[] cuts = { mask };
+				execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+				long[] output = new long[1];
+				for (int i = 0; i < ids.length; i++) {
+					String label = labels.get(i);
+					boolean match = (mask & (1 << label.codePointCount(0, label.length()))) != 0;
+					assertEquals(match, instruction.test(ids[i], cuts));
+					if (match) {
+						assertEquals(1, execution.fill(output, 1));
+						assertEquals(ids[i], output[0]);
+					}
+				}
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+		}
+	}
+
+	@Test
+	void comparesCodePointLengthsWithoutScalarHooks() throws Exception {
+		var labels = List.of("", "a", "a\0", "é", "e\u0301", "😀", "界界", "abcdef");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		int[] lengths = labels.stream().mapToInt(label -> label.codePointCount(0, label.length())).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var op : CompareOp.values()) {
+			var comparison = new KernelScalar.BoundedIntegerPair(op, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					comparison);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertTrue(keys.add(ir.shapeKey()));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("Long.bitCount((a0 >>> 15)"));
+			assertTrue(source.contains("Long.bitCount((a1 >>> 15)"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var expected = new ArrayList<long[]>();
+			for (int x = 0; x < ids.length; x++) {
+				for (int y = 0; y < ids.length; y++) {
+					if (LmdbNativeExpressionOps.compareOrdering(Integer.compare(lengths[x], lengths[y]), op)) {
+						expected.add(new long[] { ids[x], ids[y] });
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(ids, ids).hooks(null)), rows, "generated " + op);
+			assertRows(runInterpreted(ir, context().domains(ids, ids).hooks(null), 1), rows, "interpreted " + op);
+		}
+	}
+
+	@Test
+	void variableStringNeedlesRespectBothLengthsWithoutScalarHooks() throws Exception {
+		var labels = List.of("", "\0", "a", "b", "a\0", "\0a", "a\0b", "abcdef", "f", "😀", "a😀b", "東京", "京");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var kind : List.of(NativeLexicalOps.Kind.STARTS, NativeLexicalOps.Kind.ENDS,
+				NativeLexicalOps.Kind.CONTAINS)) {
+			for (int text = 0; text <= 1; text++) {
+				var test = new KernelScalar.StringPair(kind, text, 1 - text);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+						test);
+				var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter),
+						emit(0, 1));
+				assertTrue(keys.add(ir.shapeKey()));
+				assertFalse(LmdbNativeKernelEmitter.emit(ir).contains("hooks.testScalar("));
+				var expected = new ArrayList<long[]>();
+				for (int x = 0; x < ids.length; x++) {
+					for (int y = 0; y < ids.length; y++) {
+						String label = labels.get(text == 0 ? x : y);
+						String needle = labels.get(text == 0 ? y : x);
+						boolean match = switch (kind) {
+						case STARTS -> label.startsWith(needle);
+						case ENDS -> label.endsWith(needle);
+						case CONTAINS -> label.contains(needle);
+						default -> throw new AssertionError(kind);
+						};
+						if (match) {
+							expected.add(new long[] { ids[x], ids[y] });
+						}
+					}
+				}
+				long[][] rows = expected.toArray(long[][]::new);
+				assertRows(run(ir, context().domains(ids, ids).hooks(null)), rows, "generated " + test);
+				assertRows(runInterpreted(ir, context().domains(ids, ids).hooks(null), 1), rows, "interpreted " + test);
+			}
+		}
+	}
+
+	@Test
+	void packedStringOperationsRebindBytesWithoutTestingPadding() throws Exception {
+		var labels = List.of("", "a", "b", "\0", "\0a", "a\0", "a\0b", "abcdef", "éa", "😀");
+		long[] ids = labels.stream().mapToLong(label -> {
+			var data = NativePackedLexical.compile(NativeLexicalOps.Kind.CONTAINS, label);
+			return ValueIds.createId(ValueIds.T_SHORTSTRING, (data.needle() << 8) | data.width());
+		}).toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		String previous = null;
+		for (var kind : List.of(NativeLexicalOps.Kind.STARTS, NativeLexicalOps.Kind.ENDS,
+				NativeLexicalOps.Kind.CONTAINS)) {
+			var instruction = new KernelScalar.PackedString(kind, 1, 0);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("a0 >>>") && source.contains("c0"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (String needle : List.of("\0", "a", "b")) {
+					long[] cuts = { needle.charAt(0) };
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						String label = labels.get(i);
+						boolean match = switch (kind) {
+						case STARTS -> label.startsWith(needle);
+						case ENDS -> label.endsWith(needle);
+						case CONTAINS -> label.contains(needle);
+						default -> throw new AssertionError(kind);
+						};
+						assertEquals(match, instruction.test(ids[i], cuts));
+						if (match) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void decimalScaleMasksSpecializeCodeAndRebindThresholds() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var operand = new Operand[] { Operand.col(0) };
+		var domain = new EnumerateDomain(0, 0);
+		String previous = null;
+		for (int scales : List.of(4, 31)) {
+			var decimal = new KernelScalar.PackedDecimal(scales, CompareOp.GE, 0);
+			var ir = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, decimal)), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains(decimal.javaExpression()));
+			assertTrue(decimal.javaExpression().contains("a0 >>> 16"));
+			assertEquals(scales == 31, decimal.javaExpression().contains(" * "));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				long[] ids = { Values.packCompactExact(-12, 2, true), Values.packCompactExact(12, 2, true),
+						Values.packCompactExact(2, scales == 31 ? 0 : 2, true) };
+				long[] keys = scales == 31 ? new long[] { -1200, 1200, 20000 } : new long[] { -12, 12, 2 };
+				for (long threshold : new long[] { -12, 0, 12, 13, 1201 }) {
+					long[] constants = { threshold };
+					execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						assertEquals(keys[i] >= threshold, decimal.test(ids[i], constants));
+						if (keys[i] >= threshold) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void promotedDecimalKernelsRebindFloatingThresholds() throws Exception {
+		var values = List.of("-140737488355328", "-0.0001", "0.0", "0.1", "1.20", "1.200", "16777216.0",
+				"16777217.0", "16777217.0001", "140737488355327").stream().map(BigDecimal::new).toList();
+		long[] ids = values.stream()
+				.mapToLong(
+						value -> Values.packCompactExact(value.unscaledValue().longValueExact(), value.scale(), true))
+				.toArray();
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (boolean single : List.of(true, false)) {
+			for (var op : CompareOp.values()) {
+				var decimal = new KernelScalar.PromotedDecimal(31, single, op, 0);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, decimal);
+				var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				assertTrue(keys.add(ir.shapeKey()));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains(decimal.javaExpression()));
+				assertTrue(source.contains("Double.longBitsToDouble(c0)"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (double cut : new double[] { 16777216, 0.1, -0.0, 1.2, Double.NaN, Double.NEGATIVE_INFINITY,
+							Double.POSITIVE_INFINITY, 16777216 }) {
+						double threshold = single ? (float) cut : cut;
+						long[] constants = { Double.doubleToRawLongBits(threshold) };
+						execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (int i = 0; i < ids.length; i++) {
+							double value = single ? values.get(i).floatValue() : values.get(i).doubleValue();
+							boolean expected = LmdbNativeExpressionOps.compareDoubleValues(value, threshold, op);
+							assertEquals(expected, decimal.test(ids[i], constants));
+							if (expected) {
+								assertEquals(1, execution.fill(output, 1));
+								assertEquals(ids[i], output[0]);
+							}
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	void negationSeparatesKernelShapesAndRebindsTheOperand() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);
+		var not = new KernelScalar.PackedNot(below);
+		var domain = new EnumerateDomain(0, 0);
+		var operand = new Operand[] { Operand.col(0) };
+		var original = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, below)), emit(0));
+		var ir = new Kernel(1, List.of(domain, new FilterValue(0, operand, true, null, binding, not)), emit(0));
+		assertNotEquals(original.shapeKey(), ir.shapeKey());
+		assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("!(((a0 >> 7) < c0))"));
+		var execution = KernelCompilationTestSupport.compile(ir);
+		try {
+			long[] ids = { orderedIntId(-1), orderedIntId(0), orderedIntId(1) };
+			for (int threshold : List.of(-1, 0, 1, 2)) {
+				long[] constants = { ValueIds.ORDERED_BIAS + threshold };
+				execution.bind(context().constants(constants).domains(ids).hooks(null).build());
+				long[] output = new long[1];
+				for (int i = 0; i < ids.length; i++) {
+					assertEquals(i - 1 >= threshold, not.test(ids[i], constants));
+					if (i - 1 >= threshold) {
+						assertEquals(1, execution.fill(output, 1));
+						assertEquals(ids[i], output[0]);
+					}
+				}
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+		}
+	}
+
+	@Test
+	void packedJunctionsKeyOperatorsAndRebindAllCuts() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var below = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.LT, 0);
+		var above = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, CompareOp.GE, 1);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { orderedIntId(-1), orderedIntId(0), orderedIntId(1) };
+		String previous = null;
+		for (boolean and : List.of(false, true)) {
+			var instruction = new KernelScalar.PackedJunction(and, below, above);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			assertNotEquals(previous, ir.shapeKey());
+			previous = ir.shapeKey();
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("((a0 >> 7) < c0)" + (and ? " && " : " || ") + "((a0 >> 7) >= c1)"));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long[] cuts : List.of(new long[] { bias, bias + 1 }, new long[] { bias + 1, bias })) {
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						long value = bias + i - 1;
+						boolean match = and ? value < cuts[0] && value >= cuts[1] : value < cuts[0] || value >= cuts[1];
+						assertEquals(match, instruction.test(ids[i], cuts));
+						if (match) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void packedComparisonTreeKeysArgumentPositions() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		int type = ValueIds.T_ORD_INTEGER;
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { ValueIds.createId(type, bias - 1), ValueIds.createId(type, bias),
+				ValueIds.createId(type, bias + 1) };
+		var keys = new LinkedHashSet<String>();
+		for (int pivot : List.of(0, 1)) {
+			var test = new KernelScalar.PairJunction(true, new KernelScalar.OrderedPair(CompareOp.LT),
+					new KernelScalar.OrderedPair(CompareOp.LT, type, type, 0, false, pivot, 2));
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1), Operand.col(2) },
+					true, null, binding, test);
+			var ir = new Kernel(3, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1),
+					new EnumerateDomain(2, 2), filter), emit(0, 1, 2));
+			assertTrue(keys.add(ir.shapeKey()));
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("(a" + pivot + " >> 7) < (a2 >> 7)"));
+			var expected = new ArrayList<long[]>();
+			for (long x : ids) {
+				for (long y : ids) {
+					for (long z : ids) {
+						if (x < y && (pivot == 0 ? x : y) < z) {
+							expected.add(new long[] { x, y, z });
+						}
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(ids, ids, ids).hooks(null)), rows, "generated " + pivot);
+			assertRows(runInterpreted(ir, context().domains(ids, ids, ids).hooks(null), 1), rows,
+					"interpreted " + pivot);
+		}
+	}
+
+	@Test
+	void orderedIntegerPairUsesBothPayloadsAndKeysTheOperator() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] left = { ValueIds.createId(ValueIds.T_ORD_INTEGER, 0),
+				ValueIds.createId(ValueIds.T_ORD_INT, bias), ValueIds.createId(ValueIds.T_ORD_LONG, bias * 2 - 1) };
+		long[] right = { ValueIds.createId(ValueIds.T_ORD_SHORT, bias - 1),
+				ValueIds.createId(ValueIds.T_ORD_BYTE, bias), ValueIds.createId(ValueIds.T_ORD_INTEGER, bias + 1) };
+		var keys = new ArrayList<String>();
+		for (var op : CompareOp.values()) {
+			var instruction = new KernelScalar.OrderedPair(op);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					instruction);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertFalse(keys.contains(ir.shapeKey()));
+			keys.add(ir.shapeKey());
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("(a0 >> 7) " + symbol + " (a1 >> 7)"));
+			var expected = new ArrayList<long[]>();
+			for (long x : left) {
+				for (long y : right) {
+					if (LmdbNativeExpressionOps.compareOrdering(ValueIds.compareOrderedIntegers(x, y), op)) {
+						expected.add(new long[] { x, y });
+					}
+				}
+			}
+			long[][] rows = expected.toArray(long[][]::new);
+			assertRows(run(ir, context().domains(left, right).hooks(null)), rows, "generated " + op);
+			assertRows(runInterpreted(ir, context().domains(left, right).hooks(null), 1), rows, "interpreted " + op);
+		}
+	}
+
+	@Test
+	void literalPairKernelShapeIncludesBothEncodingsAndDecimalScales() {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		var keys = new LinkedHashSet<String>();
+		for (var pair : List.of(new KernelScalar.OrderedPair(CompareOp.LE),
+				new KernelScalar.BoundedIntegerPair(CompareOp.LE, 0, 1),
+				new KernelScalar.BoundedIntegerPair(CompareOp.LE, 1, 0),
+				new KernelScalar.BoundedIntegerPair(null, CompareOp.LE, 0, 1, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.MONTH, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 8),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 1, 0,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.GE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_FLOAT, 0),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_BOOLEAN, ValueIds.T_BOOLEAN, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_ORD_INTEGER, 31),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 1),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_DECIMAL, 30),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_FLOAT, 30),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_DECIMAL, 30),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_DOUBLE, 30),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_ORD_INTEGER, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_FLOAT, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_ORD_INTEGER, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_FLOAT, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_FLOAT, ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_FLOAT, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DOUBLE, ValueIds.T_DOUBLE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATE, ValueIds.T_DATE, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATETIME, ValueIds.T_DATETIME, 0),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DATETIME, ValueIds.T_DATETIME, 0, true),
+				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_SHORTSTRING, ValueIds.T_SHORTSTRING, 0))) {
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
+					pair);
+			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
+			assertTrue(keys.add(ir.shapeKey()), pair.toString());
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(pair.javaExpression()));
+			assertFalse(source.contains("hooks.testScalar("));
+		}
+	}
+
+	@Test
+	void promotedEqualityRebindsBothIntegerCuts() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bias = ValueIds.ORDERED_BIAS;
+		long[] ids = { ValueIds.createId(ValueIds.T_ORD_LONG, bias - 1),
+				ValueIds.createId(ValueIds.T_ORD_INT, bias), ValueIds.createId(ValueIds.T_ORD_INTEGER, bias + 1) };
+		for (var op : List.of(CompareOp.EQ, CompareOp.NE)) {
+			var instruction = new KernelScalar.PackedComparison(ValueIds.T_ORD_INTEGER, op, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains("(a0 >> 7) >= c0 && (a0 >> 7) < c1"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long[] cuts : List.of(new long[] { bias - 1, bias + 1 }, new long[] { bias, bias },
+						new long[] { bias, bias + 2 })) {
+					execution.bind(context().constants(cuts).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (long id : ids) {
+						if (instruction.test(id, cuts)) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(id, output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void floatingComparisonsUsePrimitiveOperators() throws Exception {
+		for (var type : List.of(CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE)) {
+			boolean single = type == CoreDatatype.XSD.FLOAT;
+			double[] values = { Double.NEGATIVE_INFINITY, -12.75, 0, single ? -0.0 : Double.MIN_VALUE,
+					single ? Float.MIN_VALUE : 1.5, 16777216, Double.POSITIVE_INFINITY, Double.NaN };
+			long[] ids = new long[values.length];
+			for (int i = 0; i < values.length; i++) {
+				ids[i] = Values.packCanonicalNumber(type, null, values[i], true);
+				assertTrue(ids[i] != 0);
+			}
+			for (var op : CompareOp.values()) {
+				var instruction = new KernelScalar.PackedComparison(single ? ValueIds.T_FLOAT : ValueIds.T_DOUBLE, op,
+						0);
+				var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+				Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains(single ? "Float.intBitsToFloat" : "a0 >>> 54"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (double threshold : values) {
+						long bits = Double.doubleToRawLongBits(threshold);
+						execution.bind(context().constants(bits).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (int i = 0; i < ids.length; i++) {
+							boolean expected = LmdbNativeExpressionOps.compareDoubleValues(values[i], threshold, op);
+							assertEquals(expected, instruction.test(ids[i], new long[] { bits }));
+							if (expected) {
+								assertEquals(1, execution.fill(output, 1));
+								assertEquals(ids[i], output[0]);
+							}
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	void derivedFieldsMatchEverySupportedCivilDate() {
+		for (var date = LocalDate.of(1, 1, 1); date.getYear() <= 8191; date = date.plusDays(1)) {
+			long bits = date.getYear() | (long) date.getMonthValue() << 13 | (long) date.getDayOfMonth() << 17
+					| 1023L << 39 | 64L << 49;
+			long id = ValueIds.createId(ValueIds.T_DATETIME, bits);
+			if (KernelScalar.CalendarField.EPOCH_MILLIS.extract(id) != date.toEpochDay() * 86400000L
+					|| KernelScalar.CalendarField.QUARTER.extract(id) != date.get(IsoFields.QUARTER_OF_YEAR)
+					|| KernelScalar.CalendarField.DAY_OF_YEAR.extract(id) != date.getDayOfYear()
+					|| KernelScalar.CalendarField.DAY_OF_WEEK.extract(id) != date.getDayOfWeek().getValue()
+					|| KernelScalar.CalendarField.WEEK.extract(id) != date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)) {
+				throw new AssertionError("Derived calendar mismatch on " + date);
+			}
+		}
+	}
+
+	@Test
+	void derivedFieldKernelsRebindWithoutScalarHooks() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		long bits = 2021L | 1L << 13 | 1L << 17 | 1023L << 39 | 64L << 49;
+		long id = ValueIds.createId(ValueIds.T_DATETIMESTAMP, bits);
+		for (var field : List.of(KernelScalar.CalendarField.WEEK, KernelScalar.CalendarField.DAY_OF_YEAR,
+				KernelScalar.CalendarField.DAY_OF_WEEK, KernelScalar.CalendarField.QUARTER,
+				KernelScalar.CalendarField.EPOCH, KernelScalar.CalendarField.EPOCH_MILLIS)) {
+			var instruction = new KernelScalar.PackedField(field, CompareOp.EQ, false, 0, -1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(field.expression("a0")));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				long answer = field.extract(id);
+				for (long cut : new long[] { answer, answer + 1, answer }) {
+					execution.bind(context().constants(cut).domains(new long[] { id }).hooks(null).build());
+					var output = new long[1];
+					assertEquals(cut == answer ? 1 : 0, execution.fill(output, 1));
+					if (cut == answer) {
+						assertEquals(id, output[0]);
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void calendarFieldCodeRebindsMembershipAndMillisecondCuts() throws Exception {
+		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49 | 15L << 33;
+		long[] ids = { ValueIds.createId(ValueIds.T_DATETIME, civil | 1000L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 1001L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 1023L << 39),
+				ValueIds.createId(ValueIds.T_DATETIME, civil | 999L << 39) };
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		for (boolean members : List.of(true, false)) {
+			var instruction = members
+					? new KernelScalar.PackedField(KernelScalar.CalendarField.MONTH, CompareOp.EQ, true, 0, -1)
+					: new KernelScalar.PackedField(KernelScalar.CalendarField.SECONDS, CompareOp.GE, false, 0, -1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(members ? "1L << ((a0 >>> 20)" : "a0 >>> 46"));
+			assertFalse(source.contains("hooks.testScalar("));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (long cut : members ? new long[] { 2, 4, 8 } : new long[] { 15000, 15001, 15999, 16000 }) {
+					execution.bind(context().constants(cut).domains(ids).hooks(null).build());
+					long[] output = new long[1];
+					for (int i = 0; i < ids.length; i++) {
+						boolean keep = members ? cut == 4 : (i == 3 ? 15999 : 15000) >= cut;
+						assertEquals(keep, instruction.test(ids[i], new long[] { cut }));
+						if (keep) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(ids[i], output[0]);
+						}
+					}
+					assertEquals(0, execution.fill(output, 1));
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void calendarWindowRebindsBothMaskAndBaseWithoutShiftAliasing() throws Exception {
+		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+		for (var field : List.of(KernelScalar.CalendarField.YEAR, KernelScalar.CalendarField.SECONDS)) {
+			var instruction = new KernelScalar.PackedField(field, CompareOp.EQ, true, 0, 1);
+			var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+			var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+			String source = LmdbNativeKernelEmitter.emit(ir);
+			assertTrue(source.contains(" & ~63L) == 0L"));
+			assertFalse(source.contains("hooks.testScalar("));
+			long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49 | 15L << 33 | 250L << 39;
+			long id = ValueIds.createId(ValueIds.T_DATETIME, civil);
+			long key = field == KernelScalar.CalendarField.YEAR ? 2024 : 15250;
+			for (long offset : new long[] { -64, -1, 0, 1, 63, 64, 127 }) {
+				for (long mask : new long[] { 1, Long.MIN_VALUE, -1 }) {
+					// Reuse compiled code, with one cursor per binding as in production.
+					var execution = KernelCompilationTestSupport.compile(ir.className(), source);
+					try {
+						long[] constants = { mask, key - offset };
+						boolean keep = offset >= 0 && offset < 64 && (mask & (1L << offset)) != 0;
+						assertEquals(keep, instruction.test(id, constants));
+						execution.bind(context().constants(constants).domains(new long[] { id }).hooks(null).build());
+						assertEquals(keep ? 1 : 0, execution.fill(new long[1], 1),
+								field + " offset " + offset + " mask " + mask + " " + instruction.javaExpression());
+						assertEquals(0, execution.fill(new long[1], 1));
+					} finally {
+						execution.close();
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void calendarComparisonBindsThresholdsOutsideGeneratedCode() throws Exception {
+		long civil = 2024L | 2L << 13 | 29L << 17 | 64L << 49;
+		for (int type : new int[] { ValueIds.T_DATE, ValueIds.T_DATETIME, ValueIds.T_DATETIMESTAMP }) {
+			long time = type == ValueIds.T_DATE ? 0L : 23L << 22 | 59L << 27 | 47L << 33;
+			long[] ids = type == ValueIds.T_DATE
+					? new long[] { ValueIds.createId(type, civil - (1L << 17) + (1023L << 39)),
+							ValueIds.createId(type, civil + (1023L << 39)) }
+					: new long[] { ValueIds.createId(type, civil - (1L << 17) + time),
+							ValueIds.createId(type, civil + time),
+							ValueIds.createId(type, civil + time + (1000L << 39)),
+							ValueIds.createId(type, civil + time + (1001L << 39)),
+							ValueIds.createId(type, civil + time + (1023L << 39)),
+							ValueIds.createId(type, civil + time + (999L << 39)) };
+			long key = LmdbNativePackedCalendar.orderKey(type, civil + time);
+			for (CompareOp op : CompareOp.values()) {
+				var instruction = new KernelScalar.PackedComparison(type, op, 0);
+				var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
+				var filter = new FilterValue(0, new Operand[] { Operand.col(0) }, true, null, binding, instruction);
+				Kernel ir = new Kernel(1, List.of(new EnumerateDomain(0, 0), filter), emit(0));
+				String source = LmdbNativeKernelEmitter.emit(ir);
+				assertTrue(source.contains("a0 >>> 7 & 8191L"));
+				assertEquals(type != ValueIds.T_DATE, source.contains("a0 >>> 46 & 1023L"));
+				assertFalse(source.contains("hooks.testScalar("));
+				var execution = KernelCompilationTestSupport.compile(ir);
+				try {
+					for (long threshold : new long[] { key, key + 1, key + 1998 }) {
+						var expected = new ArrayList<long[]>();
+						for (long id : ids) {
+							if (instruction.test(id, new long[] { threshold })) {
+								expected.add(new long[] { id });
+							}
+						}
+						execution.bind(context().constants(threshold).domains(ids).hooks(null).build());
+						long[] output = new long[1];
+						for (var match : expected) {
+							assertEquals(1, execution.fill(output, 1));
+							assertEquals(match[0], output[0]);
+						}
+						assertEquals(0, execution.fill(output, 1));
+					}
+				} finally {
+					execution.close();
+				}
+			}
+		}
 	}
 
 	@Test

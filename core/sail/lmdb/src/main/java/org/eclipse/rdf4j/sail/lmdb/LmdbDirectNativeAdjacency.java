@@ -19,7 +19,7 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.LongBinaryOperator;
-import java.util.function.ToLongFunction;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -44,7 +44,7 @@ import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
  * exist, the adapter materializes only the keys touched by those retained deltas and merge-walks their newest handles
  * against the base. Base cardinalities and ordinals remain {@code long}; no full-domain heap copy is made.
  */
-final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdjacency {
+final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	private static final int SOURCE_SHIFT = 48;
 	private static final long LOCAL_MASK = (1L << SOURCE_SHIFT) - 1;
@@ -69,8 +69,6 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private static final int MATERIALIZE_WINDOW_EDGES = 4096;
 
 	private final LmdbAdjacencyReadView readView;
-	private final LmdbStoreFormat format;
-	private final LmdbInMemoryAdjacencyIndex base;
 	private final LmdbAdjacencyOverlaySet overlays;
 	private final long snapshotRevision;
 	private final long lifetimeId;
@@ -80,7 +78,6 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private boolean baseAbsent;
 	private long predicate;
 	private long basePredicateOrdinal;
-	private final int plane;
 	private ImmutablePagedQuadCsfIndex.KeyDomain baseKeys;
 	/** Index 0 is the base catalog; index i+1 is generation i's catalog of the retained state. */
 	private final LmdbAdjacencyArenaCatalog[] sources;
@@ -167,14 +164,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	LmdbDirectNativeAdjacency(LmdbAdjacencyReadView view, long predicate,
 			long basePredicateOrdinal, int plane, LmdbAdjacencyArenaCatalog[] sources, ContextCatalog contexts,
 			Executor adaptiveExecutor, LmdbStoreFormat format) {
-		this.format = format;
+		super(format, view.state().base(), plane);
 		this.readView = view;
-		this.base = view.state().base();
 		this.overlays = view.state().overlays();
 		this.snapshotRevision = view.snapshotRevision();
 		this.lifetimeId = view.lifetimeId();
 		this.applicableGenerationCount = applicableGenerationCount(overlays, snapshotRevision);
-		this.plane = plane;
 		this.sources = sources;
 		this.contexts = contexts;
 		this.adaptiveExecutor = Objects.requireNonNull(adaptiveExecutor, "adaptiveExecutor");
@@ -237,6 +232,17 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 	static long localOf(long kernelHandle) {
 		return kernelHandle & LOCAL_MASK;
+	}
+
+	@Override
+	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		ensureOpen();
+		if (basePostingKeysVisible()) {
+			return super.lexicalCandidateBatches(needle, lower, checkpoint);
+		}
+		return applicableGenerationCount == overlays.generationCount()
+				? correctedBatches(overlays, needle, lower, checkpoint)
+				: null;
 	}
 
 	@Override
@@ -863,138 +869,132 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return rootScanCursor(0, keyCount());
 	}
 
-	@Override
-	public boolean readLexicalBounds(long page, long[] target) {
-		return lexicalBounds(page, target, false);
-	}
+	// Count the whole latest-row index before visiting it. Counting just this predicate
+	// would already require a full walk, even when there are no matching changes.
+	private static final int MAX_RANGE_OVERLAY_ROWS = 256;
 
 	@Override
-	public boolean readLexicalGroup(long page, long[] target) {
-		page = physicalPage(page, LEXICAL_GROUP_PAGES);
-		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, target);
-	}
-
-	@Override
-	public boolean readIriBounds(long page, long[] target) {
-		page = physicalPage(page, 1);
-		return page >= 0 && base.iriBounds(basePredicateOrdinal, plane, page, target);
-	}
-
-	@Override
-	public boolean iriPrefixGroup(long page, String prefix, long[] counts) {
-		page = physicalPage(page, LEXICAL_GROUP_PAGES);
-		return page >= 0
-				&& base.iriGroup(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, counts);
-	}
-
-	@Override
-	public boolean hasIriPrefix(String prefix) {
+	ImmutablePagedQuadCsfIndex.KeyDomain rangeKeys() {
 		ensureOpen();
-		return baseKeys != null && (baseOnly || overlayPages() != null)
-				&& base.hasIriPrefix(basePredicateOrdinal, plane, prefix);
-	}
-
-	@Override
-	public int iriPrefixDecision(long page, String prefix) {
-		page = physicalPage(page, 1);
-		return page >= 0 ? base.iriPrefixDecision(basePredicateOrdinal, plane, page, prefix) : 0;
-	}
-
-	@Override
-	public void publishIriPrefixDecision(long page, String prefix, int decision) {
-		page = physicalPage(page, 1);
-		if (page >= 0) {
-			base.publishIriPrefixDecision(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, decision);
-		}
-	}
-
-	@Override
-	public long iriPrefixWeight(long page, String prefix) {
-		page = physicalPage(page, 1);
-		return page >= 0 ? base.iriPrefixWeight(basePredicateOrdinal, plane, page, prefix) : -1;
-	}
-
-	@Override
-	public void publishIriPrefixWeight(long page, String prefix, long matched) {
-		page = physicalPage(page, 1);
-		if (page >= 0) {
-			base.publishIriPrefixWeight(basePredicateOrdinal, plane, baseKeys.pageCount(), page, prefix, matched);
-		}
-	}
-
-	@Override
-	public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
-		page = physicalPage(page, 1);
-		byte[] runs = page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalRuns(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
-				: null;
-		return runs == null ? -1 : reducer.applyAsLong(runs);
-	}
-
-	@Override
-	public ObjectRangeCounts objectRangeCounts(LmdbKeyRange range) {
-		ensureOpen();
-		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| range.firstVaryingField() != TripleIndex.OBJ_IDX
-				|| !(range.indexFieldSeq().startsWith("po") || range.indexFieldSeq().startsWith("o"))) {
+		if (baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| !baseOnly && (objectStatistics() == null || applicableGenerationCount != overlays.generationCount()
+						|| overlays.latestRowCount() > MAX_RANGE_OVERLAY_ROWS)) {
 			return null;
 		}
-		// Ordinary cursors may apply a residual check after widening either boundary. A count may not.
-		var bounds = range.directionalBounds(predicate, false);
-		if (range.lowKey() != null && bounds.lowInclusive == null
-				|| range.highKeyExclusive() != null && bounds.highExclusive == null) {
-			return null;
+		return baseKeys;
+	}
+
+	@Override
+	ObjectRangeCounts adjustRange(LmdbKeyRange.DirectionalBounds bounds, long roots, long quads, BigInteger[] sum) {
+		if (baseOnly) {
+			return super.adjustRange(bounds, roots, quads, sum);
 		}
-		long from = bounds.lowInclusive == null ? 0 : baseKeys.lowerBoundOrdinal(bounds.lowInclusive[0]);
-		long to = bounds.highExclusive == null ? baseKeys.keyCount()
-				: baseKeys.lowerBoundOrdinal(bounds.highExclusive[0]);
-		if (to <= from) {
-			return new ObjectRangeCounts(0, 0);
-		}
-		return new ObjectRangeCounts(to - from, baseKeys.quadsBeforeKey(to) - baseKeys.quadsBeforeKey(from));
+		var cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+		Runnable poll = cancellation == null ? null : cancellation::poll;
+		var cursor = new LmdbAdjacencyRunCodec.RunCursor(poll);
+		long[] delta = new long[2];
+		overlays.forEachLatestRow((generation, generationIndex, row) -> {
+			if (poll != null) {
+				poll.run();
+			}
+			if (generation.rowPlaneAt(row) != plane || generation.rowPredicateAt(row) != predicate) {
+				return;
+			}
+			long key = generation.rowKeyAt(row);
+			if (bounds.lowInclusive != null && Long.compareUnsigned(key, bounds.lowInclusive[0]) < 0
+					|| bounds.highExclusive != null && Long.compareUnsigned(key, bounds.highExclusive[0]) >= 0) {
+				return;
+			}
+			// Each latest handle replaces the complete base row, including all contexts.
+			long previous = base.findRunByOrdinal(key, plane, basePredicateOrdinal, searchContext, -1L, poll);
+			long removed = 0;
+			if (previous > 0) {
+				LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
+				removed = cursor.edgeCount();
+			}
+			long added = 0;
+			if (!generation.tombstoneAt(row)) {
+				LmdbAdjacencyRunCodec.resolve(generation.catalog(), generation.handleAt(row), cursor);
+				added = cursor.edgeCount();
+			}
+			if (sum != null && sum[0] != null && added != removed) {
+				sum[0] = ValueIds.isOrderedInteger(key)
+						? sum[0].add(BigInteger.valueOf(ValueIds.orderedIntegerValue(key))
+								.multiply(BigInteger.valueOf(added - removed)))
+						: null;
+			}
+			delta[0] += Long.signum(added) - Long.signum(removed);
+			delta[1] = Math.addExact(delta[1], added - removed);
+		});
+		return new ObjectRangeCounts(Math.addExact(roots, delta[0]), Math.addExact(quads, delta[1]));
+	}
+
+	boolean hasOrderedIntegerBase() {
+		ensureOpen();
+		return baseOnly && baseKeys != null && hasOrderedIntegerDomain();
 	}
 
 	@Override
 	public BigInteger integerSum() {
 		ensureOpen();
-		return baseOnly && baseKeys != null && plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				? base.integerSum(basePredicateOrdinal)
-				: null;
+		// Physical range proofs also require clean base keys. A logical sum alone cannot prove base ordering.
+		return baseOnly && baseKeys != null ? integerSum(false) : null;
 	}
 
 	@Override
-	public long lexicalLengthSum(long page) {
-		page = physicalPage(page, 1);
-		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalLengthSum(basePredicateOrdinal, plane, baseKeys.pageCount(), page)
-				: -1;
+	long summaryPredicate() {
+		return predicate;
 	}
 
 	@Override
-	public long lexicalPageCount() {
+	LmdbAdjacencyPlaneStatistics objectStatistics() {
 		ensureOpen();
-		return baseOnly && baseKeys != null && !LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.lexicalPageCount(basePredicateOrdinal, plane, baseKeys.pageCount())
-				: -1;
+		return visibleStatistics(readView, plane);
 	}
 
 	@Override
-	public boolean incompatibleLexicalPage(long page) {
-		page = physicalPage(page, 1);
-		return page >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.incompatibleLexicalPage(basePredicateOrdinal, plane, baseKeys.pageCount(), page);
+	public long trigramPosition(long object) {
+		ensureOpen();
+		if (!baseOnly || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return -1L;
+		}
+		return baseKeys.findPageRow(object, searchContext.csfCursor());
 	}
 
 	@Override
-	public boolean publishLexicalBounds(long page, long[] bounds) {
-		return lexicalBounds(page, bounds, true);
+	public int trigramDecisionAt(long key, long coordinate) {
+		ensureOpen();
+		if (coordinate < 0) {
+			return 0;
+		}
+		return base.trigramDecision(basePredicateOrdinal, plane, coordinate >>> 32, key, (int) coordinate);
 	}
 
-	private boolean lexicalBounds(long page, long[] bounds, boolean publish) {
-		page = physicalPage(page, 1);
-		return page >= -1 && !LmdbAdjacencyPlane.isOutgoing(plane)
-				&& base.lexicalBounds(basePredicateOrdinal, plane, baseKeys.pageCount(), page, bounds, publish);
+	@Override
+	long summaryOrdinal() {
+		return basePredicateOrdinal;
+	}
+
+	@Override
+	long basePages() {
+		ensureOpen();
+		return baseKeys == null ? -1L : baseKeys.pageCount();
+	}
+
+	@Override
+	public boolean hasIriPrefix(String prefix) {
+		ensureOpen();
+		return baseKeys != null && (baseOnly || overlayPages() != null) && super.hasIriPrefix(prefix);
+	}
+
+	@Override
+	boolean baseWeightsVisible() {
+		return baseOnly || baseKeys != null && overlays.preservesRowWeights(snapshotRevision, plane, predicate);
+	}
+
+	@Override
+	boolean basePostingKeysVisible() {
+		return baseOnly || baseKeys != null && overlays.preservesRowKeys(snapshotRevision, plane, predicate);
 	}
 
 	private LmdbOverlayPages overlayPages() {
@@ -1028,7 +1028,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	/** Page -1 is the whole immutable plane. Never translate a miss into that special ordinal. */
-	private long physicalPage(long page, int length) {
+	@Override
+	long physicalPage(long page, int length) {
 		ensureOpen();
 		if (baseKeys == null) {
 			return -2;
@@ -1081,7 +1082,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	@Override
 	public long quadCount() {
 		ensureOpen();
-		if (baseOnly) {
+		if (baseWeightsVisible()) {
 			return baseCsf == null ? -1L : baseCsf.quadCount(basePredicateOrdinal, plane);
 		}
 		return overlayPages() == null ? -1L : estimatedWorkBeforeKey(domainKeyCount);
@@ -1313,6 +1314,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public int consumedShardCount() {
+			return delegate.consumedShardCount();
+		}
+
+		@Override
 		public int tryAdvanceIntegerShard(LongBinaryOperator classify) {
 			if (overlay != null || format == null || format.getVersion() != LmdbStoreFormat.CURRENT_VERSION
 					|| !format.inlinesLiterals() || !format.usesOrderedNumericIds()) {
@@ -1358,6 +1364,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		@Override
 		public long quadCount() {
 			return partial() ? overlay.quads : delegate.quads();
+		}
+
+		@Override
+		public boolean orderedRowIds() {
+			// Overlay pages are contiguous base slices or a single replacement root.
+			return true;
 		}
 
 		@Override
@@ -1574,6 +1586,14 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 
 		@Override
+		public long alignedDegreeProduct(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor other,
+				long[] left, long[] right) {
+			return overlay == null && other instanceof DirectPageCursor peer && peer.overlay == null
+					? delegate.alignedDegreeProduct(peer.delegate, left, right)
+					: -1;
+		}
+
+		@Override
 		public int copyRootDegreePlanes(long[] roots, long[] planes) {
 			return overlay == null ? delegate.copyRootDegreePlanes(roots, planes) : 0;
 		}
@@ -1598,6 +1618,11 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			rowIndex = physicalRow(rowIndex);
 			return replacement != null ? replacement.key
 					: delegate.rootAt(rowIndex);
+		}
+
+		@Override
+		public long rowRangeQuadCount(int from, int to) {
+			return overlay == null ? delegate.rootRangeQuadCount(from, to) : -1L;
 		}
 
 		@Override
@@ -1659,6 +1684,49 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		}
 	}
 
+	OrderedIntegerDomain singleGenerationIntegerDomain(String indexName) {
+		ensureOpen();
+		if (plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || !baseAbsent || applicableGenerationCount != 1) {
+			return null;
+		}
+		return overlays.generation(0).explicitIntegerDomain(predicate, indexName);
+	}
+
+	// The fallback scans subjects and can also inspect continuation pages. Bound both before
+	// constructing a merged domain, whose preparation itself can visit every visible overlay row.
+	private static final int INTEGER_PROOF_LIMIT = 4096;
+
+	private boolean boundedIntegerProof() {
+		long roots = baseKeys == null ? 0 : baseKeys.keyCount();
+		if (roots > INTEGER_PROOF_LIMIT || baseKeys != null && baseKeys.pageCount() > INTEGER_PROOF_LIMIT) {
+			return false;
+		}
+		if (baseOnly) {
+			return true;
+		}
+		// The directory covers both directions. Historical snapshots visit each retained version
+		// up to the read revision, whereas the latest snapshot visits one entry per changed key.
+		long remaining = 2L * INTEGER_PROOF_LIMIT;
+		if (applicableGenerationCount == overlays.generationCount()) {
+			if (overlays.latestRowCount() > remaining) {
+				return false;
+			}
+		} else {
+			for (int i = 0; i < applicableGenerationCount; i++) {
+				remaining -= overlays.generation(i).rowCount();
+				if (remaining < 0) {
+					return false;
+				}
+			}
+		}
+		int candidates = candidateCount(null);
+		if (roots + candidates > INTEGER_PROOF_LIMIT) {
+			return false;
+		}
+		prepareKeyDomain(null, candidates);
+		return true;
+	}
+
 	/**
 	 * Proves and bounds the ordered-integer value domain of this exact predicate plane. The proof walks one compact row
 	 * header per authoritative key, including retained-generation replacements, and reads only the two endpoint values
@@ -1666,6 +1734,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	 */
 	OrderedIntegerDomain orderedIntegerDomain(String indexName) {
 		ensureOpen();
+		if (!boundedIntegerProof()) {
+			return null;
+		}
 		long minimum = Long.MAX_VALUE;
 		long maximum = Long.MIN_VALUE;
 		boolean found = false;

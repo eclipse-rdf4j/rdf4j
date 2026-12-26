@@ -943,7 +943,11 @@ final class LmdbNativeParallelAggregation {
 			if (prefix == null) {
 				prefix = plan.openChainFrom(derived, leftmost, chainLength, row);
 			}
-			try (RowCursor cursor = prefix) {
+			// Reuse the worker's pinned dictionary epoch across input filters. The cursor still
+			// closes if opening the reader fails, and deferred group rendering owns no reader.
+			try (RowCursor cursor = prefix;
+					var dictionaryReader = SlotPlan.mayReadDictionary(plan) ? source.openWorkerDictionaryReader()
+							: null) {
 				if (tail != null && tail.groupsByTail()) {
 					while (row.advance(cursor)) {
 						tail.aggregateGrouped(row, table.longGroups(), ctx);

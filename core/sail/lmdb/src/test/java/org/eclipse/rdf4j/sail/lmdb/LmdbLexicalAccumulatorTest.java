@@ -16,22 +16,4215 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongConsumer;
+import java.util.function.ToIntFunction;
+import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.CompressedValueOverlay;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
+
+import com.sun.management.ThreadMXBean;
 
 class LmdbLexicalAccumulatorTest {
+	@Test
+	void compactWideDigitWorkersByBoundedOutput() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var digits = LmdbDigitPostings.create(account, 100_000);
+		try {
+			for (int worker = 0; worker < 4; worker++) {
+				var part = worker == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (worker != 0) {
+					digits.absorb(part);
+				}
+				for (int key = 0; key < 100_000; key++) {
+					assertTrue(part.append(key, 4L * key + worker, 4096));
+				}
+			}
+			long input = digits.bytes();
+			assertTrue(input > 16L << 20);
+			digits = digits.finishPublication(4096);
+			assertTrue(digits.bytes() < input / 3, () -> "Input bytes " + input);
+			assertTrue(account.highWaterBytes() <= input + (16L << 20));
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertArrayEquals(new long[] { 0, 1, 2, 3 }, digits.candidates(digits.probe("00000", 5, 4096)));
+			assertArrayEquals(new long[] { 399996, 399997, 399998, 399999 },
+					digits.candidates(digits.probe("99999", 5, 4096)));
+		} finally {
+			digits.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void oversizedMergedDigitPayloadKeepsWorkersWithoutAllocating() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			for (int worker = 0; worker < 4; worker++) {
+				var part = worker == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (worker != 0) {
+					digits.absorb(part);
+				}
+				for (int key = 0; key < 100_000; key++) {
+					for (int i = 0; i < 4; i++) {
+						assertTrue(part.append(key, 4L * worker + i, 4096));
+					}
+				}
+			}
+			long before = account.totalChargedBytes();
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before, account.highWaterBytes());
+			assertEquals(0, account.searchBudgetRefusals());
+			assertArrayEquals(LongStream.range(0, 16).toArray(), digits.candidates(digits.probe("77777", 5, 4096)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void largeWorkerChainDropsOnlyTerminalDirectoryState() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			for (int i = 0; i < 9; i++) {
+				var part = i == 0 ? digits : LmdbDigitPostings.create(account, 100_000);
+				if (i > 0) {
+					digits.absorb(part);
+				}
+				assertTrue(part.append(12345, 4 - i, 4096));
+			}
+			long before = digits.bytes();
+			assertTrue(before > 16L << 20);
+			assertFalse(digits.retainSealed());
+			assertSame(digits, digits.finishPublication(4096));
+			assertTrue(digits.retainSealed());
+			try (var retained = digits) {
+				assertFalse(retained.exclusive());
+			}
+			assertTrue(digits.exclusive());
+			assertEquals(before - 9L * 1_200_000L, digits.bytes());
+			assertEquals(before, account.highWaterBytes());
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertSame(digits, digits.finishPublication(4096));
+			assertArrayEquals(new long[] { -4, -3, -2, -1, 0, 1, 2, 3, 4 },
+					digits.candidates(digits.probe("12345", 5, 4096)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void finalizedDigitWorkerCanStillTransferWithoutAllowingNewWrites() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+			index.add(-1, "1234".toCharArray(), 4, 1);
+			index.sealWorker();
+			try (var part = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+				part.add(0, "1234".toCharArray(), 4, 1);
+				part.add(-1, "1234".toCharArray(), 4, 1);
+				part.sealWorker();
+				part.finishPublication();
+				index.absorbWorker(part);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { -1, 0 }, index.candidates("1234", false));
+			assertEquals(3, index.profile("1234", false).smallListEntries());
+			index.add(7, "1234".toCharArray(), 4, 1);
+			assertNull(index.candidates("1234", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void terminalDigitDirectoriesReleaseWriterStateWithoutCopyingSlabs() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var digits = LmdbDigitPostings.create(account, 100_000)) {
+			// First absolute ID takes nine bytes. The following gaps take one byte each.
+			for (int n : new int[] { 55, 56, 57, 120, 121 }) {
+				for (int i = 0; i < n; i++) {
+					assertTrue(digits.append(n, (long) i << 8, 4096));
+				}
+			}
+			long before = account.totalChargedBytes();
+			long peak = account.highWaterBytes();
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before - 1_200_000L, digits.bytes());
+			assertEquals(digits.bytes(), account.totalChargedBytes());
+			assertEquals(peak, account.highWaterBytes());
+			assertSame(digits, digits.finishPublication(4096));
+			assertEquals(before - 1_200_000L, account.totalChargedBytes());
+			assertArrayEquals(new long[0], digits.candidates(digits.probe("00000", 5, 4096)));
+			for (int n : new int[] { 55, 56, 57, 120, 121 }) {
+				long[] expected = new long[n];
+				Arrays.setAll(expected, i -> (long) i << 8);
+				String needle = Integer.toString(100000 + n).substring(1);
+				assertArrayEquals(expected, digits.candidates(digits.probe(needle, 5, 4096)));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void discardedDigitSamplePreventsPartialPublication() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+			for (int worker = 0; worker < 3; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+					for (int i = 0; i < (worker == 2 ? 1 : 2048); i++) {
+						part.add(i, "0012".toCharArray(), 4, 1);
+					}
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			index.finishPublication();
+			assertFalse(index.hasCoverage());
+			assertNull(index.candidates("0012", false));
+			assertNull(index.candidates("9999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void workerCompactionKeepsRawIdsAndSaturationAcrossSlabs() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8_000_000, alphabet)) {
+			long[] ids = new long[4096];
+			var random = new Random(6662);
+			for (int worker = 0; worker < 2; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 8_000_000, alphabet)) {
+					char[] text = "01234-56789-99999".toCharArray();
+					for (int i = 0; i < 2048; i++) {
+						long id = switch (i) {
+						case 0 -> 0;
+						case 1 -> Long.MIN_VALUE;
+						case 2 -> -1;
+						case 3 -> Long.MAX_VALUE;
+						default -> random.nextLong();
+						};
+						ids[worker * 2048 + i] = id;
+						part.add(id, text, text.length, 1);
+					}
+					part.add(42 + worker, "99999".toCharArray(), 5, 1);
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			long before = index.bytes();
+			index.finishPublication();
+			assertTrue(index.bytes() < before);
+			long[] expected = Arrays.stream(ids).distinct().sorted().toArray();
+			assertArrayEquals(expected, index.candidates("01234", false));
+			assertArrayEquals(expected, index.candidates("56789", true));
+			assertEquals(4096, index.profile("01234", false).smallListEntries());
+			assertNull(index.candidates("99999", false));
+			assertNull(index.profile("99999", true));
+			assertArrayEquals(new long[0], index.candidates("00000", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void refusedPublicationCompactionRetainsEveryWorker() {
+		for (long available : new long[] { 0, 210_000 }) {
+			var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+			var alphabet = LmdbTrigramIndex.Alphabet.of("");
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+				index.add(0, "0000".toCharArray(), 4, 1);
+				index.sealWorker();
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1000, alphabet)) {
+					part.add(-1, "0000".toCharArray(), 4, 1);
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+				long before = index.bytes();
+				try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - available)) {
+					assertNotNull(held);
+					index.finishPublication();
+					assertEquals(1, account.searchBudgetRefusals());
+				}
+				// Both worker chains survive refusal. Only their terminal writer arrays are released.
+				assertEquals(before - 2L * 10_000 * (Integer.BYTES + Long.BYTES), index.bytes());
+				assertEquals(index.bytes(), account.totalChargedBytes());
+				assertArrayEquals(new long[] { -1, 0 }, index.candidates("0000", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void publicationCompactsGroupedDigitWorkers(TestReporter reporter) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+			for (int worker = 0; worker < 4; worker++) {
+				try (var part = LmdbTrigramIndex.digitsOnly(account, 1_528_985, alphabet)) {
+					for (int i = 0; i < 65536; i++) {
+						if (i / 1024 % 4 == worker) {
+							String value = "0000-0002-" + Integer.toString(10000 + i % 10000).substring(1)
+									+ "-" + Integer.toString(10000 + i * 37 % 10000).substring(1);
+							part.add((long) i << 8, value.toCharArray(), value.length(), 1);
+						}
+					}
+					part.sealWorker();
+					index.absorbWorker(part);
+				}
+			}
+			long before = index.bytes();
+			assertEquals(before, account.totalChargedBytes());
+			index.finishPublication();
+			reporter.publishEntry("grouped digit bytes", before + " -> " + index.bytes());
+			assertTrue(index.bytes() < before / 3, () -> before + " -> " + index.bytes());
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			assertNull(index.candidates("0000", false));
+			assertNull(index.candidates("0002", true));
+			assertNull(index.candidates("abc", false));
+			for (int key = 1; key < 10000; key += 97) {
+				long[] expected = new long[14];
+				int count = 0;
+				for (int i = 0; i < 65536; i++) {
+					if (i % 10000 == key || i * 37 % 10000 == key) {
+						expected[count++] = (long) i << 8;
+					}
+				}
+				String needle = Integer.toString(10000 + key).substring(1);
+				assertArrayEquals(Arrays.copyOf(expected, count), index.candidates(needle, false), needle);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitSampleDistinguishesLeadingZeroesAndWorkerWidths() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+			index.add(1, "01234".toCharArray(), 5, 1);
+			index.add(2, "1234".toCharArray(), 4, 1);
+			for (int i = 3; i < 2048; i++) {
+				String value = i <= 1024 ? "11111" : "2222";
+				index.add(i, value.toCharArray(), value.length(), 1);
+			}
+			index.add(2048, "3333-00123".toCharArray(), 10, 1);
+			assertArrayEquals(new long[] { 1 }, index.candidates("01234", false));
+			assertArrayEquals(new long[] { 2048 }, index.candidates("00123", true));
+			assertArrayEquals(new long[0], index.candidates("03333", false));
+			assertNull(index.candidates("1234", false));
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+				char[] groups = "1234-5678".toCharArray();
+				for (int i = 0; i < 2048; i++) {
+					other.add(3000 + i, groups, groups.length, 1);
+				}
+				other.sealWorker();
+				assertEquals(2048, other.candidates("1234", false).length);
+				index.absorbWorker(other);
+			}
+			assertNull(index.candidates("01234", false));
+			assertNull(index.candidates("1234", false));
+			assertNull(index.profile("00123", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void incompatibleWorkersCannotExcludeDigits() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet);
+				var part = LmdbTrigramIndex.create(account, 0, 8192, alphabet)) {
+			char[] separated = "0000-0001".toCharArray();
+			for (int i = 1; i <= 2048; i++) {
+				index.add(i, separated, separated.length, 1);
+			}
+			index.sealWorker();
+			part.add(2049, "00001".toCharArray(), 5, 1);
+			part.sealWorker();
+			index.absorbWorker(part);
+			assertNull(index.profile("00001", false));
+			assertNull(index.candidates("00001", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void separateFourDigitWindowsCannotProveAFiveDigitRun() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet)) {
+			// All four-digit windows of 00001 exist. No five consecutive ASCII digits do.
+			for (int i = 1; i <= 2048; i++) {
+				char[] text = (i == 1 ? "0000-0001" : "0000").toCharArray();
+				index.add(i, text, text.length, 1);
+			}
+			long id = 2048;
+			for (String separator : List.of("🐟", "９", "٠", "—")) {
+				char[] text = ("0000" + separator + "1").toCharArray();
+				index.add(++id, text, text.length, 1);
+			}
+			assertArrayEquals(new long[] { 1 }, index.candidates("0000-0001", false));
+			assertArrayEquals(new long[0], index.candidates("00001", false));
+			assertEquals(0, index.profile("🐟-00001-", false).maximumIds());
+			index.sealWorker();
+			try (var part = LmdbTrigramIndex.digitsOnly(account, 8192, alphabet)) {
+				for (int i = 1; i <= 2048; i++) {
+					char[] text = (i == 2048 ? "9999-00001" : "8888").toCharArray();
+					part.add(3000 + i, text, text.length, 1);
+				}
+				part.sealWorker();
+				index.absorbWorker(part);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 5048 }, index.candidates("00001", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			try (var copy = index.emptyForFold(account)) {
+				copy.retainReweightedDigits(index);
+				assertArrayEquals(new long[] { 1, 5048 }, copy.candidates("00001", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void largeGroupedIdentifiersUseFourDigitWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 8_000_000)) {
+			index.add(1, "0000-7773-012345".toCharArray(), 16, 1);
+			char[] groups = "0000-1111-2222-3333".toCharArray();
+			for (int i = 2; i <= 8192; i++) {
+				index.add(i, groups, groups.length, 1);
+			}
+			index.add(8193, "7773".toCharArray(), 4, 1);
+			assertArrayEquals(new long[] { 1, 8193 }, index.candidates("-7773-", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("0123", true));
+			assertArrayEquals(new long[] { 1 }, index.candidates("1234", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("2345", false));
+			assertArrayEquals(new long[0], index.candidates("3012", false));
+			assertNull(index.candidates("0000", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void denseDigitSampleReplaysEveryWindowAtTheBoundary() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			index.add(1, "01234-5678".toCharArray(), 10, 1);
+			for (int i = 2; i <= 6145; i++) {
+				index.add(i, "a".toCharArray(), 1, 1);
+			}
+			for (int i = 6146; i < 8192; i++) {
+				index.add(i, "3333".toCharArray(), 4, 1);
+			}
+			assertNull(index.candidates("0123", false));
+			assertEquals(account.totalChargedBytes(), index.bytes());
+			index.add(8192, "09876-5678".toCharArray(), 10, 1);
+			assertArrayEquals(new long[] { 1 }, index.candidates("0123", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("1234", false));
+			assertArrayEquals(new long[] { 8192 }, index.candidates("0987", false));
+			assertArrayEquals(new long[] { 8192 }, index.candidates("9876", false));
+			assertArrayEquals(new long[] { 1, 8192 }, index.candidates("5678", false));
+			assertArrayEquals(new long[0], index.candidates("4567", false));
+			assertEquals(account.totalChargedBytes(), index.bytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void refusedDigitPromotionCannotPublishAnEmptyList() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			long base = account.totalChargedBytes();
+			for (int i = 0; i < 2047; i++) {
+				index.add(i, "0000".toCharArray(), 4, 1);
+			}
+			assertTrue(account.totalChargedBytes() > base);
+			try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - 220_000)) {
+				assertNotNull(held);
+				index.add(2047, "8888".toCharArray(), 4, 1);
+				assertTrue(account.searchBudgetRefusals() > 0);
+			}
+			assertEquals(base, account.totalChargedBytes());
+			index.add(2048, "9999".toCharArray(), 4, 1);
+			index.sealWorker();
+			assertNull(index.candidates("0000", false));
+			assertNull(index.candidates("8888", false));
+			assertNull(index.candidates("9999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitSampleDeclinesOneWindowBeyondCapacity() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (int extra = 0; extra <= 1; extra++) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				char[] label = "9".repeat(19).toCharArray();
+				for (int i = 1; i < 2048; i++) {
+					index.add(i, label, label.length, 1);
+				}
+				String last = "9".repeat(14 + extra) + "08020";
+				index.add(2048, last.toCharArray(), last.length(), 1);
+				index.sealWorker();
+				index.finishPublication();
+				if (extra == 0) {
+					assertArrayEquals(new long[] { 2048 }, index.candidates("08020", false));
+				} else {
+					assertNull(index.candidates("08020", false));
+					assertNull(index.candidates("99999", false));
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void reweightSharesSealedDigitPostingsUntilLastReader() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (boolean digitsOnly : new boolean[] { true, false }) {
+			for (boolean oldFirst : new boolean[] { true, false }) {
+				var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				LmdbCharacterSummary copy = null;
+				try {
+					if (digitsOnly) {
+						original.enableDigits(account, 1024, LmdbTrigramIndex.Alphabet.of(""));
+					} else {
+						original.enableTrigrams(account);
+					}
+					char[] value = "0802".toCharArray();
+					original.add(9, value, 4, 4, 2);
+					original.finishPublication();
+					assertArrayEquals(new long[] { 9 }, original.candidates("0802", false));
+					long prior = account.totalChargedBytes();
+					copy = original.copyForFold(account);
+					copy.reweight(value, 4, 4, 3);
+					assertNull(copy.candidates("0802", true));
+					copy.retainReweightedDigits(original);
+					assertTrue(copy.covers(5));
+					assertTrue(original.covers(2));
+					assertArrayEquals(new long[] { 9 }, copy.candidates("0802", true));
+					assertArrayEquals(new long[0], copy.candidates("7773", false));
+					assertTrue(account.totalChargedBytes() - prior < 100_000);
+					try (var next = copy.copyForFold(account)) {
+						next.reweight(value, 4, 4, -1);
+						next.retainReweightedDigits(copy);
+						assertArrayEquals(new long[] { 9 }, next.candidates("0802", false));
+						next.add(10, value, 4, 4, 1);
+						assertNull(next.candidates("0802", false));
+					}
+					if (oldFirst) {
+						original.close();
+						original = null;
+						assertArrayEquals(new long[] { 9 }, copy.candidates("0802", true));
+					} else {
+						copy.close();
+						copy = null;
+						assertArrayEquals(new long[] { 9 }, original.candidates("0802", false));
+					}
+				} finally {
+					if (original != null) {
+						original.close();
+					}
+					if (copy != null) {
+						copy.close();
+					}
+				}
+				assertEquals(0, account.totalChargedBytes());
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void denseCatalogNumbersCompleteTheBoundedDigitSample() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			// Nine windows per label. The old sample ran out after 1,820 complete labels.
+			for (int i = 0; i < 2048; i++) {
+				String text = i == 0 ? "012345678900" : i == 2047 ? "888888808020" : "999999999999";
+				index.add(i + 1, text.toCharArray(), text.length(), 1);
+				if (i == 2046) {
+					assertNull(index.candidates("01234", false));
+					assertTrue(account.totalChargedBytes() <= base + 256 + 2048 * 8 + 16384 * 4);
+				}
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1 }, index.candidates("01234", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("78900", true));
+			assertArrayEquals(new long[] { 2048 }, index.candidates("08020", false));
+			assertEquals(2046, index.candidates("99999", false).length);
+			assertArrayEquals(new long[0], index.candidates("01230", false));
+			assertNull(index.candidates("0802", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void orderedCatalogueKeepsEarlyHitsWhenDenseIdentifiersArriveLate() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			orderedCataloguePrefix(index);
+			long sampled = account.totalChargedBytes();
+			assertNull(index.candidates("08020", false));
+			addDenseTail(index);
+			assertEquals(sampled, account.totalChargedBytes());
+			assertNull(index.candidates("08020", false));
+			index.add(9102, "08020".toCharArray(), 5, 1);
+			index.add(9103, "x08020".toCharArray(), 6, 1);
+			index.sealWorker();
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 9102, 9103 }, index.candidates("08020", false));
+			assertNull(index.candidates("0802", false));
+			assertArrayEquals(new long[0], index.candidates("08021", false));
+			assertTrue(sampled > base);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueExtensionRemainsBoundedAndOptional() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (long keys : new long[] { 262_144, 28_774_662 }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, keys, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				orderedCataloguePrefix(index);
+				if (keys > 262_144) {
+					char[] sparse = "x".toCharArray();
+					for (int id = 8193; id <= 32_768; id++) {
+						index.add(id, sparse, 1, 1);
+					}
+				}
+				assertFalse(index.collectingDigits());
+				assertEquals(base, account.totalChargedBytes());
+				assertNull(index.candidates("08020", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueRequires1024QualifyingRootsForExtension() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (int qualifying : new int[] { 1023, 1024 }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				char[] digits = "1234".toCharArray();
+				char[] sparse = "x".toCharArray();
+				for (int id = 1; id <= 8191; id++) {
+					char[] text = id <= 1023 ? digits : sparse;
+					index.add(id, text, text.length, 1);
+				}
+				long provisional = account.totalChargedBytes();
+				assertTrue(provisional > base);
+				char[] last = qualifying == 1024 ? digits : sparse;
+				index.add(8192, last, last.length, 1);
+				assertEquals(qualifying == 1024, index.collectingDigits());
+				assertEquals(qualifying == 1024 ? provisional : base, account.totalChargedBytes());
+				assertNull(index.candidates("1234", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueCanPromoteOnTheLastExtendedRoot() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (boolean promote : new boolean[] { false, true }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				char[] hit = "08020".toCharArray();
+				char[] digits = "99999".toCharArray();
+				char[] sparse = "x".toCharArray();
+				index.add(1, hit, hit.length, 3);
+				long provisional = account.totalChargedBytes();
+				assertTrue(provisional > base);
+				// 1,024 qualifying roots in the first half, then 1,023 before the final root.
+				for (int id = 2; id < 16_384; id++) {
+					char[] text = id <= 1024 || (id > 8192 && id <= 9215) ? digits : sparse;
+					index.add(id, text, text.length, 1);
+				}
+				assertTrue(index.collectingDigits());
+				assertEquals(provisional, account.totalChargedBytes());
+				assertNull(index.candidates("08020", false));
+				char[] last = promote ? hit : sparse;
+				index.add(16_384, last, last.length, 1);
+				assertEquals(promote, index.collectingDigits());
+				if (promote) {
+					index.sealWorker();
+					index.finishPublication();
+					assertArrayEquals(new long[] { 1, 16_384 }, index.candidates("08020", false));
+					assertNull(index.candidates("0802", false));
+					assertEquals(index.bytes(), account.totalChargedBytes());
+				} else {
+					assertEquals(base, account.totalChargedBytes());
+					assertNull(index.candidates("08020", false));
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void refusedLateCataloguePromotionCannotExcludeEarlyHits() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			orderedCataloguePrefix(index);
+			addDenseTail(index);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				index.add(9102, "08020".toCharArray(), 5, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(base, account.totalChargedBytes());
+			index.sealWorker();
+			assertNull(index.candidates("08020", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	// Match the ordered P528 prefix counts. Only 1,138 of 8,192 literals have four consecutive
+	// digits and 818 have five. Multiplicity must not advance the distinct-root sample.
+	private static void orderedCataloguePrefix(LmdbTrigramIndex index) {
+		index.add(1, "08020".toCharArray(), 5, 3);
+		for (int id = 2; id <= 8192; id++) {
+			String value = id <= 818 ? "99999" : id <= 1138 ? "0802" : "x";
+			index.add(id, value.toCharArray(), value.length(), 1);
+		}
+	}
+
+	private static void addDenseTail(LmdbTrigramIndex index) {
+		// Stop one qualifying root short of promotion.
+		char[] digits = "77777".toCharArray();
+		for (int id = 8193; id < 9102; id++) {
+			index.add(id, digits, digits.length, 1);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void aLongDigitRunDoesNotQualifyAnEntirePredicate() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, 0, 1_528_985)) {
+			char[] longRun = "0123456789".repeat(2000).toCharArray();
+			index.add(1, longRun, longRun.length, 1);
+			for (int i = 2; i < 4096; i++) {
+				index.add(i, "5678".toCharArray(), 4, 1);
+			}
+			assertNull(index.candidates("0123", false));
+			assertNull(index.profile("5678", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void sparseDigitSamplesReleaseStorageWithoutClaimingAbsence() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1_528_985)) {
+			index.add(1, "abc".toCharArray(), 3, 1);
+			long alphabet = account.totalChargedBytes();
+			index.add(2, "0824".toCharArray(), 4, 1);
+			for (int i = 3; i <= 8192; i++) {
+				index.add(i, "a".toCharArray(), 1, 1);
+			}
+			assertEquals(alphabet, account.totalChargedBytes());
+			index.add(8193, "0824".toCharArray(), 4, 1);
+			assertNull(index.candidates("0824", false));
+			assertNull(index.profile("0000", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitWindowsRetainCompleteWorkerIds() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(257, "x08240824".toCharArray(), 9, 1);
+			index.add(258, "082-4".toCharArray(), 5, 1);
+			index.add(259, "08240".toCharArray(), 5, 1);
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account)) {
+				other.add(1, "08241".toCharArray(), 5, 1);
+				other.add(257, "0824".toCharArray(), 4, 1);
+				other.sealWorker();
+				index.absorbWorker(other);
+			}
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 257, 259 }, index.candidates("0824", false));
+			assertEquals(4, index.profile("0824", true).smallListEntries());
+			assertArrayEquals(new long[] { 1 }, index.candidates("08241", true));
+			assertArrayEquals(new long[0], index.candidates("08242", false));
+			assertNull(index.candidates("082", false));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void digitGrowthRefusalDiscardsPartialWorkerOnly() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(1, "abc".toCharArray(), 3, 1);
+			index.add(2, "0000".toCharArray(), 4, 1);
+			index.sealWorker();
+			try (var other = LmdbTrigramIndex.create(account)) {
+				long before = account.totalChargedBytes();
+				other.add(3, "0000".toCharArray(), 4, 1);
+				assertArrayEquals(new long[] { 3 }, other.candidates("0000", false));
+				try (var held = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())) {
+					assertNotNull(held);
+					for (int i = 1000; i < 2100; i++) {
+						other.add(i, Integer.toString(i).toCharArray(), 4, 1);
+					}
+					assertTrue(account.searchBudgetRefusals() > 0);
+					assertNull(other.candidates("0000", false));
+				}
+				assertEquals(before, account.totalChargedBytes());
+				other.sealWorker();
+				index.absorbWorker(other);
+			}
+			assertNull(index.candidates("0000", false));
+			assertNull(index.profile("0000", false));
+			assertArrayEquals(new long[] { 1 }, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void fiveDigitChainsCrossSlabsAndDeclineOversizedLists() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 28_774_662)) {
+			long[] ids = new long[4096];
+			var random = new Random(6662);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = switch (i) {
+				case 0 -> Long.MIN_VALUE;
+				case 1 -> Long.MAX_VALUE;
+				case 2 -> -1;
+				case 3 -> 0;
+				case 4 -> 1L << 56;
+				default -> random.nextLong();
+				};
+				index.add(ids[i], "08020".toCharArray(), 5, 1);
+				index.add(ids[i], "99999".toCharArray(), 5, 1);
+			}
+			Arrays.sort(ids);
+			assertArrayEquals(ids, index.candidates("08020", false));
+			assertArrayEquals(ids, index.candidates("99999", false));
+			assertNull(index.candidates("0802", false));
+			index.add(42, "08020".toCharArray(), 5, 1);
+			assertNull(index.candidates("08020", false));
+			assertArrayEquals(ids, index.candidates("99999", false));
+			try (var folded = index.emptyForFold(account)) {
+				folded.merge(index);
+				assertNull(folded.candidates("99999", false));
+			}
+			assertArrayEquals(ids, index.candidates("99999", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void repeatedWindowsSharePostingWork() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			String repeated = "ab".repeat(64);
+			for (String value : List.of(repeated, "aBaBA", "aba")) {
+				index.add(value.length(), value.toCharArray(), value.length(), 1);
+			}
+			var shortProbe = index.profile("abab", false);
+			assertEquals(5, shortProbe.smallListEntries());
+			assertEquals(shortProbe, index.profile(repeated, false));
+			assertEquals(shortProbe, index.profile("aBaB".repeat(32), true));
+			// A posting intersection cannot prove the repetition count or the exact case.
+			assertArrayEquals(new long[] { 5, 128 }, index.candidates(repeated, false));
+			assertArrayEquals(new long[] { 5, 128 }, index.candidates("aBaB".repeat(32), true));
+			assertArrayEquals(new long[0], index.candidates(repeated + "z", false));
+			assertEquals(0, index.profile(repeated + "z", false).maximumIds());
+		}
+	}
+
+	@Test
+	void longNeedlesReplayEveryConstraintAfterWindowEviction() {
+		try (var index = LmdbTrigramIndex.create(new LmdbAdjacencyMemoryAccount(16L << 20))) {
+			String prefix = "abcdefghijklmnopqrstuvwxyzzyxwvutsrqponmlkjihgfedcba";
+			String needle = prefix + "🙂" + prefix + "zzz";
+			index.add(1, prefix.toCharArray(), prefix.length(), 1);
+			index.add(2, needle.toCharArray(), needle.length(), 1);
+			assertArrayEquals(new long[] { 2 }, index.candidates(needle, false));
+			assertEquals(1, index.profile(needle, false).maximumIds());
+			assertArrayEquals(new long[0], index.candidates(needle + "q", false));
+			assertEquals(0, index.profile(needle + "q", false).maximumIds());
+		}
+	}
+
+	@Test
+	void smallCandidateListsAvoidFullBatchScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] common = "abc".toCharArray();
+			for (int id = 1; id <= 4095; id++) {
+				index.add(id, common, common.length, 1);
+			}
+			index.add(4200, "Helmet".toCharArray(), 6, 1);
+			assertArrayEquals(new long[] { 4200 }, index.candidates("helmet", true));
+			assertNull(index.candidates(" : ", false));
+			assertEquals(4095, index.candidates("abc", false).length);
+			assertArrayEquals(new long[0], index.candidates("abcd", false));
+			var absent = index.profile("abcd", false);
+			assertEquals(0, absent.maximumIds());
+			assertEquals(0, absent.smallListEntries());
+			assertEquals(0, absent.sortUnits());
+			for (String needle : List.of("helmet", "zzz", " : ", "abcd")) {
+				for (int pass = 0; pass < 2; pass++) {
+					long before = bean.getCurrentThreadAllocatedBytes();
+					int hits = 0;
+					for (int i = 0; i < 128; i++) {
+						long[] ids = index.candidates(needle, false);
+						hits += ids == null ? -1 : ids.length;
+					}
+					long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+					assertEquals(needle.equals("helmet") ? 128 : needle.equals(" : ") ? -128 : 0, hits);
+					if (pass == 1) {
+						assertTrue(bytes < 4096, () -> needle + " allocated " + bytes + " bytes per lookup");
+					}
+				}
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void candidateScratchHandlesLaterLargerListsAndDuplicateIds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] complete = "abcdef".toCharArray();
+			for (long id : new long[] { 9, 7, 6, 5, 2, 7 }) {
+				index.add(id, complete, complete.length, 1);
+			}
+			for (int id = 10; id < 100; id++) {
+				index.add(id, "cde".toCharArray(), 3, 1);
+			}
+			long[] expected = { 2, 5, 6, 7, 9 };
+			assertArrayEquals(expected, index.candidates("abcdef", false));
+			assertArrayEquals(expected, index.candidates("cdef", false));
+			long[] copy = index.candidates("abc", false);
+			assertArrayEquals(expected, copy);
+			copy[0] = 42;
+			assertArrayEquals(expected, index.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingGrowthProtectsLivePublicationWorkspace() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var counters = account.tryCharge(MemoryKind.BUILD_COUNTERS, 400000);
+				var posting = LmdbTrigramIndex.reserve(account, 300000)) {
+			assertNotNull(counters);
+			assertNull(posting);
+			try (var publication = account.tryCharge(MemoryKind.JAVA_METADATA, 400000)) {
+				assertNotNull(publication);
+			}
+		}
+		try (var later = LmdbTrigramIndex.reserve(account, 900000)) {
+			assertNotNull(later);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void inlineOnlyBlocksKeepFoldedBoundaryExpansionUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account)) {
+			base.add(1, text, 3, 2);
+			base.finishPublication();
+			long before = account.totalChargedBytes() - delta.bytes();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Literal and dot slots never expand. The first folded block straddles the dot boundary.
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 6656)) {
+					assertNotNull(held);
+					fold.adjust(1, text, 3, 1, false);
+					assertEquals(3, fold.count(key));
+					assertEquals(0, fold.missingBlocks());
+					assertArrayEquals(new long[] { 1 }, fold.candidates("abc", false));
+				}
+				for (int id = 2; id <= 7; id++) {
+					delta.add(id, text, 3, 1);
+				}
+				delta.finishPublication();
+				fold.merge(delta);
+				assertEquals(9, fold.count(key));
+				assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 6, 7 }, fold.candidates("abc", true));
+				assertEquals(-1, fold.candidates(key, new long[4]));
+				assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 6, 7 }, fold.candidates("abc", false));
+				assertArrayEquals(new long[] { 1 }, base.candidates("abc", true));
+				assertEquals(2, base.count(key));
+			}
+			assertEquals(before + delta.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sparseLiteralBlockPreservesExactIdsUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'B' << 21 | 'c') + 1;
+		char[] variant = "aBc".toCharArray();
+		long first = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long second = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		try (var writer = LmdbTrigramIndex.create(account, 0)) {
+			writer.add(first, "abc".toCharArray(), 3, 2);
+			// Only the case-sensitive literal block is new. The dot, folded and positional pairs all exist.
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 4096)) {
+				assertNotNull(held);
+				writer.add(second, variant, 3, 3);
+				assertEquals(3, writer.count(key));
+				assertEquals(0, writer.missingBlocks());
+				assertEquals(0, account.searchBudgetRefusals());
+				assertEquals(0, account.searchHeapRefusals());
+			}
+			writer.finishPublication();
+			long[] ids = new long[4];
+			assertEquals(1, writer.candidates(key, ids));
+			assertEquals(second, ids[0]);
+			try (var fold = writer.emptyForFold(account)) {
+				fold.merge(writer);
+				fold.adjust(second, variant, 3, 1, false);
+				long far = ValueIds.createId(ValueIds.T_LITERAL, (1L << 33) + 2);
+				fold.add(far, variant, 3, 5);
+				assertEquals(9, fold.count(key));
+				assertEquals(2, fold.candidates(key, ids));
+				assertArrayEquals(new long[] { second, far }, Arrays.copyOf(ids, 2));
+				assertEquals(1, writer.candidates(key, ids));
+				assertEquals(second, ids[0]);
+				assertEquals(3, writer.count(key));
+			}
+			assertEquals(writer.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void shortPrivateTailUsesAvailableGrowthBeforeLosingMembership() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		char[] abc = "abc".toCharArray();
+		try (var writer = LmdbTrigramIndex.create(account, 0)) {
+			for (int id = 1; id <= 128; id++) {
+				writer.add(id, abc, 3, 2);
+			}
+			// Expand each positional pair separately so only the folded tail needs room at ID 132.
+			writer.add(129, "abd".toCharArray(), 3, 1);
+			writer.add(130, "adc".toCharArray(), 3, 1);
+			writer.add(131, "dbc".toCharArray(), 3, 1);
+			assertEquals(128, writer.candidates("abc", false).length);
+			long[] expected = LongStream.rangeClosed(1, 129).toArray();
+			expected[128] = 132;
+			// Room for a 192-entry replacement while 128 old entries are still live.
+			long room = 256L + 192L * Long.BYTES;
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - room)) {
+				assertNotNull(held);
+				writer.add(132, abc, 3, 3);
+				assertEquals(259, writer.count(0x5000_0000_0061_6263L));
+				assertArrayEquals(expected, writer.candidates("abc", false));
+				assertEquals(0, account.searchBudgetRefusals());
+				assertEquals(0, account.searchHeapRefusals());
+			}
+			writer.finishPublication();
+			try (var fold = writer.emptyForFold(account)) {
+				fold.merge(writer);
+				fold.add(133, abc, 3, 4);
+				assertEquals(263, fold.count(0x5000_0000_0061_6263L));
+				long[] updated = Arrays.copyOf(expected, 130);
+				updated[129] = 133;
+				assertArrayEquals(updated, fold.candidates("abc", false));
+				assertArrayEquals(expected, writer.candidates("abc", false));
+			}
+			assertEquals(writer.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void exactInlineIdsRetainUnsignedOffsetsAcrossWorkerMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		long low = 0x7fff_ffffL;
+		long high = 0x8000_0001L;
+		for (long[] pair : new long[][] {
+				{ low, high },
+				{ ValueIds.createId(ValueIds.T_LITERAL, low), ValueIds.createId(ValueIds.T_LITERAL, high) },
+				{ ValueIds.createCoreLiteralReferenceId(low, CoreDatatype.XSD.STRING),
+						ValueIds.createCoreLiteralReferenceId(high, CoreDatatype.XSD.STRING) },
+				{ Long.MAX_VALUE, Long.MIN_VALUE + 1 }
+		}) {
+			try (var left = LmdbTrigramIndex.create(account, 0);
+					var right = LmdbTrigramIndex.create(account, 0)) {
+				left.add(pair[0], text, 3, 2);
+				right.add(pair[1], text, 3, 3);
+				left.sealWorker();
+				right.sealWorker();
+				long[] ids = new long[4];
+				assertEquals(1, right.candidates(key, ids));
+				assertEquals(pair[1], ids[0]);
+				left.absorbWorker(right);
+				assertEquals(5, left.count(key));
+				assertEquals(2, left.candidates(key, ids));
+				assertArrayEquals(pair, Arrays.copyOf(ids, 2));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void exactInlineIdsWidenAfterOriginalCloses() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		long low = ValueIds.createId(ValueIds.T_LITERAL, 9);
+		long high = ValueIds.createId(ValueIds.T_LITERAL, (1L << 32) + 9);
+		try (var fold = LmdbTrigramIndex.create(account, 0)) {
+			try (var base = LmdbTrigramIndex.create(account, 0)) {
+				base.add(low, text, 3, 2);
+				base.finishPublication();
+				fold.merge(base);
+				fold.adjust(low, text, 3, -1, false);
+			}
+			assertEquals(fold.bytes(), account.totalChargedBytes());
+			fold.add(high, text, 3, 3);
+			long[] ids = new long[4];
+			assertEquals(2, fold.candidates(key, ids));
+			assertArrayEquals(new long[] { low, high }, Arrays.copyOf(ids, 2));
+			assertEquals(4, fold.count(key));
+			assertEquals(fold.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedTagPromotionPreservesPinnedIdsAndSiblingMembership() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long abc = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		long abd = abc + 1;
+		char[] text = "abc".toCharArray();
+		char[] sibling = "abd".toCharArray();
+		long first = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING);
+		long peer = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.STRING);
+		long next = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.STRING);
+		long other = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.TOKEN);
+		long taggedPeer = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.TOKEN);
+		long[] ids = new long[4];
+		try (var base = LmdbTrigramIndex.create(account, 0)) {
+			base.add(first, text, 3, 2);
+			base.add(peer, sibling, 3, 3);
+			base.finishPublication();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Detach every affected array before refusing just the incompatible tag on the same ordinal.
+				fold.add(next, text, 3, 5);
+				assertEquals(2, fold.candidates(abc, ids));
+				assertArrayEquals(new long[] { first, next }, Arrays.copyOf(ids, 2));
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+					assertNotNull(held);
+					fold.add(other, text, 3, 7);
+					assertEquals(14, fold.count(abc));
+					assertEquals(-1, fold.candidates(abc, ids));
+					assertEquals(1, account.searchBudgetRefusals());
+					assertEquals(0, fold.missingBlocks());
+					assertArrayEquals(new long[] { first, next, other }, fold.candidates("abc", false));
+					assertEquals(1, fold.candidates(abd, ids));
+					assertEquals(peer, ids[0]);
+				}
+				// A later successful promotion must not revive the incomplete slot.
+				fold.add(taggedPeer, sibling, 3, 11);
+				assertEquals(14, fold.count(abd));
+				assertEquals(2, fold.candidates(abd, ids));
+				assertArrayEquals(new long[] { peer, taggedPeer }, Arrays.copyOf(ids, 2));
+				assertEquals(-1, fold.candidates(abc, ids));
+				assertEquals(1, base.candidates(abc, ids));
+				assertEquals(first, ids[0]);
+				assertEquals(1, base.candidates(abd, ids));
+				assertEquals(peer, ids[0]);
+			}
+			assertEquals(base.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedTagMismatchRefusalPreservesSiblingAndBothSources() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long abc = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		long abd = abc + 1;
+		char[] text = "abc".toCharArray();
+		long first = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING);
+		long sibling = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.STRING);
+		long local = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.STRING);
+		long incoming = ValueIds.createCoreLiteralReferenceId(4, CoreDatatype.XSD.TOKEN);
+		long[] ids = new long[4];
+		for (boolean closeSourceFirst : new boolean[] { false, true }) {
+			try (var survivor = LmdbTrigramIndex.create(account, 0)) {
+				try (var other = LmdbTrigramIndex.create(account, 0);
+						var right = LmdbTrigramIndex.create(account, 0)) {
+					var left = closeSourceFirst ? other : survivor;
+					var merged = closeSourceFirst ? survivor : other;
+					left.add(first, text, 3, 2);
+					left.add(sibling, "abd".toCharArray(), 3, 3);
+					right.add(incoming, text, 3, 5);
+					left.sealWorker();
+					right.sealWorker();
+					// Non-consuming merges keep both sources pinned. Detach before denying only the promotion.
+					merged.merge(left);
+					merged.add(local, text, 3, 7);
+					long before = account.searchBudgetRefusals();
+					try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+						assertNotNull(held);
+						merged.merge(right);
+						assertEquals(before + 1, account.searchBudgetRefusals());
+					}
+					assertEquals(0, merged.missingBlocks());
+					assertEquals(14, merged.count(abc));
+					assertEquals(-1, merged.candidates(abc, ids));
+					assertArrayEquals(new long[] { first, local, incoming }, merged.candidates("abc", false));
+					assertEquals(1, merged.candidates(abd, ids));
+					assertEquals(sibling, ids[0]);
+					assertEquals(1, left.candidates(abc, ids));
+					assertEquals(first, ids[0]);
+					assertEquals(1, right.candidates(abc, ids));
+					assertEquals(incoming, ids[0]);
+				}
+				assertEquals(closeSourceFirst ? 14 : 2, survivor.count(abc));
+				assertEquals(1, survivor.candidates(abd, ids));
+				assertEquals(sibling, ids[0]);
+				assertEquals(survivor.bytes(), account.totalChargedBytes());
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void reweightRetainsInlinePostingIdsUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var base = LmdbTrigramIndex.create(account)) {
+			base.add(7, text, text.length, 2);
+			base.finishPublication();
+			long before = account.totalChargedBytes();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Three weighted blocks (literal, dot and folded) fit if their four-ID arrays stay shared.
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 10_240)) {
+					assertNotNull(held);
+					fold.adjust(7, text, text.length, 1, false);
+					assertEquals(3, fold.count(key));
+					assertArrayEquals(new long[] { 7 }, fold.candidates("abc", false));
+					assertArrayEquals(new long[] { 7 }, fold.candidates("abc", true));
+				}
+				fold.add(8, text, text.length, 1);
+				assertEquals(4, fold.count(key));
+				assertArrayEquals(new long[] { 7, 8 }, fold.candidates("abc", false));
+				assertArrayEquals(new long[] { 7, 8 }, fold.candidates("abc", true));
+				assertEquals(2, base.count(key));
+				assertArrayEquals(new long[] { 7 }, base.candidates("abc", false));
+			}
+			assertEquals(before, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedInlineGrowthLosesOnlyTheChangedList() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		try (var next = LmdbTrigramIndex.create(account)) {
+			try (var base = LmdbTrigramIndex.create(account)) {
+				base.add(7, text, text.length, 2);
+				base.add(9, "abd".toCharArray(), 3, 1);
+				base.finishPublication();
+				next.merge(base);
+				next.adjust(7, text, text.length, -1, false);
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+					assertNotNull(held);
+					next.add(8, text, text.length, 1);
+					assertEquals(2, next.count(key));
+					assertNull(next.candidates("abc", false));
+					assertArrayEquals(new long[] { 7 }, base.candidates("abc", false));
+				}
+				assertArrayEquals(new long[] { 9 }, next.candidates("abd", false));
+			}
+			assertEquals(next.bytes(), account.totalChargedBytes());
+			next.add(10, "abd".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 9, 10 }, next.candidates("abd", false));
+			assertNull(next.candidates("abc", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void fundedFoldedPostingStreamsBeyondSixteenBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long foldedLme = 0x5000_0000_006c_6d65L;
+		for (int roots : new int[] { 65_536, 65_537 }) {
+			try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, roots,
+					LmdbTrigramIndex.Alphabet.of(""), false)) {
+				assertNotNull(index);
+				for (int id = 1; id <= roots; id++) {
+					char[] label = ("lme-" + id).toCharArray();
+					index.add(id, label, label.length, id == 1 ? 3 : 1);
+				}
+				index.sealWorker();
+				index.finishPublication();
+				assertEquals(0, account.refusedCount());
+				assertEquals(roots + 2L, index.count(foldedLme));
+				assertNull(index.candidates("lme", false));
+				var stream = index.candidateBatches("lme", false, null);
+				assertNotNull(stream, "complete folded posting at " + roots + " roots");
+				var profile = index.profile("lme", false);
+				assertNotNull(profile);
+				assertEquals(roots, profile.maximumIds());
+				long[] batch = new long[4096];
+				boolean[] seen = new boolean[roots + 1];
+				int delivered = 0;
+				int size;
+				while ((size = stream.applyAsInt(batch)) != 0) {
+					assertTrue(size > 0 && size <= batch.length);
+					for (int i = 0; i < size; i++) {
+						int id = Math.toIntExact(batch[i]);
+						assertTrue(id > 0 && id <= roots);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						delivered++;
+					}
+				}
+				assertEquals(roots, delivered);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void foldedCountsSurviveSaturationAndSignedEdits() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long com = 0x5000_0000_0063_6f6dL;
+		char[] label = "CoMcom".toCharArray();
+		try (var original = LmdbTrigramIndex.create(account, 0);
+				var second = LmdbTrigramIndex.create(account, 0);
+				var merged = LmdbTrigramIndex.create(account, 0)) {
+			for (int i = 1; i <= 65537; i++) {
+				original.add(i, label, label.length, 2);
+			}
+			assertNull(original.candidates("com", true));
+			assertEquals(131074, original.count(com));
+			second.add(70000, "COM".toCharArray(), 3, 5);
+			merged.merge(original);
+			merged.merge(second);
+			assertEquals(131079, merged.count(com));
+			merged.add(70000, "COM".toCharArray(), 3, -5);
+			merged.add(1, label, label.length, -1);
+			assertEquals(131073, merged.count(com));
+			assertEquals(131074, original.count(com));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedFoldedPostingRetainsMatchingNewestBlock() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		for (int batches : new int[] { 8, 16 }) {
+			int coverage = batches * LmdbLexicalAnchors.ALL / 16;
+			int end = (batches - 1) * 4096;
+			try (var dest = LmdbTrigramIndex.create(account, coverage);
+					var part = LmdbTrigramIndex.create(account, coverage)) {
+				// The newest sealed block is exactly the destination's full tail. A replay
+				// skips four inline IDs but still exceeds the cap on the fifth fresh ID.
+				for (int id = 1; id <= end + 5; id++) {
+					part.add(id, label, label.length, 1);
+					if (id > end - 4096 && id <= end) {
+						dest.add(id, label, label.length, 2);
+					}
+				}
+				dest.merge(part);
+				assertEquals(end + 5L + 8192, dest.count(0x5000_0000_006c_6d65L));
+				var stream = dest.candidateBatches("lme", false, null);
+				assertNotNull(stream, "batches = " + batches);
+				long[] ids = new long[4096];
+				boolean[] seen = new boolean[end + 6];
+				int total = 0;
+				int size;
+				while ((size = stream.applyAsInt(ids)) != 0) {
+					assertTrue(size > 0 && size <= ids.length);
+					for (int i = 0; i < size; i++) {
+						int id = Math.toIntExact(ids[i]);
+						assertTrue(id >= 1 && id <= end + 5);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						total++;
+					}
+				}
+				assertEquals(end + 5, total);
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void interruptedWorkerAbsorptionStopsExtendedFoldedReplayAndRefunds() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		char[] label = "lme".toCharArray();
+		try (var dest = LmdbTrigramIndex.create(account);
+				var source = LmdbTrigramIndex.create(account)) {
+			// Share a folded slot so the destination must replay instead of borrowing the source block.
+			dest.add(1, label, label.length, 1);
+			for (int id = 2; id <= 65_538; id++) {
+				source.add(id, label, label.length, 1);
+			}
+			dest.sealWorker();
+			source.sealWorker();
+			assertEquals(65_537L, source.profile("lme", false).maximumIds());
+			try {
+				Thread.currentThread().interrupt();
+				assertThrows(CancellationException.class, () -> dest.absorbWorker(source));
+				assertTrue(Thread.currentThread().isInterrupted());
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void extendedFoldedDriverPollsBetweenBatches() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] label = "lme".toCharArray();
+			for (int id = 1; id <= 65_537; id++) {
+				index.add(id, label, label.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			boolean[] stopped = { false };
+			var stream = index.candidateBatches("lme", false, () -> {
+				if (stopped[0]) {
+					throw new CancellationException();
+				}
+			});
+			assertNotNull(stream);
+			long[] ids = new long[4096];
+			assertTrue(stream.applyAsInt(ids) > 0);
+			stopped[0] = true;
+			assertThrows(CancellationException.class, () -> stream.applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sampledBuildersShedLargePostingsBeforeLosingRareKeys() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL / 32)) {
+			char[] common = "abab".toCharArray();
+			for (int i = 1; i <= 4097; i++) {
+				index.add(i, common, common.length, 1);
+			}
+			index.add(5000, "xyz".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 5000 }, index.candidates("xyz", true));
+			assertNull(index.candidateBatches("abab", true, null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static LmdbLexicalAnchors.Layout anchorLayout(LmdbLexicalAnchors anchors) {
+		var layout = new LmdbLexicalAnchors.Layout();
+		anchors.recordLayout(layout);
+		return layout;
+	}
+
+	@Test
+	void saturatedAndRefusedFingerprintsLeaveOtherAnchorsComplete() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var sibling = new LmdbLexicalAnchors(account);
+				var fold = new LmdbLexicalAnchors(account)) {
+			char[] frequent = "abcde".toCharArray();
+			worker.add(9, "quiet".toCharArray(), 5);
+			for (int i = 1; i <= 600000; i++) {
+				worker.add(((long) i << 8) + 9, frequent, 5);
+			}
+			assertNull(worker.candidates("abcde", null));
+			assertEquals(1, anchorLayout(worker).incompleteBuckets());
+			assertEquals(1, anchorLayout(worker).saturatedBuckets);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			worker.add(1L << 42, "snowy".toCharArray(), 5);
+			account.clearRefusalForTest();
+			assertNull(worker.candidates("snowy", null));
+			sibling.add(265, "snowy".toCharArray(), 5);
+			sibling.add(521, "quiet".toCharArray(), 5);
+			worker.sealWorker();
+			sibling.sealWorker();
+			sibling.absorbWorker(worker);
+			assertNull(sibling.candidates("snowy", null));
+			fold.merge(sibling);
+			assertNull(fold.candidates("abcde", null));
+			assertNull(fold.candidates("snowy", null));
+			var distribution = anchorLayout(fold);
+			assertEquals(2, distribution.incompleteBuckets());
+			assertEquals(1, distribution.saturatedBuckets);
+			assertEquals(1, distribution.refusedBuckets);
+			assertEquals(0, distribution.bothCauses);
+			int[] skipped = new int[2];
+			var observer = new LexicalPostingProbe() {
+				@Override
+				public void run() {
+					// No cancellation requested.
+				}
+
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+					skipped[0] += saturated ? 1 : 0;
+					skipped[1] += refused ? 1 : 0;
+				}
+			};
+			assertNull(fold.candidates("abcde", observer));
+			assertArrayEquals(new int[] { 1, 0 }, skipped);
+			assertNotNull(fold.candidates("snowy/quiet", observer));
+			assertArrayEquals(new int[] { 1, 1 }, skipped);
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+			assertNull(account.tryChargeSearch(Runtime.getRuntime().maxMemory()));
+			assertEquals(1, account.searchHeapRefusals());
+			assertEquals(1, account.searchBudgetRefusals());
+			long[] ids = new long[3];
+			// The saturated bucket cannot narrow "quiet". Both candidates are in a
+			// complete region for "snowy", whose sole known witness there is 265.
+			assertEquals(2, fold.candidates("abcde quiet", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 9, 521, 0 }, ids);
+			assertEquals(0, fold.candidates("abcde snowy quiet", null).applyAsInt(ids));
+			assertEquals(1, account.refusedCount());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedCoverageCountsBothCausesOncePerBucket() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var discarded = new LmdbLexicalAnchors(account)) {
+			char[] frequent = "abcde".toCharArray();
+			char[] filler = "quiet".toCharArray();
+			for (int i = 1; i <= 600000; i++) {
+				first.add(((long) i << 8) + 9, frequent, 5);
+				second.add(((long) i << 8) + 9, filler, 5);
+			}
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				second.add(1L << 42, frequent, 5);
+				discarded.add(9, frequent, 5);
+				assertEquals(1, anchorLayout(discarded).refusedBuckets);
+				// Another distinct refusal would need a bitmap, which cannot be funded here.
+				discarded.add(265, filler, 5);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			first.sealWorker();
+			second.sealWorker();
+			first.absorbWorker(second);
+			var layout = anchorLayout(first);
+			assertEquals(2, layout.saturatedBuckets);
+			assertEquals(1, layout.refusedBuckets);
+			assertEquals(1, layout.bothCauses);
+			assertEquals(2, layout.incompleteBuckets());
+			assertNull(first.candidates("abcde", null));
+			assertNull(first.candidates("quiet", null));
+			discarded.recordLayout(layout);
+			assertEquals(1 << 18, layout.discardedBuckets);
+			assertEquals((1 << 18) + 2, layout.incompleteBuckets());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void collidingScriptAnchorsCannotProveAbsenceAfterRefusal() {
+		// An ASCII window and a Han pair share one 18-bit fingerprint. A complete
+		// list is a superset for both. Losing either input invalidates both negatives in its tile.
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var pinned = new LmdbLexicalAnchors(account);
+				var folded = new LmdbLexicalAnchors(account)) {
+			first.add(9, "hello".toCharArray(), 5);
+			first.add(265, "嘑俄".toCharArray(), 2);
+			first.add(521, "quiet".toCharArray(), 5);
+			first.add(777, "hello quiet".toCharArray(), 11);
+			first.sealWorker();
+			pinned.merge(first);
+			char[] filler = "abcde".toCharArray();
+			for (int i = 1; i <= 600000; i++) {
+				second.add(((long) (i + 3) << 8) + 9, filler, filler.length);
+			}
+			assertEquals(1, anchorLayout(second).incompleteBuckets());
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				second.add((1L << 42) + 9, "嘑俄".toCharArray(), 2);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(2, anchorLayout(second).incompleteBuckets());
+			second.sealWorker();
+			first.absorbWorker(second);
+			folded.merge(first);
+			for (String needle : List.of("hello", "嘑俄")) {
+				long[] ids = new long[4];
+				var old = pinned.candidates(needle, null);
+				assertNotNull(old);
+				assertEquals(3, old.applyAsInt(ids));
+				assertArrayEquals(new long[] { 9, 265, 777, 0 }, ids);
+				assertEquals(0, old.applyAsInt(ids));
+				assertNull(first.candidates(needle, null));
+				assertNull(folded.candidates(needle, null));
+			}
+			for (var view : List.of(first, folded)) {
+				long[] ids = new long[4];
+				assertEquals(2, view.candidates("quiet", null).applyAsInt(ids));
+				assertArrayEquals(new long[] { 521, 777, 0, 0 }, ids);
+				// The refusal is in a distant group. Of the two quiet witnesses only
+				// 777 contains hello, and every posting for this group was retained.
+				var both = view.candidates("hello quiet", null);
+				assertEquals(1, both.applyAsInt(ids));
+				assertEquals(777, ids[0]);
+				assertEquals(0, both.applyAsInt(ids));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void firstSkippedPairInvalidatesOnlyTheFoldedPosting() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		int limit = 1 << 18;
+		try (var pinned = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL / 4)) {
+			// Promote the frequency table on another bucket. Han pairs are retained even
+			// under partial five-letter sampling, and have no shorter trigram fallback.
+			char[] filler = "大阪".toCharArray();
+			for (int i = 1; i <= 600_000; i++) {
+				pinned.add(((long) i << 8) + 9, filler, filler.length, 1);
+			}
+			char[] pair = "東京".toCharArray();
+			long base = (1L << 42) + 9;
+			for (int i = 1; i < limit; i++) {
+				pinned.add(base + ((long) i << 8), pair, pair.length, 1);
+			}
+			pinned.sealWorker();
+			pinned.finishPublication();
+			try (var fold = pinned.emptyForFold(account)) {
+				fold.merge(pinned);
+				fold.add(base + ((long) limit << 8), pair, pair.length, 1);
+				assertNull(fold.candidates("東京", false));
+				assertNull(fold.candidateBatches("東京", false, null));
+				assertNull(fold.profile("東京", false));
+				var layout = new LmdbLexicalAnchors.Layout();
+				fold.recordAnchorLayout(layout);
+				assertEquals(2, layout.saturatedBuckets);
+				assertEquals(0, layout.refusedBuckets);
+			}
+			var stream = pinned.candidateBatches("東京", false, null);
+			assertNotNull(stream);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = stream.applyAsInt(batch)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertEquals(base + ((long) ++seen << 8), batch[i]);
+				}
+			}
+			assertEquals(limit - 1, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void completeWorkerPostingsSurviveCombinedFrequencySaturation() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account);
+				var second = new LmdbLexicalAnchors(account);
+				var copy = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			int size = 450_000;
+			for (int i = 0; i < size; i++) {
+				first.add(((long) i << 8) + 9, word, word.length);
+				second.add(((long) (size + i) << 8) + 9, word, word.length);
+			}
+			first.sealWorker();
+			second.sealWorker();
+			assertEquals(0, anchorLayout(first).incompleteBuckets());
+			assertEquals(0, anchorLayout(second).incompleteBuckets());
+			copy.merge(first);
+			copy.merge(second);
+			first.absorbWorker(second);
+			for (var merged : List.of(first, copy)) {
+				assertEquals(0, anchorLayout(merged).incompleteBuckets());
+				var matches = merged.candidates("abcde", null);
+				assertNotNull(matches);
+				long[] batch = new long[4096];
+				int seen = 0;
+				for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+					for (int i = 0; i < n; i++) {
+						assertEquals(((long) seen++ << 8) + 9, batch[i]);
+					}
+				}
+				assertEquals(2 * size, seen);
+			}
+			// A subsequent writer that actually skips an ID must invalidate its own posting.
+			copy.add(((long) (2 * size) << 8) + 9, word, word.length);
+			assertNull(copy.candidates("abcde", null));
+			assertNotNull(first.candidates("abcde", null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void largeWorkersMergeIndependentRefusalsAndReleaseTheirCounters() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var first = new LmdbLexicalAnchors(account)) {
+			try (var second = new LmdbLexicalAnchors(account)) {
+				char[] word = "abcde".toCharArray();
+				for (int i = 1; i <= 300000; i++) {
+					first.add(((long) i << 8) + 9, word, 5);
+					second.add(((long) i << 8) + 17, word, 5);
+				}
+				first.add(9, "quiet".toCharArray(), 5);
+				second.add(17, "quiet".toCharArray(), 5);
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				first.add(1L << 42, "snowy".toCharArray(), 5);
+				second.add(1L << 42, "storm".toCharArray(), 5);
+				first.sealWorker();
+				second.sealWorker();
+				first.absorbWorker(second);
+				assertEquals(2, account.refusedCount());
+				assertEquals(account.totalChargedBytes(), first.bytes() + second.bytes());
+			}
+			assertEquals(account.totalChargedBytes(), first.bytes());
+			assertNull(first.candidates("snowy", null));
+			assertNull(first.candidates("storm", null));
+			long[] ids = new long[2];
+			assertEquals(2, first.candidates("quiet", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 9, 17 }, ids);
+			try (var refusedCopy = new LmdbLexicalAnchors(account)) {
+				refusedCopy.merge(first);
+				assertNull(refusedCopy.candidates("quiet", null));
+				assertNotNull(first.candidates("quiet", null));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void selectiveTailDisplacesFrequentPrefixWithoutLosingEarlierIds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			// The only match predates frequency tracking. A zero sample count does not prove absence.
+			worker.add(9, "ABCDEFGhijkl".toCharArray(), 12);
+			char[] prefix = "abcdefgh".toCharArray();
+			for (int i = 1; i <= 100000; i++) {
+				worker.add(((long) i << 8) + 9, prefix, prefix.length);
+			}
+			worker.sealWorker();
+			var stream = worker.candidates("abcdefghijkl", null);
+			assertNotNull(stream);
+			long[] ids = new long[4096];
+			int candidates = 0;
+			int n;
+			while ((n = stream.applyAsInt(ids)) != 0) {
+				assertTrue(n > 0);
+				if (candidates == 0) {
+					assertEquals(9, ids[0]);
+				}
+				candidates += n;
+			}
+			assertEquals(1, candidates);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void successorProofKeepsShortAndRepeatedWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			String[] labels = { "Helme", "HELMER", "heLMeT", "helmer helMET", "helme 1", "helme東京" };
+			for (int i = labels.length - 1; i >= 0; i--) {
+				char[] label = labels[i].toCharArray();
+				worker.add(9 + 256L * i, label, label.length);
+			}
+			worker.sealWorker();
+			assertSuccessorIds(worker, "helme", 9, 265, 521, 777, 1033, 1289);
+			assertSuccessorIds(worker, "helmet", 521, 777);
+			assertSuccessorIds(worker, "helmer", 265, 777);
+			assertSuccessorIds(worker, "helme ", 1033);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void repeatedWindowsPreserveDistinctSuccessorsWithoutDuplicateEvents() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			char[] label = "helmet helmer HELMET helmer".toCharArray();
+			worker.add(9, label, label.length);
+			char[] pair = "東京東京東京".toCharArray();
+			worker.add(265, pair, pair.length);
+			worker.sealWorker();
+			assertSuccessorIds(worker, "helmet", 9);
+			assertSuccessorIds(worker, "helmer", 9);
+			assertSuccessorIds(worker, "東京", 265);
+			assertSuccessorIds(worker, "京東", 265);
+			// Two successor variants for helme, two distinct Han pairs.
+			assertEquals(4, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void cyclicSuccessorsKeepOneEventPerVariant() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			char[] text = "helmea!helmeb!helmec!".repeat(700).toCharArray();
+			worker.add(9, text, text.length);
+			worker.sealWorker();
+			for (String needle : List.of("helmea", "helmeb", "helmec")) {
+				assertSuccessorIds(worker, needle, 9);
+			}
+			assertEquals(3, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void separatedPairsCountOncePerLabel() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			char[] text = "東京中東京".toCharArray();
+			for (long id : new long[] { 9, 265 }) {
+				worker.add(id, text, text.length);
+			}
+			worker.sealWorker();
+			assertSuccessorIds(worker, "東京", 9, 265);
+			assertEquals(6, anchorLayout(worker).events);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void repeatedPairKeepsItsLastEntryWhenNextGrowthIsRefused() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			// Enable per-bucket refusal and leave exactly one free position in a new group.
+			char[] filler = "quiet".toCharArray();
+			for (int group = 1; group <= 3584; group++) {
+				worker.add(((long) group << 22) | 9, filler, filler.length);
+			}
+			for (int i = 1; i <= 15; i++) {
+				worker.add(((long) i << 8) | 9, filler, filler.length);
+			}
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				worker.add(9, "東京東京".toCharArray(), 4);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertNull(worker.candidates("京東", null));
+			assertSuccessorIds(worker, "東京", 9);
+			assertEquals(1, anchorLayout(worker).refusedBuckets);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void assertSuccessorIds(LmdbLexicalAnchors source, String needle, long... expected) {
+		var batch = source.candidates(needle, null);
+		assertNotNull(batch);
+		long[] ids = new long[expected.length + 1];
+		assertEquals(expected.length, batch.applyAsInt(ids), needle);
+		assertArrayEquals(expected, Arrays.copyOf(ids, expected.length));
+		assertEquals(0, batch.applyAsInt(ids));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featureFirstRetainsSuccessorProofAcrossFolds() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var writer = new LmdbLexicalAnchors(account)) {
+			writer.restrict(1607);
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] filler = { '東', (char) (0x5000 + group) };
+				for (int offset = 0; offset < 2090; offset++) {
+					char[] text = group != 0 ? filler : switch (offset) {
+					case 0 -> "helmer".toCharArray();
+					case 1 -> "HELMET".toCharArray();
+					case 63 -> "helmer helmet".toCharArray();
+					case 2048 -> "Helme".toCharArray();
+					case 2089 -> "Helmet".toCharArray();
+					default -> filler;
+					};
+					writer.add(base | ((long) offset << 8), text, text.length);
+				}
+			}
+			writer.sealWorker();
+			assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			long before = writer.bytes();
+			writer.finishPublication();
+			assertTrue(writer.bytes() < before);
+			assertEquals(account.totalChargedBytes(), writer.bytes());
+			assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			assertSuccessorIds(writer, "helme", 9, 265, 16137, 524297, 534793);
+			try (var fold = writer.retain().writable()) {
+				fold.add(521, "helmer".toCharArray(), 6);
+				fold.add(777, "helmet".toCharArray(), 6);
+				assertSuccessorIds(fold, "helmet", 265, 777, 16137, 534793);
+				assertSuccessorIds(fold, "helmer", 9, 521, 16137);
+				assertSuccessorIds(writer, "helmet", 265, 16137, 534793);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void refusedSuccessorsPreserveTheOriginalPosting() {
+		var account = new LmdbAdjacencyMemoryAccount(320);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			worker.add(9, "helmer".toCharArray(), 6);
+			worker.add(265, "helmet".toCharArray(), 6);
+			worker.sealWorker();
+			assertTrue(account.refusedCount() > 0);
+			assertEquals(320, worker.bytes());
+			assertSuccessorIds(worker, "helme", 9, 265);
+			assertSuccessorIds(worker, "helmet", 9, 265);
+			assertSuccessorIds(worker, "helmer", 9, 265);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void successorCodesFollowOffsetsThroughPackingAndMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			try (var source = new LmdbLexicalAnchors(account)) {
+				source.restrict(1607);
+				for (int i = 4097; i >= 0; i--) {
+					char[] text = { 'H', 'E', 'L', 'M', 'E', (char) ('A' + i % 26) };
+					source.add(9 + 256L * i, text, text.length);
+				}
+				source.add(9 + 256L * 4098, "helmeİ".toCharArray(), 6);
+				source.add(9 + 256L * 4099, "helme🐾".toCharArray(), 7);
+				source.sealWorker();
+				reader.merge(source);
+			}
+			assertEquals(reader.bytes(), account.totalChargedBytes());
+			for (int i = 0; i < 26; i++) {
+				long[] expected = new long[160];
+				int n = 0;
+				for (int j = i; j < 4098; j += 26) {
+					expected[n++] = 9 + 256L * j;
+				}
+				if (i == 'i' - 'a') {
+					expected[n++] = 9 + 256L * 4098;
+				}
+				assertSuccessorIds(reader, "helme" + (char) ('a' + i), Arrays.copyOf(expected, n));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void emptyGroupsSkipRemainingAnchorProbes() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			long group = 1L << 22;
+			// One segment per group. The first lacks abcde. In the second, abcde and bcdef
+			// occur on different IDs. Only the third needs all four probes.
+			worker.add(9, "zbcdefgh".toCharArray(), 8);
+			worker.add(group + 9, "abcde".toCharArray(), 5);
+			worker.add(group + 265, "bcdefgh".toCharArray(), 7);
+			worker.add(2 * group + 9, "abcdefgh".toCharArray(), 8);
+			worker.sealWorker();
+			int[] probes = { 0 };
+			var stream = worker.candidates("abcdefgh", () -> probes[0]++);
+			long[] ids = new long[2];
+			assertEquals(1, stream.applyAsInt(ids));
+			assertEquals(2 * group + 9, ids[0]);
+			assertEquals(0, stream.applyAsInt(ids));
+			assertEquals(1 + 2 + 4, probes[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void longWindowsAndHanPairsSurviveSkippedPrefixes() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1);
+			char[] word = "zzABCDEFGHIJKLMNopqrst!".toCharArray();
+			char[] broken = "abcdefgh ijklmnopqrst".toCharArray();
+			char[] pair = "東京".toCharArray();
+			worker.add(9, word, word.length);
+			worker.add(265, broken, broken.length);
+			worker.add(521, pair, pair.length);
+			worker.add(777, "東京駅".toCharArray(), 3);
+			worker.add(1033, "東🐾京".toCharArray(), 4);
+			worker.sealWorker();
+			long[] ids = new long[3];
+			var hits = worker.candidates("abcdefghijklmnop", null);
+			assertNotNull(hits);
+			assertEquals(1, hits.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(1, worker.candidates("bcdefghijklmnopqrst", null).applyAsInt(ids));
+			assertEquals(2, worker.candidates("東京", null).applyAsInt(ids));
+			assertArrayEquals(new long[] { 521, 777, 0 }, ids);
+			assertNull(worker.candidates("東", null));
+			assertNull(worker.candidates("東 京", null));
+			assertNull(worker.candidates("ab", null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void phraseBoundarySurvivesSparseFiveLetterSampling() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var left = new LmdbLexicalAnchors(account);
+				var right = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			left.restrict(1);
+			right.restrict(1);
+			char[] name = "aBcDefGhIj Xylophone".toCharArray();
+			left.add(257, name, name.length);
+			char[] other = "abcdefghijkl xx".toCharArray();
+			left.add(513, other, other.length);
+			for (String gap : new String[] { "  ", "!", " x ", "🐾" }) {
+				char[] split = ("abcdefghij" + gap + "xy").toCharArray();
+				left.add(1025, split, split.length);
+			}
+			char[] longer = "zzABCDEFGHIJ xY".toCharArray();
+			right.add(769, longer, longer.length);
+			merged.merge(left);
+			merged.merge(right);
+			String needle = "abcdefghij xy";
+			assertNull(merged.candidates("abcdefghij", null));
+			var hits = merged.candidates(needle, null);
+			assertNotNull(hits);
+			long[] ids = new long[3];
+			assertEquals(2, hits.applyAsInt(ids));
+			assertArrayEquals(new long[] { 257, 769, 0 }, ids);
+			assertEquals(0, hits.applyAsInt(ids));
+			assertEquals(1, left.candidates(needle, null).applyAsInt(ids));
+			try (var refused = new LmdbLexicalAnchors(account)) {
+				refused.restrict(0);
+				merged.merge(refused);
+				assertNull(merged.candidates(needle, null));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void anEmptyPartialWorkerCannotProveAbsenceForOmittedPrefixes() {
+		var account = new LmdbAdjacencyMemoryAccount(4L << 20);
+		try (var all = new LmdbLexicalAnchors(account);
+				var part = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			part.restrict(LmdbLexicalAnchors.ALL / 2);
+			String selected = null, excluded = null;
+			for (char c = 'a'; c <= 'z'; c++) {
+				String word = c + "bcde";
+				if (part.candidates(word, null) == null) {
+					excluded = word;
+				} else {
+					selected = word;
+				}
+			}
+			assertNotNull(selected);
+			assertNotNull(excluded);
+			part.add(265, excluded.toCharArray(), 5);
+			assertFalse(part.empty());
+			all.add(9, selected.toCharArray(), 5);
+			all.add(521, excluded.toCharArray(), 5);
+			merged.merge(all);
+			merged.merge(part);
+			assertNull(merged.candidates(excluded, null));
+			assertNotNull(all.candidates(excluded, null));
+			long[] ids = new long[2];
+			assertEquals(1, merged.candidates(selected, null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(1, merged.candidates(excluded + " " + selected, null).applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void fiveLetterCandidatesSurviveFoldingAndDeclineOnRefusal() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var merged = new LmdbLexicalAnchors(account)) {
+			worker.add(9, "SnOwY".toCharArray(), 5);
+			merged.merge(worker);
+			long[] ids = new long[2];
+			var candidates = merged.candidates("snowy", null);
+			assertNotNull(candidates);
+			assertEquals(1, candidates.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			merged.add(265, "snowy".toCharArray(), 5);
+			assertNull(merged.candidates("snowy", null));
+			assertNotNull(worker.candidates("snowy", null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void intersectLongAnchorsWithinEachOrdinalRange() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var merged = new LmdbLexicalAnchors(account)) {
+			for (int i = 1; i <= 32769; i++) {
+				merged.add(((long) i << 8) + 9, "winter".toCharArray(), 6);
+			}
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				char[] whole = "WINTERjacket".toCharArray();
+				worker.add(265, whole, whole.length);
+				worker.add((32769L << 8) + 9, whole, whole.length);
+				merged.merge(worker);
+			}
+			var matches = merged.candidates("winterjacket", null);
+			long[] batch = new long[3];
+			assertEquals(2, matches.applyAsInt(batch));
+			assertArrayEquals(new long[] { 265, (32769L << 8) + 9, 0 }, batch);
+			assertEquals(0, matches.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void publicationReturnsUnusedPostingCapacityWithoutLosingCandidates() {
+		for (boolean constrained : new boolean[] { false, true }) {
+			var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+			try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL)) {
+				char[] word = "abcde".toCharArray();
+				long[] expected = new long[2049];
+				for (int i = 0; i < expected.length; i++) {
+					expected[i] = ((long) i << 8) + 9;
+					index.add(expected[i], word, word.length, 1);
+				}
+				long before = account.totalChargedBytes();
+				try (var pressure = constrained ? account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())
+						: null) {
+					if (constrained) {
+						assertNotNull(pressure);
+					}
+					index.sealWorker();
+					index.sealWorker();
+				}
+				var layout = new LmdbLexicalAnchors.Layout();
+				index.recordAnchorLayout(layout);
+				assertEquals(constrained ? 8188 : 0, layout.slackBytes);
+				assertEquals(before - (constrained ? 0 : 8188), account.totalChargedBytes());
+				assertArrayEquals(expected, index.candidates("abcde", true));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void packedLayoutReconcilesArraySlackAndReservations() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var published = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 2049; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			// Preserve the untrimmed layout when there is no room for a second payload.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes())) {
+				assertNotNull(pressure);
+				worker.sealWorker();
+			}
+			published.absorbWorker(worker);
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.events);
+			published.recordLayout(layout);
+			assertEquals(1, layout.groups);
+			assertEquals(2049, layout.events);
+			assertEquals(1, layout.packedSegments);
+			assertEquals(6656, layout.packedBytes);
+			assertEquals(8192, layout.arrayBytes);
+			assertEquals(8188, layout.slackBytes);
+			assertEquals(layout.packedBytes + layout.arrayBytes + 2 * 256, published.bytes());
+			assertEquals(published.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void fullAnchorSegmentsRetainEveryOffsetWithinBudget() {
+		var account = new LmdbAdjacencyMemoryAccount(60000);
+		String[] words = new String[1 << 14];
+		try (var copy = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				for (int i = words.length - 1; i >= 0; i--) {
+					char[] letters = "aaaaa".toCharArray();
+					for (int n = i, j = 0; n > 0; n /= 26, j++) {
+						letters[j] += n % 26;
+					}
+					words[i] = new String(letters);
+					worker.add(Long.MIN_VALUE | ((long) i << 8) | 9, letters, letters.length);
+				}
+				assertEquals(0, account.searchBudgetRefusals());
+				worker.sealWorker();
+				copy.merge(worker);
+				assertEquals(0, account.searchBudgetRefusals());
+			}
+			assertEquals(account.totalChargedBytes(), copy.bytes());
+			long[] batch = new long[words.length];
+			for (int i = 0; i < words.length; i++) {
+				var stream = copy.candidates(words[i], null);
+				assertNotNull(stream);
+				int count = stream.applyAsInt(batch);
+				long expected = Long.MIN_VALUE | ((long) i << 8) | 9;
+				assertTrue(Arrays.binarySearch(batch, 0, count, expected) >= 0, words[i]);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingBatchKeepsSealedPayloadAliveThroughLastReaderClose() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		try (var worker = new LmdbLexicalAnchors(account);
+				var published = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 2049; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			worker.sealWorker();
+			published.absorbWorker(worker);
+			reader.merge(published);
+		}
+		long retained = account.totalChargedBytes();
+		assertTrue(retained > 0);
+		var closed = new AtomicBoolean();
+		var matches = reader.candidates("abcde", () -> {
+			if (closed.compareAndSet(false, true)) {
+				reader.close();
+			}
+			assertEquals(retained, account.totalChargedBytes());
+		});
+		long[] ids = new long[2049];
+		assertEquals(ids.length, matches.applyAsInt(ids));
+		for (int i = 0; i < ids.length; i++) {
+			assertEquals(((long) i << 8) + 9, ids[i]);
+		}
+		assertTrue(closed.get());
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, reader::retain);
+		assertThrows(IllegalStateException.class, reader::close);
+		assertThrows(IllegalStateException.class, () -> matches.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void cancelledPostingBatchReleasesItsPinEvenAfterReaderClose() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		reader.add(9, "abcde".toCharArray(), 5);
+		reader.sealWorker();
+		var matches = reader.candidates("abcde", () -> {
+			reader.close();
+			assertTrue(account.totalChargedBytes() > 0);
+			throw new CancellationException();
+		});
+		assertThrows(CancellationException.class, () -> matches.applyAsInt(new long[1]));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void nativeSuccessorsSurviveSlabAndBlockPacking() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			worker.restrict(1607);
+			for (int group = 1023; group >= 0; group--) {
+				char[] filler = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 4097; i++) {
+					char[] text = group != 0 ? filler : switch (i) {
+					case 0 -> "helmer".toCharArray();
+					case 1 -> "helmet".toCharArray();
+					case 2 -> "helmet helmer".toCharArray();
+					default -> filler;
+					};
+					worker.add(((long) group << 22) | ((long) i << 8) | 9, text, text.length);
+				}
+			}
+			worker.sealWorker();
+			var segments = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(segments);
+			assertTrue(segments.nativeBytes > 0);
+			assertNull(worker.packedProfile("helmet"));
+			assertSuccessorIds(worker, "helmet", 265, 521);
+			assertSuccessorIds(worker, "helmer", 9, 521);
+			worker.finishPublication();
+			var blocks = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(blocks);
+			assertEquals(0, blocks.packedSegments);
+			assertTrue(blocks.nativeBytes > 0);
+			assertSuccessorIds(worker, "helmet", 265, 521);
+			assertSuccessorIds(worker, "helmer", 9, 521);
+			assertSuccessorIds(worker, "helme", 9, 265, 521);
+			var profile = worker.packedProfile("helmet");
+			assertNotNull(profile);
+			// The shared ID has two different successor tags. Bound raw entries, then verify each distinct ID.
+			assertEquals(4, profile.maximumIds());
+			var necessary = (LexicalPostingBatches) worker.candidates("helmet", null);
+			var driver = new HashSet<Long>();
+			assertTrue(necessary.visitDriver(driver::add));
+			assertEquals(Set.of(9L, 265L, 521L), driver);
+			long[] ids = new long[2];
+			assertEquals(2, necessary.applyAsInt(ids));
+			assertArrayEquals(new long[] { 265, 521 }, ids);
+			try (var delta = worker.retain().writable()) {
+				delta.add(777, "helmet".toCharArray(), 6);
+				assertNull(delta.packedProfile("helmet"));
+				var mixed = new LmdbLexicalAnchors.Layout();
+				delta.recordLayout(mixed);
+				assertEquals(0, mixed.packedSegments);
+				assertEquals(blocks.featureBlocks, mixed.featureBlocks);
+				assertEquals(blocks.events, mixed.featureEvents);
+				assertEquals(1, mixed.residualGroups());
+				assertTrue(mixed.residualEvents() > 0);
+				var telemetry = new LmdbPostingTelemetry();
+				var report = new SingletonSet();
+				report.setRuntimeTelemetryEnabled(true);
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+					telemetry.report(report);
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+					// Planning may open a second cursor without consuming any postings.
+					assertNotNull(delta.candidates("helmet", null));
+					telemetry.report(report);
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingPackedWitnessesActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingNativeWitnessesActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingResidualWitnessesActual"));
+					assertSuccessorIds(delta, "helmet", 265, 521, 777);
+				}
+				telemetry.report(report);
+				assertEquals(1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+				assertEquals(1L, report.getLongMetricActual("lexicalMixedPostingUnpricedCursorsActual"));
+				assertEquals(3L, report.getLongMetricActual("lexicalMixedPostingIdsActual"));
+				assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+				// Packed IDs 265 and 521 and residual ID 777 contribute before union and intersection.
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingPackedWitnessesActual") > 0);
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingNativeWitnessesActual") > 0);
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingResidualWitnessesActual") > 0);
+				assertSuccessorIds(delta, "helmer", 9, 521);
+				assertSuccessorIds(worker, "helmet", 265, 521);
+			}
+			// A new ID contributes one entire window in the last inspected residual slot.
+			// This tests the writable anchor index directly, independently of repository corrections.
+			try (var delta = worker.retain().writable()) {
+				long base = (1024L << 22) | 9;
+				char[] unrelated = "東京".toCharArray();
+				for (int i = 0; i < 255; i++) {
+					delta.add(base | ((long) i << 8), unrelated, unrelated.length);
+				}
+				assertNotNull(delta.packedProfile("helme"));
+				long last = base | (255L << 8);
+				delta.add(last, "helme".toCharArray(), 5);
+				var layout = new LmdbLexicalAnchors.Layout();
+				delta.recordLayout(layout);
+				assertEquals(256, layout.residualEvents());
+				assertNull(delta.packedProfile("helme"));
+				assertSuccessorIds(delta, "helme", 9, 265, 521, last);
+				assertSuccessorIds(worker, "helme", 9, 265, 521);
+			}
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePackedBlocksShareOffsetsUntilLastRead() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var pin = new LmdbLexicalAnchors(account);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			populateNativeGroups(worker, 1024);
+			long before = worker.bytes();
+			assertEquals(before, account.totalChargedBytes());
+			worker.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.packedSegments, "native groups still stored as segments");
+			assertEquals(1024, layout.groups);
+			assertEquals(1, layout.featureBlocks);
+			assertEquals(1024, layout.featureGroups);
+			assertEquals(0, layout.residualGroups());
+			assertEquals(0, layout.residualEvents());
+			assertEquals(1024L * 4097, layout.events);
+			assertEquals(3 * layout.events, layout.nativeBytes);
+			assertTrue(layout.nativeReserved >= layout.nativeBytes);
+			assertTrue(layout.arrayBytes < 2L << 20);
+			assertTrue(worker.bytes() < before);
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			pin.merge(worker);
+			assertTrue(account.totalChargedBytes() - worker.bytes() < 2L << 20);
+		}
+		assertEquals(pin.bytes(), account.totalChargedBytes());
+		var checks = new AtomicBoolean();
+		var cursor = pin.candidates("東一", () -> {
+			if (checks.compareAndSet(false, true)) {
+				pin.close();
+			}
+			assertTrue(account.totalChargedBytes() > 0);
+		});
+		long[] ids = new long[4098];
+		assertEquals(4097, cursor.applyAsInt(ids));
+		for (int i = 0; i < 4097; i++) {
+			assertEquals(((long) i << 8) | 9, ids[i]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, () -> cursor.applyAsInt(ids));
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePublicationKeepsSharedSlabAcrossPartialRetirement() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var pin = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				// The final two slots belong to group zero, in a slab started by a higher
+				// group. Only the high 1024 groups can pay for the feature directory.
+				populateNativeGroups(worker, 1025);
+				worker.finishPublication();
+				var layout = new LmdbLexicalAnchors.Layout();
+				worker.recordLayout(layout);
+				assertEquals(2, layout.packedSegments);
+				assertEquals(1025, layout.groups);
+				assertEquals(1025L * 4097, layout.events);
+				assertEquals(1, layout.featureBlocks);
+				assertEquals(1024, layout.featureGroups);
+				assertEquals(1024L * 4097, layout.featureEvents);
+				assertEquals(1, layout.residualGroups());
+				assertEquals(4097, layout.residualEvents());
+				assertEquals(worker.bytes(), account.totalChargedBytes());
+				pin.merge(worker);
+			}
+			assertEquals(pin.bytes(), account.totalChargedBytes());
+			long[] ids = new long[4098];
+			assertEquals(4097, pin.candidates("東一", null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(4097, pin.candidates("東丁", null).applyAsInt(ids));
+			assertEquals((1L << 22) | 9, ids[0]);
+			pin.add(265, "東丁".toCharArray(), 2);
+			assertEquals(4098, pin.candidates("東丁", null).applyAsInt(ids));
+			assertEquals(265, ids[0]);
+			assertEquals((1L << 22) | 9, ids[1]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativeOffsetRefusalLeavesOriginalGroupsRetryable() {
+		long capacity = 128L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(capacity);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			populateNativeGroups(worker, 1024);
+			long before = worker.bytes();
+			// 40 MiB admits the directory and 32 MiB sort but cannot also hold the 12 MiB output.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, capacity - before - (40L << 20))) {
+				assertNotNull(pressure);
+				worker.finishPublication();
+				assertEquals(1, account.searchBudgetRefusals());
+				assertEquals(before, worker.bytes());
+				assertEquals(before + pressure.bytes(), account.totalChargedBytes());
+				var layout = new LmdbLexicalAnchors.Layout();
+				worker.recordLayout(layout);
+				assertEquals(2048, layout.packedSegments);
+				assertEquals(0, layout.featureBlocks);
+				assertEquals(1024, layout.residualGroups());
+				assertEquals(1024L * 4097, layout.residualEvents());
+				assertEquals(4097, worker.candidates("東一", null).applyAsInt(new long[4098]));
+			}
+			worker.finishPublication();
+			assertTrue(worker.bytes() < before);
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			assertEquals(4097, worker.candidates("東一", null).applyAsInt(new long[4098]));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void populateNativeGroups(LmdbLexicalAnchors worker, int count) {
+		for (int group = count - 1; group >= 0; group--) {
+			char[] text = { '東', (char) (0x4e00 + group) };
+			for (int i = 0; i < 4097; i++) {
+				worker.add(((long) group << 22) | ((long) i << 8) | 9, text, 2);
+			}
+		}
+		worker.sealWorker();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void largeSealedPostingsShareNativeSlabsAcrossReaderGenerations() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		int size = 450_000;
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account);
+					var published = new LmdbLexicalAnchors(account)) {
+				char[] word = "abcde".toCharArray();
+				for (int i = 0; i < size; i++) {
+					worker.add(((long) i << 8) + 9, word, word.length);
+				}
+				worker.sealWorker();
+				published.absorbWorker(worker);
+				assertEquals(published.bytes(), account.totalChargedBytes());
+				var layout = new LmdbLexicalAnchors.Layout();
+				published.recordLayout(layout);
+				assertTrue(layout.nativeBytes > 0);
+				assertEquals((1L << 20) + 512, layout.nativeReserved);
+				assertTrue(layout.nativeBytes < layout.nativeReserved);
+				long payload = layout.arrayBytes + layout.packedBytes;
+				// A large worker must reserve the entire final slab, including its unused tail.
+				assertTrue(published.bytes() > payload + (1L << 20) + (256L << 10), "missing slab reservation");
+				long before = account.totalChargedBytes();
+				reader.merge(published);
+				assertTrue(account.totalChargedBytes() - before < (2L << 20));
+			}
+			assertEquals(reader.bytes(), account.totalChargedBytes());
+			var matches = reader.candidates("abcde", null);
+			assertNotNull(matches);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+				for (int i = 0; i < n; i++) {
+					assertEquals(((long) seen++ << 8) + 9, batch[i]);
+				}
+			}
+			assertEquals(size, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void slabRefusalFallsBackToHeapWithoutLosingCoverage() {
+		var account = new LmdbAdjacencyMemoryAccount(2_900_000);
+		try (var worker = new LmdbLexicalAnchors(account)) {
+			char[] word = "abcde".toCharArray();
+			for (int i = 0; i < 450_000; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+			worker.sealWorker();
+			var layout = new LmdbLexicalAnchors.Layout();
+			worker.recordLayout(layout);
+			assertEquals(0, layout.nativeReserved);
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(0, anchorLayout(worker).incompleteBuckets());
+			assertEquals(worker.bytes(), account.totalChargedBytes());
+			var matches = worker.candidates("abcde", null);
+			assertNotNull(matches);
+			long[] batch = new long[4096];
+			int seen = 0;
+			for (int n; (n = matches.applyAsInt(batch)) > 0;) {
+				seen += n;
+			}
+			assertEquals(450_000, seen);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePostingScanSurvivesLastReaderCloseAndRefundsEverySlab() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var worker = new LmdbLexicalAnchors(account);
+		for (String token : List.of("abcde", "quiet", "snowy", "storm")) {
+			char[] word = token.toCharArray();
+			for (int i = 0; i < 250_000; i++) {
+				worker.add(((long) i << 8) + 9, word, word.length);
+			}
+		}
+		worker.sealWorker();
+		var layout = new LmdbLexicalAnchors.Layout();
+		worker.recordLayout(layout);
+		assertTrue(layout.nativeBytes > 1L << 20);
+		assertEquals(worker.bytes(), account.totalChargedBytes());
+		var closed = new AtomicBoolean();
+		var matches = worker.candidates("storm", () -> {
+			if (closed.compareAndSet(false, true)) {
+				worker.close();
+			}
+			assertTrue(account.totalChargedBytes() >= layout.nativeReserved);
+		});
+		long[] ids = new long[4096];
+		assertEquals(ids.length, matches.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+		assertThrows(IllegalStateException.class, () -> matches.applyAsInt(ids));
+	}
+
+	@Test
+	void sharedLongAnchorPayloadsRemainChargedAfterWorkerClose() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var merged = new LmdbLexicalAnchors(account)) {
+			try (var worker = new LmdbLexicalAnchors(account)) {
+				char[] word = "winter".toCharArray();
+				for (int i = 1; i <= 4097; i++) {
+					worker.add(((long) i << 8) + 9, word, word.length);
+				}
+				merged.merge(worker);
+			}
+			assertEquals(account.totalChargedBytes(), merged.bytes());
+			long[] batch = new long[4096];
+			var ids = merged.candidates("winter", () -> {
+			});
+			assertEquals(4096, ids.applyAsInt(batch));
+			assertEquals(1, ids.applyAsInt(batch));
+			assertEquals(0, ids.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static long[] collectCandidates(LmdbTrigramIndex index, String needle) {
+		long[] small = index.candidates(needle, true);
+		if (small != null) {
+			return small;
+		}
+		var stream = index.candidateBatches(needle, true, null);
+		if (stream == null) {
+			return null;
+		}
+		long[] batch = new long[4096];
+		long[] result = new long[4096];
+		int size = 0;
+		int n;
+		while ((n = stream.applyAsInt(batch)) != 0) {
+			assertTrue(n > 0 && n <= result.length - size);
+			System.arraycopy(batch, 0, result, size, n);
+			size += n;
+		}
+		Arrays.sort(result, 0, size);
+		return Arrays.copyOf(result, size);
+	}
+
+	@Test
+	void longSearchUsesIndependentAnchorsAfterAllTriplesOverflow() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var merged = LmdbTrigramIndex.create(account)) {
+			try (var one = LmdbTrigramIndex.create(account);
+					var two = LmdbTrigramIndex.create(account)) {
+				char[] common = "hel elm lme met win int nte ter".toCharArray();
+				for (int i = 1; i <= 65537; i++) {
+					(i % 2 == 0 ? one : two).add(((long) i << 8) + 9, common, common.length, 1);
+				}
+				char[] both = "Safety HELMET for Winter".toCharArray();
+				one.add(9, both, both.length, 2);
+				two.add(9, both, both.length, 1);
+				two.add(Long.MIN_VALUE + 9, "winter".toCharArray(), 6, 1);
+				merged.merge(one);
+				merged.merge(two);
+			}
+			assertNull(merged.candidates("hel", true));
+			assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
+			assertArrayEquals(new long[] { Long.MIN_VALUE + 9, 9 }, collectCandidates(merged, "winter"));
+			assertArrayEquals(new long[0], merged.candidates("zzzxxx", true));
+			try (var copy = LmdbTrigramIndex.create(account)) {
+				copy.merge(merged);
+				copy.add(265, "HELMET".toCharArray(), 6, 1);
+				assertArrayEquals(new long[] { 9, 265 }, collectCandidates(copy, "helmet"));
+				assertArrayEquals(new long[] { 9 }, collectCandidates(merged, "helmet"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void singleSealedTrigramPricesOnlyItsActualStream() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "aaa".toCharArray();
+			for (int i = 1; i <= 5000; i++) {
+				index.add(((long) i << 8) | 9, text, text.length, 1);
+			}
+			index.add(9, "aaaaa".toCharArray(), 5, 1);
+			// The first four IDs are deduplicated on insertion. The fifth repeats
+			// across the sealed block and the tail until enumeration.
+			index.add(265, text, text.length, 1);
+			index.add((5L << 8) | 9, text, text.length, 1);
+			index.sealWorker();
+			index.finishPublication();
+			// A complete longer window has priority, but this small index has no packed directory.
+			assertArrayEquals(new long[] { 9 }, collectCandidates(index, "aaaaa"));
+			assertNull(index.profile("aaaaa", true));
+			for (String needle : List.of("aaa", "aaaa")) {
+				assertNull(index.candidates(needle, true));
+				var stream = (LexicalPostingBatches) index.candidateBatches(needle, true, null);
+				assertNotNull(stream);
+				var remaining = new HashSet<Long>();
+				for (int i = 0; i <= 5000; i++) {
+					remaining.add(((long) i << 8) | 9);
+				}
+				long[] ids = new long[4096];
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					assertTrue(n > 0);
+					for (int j = 0; j < n; j++) {
+						assertTrue(remaining.remove(ids[j]));
+					}
+				}
+				assertTrue(remaining.isEmpty());
+				var profile = index.profile(needle, true);
+				assertNotNull(profile, needle);
+				assertEquals(5002, profile.maximumIds());
+				assertEquals(stream.minimumPostingReads(), profile.minimumReads());
+				assertTrue(profile.independentDriver());
+				assertTrue(profile.searchSteps() > 0);
+				assertTrue(profile.sortUnits() > 0);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void packedWindowsPriceTheExistingLongerStream() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] filler = "abcdefghijklmno".toCharArray();
+			char[] common = "aaa".toCharArray();
+			for (int i = 1; i <= 450000; i++) {
+				char[] text = i <= 5000 ? common : filler;
+				index.add(((long) i << 8) | 9, text, text.length, 1);
+			}
+			index.add(9, "aaaaa東京".toCharArray(), 7, 1);
+			index.sealWorker();
+			index.finishPublication();
+			var empty = index.profile("大阪", true);
+			assertNotNull(empty);
+			assertEquals(0, empty.maximumIds());
+			assertEquals(0, empty.minimumReads());
+			assertFalse(empty.independentDriver());
+			assertEquals(0, index.candidateBatches("大阪", true, null).applyAsInt(new long[1]));
+			for (String needle : List.of("東京", "aaaaa")) {
+				assertNull(index.candidates(needle, true));
+				var interrupted = (LexicalPostingBatches) index.candidateBatches(needle, true, () -> {
+					throw new CancellationException();
+				});
+				assertThrows(CancellationException.class, () -> interrupted.visitDriver(id -> {
+					throw new AssertionError("unexpected ID after cancellation");
+				}));
+				var stream = index.candidateBatches(needle, true, null);
+				long[] ids = new long[4096];
+				assertEquals(1, stream.applyAsInt(ids));
+				assertEquals(9, ids[0]);
+				assertEquals(0, stream.applyAsInt(ids));
+				var profile = index.profile(needle, true);
+				assertNotNull(profile, needle);
+				assertEquals(1, profile.maximumIds());
+				assertEquals(1, profile.minimumReads());
+				assertTrue(profile.independentDriver());
+				var driver = new HashSet<Long>();
+				assertTrue(((LexicalPostingBatches) stream).visitDriver(driver::add));
+				assertEquals(Set.of(9L), driver);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void packedWindowsBeatRedundantSealedTrigrams() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] separated = "hel elm lme met".toCharArray();
+			for (int i = 1; i <= 5000; i++) {
+				index.add(((long) i << 8) | 9, separated, separated.length, 1);
+			}
+			char[] filler = "abcdefghijklmno".toCharArray();
+			for (int i = 5001; i <= 450000; i++) {
+				index.add(((long) i << 8) | 9, filler, filler.length, 1);
+			}
+			index.add(9, "helmet".toCharArray(), 6, 1);
+			// "aksju" collides with "helme" in the 18-bit five-letter directory.
+			index.add(Long.MIN_VALUE + 9, "aksju".toCharArray(), 5, 1);
+			index.sealWorker();
+			index.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			index.recordAnchorLayout(layout);
+			assertEquals(0, layout.packedSegments);
+			assertNull(index.candidates("helmet", true));
+			var profile = index.profile("helmet", true);
+			assertEquals(1, profile.maximumIds());
+			var stream = (LexicalPostingBatches) index.candidateBatches("helmet", true, null);
+			assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+			var driver = new HashSet<Long>();
+			assertThrows(CancellationException.class, () -> stream.visitDriver(id -> {
+				throw new CancellationException();
+			}));
+			assertTrue(stream.visitDriver(driver::add));
+			assertEquals(Set.of(9L), driver);
+			long[] ids = new long[4096];
+			assertEquals(1, stream.applyAsInt(ids));
+			assertEquals(9, ids[0]);
+			assertEquals(0, stream.applyAsInt(ids));
+			assertEquals(5001, index.profile("helme", true).maximumIds());
+			var shortProbe = index.candidateBatches("helme", true, null);
+			var remaining = new HashSet<Long>();
+			for (int i = 0; i <= 5000; i++) {
+				remaining.add(((long) i << 8) | 9);
+			}
+			for (int n; (n = shortProbe.applyAsInt(ids)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					assertTrue(remaining.remove(ids[i]));
+				}
+			}
+			assertTrue(remaining.isEmpty());
+			try (var fold = index.emptyForFold(account)) {
+				fold.merge(index);
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				// An unrelated residual group must not displace the more selective driver.
+				long added = (100L << 22) | 9;
+				fold.add(added, "東京".toCharArray(), 2, 1);
+				var mixed = new LmdbLexicalAnchors.Layout();
+				fold.recordAnchorLayout(mixed);
+				assertEquals(1, mixed.residualGroups());
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				var selective = (LexicalPostingBatches) fold.candidateBatches("helmet", true, null);
+				assertEquals(1, selective.applyAsInt(ids));
+				assertEquals(9, ids[0]);
+				assertEquals(0, selective.applyAsInt(ids));
+				// A matching residual must still participate. The packed snapshot remains pinned.
+				fold.add(added + 256, "helmet".toCharArray(), 6, 1);
+				var combined = fold.candidateBatches("helmet", true, null);
+				var both = new HashSet<Long>();
+				for (int n; (n = combined.applyAsInt(ids)) != 0;) {
+					for (int i = 0; i < n; i++) {
+						assertTrue(both.add(ids[i]));
+					}
+				}
+				assertTrue(both.containsAll(Set.of(9L, added + 256)));
+				assertEquals(1, index.profile("helmet", true).maximumIds());
+			}
+			try (var fold = index.emptyForFold(account)) {
+				fold.merge(index);
+				char[] unrelated = "東京".toCharArray();
+				for (int i = 0; i < 256; i++) {
+					// Two groups share the planning budget.
+					long id = ((100L + (i & 1)) << 22) | ((long) i << 8) | 9;
+					fold.add(id, unrelated, unrelated.length, 1);
+				}
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				var telemetry = new LmdbPostingTelemetry();
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+					assertEquals(1, fold.candidateBatches("helmet", true, null).applyAsInt(ids));
+					assertEquals(9, ids[0]);
+					fold.add((102L << 22) | 9, unrelated, unrelated.length, 1);
+					assertEquals(5001, fold.profile("helmet", true).maximumIds());
+					var fallback = fold.candidateBatches("helmet", true, null);
+					int total = 0;
+					for (int n; (n = fallback.applyAsInt(ids)) != 0;) {
+						assertTrue(n > 0);
+						total += n;
+					}
+					assertEquals(5001, total);
+					assertEquals(1, index.candidateBatches("helmet", true, null).applyAsInt(ids));
+					assertEquals(9, ids[0]);
+				}
+				var report = new SingletonSet();
+				report.setRuntimeTelemetryEnabled(true);
+				telemetry.report(report);
+				assertEquals(2L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+				assertEquals(2L, report.getLongMetricActual("lexicalFeaturePostingIdsActual"));
+				assertEquals(1L, report.getLongMetricActual("lexicalTrigramPostingCursorsActual"));
+				assertEquals(5001L, report.getLongMetricActual("lexicalTrigramPostingIdsActual"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingTelemetryFollowsConsumptionWithoutChangingCursorCapabilities() {
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		var telemetry = new LmdbPostingTelemetry();
+		var priced = new LexicalPostingBatches() {
+			@Override
+			public long minimumPostingReads() {
+				return 7;
+			}
+
+			@Override
+			public boolean visitDriver(LongConsumer visitor) {
+				visitor.accept(9);
+				return true;
+			}
+
+			@Override
+			public int applyAsInt(long[] ids) {
+				throw new CancellationException();
+			}
+		};
+		assertSame(priced, LmdbPostingTelemetry.observe("Feature", priced));
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			var cursor = (LexicalPostingBatches) LmdbPostingTelemetry.observe("Feature", priced);
+			assertEquals(7, cursor.minimumPostingReads());
+			assertThrows(CancellationException.class, () -> cursor.visitDriver(id -> {
+				throw new CancellationException();
+			}));
+			assertThrows(CancellationException.class, () -> cursor.applyAsInt(new long[1]));
+			telemetry.report(report);
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingDriverVisitsActual"));
+			try (var nested = new LmdbRuntimeProperties().activateSail()) {
+				assertSame(priced, LmdbPostingTelemetry.observe("Feature", priced));
+				assertTrue(cursor.visitDriver(id -> assertEquals(9L, id)));
+			}
+			ToIntFunction<long[]> plain = LmdbPostingTelemetry.observe("Feature", ids -> 0);
+			assertFalse(plain instanceof LexicalPostingBatches);
+			assertEquals(0, plain.applyAsInt(new long[0]));
+			assertEquals(-1, LmdbPostingTelemetry.observe("Segment", ids -> -1).applyAsInt(new long[1]));
+			telemetry.report(report);
+			assertEquals(-1L, report.getLongMetricActual("lexicalSegmentPostingCursorsActual"));
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+			assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingDriverVisitsActual"));
+			assertEquals(0, plain.applyAsInt(new long[1]));
+			assertEquals(0, plain.applyAsInt(new long[1]));
+		}
+		telemetry.report(report);
+		assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+		assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingUnpricedCursorsActual"));
+		assertEquals(0L, report.getLongMetricActual("lexicalFeaturePostingIdsActual"));
+	}
+
+	@Test
+	void interruptedDriverVisitDoesNotConsumeTheCandidateStream() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helmet".toCharArray();
+			var expected = new HashSet<Long>();
+			for (long i = 1; i <= 8195; i++) {
+				long id = (i & 1) == 0 ? i : Long.MIN_VALUE + i;
+				index.add(id, text, text.length, 1);
+				expected.add(id);
+			}
+			int[] polls = { 0 };
+			var stream = (LexicalPostingBatches) index.candidateBatches("helmet", true, () -> {
+				if (++polls[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			var seen = new HashSet<Long>();
+			assertThrows(CancellationException.class, () -> stream.visitDriver(seen::add));
+			assertEquals(4096, seen.size());
+			seen.clear();
+			assertTrue(stream.visitDriver(seen::add));
+			assertEquals(expected, seen);
+			long[] batch = new long[4096];
+			for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+				assertTrue(n > 0);
+				for (int i = 0; i < n; i++) {
+					assertTrue(seen.remove(batch[i]));
+				}
+			}
+			assertTrue(seen.isEmpty());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sealedPostingsShareLowBitsWithinTheBudget() {
+		long[] ids = new long[4096];
+		for (int i = 0; i < ids.length; i++) {
+			ids[i] = Long.MAX_VALUE - 511 + ((long) ((i * 31) % ids.length) << 8);
+		}
+		long bytes = 256L + ids.length * Character.BYTES;
+		var account = new LmdbAdjacencyMemoryAccount(bytes);
+		var block = LmdbLexicalPostingBlock.seal(account, ids, null);
+		assertNotNull(block);
+		try {
+			assertEquals(bytes, block.bytes);
+			assertTrue(block.sameIds(ids));
+			ids[1]++;
+			assertFalse(block.sameIds(ids));
+		} finally {
+			block.release();
+		}
+		assertEquals(0, account.totalChargedBytes());
+		assertNull(LmdbLexicalPostingBlock.seal(account, ids, null));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void scaledPostingOffsetsPreserveUnsignedBoundsAndPinnedBlocks() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		long[] ids = { 0xffffffffffL, 0xffL, 0x1ffL, 0x80000000ffL };
+		var first = LmdbLexicalPostingBlock.seal(account, ids, null);
+		assertNotNull(first);
+		try {
+			assertEquals(256L + ids.length * Integer.BYTES, first.bytes);
+			assertTrue(first.sameIds(ids));
+			for (long[] next : List.of(new long[] { -1, 0, Long.MIN_VALUE, Long.MAX_VALUE },
+					new long[] { 9, 9, 9 }, new long[] { Long.MIN_VALUE + 9, 9, 9 },
+					new long[] { 0xffff09, 9, 0x1ff09 })) {
+				var block = LmdbLexicalPostingBlock.seal(account, next, first);
+				assertNotNull(block);
+				try {
+					long[] expected = next.clone();
+					next[0]++;
+					assertTrue(block.sameIds(expected));
+					assertTrue(block.previous.sameIds(ids));
+				} finally {
+					block.release();
+				}
+				assertEquals(first.bytes, account.totalChargedBytes());
+			}
+		} finally {
+			first.release();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void alignedPostingBlocksAvoidRepeatedPeerScans() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helmet".toCharArray();
+			for (int i = 1; i <= 12291; i++) {
+				index.add(i, text, text.length, 1);
+			}
+			int[] visits = { 0 };
+			var stream = index.candidateBatches("helmet", true, () -> visits[0]++);
+			long[] batch = new long[4096];
+			boolean[] seen = new boolean[12292];
+			int n, total = 0;
+			while ((n = stream.applyAsInt(batch)) != 0) {
+				for (int i = 0; i < n; i++) {
+					int id = Math.toIntExact(batch[i]);
+					assertTrue(id > 0 && id < seen.length);
+					assertFalse(seen[id]);
+					seen[id] = true;
+				}
+				total += n;
+			}
+			assertEquals(12291, total);
+			// One checkpoint per peer block inspected. Three peers for each of four driver
+			// batches plus three newer sealed blocks visited for driver deduplication.
+			assertTrue(visits[0] > 0 && visits[0] <= 15, "posting block visits " + visits[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void equalPostingLengthsDoNotProveIntersection() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] text = "helm".toCharArray();
+			for (int i = 1; i <= 8195; i++) {
+				// Equal lengths and identical first IDs. Only the last ID differs in one
+				// sealed block and the mutable tail. The middle block is identical.
+				if (i == 4096 || i == 8195) {
+					index.add(i, "hel".toCharArray(), 3, 1);
+					index.add(i + 10000, "elm".toCharArray(), 3, 1);
+				} else {
+					index.add(i, text, text.length, 1);
+				}
+			}
+			var stream = index.candidateBatches("helm", true, null);
+			long[] batch = new long[4096];
+			assertEquals(2, stream.applyAsInt(batch));
+			assertEquals(8193, batch[0]);
+			assertEquals(8194, batch[1]);
+			assertEquals(4096, stream.applyAsInt(batch));
+			assertEquals(4095, stream.applyAsInt(batch));
+			assertEquals(4095, batch[4094]);
+			assertEquals(0, stream.applyAsInt(batch));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void repeatedIdsAcrossSealedBatchesAreVerifiedOnlyOnce() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			char[] word = "helmet".toCharArray();
+			for (int i = 1; i <= 8200; i++) {
+				index.add(i, word, word.length, 1);
+			}
+			// A repeated ID in the middle batch and two nonconsecutive entries in the tail.
+			for (long id : new long[] { 4100, 100, 4100, 8200 }) {
+				index.add(id, word, word.length, 1);
+			}
+			assertNull(index.candidates("helmet", true));
+			int[] polls = { 0 };
+			var stream = index.candidateBatches("helmet", true, () -> polls[0]++);
+			long[] ids = new long[4096];
+			boolean[] seen = new boolean[8201];
+			int n, total = 0;
+			while ((n = stream.applyAsInt(ids)) != 0) {
+				for (int i = 0; i < n; i++) {
+					int id = Math.toIntExact(ids[i]);
+					assertTrue(id > 0 && id <= 8200);
+					assertFalse(seen[id]);
+					seen[id] = true;
+				}
+				total += n;
+			}
+			assertEquals(8200, total);
+			assertTrue(polls[0] > 0);
+			assertEquals(0, stream.applyAsInt(ids));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void commonFoldedGramsRetainSmallIntersectionAcrossWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var first = LmdbTrigramIndex.create(account);
+				var second = LmdbTrigramIndex.create(account);
+				var merged = LmdbTrigramIndex.create(account)) {
+			String[] grams = { "hel", "elm", "lme", "met" };
+			for (int i = 0; i < 4095; i++) {
+				for (int g = 0; g < grams.length; g++) {
+					char[] label = (grams[g] + i).toCharArray();
+					first.add(1L + i * grams.length + g, label, label.length, 1);
+				}
+			}
+			assertArrayEquals(new long[0], collectCandidates(first, "helmet"));
+			// Both IDs satisfy every gram, but only one passes the complete expression.
+			char[] separated = "hel elm lme met".toCharArray();
+			first.add(20000, separated, separated.length, 1);
+			assertArrayEquals(new long[] { 20000 }, collectCandidates(first, "helmet"));
+			second.add(20001, "HelMet".toCharArray(), 6, 3);
+			merged.merge(first);
+			merged.merge(second);
+			// The 4,097th ID in every list must survive intersection even when the result
+			// of enumerating an individual gram would exceed the consumer's workspace.
+			assertArrayEquals(new long[] { 20000, 20001 }, collectCandidates(merged, "helmet"));
+			assertArrayEquals(new long[] { 20000 }, collectCandidates(first, "helmet"));
+			assertArrayEquals(new long[] { 20001 }, collectCandidates(second, "helmet"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void singleCompleteTrigramStreamsPastOneBatch() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account);
+				var changed = LmdbTrigramIndex.create(account)) {
+			char[] text = "CoMx".toCharArray();
+			for (int i = 1; i <= 8193; i++) {
+				index.add(i, text, text.length, 2);
+			}
+			index.add(1, text, text.length, 1);
+			assertArrayEquals(new long[0], index.candidates("ǥcom", true));
+			for (String needle : List.of("com", "CoM", "comǥ")) {
+				boolean lower = !needle.equals("CoM");
+				assertNull(index.candidates(needle, lower));
+				var stream = index.candidateBatches(needle, lower, null);
+				assertNotNull(stream, needle);
+				long[] batch = new long[4096];
+				boolean[] seen = new boolean[8194];
+				int count = 0;
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertTrue(n > 0);
+					for (int j = 0; j < n; j++) {
+						int id = Math.toIntExact(batch[j]);
+						assertTrue(id > 0 && id <= 8193);
+						assertFalse(seen[id]);
+						seen[id] = true;
+						count++;
+					}
+				}
+				// The unsupported suffix needs residual verification even with complete ID coverage.
+				assertEquals(8193, count);
+			}
+			changed.merge(index);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				changed.add(8194, text, text.length, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertNull(changed.candidateBatches("com", true, null));
+			assertNotNull(index.candidateBatches("com", true, null));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void saturatedFoldedIntersectionSurvivesSegmentBoundariesAndRefusal() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var changed = LmdbTrigramIndex.create(account)) {
+			// None of the four anchors can be returned on its own. High-bit keys and
+			// sparse ranges prevent a bitmap addressed by the raw store ID.
+			String[] grams = { "hel", "elm", "lme", "met" };
+			for (int i = 0; i < 4097; i++) {
+				for (int g = 0; g < grams.length; g++) {
+					char[] label = (grams[g] + i).toCharArray();
+					base.add(Long.MIN_VALUE + ((long) i << 32) + g + 1, label, label.length, 1);
+				}
+			}
+			assertArrayEquals(new long[0], collectCandidates(base, "helmet"));
+			base.add(65535, "HeLmEt".toCharArray(), 6, 2);
+			base.add(65536, "HELMET".toCharArray(), 6, 3);
+			assertArrayEquals(new long[] { 65535, 65536 }, collectCandidates(base, "helmet"));
+			changed.merge(base);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				changed.add(65537, "helmet".toCharArray(), 6, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			// No complete anchor remains in the new generation. The old snapshot still owns its lists.
+			assertNull(collectCandidates(changed, "helmet"));
+			assertArrayEquals(new long[] { 65535, 65536 }, collectCandidates(base, "helmet"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mergedIntersectionPreservesWideOffsetsAndReversedSegmentOrder() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long inside = 3_280_000_200L;
+		try (var merged = LmdbTrigramIndex.create(account)) {
+			try (var left = LmdbTrigramIndex.create(account);
+					var right = LmdbTrigramIndex.create(account)) {
+				left.add(7, "helm".toCharArray(), 4, 1);
+				for (int i = 0; i < 8192; i++) {
+					// The span of each reversed batch exceeds signed int range.
+					long id = 100L + (8191L - i) * 800000L;
+					char[] prefix = ("hel" + i).toCharArray();
+					char[] suffix = ("elm" + i).toCharArray();
+					right.add(id, prefix, prefix.length, 1);
+					right.add(id + 1, suffix, suffix.length, 1);
+					if (i == 4094) {
+						right.add(inside, "Helm".toCharArray(), 4, 2);
+					}
+				}
+				right.add(300, "HELM".toCharArray(), 4, 1);
+				merged.merge(left);
+				merged.merge(right);
+				assertArrayEquals(new long[] { 300, inside }, collectCandidates(right, "helm"));
+			}
+			assertArrayEquals(new long[] { 7, 300, inside }, collectCandidates(merged, "helm"));
+			try (var folded = LmdbTrigramIndex.create(account)) {
+				folded.merge(merged);
+				folded.add(400, "hELm".toCharArray(), 4, 1);
+				assertArrayEquals(new long[] { 7, 300, 400, inside }, collectCandidates(folded, "helm"));
+				assertArrayEquals(new long[] { 7, 300, inside }, collectCandidates(merged, "helm"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void incompletePostingsCannotDriveScansAndReleaseUnusablePayloads() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var pinned = LmdbTrigramIndex.create(account);
+				var saturated = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			char[] value = "abc".toCharArray();
+			for (int id = 1; id <= 4096; id++) {
+				pinned.add(id, value, 3, 1);
+				saturated.add(id, value, 3, 1);
+			}
+			saturated.add(4097, value, 3, 1);
+			fold.merge(pinned);
+			fold.merge(saturated);
+			assertNull(fold.candidates("abc", true));
+			assertEquals(4096, pinned.candidates("abc", true).length);
+			assertEquals(saturated.bytes(), fold.bytes());
+			// Only bcd has a complete list. The extra ID is possible until full-label verification.
+			fold.add(4098, "abcd".toCharArray(), 4, 1);
+			fold.add(4099, "bcd".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 4098, 4099 }, fold.candidates("abcd", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "0123456789!@#$%^&*()_+-=~[]{};:æøåÆØÅαβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ")
+	void oversizedAlphabetDeclinesWithoutCharging() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			assertNull(index);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void unsupportedScalarIntersectsAllThreeWildcardPositions() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var index = LmdbTrigramIndex.create(account)) {
+			String[] values = { "LoǥHG", "lo🐾hg", "loXhg", "zoǥhg", "loǥhz", "lozzhg", "lo\nhg" };
+			for (int i = 0; i < values.length; i++) {
+				char[] chars = values[i].toCharArray();
+				index.add(i + 1, chars, chars.length, 3);
+			}
+			assertArrayEquals(new long[] { 1, 2, 3, 5, 6, 7 }, index.candidates("loǥ", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 4, 5, 7 }, index.candidates("oǥh", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 4, 6, 7 }, index.candidates("ǥhg", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 7 }, index.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 1, 2, 3, 7 }, index.candidates("lo🐾hg", false));
+			assertNull(index.candidates("ǥ🐾h", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void candidateOnlyBlocksFitWithoutWeightedCounters() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			long empty = base.bytes();
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 6144)) {
+				assertNotNull(held);
+				base.add(1, "ЭРЖ".toCharArray(), 3, 7);
+				assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+				assertTrue(base.bytes() - empty <= 6144);
+			}
+			delta.add(2, "ЭРЖ".toCharArray(), 3, 2);
+			fold.merge(base);
+			assertEquals(base.bytes(), fold.bytes());
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 2 }, fold.candidates("ЭРЖ", false));
+			assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+			assertEquals(base.bytes() + delta.bytes() + fold.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mixedFingerprintMasksSurviveCollisionsAndRollover() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			// Bucket 6928, suffixes 12 and 9. An absent suffix can reject the entire list.
+			base.add(1, "ЭРЖ".toCharArray(), 3, 1);
+			assertArrayEquals(new long[0], base.candidates("йоы", false));
+			assertEquals(0, base.profile("йоы", true).maximumIds());
+			// Deduplicating bucket 6928 must not suppress the second window's absent suffix.
+			assertArrayEquals(new long[0], base.candidates("эрж йоы", true));
+			// The first mixed block overlaps wildcard slots. Bucket 4 uses the sign bit.
+			base.add(2, "бяк".toCharArray(), 3, 1);
+			for (int i = 0; i < 65536; i++) {
+				base.add(3, "ab".toCharArray(), 2, 1);
+			}
+			assertArrayEquals(new long[] { 2 }, base.candidates("бяк", false));
+			assertArrayEquals(new long[] { 1 }, base.candidates("эрж", true));
+			delta.add(4, "йоыЭРЖ".toCharArray(), 6, 1);
+			assertArrayEquals(new long[] { 4 }, delta.candidates("эрж", true));
+			assertArrayEquals(new long[] { 4 }, delta.candidates("йоы", true));
+			fold.merge(base);
+			fold.add(5, "йоы".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 1, 5 }, fold.candidates("эрж", true));
+			assertArrayEquals(new long[0], base.candidates("йоы", false));
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 4, 5 }, fold.candidates("йоы", true));
+			assertArrayEquals(new long[] { 2 }, fold.candidates("бяк", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "012")
+	void foldRetainsPublishedAlphabetAfterConfigurationChanges() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) '0' << 42 | (long) '1' << 21 | '2') + 1;
+		try (var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			original.enableTrigrams(account);
+			original.add(7, "012".toCharArray(), 3, 3, 2);
+			original.finishPublication();
+			assertEquals(2, original.trigram(key));
+			System.setProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "345");
+			// Leave room for the character counters alone. Refusal must leave the published index intact.
+			try (var pressure = account.tryCharge(MemoryKind.JAVA_METADATA, account.availableBytes() - 8192);
+					var limited = original.copyForFold(account)) {
+				assertNotNull(pressure);
+				assertNotNull(limited);
+				assertFalse(limited.hasTrigrams());
+				assertNull(limited.candidates("012", false));
+				assertArrayEquals(new long[] { 7 }, original.candidates("012", false));
+			}
+			try (var copy = original.copyForFold(account);
+					var fresh = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				fresh.enableTrigrams(account);
+				fresh.add(8, "345".toCharArray(), 3, 3, 1);
+				fresh.finishPublication();
+				copy.reweight("012".toCharArray(), 3, 3, 1);
+				assertEquals(3, copy.trigram(key));
+				assertEquals(2, original.trigram(key));
+				assertArrayEquals(new long[] { 7 }, copy.candidates("012", false));
+				assertNull(copy.candidates("345", false));
+				assertArrayEquals(new long[] { 8 }, fresh.candidates("345", false));
+				assertNull(fresh.candidates("012", false));
+				copy.merge(fresh);
+				assertNull(copy.candidates("012", false));
+				assertNull(copy.candidates("345", false));
+				try (var next = copy.copyForFold(account)) {
+					assertFalse(next.hasTrigrams());
+				}
+				assertArrayEquals(new long[] { 7 }, original.candidates("012", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "012")
+	void lexicalWorkersShareOneAlphabetAcrossLazySlots() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		first.characters(1).add(7, "012".toCharArray(), 3, 3, 700);
+		System.setProperty("rdf4j.lmdb.adjacency.trigramExtraCharacters", "345");
+		account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+		var refused = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true);
+		account.clearRefusalForTest();
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, refused, slot -> true);
+				var replacement = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+			assertNull(refused.characters(1));
+			last.characters(1).add(9, "012".toCharArray(), 3, 3, 800);
+			last.characters(3).add(11, "012".toCharArray(), 3, 3, 1200);
+			replacement.characters(1).add(12, "345".toCharArray(), 3, 3, 1300);
+			try (var combined = last.combineCharacters(1, 1500);
+					var late = last.combineCharacters(3, 1200);
+					var fresh = replacement.combineCharacters(1, 1300)) {
+				assertEquals(1500, combined.trigram(((long) '0' << 42 | (long) '1' << 21 | '2') + 1));
+				assertArrayEquals(new long[] { 7, 9 }, combined.candidates("012", false));
+				assertArrayEquals(new long[] { 11 }, late.candidates("012", false));
+				assertNull(late.candidates("345", false));
+				assertNull(fresh.candidates("012", false));
+				assertArrayEquals(new long[] { 12 }, fresh.candidates("345", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void outsideLettersShareCandidateBucketsAcrossFolds() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			base.add(1, "ЭРЖЭРЖ".toCharArray(), 6, 7);
+			base.add(2, "𐐀ΟΣ".toCharArray(), 4, 1);
+			assertArrayEquals(new long[] { 1 }, base.candidates("ЭРЖ", false));
+			assertArrayEquals(new long[] { 2 }, base.candidates("𐐨ος", true));
+			assertEquals(1, base.profile("эрж", true).maximumIds());
+			assertNull(base.candidates(" : ", false));
+			assertNull(base.candidates("123", false));
+			assertNull(base.candidates("ЭР", false));
+			assertEquals(-1, base.count(((long) 'Э' << 42 | (long) 'Р' << 21 | 'Ж') + 1));
+			// Same 14-bit bucket as эрж. Verification must still reject this value.
+			delta.add(3, "йоы".toCharArray(), 3, 1);
+			fold.merge(base);
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 1, 3 }, fold.candidates("эрж", true));
+			assertArrayEquals(new long[] { 1, 3 }, fold.candidates("йоы", true));
+			assertArrayEquals(new long[0], fold.candidates("эржж", true));
+			for (int id = 4; id <= 4100; id++) {
+				fold.add(id, "ЭРЖ".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("эрж", true));
+			assertNull(fold.profile("эрж", true));
+			assertArrayEquals(new long[] { 1 }, base.candidates("эрж", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void partialOutsideLetterCoverageCannotRejectMatches() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var small = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1L << 21);
+				var large = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, (1L << 21) + 1);
+				var fold = LmdbTrigramIndex.create(account)) {
+			small.add(1, "ЭРЖ".toCharArray(), 3, 1);
+			large.add(2, "ЭРЖ".toCharArray(), 3, 1);
+			large.add(3, "abc".toCharArray(), 3, 1);
+			assertNull(large.profile("эрж", true));
+			assertNull(large.candidates("ЭРЖ", false));
+			fold.merge(small);
+			fold.merge(large);
+			assertNull(fold.candidates("ЭРЖ", false));
+			assertNull(fold.profile("эрж", true));
+			assertArrayEquals(new long[] { 3 }, fold.candidates("abc", false));
+			assertArrayEquals(new long[] { 1 }, small.candidates("ЭРЖ", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void saturatedWildcardsRecoverMixedUnicodeCandidates() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var base = LmdbTrigramIndex.create(account);
+				var delta = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			for (int id = 1; id <= 4097; id++) {
+				base.add(id, "loXhg".toCharArray(), 5, 1);
+			}
+			base.add(5000, "LoǤHG".toCharArray(), 5, 1);
+			base.add(5001, "o🐾H".toCharArray(), 4, 1);
+			base.add(5002, "oΣh".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 5000 }, base.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 5001 }, base.candidates("o🐾h", false));
+			assertArrayEquals(new long[] { 5002 }, base.candidates("oςh", true));
+			// A colliding fingerprint must add a candidate, never a proven match.
+			delta.add(5003, "aæx".toCharArray(), 3, 1);
+			fold.merge(base);
+			fold.merge(delta);
+			assertArrayEquals(new long[] { 5000, 5003 }, fold.candidates("loǥhg", true));
+			assertArrayEquals(new long[] { 5000 }, base.candidates("loǥhg", true));
+			for (int id = 6000; id < 10100; id++) {
+				fold.add(id, "oǥh".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("loǥhg", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void foldedIntersectionSharesPinnedListsAndFallsBackAfterSaturation() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var pinned = LmdbTrigramIndex.create(account);
+				var worker = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 4096; i++) {
+				pinned.add(i, "HEL".toCharArray(), 3, 1);
+			}
+			for (int i = 1; i <= 32; i++) {
+				worker.add(i, "hElMeT".toCharArray(), 6, 5);
+			}
+			long bytes = account.totalChargedBytes();
+			fold.merge(pinned);
+			assertEquals(bytes, account.totalChargedBytes());
+			fold.merge(worker);
+			assertEquals(4096, pinned.candidates("hel", true).length);
+			assertNull(fold.candidates("hel", true));
+			assertEquals(32, fold.candidates("helmet", true).length);
+			fold.add(87, "ELM".toCharArray(), 3, 1);
+			assertEquals(32, fold.candidates("helmet", true).length);
+			assertEquals(33, fold.candidates("elm", true).length);
+			assertEquals(32, worker.candidates("elm", true).length);
+			assertEquals(0, fold.candidates("zxc", true).length);
+			assertNull(fold.candidates("123", true));
+			assertNull(fold.candidates("i\u0307b", true));
+			fold.add(14, "Kit".toCharArray(), 3, 1);
+			assertArrayEquals(new long[] { 14 }, fold.candidates("kit", true));
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try (var ignored = LmdbTrigramIndex.create(account)) {
+				assertNull(ignored);
+			}
+			for (int i = 100; i < 180; i++) {
+				fold.add(i, "elm".toCharArray(), 3, 1);
+			}
+			assertNull(fold.candidates("elm", true));
+			assertEquals(32, worker.candidates("elm", true).length);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "01.!æøåÆØÅ🐾ø")
+	void configuredCharactersIncludeSupplementaryScalarsAndLiteralDot() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		char[] text = "æøå0.1!🐾a0x1".toCharArray();
+		try (var index = LmdbTrigramIndex.create(account)) {
+			index.add(3, text, text.length, 7);
+			for (String word : new String[] { "æøå", "å0.", "0.1", "!🐾a", "🐾a0" }) {
+				int[] c = word.codePoints().toArray();
+				long key = ((long) c[0] << 42 | (long) c[1] << 21 | c[2]) + 1;
+				assertEquals(7, index.count(key), word);
+			}
+			assertEquals(7, index.count(Long.MIN_VALUE | (long) '0' << 42 | (long) '.' << 21 | '1'));
+			assertEquals(-1, index.count(((long) 'a' << 42 | (long) 'b' << 21 | '2') + 1));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void largerCandidateBufferCanRecoverSaturatedLists() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'h' << 42 | (long) 'e' << 21 | 'l') + 1;
+		long[] ids = new long[4096];
+		try (var index = LmdbTrigramIndex.create(account)) {
+			for (int i = 1; i <= 32; i++) {
+				index.add(i, "helmet".toCharArray(), 6, 3);
+			}
+			assertEquals(32, index.candidates(key, ids));
+			assertEquals(96, index.count(key));
+			assertEquals(32, ids[31]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingsShareBlocksAndDeclineUnprovenCoverage() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'B' << 21 | 'c') + 1;
+		long[] ids = new long[4];
+		char[] input = "aBcaBc".toCharArray();
+		try (var left = LmdbTrigramIndex.create(account);
+				var right = LmdbTrigramIndex.create(account);
+				var fold = LmdbTrigramIndex.create(account)) {
+			left.add(8, input, input.length, 3);
+			right.add(8, input, input.length, 2);
+			right.add(9, input, input.length, 1);
+			long bytes = account.totalChargedBytes();
+			fold.merge(left);
+			assertEquals(bytes, account.totalChargedBytes());
+			fold.merge(right);
+			assertEquals(6, fold.count(key));
+			assertEquals(2, fold.candidates(key, ids));
+			assertArrayEquals(new long[] { 8, 9, 0, 0 }, ids);
+			assertEquals(-1, fold.candidates(key, new long[1]));
+			for (int id = 10; id <= 12; id++) {
+				fold.add(id, input, input.length, 1);
+			}
+			assertEquals(-1, fold.candidates(key, ids));
+			assertEquals(9, fold.count(key));
+			assertEquals(3, left.count(key));
+			assertEquals(1, left.candidates(key, ids));
+			try (var refused = LmdbTrigramIndex.create(account)) {
+				refused.merge(left);
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				refused.add(9, input, input.length, 1);
+				assertEquals(-1, refused.count(key));
+				assertEquals(-1, refused.candidates(key, ids));
+				assertEquals(3, left.count(key));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void completedWorkersPublishPostingsWithoutAnotherSearchReservation() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		long key = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true)) {
+			char[] text = "com abcdefghij xy".toCharArray();
+			first.characters(1).add(257, text, text.length, text.length, 700);
+			last.characters(1).add(513, text, text.length, text.length, 800);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			assertNull(last.combineCharacters(1, 1499));
+			try (var result = last.combineCharacters(1, 1500)) {
+				assertTrue(result.anchorBytes() > 0);
+				assertEquals(0, result.missingBlocks());
+				assertEquals(1500, result.trigram(key));
+				assertArrayEquals(new long[] { 257, 513 }, result.candidates("com", true));
+				var batch = result.candidateBatches("abcdefghij xy", true, null);
+				assertNotNull(batch);
+				long[] ids = new long[2];
+				assertEquals(2, batch.applyAsInt(ids));
+				assertArrayEquals(new long[] { 257, 513 }, ids);
+				assertEquals(0, batch.applyAsInt(ids));
+				assertEquals(0, account.refusedCount());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void singleUntaggedPostingChecksCancellationWithin512Positions() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] pair = "東京".toCharArray();
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] filler = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(base | ((long) i << 8), i % 16 == 0 ? pair : filler, 2);
+				}
+				reader.add(base, pair, 2);
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			assertEquals(1024 * 96, reader.packedProfile("東京").maximumIds());
+			int[] checks = { 0 };
+			var cancellable = reader.candidates("東京", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertEquals(511, cancellable.applyAsInt(new long[511]));
+			assertThrows(CancellationException.class, () -> cancellable.applyAsInt(new long[1]));
+
+			var stream = reader.candidates("東京", null);
+			long[] ids = new long[127];
+			int total = 0;
+			int count;
+			while ((count = stream.applyAsInt(ids)) > 0) {
+				for (int i = 0; i < count; i++, total++) {
+					long base = ((long) (total / 96) << 22) | 9;
+					assertEquals(base | ((long) (total % 96) << 12), ids[i]);
+				}
+			}
+			assertEquals(0, count);
+			assertEquals(1024 * 96, total);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void singlePackedRunStreamsWithoutGroupBitmaps() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] text = "東京都".toCharArray();
+			char[] first = "東京".toCharArray();
+			char[] second = "京都".toCharArray();
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(base | ((long) i << 8), other, 2);
+				}
+				reader.add(base, text, 3);
+				reader.add(base, text, 3);
+				// Alternate which probe must jump over a long gap, then converge at the last offset.
+				for (int offset = 1; offset <= 63; offset++) {
+					reader.add(base | ((long) offset << 8), (group & 1) == 0 ? first : second, 2);
+				}
+				reader.add(base | (16383L << 8), text, 3);
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			long[] ids = new long[1];
+			for (int pass = 0; pass < 2; pass++) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				int hits = 0;
+				for (int i = 0; i < 128; i++) {
+					hits += reader.candidates("東京都", null).applyAsInt(ids);
+				}
+				long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 128;
+				assertEquals(128, hits);
+				assertEquals(9, ids[0]);
+				if (pass == 1) {
+					assertTrue(bytes < 2048, () -> "First packed hit allocated " + bytes + " bytes");
+				}
+			}
+			var cursor = reader.candidates("東京都", null);
+			for (int group = 0; group < 1024; group++) {
+				long base = ((long) group << 22) | 9;
+				assertEquals(1, cursor.applyAsInt(ids));
+				assertEquals(base, ids[0]);
+				assertEquals(1, cursor.applyAsInt(ids));
+				assertEquals(base | (16383L << 8), ids[0]);
+			}
+			assertEquals(0, cursor.applyAsInt(ids));
+
+			int[] checks = { 0 };
+			var cancellable = reader.candidates("東京都", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertThrows(CancellationException.class, () -> cancellable.applyAsInt(new long[2048]));
+			assertEquals(2, checks[0]);
+			assertEquals(1, reader.candidates("東京都", null).applyAsInt(ids));
+			assertEquals(9, ids[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void skewedPackedIntersectionChecksCancellationDuringEmptySearch() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] first = "東京".toCharArray();
+			char[] second = "京都".toCharArray();
+			// Each sparse position falls in a hole in the dense list. No output can trigger a batch cut.
+			for (int i = 0; i < 160 * 64; i++) {
+				reader.add(((long) i << 8) | 9, i % 64 == 32 ? first : second, 2);
+			}
+			for (int group = 0; group < 1024; group++) {
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					reader.add(((long) group << 22) | ((long) i << 8) | 9, other, 2);
+				}
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			assertNotNull(reader.packedProfile("東京都"));
+			long[] ids = new long[1];
+			assertEquals(0, reader.candidates("東京都", null).applyAsInt(ids));
+			int[] checks = { 0 };
+			var cursor = reader.candidates("東京都", () -> {
+				if (++checks[0] == 2) {
+					throw new CancellationException();
+				}
+			});
+			assertThrows(CancellationException.class, () -> cursor.applyAsInt(ids));
+			assertEquals(2, checks[0]);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void nativePackedPairResumesAfterEveryBatchCut() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var reader = new LmdbLexicalAnchors(account)) {
+			char[] left = "東京".toCharArray();
+			char[] right = "京都".toCharArray();
+			char[] both = "東京都".toCharArray();
+			for (int i = 0; i < 4097; i++) {
+				long id = ((3L * i) << 8) | 9;
+				reader.add(id, left, 2);
+				reader.add(id + 256, right, 2);
+				reader.add(id + 512, both, 3);
+				reader.add(id + 512, both, 3);
+			}
+			// Keep group zero inside the packed block and amortize its feature directory.
+			for (int group = 1; group < 1024; group++) {
+				char[] other = { '大', (char) (0x5000 + group) };
+				for (int i = 0; i < 4097; i++) {
+					reader.add(((long) group << 22) | ((long) i << 8) | 9, other, 2);
+				}
+			}
+			reader.sealWorker();
+			reader.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			reader.recordLayout(layout);
+			assertTrue(layout.nativeBytes > 0);
+			assertEquals(0, layout.packedSegments);
+			assertNotNull(reader.packedProfile("東京都"));
+			for (int size : new int[] { 1, 17, 4096 }) {
+				var cursor = reader.candidates("東京都", null);
+				long[] ids = new long[size];
+				int seen = 0;
+				int count;
+				while ((count = cursor.applyAsInt(ids)) > 0) {
+					for (int i = 0; i < count; i++, seen++) {
+						assertEquals(((3L * seen + 2) << 8) | 9, ids[i]);
+					}
+				}
+				assertEquals(0, count);
+				assertEquals(4097, seen);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void selectiveFeatureSkipsUnrelatedPostingGroups() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+			var writer = worker.characters(1);
+			for (int group = 0; group < 1024; group++) {
+				char[] text = { '東', (char) (0x5000 + group) };
+				for (int i = 0; i < 1536; i++) {
+					writer.add(((long) group << 22) | ((long) i << 8) | 9, text, 2, 2, 1);
+				}
+			}
+			try (var result = worker.combineCharacters(1, 1024L * 1536);
+					var fold = result.copyForFold(account)) {
+				int[] checks = { 0 };
+				var batch = fold.candidateBatches("東" + (char) 0x5000, true, () -> checks[0]++);
+				assertNotNull(batch);
+				long[] ids = new long[65];
+				int seen = 0;
+				for (int n; (n = batch.applyAsInt(ids)) != 0;) {
+					assertTrue(n > 0);
+					for (int i = 0; i < n; i++) {
+						assertEquals(((long) seen++ << 8) | 9, ids[i]);
+					}
+				}
+				assertEquals(1536, seen);
+				assertTrue(checks[0] > 0 && checks[0] <= 16, "posting groups visited " + checks[0]);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featurePublicationPreservesPinnedAndRefusedGroups() {
+		for (boolean refuse : new boolean[] { false, true }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true)) {
+				var writer = worker.characters(1);
+				char[] match = "東京都".toCharArray();
+				for (int group = 0; group < 1024; group++) {
+					char[] other = { '大', (char) (0x5000 + group) };
+					for (int i = 0; i < 2048; i++) {
+						writer.add(((long) group << 22) | ((long) i << 8) | 9, other, 2, 2, 1);
+					}
+				}
+				long id = (512L << 22) | 9;
+				writer.add(id, match, 3, 3, 1);
+				long before = writer.anchorBytes();
+				if (refuse) {
+					account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				}
+				try (var result = worker.combineCharacters(1, 1024L * 2048 + 1)) {
+					account.clearRefusalForTest();
+					assertEquals(refuse, account.refusedCount() > 0);
+					assertEquals(!refuse, result.anchorBytes() < before);
+					try (var fold = result.copyForFold(account)) {
+						fold.add(id, match, 3, 3, 1);
+						fold.add(id - 256, match, 3, 3, 1);
+						fold.add(id + 256, match, 3, 3, 1);
+						long[] ids = new long[3];
+						var batch = fold.candidateBatches("東京都", true, null);
+						assertEquals(3, batch.applyAsInt(ids));
+						assertArrayEquals(new long[] { id - 256, id, id + 256 }, ids);
+						assertEquals(0, batch.applyAsInt(ids));
+						assertEquals(1, result.candidateBatches("東京都", true, null).applyAsInt(ids));
+						assertEquals(id, ids[0]);
+					}
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void featureRunsIntersectAcrossSignedBoundariesAndRetainTheirLastReader() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var reader = new LmdbLexicalAnchors(account);
+		char[] hit = "東京都".toCharArray();
+		for (int group = 1024; group >= -1024; group--) {
+			char[] other = { '大', (char) (0x5000 + group) };
+			long base = ((long) group << 22) | 9;
+			for (int i = 0; i < 1536; i++) {
+				reader.add(base | ((long) i << 8), other, 2);
+			}
+			if ((group & 1023) == 0) {
+				reader.add(base | (16383L << 8), hit, 3);
+				reader.add(base | (16383L << 8), hit, 3);
+			}
+		}
+		reader.sealWorker();
+		long original = reader.bytes();
+		try {
+			Thread.currentThread().interrupt();
+			assertThrows(CancellationException.class, reader::finishPublication);
+		} finally {
+			Thread.interrupted();
+		}
+		assertEquals(original, account.totalChargedBytes());
+		reader.finishPublication();
+		assertTrue(reader.bytes() < original);
+		assertEquals(reader.bytes(), account.totalChargedBytes());
+		long[] ids = new long[4];
+		var batch = reader.candidates("東京都", null);
+		assertEquals(3, batch.applyAsInt(ids));
+		for (int i = 0; i < 3; i++) {
+			assertEquals(((long) (i - 1) << 32) | (16383L << 8) | 9, ids[i]);
+		}
+		assertEquals(0, batch.applyAsInt(ids));
+		var cancelled = reader.candidates("東京都", () -> {
+			reader.close();
+			assertTrue(account.totalChargedBytes() > 0);
+			throw new CancellationException();
+		});
+		assertThrows(CancellationException.class, () -> cancelled.applyAsInt(ids));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void weightedTrigramsSurviveFoldCopiesAndDeclineIncompleteWorkers() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, slot -> true);
+		long literal = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+		long dot = Long.MIN_VALUE | (long) 'c' << 42 | (long) '.' << 21 | 'm';
+		char[] repeated = "comcom".toCharArray();
+		char[] supplementary = "c🐾m".toCharArray();
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, slot -> true)) {
+			var left = first.characters(1);
+			for (int i = 0; i < 65537; i++) {
+				left.add(repeated, repeated.length, 6, 2);
+			}
+			last.characters(1).add(supplementary, supplementary.length, 3, 500);
+			assertNull(last.combineCharacters(1, 131573));
+			try (var result = last.combineCharacters(1, 131574);
+					var pin = result.retain();
+					var fold = result.copyForFold(account)) {
+				assertTrue(account.chargedBytes(MemoryKind.LEXICAL_SEARCH) > 0);
+				assertEquals(131074, result.trigram(literal));
+				assertEquals(131574, result.trigram(dot));
+				fold.add(repeated, repeated.length, 6, -2);
+				fold.add(supplementary, supplementary.length, 3, 2);
+				assertEquals(131072, fold.trigram(literal));
+				assertEquals(131574, fold.trigram(dot));
+				assertEquals(131074, pin.trigram(literal));
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				try (var refused = pin.copyForFold(account)) {
+					assertEquals(-1, refused.trigram(literal));
+					assertEquals(131574, refused.sum('c', CharacterMeasure.CONTAINS));
+				}
+				first.characters(2).add(repeated, repeated.length, 6, 1024);
+				account.clearRefusalForTest();
+				last.characters(2).add(repeated, repeated.length, 6, 1024);
+				try (var partial = last.combineCharacters(2, 2048)) {
+					assertFalse(partial.hasTrigrams());
+					assertEquals(-1, partial.trigram(dot));
+					assertEquals(2048, partial.sum('c', CharacterMeasure.CONTAINS));
+				}
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void characterWorkersRequireCoverageAndRefundRetainedSnapshots() {
+		var account = new LmdbAdjacencyMemoryAccount(32768);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first)) {
+			char[] label = "🌲aAaa".toCharArray();
+			first.characters(1).add(label, label.length, 5, 1024);
+			last.characters(1).add(label, label.length, 5, 512);
+			assertNull(last.combineCharacters(1, 1537));
+			try (var result = last.combineCharacters(1, 1536);
+					var retained = result.retain();
+					var copy = result.copyForFold(account)) {
+				assertEquals(1536, result.sum('a', CharacterMeasure.BEFORE));
+				assertEquals(4608, result.sum('a', CharacterMeasure.AFTER));
+				assertEquals(1536, result.sum('A', CharacterMeasure.CONTAINS));
+				assertEquals(0, result.sum('A', CharacterMeasure.ENDS));
+				assertEquals(1536, result.sum('a', CharacterMeasure.ENDS));
+				assertEquals(0, result.sum('a', CharacterMeasure.STARTS));
+				assertEquals(-1, result.sum(128, CharacterMeasure.ENDS));
+				copy.add(label, label.length, 5, -512);
+				assertEquals(1024, copy.sum('a', CharacterMeasure.ENDS));
+				assertEquals(1536, retained.sum('a', CharacterMeasure.ENDS));
+				assertNull(result.copyForFold(new LmdbAdjacencyMemoryAccount(1)));
+			}
+			first.characters(1).add(label, label.length + 1, 6, 1);
+			assertNull(last.combineCharacters(1, 1536));
+			last.characters(2).add(label, label.length, 5, Long.MAX_VALUE);
+			assertNull(last.combineCharacters(2, Long.MAX_VALUE));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void languageWinnersRequireAllPagesAndSurviveWorkerRelease() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 0L, 0, i -> true);
+		var last = new LmdbLanguageHistogram.Worker(account, 4, first, i -> 0L, 0, i -> true);
+		LmdbLanguageHistogram result;
+		try (last) {
+			byte[] tag = { 'e', 'n' };
+			char[] label = "abc".toCharArray();
+			var left = first.plane(1);
+			left.add(tag, 2, 1);
+			left.page(1, tag, 2, label, 3, 1, tag, 2, label, 3);
+			tag[0] = 'f';
+			label[0] = 'a';
+			var right = last.plane(1);
+			right.add(tag, 2, 2);
+			right.page(2, tag, 2, label, 1, 3, tag, 2, label, 2);
+			// The page buffers are overwritten before combining the workers.
+			tag[0] = 'e';
+			label[0] = 'z';
+			left.add(tag, 2, 1);
+			left.page(4, tag, 2, label, 1, 4, tag, 2, label, 1);
+			Arrays.fill(label, 'a');
+			try (var partial = last.combine(1, 4, 4)) {
+				assertFalse(partial.extrema(new long[2]));
+				assertEquals(2, partial.count("en"));
+			}
+			result = last.combine(1, 4, 3);
+		}
+		try (result; var copy = result.copyForFold(account)) {
+			assertEquals(0, account.chargedBytes(MemoryKind.BUILD_COUNTERS));
+			long[] ids = new long[2];
+			assertTrue(result.extrema(ids));
+			assertArrayEquals(new long[] { 1, 3 }, ids);
+			assertTrue(copy.adjust(new byte[] { 'e', 'n' }, 2, 2));
+			assertTrue(copy.extrema(ids));
+			assertArrayEquals(new long[] { 1, 3 }, ids);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedLanguageWinnerCannotCertifyAnOlderMaximum() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null, i -> 0L, 0, i -> true)) {
+			byte[] tag = { 'e', 'n' };
+			var labels = worker.plane(1);
+			char[] text = { 'a' };
+			labels.add(tag, 2, 1);
+			labels.page(1, tag, 2, text, 1, 1, tag, 2, text, 1);
+			account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+			text[0] = 'z';
+			labels.add(tag, 2, 1);
+			labels.page(2, tag, 2, text, 1, 2, tag, 2, text, 1);
+			account.clearRefusalForTest();
+			assertEquals(1, account.refusedCount());
+			try (var result = worker.combine(1, 2, 2)) {
+				assertFalse(result.extrema(new long[2]));
+				assertEquals(2, result.count("en"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void languageHistogramRequiresEveryWeightAndRefundsBothOwners() {
+		var account = new LmdbAdjacencyMemoryAccount(8192);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first)) {
+			byte[] tag = { 'e', 'n' };
+			first.plane(1).add(tag, 2, 1L << 33);
+			last.plane(1).add(tag, 2, 9);
+			tag[0] = 'E';
+			last.plane(1).add(tag, 2, 1);
+			last.plane(1).add(tag, 0, 2);
+			long total = (1L << 33) + 12;
+			assertNull(last.combine(1, total + 1));
+			try (var complete = last.combine(1, total)) {
+				assertNotNull(complete);
+				assertEquals((1L << 33) + 9, complete.count("en"));
+				assertEquals(1, complete.count("En"));
+				assertEquals(2, complete.count(""));
+				assertEquals(0, complete.count("EN"));
+			}
+			first.plane(1).add(new byte[64], 64, 1);
+			assertNull(last.combine(1, total));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void languageHistogramRefusalInvalidatesEvenPreviouslySeenTags() {
+		var account = new LmdbAdjacencyMemoryAccount(1024);
+		try (var worker = new LmdbLanguageHistogram.Worker(account, 4, null)) {
+			var tags = worker.plane(1);
+			tags.add(new byte[] { 'a' }, 1, 10);
+			tags.add(new byte[] { 'b' }, 1, 20);
+			assertEquals(10, tags.count("a"));
+			tags.add(new byte[] { 'c' }, 1, 30);
+			assertEquals(-1, tags.count("a"));
+			assertEquals(-1, tags.count("d"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void optionalFactsDeclineWithoutLosingWeightedLengths() {
 		var account = new LmdbAdjacencyMemoryAccount(4096);
@@ -49,6 +4242,54 @@ class LmdbLexicalAccumulatorTest {
 			assertTrue(account.refusedBytes() > 0);
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void foldReadsOnlyTiedEndpointsAndBoundsTheirCost(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[129];
+			for (int i = 0; i < ids.length; i++) {
+				String label = switch (i) {
+				case 0 -> "a\0";
+				case 127 -> "a";
+				case 128 -> "高-bound";
+				default -> "middle-" + i;
+				};
+				ids[i] = store.storeValue(store.createLiteral(label));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var summaries = LmdbPageSummaries.create(1, account)) {
+				long[] words = new long[64];
+				for (int i = 0; i < ids.length; i++) {
+					worker.reset();
+					assertTrue(worker.accept(ids[i], 1));
+					worker.write(words, 0);
+					assertTrue(summaries.install(0, ids.length, i, words, 0));
+					if (i > 0 && i <= 65) {
+						assertTrue(summaries.install(1, 65, i - 1, words, 0));
+					}
+				}
+				long reads = worker.dictionaryReads() + worker.inlineReads() + worker.repeats();
+				var plane = summaries.plane(0);
+				plane.repairExtrema(worker, words);
+				assertEquals(ids[127], plane.min);
+				assertEquals(ids[128], plane.max);
+				assertEquals(reads + 2, worker.dictionaryReads() + worker.inlineReads() + worker.repeats());
+				var tied = summaries.plane(1);
+				tied.repairExtrema(worker, words);
+				assertEquals(0, tied.min);
+				assertEquals(0, tied.max);
+				assertEquals(reads + 2, worker.dictionaryReads() + worker.inlineReads() + worker.repeats());
+			}
+			assertEquals(0, account.totalChargedBytes());
+		} finally {
+			store.close();
+		}
 	}
 
 	@Test
@@ -273,6 +4514,198 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void multiplicityChangePreservesPinnedLongPostings(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createLiteral("comet across the night sky", "en"));
+			store.commit();
+			long key = ((long) 'c' << 42 | (long) 'o' << 21 | 'm') + 1;
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				original.enableTrigrams(account);
+				worker.collectCharacters(original);
+				worker.reset();
+				assertTrue(worker.accept(id, 4));
+				worker.collectCharacters(null);
+				assertTrue(original.anchorBytes() > 0);
+				try (var copy = original.copyForFold(account)) {
+					assertTrue(worker.reweightPredicate(id, 3, null, copy));
+					assertEquals(7, copy.trigram(key));
+					assertEquals(original.anchorBytes(), copy.anchorBytes());
+					assertTrue(worker.reweightPredicate(id, -2, null, copy));
+					assertEquals(5, copy.trigram(key));
+					assertEquals(4, original.trigram(key));
+					for (var generation : new LmdbCharacterSummary[] { original, copy }) {
+						long[] ids = new long[2];
+						var postings = generation.candidateBatches("comet", true, null);
+						assertEquals(1, postings.applyAsInt(ids));
+						assertEquals(id, ids[0]);
+						assertEquals(0, postings.applyAsInt(ids));
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void lastBoundaryTagCompactsOnlyCompleteWeights(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[5];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("x", "a" + (char) ('a' + i)));
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false)) {
+				long[] words = new long[12];
+				worker.reset();
+				for (int i = 0; i < 3; i++) {
+					assertTrue(worker.accept(ids[i], 5 - i));
+				}
+				worker.write(words, 0);
+				// Removing the first entry must not leave a zero before the remaining tags.
+				assertTrue(worker.removeBoundaryRoot(ids[0], 5, words));
+				assertEquals((4L << 10 | 1) << 32 | (3L << 10 | 2), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(7, words[5]);
+
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[1], 4, words));
+				assertEquals((5L << 10) << 32 | (3L << 10 | 2), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(8, words[5]);
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[2], 3, words));
+				assertEquals((5L << 10) << 32 | (4L << 10 | 1), words[10]);
+				assertEquals(0, words[11]);
+				assertEquals(9, words[5]);
+				worker.write(words, 0);
+				assertFalse(worker.removeBoundaryRoot(ids[1], 5, words));
+
+				worker.reset();
+				int limit = (1 << 22) - 1;
+				assertTrue(worker.accept(ids[0], limit + 1));
+				assertTrue(worker.accept(ids[1], 1));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(ids[0], limit, words));
+				assertEquals(limit, words[10] >>> 42);
+
+				worker.reset();
+				for (int i = 0; i < 5; i++) {
+					assertTrue(worker.accept(ids[i], 5 - i));
+				}
+				worker.write(words, 0);
+				// A zero in a formerly full table would falsely certify absence of the fifth tag.
+				assertFalse(worker.removeBoundaryRoot(ids[0], 5, words));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void boundaryRemovalPreservesOnlyProvenWinnersAndWeights(@TempDir File dir) throws Exception {
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createLiteral("apple"));
+			long middle = store.storeValue(store.createLiteral("banana"));
+			long high = store.storeValue(store.createLiteral("orange"));
+			long first = store.storeValue(store.createLiteral("abc", "fr"));
+			long last = store.storeValue(store.createLiteral("xyz", "fr"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false)) {
+				long[] words = new long[12];
+				worker.reset();
+				assertTrue(worker.accept(low, 2));
+				assertTrue(worker.accept(middle, 3));
+				assertTrue(worker.accept(high, 4));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(middle, 3, words));
+				assertEquals(low, words[0]);
+				assertEquals(high, words[1]);
+				assertEquals(34, words[5]);
+				assertTrue(worker.removeBoundaryRoot(high, 4, words));
+				assertEquals(0, words[0]);
+				assertEquals(-1, words[1]);
+				assertEquals(10, words[5]);
+
+				worker.reset();
+				assertTrue(worker.accept(first, 2));
+				assertTrue(worker.accept(last, 3));
+				worker.write(words, 0);
+				assertTrue(worker.removeBoundaryRoot(first, 2, words));
+				assertEquals(9, words[5]);
+				assertEquals(0, words[8]);
+				assertEquals(0, words[9]);
+				assertEquals(3, words[10] >>> 42);
+
+				worker.reset();
+				assertTrue(worker.accept(first, 2));
+				assertTrue(worker.accept(low, 1));
+				worker.write(words, 0);
+				assertFalse(worker.removeBoundaryRoot(first, 2, words));
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void foldKeepsSaturatedPageWeightsUnknownAndHistogramExact(@TempDir File dir) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(2048);
+		var store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long english = store.storeValue(store.createLiteral("a🐾", "en"));
+			long french = store.storeValue(store.createLiteral("bonjour", "fr"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var worker = snapshot.openWorker(() -> false);
+					var original = LmdbLanguageHistogram.create(account,
+							LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA)) {
+				int limit = (1 << 22) - 1;
+				worker.collectLanguages(original);
+				worker.reset();
+				assertTrue(worker.accept(english, limit - 1));
+				assertTrue(worker.accept(french, 4));
+				worker.collectLanguages(null);
+				long[] words = new long[12];
+				worker.write(words, 0);
+				assertNull(original.copyForFold(new LmdbAdjacencyMemoryAccount(1)));
+				try (var copy = original.copyForFold(account)) {
+					assertNotNull(copy);
+					assertTrue(worker.reweight(english, 3, words, copy));
+					assertTrue(worker.reweight(english, -5, words, copy));
+					assertTrue(worker.reweight(french, -2, words, copy));
+					assertEquals(limit, words[10] >>> 42);
+					assertEquals(2, (int) words[10] >>> 10);
+					assertEquals(2L * (limit - 3) + 14, words[5]);
+					assertEquals(limit - 3, copy.count("en"));
+					assertEquals(2, copy.count("fr"));
+					assertEquals(limit - 1, original.count("en"));
+					assertEquals(4, original.count("fr"));
+					assertFalse(copy.adjust(new byte[] { 'd', 'e' }, 2, 1));
+					assertFalse(copy.adjust(new byte[] { 'f', 'r' }, 2, -2));
+					assertTrue(copy.covers(limit - 1));
+				}
+			}
+		} finally {
+			store.close();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void downgradesOnlyAffectedFactsAndDeclinesInvalidInput(@TempDir File dir) throws Exception {
 		ValueStore store = newDictionary(dir);
 		try {
@@ -311,6 +4744,155 @@ class LmdbLexicalAccumulatorTest {
 				assertNull(snapshot.openWorker(cancelled::get));
 				assertFalse(worker.accept(huge, 1));
 				assertTrue(worker.unavailable());
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void sharedIriWinnersRemainIndependentAfterAdvancing(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createIRI("urn:a:first"));
+			long mid = store.storeValue(store.createIRI("urn:m:" + "ø".repeat(300)));
+			long high = store.storeValue(store.createIRI("urn:z:😀"));
+			store.commit();
+			var cancelled = new AtomicBoolean();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(cancelled::get)) {
+				var left = owner.pageAccumulator();
+				var right = owner.pageAccumulator();
+				assertTrue(left.acceptIri(low));
+				assertTrue(owner.acceptIri(mid));
+				assertTrue(left.acceptSharedIri(mid, owner));
+				assertTrue(right.acceptSharedIri(mid, owner));
+				assertEquals(1, left.dictionaryReads());
+				assertEquals(0, right.dictionaryReads());
+				assertTrue(owner.acceptIri(low));
+				// A stale donor cannot supply a different ID.
+				assertTrue(right.acceptSharedIri(high, owner));
+				assertEquals(1, right.dictionaryReads());
+				long[] actual = new long[12];
+				left.writeIri(actual, 0);
+				assertEquals(low, actual[0]);
+				assertEquals(mid, actual[1]);
+				right.writeIri(actual, 0);
+				assertEquals(mid, actual[0]);
+				assertEquals(high, actual[1]);
+				var stopped = owner.pageAccumulator();
+				cancelled.set(true);
+				assertFalse(stopped.acceptSharedIri(low, owner));
+				assertTrue(stopped.unavailable());
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void overlappingLanesShareOnlyTheCurrentDictionaryRecord(@TempDir File dir) throws Exception {
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long iri = store.storeValue(store.createIRI("urn:shared:across-lanes"));
+			String label = "overlapping literal ø😀";
+			long literal = store.storeValue(store.createLiteral(label, "no"));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(() -> false)) {
+				var lanes = new LmdbLexicalAccumulator[8];
+				long[] actual = new long[12];
+				owner.beginWindow();
+				try {
+					for (int i = 0; i < lanes.length; i++) {
+						var lane = owner.pageAccumulator();
+						lanes[i] = lane;
+						lane.reset();
+						assertTrue(lane.acceptIri(iri));
+						lane.writeIri(actual, 0);
+						assertEquals(iri, actual[0]);
+						assertEquals(1, LmdbLexicalAccumulator.classifyIri(actual, 0, "urn:shared:"));
+					}
+					assertEquals(1, owner.seeks());
+					for (int i = 0; i < lanes.length; i++) {
+						var lane = lanes[i];
+						lane.reset();
+						assertTrue(lane.accept(literal, i + 1));
+						lane.write(actual, 0);
+						assertEquals((long) (i + 1) * label.codePointCount(0, label.length()), actual[5]);
+						assertEquals(i + 1, actual[10] >>> 42);
+					}
+					assertEquals(2, owner.seeks());
+					assertEquals(14, owner.recordReuses());
+					assertEquals(0, owner.advances());
+				} finally {
+					owner.endWindow();
+				}
+				// Another accumulator after the barrier must establish a fresh position.
+				var fresh = owner.pageAccumulator();
+				fresh.reset();
+				assertTrue(fresh.accept(literal, 1));
+				assertEquals(3, owner.seeks());
+				// Seventeen reads consumed so far. At 32 the reader drops the barrier automatically.
+				owner.beginWindow();
+				try {
+					for (int n = 18; n <= 33; n++) {
+						var lane = owner.pageAccumulator();
+						lane.reset();
+						assertTrue(lane.accept(literal, n));
+						assertEquals(n == 33 ? 5 : 4, owner.seeks());
+					}
+					assertEquals(28, owner.recordReuses());
+				} finally {
+					owner.endWindow();
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void distinguishesSparseMissFromBackoffAndLeaseRenewal(@TempDir File dir) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueOverlayEnabled(false).setNoReadahead(true);
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			long[] ids = new long[1100];
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("scan-work-" + i));
+			}
+			store.commit();
+			Arrays.sort(ids);
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var worker = snapshot.openWorker(() -> false)) {
+				// Start, two warmup requests, then jump over more records than a bounded walk can cover.
+				for (int i = 0; i < 3; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				for (int i = 100; i <= 135; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				assertTrue(worker.accept(ids[0], 1));
+				var work = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(work);
+				assertEquals(1, work.starts);
+				assertEquals(1, work.rewinds);
+				assertEquals(4, work.warmup);
+				assertEquals(32, work.backoff);
+				assertEquals(1, work.misses);
+				assertEquals(16, work.failedAdvances);
+				assertEquals(1, work.hits);
+				assertEquals(39, worker.seeks());
+				assertEquals(40, worker.dictionaryReads());
+				for (int i = 1; i <= 985; i++) {
+					assertTrue(worker.accept(ids[i], 1));
+				}
+				var renewed = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(renewed);
+				assertEquals(1025, worker.dictionaryReads());
+				assertEquals(2, renewed.starts);
+				assertEquals(worker.dictionaryReads(), worker.seeks() + renewed.hits);
 			}
 		} finally {
 			store.close();
@@ -462,6 +5044,42 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void shortFoldKeepsScratchSmallAndGrowthPreservesBothWinners(@TempDir File dir) throws Exception {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		ValueStore store = newDictionary(dir);
+		try {
+			store.startTransaction(true);
+			long low = store.storeValue(store.createLiteral("shared a"));
+			long high = store.storeValue(store.createLiteral("shared z"));
+			long middle = store.storeValue(store.createLiteral("shared m" + "🌲".repeat(1024)));
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot(); var owner = snapshot.openWorker(() -> false)) {
+				long[] words = new long[6];
+				for (int i = 0; i < 2; i++) {
+					long before = bean.getCurrentThreadAllocatedBytes();
+					var worker = owner.pageAccumulator();
+					assertTrue(worker.accept(low, 2));
+					assertTrue(worker.accept(high, 1));
+					long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+					assertTrue(worker.accept(middle, 3));
+					worker.write(words, 0);
+					assertEquals(low, words[0]);
+					assertEquals(high, words[1]);
+					assertEquals(3 * 8 + 3 * (8 + 1024), words[5]);
+					if (i != 0) {
+						assertTrue(allocated < 32 * 1024, () -> "Short fold allocated " + allocated + " bytes");
+					}
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void refusedPageCopiesKeepBoundsAndReleaseScratch(@TempDir File dir) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		ValueStore store = newDictionary(dir);
@@ -507,6 +5125,10 @@ class LmdbLexicalAccumulatorTest {
 				assertArrayEquals(new long[] { low, high, prefix(shared), prefix(shared), 4097L << 32 | 4097, 40970 },
 						actual);
 				assertEquals(0, worker.seeks());
+				var work = new ValueStore.LexicalScanWork();
+				worker.addScanWorkTo(work);
+				assertEquals(2, work.overlayHits);
+				assertEquals(0, work.hits);
 			}
 		} finally {
 			store.close();

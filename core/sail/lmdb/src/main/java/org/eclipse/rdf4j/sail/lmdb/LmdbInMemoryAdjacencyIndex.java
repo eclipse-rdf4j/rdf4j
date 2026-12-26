@@ -15,7 +15,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES;
 
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -28,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
 
 /**
  * One immutable published base of the strictly in-memory direct adjacency index (plan 27).
@@ -53,7 +53,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final LmdbAdjacencyContextCatalog contextCatalog; // owning; suffix overlays may retain copied extensions
 	private final LmdbAdjacencyCoverage coverage;
 	private final ImmutablePagedQuadCsfIndex csfBase; // non-owning; retained by arenaCatalog
-	private final LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only
+	private LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only, fixed before publication
 	private final LmdbAdjacencySharedCharge sharedBaseCharge;
 	private final Charge[] ownedNativeCharges;
 	private final Charge metadataCharge;
@@ -71,27 +71,75 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
-	private long[] integerSums;
-
-	void installIntegerSums(long[] sums) {
-		integerSums = sums;
-	}
-
-	BigInteger integerSum(long ordinal) {
-		return integerSums == null ? null : LmdbIntegerSums.read(integerSums, ordinal);
-	}
 
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
 	private Charge retainedDegreeDirectory;
+	// Only the save worker can create a successor. It pins this root until after the successor is published.
+	private AtomicLong physicalOwners;
 	private Object[] labelSynopsisStates;
 	private Charge labelSynopsisRoutingCharge;
 	private static final Object LABEL_SYNOPSIS_REFUSED = new Object();
-	private Object[] nodeDomainSynopsisStates;
-	private Charge nodeDomainSynopsisRoutingCharge;
 	private static final Object NODE_DOMAIN_SYNOPSIS_REFUSED = new Object();
-	private Object[] nodeDomainPresenceStates;
-	private Charge nodeDomainPresenceRoutingCharge;
+	private volatile DomainDirectory domainDirectory;
+
 	private static final Object NODE_DOMAIN_PRESENCE_REFUSED = new Object();
+
+	// The logical root sets and their multiplicities do not change during a physical replacement.
+	// A fold creates an independent directory. Readers pin their physical index until the last use.
+	private static final class DomainDirectory {
+		private final Charge charge;
+		private Object[] synopses;
+		private Charge synopsisRouting;
+		private Object[] membership;
+		private Charge membershipRouting;
+
+		private DomainDirectory(Charge charge) {
+			this.charge = charge;
+		}
+
+		private void release() {
+			if (membership != null) {
+				for (Object state : membership) {
+					if (state instanceof LmdbNodeDomainPresence presence) {
+						presence.close();
+					}
+				}
+				membershipRouting.close();
+			}
+			if (synopses != null) {
+				for (Object state : synopses) {
+					if (state instanceof LmdbNodeDomainSynopsis synopsis) {
+						synopsis.close();
+					}
+				}
+				synopsisRouting.close();
+			}
+			charge.close();
+		}
+	}
+
+	private DomainDirectory domains(LmdbAdjacencyMemoryAccount account) {
+		var existing = domainDirectory;
+		if (existing != null) {
+			return existing;
+		}
+		// Do not make the checkpoint worker wait on a running scan. Only allocate the small holder here.
+		synchronized (refs) {
+			if (domainDirectory == null) {
+				var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.DOMAIN_SYNOPSIS, 64);
+				if (charge == null) {
+					return null;
+				}
+				try {
+					domainDirectory = new DomainDirectory(charge);
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+			}
+			return domainDirectory;
+		}
+	}
 
 	Charge reserveOverlayPages(long bytes) {
 		return LmdbAdjacencyMemoryAccount.fitsHeap(bytes)
@@ -139,13 +187,23 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	void lexicalFinished(String status) {
+		if (status.startsWith("restored")) {
+			// Count once on the private restored base, including the new geometry after suffix replay.
+			var table = summaries;
+			status = table == null ? "unavailable"
+					: status + ", lexicalPages=" + table.knownPages() + "/" + csfBase.pageCount();
+		}
 		lexicalStatus = status;
 		pendingLexical = null;
 		var done = lexicalDone;
-		if (done != null) {
-			done.run();
+		lexicalDone = null;
+		try {
+			if (done != null) {
+				done.run();
+			}
+		} finally {
+			lexicalActive = false;
 		}
-		lexicalActive = false;
 	}
 
 	String lexicalDiagnostics() {
@@ -177,7 +235,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
-	private LmdbPageSummaries.Plane eager(long ordinal, int plane) {
+	LmdbPageSummaries.Plane eager(long ordinal, int plane) {
 		var current = summaries;
 		return current == null ? null : current.plane(iriPrefixSlot(ordinal, plane));
 	}
@@ -208,6 +266,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	private record DegreeDirection(long predicateOrdinal, int plane) {
+	}
+
+	/** Only the restore worker may fill a missing projection on its private, fully replayed base. */
+	void rebuildMissingProjection(LmdbAdjacencyMemoryAccount account, LmdbNodePredicateOptions options, int workers) {
+		if (!coverage.isFull() || nodePredicateIndex != null || refs.get() != 1) {
+			throw new IllegalStateException("projection repair requires an unshared FULL base without a projection");
+		}
+		nodePredicateIndex = LmdbNodePredicateIndex.build(csfBase, predicateCatalog, account, options, bytes -> {
+		}, workers);
 	}
 
 	/** Optional build-time metadata. The immutable base owns every synopsis until its final lease closes. */
@@ -721,6 +788,135 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return p != null && pages == p.pages ? p.lexicalRuns(page) : null;
 	}
 
+	// Even a mask with no rejections can save every dictionary lookup. Probe at most eight
+	// block directories without reading masks or updating recency. A miss only declines reuse.
+	boolean hasTrigramMembership(long ordinal, long key) {
+		var current = summaries;
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = current == null ? null : keyDomain(ordinal, plane);
+		if (domain == null) {
+			return false;
+		}
+		int slot = iriPrefixSlot(ordinal, plane);
+		long pages = domain.pageCount();
+		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
+		int samples = (int) Math.min(8, groups);
+		for (int i = 0; i < samples; i++) {
+			long page = groups <= samples ? (long) i * LEXICAL_GROUP_PAGES : (2 * i + 1) * pages / (2 * samples);
+			if (current.hasTrigramMembership(slot, page, key)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Cost hint only. Missing pages contribute no savings. Never turn the sample into a cardinality bound.
+	double estimatedTrigramRejection(long ordinal, long key) {
+		return estimatedTrigramWork(ordinal, key).rejected();
+	}
+
+	TrigramWork estimatedTrigramWork(long ordinal, long key) {
+		var current = summaries;
+		if (current == null) {
+			return TrigramWork.UNKNOWN;
+		}
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var domain = keyDomain(ordinal, plane);
+		long keys = domain == null ? 0 : domain.keyCount();
+		if (keys == 0) {
+			return TrigramWork.UNKNOWN;
+		}
+		int slot = iriPrefixSlot(ordinal, plane);
+		long pages = domain.pageCount();
+		final int limit = 8;
+		// A continuation contributes zero heads. Full density rules it out, as does one quad per key.
+		// Range cuts can leave several short pages. Count every covered block when it fits the lock budget,
+		// but keep the density requirement for extrapolating from sampled blocks.
+		if (pages > limit && (keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS
+				|| pages <= (long) limit * LEXICAL_GROUP_PAGES && domain.quadsBeforeKey(keys) == keys)) {
+			return denseTrigramWork(current, slot, key, pages, keys, limit);
+		}
+		var sample = new LmdbLexicalMembership.Sample();
+		if (pages <= limit) {
+			for (int page = 0; page < pages; page++) {
+				int heads = domain.pageUniqueRows(page);
+				if (heads != 0) {
+					current.sampleTrigram(slot, page, key, heads, sample);
+				}
+			}
+		} else {
+			// Estimate each equal-key stratum by its midpoint page. Unknown pages contribute no discount.
+			int samples = (int) Math.min(limit, keys);
+			long start = 0;
+			for (int i = 1; i <= samples; i++) {
+				long end = (keys / samples) * i + (keys % samples) * i / samples;
+				long page = domain.pageAtKeyOrdinal(start + (end - start) / 2);
+				current.sampleTrigram(slot, page, key, end - start, sample);
+				start = end;
+			}
+		}
+		return estimate(sample, keys);
+	}
+
+	private static TrigramWork estimate(LmdbLexicalMembership.Sample sample, long keys) {
+		return sample.covered == 0 ? TrigramWork.UNKNOWN
+				: new TrigramWork(sample.rejected / keys, (double) sample.covered / keys);
+	}
+
+	private static TrigramWork denseTrigramWork(LmdbPageSummaries summaries, int slot, long key, long pages,
+			long keys, int limit) {
+		long groups = (pages + LEXICAL_GROUP_PAGES - 1) / LEXICAL_GROUP_PAGES;
+		var sample = new LmdbLexicalMembership.Sample();
+		if (groups <= limit) {
+			for (long page = 0; page < pages; page += LEXICAL_GROUP_PAGES) {
+				summaries.sampleTrigram(slot, page, key, 0, sample);
+			}
+			return estimate(sample, keys);
+		}
+		// Sample a whole block around each midpoint. Count unused slots as unknown.
+		long slots = 0;
+		for (int i = 0; i < limit; i++) {
+			long page = (2 * i + 1) * pages / (2 * limit);
+			long first = page - page % LEXICAL_GROUP_PAGES;
+			summaries.sampleTrigram(slot, first, key, 0, sample);
+			slots += Math.min(LEXICAL_GROUP_PAGES, pages - first) * LmdbLexicalMembership.MAX_ROWS;
+		}
+		return estimate(sample, slots);
+	}
+
+	int trigramDecision(long ordinal, int plane, long page, long key, int row) {
+		var current = summaries;
+		return current == null ? 0 : current.trigramDecision(iriPrefixSlot(ordinal, plane), page, key, row);
+	}
+
+	boolean copyTrigramMatches(long ordinal, int plane, long page, long key, long[] mask, int rows) {
+		var current = summaries;
+		return current != null && current.copyTrigramMatches(iriPrefixSlot(ordinal, plane), page, key, mask, rows);
+	}
+
+	void publishTrigramMatches(long ordinal, int plane, long page, long key, long[] mask, int rows) {
+		var current = summaries;
+		if (current != null) {
+			current.publishTrigramMatches(iriPrefixSlot(ordinal, plane), page, key, mask, rows);
+		}
+	}
+
+	boolean filterTrigram(long ordinal, int plane, long page, long key, long[] weights, int rows, boolean publish) {
+		var current = summaries;
+		return current != null
+				&& current.filterTrigram(iriPrefixSlot(ordinal, plane), page, key, weights, rows, publish);
+	}
+
+	LmdbCharacterSummary characters(long ordinal, int plane) {
+		var domain = eager(ordinal, plane);
+		return domain == null ? null : domain.characters;
+	}
+
+	LmdbLanguageHistogram languages(long ordinal, int plane) {
+		var domain = eager(ordinal, plane);
+		return domain == null ? null : domain.languages;
+	}
+
 	long lexicalLengthSum(long ordinal, int plane, long pages, long page) {
 		var p = eager(ordinal, plane);
 		if (p != null && pages == p.pages) {
@@ -964,6 +1160,59 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return csfBase;
 	}
 
+	// Physical replacement of a freshly scanned base only. No suffix or revised catalog can be borrowed.
+	LmdbInMemoryAdjacencyIndex mappedPrimary(ImmutablePagedQuadCsfIndex primary,
+			LmdbAdjacencyMemoryAccount budget) throws IOException {
+		LmdbSnapshotCodec.check(!lexicalPending() && !contextCatalog.hasExtensions() && ownedNativeCharges.length == 0);
+		long bytes = Math.addExact(metadataCharge.bytes(), planeStatistics.summaryBytes());
+		try (var charge = LmdbSnapshotCodec.charge(budget, LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA,
+				bytes)) {
+			if (physicalOwners == null) {
+				physicalOwners = new AtomicLong(1);
+			}
+			var domains = domains(budget);
+			LmdbSnapshotCodec.check(domains != null);
+			var catalog = arenaCatalog.freshBaseWithCsf(primary);
+			LmdbNodePredicateIndex projection = null;
+			LmdbAdjacencySharedCharge dictionary = null;
+			Charge metadata = null;
+			contextCatalog.retain();
+			try {
+				projection = nodePredicateIndex == null ? null : nodePredicateIndex.retainedCopy();
+				dictionary = retainSharedBaseCharge();
+				metadata = charge.transfer();
+				var next = new LmdbInMemoryAdjacencyIndex(baseRevision, catalog, predicateCatalog, contextCatalog,
+						coverage, primary, projection, dictionary, new Charge[0], metadata, statementCount,
+						incidenceCount, planeStatistics);
+				catalog = null;
+				// Completed lexical and degree tables use logical positions. Their directories remain intact
+				// across physical moves. Label summaries and their charges stay private.
+				physicalOwners.incrementAndGet();
+				next.physicalOwners = physicalOwners;
+				next.domainDirectory = domains;
+				next.summaries = summaries;
+				next.degreeSynopses = degreeSynopses;
+				next.retainedDegreeDirectory = retainedDegreeDirectory;
+				next.lexicalStatus = lexicalStatus;
+				return next;
+			} finally {
+				if (catalog != null) {
+					catalog.close();
+					contextCatalog.release();
+					if (projection != null) {
+						projection.close();
+					}
+					if (dictionary != null) {
+						dictionary.close();
+					}
+					if (metadata != null) {
+						metadata.close();
+					}
+				}
+			}
+		}
+	}
+
 	LmdbAdjacencySharedCharge retainSharedBaseCharge() {
 		sharedBaseCharge.retain();
 		return sharedBaseCharge;
@@ -977,7 +1226,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
-		bytes = saturatingAdd(bytes, planeStatistics.squareBytes());
+		bytes = saturatingAdd(bytes, planeStatistics.summaryBytes());
 		if (summaries != null) {
 			bytes = saturatingAdd(bytes, summaries.bytes);
 		}
@@ -1075,25 +1324,32 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	/** Returns an already-built exact root domain without allocating routing state or scanning the base. */
-	synchronized LmdbNodeDomainSynopsis cachedNodeDomainSynopsis(int plane) {
-		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT
-				|| nodeDomainSynopsisStates == null) {
+	LmdbNodeDomainSynopsis cachedNodeDomainSynopsis(int plane) {
+		var domains = domainDirectory;
+		if (domains == null || !coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
 			return null;
 		}
-		return nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis ? synopsis : null;
+		synchronized (domains) {
+			return domains.synopses != null && domains.synopses[plane] instanceof LmdbNodeDomainSynopsis synopsis
+					? synopsis
+					: null;
+		}
 	}
 
 	/** Reuses a cached full synopsis before a membership-only cache; never constructs either representation. */
-	synchronized NativeLmdbQuerySource.NodeDomainPresence cachedNodeDomainPresence(int plane) {
-		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
+	NativeLmdbQuerySource.NodeDomainPresence cachedNodeDomainPresence(int plane) {
+		var domains = domainDirectory;
+		if (domains == null || !coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
 			return null;
 		}
-		if (nodeDomainSynopsisStates != null
-				&& nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
-			return synopsis;
+		synchronized (domains) {
+			if (domains.synopses != null && domains.synopses[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
+				return synopsis;
+			}
+			return domains.membership != null && domains.membership[plane] instanceof LmdbNodeDomainPresence presence
+					? presence
+					: null;
 		}
-		return nodeDomainPresenceStates != null
-				&& nodeDomainPresenceStates[plane] instanceof LmdbNodeDomainPresence presence ? presence : null;
 	}
 
 	/** Returns only an existing datatype total; sparse repairs must not first build a whole-domain histogram. */
@@ -1108,52 +1364,64 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	 * multiplicities are retained; neighbor and context columns are never decoded. Refusal is memoized and leaves the
 	 * streaming root-domain merge available as the exact fallback.
 	 */
-	synchronized LmdbNodeDomainSynopsis nodeDomainSynopsis(int plane, LmdbAdjacencyMemoryAccount account) {
+	LmdbNodeDomainSynopsis nodeDomainSynopsis(int plane, LmdbAdjacencyMemoryAccount account) {
 		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
 			return null;
 		}
-		if (nodeDomainSynopsisStates == null && !allocateNodeDomainSynopsisRouting(account)) {
+		var domains = domains(account);
+		if (domains == null) {
 			return null;
 		}
-		Object state = nodeDomainSynopsisStates[plane];
-		if (state == NODE_DOMAIN_SYNOPSIS_REFUSED) {
-			return null;
-		}
-		if (state instanceof LmdbNodeDomainSynopsis synopsis) {
+		synchronized (domains) {
+			if (domains.synopses == null && !allocateNodeDomainSynopsisRouting(domains, account)) {
+				return null;
+			}
+			Object state = domains.synopses[plane];
+			if (state == NODE_DOMAIN_SYNOPSIS_REFUSED) {
+				return null;
+			}
+			if (state instanceof LmdbNodeDomainSynopsis synopsis) {
+				return synopsis;
+			}
+			long remaining = remainingSynopsisBytes(account);
+			LmdbNodeDomainSynopsis synopsis = remaining <= 0L ? null
+					: LmdbNodeDomainSynopsis.build(this, plane, account, remaining);
+			domains.synopses[plane] = synopsis == null ? NODE_DOMAIN_SYNOPSIS_REFUSED : synopsis;
 			return synopsis;
 		}
-		long remaining = remainingSynopsisBytes(account);
-		LmdbNodeDomainSynopsis synopsis = remaining <= 0L ? null
-				: LmdbNodeDomainSynopsis.build(this, plane, account, remaining);
-		nodeDomainSynopsisStates[plane] = synopsis == null ? NODE_DOMAIN_SYNOPSIS_REFUSED : synopsis;
-		return synopsis;
 	}
 
 	/** Lazily builds exact membership without retaining root multiplicities or an enumeration cursor. */
-	synchronized NativeLmdbQuerySource.NodeDomainPresence nodeDomainPresence(int plane,
+	NativeLmdbQuerySource.NodeDomainPresence nodeDomainPresence(int plane,
 			LmdbAdjacencyMemoryAccount account) {
 		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
 			return null;
 		}
-		if (nodeDomainSynopsisStates != null
-				&& nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
-			return synopsis;
-		}
-		if (nodeDomainPresenceStates == null && !allocateNodeDomainPresenceRouting(account)) {
+		var domains = domains(account);
+		if (domains == null) {
 			return null;
 		}
-		Object state = nodeDomainPresenceStates[plane];
-		if (state == NODE_DOMAIN_PRESENCE_REFUSED) {
-			return null;
-		}
-		if (state instanceof LmdbNodeDomainPresence presence) {
+		synchronized (domains) {
+			if (domains.synopses != null
+					&& domains.synopses[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
+				return synopsis;
+			}
+			if (domains.membership == null && !allocateNodeDomainPresenceRouting(domains, account)) {
+				return null;
+			}
+			Object state = domains.membership[plane];
+			if (state == NODE_DOMAIN_PRESENCE_REFUSED) {
+				return null;
+			}
+			if (state instanceof LmdbNodeDomainPresence presence) {
+				return presence;
+			}
+			long remaining = remainingSynopsisBytes(account);
+			LmdbNodeDomainPresence presence = remaining <= 0L ? null
+					: LmdbNodeDomainPresence.build(this, plane, account, remaining);
+			domains.membership[plane] = presence == null ? NODE_DOMAIN_PRESENCE_REFUSED : presence;
 			return presence;
 		}
-		long remaining = remainingSynopsisBytes(account);
-		LmdbNodeDomainPresence presence = remaining <= 0L ? null
-				: LmdbNodeDomainPresence.build(this, plane, account, remaining);
-		nodeDomainPresenceStates[plane] = presence == null ? NODE_DOMAIN_PRESENCE_REFUSED : presence;
-		return presence;
 	}
 
 	synchronized NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(int plane,
@@ -1168,7 +1436,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		return synopsis.datatypeSummary(valueRevision, lookup, observer, account, remaining);
 	}
 
-	private boolean allocateNodeDomainSynopsisRouting(LmdbAdjacencyMemoryAccount account) {
+	private boolean allocateNodeDomainSynopsisRouting(DomainDirectory domains, LmdbAdjacencyMemoryAccount account) {
 		long routingBytes = LmdbPredicateLabelSynopsis.arrayBytes(ImmutablePagedQuadCsfIndex.PLANE_COUNT,
 				Long.BYTES);
 		if (routingBytes > remainingSynopsisBytes(account)) {
@@ -1179,8 +1447,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			return false;
 		}
 		try {
-			nodeDomainSynopsisStates = new Object[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
-			nodeDomainSynopsisRoutingCharge = charge;
+			domains.synopses = new Object[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
+			domains.synopsisRouting = charge;
 			return true;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
@@ -1188,7 +1456,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
-	private boolean allocateNodeDomainPresenceRouting(LmdbAdjacencyMemoryAccount account) {
+	private boolean allocateNodeDomainPresenceRouting(DomainDirectory domains, LmdbAdjacencyMemoryAccount account) {
 		long routingBytes = LmdbPredicateLabelSynopsis.arrayBytes(ImmutablePagedQuadCsfIndex.PLANE_COUNT,
 				Long.BYTES);
 		if (routingBytes > remainingSynopsisBytes(account)) {
@@ -1199,8 +1467,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			return false;
 		}
 		try {
-			nodeDomainPresenceStates = new Object[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
-			nodeDomainPresenceRoutingCharge = charge;
+			domains.membership = new Object[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
+			domains.membershipRouting = charge;
 			return true;
 		} catch (RuntimeException | Error failure) {
 			charge.close();
@@ -1341,16 +1609,24 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	 * Adds one owner reference; published states sharing this base retain it before publication (invariant I14).
 	 */
 	void retain() {
+		if (!tryRetain()) {
+			throw new IllegalStateException("base index already closed");
+		}
+	}
+
+	/** An optional background checkpoint may lose the race with final release. */
+	boolean tryRetain() {
 		long current;
 		do {
 			current = refs.get();
 			if (current <= 0) {
-				throw new IllegalStateException("base index already closed");
+				return false;
 			}
 			if (current == Long.MAX_VALUE) {
 				throw new IllegalStateException("base index reference count overflow");
 			}
 		} while (!refs.compareAndSet(current, current + 1));
+		return true;
 	}
 
 	/**
@@ -1367,33 +1643,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		} while (!refs.compareAndSet(current, current - 1));
 		if (current == 1) {
 			cancelLexical();
-			degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
-			if (retainedDegreeDirectory != null) {
-				retainedDegreeDirectory.close();
-			}
-			if (nodeDomainPresenceStates != null) {
-				for (Object state : nodeDomainPresenceStates) {
-					if (state instanceof LmdbNodeDomainPresence presence) {
-						presence.close();
-					}
+			boolean lastPhysical = physicalOwners == null || physicalOwners.decrementAndGet() == 0;
+			if (lastPhysical) {
+				degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+				if (retainedDegreeDirectory != null) {
+					retainedDegreeDirectory.close();
 				}
-				nodeDomainPresenceStates = null;
 			}
-			if (nodeDomainPresenceRoutingCharge != null) {
-				nodeDomainPresenceRoutingCharge.close();
-				nodeDomainPresenceRoutingCharge = null;
-			}
-			if (nodeDomainSynopsisStates != null) {
-				for (Object state : nodeDomainSynopsisStates) {
-					if (state instanceof LmdbNodeDomainSynopsis synopsis) {
-						synopsis.close();
-					}
-				}
-				nodeDomainSynopsisStates = null;
-			}
-			if (nodeDomainSynopsisRoutingCharge != null) {
-				nodeDomainSynopsisRoutingCharge.close();
-				nodeDomainSynopsisRoutingCharge = null;
+			if (lastPhysical && domainDirectory != null) {
+				domainDirectory.release();
 			}
 			if (labelSynopsisStates != null) {
 				for (Object state : labelSynopsisStates) {
@@ -1418,7 +1676,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 			lexicalBounds = null;
 			iriPrefixes = null;
-			if (summaries != null) {
+			if (lastPhysical && summaries != null) {
 				summaries.close();
 			}
 			planeStatistics.releaseColumns();

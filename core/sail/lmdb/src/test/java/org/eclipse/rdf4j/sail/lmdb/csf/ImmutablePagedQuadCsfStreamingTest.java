@@ -13,17 +13,164 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
+import com.sun.management.ThreadMXBean;
+
 class ImmutablePagedQuadCsfStreamingTest {
 	private static final int STAGING_BYTES = 64 << 10;
 	private static final int PAIRS = 40_000;
 	private static final long ROW = 2;
+
+	@Test
+	void namedGraphUnitsPromoteAtEveryBoundary() {
+		for (int exception : new int[] { 0, 1, 16, 512, 1023, 1024, 1025, -1 }) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(3, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				for (int row = 0; row < 1026; row++) {
+					for (int p = 0; p < 3; p++) {
+						builder.beginRow(p, 2, rowKey(row));
+						builder.pair(neighbor(row), row == exception && p == 0 ? 0 : rowKey(2));
+						if (row == exception && p != 0) {
+							builder.pair(neighbor(p == 1 ? row : row + 1), rowKey(3));
+						}
+						builder.endRow();
+					}
+				}
+				try (var index = builder.finishIndex()) {
+					var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+					for (int p = 0; p < 3; p++) {
+						assertThat(index.rowCount(p, 2)).isEqualTo(1026);
+						for (int row = 0; row < 1026; row++) {
+							index.resolve(index.findLocalReference(p, 2, rowKey(row)), cursor);
+							boolean extra = row == exception && p != 0;
+							assertThat(cursor.edgeCount()).isEqualTo(extra ? 2 : 1);
+							assertThat(cursor.neighborAt(0)).isEqualTo(neighbor(row));
+							assertThat(cursor.contextAt(0)).isEqualTo(row == exception && p == 0 ? 0 : rowKey(2));
+							if (extra) {
+								assertThat(cursor.neighborAt(1)).isEqualTo(neighbor(p == 1 ? row : row + 1));
+								assertThat(cursor.contextAt(1)).isEqualTo(rowKey(3));
+							}
+						}
+					}
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
+
+	@Test
+	void commonGraphRowsDeferPerPredicateOffsetArrays() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		int predicates = 512;
+		for (int pass = 0; pass < 2; pass++) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				feedInterleavedRows(builder, predicates, 16);
+				long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+				if (pass != 0) {
+					// Sixteen pairs need 256 bytes. Allow partition state and shared encoder initialization.
+					assertThat(allocated / predicates).as("bytes per pending unit page").isLessThan(1024L);
+				}
+				try (var index = builder.finishIndex()) {
+					assertInterleavedRows(index, predicates, 16);
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
+
+	@Test
+	void oversizedRowsReuseScratchBetweenPredicates() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		var output = new TrackingBudget();
+		var staging = new TrackingBudget();
+		int predicates = 32;
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			feedInterleavedRows(builder, predicates, 2);
+			long allocated = 0;
+			for (int p = 0; p < predicates; p++) {
+				boolean neighbors = (p & 1) == 0;
+				builder.beginRow(p, 0, 1L << 40);
+				long before = bean.getCurrentThreadAllocatedBytes();
+				// Stop just before a partial flush so we measure only open row growth.
+				for (int i = 0; i < (neighbors ? 10922 : 32763); i++) {
+					long value = 2L + i * 128L;
+					builder.pair(neighbors ? value : 2, neighbors ? 0 : value);
+				}
+				if (p >= 2) {
+					allocated += bean.getCurrentThreadAllocatedBytes() - before;
+				}
+				builder.pair(1L << 44, 0);
+				builder.pair(1L << 45, 0);
+				builder.endRow();
+			}
+			try (var index = builder.finishIndex()) {
+				var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				for (int p = 0; p < predicates; p++) {
+					long pairs = (p & 1) == 0 ? 10922 : 32763;
+					assertThat(index.rowCount(p, 0)).isEqualTo(3);
+					index.resolve(index.findLocalReference(p, 0, 1L << 40), cursor);
+					assertThat(cursor.edgeCount()).isEqualTo(pairs + 2);
+					assertThat(cursor.neighborAt(pairs + 1)).isEqualTo(1L << 45);
+					assertThat(cursor.contextAt(pairs - 1)).isEqualTo((p & 1) == 0 ? 0 : 2 + (pairs - 1) * 128);
+				}
+			}
+			assertThat(allocated / (predicates - 2)).as("growth bytes per subsequent hub").isLessThan(128 << 10);
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
+	void interleavedPredicatesShareEncodingScratch() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		int predicates = 1024;
+		for (int pass = 0; pass < 2; pass++) {
+			var output = new TrackingBudget();
+			var staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				feedInterleavedRows(builder, predicates, 2);
+				long bytes = bean.getCurrentThreadAllocatedBytes() - before;
+				if (pass == 1) {
+					// Pending rows need 1,352 payload bytes per input. Another 2 KiB vector block
+					// per predicate would exceed this even before headers, views and layout.
+					assertThat(bytes / predicates).as("bytes per open predicate before encoding").isLessThan(3072);
+				}
+				try (var index = builder.finishIndex()) {
+					assertInterleavedRows(index, predicates, 2);
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
 
 	@Test
 	void seeksLateHubPairsWithoutOpeningIntermediatePages() {
@@ -299,6 +446,66 @@ class ImmutablePagedQuadCsfStreamingTest {
 				System.setProperty(property, previous);
 			}
 		}
+	}
+
+	@Test
+	void retiringTinyPredicatesDoesNotRequestMaximumStaging() {
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		TrackingBudget optional = new TrackingBudget();
+		var policy = new ImmutablePagedQuadCsfIndex.StreamingStagePolicy() {
+			@Override
+			public long initialGrowthAllowance() {
+				return 8L << 20;
+			}
+
+			@Override
+			public ImmutablePagedQuadCsfIndex.MemoryReservation tryGrow(long bytes, long seal, long remaining) {
+				return optional.reserve(0, bytes);
+			}
+		};
+		int predicates = 64;
+		var range = new ImmutablePagedQuadCsfIndex.StreamingRange(0, true, -1, 0, true);
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, policy, range)) {
+			for (int predicate = 0; predicate < predicates; predicate++) {
+				builder.beginRow(predicate, 0, rowKey(0));
+				builder.pair(neighbor(predicate), 0);
+				builder.endRow();
+			}
+			try (var index = builder.finishIndex()) {
+				assertInterleavedRows(index, predicates, 1);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(optional.live).isZero();
+		assertThat(optional.peak).isZero();
+	}
+
+	@Test
+	void predicateFirstScanPreservesSealedRowsAcrossBufferTransfers() {
+		int predicates = 64;
+		int rows = 1025;
+		var range = new ImmutablePagedQuadCsfIndex.StreamingRange(0, true, -1, 0, true);
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, null, range)) {
+			for (int predicate = 0; predicate < predicates; predicate++) {
+				for (int row = 0; row < rows; row++) {
+					builder.beginRow(predicate, 0, rowKey(row));
+					builder.pair(neighbor(row + predicate * rows), 0);
+					builder.endRow();
+				}
+			}
+			builder.finishPlane(0);
+			try (var index = builder.finishIndex()) {
+				assertInterleavedRows(index, predicates, rows);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
 	}
 
 	@Test

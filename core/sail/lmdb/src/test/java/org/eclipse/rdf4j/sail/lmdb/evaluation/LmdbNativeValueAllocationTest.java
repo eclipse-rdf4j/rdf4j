@@ -88,6 +88,11 @@ class LmdbNativeValueAllocationTest {
 		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.STORED_FILTER, directory);
 	}
 
+	@Test
+	void storedFilterDoesNotRequireInliningTheLiteralHeader() throws Exception {
+		LmdbAllocationTestFork.verify(LmdbAllocationTestFork.Probe.STORED_FILTER_NO_INLINE, directory);
+	}
+
 	static void assertStoredFilterAllocation(File directory) throws Exception {
 		assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();

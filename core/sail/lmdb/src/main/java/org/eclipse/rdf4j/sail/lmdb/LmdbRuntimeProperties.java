@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
@@ -41,6 +42,8 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	private static final LmdbRuntimeProperties LIVE = new LmdbRuntimeProperties();
 	private final byte[] flags = new byte[FLAG_COUNT];
 	private final Object[] values = new Object[VALUE_COUNT];
+	private final IntConsumer digitPostingObserver;
+	final LmdbPostingTelemetry postingTelemetry;
 
 	// Both bindings are immutable and shared by all of the query's pulls. A plain native pull needs no
 	// generic worker admission until it actually enters a generic operator.
@@ -58,9 +61,25 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	};
 
 	LmdbRuntimeProperties() {
+		this(null);
+	}
+
+	LmdbRuntimeProperties(IntConsumer digitPostingObserver) {
+		this(digitPostingObserver, null);
+	}
+
+	LmdbRuntimeProperties(IntConsumer digitPostingObserver, LmdbPostingTelemetry postingTelemetry) {
+		this.postingTelemetry = postingTelemetry;
+		this.digitPostingObserver = digitPostingObserver;
 		// Publish the override with the query so any native workers inherit it as well.
 		if (Thread.currentThread() instanceof LmdbQueryWarmup) {
 			flags[Flag.ADVISORY_LEARNER_ENABLED.ordinal()] = 2;
+		}
+	}
+
+	void digitPostingOpened(int ids) {
+		if (digitPostingObserver != null) {
+			digitPostingObserver.accept(ids);
 		}
 	}
 

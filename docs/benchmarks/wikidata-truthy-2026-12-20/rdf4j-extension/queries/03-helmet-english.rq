@@ -1,0 +1,6 @@
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?item ?label WHERE {
+  ?item rdfs:label ?label .
+  FILTER(LANGMATCHES(LANG(?label), "en"))
+  FILTER(CONTAINS(LCASE(STR(?label)), "helmet"))
+}

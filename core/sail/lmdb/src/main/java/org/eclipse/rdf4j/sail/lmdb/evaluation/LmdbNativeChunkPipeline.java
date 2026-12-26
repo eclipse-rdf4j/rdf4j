@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -110,8 +111,8 @@ final class LmdbNativeChunkPipeline {
 
 	/**
 	 * Builds the batched prefix chain for the first {@code flatCount} ordered children, all of which must be plain
-	 * {@link PatternPlan}s, with no filters assigned to prefix depths. Returns null when the shape is unsupported and
-	 * the caller should use its other prefix strategies.
+	 * {@link PatternPlan}s with filters scheduled at their assigned depths. Returns null when the shape is unsupported
+	 * and the caller should use its other prefix strategies.
 	 */
 	static RowCursor tryOpenPrefix(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
 			RowState row, FactorizedTail.MemoBudget memoBudget) throws IOException {
@@ -138,6 +139,16 @@ final class LmdbNativeChunkPipeline {
 		BatchStage stage = null;
 		LmdbNativeLongArena arena = null;
 		try {
+			// A single filtered driver has no downstream merge or SIP stage depending on its scan order.
+			if (flatCount == 1 && plan.filters.length == 1 && derived.filterDepth[0] == 0
+					&& SlotPlan.encounterOrderReplaySafe(plan)) {
+				stage = LmdbNativePageFilterCursor.foldedDriver(root, plan.filters[0], row);
+				if (stage != null) {
+					var cursor = new ChunkPrefixRowCursor(stage, row);
+					metrics.recordChunkEngaged();
+					return cursor;
+				}
+			}
 			ScanStage rootStage = new ScanStage(root, row, metrics);
 			stage = rootStage;
 			stage = appendDepthFilters(stage, plan, derived, 0, row);
@@ -188,7 +199,7 @@ final class LmdbNativeChunkPipeline {
 		BatchStage stage = null;
 		LmdbNativeLongArena arena = null;
 		try {
-			stage = new ExternalRootBatchStage(leftmost, row, derived.order[0].producedMask());
+			stage = new ExternalRootBatchStage(leftmost, row, derived.order[0].producedMask(), metrics);
 			stage = appendDepthFilters(stage, plan, derived, 0, row);
 			long bound = row.boundMask() | derived.order[0].producedMask();
 			arena = flatCount > 1 ? new LmdbNativeLongArena() : null;
@@ -709,9 +720,15 @@ final class LmdbNativeChunkPipeline {
 		final RowState row;
 		final long[] seedSlots;
 		final int[] rootProducedSlots;
+		final LmdbNativeAttemptMetrics metrics;
 		boolean closed;
 
 		ExternalRootBatchStage(RowCursor input, RowState row, long rootProducedMask) {
+			this(input, row, rootProducedMask, LmdbNativeAttemptMetrics.direct());
+		}
+
+		ExternalRootBatchStage(RowCursor input, RowState row, long rootProducedMask, LmdbNativeAttemptMetrics metrics) {
+			this.metrics = metrics;
 			this.input = input;
 			this.row = row;
 			this.seedSlots = Arrays.copyOf(row.slots, row.slots.length);
@@ -1880,6 +1897,81 @@ final class LmdbNativeChunkPipeline {
 			this.readMask = readMask;
 		}
 
+		private boolean checkedFolded;
+		private LmdbQueryMemoryManager.Reservation foldedMemory;
+		private LmdbNativeValueCodec.DictionaryBatch dictionary;
+		private int[] residual;
+		private long[] mask;
+
+		private void prepareFolded() {
+			checkedFolded = true;
+			if (!(upstream instanceof ExternalRootBatchStage root) || Long.bitCount(readMask) != 1
+					|| Arrays.binarySearch(root.rootProducedSlots, Long.numberOfTrailingZeros(readMask)) < 0
+					|| row.source == null || row.remainingDemand().bounded()) {
+				return;
+			}
+			var condition = filter instanceof CloseOnceNativeBooleanFilter owner ? owner.inspectDelegate() : filter;
+			var recipe = LmdbNativeLexicalCandidates.recipe(condition, Long.numberOfTrailingZeros(readMask));
+			if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(condition, recipe)) {
+				return;
+			}
+			var codec = row.source.nativeValueCodec();
+			var store = codec == null ? null : codec.storeForSource(row.source);
+			// Parallel row plans can bind a compile-scoped sibling without a runtime authority.
+			// The codec must still own the underlying dictionary, and each synthetic scope
+			// must exclude its local IDs before the filter interprets physical bits.
+			var authority = row.termAuthority();
+			if (store == null || store.getFormat().isLegacy()
+					|| authority != null && (!(authority instanceof LmdbNativeTermAuthority owned)
+							|| !owned.ownsStoreIds(store))) {
+				return;
+			}
+			// The reducer owns a 4 KiB label buffer. Reserve its scratch, ID and weight
+			// arrays and one disjoint fallback selection before the first allocation.
+			foldedMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(8192L);
+			if (foldedMemory != null) {
+				var reducer = NativeLexicalOps.foldedContainsReducer(recipe.needle());
+				dictionary = new LmdbNativeValueCodec.DictionaryBatch(store, null, reducer);
+				residual = new int[LmdbNativeValueCodec.DictionaryBatch.WIDTH];
+				mask = new long[1];
+			}
+		}
+
+		private int selectFolded(NativeBatch batch) {
+			int kept = 0;
+			int batched = 0;
+			int passed = 0;
+			int slot = Long.numberOfTrailingZeros(readMask);
+			for (int start = 0; start < batch.selectedCount; start += residual.length) {
+				NativeExpressionDomain.checkReader(row);
+				int count = Math.min(residual.length, batch.selectedCount - start);
+				long bits = dictionary.foldedSelection(row.source, batch, slot, start, count, mask);
+				if (bits < 0) {
+					// A late refusal invalidates even earlier hits in this window.
+					System.arraycopy(batch.selection, start, residual, 0, count);
+					int hits = filter.selectBatch(batch, residual, count, row);
+					System.arraycopy(residual, 0, batch.selection, kept, hits);
+					kept += hits;
+					continue;
+				}
+				batched += count;
+				passed += Long.bitCount(bits);
+				while (bits != 0) {
+					batch.selection[kept++] = batch.selection[start + Long.numberOfTrailingZeros(bits)];
+					bits &= bits - 1;
+				}
+			}
+			NativeExpressionDomain.checkReader(row);
+			if (batched > 0) {
+				var condition = filter instanceof CloseOnceNativeBooleanFilter owner ? owner.inspectDelegate() : filter;
+				condition.recordPageOutcome(true, passed);
+				condition.recordPageOutcome(false, batched - passed);
+				((ExternalRootBatchStage) upstream).metrics.recordPartitionBatchRows(batched);
+			}
+			batch.selectedCount = kept;
+			return kept;
+		}
+
 		@Override
 		public int fill(NativeBatch out) throws IOException {
 			if (closed) {
@@ -1891,7 +1983,11 @@ final class LmdbNativeChunkPipeline {
 					return 0;
 				}
 				observedRows += out.selectedCount;
-				int kept = LmdbNativeSpecialization.applyFilter(out, row, filter, observedRows, readMask, threshold);
+				if (!checkedFolded) {
+					prepareFolded();
+				}
+				int kept = dictionary != null ? selectFolded(out)
+						: LmdbNativeSpecialization.applyFilter(out, row, filter, observedRows, readMask, threshold);
 				if (kept > 0) {
 					return kept;
 				}
@@ -1914,6 +2010,16 @@ final class LmdbNativeChunkPipeline {
 				filter.close();
 			} catch (RuntimeException | Error e) {
 				failure = recordFailure(failure, e);
+			}
+			if (foldedMemory != null) {
+				dictionary = null;
+				residual = null;
+				mask = null;
+				try {
+					foldedMemory.close();
+				} catch (RuntimeException | Error e) {
+					failure = recordFailure(failure, e);
+				}
 			}
 			throwFailure(failure);
 		}

@@ -895,6 +895,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 	/** After application/native owners are drained, prepare only already-committed prefixes for handoff. */
 	void prepareSpool() {
 		List<Candidates> pending;
+		int queued;
 		lock.lock();
 		try {
 			if (admissionSpillers != 0) {
@@ -902,6 +903,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 			shutdownSpool = new ArrayList<>();
 			pending = new ArrayList<>(queue);
+			queued = pending.size();
 			for (Candidates candidates : producers.values()) {
 				if (candidates.ready) {
 					pending.add(candidates);
@@ -912,7 +914,35 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		} finally {
 			lock.unlock();
 		}
-		for (Candidates candidates : pending) {
+		// The worker has stopped. Reuse its budget for at most one batch of detached, untouched memory streams.
+		// Never combine a producer's unpublished suffix, a partially consumed stream or an existing spill.
+		ByteBuffer group = null;
+		for (int i = 0; i < pending.size(); i++) {
+			Candidates candidates = pending.get(i);
+			int end = i;
+			int remaining = batchSize;
+			while (end < queued && storeIdentity != null && spoolTime.getAsLong() < shutdownDeadline
+					&& pending.get(end).fitsSpoolGroup(remaining)) {
+				remaining -= (int) pending.get(end).committedCount;
+				end++;
+			}
+			if (end > i + 1) {
+				try {
+					if (group == null) {
+						group = ByteBuffer.allocate(batchSize * Long.BYTES);
+					}
+					spoolGroup(pending, i, end, group.clear());
+				} catch (IOException failure) {
+					logger.warn("Unable to spool a best-effort cleanup group; dictionary records remain reusable",
+							failure);
+				} finally {
+					for (int j = i; j < end; j++) {
+						pending.get(j).dispose();
+					}
+				}
+				i = end - 1;
+				continue;
+			}
 			if (candidates.committedCount > 0 && storeIdentity != null
 					&& spoolTime.getAsLong() < shutdownDeadline && candidates.guard.isCurrent()) {
 				try {
@@ -938,6 +968,61 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		} finally {
 			lock.unlock();
 		}
+	}
+
+	/** One ordinary version-two stream per group. A failed group cannot contaminate its siblings. */
+	private void spoolGroup(List<Candidates> pending, int start, int end, ByteBuffer data) throws IOException {
+		int checksum = -1;
+		for (int i = start; i < end; i++) {
+			Candidates stream = pending.get(i);
+			int local = -1;
+			for (int offset = 0; offset < stream.buffer.position(); offset += Long.BYTES) {
+				long id = stream.buffer.getLong(offset);
+				local = crc(local, id);
+				checksum = crc(checksum, id);
+				data.putLong(id);
+			}
+			if (local != stream.committedChecksum) {
+				throw new IOException("Invalid committed cleanup group member");
+			}
+		}
+		if (spoolTime.getAsLong() >= shutdownDeadline) {
+			return;
+		}
+		long count = data.flip().remaining() / Long.BYTES;
+		Files.createDirectories(directory);
+		Path file = directory.resolve(UUID.randomUUID() + ".ids");
+		boolean owned = false;
+		try {
+			try (FileChannel output = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+				owned = true;
+				while (data.hasRemaining()) {
+					output.write(data);
+				}
+				lock.lock();
+				try {
+					spilledCandidates += count;
+				} finally {
+					lock.unlock();
+				}
+				if (spoolTime.getAsLong() >= shutdownDeadline) {
+					return;
+				}
+				forceStream(output, file);
+			}
+			shutdownSpool.add(new SpoolEntry(file.getFileName().toString(), count, checksum));
+			owned = false;
+		} finally {
+			if (owned) {
+				deleteObsoleteFile(file);
+			}
+		}
+	}
+
+	private void forceStream(FileChannel output, Path file) throws IOException {
+		spoolObserver.observe(SpoolEvent.DATA_FORCE, file);
+		output.force(true);
+		spoolObserver.observe(SpoolEvent.DATA_FORCED, file);
 	}
 
 	/** Starting new spool I/O is budgeted; a blocking force or native close cannot have a hard elapsed-time bound. */
@@ -1503,15 +1588,19 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 		}
 
+		private boolean fitsSpoolGroup(int remaining) {
+			return file == null && head != null && head == tail && memoryOffset == 0 && readCount == 0
+					&& committedCount > 0 && committedCount <= remaining && count == committedCount
+					&& buffer.position() == committedCount * Long.BYTES && guard.isCurrent();
+		}
+
 		private void spoolCommittedPrefix() throws IOException {
 			materializeCommittedPrefix();
 			if (output == null) {
 				output = FileChannel.open(file, StandardOpenOption.WRITE);
 			}
 			output.truncate(committedCount * Long.BYTES);
-			spoolObserver.observe(SpoolEvent.DATA_FORCE, file);
-			output.force(true);
-			spoolObserver.observe(SpoolEvent.DATA_FORCED, file);
+			forceStream(output, file);
 			output.close();
 			output = null;
 			closeInput();

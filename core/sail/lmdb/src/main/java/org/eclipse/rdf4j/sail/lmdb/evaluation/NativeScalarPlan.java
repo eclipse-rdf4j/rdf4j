@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,12 +31,15 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.util.Literals;
+import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.HasLang;
@@ -74,6 +78,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelScalar.CalendarField;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -319,6 +324,578 @@ final class NativeScalarPlan {
 		return expression.clone();
 	}
 
+	/** Keep compilation of unrelated scalar filters independent of lexical page proofs. */
+	String lexicalMaskShape(int slot) {
+		if (!(expression instanceof And || expression instanceof Or) || effect != EffectClass.PURE
+				|| dependencyMask != 1L << slot) {
+			return null;
+		}
+		var tree = LmdbNativeStructuralFilter.MaskTree.compile(this, slot, expression,
+				LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES);
+		return tree == null ? null : tree.shape();
+	}
+
+	record ConstantComparison(Value constant, Compare.CompareOp operator) {
+	}
+
+	/** Read the frozen operands without cloning an arbitrary expression tree for each proof attempt. */
+	LmdbNativePredicateProof.InputProof comparisonProof(int slot, int depth) {
+		if (expression instanceof And || expression instanceof Or) {
+			var members = new FieldMembers(expression instanceof And);
+			if (collectFieldMembers(slot, members)) {
+				return members.proof(depth);
+			}
+		}
+		return comparisonProof(expression, slot, depth);
+	}
+
+	private LmdbNativePredicateProof.InputProof comparisonProof(ValueExpr value, int slot, int depth) {
+		if (depth > 0 && value instanceof Not not) {
+			return LmdbNativePredicateProof.negate(comparisonProof(not.getArg(), slot, depth - 1));
+		}
+		if (depth > 0 && value instanceof BinaryValueOperator binary && (value instanceof And || value instanceof Or)) {
+			return LmdbNativePredicateProof.combine(value instanceof And,
+					comparisonProof(binary.getLeftArg(), slot, depth - 1),
+					comparisonProof(binary.getRightArg(), slot, depth - 1));
+		}
+		if (value instanceof FunctionCall call && call.getArgs().size() == 2
+				&& LmdbNativeFunctionLibrary.entry(call) != null) {
+			if (!stringSlot(call.getArgs().getFirst(), slot)) {
+				return null;
+			}
+			String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+			var kind = stringPredicate(call.getURI());
+			return needle == null || kind == null ? null : LmdbNativePredicateProof.textProof(kind, needle);
+		}
+		if (value instanceof ListMemberOperator list) {
+			var args = list.getArguments();
+			if (args.size() < 2 || args.size() > 65) {
+				return null;
+			}
+			if (stringLength(args.getFirst(), slot)) {
+				long accepted = 0;
+				for (int i = 1; i < args.size(); i++) {
+					long mask = lengthMask(args.get(i), CompareOp.EQ);
+					if (mask < 0) {
+						return null;
+					}
+					accepted |= mask;
+				}
+				return LmdbNativePredicateProof.lengthProof(accepted);
+			}
+			var field = calendarField(args.getFirst(), slot);
+			if (field == null) {
+				return null;
+			}
+			var members = new FieldMembers(false);
+			for (int i = 1; i < args.size(); i++) {
+				if (!members.add(field, fieldCut(args.get(i), field, CompareOp.EQ))) {
+					return null;
+				}
+			}
+			return members.proof(depth);
+		}
+		if (value instanceof Compare compare && (compare.getLeftArg() instanceof FunctionCall
+				|| compare.getRightArg() instanceof FunctionCall)) {
+			boolean reverse = compare.getRightArg() instanceof FunctionCall;
+			var call = reverse ? compare.getRightArg() : compare.getLeftArg();
+			var constant = reverse ? compare.getLeftArg() : compare.getRightArg();
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			if (stringLength(call, slot)) {
+				long accepted = lengthMask(constant, op);
+				return accepted < 0 ? null : LmdbNativePredicateProof.lengthProof(accepted);
+			}
+			if (depth > 0 && call instanceof FunctionCall function && function.getArgs().size() == 1
+					&& function.getArgs().getFirst() instanceof Var var && !var.hasValue()
+					&& slotMapping.getOrDefault(var.getName(), -1) == slot
+					&& LmdbNativeScalarExpressionCompiler.numericBuiltin(function.getURI())
+					&& LmdbNativeFunctionLibrary.entry(function) != null) {
+				var operand = LmdbNativeScalarExpressionCompiler.constantOperand(constant);
+				return operand == null ? null
+						: LmdbNativePredicateProof.numericFunction(
+								function.getURI(), op, LmdbNativeValueCodec.fromValue(operand));
+			}
+			var field = calendarField(call, slot);
+			if (field == null) {
+				return null;
+			}
+			if (field == CalendarField.TZ && op != CompareOp.EQ && op != CompareOp.NE) {
+				return depth > 0 ? timezoneOrder(constant, op) : null;
+			}
+			Long key = fieldCut(constant, field, op);
+			return key == null ? null : LmdbNativePredicateProof.fieldProof(field, op, key, false);
+		}
+		if (depth > 0 && value instanceof Compare compare && (compare.getLeftArg() instanceof MathExpr
+				|| compare.getRightArg() instanceof MathExpr)) {
+			boolean reverse = compare.getRightArg() instanceof MathExpr;
+			var math = (MathExpr) (reverse ? compare.getRightArg() : compare.getLeftArg());
+			boolean constantFirst = readsSlot(math.getRightArg(), slot);
+			if (!constantFirst && !readsSlot(math.getLeftArg(), slot)) {
+				return null;
+			}
+			var offset = LmdbNativeScalarExpressionCompiler.constantOperand(
+					constantFirst ? math.getLeftArg() : math.getRightArg());
+			var threshold = LmdbNativeScalarExpressionCompiler.constantOperand(
+					reverse ? compare.getLeftArg() : compare.getRightArg());
+			if (offset == null || threshold == null) {
+				return null;
+			}
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			return LmdbNativePredicateProof.numericShift(math.getOperator(), constantFirst, op,
+					LmdbNativeValueCodec.fromValue(offset), LmdbNativeValueCodec.fromValue(threshold));
+		}
+		var comparison = constantComparison(value, slot);
+		return comparison == null ? null
+				: LmdbNativePredicateProof.comparisonProof(
+						LmdbNativeValueCodec.fromValue(comparison.constant()), comparison.operator());
+	}
+
+	private static NativeLexicalOps.Kind stringPredicate(String uri) {
+		if (FN.STARTS_WITH.stringValue().equals(uri)) {
+			return NativeLexicalOps.Kind.STARTS;
+		}
+		if (FN.ENDS_WITH.stringValue().equals(uri)) {
+			return NativeLexicalOps.Kind.ENDS;
+		}
+		return FN.CONTAINS.stringValue().equals(uri) ? NativeLexicalOps.Kind.CONTAINS : null;
+	}
+
+	KernelScalar.CivilPair civilPair(long mask, int firstArg, int secondArg) {
+		if (dependencyMask != mask || Long.bitCount(mask) != 2 || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		int first = Long.numberOfTrailingZeros(mask);
+		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
+		// Keep the calendar extraction first even when the numeric variable is written on the left.
+		boolean reverse = compare.getLeftArg() instanceof Var;
+		var component = reverse ? compare.getRightArg() : compare.getLeftArg();
+		var peer = reverse ? compare.getLeftArg() : compare.getRightArg();
+		var field = civilField(component, first);
+		boolean forward = field != null;
+		if (!forward) {
+			field = civilField(component, second);
+		}
+		int peerSlot = forward ? second : first;
+		var peerField = civilField(peer, peerSlot);
+		if (field == null || peerField == null && !readsSlot(peer, peerSlot)) {
+			return null;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: compare.getOperator();
+		return new KernelScalar.CivilPair(field, peerField, op,
+				forward ? firstArg : secondArg, forward ? secondArg : firstArg);
+	}
+
+	private CalendarField civilField(ValueExpr expression, int slot) {
+		var field = calendarField(expression, slot);
+		return switch (field) {
+		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> field;
+		case null, default -> null;
+		};
+	}
+
+	/** Hook arguments follow ascending slot order. String predicates must retain the original needle side. */
+	KernelScalar.PackedInstruction stringPair(long mask, int firstArg, int secondArg) {
+		if (dependencyMask != mask || Long.bitCount(mask) != 2) {
+			return null;
+		}
+		int first = Long.numberOfTrailingZeros(mask);
+		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
+		if (expression instanceof Compare compare) {
+			// The caller certifies both producers as packed xsd:string before installing the instruction.
+			// Only then is STR the identity, including for equality, prefixes and UTF-16 ordering.
+			var left = compare.getLeftArg();
+			var right = compare.getRightArg();
+			if (left instanceof Str || right instanceof Str) {
+				boolean forward = stringSlot(left, first) && stringSlot(right, second);
+				if (!forward && !(stringSlot(left, second) && stringSlot(right, first))) {
+					return null;
+				}
+				var op = forward ? compare.getOperator()
+						: LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator());
+				return new KernelScalar.OrderedPair(op, ValueIds.T_SHORTSTRING, ValueIds.T_SHORTSTRING, 0, false,
+						firstArg, secondArg);
+			}
+			if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
+				return new KernelScalar.BoundedIntegerPair(compare.getOperator(), firstArg, secondArg);
+			}
+			return stringLength(compare.getLeftArg(), second) && stringLength(compare.getRightArg(), first)
+					? new KernelScalar.BoundedIntegerPair(compare.getOperator(), secondArg, firstArg)
+					: null;
+		}
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 2
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		var kind = stringPredicate(call.getURI());
+		if (kind == null) {
+			return null;
+		}
+		var text = call.getArgs().getFirst();
+		var needle = call.getArgs().get(1);
+		if (stringSlot(text, first) && stringSlot(needle, second)) {
+			return new KernelScalar.StringPair(kind, firstArg, secondArg);
+		}
+		return stringSlot(text, second) && stringSlot(needle, first)
+				? new KernelScalar.StringPair(kind, secondArg, firstArg)
+				: null;
+	}
+
+	KernelScalar.ArithmeticComparison arithmeticComparison(long mask, int decimals, int scales) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		boolean reverse = compare.getRightArg() instanceof MathExpr;
+		if (!((reverse ? compare.getRightArg() : compare.getLeftArg()) instanceof MathExpr math)
+				|| math.getOperator() != MathExpr.MathOp.PLUS && math.getOperator() != MathExpr.MathOp.MINUS) {
+			return null;
+		}
+		int left = argument(math.getLeftArg(), mask);
+		int right = argument(math.getRightArg(), mask);
+		int peer = argument(reverse ? compare.getLeftArg() : compare.getRightArg(), mask);
+		if (left < 0 || right < 0 || peer < 0 || left == right || left == peer || right == peer) {
+			return null;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: compare.getOperator();
+		return new KernelScalar.ArithmeticComparison(op, math.getOperator() == MathExpr.MathOp.MINUS,
+				left, right, peer, decimals, scales);
+	}
+
+	private int argument(ValueExpr value, long mask) {
+		if (!(value instanceof Var var) || var.hasValue()) {
+			return -1;
+		}
+		int slot = slotMapping.getOrDefault(var.getName(), -1);
+		return slot < 0 || (mask & (1L << slot)) == 0 ? -1 : Long.bitCount(mask & ((1L << slot) - 1));
+	}
+
+	CompareOp magnitudeComparison(long mask, int firstSlot, int secondSlot) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		if (absoluteSlot(compare.getLeftArg(), firstSlot) && absoluteSlot(compare.getRightArg(), secondSlot)) {
+			return compare.getOperator();
+		}
+		return absoluteSlot(compare.getLeftArg(), secondSlot) && absoluteSlot(compare.getRightArg(), firstSlot)
+				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: null;
+	}
+
+	private boolean absoluteSlot(ValueExpr expression, int slot) {
+		return expression instanceof FunctionCall call && call.getArgs().size() == 1
+				&& FN.NUMERIC_ABS.stringValue().equals(call.getURI())
+				&& LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				&& LmdbNativeFunctionLibrary.entry(call) != null && readsSlot(call.getArgs().getFirst(), slot);
+	}
+
+	CompareOp lengthComparison(long mask, int textSlot, int numberSlot) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		if (stringLength(compare.getLeftArg(), textSlot) && readsSlot(compare.getRightArg(), numberSlot)) {
+			return compare.getOperator();
+		}
+		return readsSlot(compare.getLeftArg(), numberSlot) && stringLength(compare.getRightArg(), textSlot)
+				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: null;
+	}
+
+	private boolean stringLength(ValueExpr expression, int slot) {
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI())
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return false;
+		}
+		return stringSlot(call.getArgs().getFirst(), slot);
+	}
+
+	private boolean stringSlot(ValueExpr input, int slot) {
+		return readsSlot(input instanceof Str str ? str.getArg() : input, slot);
+	}
+
+	// All attainable lengths fit in seven bits. Reuse the integer comparison's promotion rules.
+	private static long lengthMask(ValueExpr operand, CompareOp op) {
+		var constant = LmdbNativeScalarExpressionCompiler.constantOperand(operand);
+		var interval = constant == null ? null
+				: LmdbNativeIntegerSummary.integerInterval(LmdbNativeValueCodec.fromValue(constant), op);
+		if (interval == null) {
+			return -1;
+		}
+		long mask = 0;
+		for (int n = 0; n <= 6; n++) {
+			if ((n >= interval.low() && n < interval.high()) != (op == CompareOp.NE)) {
+				mask |= 1L << n;
+			}
+		}
+		return mask;
+	}
+
+	// NOT IN can arrive as a left-deep conjunction of != tests. Collect only equivalent
+	// comparisons of one pure field, without expanding the generic Boolean proof budget.
+	static final class FieldMembers {
+		private final boolean conjunction;
+		private long lengths = -1;
+		private CalendarField field;
+		private int branches;
+		private long members;
+		private long[] keys;
+		private int size;
+
+		FieldMembers(boolean conjunction) {
+			this.conjunction = conjunction;
+		}
+
+		boolean branch(boolean and) {
+			return conjunction == and && ++branches < 64;
+		}
+
+		private boolean addLength(long mask) {
+			if (mask < 0 || field != null) {
+				return false;
+			}
+			if (lengths < 0) {
+				lengths = mask;
+			} else {
+				lengths = conjunction ? lengths & mask : lengths | mask;
+			}
+			return true;
+		}
+
+		private boolean add(CalendarField candidate, Long key) {
+			if (key == null || lengths >= 0 || field != null && field != candidate) {
+				return false;
+			}
+			field = candidate;
+			if (key >= field.minimumKey() && key <= field.maximumKey()) {
+				if (field.maximumKey() < Long.SIZE) {
+					members |= 1L << key;
+				} else {
+					if (keys == null) {
+						keys = new long[64];
+					}
+					keys[size++] = key;
+				}
+			}
+			return true;
+		}
+
+		LmdbNativePredicateProof.InputProof proof(int depth) {
+			if (lengths >= 0) {
+				return LmdbNativePredicateProof.lengthProof(lengths);
+			}
+			var proof = positive(depth);
+			return conjunction ? LmdbNativePredicateProof.negate(proof) : proof;
+		}
+
+		private LmdbNativePredicateProof.InputProof positive(int depth) {
+			if (size == 0) {
+				return LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, members, true);
+			}
+			// Greedily cover sorted integer years or millisecond keys. Cap emitted code even
+			// when a constant list has many widely separated values.
+			Arrays.sort(keys, 0, size);
+			LmdbNativePredicateProof.InputProof result = null;
+			int windows = 0;
+			for (int i = 0; i < size;) {
+				if (++windows > (1 << depth)) {
+					return null;
+				}
+				long base = keys[i];
+				long bits = 0;
+				while (i < size && keys[i] - base < Long.SIZE) {
+					bits |= 1L << (keys[i++] - base);
+				}
+				var window = bits == 1 ? LmdbNativePredicateProof.fieldProof(field, CompareOp.EQ, base, false)
+						: LmdbNativePredicateProof.fieldWindow(field, base, bits);
+				result = result == null ? window : LmdbNativePredicateProof.combine(false, result, window);
+			}
+			return result;
+		}
+	}
+
+	boolean collectFieldMembers(int slot, FieldMembers members) {
+		return collectFieldMembers(expression, slot, members);
+	}
+
+	private boolean collectFieldMembers(ValueExpr value, int slot, FieldMembers members) {
+		if (value instanceof BinaryValueOperator binary && (value instanceof And || value instanceof Or)) {
+			return members.branch(value instanceof And)
+					&& collectFieldMembers(binary.getLeftArg(), slot, members)
+					&& collectFieldMembers(binary.getRightArg(), slot, members);
+		}
+		if (!(value instanceof Compare compare)) {
+			return false;
+		}
+		boolean reverse = compare.getRightArg() instanceof FunctionCall;
+		var call = reverse ? compare.getRightArg() : compare.getLeftArg();
+		var constant = reverse ? compare.getLeftArg() : compare.getRightArg();
+		if (stringLength(call, slot)) {
+			var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+					: compare.getOperator();
+			return members.addLength(lengthMask(constant, op));
+		}
+		if (compare.getOperator() != (members.conjunction ? CompareOp.NE : CompareOp.EQ)) {
+			return false;
+		}
+		var field = calendarField(call, slot);
+		return field != null && members.add(field, fieldCut(constant, field, CompareOp.EQ));
+	}
+
+	private CalendarField calendarField(ValueExpr expr, int slot) {
+		if (!(expr instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Var var) || var.hasValue()
+				|| slotMapping.getOrDefault(var.getName(), -1) != slot
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		if (FN.YEAR_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.YEAR;
+		}
+		if (FN.MONTH_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.MONTH;
+		}
+		if (FN.DAY_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.DAY;
+		}
+		if (FN.HOURS_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.HOURS;
+		}
+		if (FN.MINUTES_FROM_DATETIME.stringValue().equals(uri)) {
+			return CalendarField.MINUTES;
+		}
+		if ("TZ".equals(uri)) {
+			return CalendarField.TZ;
+		}
+		if (DTF.epoch.stringValue().equals(uri)) {
+			return CalendarField.EPOCH;
+		}
+		if (DTF.epochMillis.stringValue().equals(uri)) {
+			return CalendarField.EPOCH_MILLIS;
+		}
+		if (DTF.dayOfWeek.stringValue().equals(uri)) {
+			return CalendarField.DAY_OF_WEEK;
+		}
+		if (DTF.dayOfYear.stringValue().equals(uri)) {
+			return CalendarField.DAY_OF_YEAR;
+		}
+		if (DTF.week.stringValue().equals(uri)) {
+			return CalendarField.WEEK;
+		}
+		if (DTF.quarter.stringValue().equals(uri)) {
+			return CalendarField.QUARTER;
+		}
+		return FN.SECONDS_FROM_DATETIME.stringValue().equals(uri) ? CalendarField.SECONDS : null;
+	}
+
+	// Numeric offsets do not have string order. Bind the comparison once for all 114 possible spellings.
+	private static LmdbNativePredicateProof.InputProof timezoneOrder(ValueExpr operand, CompareOp op) {
+		String label = LmdbNativeScalarExpressionCompiler.simpleStringConstant(operand);
+		if (label == null) {
+			return null;
+		}
+		long low = 0;
+		long high = 0;
+		for (int code = 0; code <= CalendarField.TZ.maximumKey(); code++) {
+			String zone = LmdbNativeFunctionLibrary.packedTimezone(code);
+			if (zone != null && LmdbNativeExpressionOps.compareOrdering(zone.compareTo(label), op)) {
+				if (code < Long.SIZE) {
+					low |= 1L << code;
+				} else {
+					high |= 1L << (code - Long.SIZE);
+				}
+			}
+		}
+		if (low == 0) {
+			return LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, Long.SIZE, high);
+		}
+		var first = LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, 0, low);
+		return high == 0 ? first
+				: LmdbNativePredicateProof.combine(false, first,
+						LmdbNativePredicateProof.fieldWindow(CalendarField.TZ, Long.SIZE, high));
+	}
+
+	private static Long fieldCut(ValueExpr expression, CalendarField field, CompareOp op) {
+		if (field == CalendarField.TZ) {
+			String label = LmdbNativeScalarExpressionCompiler.simpleStringConstant(expression);
+			if (label == null) {
+				return null;
+			}
+			for (int code = 0; code <= field.maximumKey(); code++) {
+				if (label.equals(LmdbNativeFunctionLibrary.packedTimezone(code))) {
+					return (long) code;
+				}
+			}
+			// An impossible spelling cannot match a stored zone, even when it denotes the same offset.
+			return -1L;
+		}
+		Value constant = LmdbNativeScalarExpressionCompiler.constantOperand(expression);
+		if (constant == null) {
+			return null;
+		}
+		var value = LmdbNativeValueCodec.fromValue(constant);
+		int scale = field == CalendarField.SECONDS || field == CalendarField.EPOCH ? 3 : 0;
+		return value.error() || !value.numeric() || value.floatingValue() != null ? null
+				: LmdbNativePredicateProof.fixedCut(scale, op, value.decimalValue());
+	}
+
+	enum IntegerTransform {
+		IDENTITY,
+		ABSOLUTE,
+		DOUBLE_VALUE
+	}
+
+	/** Classify only the top operator and its direct operands on a proven integer input. */
+	IntegerTransform integerTransform(int slot) {
+		if (effect != EffectClass.PURE || slot < 0) {
+			return null;
+		}
+		if (expression instanceof MathExpr math && math.getOperator() == MathExpr.MathOp.PLUS
+				&& readsSlot(math.getLeftArg(), slot) && readsSlot(math.getRightArg(), slot)) {
+			return IntegerTransform.DOUBLE_VALUE;
+		}
+		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
+				|| !readsSlot(call.getArgs().getFirst(), slot) || LmdbNativeFunctionLibrary.entry(call) == null) {
+			return null;
+		}
+		String uri = call.getURI();
+		if (FN.NUMERIC_ABS.stringValue().equals(uri)) {
+			return IntegerTransform.ABSOLUTE;
+		}
+		return FN.NUMERIC_CEIL.stringValue().equals(uri) || FN.NUMERIC_FLOOR.stringValue().equals(uri)
+				|| FN.NUMERIC_ROUND.stringValue().equals(uri) ? IntegerTransform.IDENTITY : null;
+	}
+
+	private boolean readsSlot(ValueExpr operand, int slot) {
+		return operand instanceof Var var && !var.hasValue() && slotMapping.getOrDefault(var.getName(), -1) == slot;
+	}
+
+	ConstantComparison constantComparison(int slot) {
+		return constantComparison(expression, slot);
+	}
+
+	private ConstantComparison constantComparison(ValueExpr value, int slot) {
+		if (!(value instanceof Compare compare)) {
+			return null;
+		}
+		boolean reverse = LmdbNativeScalarExpressionCompiler.constantOperand(compare.getLeftArg()) != null;
+		var operand = reverse ? compare.getRightArg() : compare.getLeftArg();
+		if (!(operand instanceof Var var) || var.hasValue() || slotMapping.getOrDefault(var.getName(), -1) != slot) {
+			return null;
+		}
+		var constant = LmdbNativeScalarExpressionCompiler.constantOperand(
+				reverse ? compare.getLeftArg() : compare.getRightArg());
+		return constant == null ? null
+				: new ConstantComparison(constant, reverse
+						? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+						: compare.getOperator());
+	}
+
 	/** The only closed scalar transfer currently admitted from a physical lexical-summary lane. */
 	int lexicalLengthInputSlot() {
 		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
@@ -459,6 +1036,21 @@ final class NativeScalarPlan {
 
 	boolean canReuseAcrossSolutions() {
 		return effect == EffectClass.PURE || effect == EffectClass.QUERY_STABLE && dependencyMask == 0L;
+	}
+
+	boolean unaryTextFilter(long mask) {
+		if (effect != EffectClass.PURE || dependencyMask != mask || Long.bitCount(mask) != 1) {
+			return false;
+		}
+		if (expression instanceof Regex) {
+			return true;
+		}
+		if (expression instanceof FunctionCall call) {
+			String uri = call.getURI();
+			return FN.CONTAINS.stringValue().equals(uri) || FN.STARTS_WITH.stringValue().equals(uri)
+					|| FN.ENDS_WITH.stringValue().equals(uri);
+		}
+		return false;
 	}
 
 	/**

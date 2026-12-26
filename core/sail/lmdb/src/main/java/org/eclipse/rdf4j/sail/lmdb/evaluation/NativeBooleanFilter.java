@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.safeResourceId;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSliceMath.saturatingAdd;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -225,6 +226,14 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
  */
 @Experimental
 final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
+	// A missing dictionary ID need not mean a missing numeric match. Keep the query operands
+	// for range proofs while retaining the semantic evaluator for residuals and fallback.
+	record ConstantMembership(int slot, Value[] values, boolean language) {
+	}
+
+	final ConstantMembership membership;
+	final LmdbNativePredicateProof.InputProof fieldMembership;
+
 	/** The shared evaluator (compile-once mode); null in per-evaluation mode. */
 	private final NativeBindingSetValueEvaluator evaluator;
 	private final long readMask;
@@ -235,6 +244,18 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	private volatile NativeBindingSetValueEvaluator sharedFallback;
 
 	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask) {
+		this(evaluator, readMask, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership) {
+		this(evaluator, readMask, membership, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership, LmdbNativePredicateProof.InputProof fieldMembership) {
+		this.fieldMembership = fieldMembership;
+		this.membership = membership;
 		this.evaluator = evaluator;
 		this.readMask = readMask;
 		this.descriptor = null;
@@ -251,6 +272,8 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	NativeValueOutcomeBooleanFilter(GenericSubplanDescriptor descriptor,
 			Function<NativeExecutionContext, NativeBindingSetValueEvaluator> perEvaluationCompile,
 			Supplier<NativeBindingSetValueEvaluator> sharedFallbackCompile, long readMask) {
+		this.fieldMembership = null;
+		this.membership = null;
 		this.evaluator = null;
 		this.readMask = readMask;
 		this.descriptor = descriptor;
@@ -361,9 +384,9 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	private boolean record(boolean accepted, long rows) {
 		if (accepted) {
-			localPassed += rows;
+			localPassed = saturatingAdd(localPassed, rows);
 		} else {
-			localFiltered += rows;
+			localFiltered = saturatingAdd(localFiltered, rows);
 		}
 		return accepted;
 	}
@@ -381,8 +404,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		int accepted = delegate.selectBatch(batch, sel, n, scratch);
-		localPassed += accepted;
-		localFiltered += n - accepted;
+		localPassed = saturatingAdd(localPassed, accepted);
+		localFiltered = saturatingAdd(localFiltered, n - accepted);
 		return accepted;
 	}
 
@@ -426,8 +449,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	@Override
 	public void close() {
-		long passedCount = localPassed + passed.getAndSet(0L);
-		long filteredCount = localFiltered + filtered.getAndSet(0L);
+		long passedCount = saturatingAdd(localPassed, passed.getAndSet(0L));
+		long filteredCount = saturatingAdd(localFiltered, filtered.getAndSet(0L));
 		localPassed = 0L;
 		localFiltered = 0L;
 		if (passedCount > 0L || filteredCount > 0L) {
@@ -445,8 +468,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	private void mergeOutcomes(long passedCount, long filteredCount) {
-		passed.addAndGet(passedCount);
-		filtered.addAndGet(filteredCount);
+		passed.accumulateAndGet(passedCount, NativeSliceMath::saturatingAdd);
+		filtered.accumulateAndGet(filteredCount, NativeSliceMath::saturatingAdd);
 	}
 
 	void discardOutcomes() {

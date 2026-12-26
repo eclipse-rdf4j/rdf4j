@@ -741,6 +741,24 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public double estimatedLiteralPageFraction(long predicate) {
+		var active = onlyActiveSource();
+		return active == null ? 0 : active.estimatedLiteralPageFraction(predicate);
+	}
+
+	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active != null && active.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active == null ? TrigramWork.UNKNOWN : active.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -1733,6 +1751,21 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public boolean supportsBorrowedFactorCounts() {
 			return delegate.supportsBorrowedFactorCounts();
+		}
+
+		@Override
+		public double estimatedLiteralPageFraction(long predicate) {
+			return delegate.estimatedLiteralPageFraction(predicate);
+		}
+
+		@Override
+		public boolean hasTrigramMembership(long predicate, long key) {
+			return delegate.hasTrigramMembership(predicate, key);
+		}
+
+		@Override
+		public TrigramWork estimatedTrigramWork(long predicate, long key) {
+			return delegate.estimatedTrigramWork(predicate, key);
 		}
 
 		@Override

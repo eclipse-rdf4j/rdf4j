@@ -36,14 +36,16 @@ import org.eclipse.rdf4j.sail.lmdb.factor.HeapFactorSource;
  * {@link ImmutablePagedQuadCsfIndex.RowCursor}.
  */
 @Experimental
-public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.NativeAdjacency {
+public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	private static final long[] NO_NEIGHBORS = {};
 
 	private final ImmutablePagedQuadCsfIndex csf;
 	private final ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup;
 	private final ImmutablePagedQuadCsfIndex.KeyDomain keys;
 	private final long quadCount;
-	private final LmdbStoreFormat format;
+	private final long predicate;
+	private final long basePredicateOrdinal;
+	private final LmdbAdjacencyPlaneStatistics statistics;
 
 	/** Lazily allocated only for context/lower-bound consumers; neighbor-only generated kernels never pay for it. */
 	private ImmutablePagedQuadCsfIndex.RowCursor rowCursor;
@@ -60,7 +62,17 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
 			long quadCount, LmdbStoreFormat format) {
-		this.format = format;
+		this(csf, lookup, keys, quadCount, format, 0L, -1, null, null, -1L);
+	}
+
+	LmdbDecodedNativeAdjacency(ImmutablePagedQuadCsfIndex csf,
+			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+			long quadCount, LmdbStoreFormat format, long predicate, int plane,
+			LmdbAdjacencyPlaneStatistics statistics, LmdbInMemoryAdjacencyIndex base, long basePredicateOrdinal) {
+		super(format, base, plane);
+		this.predicate = predicate;
+		this.basePredicateOrdinal = basePredicateOrdinal;
+		this.statistics = statistics;
 		this.csf = Objects.requireNonNull(csf, "csf");
 		this.lookup = Objects.requireNonNull(lookup, "lookup");
 		this.keys = Objects.requireNonNull(keys, "keys");
@@ -68,6 +80,32 @@ public final class LmdbDecodedNativeAdjacency implements NativeLmdbQuerySource.N
 		if (!lookup.neighborsDecoded()) {
 			throw new IllegalArgumentException("decoded adjacency requires an installed decoded neighbor CSR");
 		}
+	}
+
+	@Override
+	ImmutablePagedQuadCsfIndex.KeyDomain rangeKeys() {
+		// Binding this adapter proves there are no applicable overlays, even at an older snapshot.
+		return plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT ? keys : null;
+	}
+
+	@Override
+	long summaryOrdinal() {
+		return basePredicateOrdinal;
+	}
+
+	@Override
+	long basePages() {
+		return base == null ? -1 : keys.pageCount();
+	}
+
+	@Override
+	long summaryPredicate() {
+		return predicate;
+	}
+
+	@Override
+	LmdbAdjacencyPlaneStatistics objectStatistics() {
+		return statistics;
 	}
 
 	@Override

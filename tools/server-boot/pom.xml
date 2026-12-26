@@ -15,6 +15,7 @@
 		<spring-framework.version>${spring.version}</spring-framework.version>
 		<maven.compiler.release>${java.version}</maven.compiler.release>
 		<enforce-javaee-provided.fail>false</enforce-javaee-provided.fail>
+		<spring-boot.run.jvmArguments></spring-boot.run.jvmArguments>
 	</properties>
 	<dependencyManagement>
 		<dependencies>
@@ -334,6 +335,12 @@
 				<artifactId>spring-boot-maven-plugin</artifactId>
 				<version>${spring.boot.version}</version>
 				<executions>
+					<execution>
+						<id>default-cli</id>
+						<configuration>
+							<jvmArguments>${rdf4j.vector.args} ${spring-boot.run.jvmArguments}</jvmArguments>
+						</configuration>
+					</execution>
 					<execution>
 						<goals>
 							<goal>repackage</goal>

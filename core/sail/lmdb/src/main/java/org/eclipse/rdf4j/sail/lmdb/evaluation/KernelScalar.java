@@ -17,12 +17,16 @@ import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalOps.Kind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentIR;
@@ -42,6 +46,7 @@ final class KernelScalar {
 		CONTAINS,
 		STARTS_WITH,
 		ENDS_WITH,
+		PACKED,
 		TRUTH
 	}
 
@@ -57,13 +62,1024 @@ final class KernelScalar {
 		}
 
 		Binding observe(Predicate<LmdbNativeSlotReader> wrapped, Outcome observer) {
-			// Ordinary evaluators already notify their owners. Only a closed fragment bypasses those wrappers.
-			Outcome combined = direct == null && tree == null ? null : outcome == null ? observer : result -> {
-				outcome.accept(result);
-				observer.accept(result);
-			};
+			// Ordinary evaluators already notify their owners. Direct kernel comparisons bypass those wrappers.
+			Outcome combined = direct == null && tree == null && operation != Operation.PACKED ? null
+					: outcome == null ? observer : result -> {
+						outcome.accept(result);
+						observer.accept(result);
+					};
 			return new Binding(operation, wrapped, direct, combined, tree);
 		}
+	}
+
+	// Keep logical structure in the cache key. Only constant slots belong to the shared kernel.
+	sealed interface PackedInstruction {
+		boolean test(long first, long second, long third, long[] constants);
+
+		String javaExpression();
+
+		void key(StringBuilder key);
+
+		void requirements(LmdbNativeKernelIr.Requirements requirements);
+	}
+
+	sealed interface PackedExpression extends PackedInstruction {
+		boolean test(long id, long[] constants);
+
+		String javaExpression(String id);
+
+		@Override
+		default String javaExpression() {
+			return javaExpression("a0");
+		}
+
+		@Override
+		default boolean test(long first, long second, long third, long[] constants) {
+			return test(first, constants);
+		}
+	}
+
+	// Hook arguments are dense and in ascending slot order even when the query slots are sparse.
+	static long argument(int index, long first, long second, long third) {
+		return switch (index) {
+		case 0 -> first;
+		case 1 -> second;
+		case 2 -> third;
+		default -> throw new IllegalArgumentException("Invalid filter argument " + index);
+		};
+	}
+
+	/** Both encodings and the operator follow ascending hook slot order. Scales cover both decimal inputs. */
+	record OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones,
+			int firstArg, int secondArg) implements PackedInstruction {
+		OrderedPair(CompareOp op, int firstType, int secondType, int scales, boolean normalizeZones) {
+			this(op, firstType, secondType, scales, normalizeZones, 0, 1);
+		}
+
+		OrderedPair(CompareOp op, int firstType, int secondType, int scales) {
+			this(op, firstType, secondType, scales, false);
+		}
+
+		OrderedPair(CompareOp op) {
+			this(op, ValueIds.T_ORD_INTEGER, ValueIds.T_ORD_INTEGER, 0);
+		}
+
+		boolean matches(long first, long second) {
+			if (floating(firstType) || floating(secondType)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(promoted(firstType, first),
+						promoted(secondType, second), op);
+			}
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key(firstType, first), key(secondType, second)),
+					op);
+		}
+
+		private double promoted(int type, long id) {
+			if (type == ValueIds.T_DECIMAL) {
+				return PackedDecimal.floatingCoefficient(id, singlePrecision());
+			}
+			if (type != ValueIds.T_ORD_INTEGER) {
+				return floatingValue(type, id);
+			}
+			// Round directly to the other operand's precision. A double intermediate can change float ties.
+			long value = ValueIds.orderedIntegerValue(id);
+			return singlePrecision() ? (float) value : (double) value;
+		}
+
+		private boolean singlePrecision() {
+			return firstType == ValueIds.T_FLOAT || secondType == ValueIds.T_FLOAT;
+		}
+
+		private long key(int type, long id) {
+			if (normalizeZones) {
+				return KernelRuntime.packedEpochMillis(id);
+			}
+			return switch (type) {
+			case ValueIds.T_BOOLEAN -> ValueIds.getValue(id);
+			case ValueIds.T_ORD_INTEGER -> scales == 0 ? ValueIds.getValue(id)
+					: PackedDecimal.integerKey(scales, id);
+			case ValueIds.T_DECIMAL -> PackedDecimal.orderKey(scales, id);
+			case ValueIds.T_SHORTSTRING -> stringKey(op, id);
+			default -> LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
+			};
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			return matches(argument(firstArg, first, second, third), argument(secondArg, first, second, third));
+		}
+
+		@Override
+		public String javaExpression() {
+			return "(" + operand(firstType, "a" + firstArg) + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " "
+					+ operand(secondType, "a" + secondArg) + ")";
+		}
+
+		private String operand(int type, String id) {
+			if (normalizeZones) {
+				return "KernelRuntime.packedEpochMillis(" + id + ")";
+			}
+			if (type == ValueIds.T_DECIMAL && (floating(firstType) || floating(secondType))) {
+				return PackedDecimal.floatingExpression(scales, id, singlePrecision());
+			}
+			if (type == ValueIds.T_ORD_INTEGER && (floating(firstType) || floating(secondType))) {
+				// Java binary numeric promotion performs the long-to-float or long-to-double conversion.
+				return "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			}
+			if (type == ValueIds.T_ORD_INTEGER && scales != 0) {
+				return PackedDecimal.integerExpression(scales, id);
+			}
+			return type == ValueIds.T_DECIMAL ? PackedDecimal.coefficient(scales, id) : javaOperand(type, op, id);
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(firstArg).append(':').append(secondArg).append(':');
+			key.append(normalizeZones ? "instantPair(" : "orderedPair(")
+					.append(op.name())
+					.append(',')
+					.append(firstType)
+					.append(',')
+					.append(secondType)
+					.append(',')
+					.append(scales)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
+	/** ABS needs signed values. Only mixed integer/decimal pairs may saturate integers outside the decimal range. */
+	record MagnitudePair(OrderedPair pair) implements PackedInstruction {
+		private long magnitude(int type, long id) {
+			// Both the signed 56-bit integer and the common-scale decimal key are strictly inside long bounds.
+			return Math.abs(pair.scales == 0 ? ValueIds.orderedIntegerValue(id) : pair.key(type, id));
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long left = magnitude(pair.firstType, argument(pair.firstArg, first, second, third));
+			long right = magnitude(pair.secondType, argument(pair.secondArg, first, second, third));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), pair.op);
+		}
+
+		private String magnitude(int type, String id) {
+			String value = pair.scales == 0 ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
+					: pair.operand(type, id);
+			return "Math.abs(" + value + ")";
+		}
+
+		@Override
+		public String javaExpression() {
+			String op = pair.op == CompareOp.EQ ? "==" : pair.op.getSymbol();
+			return "(" + magnitude(pair.firstType, "a" + pair.firstArg) + " " + op + " "
+					+ magnitude(pair.secondType, "a" + pair.secondArg) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			pair.key(key.append("magnitude:"));
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			pair.requirements(requirements);
+		}
+	}
+
+	/** Compare an exact sum or difference at the common scale certified for all three inputs. */
+	record ArithmeticComparison(CompareOp op, boolean subtract, int left, int right, int peer,
+			int decimals, int scales) implements PackedInstruction {
+		private int multiplier() {
+			return scales == 0 ? 1 : PackedDecimal.POWERS[Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales)];
+		}
+
+		private long operand(int position, long first, long second, long third) {
+			long id = argument(position, first, second, third);
+			return (decimals & (1 << position)) != 0 ? PackedDecimal.orderKey(scales, id)
+					: ValueIds.orderedIntegerValue(id) * multiplier();
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long a = operand(left, first, second, third);
+			long b = operand(right, first, second, third);
+			long bound = operand(peer, first, second, third);
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(subtract ? a - b : a + b, bound), op);
+		}
+
+		private String operand(int position) {
+			String id = "a" + position;
+			return (decimals & (1 << position)) != 0 ? PackedDecimal.coefficient(scales, id)
+					: "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L) * " + multiplier() + "L";
+		}
+
+		@Override
+		public String javaExpression() {
+			String operator = op == CompareOp.EQ ? "==" : op.getSymbol();
+			return "((" + operand(left) + (subtract ? " - " : " + ") + operand(right) + ") "
+					+ operator + " " + operand(peer) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(subtract ? "difference(" : "sum(")
+					.append(left)
+					.append(',')
+					.append(right)
+					.append(',')
+					.append(peer)
+					.append(',')
+					.append(op.name())
+					.append(',')
+					.append(decimals)
+					.append(',')
+					.append(scales)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// All inputs come from certified producer columns.
+		}
+	}
+
+	record IndexedOperand(int index, PackedExpression test) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			return test.test(argument(index, first, second, third), constants);
+		}
+
+		@Override
+		public String javaExpression() {
+			return test.javaExpression("a" + index);
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			test.key(key.append("arg").append(index).append('('));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			test.requirements(requirements);
+		}
+	}
+
+	record PairJunction(boolean and, PackedInstruction left, PackedInstruction right) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			boolean result = left.test(first, second, third, constants);
+			return result == and ? right.test(first, second, third, constants) : result;
+		}
+
+		@Override
+		public String javaExpression() {
+			return "(" + left.javaExpression() + (and ? " && " : " || ") + right.javaExpression() + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(and ? "pairAnd(" : "pairOr(");
+			left.key(key);
+			right.key(key.append(','));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			left.requirements(requirements);
+			right.requirements(requirements);
+		}
+	}
+
+	record PackedNot(PackedExpression operand) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			return !operand.test(id, constants);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "!(" + operand.javaExpression(id) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			operand.key(key.append("not("));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			operand.requirements(requirements);
+		}
+	}
+
+	record PackedJunction(boolean and, PackedExpression left, PackedExpression right) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			boolean result = left.test(id, constants);
+			return result == and ? right.test(id, constants) : result;
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "(" + left.javaExpression(id) + (and ? " && " : " || ") + right.javaExpression(id) + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(and ? "and(" : "or(");
+			left.key(key);
+			right.key(key.append(','));
+			key.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			left.requirements(requirements);
+			right.requirements(requirements);
+		}
+	}
+
+	enum CalendarField {
+		YEAR(0, 8191),
+		MONTH(13, 15),
+		DAY(17, 31),
+		HOURS(22, 31),
+		MINUTES(27, 63),
+		SECONDS(33, 63),
+		TZ(49, 127),
+		QUARTER(4),
+		DAY_OF_WEEK(7),
+		DAY_OF_YEAR(366),
+		WEEK(53),
+		// Signed milliseconds for years 1 through 8191, including the largest timezone offset.
+		EPOCH(1L << 48),
+		EPOCH_MILLIS(1L << 48);
+
+		private final int shift;
+		private final int mask;
+		private final long maximum;
+
+		CalendarField(long maximum) {
+			this.shift = -1;
+			this.mask = 0;
+			this.maximum = maximum;
+		}
+
+		CalendarField(int payloadShift, int mask) {
+			this.shift = payloadShift + 7;
+			this.mask = mask;
+			this.maximum = mask;
+		}
+
+		long minimumKey() {
+			return this == EPOCH || this == EPOCH_MILLIS ? -maximum : 0;
+		}
+
+		long maximumKey() {
+			return this == SECONDS ? mask * 1000 + 999 : maximum;
+		}
+
+		long extract(long id) {
+			if (shift < 0) {
+				return switch (this) {
+				case EPOCH, EPOCH_MILLIS -> KernelRuntime.packedEpochMillis(id);
+				case DAY_OF_YEAR -> KernelRuntime.packedDayOfYear(id >>> 7);
+				case DAY_OF_WEEK -> KernelRuntime.packedDayOfWeek(id >>> 7);
+				case WEEK -> KernelRuntime.packedIsoWeek(id >>> 7);
+				case QUARTER -> (((id >>> 20) & 15) + 2) / 3;
+				default -> throw new AssertionError(this);
+				};
+			}
+			long field = (id >>> shift) & mask;
+			if (this != SECONDS) {
+				return field;
+			}
+			// Codes 1000, 1001 and 1023 retain zero precision or an absent fraction.
+			long fraction = (id >>> 46) & 1023;
+			return field * 1000 + (fraction < 1000 ? fraction : 0);
+		}
+
+		String expression(String id) {
+			if (shift < 0) {
+				return switch (this) {
+				case EPOCH, EPOCH_MILLIS -> "KernelRuntime.packedEpochMillis(" + id + ")";
+				case DAY_OF_YEAR -> "KernelRuntime.packedDayOfYear(" + id + " >>> 7)";
+				case DAY_OF_WEEK -> "KernelRuntime.packedDayOfWeek(" + id + " >>> 7)";
+				case WEEK -> "KernelRuntime.packedIsoWeek(" + id + " >>> 7)";
+				case QUARTER -> "((((" + id + " >>> 20) & 15L) + 2L) / 3L)";
+				default -> throw new AssertionError(this);
+				};
+			}
+			String field = "((" + id + " >>> " + shift + ") & " + mask + "L)";
+			if (this != SECONDS) {
+				return field;
+			}
+			String fraction = "((" + id + " >>> 46) & 1023L)";
+			return "(" + field + " * 1000L + (" + fraction + " < 1000L ? " + fraction + " : 0L))";
+		}
+	}
+
+	record PackedField(CalendarField field, CompareOp op, boolean membership, int index, int baseIndex)
+			implements PackedExpression {
+		static boolean matches(CalendarField field, CompareOp op, boolean membership, long id, long cut, long base) {
+			long key = field.extract(id);
+			if (!membership) {
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, cut), op);
+			}
+			long offset = key - base;
+			return (offset & ~63L) == 0 && (cut & (1L << offset)) != 0;
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(field, op, membership, id, constants[index], baseIndex < 0 ? 0 : constants[baseIndex]);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			String key = field.expression(id);
+			if (baseIndex >= 0) {
+				// Java masks the shift distance. Reject offsets outside this window before shifting.
+				String offset = "(" + key + " - c" + baseIndex + ")";
+				return "((" + offset + " & ~63L) == 0L && (c" + index + " & (1L << " + offset + ")) != 0L)";
+			}
+			return membership ? "((c" + index + " & (1L << " + key + ")) != 0L)"
+					: "(" + key + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c" + index + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("field/")
+					.append(field)
+					.append(',')
+					.append(membership ? "IN" : op.name())
+					.append(",c")
+					.append(index);
+			if (baseIndex >= 0) {
+				key.append(",base=c").append(baseIndex);
+			}
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+			if (baseIndex >= 0) {
+				requirements.constantIndex(baseIndex);
+			}
+		}
+	}
+
+	/** Compare at the largest proven scale without changing the ID or its observable lexical scale. */
+	record PackedDecimal(int scales, CompareOp op, int index) implements PackedExpression {
+		private static final int[] POWERS = { 1, 10, 100, 1000, 10000 };
+
+		// Only for comparison with a packed decimal. Its signed 48-bit coefficient is strictly
+		// inside these sentinels at every supported scale. Multiplying either by 10^4 fits a long.
+		private static final long LIMIT = 1L << 48;
+
+		private static long integerKey(int scales, long id) {
+			long integer = ValueIds.orderedIntegerValue(id);
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			return Math.max(-LIMIT, Math.min(LIMIT, integer)) * POWERS[target];
+		}
+
+		private static String integerExpression(int scales, String id) {
+			String integer = "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			return "(Math.max(-" + LIMIT + "L, Math.min(" + LIMIT + "L, " + integer + ")) * " + POWERS[target] + "L)";
+		}
+
+		static boolean matches(int scales, CompareOp op, long id, long threshold) {
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(orderKey(scales, id), threshold), op);
+		}
+
+		private static long orderKey(int scales, long id) {
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			return LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+					* POWERS[target - LmdbNativeValueCodec.inlineDecimalScale(id)];
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(scales, op, id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "(" + coefficient(scales, id) + " " + (op == CompareOp.EQ ? "==" : op.getSymbol()) + " c"
+					+ index + ")";
+		}
+
+		// Both inputs are exact in binary64. For divisor d <= 10000 and float ulp <= 1, a non-tie
+		// is at least 1/(2d) float ulps from a midpoint. For larger ulps the midpoint is integral,
+		// so the gap is at least 1/d in absolute units, above the division error (<= 2^47 * 2^-53 / d).
+		private static double floatingCoefficient(long id, boolean single) {
+			double value = (double) LmdbNativeValueCodec.inlineDecimalCoefficient(id)
+					/ POWERS[LmdbNativeValueCodec.inlineDecimalScale(id)];
+			return single ? (float) value : value;
+		}
+
+		private static String floatingExpression(int scales, String id, boolean single) {
+			int first = Integer.numberOfTrailingZeros(scales);
+			String divisor = POWERS[first] + ".0";
+			for (int remaining = scales & (scales - 1); remaining != 0; remaining &= remaining - 1) {
+				int scale = Integer.numberOfTrailingZeros(remaining);
+				divisor = "((" + id + " >>> 7 & 255L) == " + scale + " ? " + POWERS[scale] + ".0 : "
+						+ divisor + ")";
+			}
+			String value = "(" + rawCoefficient(id) + " / " + divisor + ")";
+			return single ? "((float)" + value + ")" : value;
+		}
+
+		private static String rawCoefficient(String id) {
+			return "((" + id + " >>> 16) ^ -((" + id + " >>> 15) & 1L))";
+		}
+
+		private static String coefficient(int scales, String id) {
+			String coefficient = rawCoefficient(id);
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales);
+			if (Integer.bitCount(scales) > 1) {
+				String factor = "1";
+				for (int s = target - 1; s >= 0; s--) {
+					if ((scales & (1 << s)) != 0) {
+						factor = "((" + id + " >>> 7 & 255L) == " + s + " ? " + POWERS[target - s] + " : "
+								+ factor + ")";
+					}
+				}
+				coefficient += " * " + factor;
+			}
+			return coefficient;
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("decimal/").append(scales).append(',').append(op).append(",c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
+	record PromotedDecimal(int scales, boolean single, CompareOp op, int index) implements PackedExpression {
+		static boolean matches(boolean single, CompareOp op, long id, long threshold) {
+			return LmdbNativeExpressionOps.compareDoubleValues(PackedDecimal.floatingCoefficient(id, single),
+					Double.longBitsToDouble(threshold), op);
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(single, op, id, constants[index]);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "(" + PackedDecimal.floatingExpression(scales, id, single) + " "
+					+ (op == CompareOp.EQ ? "==" : op.getSymbol()) + " Double.longBitsToDouble(c" + index + "))";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(single ? "decimalFloat/" : "decimalDouble/")
+					.append(scales)
+					.append(',')
+					.append(op)
+					.append(",c")
+					.append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
+	/** Certified short strings have one code point per byte that is not a UTF-8 continuation. */
+	record PackedLength(int index) implements PackedExpression {
+		private static final long HIGH = 0x808080808080L;
+
+		private static int length(long id) {
+			int size = (int) (id >>> 7) & 255;
+			long bytes = id >>> 15;
+			return size - Long.bitCount(bytes & ~(bytes << 1) & HIGH);
+		}
+
+		static boolean matches(long id, long accepted) {
+			return (accepted & (1L << length(id))) != 0;
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(id, constants[index]);
+		}
+
+		private static String lengthExpression(String id) {
+			return "(((int)(" + id + " >>> 7) & 255) - Long.bitCount((" + id + " >>> 15) & ~(" + id
+					+ " >>> 14) & " + HIGH + "L))";
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			return "((c" + index + " & (1L << " + lengthExpression(id) + ")) != 0L)";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("length/c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
+	/** A null peer field denotes a numeric variable, certified separately before lowering. */
+	record CivilPair(CalendarField field, CalendarField peerField, CompareOp op, int firstArg, int secondArg)
+			implements PackedInstruction {
+		boolean numericPeer() {
+			return peerField == null;
+		}
+
+		// Only civil integers (at most 8191) can be scaled here. Numeric variables have a separate proof.
+		private static boolean scaleToMillis(CalendarField part, CalendarField other) {
+			return part != null && part != CalendarField.SECONDS && other == CalendarField.SECONDS;
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long left = field.extract(argument(firstArg, first, second, third));
+			long id = argument(secondArg, first, second, third);
+			long right = numericPeer() ? ValueIds.orderedIntegerValue(id) : peerField.extract(id);
+			if (scaleToMillis(field, peerField)) {
+				left *= 1000L;
+			} else if (scaleToMillis(peerField, field)) {
+				right *= 1000L;
+			}
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
+		}
+
+		@Override
+		public String javaExpression() {
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			String id = "a" + secondArg;
+			String left = field.expression("a" + firstArg);
+			String right = numericPeer() ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
+					: peerField.expression(id);
+			if (scaleToMillis(field, peerField)) {
+				left = "(" + left + " * 1000L)";
+			} else if (scaleToMillis(peerField, field)) {
+				right = "(" + right + " * 1000L)";
+			}
+			return "(" + left + " " + symbol + " " + right + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("civilPair(")
+					.append(field.name())
+					.append(',')
+					.append(numericPeer() ? "integer" : peerField.name())
+					.append(',')
+					.append(op.name())
+					.append(',')
+					.append(firstArg)
+					.append(',')
+					.append(secondArg)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
+	// A null field denotes STRLEN. All extracted keys are bounded integers, but
+	// SECONDS represents a decimal at scale three, including whole seconds.
+	record BoundedIntegerPair(CalendarField field, CompareOp op, int firstArg, int secondArg, int secondType,
+			int scales)
+			implements PackedInstruction {
+		BoundedIntegerPair(CompareOp op, int firstArg, int secondArg) {
+			this(null, op, firstArg, secondArg, ValueIds.T_SHORTSTRING, 0);
+		}
+
+		private static final int MILLIS_SCALE = 3;
+
+		private int comparisonScales() {
+			return field == CalendarField.SECONDS ? scales | (1 << MILLIS_SCALE) : scales;
+		}
+
+		private int decimalFactor() {
+			int target = Integer.SIZE - 1 - Integer.numberOfLeadingZeros(comparisonScales());
+			return PackedDecimal.POWERS[target - (field == CalendarField.SECONDS ? MILLIS_SCALE : 0)];
+		}
+
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long input = argument(firstArg, first, second, third);
+			long left = field == null ? PackedLength.length(input) : field.extract(input);
+			long id = argument(secondArg, first, second, third);
+			if (floating(secondType)) {
+				double value = left;
+				if (field == CalendarField.SECONDS) {
+					// Both the millisecond key and divisor are exactly representable in either precision.
+					value = secondType == ValueIds.T_FLOAT ? left / 1000.0f : left / 1000.0;
+				}
+				return LmdbNativeExpressionOps.compareDoubleValues(value, floatingValue(secondType, id), op);
+			}
+			long right = switch (secondType) {
+			case ValueIds.T_SHORTSTRING -> PackedLength.length(id);
+			// Clamp before scaling. Even the largest seconds key is strictly inside the sentinels.
+			case ValueIds.T_ORD_INTEGER -> field == CalendarField.SECONDS
+					? PackedDecimal.integerKey(comparisonScales(), id)
+					: ValueIds.orderedIntegerValue(id);
+			case ValueIds.T_DECIMAL -> {
+				left *= decimalFactor();
+				yield PackedDecimal.orderKey(comparisonScales(), id);
+			}
+			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
+			};
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
+		}
+
+		@Override
+		public String javaExpression() {
+			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
+			String input = "a" + firstArg;
+			String left = field == null ? PackedLength.lengthExpression(input) : field.expression(input);
+			String id = "a" + secondArg;
+			String right = switch (secondType) {
+			case ValueIds.T_SHORTSTRING -> PackedLength.lengthExpression(id);
+			case ValueIds.T_ORD_INTEGER -> field == CalendarField.SECONDS
+					? PackedDecimal.integerExpression(comparisonScales(), id)
+					: "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			case ValueIds.T_DECIMAL -> {
+				left += " * " + decimalFactor() + "L";
+				yield PackedDecimal.coefficient(comparisonScales(), id);
+			}
+			case ValueIds.T_FLOAT, ValueIds.T_DOUBLE -> {
+				if (field == CalendarField.SECONDS) {
+					left = "(" + left + (secondType == ValueIds.T_FLOAT ? " / 1000.0F)" : " / 1000.0)");
+				}
+				yield javaOperand(secondType, op, id);
+			}
+			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
+			};
+			return "(" + left + " " + symbol + " " + right + ")";
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			if (field == null) {
+				key.append("lengthPair(");
+			} else {
+				key.append("civilNumericPair(").append(field.name()).append(',');
+			}
+			key.append(op.name())
+					.append(',')
+					.append(firstArg)
+					.append(',')
+					.append(secondArg)
+					.append(',')
+					.append(secondType)
+					.append(',')
+					.append(scales)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
+	/** Both operands are entire validated UTF-8 strings. A match cannot start inside a code point. */
+	record StringPair(Kind kind, int textArg, int needleArg) implements PackedInstruction {
+		@Override
+		public boolean test(long first, long second, long third, long[] constants) {
+			long needle = argument(needleArg, first, second, third);
+			return PackedString.matches(kind, (int) (needle >>> 7) & 255, needle >>> 15,
+					argument(textArg, first, second, third));
+		}
+
+		@Override
+		public String javaExpression() {
+			String width = "((int)(a" + needleArg + " >>> 7) & 255)";
+			String mask = "((1L << (8 * " + width + ")) - 1L)";
+			// The first position includes the empty needle. A nonempty one has at most six positions.
+			return PackedString.expression(kind, "a" + textArg, width, "(a" + needleArg + " >>> 15)", mask, 5);
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append("stringPair(")
+					.append(kind)
+					.append(',')
+					.append(textArg)
+					.append(',')
+					.append(needleArg)
+					.append(')');
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			// Both operands are supplied by the producer columns.
+		}
+	}
+
+	/** A complete inline string is at most six big-endian UTF-8 bytes above the length byte and ID tag. */
+	record PackedString(Kind kind, int width, int index) implements PackedExpression {
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(kind, width, constants[index], id);
+		}
+
+		static boolean matches(Kind kind, int width, long needle, long id) {
+			int size = (int) (id >>> 7) & 255;
+			if (width > size) {
+				return false;
+			}
+			long bytes = id >>> 15;
+			if (kind == Kind.STARTS) {
+				return bytes >>> ((size - width) * 8) == needle;
+			}
+			long mask = (1L << (8 * width)) - 1;
+			int last = kind == Kind.ENDS ? 0 : size - width;
+			for (int i = 0; i <= last; i++) {
+				if (((bytes >>> (i * 8)) & mask) == needle) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			if (width == 0 || width > 6) {
+				return width == 0 ? "true" : "false";
+			}
+			long mask = (1L << (8 * width)) - 1;
+			return expression(kind, id, Integer.toString(width), "c" + index, mask + "L", 6 - width);
+		}
+
+		private static String expression(Kind kind, String id, String width, String needle, String mask, int last) {
+			String size = "((int)(" + id + " >>> 7) & 255)";
+			if (kind == Kind.STARTS) {
+				return "(" + size + " >= " + width + " && (" + id + " >>> (15 + ("
+						+ size + " - " + width + ") * 8)) == " + needle + ")";
+			}
+			if (kind == Kind.ENDS) {
+				last = 0;
+			}
+			StringBuilder expression = new StringBuilder("(");
+			for (int i = 0; i <= last; i++) {
+				if (i > 0) {
+					expression.append(" || ");
+				}
+				// Guard every position. Padding to the left is indistinguishable from a real NUL.
+				expression.append('(')
+						.append(size)
+						.append(" >= ")
+						.append(i)
+						.append(" + ")
+						.append(width)
+						.append(" && ((" + id + " >>> ")
+						.append(15 + 8 * i)
+						.append(") & ")
+						.append(mask)
+						.append(") == ")
+						.append(needle)
+						.append(')');
+			}
+			return expression.append(')').toString();
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(kind).append('/').append(width).append(",c").append(index);
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(index);
+		}
+	}
+
+	/** The constant is rebound with each invocation. Only the proven encoding and operation affect code shape. */
+	record PackedComparison(int type, CompareOp op, int constantIndex, int upperIndex) implements PackedExpression {
+		PackedComparison(int type, CompareOp op, int constantIndex) {
+			this(type, op, constantIndex, -1);
+		}
+
+		@Override
+		public void key(StringBuilder key) {
+			key.append(type).append(',').append(op).append(",c").append(constantIndex);
+			if (upperIndex >= 0) {
+				key.append(",c").append(upperIndex);
+			}
+		}
+
+		@Override
+		public void requirements(LmdbNativeKernelIr.Requirements requirements) {
+			requirements.constantIndex(constantIndex);
+			if (upperIndex >= 0) {
+				requirements.constantIndex(upperIndex);
+			}
+		}
+
+		@Override
+		public boolean test(long id, long[] constants) {
+			return matches(type, op, id, constants[constantIndex], upperIndex < 0 ? 0 : constants[upperIndex]);
+		}
+
+		static boolean matches(int type, CompareOp op, long id, long threshold, long upper) {
+			if (type == ValueIds.T_SHORTSTRING) {
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(stringKey(op, id), threshold), op);
+			}
+			if (type == ValueIds.T_ORD_INTEGER) {
+				long key = ValueIds.getValue(id);
+				if (op == CompareOp.EQ || op == CompareOp.NE) {
+					return (key >= threshold && key < upper) == (op == CompareOp.EQ);
+				}
+				return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+			}
+			if (floating(type)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(floatingValue(type, id),
+						Double.longBitsToDouble(threshold), op);
+			}
+			long key = type == ValueIds.T_BOOLEAN ? ValueIds.getValue(id)
+					: LmdbNativePackedCalendar.orderKey(type, ValueIds.getValue(id));
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(key, threshold), op);
+		}
+
+		@Override
+		public String javaExpression(String id) {
+			String operator = op.getSymbol();
+			if (op == CompareOp.EQ) {
+				operator = "==";
+			}
+			String threshold = "c" + constantIndex;
+			if (upperIndex >= 0) {
+				return (op == CompareOp.NE ? "!" : "") + "((" + id + " >> 7) >= " + threshold + " && (" + id
+						+ " >> 7) < c"
+						+ upperIndex + ")";
+			}
+			if (floating(type)) {
+				threshold = "Double.longBitsToDouble(" + threshold + ")";
+			}
+			return "(" + javaOperand(type, op, id) + " " + operator + " " + threshold + ")";
+		}
+	}
+
+	private static long stringKey(CompareOp op, long id) {
+		long payload = ValueIds.getValue(id);
+		return op == CompareOp.EQ || op == CompareOp.NE ? payload : KernelRuntime.packedStringOrderKey(payload);
+	}
+
+	static boolean floating(int type) {
+		return type == ValueIds.T_FLOAT || type == ValueIds.T_DOUBLE;
+	}
+
+	private static double floatingValue(int type, long id) {
+		return type == ValueIds.T_FLOAT ? LmdbNativeValueCodec.decodeFloat(id) : LmdbNativeValueCodec.decodeDouble(id);
+	}
+
+	private static String javaOperand(int type, CompareOp op, String id) {
+		if (type == ValueIds.T_SHORTSTRING && op != CompareOp.EQ && op != CompareOp.NE) {
+			return "KernelRuntime.packedStringOrderKey(" + id + " >> 7)";
+		}
+		if (type == ValueIds.T_BOOLEAN || type == ValueIds.T_ORD_INTEGER || type == ValueIds.T_SHORTSTRING) {
+			return "(" + id + " >> 7)";
+		}
+		if (type == ValueIds.T_FLOAT) {
+			return "Float.intBitsToFloat((int)((" + id + " >>> 8) ^ -((" + id + " >>> 7) & 1L)))";
+		}
+		if (type == ValueIds.T_DOUBLE) {
+			// Restore IEEE sign, biased exponent (including zero and specials), and significand.
+			String exp = "(" + id + " >>> 54 & 511L)";
+			return "Double.longBitsToDouble((" + id + " << 62 & Long.MIN_VALUE) | (" + id
+					+ " >>> 2 & 0xfffffffffffffL) | ((" + exp + " == 0L ? 0L : " + exp + " == 511L ? 2047L : "
+					+ exp + " + 768L) << 52))";
+		}
+		// The stored payload starts at bit 7. Move its low-order civil fields to comparison order.
+		String key = "((" + id + " >>> 7 & 8191L) << 37) | ((" + id + " >>> 20 & 15L) << 33) | (("
+				+ id + " >>> 24 & 31L) << 28)";
+		if (type != ValueIds.T_DATE) {
+			// Absent fractions and the alternate zero-scale encodings all compare as zero.
+			key += " | ((" + id + " >>> 29 & 31L) << 23) | ((" + id + " >>> 34 & 63L) << 17)"
+					+ " | ((" + id + " >>> 40 & 63L) << 11)"
+					+ " | ((" + id + " >>> 46 & 1023L) < 1000L ? (" + id + " >>> 46 & 1023L) << 1 : 0L)";
+		}
+		return "(" + key + ")";
 	}
 
 	/** A closed Boolean fragment with no dictionary, store constant or escape site. */
@@ -164,7 +1180,7 @@ final class KernelScalar {
 		}
 		Direct direct = plan.directPredicate();
 		return new Binding(plan.scalarOperation(), filter::accept, direct, null,
-				direct == null ? KernelFilterTree.compile(plan) : null);
+				direct == null ? KernelFilterTree.compile(filter) : null);
 	}
 
 	static Operation operation(FunctionCall call) {

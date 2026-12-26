@@ -447,6 +447,12 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return sourceDone ? null : cursor.wildcardPage(planePredicate);
 	}
 
+	/** Next possible root for the generated wildcard loop, or the page size if none remain. */
+	@InternalUseOnly
+	public int nextWildcardRow(int start, int rows) {
+		return cursor.nextWildcardRow(start, rows);
+	}
+
 	/** Transfer the input program's state at a plane boundary so a later run-only plane cannot repeat it. */
 	@InternalUseOnly
 	public boolean nextWildcardPlane(boolean inputReady) {
@@ -728,8 +734,17 @@ public final class KernelProjectionCursor implements AutoCloseable {
 	/** Generated and interpreted sites both bind a new worker-local program for each physical scan. */
 	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
 			boolean reduce) {
+		return fixed(view, hooks, adjacency, filter, bind, reduce, null, null);
+	}
+
+	/** Generated kernels may supply one fused word loop for this projection site. */
+	public static Source fixed(NativeAdjacency view, KernelHooks hooks, int adjacency, int filter, int bind,
+			boolean reduce, String shape, KernelHooks.MaskReducer reducer) {
 		PlaneSource source = new PlaneSource(view, null, null, null, -1L, -1L, false);
 		source.pageProgram = hooks == null ? null : hooks.pageProgram(view, adjacency, filter, bind);
+		if (reducer != null && source.pageProgram != null) {
+			source.pageProgram.specializeMask(shape, reducer);
+		}
 		source.reduce = reduce;
 		return source;
 	}
@@ -758,8 +773,27 @@ public final class KernelProjectionCursor implements AutoCloseable {
 		return new PlaneSource(null, null, view, null, -1L, -1L, false);
 	}
 
+	@InternalUseOnly
+	public static Source wildcard(NativeLmdbQuerySource.WildcardAdjacency view, KernelHooks hooks, int filter) {
+		var source = new PlaneSource(null, null, view, null, -1L, -1L, false);
+		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
+		return source;
+	}
+
 	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate) {
-		return predicate == -1L ? emptySource() : new PlaneSource(null, null, view, null, -1L, predicate, false);
+		return wildcardKeys(view, predicate, null, -1);
+	}
+
+	/** Bind the requested plane before consulting its lexical coverage, just as for an all-plane scan. */
+	@InternalUseOnly
+	public static Source wildcardKeys(NativeLmdbQuerySource.WildcardAdjacency view, long predicate,
+			KernelHooks hooks, int filter) {
+		if (predicate == -1L) {
+			return emptySource();
+		}
+		var source = new PlaneSource(null, null, view, null, -1L, predicate, false);
+		source.pageProgram = hooks == null ? null : hooks.wildcardProgram(view, filter);
+		return source;
 	}
 
 	public static Source predicates(NativeLmdbQuerySource.WildcardAdjacency view, long root) {

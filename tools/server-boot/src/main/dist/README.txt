@@ -7,6 +7,10 @@ Usage
 2. From the unzip root, run `bin/rdf4j-server.sh`.
 3. Open `http://localhost:8080/rdf4j-workbench/` (or the port you configure).
 
+The launcher enables the incubating Java Vector API when the selected runtime
+includes jdk.incubator.vector. Java may print an incubator warning at startup.
+The server also runs on runtime images that omit this module.
+
 Server and Workbench share an HTTP listener that binds to `127.0.0.1` by default.
 This default also applies to local `spring-boot:run` launches and Spring Boot tests.
 To listen on all IPv4 interfaces, explicitly set `server.address=0.0.0.0` in your

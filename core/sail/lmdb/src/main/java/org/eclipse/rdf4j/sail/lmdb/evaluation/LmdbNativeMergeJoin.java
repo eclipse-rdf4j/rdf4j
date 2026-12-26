@@ -515,7 +515,7 @@ final class LmdbNativeMergeJoin {
 
 		BatchCursor open(MultiJoinPlan plan, RowState row) {
 			BatchCursor cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
-			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keyMask, left.plan, right.plan);
 		}
 	}
 

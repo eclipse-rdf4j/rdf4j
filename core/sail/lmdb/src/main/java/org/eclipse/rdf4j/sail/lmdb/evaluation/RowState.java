@@ -75,6 +75,10 @@ final class RowState implements LmdbNativeSlotReader {
 	boolean encounterOrderRequired;
 	/** A reducer observes the original scan direction even when it can consume grouped rows. */
 	boolean preserveScanDirection;
+	/** Ordinary scan openers must not silently retry the competing lexical access path. */
+	PatternPlan pricedLexicalPattern;
+	/** Only shared during synchronous proposal pricing, never between candidate opens or worker rows. */
+	LmdbNativeHashJoin.KernelPricing kernelPricing;
 	NativeRowDemand demand = NativeRowDemand.ALL;
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */

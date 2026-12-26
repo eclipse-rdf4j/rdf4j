@@ -18,7 +18,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -78,6 +80,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private final AtomicReference<AdjacencyState<B, O>> published;
 	private final ConcurrentLinkedQueue<Runnable> inbox = new ConcurrentLinkedQueue<>();
+	private final AtomicBoolean draining = new AtomicBoolean();
+	private volatile boolean retireLateOutcomes;
+	private Throwable releaseFailure;
+	private boolean stopped;
 	private final Set<AdjacencyState<B, O>> liveStates = ConcurrentHashMap.newKeySet();
 	private final Set<AdjacencyRetentionHold> holds = ConcurrentHashMap.newKeySet();
 	/** After a short spin, wait for publication. A scheduler yield can outlast the entire fold. */
@@ -172,6 +178,82 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		return consuming;
 	}
 
+	/** A queued mapping can still be cancelled. Once claimed the applier alone decides its publication. */
+	static final class MappingStep {
+		private final Thread producer = Thread.currentThread();
+		private final AtomicBoolean pending = new AtomicBoolean(true);
+		private final CountDownLatch completed = new CountDownLatch(1);
+		private boolean progress;
+
+		boolean claim() {
+			return pending.compareAndSet(true, false) && !producer.isInterrupted();
+		}
+
+		void complete(boolean progress) {
+			this.progress = progress;
+			completed.countDown();
+		}
+
+		boolean await() throws InterruptedException {
+			try {
+				completed.await();
+				return progress;
+			} catch (InterruptedException interrupted) {
+				pending.set(false);
+				throw interrupted;
+			}
+		}
+	}
+
+	/** Both arguments are borrowed. The inbox retains the verified replacement until adoption or rejection. */
+	boolean offerMapping(B expected, B mapped, long revision, BooleanSupplier current,
+			MappingStep step) {
+		Thread producer = Thread.currentThread();
+		if (producer.isInterrupted()) {
+			return false;
+		}
+		ops.retainBase(mapped);
+		enqueueOutcome(() -> {
+			var before = published.get();
+			AdjacencyState<B, O> next = null;
+			try {
+				if (closed || closeRequested || suspended || rebuildRequested || buildInFlight
+						|| prepareInFlight >= 0 || compactionInFlight || before.status() != Status.SERVING
+						|| step != null && before.referenceCount() != 1
+						|| before.base() != expected || before.overlays() != null
+						|| before.appliedRevision() != revision
+						|| before.gapFromRevision() != Long.MAX_VALUE || !current.getAsBoolean()
+						|| log.headRevision() != revision
+						|| (step == null ? producer.isInterrupted() : !step.claim())) {
+					return;
+				}
+				next = new AdjacencyState<>(nextEpoch(), mapped, null, revision, before.gapFromRevision(),
+						before.minSnapshotRevision(), before.status(), before.phase(), before.reason(),
+						this::onStateReleased);
+				publish(next, Transition.noChange(), true);
+				if (step == null) {
+					logger.info("Published mapped LMDB adjacency checkpoint at revision {} epoch {}", revision,
+							next.epoch());
+				} else {
+					logger.debug("Published LMDB adjacency checkpoint extent at revision {} epoch {}", revision,
+							next.epoch());
+				}
+			} finally {
+				boolean installed = next != null && published.get() == next;
+				try {
+					if (!installed) {
+						ops.releaseBase(mapped);
+					}
+				} finally {
+					if (step != null) {
+						step.complete(installed && before.referenceCount() == 0);
+					}
+				}
+			}
+		});
+		return true;
+	}
+
 	void requestRebuild() {
 		enqueue(() -> rebuildRequested = true);
 	}
@@ -244,33 +326,135 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	/** Enqueues a close and blocks until the state is closed, then shuts the scheduler and workers down. */
 	@Override
 	public void close() {
-		requestClose();
-		waitLock.lock();
+		if (stopped) {
+			return;
+		}
+		// An interrupt does not transfer ownership of the inbox. Wait for publication, the loop and its
+		// workers within their original deadlines, then restore the caller's interrupt after cleanup.
+		boolean interrupted = false;
 		try {
-			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-			while (published.get().status() != Status.CLOSED) {
-				long remaining = deadline - System.nanoTime();
-				if (remaining <= 0) {
-					logger.warn("Adjacency applier did not close within 30 seconds: {}", published.get());
-					break;
+			if (published.get().status() != Status.CLOSED) {
+				requestClose();
+			}
+			waitLock.lock();
+			try {
+				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+				while (published.get().status() != Status.CLOSED) {
+					long remaining = deadline - System.nanoTime();
+					if (remaining <= 0) {
+						throw new IllegalStateException("Adjacency close still awaiting CLOSED: " + published.get());
+					}
+					try {
+						changed.awaitNanos(remaining);
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
 				}
+			} finally {
+				waitLock.unlock();
+			}
+			scheduler.shutdown();
+			workers.shutdown();
+			boolean idle = false;
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			long remaining;
+			while ((remaining = deadline - System.nanoTime()) > 0) {
 				try {
-					changed.awaitNanos(remaining);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
+					idle = workers.awaitIdle(remaining, TimeUnit.NANOSECONDS);
 					break;
+				} catch (InterruptedException e) {
+					interrupted = true;
 				}
 			}
+			// From here on, only worker callbacks can return retained resources. Publish the handoff
+			// before polling so a callback racing the timeout either sees it or is already in the inbox.
+			retireLateOutcomes = true;
+			drainAfterClose();
+			if (!idle) {
+				throw new IllegalStateException("Adjacency workers still own the store after shutdown");
+			}
+			stopped = true;
+			if (releaseFailure instanceof RuntimeException failure) {
+				throw failure;
+			}
+			if (releaseFailure instanceof Error failure) {
+				throw failure;
+			}
 		} finally {
-			waitLock.unlock();
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
 		}
-		scheduler.shutdown();
-		workers.shutdown();
+	}
+
+	boolean stopped() {
+		return stopped;
+	}
+
+	// Written by the loop before joining, then by the exclusive post-close drainer. Report cleanup
+	// failures only once the caller can safely release the backing environments.
+	private void rememberReleaseFailure(Throwable failure) {
+		if (releaseFailure == null) {
+			releaseFailure = failure;
+		} else if (failure != releaseFailure) {
+			releaseFailure.addSuppressed(failure);
+		}
+	}
+
+	private void releaseAfterClose(Runnable release) {
 		try {
-			workers.awaitIdle(30, TimeUnit.SECONDS);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
+			release.run();
+		} catch (RuntimeException | Error failure) {
+			rememberReleaseFailure(failure);
 		}
+	}
+
+	// Until the premise is dropped, the worker result has no other owner. Even a queued close
+	// still drains the inbox before publishing CLOSED, so failLoop cannot recover that result.
+	private <T> void releasePremise(AdjacencyState<B, O> premise, T result, Consumer<T> discard) {
+		if (closed) {
+			// The terminal path in the caller always discards its result.
+			releaseAfterClose(premise::release);
+			return;
+		}
+		try {
+			premise.release();
+		} catch (RuntimeException | Error failure) {
+			if (result != null) {
+				try {
+					discard.accept(result);
+				} catch (RuntimeException | Error secondary) {
+					if (secondary != failure) {
+						failure.addSuppressed(secondary);
+					}
+				}
+			}
+			rememberReleaseFailure(failure);
+			throw failure;
+		}
+	}
+
+	private void enqueueOutcome(Runnable unit) {
+		enqueue(unit);
+		if (retireLateOutcomes) {
+			drainAfterClose();
+		}
+	}
+
+	private void drainAfterClose() {
+		do {
+			if (!draining.compareAndSet(false, true)) {
+				return;
+			}
+			try {
+				drainOutcomes();
+			} finally {
+				draining.set(false);
+			}
+		} while (!inbox.isEmpty());
+	}
+
+	private void drainOutcomes() {
 		// The loop thread is gone; outcomes of interrupted workers still sit in the inbox. Their units only release
 		// what the work retained, so running them here is what frees the last base and generation holds.
 		Runnable unit;
@@ -278,7 +462,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			try {
 				unit.run();
 			} catch (RuntimeException | Error failure) {
-				logger.warn("Adjacency applier unit failed after close", failure);
+				rememberReleaseFailure(failure);
 			}
 		}
 	}
@@ -606,6 +790,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void failLoop(Throwable failure) {
+		if (published.get().status() == Status.CLOSED) {
+			rememberReleaseFailure(failure);
+			signalChanged();
+			return;
+		}
 		logger.error("Adjacency applier failed; the index is unavailable until a rebuild succeeds", failure);
 		try {
 			AdjacencyState<B, O> current = published.get();
@@ -717,31 +906,46 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			} catch (Throwable failure) {
 				outcome = Outcome.failure(failure);
 			}
-			onPrepared(first, through, state, outcome);
+			onPrepared(first, through, state, outcome, null);
 			return true;
 		}
 		// Inline work is serialized with publication. A queued worker, however, can be overtaken by a rebuild.
 		List<Record> inputs = records == null ? List.of(record) : records;
 		for (int i = 0; i < inputs.size(); i++) {
 			if (!inputs.get(i).tryPinRows()) {
-				for (int j = 0; j < i; j++) {
-					inputs.get(j).unpinRows();
-				}
-				onPrepared(first, through, state, Outcome.failure(new AdjacencyGapException(inputs.get(i).revision())));
+				onPrepared(first, through, state, Outcome.failure(new AdjacencyGapException(inputs.get(i).revision())),
+						unpinRows(inputs, i));
 				return true;
 			}
 		}
 		try {
 			workers.submit(() -> records == null ? ops.prepare(record, base, overlays)
 					: ops.prepare(records, base, overlays), outcome -> {
-						inputs.forEach(Record::unpinRows);
-						enqueue(() -> onPrepared(first, through, state, outcome));
+						Throwable cleanup = unpinRows(inputs, inputs.size());
+						enqueueOutcome(() -> onPrepared(first, through, state, outcome, cleanup));
 					});
 		} catch (RuntimeException | Error failure) {
-			inputs.forEach(Record::unpinRows);
-			onPrepared(first, through, state, Outcome.failure(failure));
+			onPrepared(first, through, state, Outcome.failure(failure), unpinRows(inputs, inputs.size()));
 		}
 		return true;
+	}
+
+	// Completion can run inside submit. Letting a release failure escape would look like a submission
+	// failure and unpin the same rows twice. Hand cleanup failures back with the original outcome.
+	private static Throwable unpinRows(List<Record> inputs, int pinned) {
+		Throwable first = null;
+		for (int i = 0; i < pinned; i++) {
+			try {
+				inputs.get(i).unpinRows();
+			} catch (RuntimeException | Error failure) {
+				if (first == null) {
+					first = failure;
+				} else if (failure != first) {
+					first.addSuppressed(failure);
+				}
+			}
+		}
+		return first;
 	}
 
 	/**
@@ -749,10 +953,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	 * success the state advances to {@code revision}; on failure every revision of the run becomes a gap from
 	 * {@code first}, so no reader inside the run is served from a generation that was never built.
 	 */
-	private void onPrepared(long first, long revision, AdjacencyState<B, O> predecessor, Outcome<G> outcome) {
+	private void onPrepared(long first, long revision, AdjacencyState<B, O> predecessor, Outcome<G> outcome,
+			Throwable cleanup) {
 		prepareInFlight = -1;
-		predecessor.release();
+		if (cleanup != null) {
+			rememberReleaseFailure(cleanup);
+		}
 		G generation = outcome.succeeded() ? outcome.result() : null;
+		releasePremise(predecessor, generation, ops::releaseGeneration);
 		AdjacencyState<B, O> current = published.get();
 		if (closed || current.status() != Status.SERVING || current.appliedRevision() != first - 1
 				|| current.gapFromRevision() <= revision || current.base() != predecessor.base()
@@ -876,8 +1084,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void startRebuild() {
-		foldWindow = null;
 		AdjacencyState<B, O> current = published.get();
+		if (current.status() == Status.SERVING && ops.restoreOnly()) {
+			// Preserve the current gap boundary and let pending edits apply to the retained base.
+			rebuildRequested = false;
+			return;
+		}
+		foldWindow = null;
 		if (current.base() != null && !ops.secondBaseFits(current.base())) {
 			droppedBaseForRebuild = true;
 			publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(),
@@ -898,7 +1111,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					null, this::onStateReleased), dropAll(current));
 		}
 		try {
-			workers.submit(() -> ops.build(hold), outcome -> enqueue(() -> onBuilt(hold, outcome)));
+			workers.submit(() -> ops.build(hold), outcome -> enqueueOutcome(() -> onBuilt(hold, outcome)));
 		} catch (RuntimeException | Error failure) {
 			onBuilt(hold, Outcome.failure(failure));
 		}
@@ -966,7 +1179,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 							candidate.overlays() == null ? 0 : ops.generationCount(candidate.overlays())));
 			candidate = null;
 		} finally {
-			if (candidate != null) {
+			if (closed && candidate != null) {
+				Candidate<B, O> discarded = candidate;
+				releaseAfterClose(() -> ops.releaseBase(discarded.base()));
+				if (discarded.overlays() != null) {
+					releaseAfterClose(() -> ops.releaseOverlays(discarded.overlays()));
+				}
+			} else if (candidate != null) {
 				ops.releaseBase(candidate.base());
 				if (candidate.overlays() != null) {
 					ops.releaseOverlays(candidate.overlays());
@@ -1067,11 +1286,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		O overlays = state.overlays();
 		if (plan.type() == AdjacencyCompactionPlan.Type.RANGE) {
 			workers.submit(() -> ops.merge(base, overlays, plan.from(), plan.toInclusive()),
-					outcome -> enqueue(() -> onMerged(plan, state, outcome)));
+					outcome -> enqueueOutcome(() -> onMerged(plan, state, outcome)));
 		} else {
 			foldRequested = false;
 			workers.submit(() -> ops.fold(base, overlays, plan.prefixCount()),
-					outcome -> enqueue(() -> onFolded(plan, state, retryPrefix, outcome)));
+					outcome -> enqueueOutcome(() -> onFolded(plan, state, retryPrefix, outcome)));
 		}
 	}
 
@@ -1087,8 +1306,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void onMerged(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Outcome<G> outcome) {
 		compactionInFlight = false;
-		premise.release();
 		G merged = outcome.succeeded() ? outcome.result() : null;
+		releasePremise(premise, merged, ops::releaseGeneration);
 		if (merged == null) {
 			if (ops.transientRefusal(outcome.failure())) {
 				logger.debug("Adjacency range merge {} refused by the memory account; the exact overlays stay", plan,
@@ -1128,7 +1347,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		Fold<B> fold = outcome.succeeded() ? outcome.result() : null;
 		if (fold == null) {
 			compactionInFlight = false;
-			premise.release();
+			releasePremise(premise, null, ops::releaseBase);
 			if (closed || suspended) {
 				return;
 			}
@@ -1156,7 +1375,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		AdjacencyState<B, O> current = published.get();
 		boolean valid = !closed && prefixUnchanged(premise, current, plan.prefixCount());
 		compactionInFlight = false;
-		premise.release();
+		releasePremise(premise, fold.base(), ops::releaseBase);
 		if (!valid) {
 			ops.releaseBase(fold.base());
 			afterPublish();
@@ -1202,6 +1421,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	/** Replaces the published state; the only place the published reference changes. */
 	private void publish(AdjacencyState<B, O> next, Transition transition) {
+		publish(next, transition, false);
+	}
+
+	private void publish(AdjacencyState<B, O> next, Transition transition, boolean physicalOnly) {
 		AdjacencyState<B, O> previous = published.get();
 		ops.beforePublish(previous.overlays(), next.overlays(), transition);
 		if (previous.base() != next.base() || next.status() != Status.SERVING) {
@@ -1210,7 +1433,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		liveStates.add(next);
 		published.set(next);
 		ops.afterPublish(previous.overlays(), next.overlays(), transition);
-		ops.published(previous, next);
+		if (!physicalOnly) {
+			// The same logical publication already started its lexical job and journal.
+			ops.published(previous, next);
+		}
 		previous.release();
 		afterPublish();
 	}
@@ -1255,7 +1481,22 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private void onStateReleased(AdjacencyState<B, O> state) {
 		liveStates.remove(state);
 		if (state.overlays() != null) {
-			ops.releaseOverlays(state.overlays());
+			try {
+				ops.releaseOverlays(state.overlays());
+			} catch (RuntimeException | Error failure) {
+				// The last reader can run this callback outside the applier. Preserve its original
+				// exception on that thread, without writing the applier's release-failure state.
+				if (state.base() != null) {
+					try {
+						ops.releaseBase(state.base());
+					} catch (RuntimeException | Error secondary) {
+						if (secondary != failure) {
+							failure.addSuppressed(secondary);
+						}
+					}
+				}
+				throw failure;
+			}
 		}
 		if (state.base() != null) {
 			ops.releaseBase(state.base());
@@ -1275,12 +1516,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (pending != null) {
 			deferredFold = null;
 			compactionInFlight = false;
-			ops.releaseBase(pending.fold().base());
-			pending.premise().release();
+			// Both references belong to the deferred fold. A failed release must neither strand
+			// its other reference nor bypass log detachment and CLOSED publication.
+			releaseAfterClose(() -> ops.releaseBase(pending.fold().base()));
+			releaseAfterClose(pending.premise()::release);
 		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();
-		log.detach(listener);
+		releaseAfterClose(() -> log.detach(listener));
 		publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(), current.gapFromRevision(),
 				current.minSnapshotRevision(), Status.CLOSED, Phase.CLOSED, null, this::onStateReleased),
 				dropAll(current));

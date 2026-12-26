@@ -16,6 +16,10 @@ import java.util.Arrays;
 /** Mutable heap scratch for at most one page (or one row awaiting extent splitting). */
 final class CsfPageData {
 
+	static final int PENDING_PAGE_ROUGH_BYTES = 128 << 10;
+	// Leave 8 KiB of the 208 KiB partition model for array headers, alignment and control objects.
+	private static final long LOCAL_PAYLOAD_BYTES = 200L << 10;
+
 	/** Reusable offset/length view used by the bootstrap splitter without copying page payload arrays. */
 	static final class View {
 		private CsfPageData source;
@@ -153,6 +157,7 @@ final class CsfPageData {
 	int fiberCount;
 	int quadCount;
 	private boolean rowOpen;
+	private boolean sharedPage;
 
 	boolean isEmpty() {
 		return rowCount == 0;
@@ -167,6 +172,30 @@ final class CsfPageData {
 		fiberContextStarts[0] = 0;
 	}
 
+	/** Take a pending page including its open row, preserving a partially written fiber. */
+	void takeOpenPage(CsfPageData source) {
+		if (rowOpen || rowCount != 0 || !source.rowOpen) {
+			throw new IllegalStateException("expected an empty destination and an open CSF row");
+		}
+		int rowsToCopy = source.rowCount + 1;
+		// This page belongs to the builder. It can retain a full row chunk across partitions.
+		sharedPage = true;
+		ensureCapacity(rowsToCopy, source.fiberCount, source.quadCount);
+		System.arraycopy(source.rows, 0, rows, 0, rowsToCopy);
+		System.arraycopy(source.rowFiberStarts, 0, rowFiberStarts, 0, rowsToCopy);
+		System.arraycopy(source.rowFiberCounts, 0, rowFiberCounts, 0, rowsToCopy);
+		System.arraycopy(source.rowQuadCounts, 0, rowQuadCounts, 0, rowsToCopy);
+		System.arraycopy(source.neighbors, 0, neighbors, 0, source.fiberCount);
+		System.arraycopy(source.fiberContextStarts, 0, fiberContextStarts, 0, source.fiberCount);
+		System.arraycopy(source.fiberContextCounts, 0, fiberContextCounts, 0, source.fiberCount);
+		System.arraycopy(source.contexts, 0, contexts, 0, source.quadCount);
+		rowCount = source.rowCount;
+		fiberCount = source.fiberCount;
+		quadCount = source.quadCount;
+		rowOpen = true;
+		source.clear();
+	}
+
 	void beginRow(long row) {
 		if (rowOpen) {
 			throw new IllegalStateException("previous CSF scratch row has not ended");
@@ -174,7 +203,9 @@ final class CsfPageData {
 		if (rowCount > 0 && Long.compareUnsigned(rows[rowCount - 1], row) >= 0) {
 			throw new IllegalStateException("page rows must be strictly unsigned ascending");
 		}
-		ensureRows(rowCount + 1);
+		if (rowCount == rows.length) {
+			resize(rowCount + 1, fiberCount, quadCount);
+		}
 		rows[rowCount] = row;
 		rowFiberStarts[rowCount] = fiberCount;
 		rowFiberCounts[rowCount] = 0;
@@ -186,15 +217,16 @@ final class CsfPageData {
 		if (!rowOpen) {
 			throw new IllegalStateException("pair outside a CSF scratch row");
 		}
+		if (quadCount == contexts.length || newFiber && fiberCount == neighbors.length) {
+			resize(rowCount + 1, fiberCount + (newFiber ? 1 : 0), quadCount + 1);
+		}
 		if (newFiber) {
-			ensureFibers(fiberCount + 1);
 			neighbors[fiberCount] = neighbor;
 			fiberContextStarts[fiberCount] = quadCount;
 			fiberContextCounts[fiberCount] = 0;
 			fiberCount++;
 			rowFiberCounts[rowCount]++;
 		}
-		ensureContexts(quadCount + 1);
 		contexts[quadCount++] = context;
 		fiberContextCounts[fiberCount - 1]++;
 		rowQuadCounts[rowCount]++;
@@ -224,9 +256,7 @@ final class CsfPageData {
 		if (rowCount > 0 && Long.compareUnsigned(rows[rowCount - 1], row) >= 0) {
 			throw new IllegalStateException("page rows must be strictly unsigned ascending");
 		}
-		ensureRows(rowCount + 1);
-		ensureFibers(fiberCount + fibers);
-		ensureContexts(quadCount + quads);
+		ensureCapacity(rowCount + 1, fiberCount + fibers, quadCount + quads);
 		int rowIndex = rowCount++;
 		rows[rowIndex] = row;
 		rowFiberStarts[rowIndex] = fiberCount;
@@ -283,9 +313,8 @@ final class CsfPageData {
 		int targetFiberFrom = fiberCount;
 		int targetContextFrom = quadCount;
 
-		ensureRows(Math.addExact(rowCount, copiedRows));
-		ensureFibers(Math.addExact(fiberCount, copiedFibers));
-		ensureContexts(Math.addExact(quadCount, copiedContexts));
+		ensureCapacity(Math.addExact(rowCount, copiedRows), Math.addExact(fiberCount, copiedFibers),
+				Math.addExact(quadCount, copiedContexts));
 		System.arraycopy(source.rows, fromRow, rows, targetRowFrom, copiedRows);
 		System.arraycopy(source.rowFiberCounts, fromRow, rowFiberCounts, targetRowFrom, copiedRows);
 		System.arraycopy(source.rowQuadCounts, fromRow, rowQuadCounts, targetRowFrom, copiedRows);
@@ -358,31 +387,51 @@ final class CsfPageData {
 		return 64L + rowCount * 24L + fiberCount * 24L + quadCount * Long.BYTES;
 	}
 
-	private void ensureRows(int required) {
-		if (required <= rows.length) {
-			return;
+	private void ensureCapacity(int requiredRows, int requiredFibers, int requiredQuads) {
+		if (requiredRows > rows.length || requiredFibers > neighbors.length || requiredQuads > contexts.length) {
+			resize(requiredRows, requiredFibers, requiredQuads);
 		}
-		int next = grow(rows.length, required);
-		rows = Arrays.copyOf(rows, next);
-		rowFiberStarts = Arrays.copyOf(rowFiberStarts, next + 1);
-		rowFiberCounts = Arrays.copyOf(rowFiberCounts, next);
-		rowQuadCounts = Arrays.copyOf(rowQuadCounts, next);
 	}
 
-	private void ensureFibers(int required) {
-		if (required <= neighbors.length) {
-			return;
+	private void resize(int requiredRows, int requiredFibers, int requiredQuads) {
+		int r = grow(rows.length, requiredRows);
+		int f = grow(neighbors.length, requiredFibers);
+		int q = grow(contexts.length, requiredQuads);
+		if (!sharedPage && payloadBytes(r, f, q) > LOCAL_PAYLOAD_BYTES) {
+			// Retain space for alternating wide rows and long context lists where possible.
+			// roughBytes charges 24 + 8 bytes per single-context fiber and 8 per extra context.
+			if (requiredFibers <= PENDING_PAGE_ROUGH_BYTES / 32 && requiredQuads <= PENDING_PAGE_ROUGH_BYTES / 8) {
+				f = Math.min(f, PENDING_PAGE_ROUGH_BYTES / 32);
+				q = Math.min(q, PENDING_PAGE_ROUGH_BYTES / 8);
+			}
+			// An open row can cross the page threshold. Local pages add at most 1024
+			// pairs (24 KiB payload) to a prefix below 128 KiB before borrowing shared
+			// space. Even with 25% slack the live shape fits in the partition allowance.
+			if (payloadBytes(r, f, q) > LOCAL_PAYLOAD_BYTES) {
+				r = Math.min(r, requiredRows + (requiredRows >>> 2) + 8);
+				f = Math.min(f, requiredFibers + (requiredFibers >>> 2) + 8);
+				q = Math.min(q, requiredQuads + (requiredQuads >>> 2) + 8);
+			}
 		}
-		int next = grow(neighbors.length, required);
-		neighbors = Arrays.copyOf(neighbors, next);
-		fiberContextStarts = Arrays.copyOf(fiberContextStarts, next + 1);
-		fiberContextCounts = Arrays.copyOf(fiberContextCounts, next);
+		if (r != rows.length) {
+			rows = Arrays.copyOf(rows, r);
+			rowFiberStarts = Arrays.copyOf(rowFiberStarts, r + 1);
+			rowFiberCounts = Arrays.copyOf(rowFiberCounts, r);
+			rowQuadCounts = Arrays.copyOf(rowQuadCounts, r);
+		}
+		if (f != neighbors.length) {
+			neighbors = Arrays.copyOf(neighbors, f);
+			fiberContextStarts = Arrays.copyOf(fiberContextStarts, f + 1);
+			fiberContextCounts = Arrays.copyOf(fiberContextCounts, f);
+		}
+		if (q != contexts.length) {
+			contexts = Arrays.copyOf(contexts, q);
+		}
 	}
 
-	private void ensureContexts(int required) {
-		if (required > contexts.length) {
-			contexts = Arrays.copyOf(contexts, grow(contexts.length, required));
-		}
+	private static long payloadBytes(int rows, int fibers, int quads) {
+		// Include the terminal entries of both offset arrays.
+		return 20L * rows + 16L * fibers + 8L * quads + 2L * Integer.BYTES;
 	}
 
 	private static int grow(int current, int required) {

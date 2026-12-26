@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
@@ -24,6 +26,7 @@ import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
@@ -45,6 +48,428 @@ class LmdbNativeStructuralKernelTest {
 	private static final Input C = new Input(2);
 
 	private static final String WORDS = "rdf4j.lmdb.directAdjacency.weightedWords";
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void contiguousRootCountsAvoidWordTraversal() {
+		checkRootSpans(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sharedNoncontiguousRootsUseTheSameRankCoordinates() {
+		checkRootSpans(true);
+	}
+
+	private static void checkRootSpans(boolean shared) {
+		try (var index = spanIndex()) {
+			for (int driver = 0; driver < 3; driver++) {
+				checkSpan(index, shared, Op.JOIN, driver);
+				checkSpan(index, shared, Op.UNION, driver);
+			}
+			for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS, Op.OPTIONAL }) {
+				checkSpan(index, shared, op, 0);
+				checkSpan(index, shared, op, 1);
+			}
+		}
+	}
+
+	private static void checkSpan(ImmutablePagedQuadCsfIndex index, boolean shared, Op op, int driver) {
+		boolean star = op == Op.JOIN || op == Op.UNION;
+		var expr = star
+				? new Binary(Op.JOIN, new Binary(op, new Input((driver + 1) % 3), new Input((driver + 2) % 3)),
+						new Input(driver))
+				: new Binary(op, new Input(driver), new Input(1 - driver));
+		var plan = new LmdbNativeStructuralKernel(expr, star ? 3 : 2, driver, false);
+		int first = op == Op.OPTIONAL ? 3 : star ? 0 : driver;
+		int second = star || op == Op.OPTIONAL ? 1 : 3;
+		if (shared) {
+			// The next four predicates share a domain with holes. The fourth has nonunit weights.
+			first += 7;
+			second += 7;
+		}
+		var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+		assertThat(compiled).isNotSameAs(plan);
+		for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+			try {
+				for (var clip : new int[][] { { 29, 8563 }, { 32, 32 }, { 31, 33 }, { 63, 65 }, { 64, 66 },
+						{ 4095, 4097 }, { 8448, 8706 }, { 8601, 8705 } }) {
+					int from = clip[0];
+					int to = clip[1];
+					var visits = new AtomicInteger();
+					try (var a = spanInput(index, first, from, to, visits);
+							var b = spanInput(index, second, from, to, visits);
+							var c = star ? spanInput(index, shared ? 9 : 2, from, to, visits) : null) {
+						var inputs = new StructuralCountCursor[star ? 3 : 2];
+						if (star) {
+							inputs[driver] = c;
+							inputs[(driver + 1) % 3] = a;
+							inputs[(driver + 2) % 3] = b;
+						} else {
+							inputs[driver] = a;
+							inputs[1 - driver] = b;
+						}
+						var entries = new StructuralCountCursor.CountEntries();
+						inputs[0].countEntries = entries;
+						long expected = 0;
+						long matched = 0;
+						for (int i = from; i < to; i++) {
+							int x = i >= 1 && i < 8449 ? 1 : 0;
+							int y = i >= 65 && i < 8705 ? 1 : 0;
+							int z = i >= 33 && i < 8601 ? 1 : 0;
+							if (shared) {
+								x = x == 1 && i % 16 != 5 ? 1 : 0;
+								y = x;
+								z = x;
+							}
+							int mandatory = driver == 0 ? x : y;
+							int count = switch (op) {
+							case JOIN -> x * y * z;
+							case UNION -> (x + y) * z;
+							case EXISTS -> mandatory * x;
+							case NOT_EXISTS -> mandatory * (1 - x);
+							case OPTIONAL -> x * (2 + i % 2);
+							default -> throw new AssertionError(op);
+							};
+							expected += count;
+							matched += Integer.signum(count);
+						}
+						assertThat(kernel.count(inputs, plan::wide)).as("%s bag", op)
+								.isEqualTo(BigInteger.valueOf(expected));
+						assertThat(entries.rootWordRows).as("%s roots", op).isEqualTo(matched);
+						assertThat(visits.get()).as("%s word advances", op).isZero();
+					}
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void sharedBlocksIgnoreDifferencesBeforeTheClippedRange() {
+		for (boolean mixed : new boolean[] { false, true }) {
+			try (var index = blockIndex(mixed)) {
+				Object first = index.keyDomain(0, 0).directRankIdentity();
+				assertThat(first).isNotNull().isSameAs(index.keyDomain(1, 0).directRankIdentity());
+				assertThat(index.keyDomain(2, 0).directRankIdentity()).isNotNull().isNotSameAs(first);
+				for (var op : new Op[] { Op.JOIN, Op.UNION }) {
+					var plan = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, A, new Binary(op, B, C)), 3, 0,
+							false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							checkBlockStar(index, plan, kernel, op == Op.UNION, 2);
+							checkBlockStar(index, plan, kernel, op == Op.UNION, 3);
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void sharedBlockProofStopsAtTheExclusiveEnd() {
+		for (boolean mixed : new boolean[] { false, true }) {
+			try (var index = blockIndex(mixed)) {
+				// Predicate 3 differs before the first block and at ordinal 12291 in the next block.
+				for (boolean exclude : new boolean[] { false, true }) {
+					var visits = new AtomicInteger();
+					try (var a = spanInput(index, 0, 8195, 12288, visits);
+							var b = spanInput(index, 3, 8195, 12288, visits)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						long expected = exclude ? 0 : 256 * 15 - 3;
+						assertThat(StructuralCountCursor.countLeftWords(new StructuralCountCursor[] { a, b }, 0, false,
+								exclude)).isEqualTo(BigInteger.valueOf(expected));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(expected);
+						assertThat(visits.get()).as("shared middle block word advances").isZero();
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkBlockStar(ImmutablePagedQuadCsfIndex index, LmdbNativeStructuralKernel plan,
+			StructuralCountKernel kernel, boolean union, int third) {
+		var visits = new AtomicInteger();
+		// A and B are identical. C has fewer keys before the clip and may differ in its last covered block.
+		try (var a = spanInput(index, 0, 8192, 12545, visits);
+				var b = spanInput(index, 1, 8192, 12545, visits);
+				var c = spanInput(index, third, 8192, 12545, visits)) {
+			long roots = 272 * 15 + 1;
+			long common = third == 2 ? roots : roots - 1;
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(kernel.count(new StructuralCountCursor[] { a, b, c }, plan::wide))
+					.isEqualTo(BigInteger.valueOf(union ? roots + common : common));
+			assertThat(a.countEntries.rootWordRows).isEqualTo(union ? roots : common);
+			if (third == 2) {
+				assertThat(visits.get()).as("shared block word advances").isZero();
+			} else {
+				assertThat(visits.get()).isPositive();
+			}
+		}
+	}
+
+	private static ImmutablePagedQuadCsfIndex blockIndex(boolean mixed) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(4)) {
+			feedBlocks(sizing, mixed);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedBlocks(builder, mixed);
+				return builder.finishIndex();
+			}
+		}
+	}
+
+	private static void feedBlocks(ImmutablePagedQuadCsfIndex.Builder builder, boolean mixed) {
+		for (int p = 0; p < 4; p++) {
+			for (int i = 1; i <= 8448; i++) {
+				if (i % 16 == 5 || p >= 2 && i < 1024 && i % 4 == 2 || p == 3 && i == 8195) {
+					continue;
+				}
+				builder.beginRow(p, 0, raw(2 * (4096 + i) + (mixed ? i % 2 : 0)));
+				builder.pair(raw(2), 0);
+				builder.endRow();
+			}
+		}
+	}
+
+	@Test
+	void sharedNoncontiguousPairCannotStandInForAThirdDomain() {
+		try (var index = spanIndex()) {
+			// Each interval has 526 full groups of 16 and four common keys. The third predicate
+			// omits a different key in each group, despite identical endpoints and population.
+			long shared = 526L * 15 + 4;
+			long common = 526L * 14 + 4;
+			for (boolean union : new boolean[] { false, true }) {
+				var visits = new AtomicInteger();
+				try (var root = spanInput(index, 7, 29, 8449, visits);
+						var a = spanInput(index, 8, 29, 8449, visits);
+						var b = spanInput(index, 11, 29, 8449, visits)) {
+					root.countEntries = new StructuralCountCursor.CountEntries();
+					assertThat(
+							StructuralCountCursor.countRootWords(new StructuralCountCursor[] { root, a, b }, 0, union))
+									.isEqualTo(BigInteger.valueOf(union ? shared + common : common));
+					assertThat(root.countEntries.rootWordRows).isEqualTo(union ? shared : common);
+					assertThat(visits.get()).isPositive();
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void differentMembershipCountsBoundedSpans() {
+		try (var index = spanIndex()) {
+			for (var op : new Op[] { Op.JOIN, Op.UNION, Op.EXISTS, Op.NOT_EXISTS }) {
+				boolean star = op == Op.JOIN || op == Op.UNION;
+				for (int driver = 0; driver < (star ? 3 : 2); driver++) {
+					var expr = star
+							? new Binary(Op.JOIN,
+									new Binary(op, new Input((driver + 1) % 3), new Input((driver + 2) % 3)),
+									new Input(driver))
+							: new Binary(op, new Input(driver), new Input(1 - driver));
+					var plan = new LmdbNativeStructuralKernel(expr, star ? 3 : 2, driver, false);
+					var compiled = plan.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+					assertThat(compiled).isNotSameAs(plan);
+					for (var kernel : new StructuralCountKernel[] { plan, compiled }) {
+						try {
+							for (int[] clip : new int[][] { { 29, 4096 }, { 63, 65 }, { 102, 104 }, { 8177, 8601 } }) {
+								checkDifferent(index, plan, kernel, op, driver, clip[0], clip[1], 11);
+								if (!star) {
+									checkDifferent(index, plan, kernel, op, driver, clip[0], clip[1], 3);
+								}
+							}
+						} finally {
+							kernel.close();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private static void checkDifferent(ImmutablePagedQuadCsfIndex index, LmdbNativeStructuralKernel plan,
+			StructuralCountKernel kernel, Op op, int driver, int from, int to, int peer) {
+		boolean star = op == Op.JOIN || op == Op.UNION;
+		var visits = new AtomicInteger();
+		try (var root = spanInput(index, 7, from, to, visits);
+				var a = spanInput(index, peer, from, to, visits);
+				var b = star ? spanInput(index, 4, from, to, visits) : null) {
+			var inputs = new StructuralCountCursor[star ? 3 : 2];
+			inputs[driver] = root;
+			inputs[(driver + 1) % inputs.length] = a;
+			if (star) {
+				inputs[(driver + 2) % 3] = b;
+			}
+			inputs[0].countEntries = new StructuralCountCursor.CountEntries();
+			long count = 0;
+			long matched = 0;
+			for (int i = from; i < Math.min(to, 8449); i++) {
+				if (i % 16 == 5) {
+					continue;
+				}
+				int x = peer == 11 && i % 16 == 6 ? 0 : 1;
+				int y = i == 103 ? 0 : 1;
+				int copies = switch (op) {
+				case JOIN -> x * y;
+				case UNION -> x + y;
+				case EXISTS -> x;
+				case NOT_EXISTS -> 1 - x;
+				default -> throw new AssertionError(op);
+				};
+				count += copies;
+				matched += Integer.signum(copies);
+			}
+			assertThat(kernel.count(inputs, plan::wide)).isEqualTo(BigInteger.valueOf(count));
+			assertThat(inputs[0].countEntries.rootWordRows).isEqualTo(matched);
+			assertThat(visits.get()).as("%s bounded word advances", op).isZero();
+		}
+	}
+
+	@Test
+	void alignedSpansClipResourceTagsAndRespectTheWordBudget() {
+		try (var index = blockIndex(true); var other = blockIndex(true)) {
+			// Mixed resource bitmap. The blank node at ordinal 12291 exists only in the driver.
+			int lane = 2 * 12291 + 1;
+			for (int from = lane - 2; from <= lane + 1; from++) {
+				for (int to = from; to <= lane + 3; to++) {
+					try (var root = ranked(index, 0, from, to, null);
+							var peer = ranked(index, 3, from, to, null)) {
+						int missing = from <= lane && lane < to ? 1 : 0;
+						assertThat(root.countAligned(peer, null, false).matches())
+								.isEqualTo(root.exactKeyCount() - missing);
+					}
+				}
+			}
+			int low = 2 * 8192;
+			int high = low + 4097;
+			var cancelled = new IllegalStateException("cancelled");
+			try (var root = ranked(index, 0, low, high, null);
+					var peer = ranked(index, 3, low, high, null);
+					var shortClip = ranked(index, 0, low, high - 1, null);
+					var shifted = ranked(index, 3, low + 1, high - 1, null);
+					var foreign = ranked(other, 3, low, high - 1, null);
+					var interrupted = ranked(index, 3, low, high - 1, () -> {
+						throw cancelled;
+					})) {
+				assertThat(root.countAligned(peer, null, false)).isNull();
+				assertThat(shortClip.countAligned(shifted, null, false)).isNull();
+				assertThat(shortClip.countAligned(foreign, null, false)).isNull();
+				assertThatThrownBy(() -> shortClip.countAligned(interrupted, null, false)).isSameAs(cancelled);
+			}
+		}
+		try (var index = spanIndex();
+				var root = ranked(index, 11, 59, 8192, null);
+				var weighted = ranked(index, 10, 59, 8192, null);
+				var blank = ranked(index, 5, 59, 8192, null);
+				var shiftedBase = ranked(index, 6, 59, 8192, null)) {
+			assertThat(root.countAligned(blank, null, false)).isNull();
+			assertThat(root.countAligned(weighted, shiftedBase, true)).isNull();
+			// The lower blank-node cut excludes the IRI at 29. Each 16-key group loses lanes 5 and 6.
+			assertThat(root.countAligned(weighted, null, false).matches()).isEqualTo(256 * 14 - 26);
+		}
+	}
+
+	private static NativeAdjacency.RootWordCursor.Ranked ranked(ImmutablePagedQuadCsfIndex index, int predicate,
+			int from, int to, Runnable poll) {
+		return (NativeAdjacency.RootWordCursor.Ranked) index.keyDomain(predicate, 0)
+				.openRootWordCursor(raw(from), raw(to), poll);
+	}
+
+	@Test
+	void incompatibleIntervalsKeepExactWordTraversal() {
+		try (var index = spanIndex(); var other = spanIndex()) {
+			checkWordFallback(index, other, 0, 29, 8420); // Another snapshot with identical keys
+			checkWordFallback(index, index, 0, 30, 8419); // Shifted clip
+			checkWordFallback(index, index, 4, 29, 8419); // Interior hole
+			checkWordFallback(index, index, 5, 29, 0); // Blank nodes with the same ordinals
+			checkWordFallback(index, index, 6, 29, 8449 - 4097); // Shifted block base
+		}
+	}
+
+	private static void checkWordFallback(ImmutablePagedQuadCsfIndex index, ImmutablePagedQuadCsfIndex other,
+			int predicate, int from, int expected) {
+		var visits = new AtomicInteger();
+		try (var a = spanInput(index, 0, 29, 8449, visits);
+				var b = spanInput(other, predicate, from, 8449, visits)) {
+			a.countEntries = new StructuralCountCursor.CountEntries();
+			assertThat(StructuralCountCursor.countLeftWords(new StructuralCountCursor[] { a, b }, 0, false, false))
+					.isEqualTo(BigInteger.valueOf(expected));
+			assertThat(a.countEntries.rootWordRows).isEqualTo(expected);
+			assertThat(visits.get()).isPositive();
+		}
+	}
+
+	@Test
+	void clippedRankProofHonorsCancellationAndClose() {
+		try (var index = spanIndex()) {
+			var domain = index.keyDomain(0, 0);
+			var cancelled = new IllegalStateException("cancelled");
+			var words = (NativeAdjacency.RootWordCursor.Ranked) domain.openRootWordCursor(0, -1, () -> {
+				throw cancelled;
+			});
+			try (words) {
+				assertThatThrownBy(words::exactKeyCount).isSameAs(cancelled);
+			}
+			assertThatThrownBy(words::exactKeyCount).isInstanceOf(IllegalStateException.class).isNotSameAs(cancelled);
+			assertThatThrownBy(() -> words.contiguousStart(words)).isInstanceOf(IllegalStateException.class);
+		}
+	}
+
+	private static StructuralCountCursor spanInput(ImmutablePagedQuadCsfIndex index, int predicate,
+			int from, int to, AtomicInteger visits) {
+		var view = mock(NativeAdjacency.class);
+		var domain = index.keyDomain(predicate, 0);
+		long lower = raw(2 * from);
+		long upper = raw(2 * to);
+		var word = spy(domain.openRootWordCursor(lower, upper, null));
+		doAnswer(call -> {
+			visits.incrementAndGet();
+			return call.callRealMethod();
+		}).when(word).advance();
+		when(view.openPageCursor()).thenReturn(mock(AdjacencyPageCursor.class));
+		when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(view.keyCount()).thenReturn(domain.keyCount());
+		when(view.quadCount()).thenReturn(index.quadCount(predicate, 0));
+		when(view.openRootWordCursor(lower, upper, null)).thenReturn(word);
+		return StructuralCountCursor.open(view, lower, upper, false, null);
+	}
+
+	private static ImmutablePagedQuadCsfIndex spanIndex() {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(12)) {
+			feedSpans(sizing);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedSpans(builder);
+				return builder.finishIndex();
+			}
+		}
+	}
+
+	private static void feedSpans(ImmutablePagedQuadCsfIndex.Builder builder) {
+		int[] from = { 1, 65, 33, 1, 1, 1, 4097, 1, 1, 1, 1, 1 };
+		int[] to = { 8449, 8705, 8601, 8449, 8449, 8449, 12545, 8449, 8449, 8449, 8449, 8449 };
+		for (int p = 0; p < from.length; p++) {
+			for (int i = from[p]; i < to[p]; i++) {
+				if (p == 4 && i == 103 || p >= 7 && i % 16 == (p == 11 ? 6 : 5)) {
+					continue;
+				}
+				builder.beginRow(p, 0, raw(2 * i + (p == 5 ? 1 : 0)));
+				int weight = p == 3 || p == 10 ? 2 + i % 2 : 1;
+				for (int k = 1; k <= weight; k++) {
+					builder.pair(raw(2), raw(2 * k));
+				}
+				builder.endRow();
+			}
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
@@ -184,6 +609,33 @@ class LmdbNativeStructuralKernelTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void unitWordStarPreservesUnionMultiplicityAndMatchedRoots() {
+		for (boolean union : new boolean[] { false, true }) {
+			var expr = new Binary(Op.JOIN, new Binary(union ? Op.UNION : Op.JOIN, A, B), C);
+			for (int driver = union ? 2 : 0; driver < 3; driver++) {
+				var program = new LmdbNativeStructuralKernel(expr, 3, driver, false);
+				var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+				assertThat(compiled).isNotSameAs(program);
+				for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+					try (var a = starWord(0b0110, true, 8, 8);
+							var b = starWord(0b1100, true, 8, 8);
+							var c = starWord(0b1110, true, 8, 8)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						var inputs = new StructuralCountCursor[] { a, b, c };
+						assertThat(kernel.count(inputs, program::wide)).isEqualTo(BigInteger.valueOf(union ? 4 : 1));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(union ? 3 : 1);
+						assertThat(a.countEntries.generated).isEqualTo(kernel == program ? 0 : 1);
+					} finally {
+						kernel.close();
+					}
+				}
+			}
+		}
+	}
+
+	@Test
 	void declinedStarDoesNotReadPlaneTotals() {
 		var adjacency = mock(NativeAdjacency.class);
 		var pages = mock(AdjacencyPageCursor.class);
@@ -196,6 +648,60 @@ class LmdbNativeStructuralKernelTest {
 				var c = starWord(0b1110, true, 8, 8)) {
 			assertThat(StructuralCountCursor.countRootWords(new StructuralCountCursor[] { a, b, c }, 2, true))
 					.isNull();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void denseWitnessNeedsOnlyMembershipForUnitDriver() {
+		for (var op : new Op[] { Op.EXISTS, Op.NOT_EXISTS }) {
+			var program = new LmdbNativeStructuralKernel(new Binary(op, A, B), 2, 0, false);
+			var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+			assertThat(compiled).isNotSameAs(program);
+			for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+				try (var a = starWord(0b1110, true, 8, 8); var b = starWord(0b1010, true, 7, 14)) {
+					a.countEntries = new StructuralCountCursor.CountEntries();
+					long expected = op == Op.EXISTS ? 2 : 1;
+					assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+							.isEqualTo(BigInteger.valueOf(expected));
+					assertThat(a.countEntries.rootWordRows).isEqualTo(expected);
+				} finally {
+					kernel.close();
+				}
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	void unitOptionalWitnessPreservesClippedWeightedDriver() {
+		var program = new LmdbNativeStructuralKernel(new Binary(Op.OPTIONAL, A, B), 2, 0, false);
+		var compiled = program.select(Long.MAX_VALUE, LmdbNativeStructuralCount.PARALLEL);
+		assertThat(compiled).isNotSameAs(program);
+		for (StructuralCountKernel kernel : new StructuralCountKernel[] { program, compiled }) {
+			try {
+				for (long clipped : new long[] { 9, -1 }) {
+					var left = mock(NativeAdjacency.RootWordCursor.class);
+					when(left.exactQuadCount()).thenReturn(clipped);
+					if (clipped < 0) {
+						when(left.degree(3)).thenReturn(2L);
+						when(left.degree(4)).thenReturn(3L);
+						when(left.degree(5)).thenReturn(4L);
+					} else {
+						when(left.degree(3)).thenThrow(new AssertionError("read despite exact clipped total"));
+					}
+					try (var a = starWord(left, 0b1110, true, 8, 16); var b = starWord(0b1010, true, 7, 7)) {
+						a.countEntries = new StructuralCountCursor.CountEntries();
+						assertThat(kernel.count(new StructuralCountCursor[] { a, b }, program::wide))
+								.isEqualTo(BigInteger.valueOf(9));
+						assertThat(a.countEntries.rootWordRows).isEqualTo(3);
+					}
+				}
+			} finally {
+				kernel.close();
+			}
 		}
 	}
 
@@ -254,6 +760,32 @@ class LmdbNativeStructuralKernelTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void uniformDegreeOverflowRetainsEveryLane() {
+		var degree = BigInteger.valueOf(Integer.MAX_VALUE);
+		for (boolean union : new boolean[] { false, true }) {
+			try (var a = largeUniformWord(); var b = largeUniformWord(); var c = largeUniformWord()) {
+				var expected = union ? degree.pow(2).multiply(BigInteger.valueOf(6))
+						: degree.pow(3).multiply(BigInteger.valueOf(3));
+				assertThat(StructuralCountCursor.countRootWords(new StructuralCountCursor[] { a, b, c }, 0, union))
+						.isEqualTo(expected);
+			}
+		}
+		try (var a = largeUniformWord(); var b = largeUniformWord()) {
+			assertThat(StructuralCountCursor.countLeftWords(new StructuralCountCursor[] { a, b }, 0, true, false))
+					.isEqualTo(degree.pow(2).multiply(BigInteger.valueOf(3)));
+		}
+	}
+
+	private static StructuralCountCursor largeUniformWord() {
+		var word = mock(NativeAdjacency.RootWordCursor.class);
+		when(word.uniformDegree()).thenReturn(Integer.MAX_VALUE);
+		for (long rank = 3; rank < 6; rank++) {
+			when(word.degree(rank)).thenReturn((long) Integer.MAX_VALUE);
+		}
+		return starWord(word, 0b1110, true, 8, 8L * Integer.MAX_VALUE);
 	}
 
 	private static StructuralCountCursor starWord(long mask, boolean nonempty, long keys, long quads) {

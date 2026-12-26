@@ -150,6 +150,7 @@ def main() -> int:
         "boot_script": sha256_file(GUEST_DIR / "boot-recovery.sh"),
         "runner_source": sha256_file(SCRIPT_DIR / "run_recovery_only.py"),
         "shared_runner_source": sha256_file(SCRIPT_DIR / "runner_common.py"),
+        "vector_probe": sha256_file(SCRIPT_DIR.parent / "java-vector-option.sh"),
     }
     write_json_exclusive(results / "actual-recovery-input-manifest.json", {
         "source_preserved_image": str(inputs["source_image"]),
@@ -226,6 +227,7 @@ def main() -> int:
         "boot_script": GUEST_DIR / "boot-recovery.sh",
         "runner_source": SCRIPT_DIR / "run_recovery_only.py",
         "shared_runner_source": SCRIPT_DIR / "runner_common.py",
+        "vector_probe": SCRIPT_DIR.parent / "java-vector-option.sh",
     }
     source_unchanged = all(sha256_file(path) == source_hashes[name]
                            for name, path in source_paths.items())

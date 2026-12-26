@@ -20,12 +20,59 @@ import java.nio.file.Path;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DistributionAssetsTest {
 
 	private static final Path SCRIPT = Path.of("src", "main", "dist", "bin", "rdf4j-server.sh");
 	private static final Path LOGBACK = Path.of("src", "main", "dist", "config", "logback-spring.xml");
 	private static final Path APP_PROPS = Path.of("src", "main", "dist", "config", "application.properties");
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherUsesVectorModuleWhenAvailable(boolean available, @TempDir Path temp) throws Exception {
+		Path root = Files.createDirectory(temp.resolve("server with spaces"));
+		Path launcher = Files.copy(SCRIPT, Files.createDirectory(root.resolve("bin")).resolve("rdf4j-server.sh"));
+		Path jar = Files.createFile(Files.createDirectory(root.resolve("lib")).resolve("rdf4j-server-boot-test.jar"));
+		Path java = Files.writeString(root.resolve("test java"), """
+				#!/usr/bin/env bash
+				if [[ "$1" == --describe-module && "$2" == jdk.incubator.vector ]]; then
+				  exit "$MODULE_STATUS"
+				fi
+				printf '%s\\n' "$@" > "$ARGUMENTS"
+				""");
+		assertThat(java.toFile().setExecutable(true)).isTrue();
+		Path arguments = root.resolve("arguments");
+		var command = new ProcessBuilder("bash", launcher.toString(), "--server.address=localhost", "two words");
+		var env = command.environment();
+		env.put("JAVA_CMD", java.toString());
+		env.put("MODULE_STATUS", available ? "0" : "1");
+		env.put("ARGUMENTS", arguments.toString());
+		env.put("RDF4J_JAVA_OPTS", "-Dlocal=true -Dextra=true");
+		env.put("JAVA_OPTS", "-Dglobal=true");
+		env.put("RDF4J_DATA_DIR", root.resolve("custom data").toString());
+		env.put("RDF4J_LOG_DIR", root.resolve("logs").toString());
+		env.put("RDF4J_SPRING_CONFIG", root.resolve("custom config").toString());
+		Path output = root.resolve("output");
+		int exit = command.redirectErrorStream(true).redirectOutput(output.toFile()).start().waitFor();
+		assertThat(exit).as("launcher output %s", Files.readString(output)).isZero();
+		var args = Files.readAllLines(arguments);
+		assertThat(args).containsSubsequence("-Dorg.eclipse.rdf4j.appdata.basedir=" + root.resolve("custom data"),
+				"-Dlocal=true", "-Dextra=true", "-Dglobal=true", "-jar", jar.toString(),
+				"--spring.config.additional-location=" + root.resolve("custom config"), "--server.address=localhost",
+				"two words");
+		String module = "--add-modules=jdk.incubator.vector";
+		if (available) {
+			assertThat(args).containsOnlyOnce(module).containsSubsequence(module, "-jar");
+		} else {
+			assertThat(args).doesNotContain(module);
+		}
+	}
 
 	@Test
 	@DisplayName("run script must define sensible defaults")

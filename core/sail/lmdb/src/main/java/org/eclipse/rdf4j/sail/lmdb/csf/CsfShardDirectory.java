@@ -21,14 +21,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class CsfShardDirectory {
 	static final CsfShardDirectory EMPTY = new CsfShardDirectory();
-	static final int MODELED_NODE_BYTES = 128;
+	static final int MODELED_NODE_BYTES = 144;
 
 	private final AtomicInteger owners = new AtomicInteger();
 	final CsfShardDirectory left;
 	final CsfShardDirectory right;
 	// An AVL tree with an int-sized node count has height below 46. Keep the subtree filter
 	// in the same four bytes as the old height field, including on nodes without routes.
-	private final short height;
+	private final byte height;
+	private final boolean integerRows;
 	final short domainHints;
 	final int partition;
 	final CsfShard shard;
@@ -38,6 +39,8 @@ final class CsfShardDirectory {
 	final int pages;
 	final long rows;
 	final long quads;
+	private final long integerLow;
+	private final long integerHigh;
 	final long nativeBytes;
 	final long usedBytes;
 
@@ -45,9 +48,12 @@ final class CsfShardDirectory {
 		left = right = null;
 		shard = null;
 		route = null;
-		height = domainHints = 0;
+		height = 0;
+		domainHints = 0;
+		integerRows = true;
 		size = partition = pages = 0;
 		rows = quads = nativeBytes = usedBytes = 0;
+		integerLow = integerHigh = 0;
 	}
 
 	private CsfShardDirectory(CsfShardDirectory left, int partition, CsfShard shard, CsfShardDirectory right,
@@ -57,7 +63,18 @@ final class CsfShardDirectory {
 		this.right = right;
 		this.shard = shard;
 		this.partition = partition;
-		height = (short) (1 + Math.max(left.height, right.height));
+		height = (byte) (1 + Math.max(left.height, right.height));
+		integerRows = left.integerRows && right.integerRows && shard.integerRunEnd(0) == shard.pageCount();
+		if (integerRows) {
+			var sum = new CsfIntegerSum();
+			sum.add(left.integerLow, left.integerHigh);
+			sum.add(shard.integerLow, shard.integerHigh);
+			sum.add(right.integerLow, right.integerHigh);
+			integerLow = sum.low;
+			integerHigh = sum.high;
+		} else {
+			integerLow = integerHigh = 0;
+		}
 		domainHints = (short) (left.domainHints | right.domainHints
 				| (route == null ? 0 : CsfDomainInterner.hint(route.domain)));
 		size = Math.addExact(left.size + 1, right.size);
@@ -112,6 +129,17 @@ final class CsfShardDirectory {
 		}
 	}
 
+	// Same geometry, so preserve every route, rank, partition and untouched subtree.
+	CsfShardDirectory mapped(int from, CsfShard[] replacements) {
+		if (this == EMPTY || from >= size || from <= -replacements.length) {
+			return this;
+		}
+		int at = left.size - from;
+		return new CsfShardDirectory(left.mapped(from, replacements), partition,
+				at >= 0 && at < replacements.length ? replacements[at] : shard,
+				right.mapped(from - left.size - 1, replacements), route);
+	}
+
 	CsfShardDirectory refreshBytes(int index) {
 		if (index == left.size) {
 			return new CsfShardDirectory(left, partition, shard, right, route);
@@ -126,6 +154,50 @@ final class CsfShardDirectory {
 		}
 		return index < left.size ? with(left.withRoute(index, replacement), right)
 				: with(left, right.withRoute(index - left.size - 1, replacement));
+	}
+
+	// The caller clips to one partition before entering the global directory.
+	boolean sum(CsfIntegerSum total, long from, long to, Runnable poll) {
+		if (poll != null) {
+			poll.run();
+		}
+		if (from == 0 && to == quads) {
+			if (!integerRows) {
+				return false;
+			}
+			total.add(integerLow, integerHigh);
+			return true;
+		}
+		long pivot = left.quads;
+		long end = pivot + shard.quadCount();
+		if (from < pivot && !left.sum(total, from, Math.min(to, pivot), poll)) {
+			return false;
+		}
+		if (from < end && to > pivot
+				&& !shard.sum(total, Math.max(0, from - pivot), Math.min(to, end) - pivot, poll)) {
+			return false;
+		}
+		return to <= end || right.sum(total, Math.max(0, from - end), to - end, poll);
+	}
+
+	// Only subtrees beginning at the next shard and wholly inside the cursor's partition and
+	// page window may contribute their totals. A mixed or clipped parent can still have an eligible left child.
+	CsfShardDirectory integerPrefix(int index, int availableShards, long availablePages) {
+		CsfShardDirectory node = this;
+		while (node.size > 1) {
+			if (index == 0 && node.size <= availableShards && node.pages <= availablePages && node.integerRows) {
+				return node;
+			}
+			if (index < node.left.size) {
+				node = node.left;
+			} else if (index > node.left.size) {
+				index -= node.left.size + 1;
+				node = node.right;
+			} else {
+				break;
+			}
+		}
+		return EMPTY;
 	}
 
 	CsfShardDirectory at(int index) {
@@ -238,7 +310,7 @@ final class CsfShardDirectory {
 
 	/** Bind the containing page in one descent. An overlapping first fence belongs to the earlier head. */
 	boolean bind(ImmutablePagedQuadCsfIndex owner, int partition, long key,
-			ImmutablePagedQuadCsfIndex.LookupCursor cursor) {
+			ImmutablePagedQuadCsfIndex.LookupCursor cursor, long context, Runnable poll) {
 		int firstPage = 0;
 		for (CsfShardDirectory node = this; node != EMPTY;) {
 			CsfShard shard = node.shard;
@@ -250,13 +322,12 @@ final class CsfShardDirectory {
 					|| shard.firstRow() == key && shard.pageIsContinuation(0, key)) {
 				node = node.left;
 			} else {
-				int local = shard.floorPage(key);
+				int local = shard.candidatePage(key);
 				if (local < 0) {
 					return false;
 				}
-				cursor.pageChanged(owner, partition, firstPage + node.left.pages + local,
-						shard.validatedPageAddress(local), shard, local);
-				return true;
+				return owner.bindLookupPage(partition, key, cursor, context, poll, shard, local,
+						firstPage + node.left.pages + local);
 			}
 		}
 		return false;

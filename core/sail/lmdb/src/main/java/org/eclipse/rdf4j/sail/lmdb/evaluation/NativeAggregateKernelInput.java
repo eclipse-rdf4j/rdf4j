@@ -596,7 +596,10 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		long roots = knownRoots >= 0L ? knownRoots : adjacency.keyCount();
 		boolean pages = LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, root);
 		long pageCount = pages ? adjacency.pageCount() : -1L;
-		pages &= pageCount >= 2L && !(pageCount < 2L * workers && roots >= 2L * workers);
+		if (pages) {
+			long minimum = LmdbNativeParallelKernelAggregate.minimumPageUnits(lowered, root, pageCount, workers);
+			pages = pageCount >= 2L && !(pageCount < minimum && roots >= minimum);
+		}
 		long preferred = pages ? pageCount : roots >= 0L ? roots : (long) rows;
 		long maximum = roots < 0L ? Long.MAX_VALUE : Math.max(roots, pages ? pageCount : 0L);
 		var aggregate = (LmdbNativeKernelIr.Aggregate) lowered.kernel.terminal;

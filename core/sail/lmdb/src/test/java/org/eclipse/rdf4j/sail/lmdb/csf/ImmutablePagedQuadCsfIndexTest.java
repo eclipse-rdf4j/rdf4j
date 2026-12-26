@@ -35,6 +35,56 @@ class ImmutablePagedQuadCsfIndexTest {
 	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
 
 	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "1")
+	void directoryProofTracksSubtypeReplacementAndPinnedReaders() {
+		checkSubtypeReplacement(ValueIds.T_ORD_LONG);
+		checkSubtypeReplacement(ValueIds.T_ORD_BYTE);
+	}
+
+	private void checkSubtypeReplacement(int subtype) {
+		var budget = new TrackingBudget();
+		long value = ValueIds.ORDERED_BIAS + 3073;
+		long original = ValueIds.createId(ValueIds.T_ORD_INTEGER, value);
+		long alternate = ValueIds.createId(subtype, value);
+		var swap = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { true, false },
+				new long[][] { {}, { 258, 386 } }, new long[][] { {}, { 0, 0 } });
+		var restore = new Updates(new int[2], new long[] { original, alternate }, new boolean[] { false, true },
+				new long[][] { { 258 }, {} }, new long[][] { { 0 }, {} });
+		try (var source = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < 7168; i++) {
+				builder.beginRow(0, 0, ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + i));
+				builder.pair(258, 0);
+				builder.endRow();
+			}
+		}), budget);
+				var mixed = source.rewrite(1, swap, budget).index();
+				var repaired = mixed.rewrite(1, restore, budget).index()) {
+			for (var index : List.of(source, repaired)) {
+				var pages = index.keyDomain(0, 0).pageCursor();
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(7);
+				assertThat(pages.quads()).isEqualTo(7168);
+				assertThat(pages.advance()).isFalse();
+			}
+			var pages = mixed.keyDomain(0, 0).pageCursor();
+			if (subtype == ValueIds.T_ORD_LONG) {
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(7);
+				assertThat(pages.quads()).isEqualTo(7169);
+			} else {
+				// The replacement value 3073 cannot be represented by xsd:byte.
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+				assertThat(pages.quads()).isEqualTo(3072);
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isZero();
+				assertThat(pages.advance()).isTrue();
+				assertThat(pages.quads()).isEqualTo(1025);
+				assertThat(pages.tryAdvanceIntegerShard((min, max) -> 1)).isEqualTo(3);
+				assertThat(pages.quads()).isEqualTo(3072);
+			}
+			assertThat(pages.advance()).isFalse();
+		}
+		assertThat(budget.liveBytes.get()).isZero();
+	}
+
+	@Test
 	void shardKeepsSuccessiveRootAndDegreeVectorsTogetherAcrossPayloads() {
 		List<Row> rows = new ArrayList<>();
 		for (int i = 0; i < 4096; i++) {
@@ -847,6 +897,15 @@ class ImmutablePagedQuadCsfIndexTest {
 				new Row(hub + 256, new long[] { id(1, 90) }, new long[1])));
 		try (var index = buildFragments(0, 0, fragments, continuations)) {
 			var domain = index.keyDomain(0, 0);
+			long decoded = CompactCsfPageReader.DECODES.sum();
+			assertThat(domain.pageAtKeyOrdinal(1)).isZero();
+			assertThat(domain.pageAtKeyOrdinal(2)).isEqualTo(65);
+			assertThat(domain.pageUniqueRows(0)).isEqualTo(2);
+			for (int page = 1; page <= 64; page++) {
+				assertThat(domain.pageUniqueRows(page)).isZero();
+			}
+			assertThat(domain.pageUniqueRows(65)).isEqualTo(2);
+			assertThat(CompactCsfPageReader.DECODES.sum()).isEqualTo(decoded);
 			long[] roots = new long[2];
 			long[] counts = new long[2];
 			for (int batch : new int[] { 1, 2 }) {
@@ -2865,6 +2924,17 @@ class ImmutablePagedQuadCsfIndexTest {
 					sizes.add(pages.roots());
 				}
 				assertThat(sizes).containsExactly(513, 513, 256);
+				long decoded = CompactCsfPageReader.DECODES.sum();
+				var updated = edited.keyDomain(0, 0);
+				assertThat(updated.pageAtKeyOrdinal(512)).isZero();
+				assertThat(updated.pageAtKeyOrdinal(513)).isOne();
+				assertThat(updated.pageAtKeyOrdinal(1026)).isEqualTo(2);
+				assertThat(updated.pageUniqueRows(1)).isEqualTo(513);
+				var original = source.keyDomain(0, 0);
+				assertThat(original.pageAtKeyOrdinal(513)).isZero();
+				assertThat(original.pageAtKeyOrdinal(1026)).isOne();
+				assertThat(original.pageUniqueRows(1)).isEqualTo(256);
+				assertThat(CompactCsfPageReader.DECODES.sum()).isEqualTo(decoded);
 				assertThat(edited.keyDomain(0, 0).keyAt(399)).isEqualTo(id(1, 799));
 				assertThat(edited.keyDomain(0, 0).keyAt(401)).isEqualTo(id(1, 801));
 				assertThat(source.keyDomain(0, 0).keyAt(399)).isEqualTo(id(1, 800));

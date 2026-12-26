@@ -25,8 +25,11 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -88,6 +91,92 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 	}
 
 	@Test
+	void learnedIncomingMaskReducesOnlyExpectedSerialFilterWork(@TempDir Path dir) throws Exception {
+		checkLearnedPrefix(dir, 4096);
+	}
+
+	@Test
+	void learnedDenseBlockPricesEverySurvivingBatch(@TempDir Path dir) throws Exception {
+		checkLearnedPrefix(dir, 64 * 1024);
+	}
+
+	private static void checkLearnedPrefix(Path dir, int objects) throws Exception {
+		var store = new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var vf = connection.getValueFactory();
+			IRI id = vf.createIRI(NS, "id");
+			IRI tag = vf.createIRI(NS, "tag");
+			connection.begin();
+			for (int i = 0; i < objects; i++) {
+				IRI subject = vf.createIRI(NS, "s" + i);
+				connection.add(subject, id, vf.createLiteral((i < 4096 ? "GrO0824-" : "GrO0824-x") + i));
+				connection.add(subject, tag, id);
+				connection.add(subject, tag, tag);
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <" + id + "> ?id . ?s <" + tag
+					+ "> ?tag . FILTER(CONTAINS(LCASE(STR(?id)), '0824-33')) }";
+			Captured first = countQuote(connection, body);
+			var train = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?id" + body);
+			train.setIncludeInferred(false);
+			train.setLmdbResultCacheRequested(false);
+			train.setForcedLmdbExecutionStrategy("factorizedRows");
+			try (var rows = train.evaluate()) {
+				assertThat(rows.stream().count()).isEqualTo(222L);
+			}
+			assertThat(train.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+			Captured learned = countQuote(connection, body);
+			int dispatch = Feature.INTERPRETED_ROW.ordinal();
+			assertThat(first.expectedFeatures()[dispatch]).isPositive();
+			assertThat(first.expectedFeatures()[dispatch]).as("cold dictionary batches").isLessThan((double) objects);
+			assertThat(first.highFeatures()[dispatch]).isGreaterThanOrEqualTo((double) objects);
+			assertThat(learned.expectedFeatures()[dispatch]).isLessThan(first.expectedFeatures()[dispatch]);
+			assertThat(learned.highFeatures()[dispatch]).isEqualTo(first.highFeatures()[dispatch]);
+			assertThat(learned.expectedNanos()).isLessThan(first.expectedNanos());
+			if (objects == 64 * 1024) {
+				// All 111 matching IDs lie in the first four pages, before the first old sample.
+				// Each batch pays one dispatch plus STR, LCASE and CONTAINS.
+				int unitsPerBatch = 4;
+				assertThat(first.expectedFeatures()[dispatch]).as("cold scalar work")
+						.isEqualTo((double) objects / LmdbNativeValueCodec.DictionaryBatch.WIDTH * unitsPerBatch);
+				assertThat(learned.expectedFeatures()[dispatch] / unitsPerBatch).as("residual batches").isEqualTo(4D);
+				int decoded = Feature.DECODED_ROW.ordinal();
+				// STR contributes a separate scalar decode per dispatch in both quotes.
+				double scalarDelta = (first.expectedFeatures()[dispatch] - learned.expectedFeatures()[dispatch])
+						/ unitsPerBatch;
+				assertThat(first.expectedFeatures()[decoded] - learned.expectedFeatures()[decoded] - scalarDelta)
+						.as("all object checks covered, including the 111 matching IDs")
+						.isEqualTo((double) objects);
+				assertThat(learned.highFeatures()[decoded]).isEqualTo(first.highFeatures()[decoded]);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static Captured countQuote(SailRepositoryConnection connection, String body) throws Exception {
+		List<CapturedDecision> decisions = new ArrayList<>();
+		var query = (SailTupleQuery) connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + body);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var capture = LmdbNativeDecisionTestAccess.captureGroups(decisions); var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("222");
+			assertThat(rows.hasNext()).isFalse();
+		}
+		return decisions.stream()
+				.filter(d -> d.point().equals("GROUP"))
+				.flatMap(d -> d.candidates().stream())
+				.filter(c -> c.id().equals(LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL) && c.admitted())
+				.findFirst()
+				.orElseThrow();
+	}
+
+	@Test
 	void prefixWitnessQuotesOneDispatchPerPrefixRow() throws Exception {
 		Captured control = quote("", (long) DOCUMENTS * REFERENCES);
 		assertThat(control.expectedFeatures()[Feature.INTERPRETED_ROW.ordinal()]).isZero();
@@ -115,6 +204,36 @@ class LmdbNativeFactorizedTailFilterQuoteTest {
 		LmdbNativeCostVector quote = tailQuote(gate, false);
 		assertThat(quote.expected(Feature.INTERPRETED_ROW)).isEqualTo(PREFIX_ROWS);
 		assertThat(quote.high(Feature.INTERPRETED_ROW)).isGreaterThanOrEqualTo(PREFIX_ROWS);
+	}
+
+	@Test
+	void rowCountBranchFiltersPriceTheActualMemoKey() {
+		for (boolean wider : new boolean[] { false, true }) {
+			StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L)
+					.predicate(2L, BRANCH_DEGREE, 2L);
+			RowState row = row(source);
+			MaskedFilter filter = new MaskedFilter(candidate -> false, wider ? 6L : 4L);
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] {
+					edge(0, 1L, 1, PREFIX_ROWS), edge(0, 2L, 2, 2D * BRANCH_DEGREE)
+			}, new MaskedFilter[] { filter });
+			var ordered = plan.deriveExplicit(row.boundMask(), plan.children);
+			var rows = LmdbNativeFactorizedRows.tryCreate(plan, ordered, row, row.boundMask(), new int[] { 0, 1 },
+					false);
+			assertThat(rows).isNotNull();
+			try {
+				assertThat(rows.branches[0].role).isEqualTo(LmdbNativeFactorizedRows.ROLE_COUNT);
+				assertThat(rows.branches[0].keySlots).hasSize(wider ? 2 : 1);
+				double expected = (wider ? PREFIX_ROWS : 2D) * BRANCH_DEGREE;
+				assertThat(rows.physicalProfile(row).vector().expected(Feature.INTERPRETED_ROW))
+						.as("predicate evaluation per candidate with widened key %s", wider)
+						.isEqualTo(expected);
+				assertThat(rows.orderedCostVector(row, Long.MAX_VALUE, PREFIX_ROWS).expected(Feature.INTERPRETED_ROW))
+						.isEqualTo(expected);
+			} finally {
+				rows.branches[0].close();
+				row.memoryScope.close();
+			}
+		}
 	}
 
 	@Test

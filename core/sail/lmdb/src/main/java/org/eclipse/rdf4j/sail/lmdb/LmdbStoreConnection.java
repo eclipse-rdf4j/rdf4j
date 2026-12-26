@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
@@ -425,7 +426,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	@Override
 	protected TupleExpr getTupleExprForExplanation(TupleExpr tupleExpr) {
 		ExplainTupleExprCapture capture = explainTupleExprCapture.get();
-		return capture == null || capture.tupleExpr == null ? tupleExpr : capture.tupleExpr;
+		if (capture == null || capture.tupleExpr == null) {
+			return tupleExpr;
+		}
+		return capture.report();
 	}
 
 	@Override
@@ -1174,7 +1178,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		TupleExpr expression = (TupleExpr) tupleExpr.clone();
 		boolean repeatable = hasRepeatableQueryInputs(expression);
 		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
-				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred)
+				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred,
+						lmdbStore.getQueryExecutionPolicy())
 				: null;
 		long cacheRevision = 0L;
 		if (cacheKey != null) {
@@ -1202,7 +1207,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		// containers of its own, as every attempt used to.
 		AtomicBoolean firstAttempt = new AtomicBoolean(true);
 		// A reopened attempt belongs to this evaluation even when another query is active on the calling thread.
-		LmdbRuntimeProperties properties = new LmdbRuntimeProperties();
+		LmdbRuntimeProperties properties = explanationCapture != null && expression.isRuntimeTelemetryEnabled()
+				? new LmdbRuntimeProperties(explanationCapture::digitPostingOpened, explanationCapture.postings)
+				: new LmdbRuntimeProperties();
 		ReplayFactory<BindingSet> factory = valueScope -> {
 			// Replays can start during consumption, after the repository restored the caller's context.
 			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder.get();
@@ -4132,6 +4139,34 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private static final class ExplainTupleExprCapture {
 		private volatile TupleExpr tupleExpr;
+		private final LmdbPostingTelemetry postings = new LmdbPostingTelemetry();
+		private long digitOpens;
+		private long digitIds;
+		private long digitEmpty;
+
+		// Workers share this evaluation's settings. Record the physical base list before any
+		// corrections or visibility checks. An empty list need not imply an empty query result.
+		private synchronized void digitPostingOpened(int ids) {
+			digitOpens++;
+			digitIds += ids;
+			if (ids == 0) {
+				digitEmpty++;
+			}
+		}
+
+		private synchronized TupleExpr report() {
+			TupleExpr expression = tupleExpr;
+			if (expression.isRuntimeTelemetryEnabled()) {
+				TupleExpr target = expression instanceof QueryRoot root ? root.getArg() : expression;
+				postings.report(target);
+				if (digitOpens > 0) {
+					target.setLongMetricActual("lexicalDigitPostingOpensActual", digitOpens);
+					target.setLongMetricActual("lexicalDigitPostingIdsActual", digitIds);
+					target.setLongMetricActual("lexicalDigitPostingEmptyActual", digitEmpty);
+				}
+			}
+			return expression;
+		}
 	}
 
 	private record ReplayPlan<T>(ReplayFactory<T> factory, long generation,

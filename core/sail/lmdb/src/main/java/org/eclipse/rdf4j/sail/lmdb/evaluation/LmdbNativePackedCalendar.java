@@ -100,10 +100,10 @@ public final class LmdbNativePackedCalendar {
 		};
 	}
 
-	private record ComparisonKey(int type, int zone, long key) {
+	record ComparisonKey(int type, int zone, long key) {
 	}
 
-	private static ComparisonKey comparisonKey(DecodedValue constant) {
+	static ComparisonKey comparisonKey(DecodedValue constant) {
 		long id = constant.packedCalendarId();
 		if (id != 0L) {
 			int type = ValueIds.getIdType(id);
