@@ -1,6 +1,8 @@
 # Structural scan occupancy on Wikidata Truthy
 
-**Nine workers ran out of eligible ranges while three continued scanning SPOC.** This happened in both 12-worker builds on 25 December 2026. More POSC workers would leave the same outgoing bottleneck. The first experiment worth running is to fund a fourth general worker and rebalance the outgoing cuts.
+**Nine workers ran out of eligible ranges while three continued scanning SPOC.** This happened in both 12-worker builds on 25 December 2026. More POSC workers would leave the same outgoing bottleneck.
+
+The [26 December comparison on a 10% sample](psoc-823b8a9f.md) tested a different way to spread the outgoing work. Replacing SPOC with PSOC cut mean structural build time by 17.7% across two pairs, with a longer initial import. The experiments below remain relevant to stores that retain SPOC.
 
 ## Measurement
 
