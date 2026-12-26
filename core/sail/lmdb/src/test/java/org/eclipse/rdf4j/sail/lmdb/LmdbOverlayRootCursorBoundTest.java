@@ -136,8 +136,27 @@ class LmdbOverlayRootCursorBoundTest {
 			header[1] = 1;
 			assertThat(base.installIriPage(PREDICATE, PLANE, 7, header, 0)).isTrue();
 			base.publishTrigramMatches(ordinal, PLANE, 7, 1, new long[16], 1024);
-			// The last stratum covers 1025 keys. Its midpoint falls on page 7, not the singleton page 8.
-			assertThat(base.estimatedTrigramRejection(ordinal, 1)).isEqualTo(1025.0 / 8193);
+			// All nine pages fit in one membership block. The last key needs independent verification.
+			var single = base.estimatedTrigramWork(ordinal, 1);
+			long[] mask = new long[16];
+			for (int page = 0; page < 7; page++) {
+				assertThat(base.installIriPage(PREDICATE, PLANE, page, header, 0)).isTrue();
+				base.publishTrigramMatches(ordinal, PLANE, page, 1, new long[16], 1024);
+			}
+			assertThat(base.installIriPage(PREDICATE, PLANE, 8, header, 0)).isTrue();
+			var partial = base.estimatedTrigramWork(ordinal, 1);
+			assertThat(base.copyTrigramMatches(ordinal, PLANE, 8, 1, mask, 1)).isFalse();
+			base.publishTrigramMatches(ordinal, PLANE, 8, 1, new long[] { 1L }, 1);
+			var complete = base.estimatedTrigramWork(ordinal, 1);
+			assertThat(base.copyTrigramMatches(ordinal, PLANE, 8, 1, mask, 1)).isTrue();
+			assertThat(mask[0]).isEqualTo(1L);
+
+			assertThat(partial.covered()).isEqualTo(8192.0 / 8193);
+			assertThat(partial.rejected()).isEqualTo(8192.0 / 8193);
+			assertThat(complete.covered()).isEqualTo(1.0);
+			assertThat(complete.rejected()).isEqualTo(8192.0 / 8193);
+			assertThat(single.covered()).isEqualTo(1024.0 / 8193);
+			assertThat(single.rejected()).isEqualTo(1024.0 / 8193);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

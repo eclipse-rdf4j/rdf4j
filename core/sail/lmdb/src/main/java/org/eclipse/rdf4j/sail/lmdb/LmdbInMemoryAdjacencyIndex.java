@@ -766,7 +766,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		// A continuation contributes zero heads. Full density rules it out, as does one quad per key.
 		// Range cuts can leave several short pages. Count every covered block when it fits the lock budget,
 		// but keep the density requirement for extrapolating from sampled blocks.
-		if (pages >= LEXICAL_GROUP_PAGES && (keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS
+		if (pages > limit && (keys > (pages - 1) * LmdbLexicalMembership.MAX_ROWS
 				|| pages <= (long) limit * LEXICAL_GROUP_PAGES && domain.quadsBeforeKey(keys) == keys)) {
 			return denseTrigramWork(current, slot, key, pages, keys, limit);
 		}
