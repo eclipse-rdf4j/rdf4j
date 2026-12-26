@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
@@ -435,6 +436,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	boolean closed;
 	private final PatternPlan labels;
 	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	private LmdbNativeLexicalCandidates.MembershipFilter membership;
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row) {
 		this(arg, filter, row, LmdbNativeSpecialization.allSlotsMask(row.slots.length));
@@ -479,13 +481,31 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
-			if (observedRows == 0 && labels != null && activeHashJoin()) {
+			boolean first = observedRows == 0 && labels != null && activeHashJoin();
+			observedRows += batch.selectedCount;
+			if (first) {
+				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);
+			}
+			if (membership != null) {
+				if (membership.screen(batch, labels.o.slot, row, filter)) {
+					NativeBatch.FILTER_BATCHES.incrementAndGet();
+					if (batch.selectedCount > 0) {
+						return batch.selectedCount;
+					}
+					continue;
+				}
+				// Untouched input. Stop probing a partially covered domain and price the ordinary posting.
+				var declined = membership;
+				membership = null;
+				declined.close();
+				first = true;
+			}
+			if (first) {
 				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
 				if (posting != null) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 				}
 			}
-			observedRows += batch.selectedCount;
 			if (posting != null) {
 				posting.screen(batch, labels.o.slot, row, filter);
 				if (batch.selectedCount == 0) {
@@ -530,9 +550,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		} finally {
 			System.arraycopy(entrySlots, 0, row.slots, 0, entrySlots.length);
 			row.recomputeBoundMask();
-			if (posting != null) {
-				posting.close();
-			}
+			failure = KernelRuntime.closeResource(membership, failure);
+			failure = KernelRuntime.closeResource(posting, failure);
 		}
 		if (failure instanceof RuntimeException runtimeException) {
 			throw runtimeException;

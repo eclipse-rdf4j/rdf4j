@@ -32,10 +32,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDoma
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -88,6 +90,115 @@ final class LmdbNativeLexicalCandidates {
 					stream == null ? "lexicalIncompleteWithoutStreamActual" : "lexicalIncompleteWithStreamActual", 1);
 		}
 		return stream;
+	}
+
+	/** Exact learned outcomes on a fresh object slot. No selection changes until the entire batch is covered. */
+	static final class MembershipFilter implements AutoCloseable {
+		private final MaskTree mask;
+		private final Reservation memory;
+		private final NativeProbe probe;
+		private final NativeAdjacency view;
+		private final long[] memo = new long[2 * PostingFilter.WINDOW];
+		private final int[] accepted;
+
+		private MembershipFilter(MaskTree mask, Reservation memory, NativeProbe probe, NativeAdjacency view,
+				int capacity) {
+			this.mask = mask;
+			this.memory = memory;
+			this.probe = probe;
+			this.view = view;
+			accepted = new int[capacity];
+		}
+
+		static MembershipFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				NativeBatch first) throws IOException {
+			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.directLmdbSweep
+					|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			MaskTree mask = LmdbNativeStructuralFilter.learnedMask(pattern, filter, row);
+			if (mask == null) {
+				return null;
+			}
+			long bytes = 65536L + 256 + 2L * PostingFilter.WINDOW * Long.BYTES + (long) first.capacity * Integer.BYTES;
+			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+			if (memory == null) {
+				return null;
+			}
+			NativeProbe probe = null;
+			NativeAdjacency view = null;
+			try {
+				probe = row.source.newProbe(row.cursorCancellation());
+				view = probe.adjacency(pattern.p.constant, false);
+				if (view != null) {
+					return new MembershipFilter(mask, memory, probe, view, first.capacity);
+				}
+			} catch (IOException | RuntimeException | Error failure) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, memory, failure), failure);
+				throw failure;
+			}
+			KernelRuntime.rethrowCloseFailure(release(null, probe, memory, null));
+			return null;
+		}
+
+		boolean screen(NativeBatch batch, int slot, RowState row, NativeBooleanFilter filter) {
+			if (batch.selectedCount > accepted.length) {
+				return false;
+			}
+			int kept = 0;
+			int probes = 0;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				if ((i & (PostingFilter.WINDOW - 1)) == 0) {
+					Arrays.fill(memo, 0);
+				}
+				row.cancellation.poll(i);
+				int physical = batch.selection[i];
+				long id = batch.get(slot, physical);
+				if (id <= 0) {
+					return false;
+				}
+				int index = PostingFilter.find(memo, id);
+				if (memo[index] == 0) {
+					int decision = mask.probe(view, id);
+					probes++;
+					if (decision == 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual",
+								probes);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipMissesActual", 1);
+						return false;
+					}
+					memo[index] = decision > 0 ? id : -id;
+				}
+				if (memo[index] > 0) {
+					accepted[kept++] = physical;
+				}
+			}
+			row.cursorCancellation().checkpointNow();
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", probes);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", batch.selectedCount);
+			if (kept > 0) {
+				filter.recordPageOutcome(true, kept);
+			}
+			if (kept < batch.selectedCount) {
+				filter.recordPageOutcome(false, batch.selectedCount - kept);
+				System.arraycopy(accepted, 0, batch.selection, 0, kept);
+				batch.selectedCount = kept;
+			}
+			return true;
+		}
+
+		private static Throwable release(NativeAdjacency view, NativeProbe probe, Reservation memory,
+				Throwable failure) {
+			failure = KernelRuntime.closeResource(view, failure);
+			failure = KernelRuntime.closeResource(probe, failure);
+			return KernelRuntime.closeResource(memory, failure);
+		}
+
+		@Override
+		public void close() {
+			KernelRuntime.rethrowCloseFailure(release(view, probe, memory, null));
+		}
 	}
 
 	/** One necessary gram for repeated bound probes. Collisions and stale positives require the original filter. */

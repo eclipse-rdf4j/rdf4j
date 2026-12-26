@@ -62,6 +62,85 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
 	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void learnedPositionsScreenHashBatchesAfterTheJoin(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var actual = repository.getConnection(); var generic = oracle.getConnection()) {
+			var vf = actual.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var member = vf.createIRI("urn:member");
+			var company = vf.createIRI("urn:company");
+			var graph = vf.createIRI("urn:g");
+			var connections = List.of(actual, generic);
+			actual.begin();
+			generic.begin();
+			for (int i = 0; i < 12288; i++) {
+				var item = vf.createIRI("urn:i" + i);
+				boolean hit = i < 8192 && i % 128 == 127;
+				var value = vf.createLiteral((hit ? "가붷" : "other") + i, "ko");
+				for (var connection : connections) {
+					connection.add(item, label, value);
+					if (i < 8192) {
+						connection.add(item, member, company);
+					}
+					if (i == 127) {
+						connection.add(item, member, company, graph);
+						connection.add(item, label, value, graph);
+					}
+				}
+			}
+			actual.commit();
+			generic.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?item <urn:label> ?label FILTER(CONTAINS(STR(?label),'가붷'))";
+			var seed = (SailTupleQuery) actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+			seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = seed.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("65");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+
+			String query = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . " + body + " }";
+			var expected = reference(generic, query);
+			assertThat(expected).hasSize(67);
+			assertThat(expected).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
+			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+			LmdbNativeHashJoin.queryMemoryOverride = budget;
+			String work = verifyHash(actual, query, expected);
+			assertThat(budget.usedBytes()).isZero();
+			assertThat(work).contains("lexicalMembershipProbesActual=")
+					.contains("lexicalMembershipRowsActual=")
+					.doesNotContain("lexicalMembershipMissesActual=")
+					.doesNotContain("lexicalCandidateScansActual=")
+					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+
+			// A newly visible object has no learned coordinate. Its absence must not mean false.
+			for (var connection : connections) {
+				connection.add(vf.createIRI("urn:i1"), label, vf.createLiteral("가붷-new", "ko"));
+			}
+			var fresh = reference(generic, query);
+			assertThat(fresh).hasSize(68);
+			verifyHash(actual, query, fresh);
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")
+	@SetSystemProperty(key = LmdbNativeHashJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeHashJoin.MIN_ROWS_PROPERTY, value = "1")
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "true")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void pricesSurvivingKeysAndSkipsRefusedHashBuilds(@TempDir File directory) {
