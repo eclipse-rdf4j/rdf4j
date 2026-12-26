@@ -2121,16 +2121,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (!distinct && !correlatedEntry && direct == null && offset > 0 && limit > 0
 					&& !row.encounterOrderRequired && !row.directLmdbSweep && arg instanceof ExtensionPlan extension
 					&& extension.arg instanceof PatternPlan pattern && plainParallelPagePattern(pattern)
-					&& extension.copies.length == 1 && LmdbNativeKernelLowering.outputModsEnabled()
-					&& LmdbNativeKernelIr.resumableEnabled()) {
-				var copy = extension.copies[0];
-				if (copy.computed != null && copy.encounterOrderReplaySafe && copy.computed.workerBindable()
-						&& copy.computed.scalarPlan().effect() == EffectClass.PURE
-						&& Long.bitCount(copy.computed.requiredMask()) == 1
-						&& Arrays.stream(sourceSlots).anyMatch(slot -> slot == copy.targetSlot)) {
-					arbiter.offer(() -> proposeSlicedBind(row, extension, false));
-					arbiter.offer(() -> proposeSlicedBind(row, extension, true));
-				}
+					&& LmdbNativeKernelLowering.outputModsEnabled() && LmdbNativeKernelIr.resumableEnabled()
+					&& independentOutputBinds(extension)) {
+				arbiter.offer(() -> proposeSlicedBind(row, extension, false));
+				arbiter.offer(() -> proposeSlicedBind(row, extension, true));
 			}
 		}
 		if (distinctPlan != null && distinct && orderSlots.length == 0
@@ -2651,6 +2645,23 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			metrics.deferStrategy(originalExpr, factorized.describeEngagement());
 		}
 		return NativeUnorderedInput.factorized(row, cursor, factorized, metrics);
+	}
+
+	private boolean independentOutputBinds(ExtensionPlan extension) {
+		long projected = 0L;
+		for (int slot : sourceSlots) {
+			projected |= 1L << slot;
+		}
+		for (var copy : extension.copies) {
+			if (copy.computed == null || !copy.encounterOrderReplaySafe || !copy.computed.workerBindable()
+					|| copy.computed.scalarPlan().effect() != EffectClass.PURE
+					|| Long.bitCount(copy.computed.requiredMask()) != 1
+					|| (copy.computed.requiredMask() & extension.arg.producedMask()) == 0L
+					|| (projected & (1L << copy.targetSlot)) == 0L) {
+				return false;
+			}
+		}
+		return extension.copies.length > 0;
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeSlicedBind(RowState row, ExtensionPlan extension,

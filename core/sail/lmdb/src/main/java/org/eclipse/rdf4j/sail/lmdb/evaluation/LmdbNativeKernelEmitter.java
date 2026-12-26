@@ -1533,8 +1533,15 @@ final class LmdbNativeKernelEmitter {
 						.append("    private int cap;\n")
 						.append("    private boolean full;\n")
 						.append("    private boolean done;\n");
-				if (kernel.slicedBind != null) {
-					source.append("    private long slicedValue;\n    private boolean slicedPending;\n");
+				if (kernel.slicedBinds != null) {
+					for (BindHook bind : kernel.slicedBinds) {
+						source.append("    private long slicedValue")
+								.append(bind.dstCol)
+								.append(";\n")
+								.append("    private boolean slicedPending")
+								.append(bind.dstCol)
+								.append(";\n");
+					}
 				}
 				if (kernel.terminal.mods.offset != 0 || kernel.terminal.mods.limit >= 0) {
 					source.append("    private long streamSkipped;\n    private long streamReturned;\n");
@@ -2876,18 +2883,30 @@ final class LmdbNativeKernelEmitter {
 							.append(emit.mods.limit)
 							.append("L) { done = full = true; return; }\n");
 				}
-				BindHook bind = kernel.slicedBind;
-				if (bind != null) {
-					source.append("        if (slicedPending) {\n")
-							.append("            workCounters.recordBind();\n")
-							.append("            slicedValue = hooks.computeBind(")
-							.append(bind.bindId)
-							.append(", slicedValue, -1L);\n")
-							.append("            slicedPending = false;\n")
-							.append("        }\n")
-							.append("        v")
-							.append(bind.dstCol)
-							.append(" = slicedValue;\n");
+				if (kernel.slicedBinds != null) {
+					for (BindHook bind : kernel.slicedBinds) {
+						int col = bind.dstCol;
+						source.append("        if (slicedPending")
+								.append(col)
+								.append(") {\n")
+								.append("            workCounters.recordBind();\n")
+								.append("            slicedValue")
+								.append(col)
+								.append(" = hooks.computeBind(")
+								.append(bind.bindId)
+								.append(", slicedValue")
+								.append(col)
+								.append(", -1L);\n")
+								.append("            slicedPending")
+								.append(col)
+								.append(" = false;\n")
+								.append("        }\n")
+								.append("        v")
+								.append(col)
+								.append(" = slicedValue")
+								.append(col)
+								.append(";\n");
+					}
 				}
 				source.append("        int base = sinkRows * ").append(stride).append(";\n");
 				for (int i = 0; i < emit.cols.length; i++) {
@@ -11089,13 +11108,17 @@ final class LmdbNativeKernelEmitter {
 						.append(next(nextTemplate, indent));
 			} else if (node instanceof BindHook) {
 				BindHook bind = (BindHook) node;
-				if (bind == kernel.slicedBind) {
+				if (kernel.slicedBinds != null) {
 					body.append(indent)
-							.append("slicedValue = ")
+							.append("slicedValue")
+							.append(bind.dstCol)
+							.append(" = ")
 							.append(bind.args[0].token())
 							.append(";\n")
 							.append(indent)
-							.append("slicedPending = true;\n")
+							.append("slicedPending")
+							.append(bind.dstCol)
+							.append(" = true;\n")
 							.append(next(nextTemplate, indent));
 					return;
 				}

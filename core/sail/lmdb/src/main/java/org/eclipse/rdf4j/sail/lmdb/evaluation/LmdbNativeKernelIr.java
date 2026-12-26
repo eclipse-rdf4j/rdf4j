@@ -3918,29 +3918,39 @@ final class LmdbNativeKernelIr {
 		 * intermediate one first.
 		 */
 		final boolean resumable;
-		final BindHook slicedBind;
+		final BindHook[] slicedBinds;
 		private final String shapeKey;
 
-		/** Only the row sink observes this register. The producer still controls the bind activation grain. */
-		private BindHook slicedOutputBind() {
+		/** Each hook reads only a producer register. Only the row sink may observe its result. */
+		private BindHook[] slicedOutputBinds() {
 			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null
-					|| emit.mods.offset == 0 || pipeline.size() != 2
+					|| emit.mods.offset == 0 || pipeline.size() < 2 || pipeline.size() > Long.SIZE + 1
 					|| !(pipeline.getFirst() instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.ctxActive()
-					|| keys.sipDriven || keys.valueCol < 0 || !(pipeline.getLast() instanceof BindHook bind)
-					|| bind.effectful || !bind.pureInline || bind.args.length != 1 || bind.args[0].kind != Operand.COL
-					|| bind.dstCol == keys.keyCol || bind.dstCol == keys.valueCol) {
+					|| keys.sipDriven || keys.valueCol < 0 || !(pipeline.getLast() instanceof BindHook)) {
 				return null;
 			}
-			int input = bind.args[0].index;
-			if (input != keys.keyCol && input != keys.valueCol) {
-				return null;
-			}
+			long available = 0L;
 			for (int col : emit.cols) {
-				if (col == bind.dstCol) {
-					return bind;
+				if (col >= 0 && col < Long.SIZE) {
+					available |= 1L << col;
 				}
 			}
-			return null;
+			BindHook[] binds = new BindHook[pipeline.size() - 1];
+			for (int i = 0; i < binds.length; i++) {
+				if (!(pipeline.get(i + 1) instanceof BindHook bind) || bind.effectful || !bind.pureInline
+						|| bind.args.length != 1 || bind.args[0].kind != Operand.COL
+						|| bind.dstCol == keys.keyCol || bind.dstCol == keys.valueCol
+						|| bind.dstCol < 0 || bind.dstCol >= Long.SIZE || (available & (1L << bind.dstCol)) == 0L) {
+					return null;
+				}
+				int input = bind.args[0].index;
+				if (input != keys.keyCol && input != keys.valueCol) {
+					return null;
+				}
+				available &= ~(1L << bind.dstCol);
+				binds[i] = bind;
+			}
+			return binds;
 		}
 
 		private static boolean boundedGroupShape(Terminal terminal, AggregateStateMode mode, boolean boundedOrder) {
@@ -4195,10 +4205,10 @@ final class LmdbNativeKernelIr {
 					? -1
 					: vectorTail;
 			this.joinedCount = joinedCount(this);
-			this.slicedBind = slicedOutputBind();
+			this.slicedBinds = slicedOutputBinds();
 			StringBuilder key = new StringBuilder("ir1:");
-			if (slicedBind != null) {
-				key.append("sliceBind1;");
+			if (slicedBinds != null) {
+				key.append("sliceBind").append(slicedBinds.length).append(';');
 			}
 			producerSchedules.key(key);
 			if (wildcardMultiplicityTail != null) {

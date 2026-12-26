@@ -1962,7 +1962,7 @@ final class LmdbNativeKernelExecution {
 				return null;
 			}
 			// A scan fallback or an eager hook cannot deliver the quoted clipped work. Decline before binding.
-			if (ordered != null && ordered.requireSlicedBind && semantic.kernel.slicedBind == null) {
+			if (ordered != null && ordered.requireSlicedBind && semantic.kernel.slicedBinds == null) {
 				return null;
 			}
 			if (!suppressHash && !hashBuildPrefixReplaySafe(semantic.kernel)) {

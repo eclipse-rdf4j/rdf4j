@@ -344,6 +344,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 
 	private LmdbNativeKernelInterpreter(Kernel kernel, PullRestoreTestMode pullRestoreTestMode) {
 		this.kernel = kernel;
+		this.slicedValues = kernel.slicedBinds == null ? null : new long[Math.min(kernel.columnCount, Long.SIZE)];
 		this.pullRestoreTestMode = pullRestoreTestMode;
 		this.factorCountFold = LmdbNativeKernelIr.foldFactorCounts(kernel);
 		factorRegions = kernel.countSpecialization ? kernel.factorCountGuards.fusedRegions() : null;
@@ -404,7 +405,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.factorCandidates = 0L;
 		this.factorRejected = 0L;
 		this.pullAccepted = 0L;
-		this.slicedPending = false;
+		this.slicedPending = 0L;
 		this.pullDone = false;
 		this.hooks = context.hooks;
 		this.keyHooks = hooks == null ? null : hooks.keySemantics();
@@ -692,8 +693,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private PullPipeline pullRows;
 	private LmdbNativeDirectKernelRows directRows;
 	private long pullAccepted;
-	private long slicedValue;
-	private boolean slicedPending;
+	private final long[] slicedValues;
+	private long slicedPending;
 	private int pullRemaining;
 	private boolean pullDone;
 
@@ -795,14 +796,16 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 				count = pullRows.outputVector.writeSelected(target, count, maximum);
 				continue;
 			}
-			BindHook bind = kernel.slicedBind;
-			if (bind != null && pullAccepted >= emit.mods.offset) {
-				if (slicedPending) {
-					workCounters.recordBind();
-					slicedValue = hooks.computeBind(bind.bindId, slicedValue, -1L);
-					slicedPending = false;
+			if (kernel.slicedBinds != null && pullAccepted >= emit.mods.offset) {
+				for (BindHook bind : kernel.slicedBinds) {
+					int col = bind.dstCol;
+					if ((slicedPending & (1L << col)) != 0L) {
+						workCounters.recordBind();
+						slicedValues[col] = hooks.computeBind(bind.bindId, slicedValues[col], -1L);
+						slicedPending &= ~(1L << col);
+					}
+					v[col] = slicedValues[col];
 				}
-				v[bind.dstCol] = slicedValue;
 			}
 			if (!prepareEmitRow())
 				continue;
@@ -3316,11 +3319,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof BindHook) {
 			BindHook bind = (BindHook) node;
-			if (bind == kernel.slicedBind) {
-				// A fiber may straddle OFFSET. Keep its input until the first surviving copy, then its result.
+			if (kernel.slicedBinds != null) {
+				// Advancing a neighbor must not invalidate a result already computed for its root.
 				return () -> {
-					slicedValue = read(bind.args[0]);
-					slicedPending = true;
+					slicedValues[bind.dstCol] = read(bind.args[0]);
+					slicedPending |= 1L << bind.dstCol;
 					return next.run();
 				};
 			}

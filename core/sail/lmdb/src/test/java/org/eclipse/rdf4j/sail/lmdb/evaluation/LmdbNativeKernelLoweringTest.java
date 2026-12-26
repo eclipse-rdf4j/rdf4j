@@ -3153,7 +3153,7 @@ class LmdbNativeKernelLoweringTest {
 				emit.withMods(new LmdbNativeKernelIr.OutputMods(null, null, false, 3, 1))) : lowered.kernel;
 		kernel = kernel.withTelemetry(LmdbNativeKernelIr.Kernel.TelemetryMode.FULL);
 		assertTrue(kernel.resumable, kernel.shapeKey());
-		assertEquals(distinct, kernel.slicedBind == null, kernel.shapeKey());
+		assertEquals(distinct, kernel.slicedBinds == null, kernel.shapeKey());
 		var execution = generated ? KernelCompilationTestSupport.compile(kernel)
 				: LmdbNativeKernelInterpreter.forRows(kernel);
 		assertNotNull(execution);
