@@ -1164,7 +1164,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return null;
 		}
 		var packed = packedChoice(keys, Long.MAX_VALUE);
-		return packed == null ? matches(keys, checkpoint) : packed.open(checkpoint);
+		return packed == null ? matches(keys, checkpoint)
+				: LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
 	}
 
 	// This is already the preferred stream when fewer than two sealed trigrams exist.
@@ -1236,9 +1237,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// The ordinal in a packed position is local to its block. With several runs or
 		// residual groups we must union their witnesses for each key before intersecting.
 		if (runs != null && runs.next == null && groups.isEmpty()) {
-			return new PackedMatches(runs.first, keys, checkpoint);
+			return LmdbPostingTelemetry.observe("Feature", new PackedMatches(runs.first, keys, checkpoint));
 		}
-		return new Matches(groups.entrySet().iterator(), keys, checkpoint);
+		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
+				new Matches(groups.entrySet().iterator(), keys, checkpoint));
 	}
 
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency

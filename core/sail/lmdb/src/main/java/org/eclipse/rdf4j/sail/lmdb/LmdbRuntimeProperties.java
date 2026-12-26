@@ -43,6 +43,7 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	private final byte[] flags = new byte[FLAG_COUNT];
 	private final Object[] values = new Object[VALUE_COUNT];
 	private final IntConsumer digitPostingObserver;
+	final LmdbPostingTelemetry postingTelemetry;
 
 	// Both bindings are immutable and shared by all of the query's pulls. A plain native pull needs no
 	// generic worker admission until it actually enters a generic operator.
@@ -64,6 +65,11 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 	}
 
 	LmdbRuntimeProperties(IntConsumer digitPostingObserver) {
+		this(digitPostingObserver, null);
+	}
+
+	LmdbRuntimeProperties(IntConsumer digitPostingObserver, LmdbPostingTelemetry postingTelemetry) {
+		this.postingTelemetry = postingTelemetry;
 		this.digitPostingObserver = digitPostingObserver;
 		// Publish the override with the query so any native workers inherit it as well.
 		if (Thread.currentThread() instanceof LmdbQueryWarmup) {

@@ -870,12 +870,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (anchors >= 2) {
 			var packed = this.anchors.cheaperPacked(needle, large[0].entries(), checkpoint);
 			if (packed != null) {
-				return packed.open(checkpoint);
+				return LmdbPostingTelemetry.observe("Feature", packed.open(checkpoint));
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
-		return new Batches(large, anchors, checkpoint);
+		return LmdbPostingTelemetry.observe("Trigram", new Batches(large, anchors, checkpoint));
 	}
 
 	private int sealedAnchors(String needle, Posting[] large) {

@@ -1207,10 +1207,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		// containers of its own, as every attempt used to.
 		AtomicBoolean firstAttempt = new AtomicBoolean(true);
 		// A reopened attempt belongs to this evaluation even when another query is active on the calling thread.
-		LmdbRuntimeProperties properties = new LmdbRuntimeProperties(
-				explanationCapture != null && expression.isRuntimeTelemetryEnabled()
-						? explanationCapture::digitPostingOpened
-						: null);
+		LmdbRuntimeProperties properties = explanationCapture != null && expression.isRuntimeTelemetryEnabled()
+				? new LmdbRuntimeProperties(explanationCapture::digitPostingOpened, explanationCapture.postings)
+				: new LmdbRuntimeProperties();
 		ReplayFactory<BindingSet> factory = valueScope -> {
 			// Replays can start during consumption, after the repository restored the caller's context.
 			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder.get();
@@ -4140,6 +4139,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private static final class ExplainTupleExprCapture {
 		private volatile TupleExpr tupleExpr;
+		private final LmdbPostingTelemetry postings = new LmdbPostingTelemetry();
 		private long digitOpens;
 		private long digitIds;
 		private long digitEmpty;
@@ -4156,11 +4156,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		private synchronized TupleExpr report() {
 			TupleExpr expression = tupleExpr;
-			if (digitOpens > 0 && expression.isRuntimeTelemetryEnabled()) {
+			if (expression.isRuntimeTelemetryEnabled()) {
 				TupleExpr target = expression instanceof QueryRoot root ? root.getArg() : expression;
-				target.setLongMetricActual("lexicalDigitPostingOpensActual", digitOpens);
-				target.setLongMetricActual("lexicalDigitPostingIdsActual", digitIds);
-				target.setLongMetricActual("lexicalDigitPostingEmptyActual", digitEmpty);
+				postings.report(target);
+				if (digitOpens > 0) {
+					target.setLongMetricActual("lexicalDigitPostingOpensActual", digitOpens);
+					target.setLongMetricActual("lexicalDigitPostingIdsActual", digitIds);
+					target.setLongMetricActual("lexicalDigitPostingEmptyActual", digitEmpty);
+				}
 			}
 			return expression;
 		}

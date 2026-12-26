@@ -1163,6 +1163,55 @@ class LmdbPairedReadViewAdmissionTest {
 	@Test
 	@DefaultLocale("en")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void telemetryDistinguishesConsumedFeatureAndTrigramCursors(@TempDir File directory) {
+		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(512L << 20));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 262144; i++) {
+				// Five thousand distractors share all four trigrams but neither five-letter window.
+				// Filler pays for transposition without sharing the search trigrams.
+				String prefix = i == 0 ? "helmet" : i <= 5000 ? "hel-elm-lme-met" : "abcdefghijklmnopqr";
+				connection.add(dictionarySubject(i), PREDICATE, VF.createLiteral(prefix + "-" + i));
+			}
+			connection.commit();
+			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
+			String pattern = "SELECT ?s WHERE { ?s <" + PREDICATE
+					+ "> ?v FILTER(CONTAINS(LCASE(STR(?v)), '%s')) }";
+			var expected = List.of(dictionarySubject(0).stringValue());
+			// Alternate so a previous explanation cannot supply the next one's metrics.
+			for (String needle : List.of("helmet", "helme", "helmet")) {
+				boolean feature = needle.equals("helmet");
+				var query = connection.prepareTupleQuery(pattern.formatted(needle));
+				assertFalse(query.explain(Explanation.Level.Optimized).toString().contains("PostingCursorsActual"));
+				try (var rows = query.evaluate()) {
+					assertEquals(expected, rows.stream().map(row -> row.getValue("s").stringValue()).toList());
+				}
+				var execution = query.explain(Explanation.Level.Telemetry);
+				String plan = execution.toString();
+				var root = execution.toGenericPlanNode();
+				assertTrue(plan.contains("LEXICAL_CANDIDATES"), plan);
+				assertEquals(1L, root.getLongMetricActual("lexicalCandidateScansActual"), plan);
+				long physicalIds = feature ? 1L : 5001L;
+				assertEquals(physicalIds, root.getLongMetricActual("lexicalCandidateIdsActual"), plan);
+				String selected = feature ? "lexicalFeaturePosting" : "lexicalTrigramPosting";
+				String unused = feature ? "lexicalTrigramPosting" : "lexicalFeaturePosting";
+				assertEquals(1L, root.getLongMetricActual(selected + "CursorsActual"), plan);
+				assertEquals(physicalIds, root.getLongMetricActual(selected + "IdsActual"), plan);
+				assertFalse(plan.contains(unused + "CursorsActual"), plan);
+				assertFalse(plan.contains("lexicalDigitPosting"), plan);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void selectivePostingsShareDictionaryAdmission(@TempDir File directory) {
 		var store = new LmdbStore(directory, dictionaryConfig().setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);

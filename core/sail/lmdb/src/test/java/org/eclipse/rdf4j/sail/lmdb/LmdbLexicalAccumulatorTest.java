@@ -31,9 +31,12 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongConsumer;
+import java.util.function.ToIntFunction;
 import java.util.stream.LongStream;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
@@ -1858,6 +1861,24 @@ class LmdbLexicalAccumulatorTest {
 				assertSuccessorIds(delta, "helmer", 9, 521);
 				assertSuccessorIds(worker, "helmet", 265, 521);
 			}
+			// A new ID contributes one entire window in the last inspected residual slot.
+			// This tests the writable anchor index directly, independently of repository corrections.
+			try (var delta = worker.retain().writable()) {
+				long base = (1024L << 22) | 9;
+				char[] unrelated = "東京".toCharArray();
+				for (int i = 0; i < 255; i++) {
+					delta.add(base | ((long) i << 8), unrelated, unrelated.length);
+				}
+				assertNotNull(delta.packedProfile("helme"));
+				long last = base | (255L << 8);
+				delta.add(last, "helme".toCharArray(), 5);
+				var layout = new LmdbLexicalAnchors.Layout();
+				delta.recordLayout(layout);
+				assertEquals(256, layout.residualEvents());
+				assertNull(delta.packedProfile("helme"));
+				assertSuccessorIds(delta, "helme", 9, 265, 521, last);
+				assertSuccessorIds(worker, "helme", 9, 265, 521);
+			}
 			assertEquals(worker.bytes(), account.totalChargedBytes());
 		}
 		assertEquals(0, account.totalChargedBytes());
@@ -2338,11 +2359,86 @@ class LmdbLexicalAccumulatorTest {
 					fold.add(id, unrelated, unrelated.length, 1);
 				}
 				assertEquals(1, fold.profile("helmet", true).maximumIds());
-				fold.add((102L << 22) | 9, unrelated, unrelated.length, 1);
-				assertEquals(5001, fold.profile("helmet", true).maximumIds());
+				var telemetry = new LmdbPostingTelemetry();
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+					assertEquals(1, fold.candidateBatches("helmet", true, null).applyAsInt(ids));
+					assertEquals(9, ids[0]);
+					fold.add((102L << 22) | 9, unrelated, unrelated.length, 1);
+					assertEquals(5001, fold.profile("helmet", true).maximumIds());
+					var fallback = fold.candidateBatches("helmet", true, null);
+					int total = 0;
+					for (int n; (n = fallback.applyAsInt(ids)) != 0;) {
+						assertTrue(n > 0);
+						total += n;
+					}
+					assertEquals(5001, total);
+					assertEquals(1, index.candidateBatches("helmet", true, null).applyAsInt(ids));
+					assertEquals(9, ids[0]);
+				}
+				var report = new SingletonSet();
+				report.setRuntimeTelemetryEnabled(true);
+				telemetry.report(report);
+				assertEquals(2L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+				assertEquals(2L, report.getLongMetricActual("lexicalFeaturePostingIdsActual"));
+				assertEquals(1L, report.getLongMetricActual("lexicalTrigramPostingCursorsActual"));
+				assertEquals(5001L, report.getLongMetricActual("lexicalTrigramPostingIdsActual"));
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void postingTelemetryFollowsConsumptionWithoutChangingCursorCapabilities() {
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		var telemetry = new LmdbPostingTelemetry();
+		var priced = new LexicalPostingBatches() {
+			@Override
+			public long minimumPostingReads() {
+				return 7;
+			}
+
+			@Override
+			public boolean visitDriver(LongConsumer visitor) {
+				visitor.accept(9);
+				return true;
+			}
+
+			@Override
+			public int applyAsInt(long[] ids) {
+				throw new CancellationException();
+			}
+		};
+		assertSame(priced, LmdbPostingTelemetry.observe("Feature", priced));
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			var cursor = (LexicalPostingBatches) LmdbPostingTelemetry.observe("Feature", priced);
+			assertEquals(7, cursor.minimumPostingReads());
+			assertThrows(CancellationException.class, () -> cursor.visitDriver(id -> {
+				throw new CancellationException();
+			}));
+			assertThrows(CancellationException.class, () -> cursor.applyAsInt(new long[1]));
+			telemetry.report(report);
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingDriverVisitsActual"));
+			try (var nested = new LmdbRuntimeProperties().activateSail()) {
+				assertSame(priced, LmdbPostingTelemetry.observe("Feature", priced));
+				assertTrue(cursor.visitDriver(id -> assertEquals(9L, id)));
+			}
+			ToIntFunction<long[]> plain = LmdbPostingTelemetry.observe("Feature", ids -> 0);
+			assertFalse(plain instanceof LexicalPostingBatches);
+			assertEquals(0, plain.applyAsInt(new long[0]));
+			assertEquals(-1, LmdbPostingTelemetry.observe("Segment", ids -> -1).applyAsInt(new long[1]));
+			telemetry.report(report);
+			assertEquals(-1L, report.getLongMetricActual("lexicalSegmentPostingCursorsActual"));
+			assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+			assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingDriverVisitsActual"));
+			assertEquals(0, plain.applyAsInt(new long[1]));
+			assertEquals(0, plain.applyAsInt(new long[1]));
+		}
+		telemetry.report(report);
+		assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+		assertEquals(1L, report.getLongMetricActual("lexicalFeaturePostingUnpricedCursorsActual"));
+		assertEquals(0L, report.getLongMetricActual("lexicalFeaturePostingIdsActual"));
 	}
 
 	@Test

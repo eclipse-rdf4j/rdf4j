@@ -53,11 +53,22 @@ class LmdbLaggingPostingSnapshotTest {
 
 	@Test
 	void correctedCursorResumesAfterLaggingPrefixAndHeadFold(@TempDir File dir) throws Exception {
+		exercise(dir, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void nativePackedCursorResumesAfterLaggingPrefixAndHeadFold(@TempDir File dir) throws Exception {
+		exercise(dir, true);
+	}
+
+	private static void exercise(File dir, boolean packed) throws Exception {
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(256L << 20));
+				.setDirectAdjacencyMaxBytes((packed ? 512L : 256L) << 20));
 		var repository = new SailRepository(store);
 		LmdbAdjacencyMemoryAccount account;
 		try (var writer = repository.getConnection();
@@ -67,11 +78,12 @@ class LmdbLaggingPostingSnapshotTest {
 			var direct = backing.directAdjacencyStore();
 			account = direct.memoryAccount();
 			direct.eagerFoldingForTest(false);
-			seed(writer);
+			seed(writer, packed);
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
 			var dictionary = backing.valueStore();
 			long predicate = dictionary.getId(LABEL);
+			var origin = packed ? nativeOrigin(direct, predicate, false) : null;
 			long stable = dictionary.getId(STABLE);
 			long first = dictionary.getId(FIRST);
 			long second = dictionary.getId(SECOND);
@@ -106,6 +118,9 @@ class LmdbLaggingPostingSnapshotTest {
 					assertThat(lagging.appliedRevision()).isEqualTo(head);
 					assertThat(lagging.overlays().generationCount()).isOne();
 					assertThat(lagging.base().summaries().incomingFoldReads).isZero();
+					if (packed) {
+						assertThat(nativeOrigin(direct, predicate, true)).isSameAs(origin);
+					}
 					checkHead(direct, head, predicate, stable, first, second, third);
 					checkBag(writer, THIRD);
 					checkBag(middle, SECOND);
@@ -114,6 +129,9 @@ class LmdbLaggingPostingSnapshotTest {
 					direct.consolidateNowForTest();
 					assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(head);
 					assertThat(direct.publishedStateForTest().overlays()).isNull();
+					if (packed) {
+						assertThat(nativeOrigin(direct, predicate, true)).isSameAs(origin);
+					}
 					checkHead(direct, head, predicate, stable, first, second, third);
 					// Resume both streams only after neither generation is the published base.
 					assertThat(drain(cursor)).containsExactly(stable);
@@ -135,11 +153,43 @@ class LmdbLaggingPostingSnapshotTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void seed(RepositoryConnection writer) {
+	private static LmdbCharacterSummary nativeOrigin(LmdbDirectAdjacencyStore direct, long predicate,
+			boolean corrected) {
+		var base = direct.publishedStateForTest().base();
+		var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		assertThat(plane).isNotNull();
+		assertThat(plane.changes != null).isEqualTo(corrected);
+		var origin = LmdbLexicalChanges.postings(plane);
+		assertThat(origin).isNotNull();
+		var layout = new LmdbLexicalAnchors.Layout();
+		origin.recordAnchorLayout(layout);
+		assertThat(layout.featureBlocks).isPositive();
+		assertThat(layout.featureEvents).isEqualTo(262144L * 24 + 3);
+		assertThat(layout.residualGroups()).isZero();
+		assertThat(layout.nativeBytes).isEqualTo(3L * layout.featureEvents);
+		assertThat(layout.nativeBytes).isPositive();
+		assertThat(layout.incompleteBuckets()).isZero();
+		return origin;
+	}
+
+	private static void seed(RepositoryConnection writer, boolean packed) {
+		// Eight disjoint sets of 24 Han pairs. Each pair occurs on 32768 distinct objects.
+		// 6291456 posting events fund the feature directory without saturating a bucket.
+		String[] prefixes = new String[8];
+		for (int i = 0; i < prefixes.length; i++) {
+			var prefix = new StringBuilder();
+			if (packed) {
+				for (int j = 0; j <= 24; j++) {
+					prefix.append((char) (0x5000 + 24 * i + j));
+				}
+			}
+			prefixes[i] = prefix.toString();
+		}
 		writer.begin();
-		// Reach the production admission threshold. At most four ASCII characters prevent anchor collisions.
+		// Reach the production admission threshold. The suffix has at most four ASCII characters.
 		for (int i = 0; i < 262144; i++) {
-			writer.add(OTHER, LABEL, VF.createLiteral(Integer.toString(i, 36), "en"));
+			String label = prefixes[i % prefixes.length] + Integer.toString(i, 36);
+			writer.add(OTHER, LABEL, VF.createLiteral(label, "en"));
 		}
 		writer.add(OTHER, LABEL, STABLE);
 		writer.add(ITEM, LABEL, FIRST);
