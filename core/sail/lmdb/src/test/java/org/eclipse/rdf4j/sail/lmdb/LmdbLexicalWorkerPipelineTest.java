@@ -31,9 +31,9 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
-@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 class LmdbLexicalWorkerPipelineTest {
@@ -43,21 +43,35 @@ class LmdbLexicalWorkerPipelineTest {
 	private static final int COG = 32_769;
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
 	void cancelledBuildThenCompleteInterleavedFoldedWorkers(@TempDir File directory, TestReporter reporter)
 			throws Exception {
+		run(directory, reporter, Math.min(12, LmdbDirectAdjacencyOptions.buildWorkerLimit(
+				Runtime.getRuntime().availableProcessors())));
+	}
+
+	@Test
+	@ClearSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers")
+	void deferredBuildUsesFreeProcessorsAfterStructuralPublication(@TempDir File directory, TestReporter reporter)
+			throws Exception {
+		run(directory, reporter,
+				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
+	}
+
+	private static void run(File directory, TestReporter reporter, int expected) throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(true);
 		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
 				LmdbStoreFormat.forNewStore(config), false);
 		try (var index = index()) {
-			build(store, index, true, reporter);
-			build(store, index, false, reporter);
+			build(store, index, true, reporter, expected);
+			build(store, index, false, reporter, expected);
 		} finally {
 			store.close();
 		}
 	}
 
-	private static void build(ValueStore store, ImmutablePagedQuadCsfIndex index, boolean cancel, TestReporter reporter)
-			throws Exception {
+	private static void build(ValueStore store, ImmutablePagedQuadCsfIndex index, boolean cancel, TestReporter reporter,
+			int expected) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		when(base.csfBase()).thenReturn(index);
@@ -72,7 +86,7 @@ class LmdbLexicalWorkerPipelineTest {
 			return null;
 		}).when(base).attachSummaries(any());
 		try (var real = store.tryLexicalBuildSnapshot()) {
-			int workers = Math.min(real.availableWorkers(), LmdbLexicalBuildCoordinator.workerLimit());
+			int workers = Math.min(real.availableWorkers(), expected);
 			var started = new CountDownLatch(workers);
 			var proceed = new CountDownLatch(1);
 			// Intercept only the cancellation callback. A reader must have decoded actual inline
