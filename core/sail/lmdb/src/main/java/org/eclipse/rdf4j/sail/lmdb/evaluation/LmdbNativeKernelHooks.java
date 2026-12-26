@@ -211,6 +211,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scratch.lexicalInputMask = liveRow.lexicalInputMask;
 			this.scratch.lexicalScopeDepth = liveRow.lexicalScopeDepth;
 			this.scratch.encounterOrderRequired = liveRow.encounterOrderRequired;
+			this.scratch.preserveScanDirection = liveRow.preserveScanDirection;
+			this.scratch.directLmdbSweep = liveRow.directLmdbSweep;
+			this.scratch.demand = liveRow.remainingDemand();
 			System.arraycopy(liveRow.slots, 0, scratch.slots, 0, liveRow.slots.length);
 			this.scratch.recomputeBoundMask();
 			this.codec = liveRow.source.nativeValueCodec();
@@ -617,14 +620,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (program != null && filter >= 0 && tree == null && !adjacencyRequests[adjacency].bySubject) {
 			var hook = filters[filter];
 			long id = adjacencyRequests[adjacency].predicate;
-			boolean priced = scan != null && LmdbNativeLexicalCandidates.Start.fixedIncoming(hook.source.filter,
-					hook.argSlots[0], scratch, id) != null;
-			if (membershipKey != 0 && !priced) {
-				return program;
-			}
 			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0], scratch, id);
 			if (recipe != null) {
-				if (LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe)) {
+				boolean folded = LmdbNativeLexicalCandidates.directFoldedStr(hook.source.filter, recipe);
+				boolean priced = (scan != null || folded)
+						&& LmdbNativeLexicalCandidates.Start.fixedIncoming(hook.source.filter,
+								hook.argSlots[0], scratch, id) != null;
+				if (membershipKey != 0 && !priced) {
+					return program;
+				}
+				if (folded) {
 					program.foldedMembership(matchingRows(), recipe, this, hook.source.filter);
 				}
 				program.candidates(id, recipe, memory, priced);

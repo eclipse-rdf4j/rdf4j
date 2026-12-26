@@ -2038,21 +2038,30 @@ final class LmdbNativeLexicalCandidates {
 			return incoming(start.filter, start.labels.o.slot, row, false) != null;
 		}
 
+		static boolean unrestricted(RowState row) {
+			return !row.remainingDemand().bounded() && !row.encounterOrderRequired && !row.preserveScanDirection
+					&& !row.directLmdbSweep;
+		}
+
 		// A fixed incoming page program can use one necessary posting on a miss in the learned masks.
 		// Keep bounded consumers, order-sensitive scans and compound predicates on their original paths.
 		static PostingWork fixedIncoming(NativeBooleanFilter filter, int objectSlot, RowState row, long predicate) {
-			if (row.remainingDemand().bounded() || row.encounterOrderRequired || row.directLmdbSweep
-					|| !filter.capabilities().replaySafe() || filter.capabilities().effects() != EffectClass.PURE
+			if (!unrestricted(row) || !filter.capabilities().replaySafe()
+					|| filter.capabilities().effects() != EffectClass.PURE
 					|| !LmdbNativeStructuralPlan.cleanInput(row) || conjunction(filter)) {
 				return null;
 			}
 			var search = anchors(filter, objectSlot);
-			if (search == null || search.size != 1 || search.options[0].mode() != CaseMode.NONE) {
+			if (search == null || search.size != 1) {
+				return null;
+			}
+			var recipe = search.options[0];
+			boolean lower = directFoldedStr(filter, recipe);
+			if (recipe.mode() != CaseMode.NONE && !lower) {
 				return null;
 			}
 			var metadata = row.source.accessMetadata();
-			var profile = metadata == null ? null
-					: metadata.lexicalPostings(predicate, search.options[0].needle(), false);
+			var profile = metadata == null ? null : metadata.lexicalPostings(predicate, recipe.needle(), lower);
 			var setup = LmdbNativeCostVector.builder();
 			long saved = accumulate(profile, row, false, predicate, setup);
 			if (saved == 0) {

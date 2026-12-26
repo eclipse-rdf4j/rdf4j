@@ -87,7 +87,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			boolean reduceCandidates) {
 		this.reduceCandidates = reduceCandidates;
 		candidatePredicate = predicate;
-		candidateRecipe = recipe;
+		// Enumeration can open an unpriced posting even when reduction declined it. Keep folded
+		// dictionary and exact-mask evaluation available without opening one for a restricted consumer.
+		candidateRecipe = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER
+				&& !LmdbNativeLexicalCandidates.Start.unrestricted(row) ? null : recipe;
 		candidateMemory = memory;
 	}
 

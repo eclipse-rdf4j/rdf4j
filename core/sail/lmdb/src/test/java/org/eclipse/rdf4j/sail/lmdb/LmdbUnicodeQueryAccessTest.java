@@ -16,14 +16,18 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,7 +39,6 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
 @DefaultLocale("en")
-@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "false")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
@@ -52,6 +55,7 @@ class LmdbUnicodeQueryAccessTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 	@ValueSource(ints = { 4096, KEYS })
 	void ordinaryTextPostingsDriveMixedScalarSearch(int subjects, @TempDir File directory) throws Exception {
 		var config = MappedPostingFixture.config(true)
@@ -91,9 +95,145 @@ class LmdbUnicodeQueryAccessTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
+	private static final int LOWER_KEYS = 8192;
+
+	@ParameterizedTest
+	@ValueSource(ints = { 128, LOWER_KEYS })
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	void lowercasePostingsRetainWeightsAtLargePredicateSampling(int subjects, @TempDir File directory)
+			throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seedFolded(directory, generic, subjects);
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var base = direct.publishedStateForTest().base();
+				assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+				var plane = base.eager(base.bindPredicate(backing.valueStore().getId(VF.createIRI(PREDICATE))),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var profile = plane.characters.profile("tromsø", true);
+				assertThat(profile).isNotNull();
+				assertThat(profile.minimumReads()).isPositive();
+				assertThat(profile.maximumIds()).isBetween(4L, 64L);
+				var cases = new ArrayList<Executable>();
+				for (var search : List.of(new Search("tromsø", 4, 2), new Search("helmet", 1, 1),
+						new Search("asσ", 1, 1), new Search("ai\u0307!", 1, 1))) {
+					cases.add(() -> search.check(db, generic, true));
+				}
+				assertAll(cases);
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	private static Literal foldedLabel(int index) {
+		return VF.createLiteral(switch (index) {
+		case 0 -> "Tromsø";
+		case 1 -> "TROMSØ";
+		case 2 -> "Tromso";
+		case 3 -> "xmsø";
+		case 4 -> "tro-rom-oms-xmsø";
+		case 5 -> "HeLmEt";
+		case 6 -> "hel elm lme met";
+		case 7 -> "asΣ"; // Whole-string lowercase produces a final sigma, unlike scalar folding.
+		case 8 -> "asσ";
+		case 9 -> "Aİ!";
+		default -> "tro rom oms as " + index;
+		}, "en");
+	}
+
+	// Give a small private checkpoint the actual large-predicate sampling geometry. Common ASCII windows
+	// exceed their single folded batch. The mixed msø window remains necessary and includes false positives.
+	private static void seedFolded(File directory, RepositoryConnection generic, int subjects) throws Exception {
+		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(config.getDirectAdjacencyMaxBytes());
+		var predicate = VF.createIRI(PREDICATE);
+		try (var db = repository.getConnection()) {
+			db.begin();
+			generic.begin();
+			var writers = List.of(db, generic);
+			for (int i = 0; i < LOWER_KEYS; i++) {
+				var label = foldedLabel(i);
+				var subject = VF.createIRI("urn:s:" + (i % subjects));
+				for (var writer : writers) {
+					writer.add(subject, predicate, label);
+					if (i == 0) {
+						writer.add(subject, predicate, label, predicate);
+						writer.add(VF.createIRI("urn:other"), predicate, label);
+					}
+				}
+			}
+			db.commit();
+			generic.commit();
+			var backing = store.getBackingStore();
+			var ids = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			try (var snapshot = ids.tryLexicalBuildSnapshot();
+					var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection)) {
+				try (var worker = snapshot.openWorker(() -> false)) {
+					base.completeSummaries(worker, account);
+				}
+				var plane = base.eager(base.bindPredicate(ids.getId(predicate)),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(plane.characters).isNull();
+				plane.characters = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA);
+				var chars = plane.characters;
+				chars.enableTrigrams(account, new LmdbTrigramIndex.Sampling(2052, 0),
+						695_154_989L, LmdbTrigramIndex.Alphabet.of(""), false);
+				for (int i = 0; i < LOWER_KEYS; i++) {
+					var value = foldedLabel(i);
+					char[] text = value.getLabel().toCharArray();
+					chars.add(ids.getId(value), text, text.length, text.length, i == 0 ? 3 : 1);
+				}
+				chars.sealPostings();
+				chars.finishPublication();
+				plane.bytes += chars.bytes();
+				base.summaries().bytes += chars.bytes();
+				var checkpoint = LmdbAdjacencyCheckpoint.open(directory.toPath(), ids, account, projection);
+				try {
+					checkpoint.published(base, base.baseRevision()).run();
+					var image = directory.toPath().resolve("adjacency.snapshot");
+					assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image), 30, TimeUnit.SECONDS))
+							.isTrue();
+				} finally {
+					checkpoint.stopWriter();
+				}
+				var seal = checkpoint.finish(base.baseRevision());
+				assertThat(seal).isNotNull();
+				ids.prepareAdjacencyCheckpoint(seal);
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private record Search(String needle, int matches, int distinctObjects) {
 		void check(RepositoryConnection db, RepositoryConnection generic) {
-			var where = " WHERE { ?s <" + PREDICATE + "> ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) }";
+			check(db, generic, false);
+		}
+
+		void check(RepositoryConnection db, RepositoryConnection generic, boolean lower) {
+			var haystack = lower ? "LCASE(STR(?o))" : "STR(?o)";
+			var where = " WHERE { ?s <" + PREDICATE + "> ?o FILTER(CONTAINS(" + haystack + ", '" + needle + "')) }";
 			var checks = new ArrayList<Executable>();
 			for (boolean aggregate : List.of(false, true)) {
 				String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?o") + where;
@@ -143,14 +283,14 @@ class LmdbUnicodeQueryAccessTest {
 				String engine = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 				assertThat(work(root, "nativeIr" + engine + "FillEntriesActual")).as(description).isPositive();
 			}
-			if (needle.equals("東1")) {
-				// No necessary mixed triple. Verify the unchanged residual result on both geometries.
+			if (needle.equals("東1") || needle.equals("ai\u0307!")) {
+				// Two scalars supply no mixed triple. Lowercase expansion can introduce a combining dot.
 				assertThat(scans).as(description).isZero();
 				return;
 			}
 			assertThat(scans).as(description).isOne();
 			assertThat(ids).as(description).isBetween((long) distinctObjects, KEYS / 256L);
-			if (needle.equals("東1京")) {
+			if (needle.equals("東1京") || needle.equals("tromsø") || needle.equals("asσ")) {
 				// Exercise residual rejection without relying on an exact collision count.
 				assertThat(ids).as(description).isGreaterThan(distinctObjects);
 			}

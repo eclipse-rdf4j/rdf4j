@@ -992,6 +992,111 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	@DefaultLocale("en")
+	void fixedFoldedPriceUsesTheTransformedProfileOnlyForUnrestrictedConsumers() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(8192));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		var condition = lowerCaseFilter("tromsø");
+		when(metadata.lexicalPostings(11, "tromsø", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(1, 1, 0, 0, 0));
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		when(metadata.lexicalPostings(11, "tromsø", true))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(4, 8, 0, 0, 128, false));
+		row.demand = NativeRowDemand.FIRST;
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		row.demand = NativeRowDemand.ALL;
+		row.encounterOrderRequired = true;
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11)).isNull();
+		row.encounterOrderRequired = false;
+		var price = LmdbNativeLexicalCandidates.Start.fixedIncoming(condition, 1, row, 11);
+		assertThat(price).isNotNull();
+		assertThat(price.savedRoots()).isEqualTo(8188);
+		verify(metadata, never()).lexicalPostings(11, "tromsø", false);
+		verify(metadata, times(2)).lexicalPostings(11, "tromsø", true);
+		verify(source, never()).newProbe(any());
+	}
+
+	private static NativeBooleanFilter lowerCaseFilter(String needle) {
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
+		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal(needle)));
+		var plan = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
+				false, false);
+		return new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	void fixedFoldedPostingsNeverDisplaceLearnedRowsOrWeights() {
+		var view = mock(NativeAdjacency.class);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
+		var filter = lowerCaseFilter("helmet");
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter, 1);
+		long key = LmdbNativeLexicalCandidates.foldedRowKey(recipe);
+		assertThat(key).isNotZero();
+		var memory = mock(KernelRuntime.MemoryAccount.class);
+		when(view.copyTrigramMatches(anyLong(), eq(key), any(long[].class), eq(2))).thenAnswer(call -> {
+			call.<long[]>getArgument(2)[0] = 2;
+			return true;
+		});
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(2);
+		when(page.quadCount()).thenReturn(5L);
+		when(page.rowQuadCount(1)).thenReturn(4L);
+		try (var program = LmdbNativePageProgram.create(view, row, null)) {
+			program.foldedMembership(new long[16], recipe, null, filter);
+			program.candidates(11, recipe, memory, true);
+			assertThat(program.matchingRows(0, 2)[0]).isEqualTo(2L);
+			assertThat(program.reducedWeight(1, page)).isEqualTo(4L);
+		}
+		verify(memory, never()).tryReserve(anyLong());
+		verify(view, never()).lexicalCandidates("helmet", true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "limited", "ordered", "preserved", "sweep" })
+	@DefaultLocale("en")
+	void fixedFoldedHooksPreserveRestrictionsBeforeOpeningCandidates(String path) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(view.pageCount()).thenReturn(1L);
+		when(view.lexicalCandidates("helmet", true)).thenReturn(new long[] { 31L });
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.demand = path.equals("limited") ? NativeRowDemand.FIRST : NativeRowDemand.ALL;
+		row.encounterOrderRequired = path.equals("ordered");
+		row.preserveScanDirection = path.equals("preserved");
+		row.directLmdbSweep = path.equals("sweep");
+		var request = new LmdbNativeKernelBindings.AdjacencyRequest(11, false, true);
+		var filter = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(lowerCaseFilter("helmet"), 2L),
+				new int[] { 1 });
+		var bindings = new LmdbNativeKernelBindings(new LmdbNativeKernelBindings.AdjacencyRequest[] { request },
+				new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[] { filter }, new int[0], List.of());
+		var hooks = new LmdbNativeKernelHooks(row, bindings);
+		try (var program = hooks.pageProgram(view, 0, 0, -1)) {
+			assertThat(program).isNotNull();
+			assertThat(program.candidateRows(mock(AdjacencyPageCursor.class), 1)).isNull();
+			verify(view, never()).lexicalCandidates("helmet", true);
+			verify(source, never()).accessMetadata();
+		} finally {
+			hooks.closeFilters();
+			row.closeDecodedInputs();
+		}
+	}
+
+	@Test
 	void fixedIncomingPriceRequiresUsableCoverageAndAnUnrestrictedConsumer() {
 		var source = mock(NativeLmdbQuerySource.class);
 		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
@@ -1817,12 +1922,16 @@ final class LmdbNativePageFilterCursorTest {
 	@Test
 	@DefaultLocale("tr")
 	void lowerCaseMatchingDeclinesWhenTheLocaleCanChangeMembership() {
-		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), new Str(Var.of("o")));
-		var contains = new FunctionCall(FN.CONTAINS.stringValue(), lower, new ValueConstant(Values.literal("iii")));
-		var scalar = NativeScalarPlan.create(contains, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L,
-				false, false);
-		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, scalar);
+		var filter = lowerCaseFilter("iii");
 		assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1)).isNull();
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		assertThat(LmdbNativeLexicalCandidates.Start.fixedIncoming(filter, 1, row, 11)).isNull();
+		verify(source, never()).accessMetadata();
 	}
 
 	@ParameterizedTest
