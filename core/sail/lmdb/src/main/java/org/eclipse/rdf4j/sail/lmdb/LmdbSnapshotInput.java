@@ -47,6 +47,14 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return payload;
 	}
 
+	/** For the CSF reader's direct mappings only. Unlike lexical slabs these bypass map(). */
+	@InternalUseOnly
+	public void hashProjectionChunk(MemorySegment chunk) {
+		if (sectionDigest != null) {
+			sectionDigest.update(chunk.asByteBuffer());
+		}
+	}
+
 	MemorySegment map(Arena arena, int size) throws IOException {
 		LmdbSnapshotCodec.checkCancelled();
 		LmdbSnapshotCodec.check(size > 0 && size == readInt());

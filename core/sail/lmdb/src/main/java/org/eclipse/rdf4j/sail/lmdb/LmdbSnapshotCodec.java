@@ -91,12 +91,18 @@ final class LmdbSnapshotCodec {
 		return reservation;
 	}
 
-	static Charge charge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long size) throws IOException {
-		check(size >= 0 && (kind == MemoryKind.BASE || LmdbAdjacencyMemoryAccount.fitsHeap(size)));
-		var result = account.tryCharge(kind, size);
-		if (result == null) {
+	// Use only after validating the encoded shape. A failed reservation must preserve the old clean seal.
+	static void admit(boolean granted) throws AdmissionRefusedException {
+		if (!granted) {
 			throw new AdmissionRefusedException("insufficient adjacency budget to load checkpoint");
 		}
+	}
+
+	static Charge charge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long size) throws IOException {
+		check(size >= 0);
+		admit(kind == MemoryKind.BASE || LmdbAdjacencyMemoryAccount.fitsHeap(size));
+		var result = account.tryCharge(kind, size);
+		admit(result != null);
 		return result;
 	}
 
@@ -124,9 +130,14 @@ final class LmdbSnapshotCodec {
 		base.csfBase().writeSnapshot(out, out.payload());
 		base.planeStatistics().writeSnapshot(out, predicates);
 		var projection = base.nodePredicateIndexOrNull();
-		out.writeBoolean(projection != null);
-		if (projection != null) {
+		if (projection == null) {
+			out.writeByte(0);
+		} else if (out.postings == null) {
+			out.writeByte(1);
 			projection.writeSnapshot(out, out.payload());
+		} else {
+			out.writeByte(2);
+			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload()));
 		}
 		var summaries = base.summaries();
 		out.writeBoolean(summaries != null);
@@ -166,8 +177,22 @@ final class LmdbSnapshotCodec {
 					catalog = LmdbAdjacencyArenaCatalog.of(arena, csf);
 					owner = new LmdbAdjacencySharedCharge(dictionary, arena);
 					arena = null;
-					if (in.readBoolean()) {
+					// 0/1 preserve the original boolean wire values. Only the section-capable format
+					// can authenticate the rest of a refused projection without allocating it.
+					int tag = in.readUnsignedByte();
+					if (tag == 1) {
 						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection);
+					} else if (tag == 2 && in.postings != null) {
+						var decoded = new LmdbNodePredicateIndex[1];
+						try {
+							in.postings.readProjection(section -> decoded[0] = LmdbNodePredicateIndex
+									.readSnapshot(section, account, projection));
+						} finally {
+							// Keep the close obligation even when the trailing section digest fails.
+							nodes = decoded[0];
+						}
+					} else {
+						check(tag == 0);
 					}
 					long statements = Math.addExact(csf.totalQuadCount(0), csf.totalQuadCount(2));
 					metadata = wrapper.transfer();

@@ -70,6 +70,63 @@ class LmdbSnapshotPostingTest {
 	}
 
 	@Test
+	void preservesVerifiedLexicalImagesWhenOnlyAdmissionFails() throws IOException {
+		var writer = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var labels = LmdbCharacterSummary.create(writer, MemoryKind.JAVA_METADATA);
+				var tags = LmdbLanguageHistogram.create(writer, MemoryKind.JAVA_METADATA)) {
+			labels.enableTrigrams(writer);
+			char[] label = "helmet東京".toCharArray();
+			for (int i = 1; i <= 5000; i++) {
+				labels.add(i, label, label.length, label.length, 1);
+			}
+			labels.sealPostings();
+			labels.finishPublication();
+			assertThat(labels.hasTrigrams()).isTrue();
+			assertRefusalAndRecovery(write(labels::writeSnapshot), LmdbCharacterSummary::readSnapshot);
+
+			for (byte c = 'a'; c <= 'h'; c++) {
+				tags.add(new byte[] { 'a', c }, 2, 1);
+			}
+			assertRefusalAndRecovery(write(tags::writeSnapshot),
+					(in, account) -> LmdbLanguageHistogram.readSnapshot(in, account, 8));
+		}
+		assertThat(writer.totalChargedBytes()).isZero();
+	}
+
+	@FunctionalInterface
+	private interface AdmissionRead {
+		AutoCloseable read(LmdbSnapshotInput input, LmdbAdjacencyMemoryAccount account) throws IOException;
+	}
+
+	private void assertRefusalAndRecovery(byte[] bytes, AdmissionRead reader) throws IOException {
+		long limit = 64L << 20;
+		int refusals = 0;
+		// Move the ceiling down by one byte at each observed peak to exercise earlier allocations as well.
+		while (limit > 0) {
+			var account = new LmdbAdjacencyMemoryAccount(limit);
+			try (var restored = read(bytes, in -> reader.read(in, account))) {
+				assertThat(restored).isNotNull();
+				assertThat(limit).isEqualTo(64L << 20);
+			} catch (LmdbSnapshotCodec.AdmissionRefusedException expected) {
+				// An optional posting can hit the publication margin before hitting the hard account limit.
+				assertThat(account.searchHeapRefusals()).isZero();
+				if (account.searchBudgetRefusals() == 0) {
+					assertThat(account.refusedCount()).as("hard limit %s", limit).isOne();
+				} else {
+					assertThat(account.searchBudgetRefusals()).as("posting limit %s", limit).isOne();
+				}
+				refusals++;
+			} catch (Exception failure) {
+				throw new AssertionError("Unexpected snapshot failure at " + limit + " bytes", failure);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(limit);
+			limit = account.highWaterBytes() - 1;
+		}
+		assertThat(refusals).isGreaterThanOrEqualTo(2);
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void disjointWorkersStreamAcrossSignedBoundaryAndSnapshot() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
@@ -275,6 +332,7 @@ class LmdbSnapshotPostingTest {
 			assertThat(restored.candidateBatches("hello", false, null)).isNull();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		assertRefusalAndRecovery(descriptor, LmdbTrigramIndex::readSnapshot);
 	}
 
 	@Test

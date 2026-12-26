@@ -191,20 +191,40 @@ final class LmdbSnapshotSection {
 			}
 		}
 
+		@FunctionalInterface
+		private interface Attempt {
+			boolean decode(LmdbSnapshotInput input) throws IOException;
+		}
+
 		long skip() throws IOException {
-			return transfer(true, in -> {
-				while (chunks.availableChunk()) {
-					chunks.offset = chunks.end;
-				}
-			});
+			return transfer(input -> false);
 		}
 
 		long read(Decoder decoder) throws IOException {
 			check(supported);
-			return transfer(false, decoder);
+			return transfer(input -> {
+				decoder.read(input);
+				return true;
+			});
 		}
 
-		private long transfer(boolean skip, Decoder decoder) throws IOException {
+		// The projection's own tag selects its codec, independently of the posting ABI. Only a
+		// clean allocation refusal may leave a partially decoded descriptor to drain.
+		void readProjection(Decoder decoder) throws IOException {
+			transfer(input -> {
+				try {
+					decoder.read(input);
+					return true;
+				} catch (LmdbAdjacencyMemoryRefusedException refused) {
+					if (refused.getSuppressed().length != 0) {
+						throw refused;
+					}
+					return false;
+				}
+			});
+		}
+
+		private long transfer(Attempt attempt) throws IOException {
 			begin();
 			try {
 				chunks.count = 0;
@@ -213,7 +233,12 @@ final class LmdbSnapshotSection {
 				chunks.offset = 0;
 				var file = outer.payload();
 				long position = file == null ? 0 : file.position();
-				decoder.read(nested);
+				boolean skip = !attempt.decode(nested);
+				if (skip) {
+					while (chunks.availableChunk()) {
+						chunks.offset = chunks.end;
+					}
+				}
 				check(!chunks.availableChunk() && chunks.count > 0);
 				check(outer.readLong() == chunks.count);
 				byte[] expected = new byte[32];
@@ -226,7 +251,10 @@ final class LmdbSnapshotSection {
 					check(file != null && position % 16384 == 0 && nativeBytes <= file.size() - position);
 					if (skip) {
 						ByteBuffer buffer = ByteBuffer.wrap(chunks.buffer);
-						for (long left = nativeBytes; left > 0;) {
+						// Any successfully mapped prefix already contributed to the section hash.
+						long mapped = file.position() - position;
+						check(mapped >= 0 && mapped <= nativeBytes && mapped % 16384 == 0);
+						for (long left = nativeBytes - mapped; left > 0;) {
 							checkCancelled();
 							buffer.clear().limit((int) Math.min(buffer.capacity(), left));
 							int n = file.read(buffer, position + (nativeBytes - left));

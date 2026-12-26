@@ -158,7 +158,7 @@ final class LmdbLexicalPostingBlock {
 					}
 				}
 				var next = seal(account, scratch, current);
-				LmdbSnapshotCodec.check(next != null);
+				LmdbSnapshotCodec.admit(next != null);
 				if (current != null) {
 					current.release();
 				}

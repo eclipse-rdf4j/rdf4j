@@ -37,6 +37,25 @@ final class LmdbSnapshotOutput extends DataOutputStream {
 		return payload;
 	}
 
+	// Projection CSF writes its own aligned extents directly, bypassing append and finishExtent.
+	OutputStream projectionPayload() {
+		return new OutputStream() {
+			@Override
+			public void write(int value) throws IOException {
+				payload.write(value);
+				sectionDigest.update((byte) value);
+				sectionBytes = Math.incrementExact(sectionBytes);
+			}
+
+			@Override
+			public void write(byte[] data, int offset, int length) throws IOException {
+				payload.write(data, offset, length);
+				sectionDigest.update(data, offset, length);
+				sectionBytes = Math.addExact(sectionBytes, length);
+			}
+		};
+	}
+
 	void append(MemorySegment data) throws IOException {
 		var target = MemorySegment.ofArray(scratch);
 		for (long i = 0; i < data.byteSize(); i += scratch.length) {

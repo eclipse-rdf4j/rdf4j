@@ -57,7 +57,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		int count = in.readInt();
 		LmdbSnapshotCodec.check(count >= 0 && count <= BATCH_SIZE);
 		var charge = account.tryChargeSearch(192L + count * Long.BYTES);
-		LmdbSnapshotCodec.check(charge != null);
+		LmdbSnapshotCodec.admit(charge != null);
 		try {
 			long[] keys = new long[count];
 			LmdbSnapshotCodec.read(in, keys);

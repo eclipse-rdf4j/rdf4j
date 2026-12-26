@@ -182,9 +182,13 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			int size)
 			throws IOException {
 		var result = create(account, MemoryKind.JAVA_METADATA);
-		LmdbSnapshotCodec.check(result != null);
+		LmdbSnapshotCodec.admit(result != null);
 		boolean success = false;
 		try {
+			// Grow before adding tags. The streaming builder deliberately marks a failed growth as incomplete.
+			while (result.keys.length / 2 < size) {
+				LmdbSnapshotCodec.admit(result.grow());
+			}
 			result.minimum = in.readLong();
 			result.maximum = in.readLong();
 			for (int i = 0; i < size; i++) {

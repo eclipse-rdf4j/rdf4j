@@ -27,6 +27,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotInput;
+
 /**
  * Relocatable image of a sealed CSF. The (separately verified) descriptor contains a digest for each contiguous extent.
  * Read each byte through the mapping before turning any offset into an address. Ordinary shard references own these
@@ -175,6 +177,9 @@ final class CsfCheckpoint {
 						var chunk = extent.asSlice(start, Math.min(bytes - start, 1 << 20));
 						chunk.load();
 						digest.update(chunk.asByteBuffer());
+						if (descriptor instanceof LmdbSnapshotInput input) {
+							input.hashProjectionChunk(chunk);
+						}
 					}
 					check(MessageDigest.isEqual(expected, digest.digest()));
 					for (int i = 0; i < size; i++) {

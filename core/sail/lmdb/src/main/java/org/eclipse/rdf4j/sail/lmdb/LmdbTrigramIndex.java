@@ -1572,7 +1572,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				+ MIXED_BUCKETS + WIDTH - 1) >>> SHIFT;
 		LmdbSnapshotCodec.check(size == 0 || size == expected);
 		var result = allocate(account, extra, size, new Sampling(LmdbLexicalAnchors.ALL), outside);
-		LmdbSnapshotCodec.check(result != null);
+		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.compatible = compatible;
 			result.batchLimit = in.readInt();
@@ -1581,7 +1581,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			result.anchors.readSnapshot(in);
 			if (in.readBoolean()) {
 				result.mixedRegions = LmdbLexicalAnchors.mixedRegions(account);
-				LmdbSnapshotCodec.check(result.mixedRegions != null);
+				LmdbSnapshotCodec.admit(result.mixedRegions != null);
 				result.mixedRegions.readSnapshot(in);
 			}
 			result.digitWidth = in.readInt();
@@ -1606,7 +1606,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				continue;
 			}
 			var block = writable(b);
-			LmdbSnapshotCodec.check(block != null);
+			LmdbSnapshotCodec.admit(block != null);
 			if (block.counts != null) {
 				LmdbSnapshotCodec.read(in, block.counts);
 			}
@@ -1619,7 +1619,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				LmdbSnapshotCodec.check(entries >= -1 && entries <= LIMIT);
 				for (int j = 0; j < entries; j++) {
 					long id = in.readLong();
-					LmdbSnapshotCodec.check(id != 0 && block.writableIds(id));
+					LmdbSnapshotCodec.check(id != 0);
+					LmdbSnapshotCodec.admit(block.writableIds(id));
 					block.storeInlineId(i * LIMIT + j, id);
 				}
 			}
@@ -1630,7 +1631,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				LmdbSnapshotCodec.check(size > 0 && size <= POSTING_LIMIT && block.sizes[i] == LIMIT);
 				var charge = reserve(account, 256L + size * Long.BYTES);
-				LmdbSnapshotCodec.check(charge != null);
+				LmdbSnapshotCodec.admit(charge != null);
 				try {
 					block.postings[i] = new Posting(charge, size, block.owner);
 				} catch (RuntimeException | Error failure) {

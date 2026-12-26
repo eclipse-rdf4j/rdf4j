@@ -164,8 +164,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	static LmdbPageSummaries readSnapshot(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base,
 			LmdbAdjacencyMemoryAccount account) throws IOException {
-		var result = create(base.predicateCatalog().size(), account);
-		LmdbSnapshotCodec.check(result != null);
+		long predicates = base.predicateCatalog().size();
+		LmdbSnapshotCodec.check(predicates > 0 && predicates <= (Integer.MAX_VALUE - 8) / 4);
+		var result = create(predicates, account);
+		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.missingPages = in.readLong();
 			for (int slot = 0; slot < result.planes.length; slot++) {
@@ -193,11 +195,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private void readPlane(LmdbSnapshotInput in, int slot, long pages, long quads) throws IOException {
+		LmdbSnapshotCodec.check(pages > 0 && pages <= Integer.MAX_VALUE - GROUP);
 		Plane p;
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages))) {
 			p = allocate(slot, pages);
 		}
-		LmdbSnapshotCodec.check(p != null);
+		LmdbSnapshotCodec.admit(p != null);
 		p.min = in.readLong();
 		p.max = in.readLong();
 		for (int i = 0; i < p.blocks.length; i++) {
@@ -212,8 +215,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			Charge charge;
 			Block block;
 			try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
-				charge = reserve(size);
-				LmdbSnapshotCodec.check(charge != null);
+				charge = LmdbSnapshotCodec.charge(account, MemoryKind.JAVA_METADATA, size);
 				try {
 					block = new Block(width, length, charge);
 				} catch (RuntimeException | Error failure) {
@@ -248,7 +250,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			var run = LmdbLexicalRuns.readSnapshot(in, account);
 			try (var heap = p.runs == null ? LmdbSnapshotCodec.reserveLexicalHeap(account, runsBytes(p.pages)) : null) {
 				attachRuns(p, page, run);
-				LmdbSnapshotCodec.check(!refused);
+				LmdbSnapshotCodec.admit(!refused);
 			} finally {
 				run.charge.close();
 			}

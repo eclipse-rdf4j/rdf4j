@@ -84,7 +84,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, BYTES)) {
 			result = create(account, MemoryKind.JAVA_METADATA);
 		}
-		LmdbSnapshotCodec.check(result != null);
+		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.weight = in.readLong();
 			result.length = in.readLong();

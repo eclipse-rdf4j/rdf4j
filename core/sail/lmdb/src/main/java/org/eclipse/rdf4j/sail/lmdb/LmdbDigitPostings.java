@@ -486,7 +486,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 		LmdbSnapshotCodec.check(width == 4 || width == 5);
 		int keys = width == 4 ? 10_000 : 100_000;
 		var head = create(account, keys);
-		LmdbSnapshotCodec.check(head != null);
+		LmdbSnapshotCodec.admit(head != null);
 		try {
 			var part = head;
 			while (true) {
@@ -502,7 +502,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 							&& part.counts[i] >= 0);
 				}
 				for (int chunk = 0; chunk <= part.chunks && part.chunks != 0; chunk += LINKS) {
-					LmdbSnapshotCodec.check(part.allocateSlab(chunk * CHUNK));
+					LmdbSnapshotCodec.admit(part.allocateSlab(chunk * CHUNK));
 					var slab = part.slab(chunk * CHUNK);
 					int used = Math.min(LINKS, part.chunks - chunk + 1);
 					in.readFully(slab.data, 0, used * CHUNK);
@@ -517,7 +517,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 					return head;
 				}
 				part.next = create(account, keys);
-				LmdbSnapshotCodec.check(part.next != null);
+				LmdbSnapshotCodec.admit(part.next != null);
 				part = part.next;
 			}
 		} catch (IOException | RuntimeException | Error failure) {

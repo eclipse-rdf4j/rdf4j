@@ -12,8 +12,16 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -28,12 +36,86 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_PROPERTY, value = "true")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
 class LmdbSnapshotProjectionRepairTest {
+	@ParameterizedTest
+	@ValueSource(strings = { "clean", "prefix", "suffix", "truncated", "descriptor", "failedRelease" })
+	void refusalAfterAnExtentAuthenticatesEveryByteExactlyOnce(String mode, @TempDir Path directory)
+			throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = new ByteArrayOutputStream();
+		int page = 16384;
+		try (var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, payload), account, 1)) {
+			writer.write(section -> {
+				section.writeInt(42);
+				section.write(new byte[70000]);
+				section.projectionPayload().write(new byte[3 * page]);
+			});
+		}
+		byte[] data = payload.toByteArray();
+		byte[] meta = descriptor.toByteArray();
+		switch (mode) {
+		case "prefix" -> data[0]++;
+		case "suffix" -> data[data.length - 1]++;
+		case "truncated" -> data = new byte[2 * page];
+		case "descriptor" -> meta[66000]++;
+		}
+		Path file = Files.write(directory.resolve("projection.bin"), data);
+		try (var channel = FileChannel.open(file)) {
+			var input = new LmdbSnapshotInput(new ByteArrayInputStream(meta), channel);
+			// A posting codec mismatch does not alter the projection envelope.
+			try (var reader = new LmdbSnapshotSection.Reader(input, account, 2)) {
+				var refusal = new LmdbAdjacencyMemoryRefusedException("next extent");
+				LmdbSnapshotSection.Decoder partial = section -> {
+					assertThat(section.readInt()).isEqualTo(42);
+					var first = ByteBuffer.allocate(page);
+					while (first.hasRemaining()) {
+						assertThat(channel.read(first)).isPositive();
+					}
+					section.hashProjectionChunk(MemorySegment.ofBuffer(first.flip()));
+					throw refusal;
+				};
+				if (mode.equals("clean")) {
+					reader.readProjection(partial);
+					assertThat(input.read()).isEqualTo(-1);
+					assertThat(channel.position()).isEqualTo(channel.size());
+				} else if (mode.equals("failedRelease")) {
+					refusal.addSuppressed(new IOException("resource cleanup"));
+					assertThatThrownBy(() -> reader.readProjection(partial)).isSameAs(refusal);
+				} else {
+					assertThatIOException().isThrownBy(() -> reader.readProjection(partial));
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = MemoryKind.class, names = { "NODE_PREDICATE_JAVA", "NODE_PREDICATE_NATIVE" })
+	void declinesStoredProjectionWithoutLosingPrimaryOrReplay(MemoryKind refused, @TempDir File directory)
+			throws Exception {
+		var fixture = new Fixture(directory);
+		fixture.seed();
+		fixture.open(Opening.BUILD);
+		var image = Image.capture(directory);
+		fixture.open(Opening.REFUSE_AGAIN, refused);
+		image.unchanged();
+		fixture.open(Opening.REPAIR_AND_EDIT);
+		assertThat(Files.size(directory.toPath().resolve("adjacency.snapshot.redo"))).isPositive();
+		fixture.open(Opening.REFUSE_REPLAY, refused);
+		image.unchanged();
+		fixture.open(Opening.REPLAY);
+		image.unchanged();
+	}
+
 	@Test
 	void reconstitutesAbsentProjectionAndReplaysWithoutScanning(@TempDir File directory) throws Exception {
 		var fixture = new Fixture(directory);
@@ -59,6 +141,18 @@ class LmdbSnapshotProjectionRepairTest {
 		image.unchanged();
 	}
 
+	@Test
+	void lateBlockAdmissionDefersTheOriginalSeal(@TempDir File directory) throws Exception {
+		var fixture = new Fixture(directory);
+		fixture.seed();
+		fixture.open(Opening.BUILD);
+		var image = Image.capture(directory);
+		long peak = fixture.restoreWithRoom(Long.MAX_VALUE);
+		fixture.restoreWithRoom(peak - 1);
+		image.unchanged();
+		assertThat(fixture.restoreWithRoom(Long.MAX_VALUE)).isEqualTo(peak);
+	}
+
 	private record Image(Path payload, Object identity, byte[] bytes, Path descriptor, Object metadata,
 			byte[] contents) {
 		static Image capture(File directory) throws Exception {
@@ -77,8 +171,10 @@ class LmdbSnapshotProjectionRepairTest {
 	}
 
 	private enum Opening {
+		BUILD,
 		BUILD_WITH_REFUSAL,
 		REFUSE_AGAIN,
+		REFUSE_REPLAY,
 		REPAIR,
 		REPAIR_AND_EDIT,
 		REPLAY
@@ -111,10 +207,43 @@ class LmdbSnapshotProjectionRepairTest {
 			}
 		}
 
+		long restoreWithRoom(long room) throws Exception {
+			var sail = store(true);
+			var repo = new SailRepository(sail);
+			LmdbDirectAdjacencyStore direct;
+			long peak;
+			try (var c = repo.getConnection()) {
+				direct = sail.getBackingStore().directAdjacencyStore();
+				var account = direct.memoryAccount();
+				boolean tight = room != Long.MAX_VALUE;
+				try (var reservation = account.tryCharge(MemoryKind.PENDING,
+						tight ? account.availableBytes() - room : 0)) {
+					assertThat(reservation).isNotNull();
+					assertThat(direct.buildNowForTest()).isTrue();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(tight ? 12 : 0);
+					if (tight) {
+						assertThat(account.refusedCount()).isPositive();
+						assertThat(direct.ownsCheckpointSeal()).as("preserve the original deferred seal").isFalse();
+					}
+					peak = account.highWaterBytes();
+					assertThat(c.size()).isEqualTo(4);
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			return peak;
+		}
+
 		void open(Opening opening) throws Exception {
-			boolean initial = opening == Opening.BUILD_WITH_REFUSAL;
-			boolean refuse = initial || opening == Opening.REFUSE_AGAIN;
-			boolean edited = opening == Opening.REPLAY;
+			open(opening, MemoryKind.NODE_PREDICATE_NATIVE);
+		}
+
+		void open(Opening opening, MemoryKind refused) throws Exception {
+			boolean initial = opening == Opening.BUILD || opening == Opening.BUILD_WITH_REFUSAL;
+			boolean refuse = opening == Opening.BUILD_WITH_REFUSAL || opening == Opening.REFUSE_AGAIN
+					|| opening == Opening.REFUSE_REPLAY;
+			boolean edited = opening == Opening.REPLAY || opening == Opening.REFUSE_REPLAY;
 			var store = store(true);
 			var repo = new SailRepository(store);
 			LmdbDirectAdjacencyStore direct;
@@ -124,7 +253,7 @@ class LmdbSnapshotProjectionRepairTest {
 				assertThat(direct.snapshotMetrics().buildsStarted).isZero();
 				var account = direct.memoryAccount();
 				if (refuse) {
-					account.refuseKindForTest(MemoryKind.NODE_PREDICATE_NATIVE);
+					account.refuseKindForTest(refused);
 				}
 				direct.triggerBuild();
 				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
@@ -150,6 +279,8 @@ class LmdbSnapshotProjectionRepairTest {
 				assertThat(c.hasStatement(RDF.REST, RDF.VALUE, RDF.BAG, false, RDF.ALT)).isEqualTo(edited);
 				if (refuse) {
 					assertThat(base.nodePredicateIndexOrNull()).isNull();
+					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_JAVA)).isZero();
+					assertThat(account.chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE)).isZero();
 					assertThat(account.refusedCount()).as("projection allocation attempted").isPositive();
 				} else {
 					assertThat(base.nodePredicateIndexOrNull()).as("reconstituted projection").isNotNull();

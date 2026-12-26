@@ -1859,18 +1859,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 		if (in.readBoolean()) {
-			LmdbSnapshotCodec.check(refusedBucket < 0 && track());
+			LmdbSnapshotCodec.check(refusedBucket < 0);
+			LmdbSnapshotCodec.admit(track());
 			for (int i = 0; i < BUCKETS; i++) {
 				frequencies[i] = in.readInt();
 			}
 		}
 		if (in.readBoolean()) {
-			LmdbSnapshotCodec.check(refusedBucket < 0 && frequencies == null && trackRefusals());
+			LmdbSnapshotCodec.check(refusedBucket < 0 && frequencies == null);
+			LmdbSnapshotCodec.admit(trackRefusals());
 			LmdbSnapshotCodec.read(in, refusals);
 		}
 		while (in.readBoolean()) {
 			var reservation = LmdbTrigramIndex.reserve(account, 128);
-			LmdbSnapshotCodec.check(reservation != null);
+			LmdbSnapshotCodec.admit(reservation != null);
 			runs = new Run(runs, reservation);
 			bytes += reservation.bytes();
 			int count = in.readInt();
@@ -1891,7 +1893,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int bits = readBits(in);
 		long retained = 512L + BUCKETS * 4L + n * 8L + (mapped ? 0 : 3L * count) + Successors.bytes(bits, count);
 		var reservation = LmdbTrigramIndex.reserve(account, retained);
-		LmdbSnapshotCodec.check(reservation != null);
+		LmdbSnapshotCodec.admit(reservation != null);
 		Slab nativeOffsets = null;
 		try {
 			var tags = readSuccessors(in, bits, count);
@@ -1925,7 +1927,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private Slab readSlab(LmdbSnapshotInput in, int size) throws IOException {
 		var charge = account.tryChargeSearch(512, LmdbSnapshotCodec.aligned(size));
-		LmdbSnapshotCodec.check(charge != null);
+		LmdbSnapshotCodec.admit(charge != null);
 		Arena arena = null;
 		try {
 			arena = Arena.ofShared();
@@ -2003,7 +2005,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		long retained = 256L + (mode == 0 ? size * 4L : mode == 1 ? Segment.PACKED_BYTES : 0)
 				+ Successors.bytes(bits, size);
 		var charge = LmdbTrigramIndex.reserve(account, retained);
-		LmdbSnapshotCodec.check(charge != null);
+		LmdbSnapshotCodec.admit(charge != null);
 		try {
 			var segment = new Segment(charge, mode == 0 ? new int[size] : null,
 					mode == 1 ? new byte[Segment.PACKED_BYTES] : null, null);

@@ -225,7 +225,7 @@ final class LmdbDigitRegions implements AutoCloseable {
 	static LmdbDigitRegions readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account, int keys)
 			throws IOException {
 		var result = create(account, keys);
-		LmdbSnapshotCodec.check(result != null);
+		LmdbSnapshotCodec.admit(result != null);
 		try {
 			for (int i = 0; i < keys; i++) {
 				int bytes = in.readInt();
@@ -238,7 +238,7 @@ final class LmdbDigitRegions implements AutoCloseable {
 				LmdbSnapshotCodec.check(width >= 1 && width <= Long.BYTES && bytes % width == 0 && bytes > 0
 						&& bytes <= width * MAX_INPUTS && shift >= 0 && shift < Long.SIZE);
 				var charge = account.tryChargeSearch(256L + bytes);
-				LmdbSnapshotCodec.check(charge != null);
+				LmdbSnapshotCodec.admit(charge != null);
 				try {
 					byte[] data = new byte[bytes];
 					in.readFully(data);
