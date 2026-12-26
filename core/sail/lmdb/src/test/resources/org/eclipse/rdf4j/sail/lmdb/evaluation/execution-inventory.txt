@@ -262,6 +262,7 @@ branch LmdbNativeKernelExecution.orderedInputsAvailable Emit
 branch LmdbNativeKernelExecution.parallelHashBuildBytesUpperBound HashBuild
 branch LmdbNativeKernelExecution.tryEvaluateAggregate Emit
 branch LmdbNativeKernelHooks.restrictLexicalJoin FilterValue SipDomainProbe
+branch LmdbNativeKernelHooks.sharedLexicalDomain SipDomainProbe
 branch LmdbNativeKernelInterpreter.<init> Aggregate Emit
 branch LmdbNativeKernelInterpreter.ProjectionProgram.<init> FilterValue
 branch LmdbNativeKernelInterpreter.ProjectionProgram.open EnumerateWildcard
