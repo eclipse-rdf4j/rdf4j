@@ -263,6 +263,37 @@ class LmdbDigitRegionsTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 0, 1 })
+	void combinedRawLimitWithTheSameDistinctLastCandidate(int delta) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		// Both workers fit separately. Keep the same 65,537 distinct IDs, including a final
+		// singleton batch and a span needing three bytes after alignment, across all cases.
+		long[] ids = LongStream.rangeClosed(-32_768, 32_768).map(i -> (i << 14) + 9).toArray();
+		int half = LmdbDigitRegions.MAX_INPUTS / 2;
+		try (var aggregate = index(account)) {
+			for (int start : new int[] { 1, 0 }) {
+				try (var worker = index(account)) {
+					int stop = start == 1 ? ids.length : half + delta;
+					fill(worker, Arrays.copyOfRange(ids, start, stop));
+					aggregate.absorbWorker(worker);
+				}
+			}
+			aggregate.finishPublication();
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(aggregate.bytes(), account.totalChargedBytes());
+			if (delta <= 0) {
+				assertStream(aggregate, ids);
+			} else {
+				assertNull(aggregate.profile("0082", false));
+				assertNull(aggregate.candidates("0082", false));
+				assertNull(aggregate.candidateBatches("0082", false, null));
+				assertArrayEquals(new long[] { -42 }, aggregate.candidates("7773", false));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@Test
 	void rawInputCapDeclinesBeforeDeduplicationWithoutLosingSibling() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
