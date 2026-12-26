@@ -23,6 +23,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
@@ -35,6 +36,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "12")
@@ -44,8 +47,21 @@ class LmdbAdaptiveRetirementTest {
 	private static final int ROWS = 513;
 	private static final char[] WORD = "abcde".toCharArray();
 
+	@TempDir
+	File directory;
+
+	// Fund the entire first wave independently of earlier tests in a reused fork. Only the fixture
+	// should introduce pressure after the readers have entered their page callbacks.
+	private boolean executedInChild(TestInfo test, int minimumWorkers) throws Exception {
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= minimumWorkers);
+		return LmdbLexicalTestFork.executedInChild(test, directory);
+	}
+
 	@Test
-	void deferredWorkersSealOnRetirementWhileOtherPagesAreStillActive() throws Exception {
+	void deferredWorkersSealOnRetirementWhileOtherPagesAreStillActive(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
 		// The standard five-processor test fork admits four. Use 8 or 12 reader slots for wider checks.
 		checkRetirement(4);
 		if (LmdbLexicalBuildCoordinator.workerLimit() >= 8) {
@@ -57,18 +73,23 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
-	void temporarilyPausedWriterResumesBeforeTheLastPagesDrain() throws Exception {
+	void temporarilyPausedWriterResumesBeforeTheLastPagesDrain(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
 		checkResumption(0);
 	}
 
 	@Test
-	void nativeSlabsMustNotKeepAWriterPausedOnceTheSharedBudgetRecovers() throws Exception {
+	void nativeSlabsMustNotKeepAWriterPausedOnceTheSharedBudgetRecovers(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
 		// Model native slabs larger than the JVM heap without physically allocating them.
 		checkResumption(Runtime.getRuntime().maxMemory() + (1L << 20));
 	}
 
 	private static void checkResumption(long nativeBytes) throws Exception {
-		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 2);
 		int pages = 5;
 		var account = spy(new LmdbAdjacencyMemoryAccount((32L << 20) + 2 * nativeBytes));
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
@@ -254,8 +275,10 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
-	void oneRefusedReaderDoesNotRetireTheOnlyAvailableWorker() throws Exception {
-		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 2);
+	void oneRefusedReaderDoesNotRetireTheOnlyAvailableWorker(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(2);
@@ -309,7 +332,10 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
-	void retireBeforeNextGrowthWhenPublicationConsumesHeap() throws Exception {
+	void retireBeforeNextGrowthWhenPublicationConsumesHeap(TestInfo test) throws Exception {
+		if (executedInChild(test, 2)) {
+			return;
+		}
 		checkRetirement(2, true);
 	}
 
@@ -318,8 +344,10 @@ class LmdbAdaptiveRetirementTest {
 	}
 
 	@Test
-	void reassessPressureAfterTheFirstRetiringReaderCloses() throws Exception {
-		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() >= 3);
+	void reassessPressureAfterTheFirstRetiringReaderCloses(TestInfo test) throws Exception {
+		if (executedInChild(test, 3)) {
+			return;
+		}
 		checkRetirement(3, true, true);
 	}
 
