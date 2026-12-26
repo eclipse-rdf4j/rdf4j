@@ -100,8 +100,11 @@ final class LmdbAdjacencyCheckpoint {
 	private LmdbSnapshotJournal journal;
 	private byte[] descriptorDigest;
 	private boolean stamped;
-	private byte[] recovered;
+	private PostingReference recovered;
 	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
+
+	private record PostingReference(byte[] parent, byte[] digest) {
+	}
 
 	static boolean enabled() {
 		return Boolean.parseBoolean(System.getProperty(PREFIX + "enabled", "true"));
@@ -258,9 +261,14 @@ final class LmdbAdjacencyCheckpoint {
 				journal = suffix;
 				descriptorDigest = digest;
 				stamped = work.stamped;
-				if (work.stalePostings && replayBytes == 0) {
-					recovered = reference;
-					recoverable = reference == null ? new WeakReference<>(index) : null;
+				if (replayBytes == 0) {
+					// A compatible primary leaves its companion unused. Keep only the reference authenticated
+					// by this parent's clean seal. A future reader must still verify the companion before use.
+					if (reference != null) {
+						recovered = new PostingReference(digest, reference);
+					} else if (work.stalePostings) {
+						recoverable = new WeakReference<>(index);
+					}
 				}
 				installed = true;
 			}
@@ -537,7 +545,7 @@ final class LmdbAdjacencyCheckpoint {
 					if (parent != null) {
 						if (written != null && parent == descriptorDigest && pending.current(0)
 								&& pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED) {
-							recovered = written;
+							recovered = new PostingReference(parent, written);
 							recoverable = null;
 						}
 					} else if (written != null) {
@@ -651,9 +659,10 @@ final class LmdbAdjacencyCheckpoint {
 					|| stamped && !Arrays.equals(configuration.structural(), current.structural())) {
 				return null;
 			}
-			var suffixDigest = finalRevision == 0 && recovered != null && journal.size() == 0
-					&& startupSeal == StartupSeal.ATTEMPTED ? files.saveReference(recovered)
-							: files.saveJournal(journal.contents());
+			boolean keepReference = finalRevision == 0 && journal.size() == 0 && startupSeal == StartupSeal.ATTEMPTED
+					&& recovered != null && recovered.parent == descriptorDigest;
+			var suffixDigest = keepReference ? files.saveReference(recovered.digest)
+					: files.saveJournal(journal.contents());
 			return ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
 		} catch (IOException | UnsupportedOperationException failure) {
 			logger.warn("Cannot seal optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);

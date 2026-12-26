@@ -853,6 +853,95 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void cleanPrimaryReopenPreservesRecoveredUnicodePostings() throws Exception {
+		seed();
+		open(true, true);
+		var root = dir.toPath();
+		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
+		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		repairDeclinedPostings();
+		var postings = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
+		var metadata = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings.meta"));
+		var proof = Files.readAllBytes(root.resolve("adjacency.snapshot.redo"));
+
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		open(false, true);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		open(false, true);
+
+		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
+		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
+		assertEquals(postings, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+		assertEquals(metadata, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings.meta")));
+		assertArrayEquals(proof, Files.readAllBytes(root.resolve("adjacency.snapshot.redo")));
+	}
+
+	private void prepareUnusedUnicodePostings() throws Exception {
+		seed();
+		open(true, true);
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		repairDeclinedPostings();
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void damageToUnusedCompanionRequiresFreshPostingRepair() throws Exception {
+		prepareUnusedUnicodePostings();
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		corruptTail(side);
+		var damaged = LmdbSnapshotFileKey.read(side);
+		open(false, true);
+		assertEquals(damaged, LmdbSnapshotFileKey.read(side));
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "true");
+		repairDeclinedPostings();
+		open(false, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void committedReplacementSupersedesUnusedUnicodePostings() throws Exception {
+		prepareUnusedUnicodePostings();
+		var journal = dir.toPath().resolve("adjacency.snapshot.redo");
+		for (boolean writing : List.of(true, false)) {
+			System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, Boolean.toString(!writing));
+			var store = new LmdbStore(dir, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				assertTrue(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+				direct = store.getBackingStore().directAdjacencyStore();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				if (writing) {
+					var vf = c.getValueFactory();
+					var s = vf.createIRI("urn:hit");
+					var p = vf.createIRI("urn:label");
+					var g = vf.createIRI("urn:g1");
+					c.begin();
+					c.remove(s, p, vf.createLiteral("東京!", "ja"), g);
+					c.add(s, p, vf.createLiteral("京都!", "ja"), g);
+					c.commit();
+					assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
+				}
+				String query = "SELECT ?o WHERE { GRAPH <urn:g1> { <urn:hit> <urn:label> ?o }"
+						+ " FILTER(CONTAINS(STR(?o),'京都')) }";
+				try (var rows = c.prepareTupleQuery(query).evaluate()) {
+					assertTrue(rows.hasNext());
+					assertEquals("京都!", rows.next().getValue("o").stringValue());
+					assertFalse(rows.hasNext());
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+			assertEquals(Long.BYTES + 2L * LmdbSnapshotJournal.EVENT, Files.size(journal));
+		}
+	}
+
+	@Test
 	void mismatchedPrimaryAndCompanionSemanticsRepairOnlyPostings() throws Exception {
 		checkPostingRepair(false, false);
 	}
