@@ -2303,6 +2303,44 @@ class LmdbLexicalAccumulatorTest {
 				}
 			}
 			assertTrue(remaining.isEmpty());
+			try (var fold = index.emptyForFold(account)) {
+				fold.merge(index);
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				// An unrelated residual group must not displace the more selective driver.
+				long added = (100L << 22) | 9;
+				fold.add(added, "東京".toCharArray(), 2, 1);
+				var mixed = new LmdbLexicalAnchors.Layout();
+				fold.recordAnchorLayout(mixed);
+				assertEquals(1, mixed.residualGroups());
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				var selective = (LexicalPostingBatches) fold.candidateBatches("helmet", true, null);
+				assertEquals(1, selective.applyAsInt(ids));
+				assertEquals(9, ids[0]);
+				assertEquals(0, selective.applyAsInt(ids));
+				// A matching residual must still participate. The packed snapshot remains pinned.
+				fold.add(added + 256, "helmet".toCharArray(), 6, 1);
+				var combined = fold.candidateBatches("helmet", true, null);
+				var both = new HashSet<Long>();
+				for (int n; (n = combined.applyAsInt(ids)) != 0;) {
+					for (int i = 0; i < n; i++) {
+						assertTrue(both.add(ids[i]));
+					}
+				}
+				assertTrue(both.containsAll(Set.of(9L, added + 256)));
+				assertEquals(1, index.profile("helmet", true).maximumIds());
+			}
+			try (var fold = index.emptyForFold(account)) {
+				fold.merge(index);
+				char[] unrelated = "東京".toCharArray();
+				for (int i = 0; i < 256; i++) {
+					// Two groups share the planning budget.
+					long id = ((100L + (i & 1)) << 22) | ((long) i << 8) | 9;
+					fold.add(id, unrelated, unrelated.length, 1);
+				}
+				assertEquals(1, fold.profile("helmet", true).maximumIds());
+				fold.add((102L << 22) | 9, unrelated, unrelated.length, 1);
+				assertEquals(5001, fold.profile("helmet", true).maximumIds());
+			}
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

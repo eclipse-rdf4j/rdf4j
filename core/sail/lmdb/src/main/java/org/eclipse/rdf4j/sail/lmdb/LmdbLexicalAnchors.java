@@ -42,6 +42,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final int MASK = (1 << SHIFT) - 1;
 	private static final int INITIAL_CAPACITY = 16;
 	private static final int CAPACITY = 2048;
+	private static final int MAX_RESIDUAL_CHECKS = 256;
 	private final TreeMap<Long, Segment> groups = new TreeMap<>();
 	private final LmdbAdjacencyMemoryAccount account;
 	private final AtomicInteger owners = new AtomicInteger(1);
@@ -1169,7 +1170,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// This is already the preferred stream when fewer than two sealed trigrams exist.
 	// A single complete longer window can bound that stream, including fingerprint collisions.
 	LexicalPostingProfile packedProfile(String needle) {
-		if (runs == null || runs.next != null || !groups.isEmpty()) {
+		if (!singleRunCandidate()) {
 			return null;
 		}
 		return packedProfile(needle, null);
@@ -1243,7 +1244,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
 	// samples can rank windows but cannot bound them. Read the exact directory instead.
 	PackedChoice cheaperPacked(String needle, long driverEntries, Runnable checkpoint) {
-		if (runs == null || runs.next != null || !groups.isEmpty()) {
+		if (!singleRunCandidate()) {
 			return null;
 		}
 		int[] keys = selectKeys(needle, checkpoint);
@@ -1255,8 +1256,35 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return packedChoice(keys, driverEntries);
 	}
 
+	private boolean singleRunCandidate() {
+		return runs != null && runs.next == null && groups.size() <= MAX_RESIDUAL_CHECKS;
+	}
+
+	// A small fold may leave unrelated entries alongside a shared run. Check every selected
+	// fingerprint, including collisions. A witness for even one window can complete an
+	// intersection with another window in the run. Mutable heads need not be sorted.
+	private boolean residualsDisjoint(int[] keys) {
+		int remaining = MAX_RESIDUAL_CHECKS;
+		for (var head : groups.values()) {
+			for (var part = head; part != null; part = part.next) {
+				if (part.ids == null || part.size > remaining) {
+					return false;
+				}
+				remaining -= part.size;
+				for (int i = 0; i < part.size; i++) {
+					for (int key : keys) {
+						if ((part.ids[i] >>> SHIFT) == (key >>> SHIFT)) {
+							return false;
+						}
+					}
+				}
+			}
+		}
+		return true;
+	}
+
 	private PackedChoice packedChoice(int[] keys, long driverEntries) {
-		if (runs == null || runs.next != null || !groups.isEmpty()) {
+		if (!singleRunCandidate() || !groups.isEmpty() && !residualsDisjoint(keys)) {
 			return null;
 		}
 		long candidates = 0;
