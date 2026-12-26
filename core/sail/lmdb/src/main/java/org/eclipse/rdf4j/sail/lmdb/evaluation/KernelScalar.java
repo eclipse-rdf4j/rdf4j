@@ -641,19 +641,52 @@ final class KernelScalar {
 		}
 	}
 
-	record LengthPair(CompareOp op, int firstArg, int secondArg) implements PackedInstruction {
+	record LengthPair(CompareOp op, int firstArg, int secondArg, int secondType, int scales)
+			implements PackedInstruction {
+		LengthPair(CompareOp op, int firstArg, int secondArg) {
+			this(op, firstArg, secondArg, ValueIds.T_SHORTSTRING, 0);
+		}
+
+		private int decimalFactor() {
+			return PackedDecimal.POWERS[Integer.SIZE - 1 - Integer.numberOfLeadingZeros(scales)];
+		}
+
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
 			int left = PackedLength.length(argument(firstArg, first, second, third));
-			int right = PackedLength.length(argument(secondArg, first, second, third));
-			return LmdbNativeExpressionOps.compareOrdering(Integer.compare(left, right), op);
+			long id = argument(secondArg, first, second, third);
+			// Every possible length (0..6) is exact in either floating precision and at every packed scale.
+			if (floating(secondType)) {
+				return LmdbNativeExpressionOps.compareDoubleValues(left, floatingValue(secondType, id), op);
+			}
+			long right = switch (secondType) {
+			case ValueIds.T_SHORTSTRING -> PackedLength.length(id);
+			case ValueIds.T_ORD_INTEGER -> ValueIds.orderedIntegerValue(id);
+			case ValueIds.T_DECIMAL -> {
+				left *= decimalFactor();
+				yield PackedDecimal.orderKey(scales, id);
+			}
+			default -> throw new IllegalStateException("Invalid length operand " + secondType);
+			};
+			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
 		}
 
 		@Override
 		public String javaExpression() {
 			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
-			return "(" + PackedLength.lengthExpression("a" + firstArg) + " " + symbol + " "
-					+ PackedLength.lengthExpression("a" + secondArg) + ")";
+			String left = PackedLength.lengthExpression("a" + firstArg);
+			String id = "a" + secondArg;
+			String right = switch (secondType) {
+			case ValueIds.T_SHORTSTRING -> PackedLength.lengthExpression(id);
+			case ValueIds.T_ORD_INTEGER -> "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)";
+			case ValueIds.T_DECIMAL -> {
+				left += " * " + decimalFactor() + "L";
+				yield PackedDecimal.coefficient(scales, id);
+			}
+			case ValueIds.T_FLOAT, ValueIds.T_DOUBLE -> javaOperand(secondType, op, id);
+			default -> throw new IllegalStateException("Invalid length operand " + secondType);
+			};
+			return "(" + left + " " + symbol + " " + right + ")";
 		}
 
 		@Override
@@ -664,6 +697,10 @@ final class KernelScalar {
 					.append(firstArg)
 					.append(',')
 					.append(secondArg)
+					.append(',')
+					.append(secondType)
+					.append(',')
+					.append(scales)
 					.append(')');
 		}
 

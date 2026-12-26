@@ -531,6 +531,18 @@ final class NativeScalarPlan {
 				: null;
 	}
 
+	CompareOp lengthComparison(long mask, int textSlot, int numberSlot) {
+		if (dependencyMask != mask || !(expression instanceof Compare compare)) {
+			return null;
+		}
+		if (stringLength(compare.getLeftArg(), textSlot) && readsSlot(compare.getRightArg(), numberSlot)) {
+			return compare.getOperator();
+		}
+		return readsSlot(compare.getLeftArg(), numberSlot) && stringLength(compare.getRightArg(), textSlot)
+				? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: null;
+	}
+
 	private boolean stringLength(ValueExpr expression, int slot) {
 		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
 				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI())

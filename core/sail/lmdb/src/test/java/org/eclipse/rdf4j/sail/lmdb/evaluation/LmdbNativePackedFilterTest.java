@@ -668,6 +668,98 @@ class LmdbNativePackedFilterTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate" })
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeHashJoin.minRows", value = "1")
+	void comparesCertifiedLengthToInteger(String route, @TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var text = VF.createIRI("urn:text");
+		var limit = VF.createIRI("urn:limit");
+		var decimal = VF.createIRI("urn:decimal");
+		var thousandths = VF.createIRI("urn:thousandths");
+		var single = VF.createIRI("urn:float");
+		var binary = VF.createIRI("urn:double");
+		var mixedText = VF.createIRI("urn:mixedText");
+		var mixedLimit = VF.createIRI("urn:mixedLimit");
+		var fallible = VF.createIRI("urn:fallible");
+		var decimals = List.of("1.2", "2.0000", "-1.0001", "1.00")
+				.stream()
+				.map(x -> VF.createLiteral(new BigDecimal(x)))
+				.toList();
+		var one = VF.createLiteral(new BigDecimal("1.000"));
+		double[] floating = { 1.5, 2.0, -1.5, 1.0 };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				var labels = List.of("😀", "e\u0301", "", "a");
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					var value = VF.createLiteral(labels.get(i % 4));
+					var bound = VF.createLiteral(i % 4 == 2 ? "-1" : "2", CoreDatatype.XSD.INTEGER);
+					con.add(subject, text, value);
+					con.add(subject, limit, bound);
+					con.add(subject, decimal, decimals.get(i % 4));
+					con.add(subject, thousandths, one);
+					con.add(subject, single, VF.createLiteral((float) floating[i % 4]));
+					con.add(subject, binary, VF.createLiteral(floating[i % 4]));
+					con.add(subject, mixedText, value);
+					con.add(subject, mixedLimit, bound);
+					con.add(subject, fallible, value);
+				}
+				var first = VF.createIRI("urn:s0");
+				con.add(first, text, VF.createLiteral("😀"), VF.createIRI("urn:graph"));
+				con.add(first, decimal, VF.createLiteral(new BigDecimal("1.0001")));
+				var six = VF.createIRI("urn:six");
+				con.add(six, text, VF.createLiteral("abcdef"));
+				con.add(six, decimal, VF.createLiteral(new BigDecimal("6.0000")));
+				con.add(six, thousandths, VF.createLiteral(new BigDecimal("6.000")));
+				var empty = VF.createIRI("urn:s2");
+				for (double edge : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 0.0)) {
+					con.add(empty, single, VF.createLiteral((float) edge));
+					con.add(empty, binary, VF.createLiteral(edge));
+				}
+				// Negative zero round-trips only in the packed float encoding.
+				con.add(empty, single, VF.createLiteral(-0.0f));
+				con.add(first, mixedText, VF.createLiteral("dictionary"));
+				con.add(first, mixedLimit, VF.createLiteral(new BigDecimal("1.5")));
+				con.add(first, fallible, VF.createIRI("urn:long"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String select = route.startsWith("irAggregate") ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?x ?y";
+			for (String comparison : List.of("STRLEN(?x) < ?y", "?y > STRLEN(STR(?x))",
+					"STRLEN(?x) = ?y", "?y != STRLEN(?x)")) {
+				String query = select + " WHERE { ?s <urn:text> ?x . ?s <urn:limit> ?y FILTER ("
+						+ comparison + ") }";
+				// Same argument slots, different decimal scale mask, then reuse the original kernel.
+				var predicates = comparison.equals("STRLEN(?x) = ?y")
+						? List.of(limit, decimal, thousandths, decimal, single, binary)
+						: List.of(limit, decimal, single, binary);
+				for (var predicate : predicates) {
+					checkPair(actual, generic, query.replace("urn:limit", predicate.stringValue()), route, true);
+				}
+				checkPair(actual, generic, query.replace("urn:text", "urn:mixedText"), route, false);
+				checkPair(actual, generic, query.replace("urn:limit", "urn:mixedLimit"), route, false);
+			}
+			String reversed = select + " WHERE { ?s <urn:limit> ?y . ?s <urn:text> ?x FILTER (";
+			checkPair(actual, generic, reversed + "?y > STRLEN(?x)) }", route, true);
+			String errors = reversed.replace("urn:text", "urn:fallible") + "STRLEN(?x) < ?y";
+			checkPair(actual, generic, errors + ") }", route, false);
+			checkPair(actual, generic, errors + " || STRLEN(STR(?x)) > ?y) }", route, false);
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")

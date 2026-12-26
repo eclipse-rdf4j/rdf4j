@@ -1106,9 +1106,27 @@ final class LmdbNativePredicateProof {
 		if (Long.bitCount(reads) != 2 || (reads & ~mask) != 0) {
 			return null;
 		}
-		int first = argumentIndex(mask, Long.numberOfTrailingZeros(reads));
-		int second = argumentIndex(mask, Long.numberOfTrailingZeros(reads & (reads - 1)));
+		int firstSlot = Long.numberOfTrailingZeros(reads);
+		int secondSlot = Long.numberOfTrailingZeros(reads & (reads - 1));
+		int first = argumentIndex(mask, firstSlot);
+		int second = argumentIndex(mask, secondSlot);
 		var plan = compiled.scalarPlan();
+		var op = plan.lengthComparison(reads, firstSlot, secondSlot);
+		boolean forward = op != null;
+		if (!forward) {
+			op = plan.lengthComparison(reads, secondSlot, firstSlot);
+		}
+		if (op != null) {
+			int text = forward ? first : second;
+			int number = forward ? second : first;
+			if (domains == null) {
+				// Shape check only. The actual encoding comes from the certified numeric producer.
+				return new KernelScalar.LengthPair(op, text, number);
+			}
+			return domains[text].type == ValueIds.T_SHORTSTRING && domains[number].numeric()
+					? new KernelScalar.LengthPair(op, text, number, domains[number].type, domains[number].scales)
+					: null;
+		}
 		if (domains == null) {
 			var string = plan.stringPair(reads, first, second);
 			return string != null ? string : plan.civilPair(reads, first, second);
