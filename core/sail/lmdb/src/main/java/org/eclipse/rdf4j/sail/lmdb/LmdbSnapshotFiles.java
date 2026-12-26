@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Properties;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
 import org.lwjgl.system.Platform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +59,7 @@ final class LmdbSnapshotFiles {
 	private static final int FORMAT = 4;
 	// Change only when the posting codec changes independently of its enclosing section or facts.
 	private static final int POSTING_VERSION = 1;
-	private static final int HEADER = 16 << 10;
+	static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.
 	// This test is never sufficient for restore, which also checks the signed-off digests and lengths.
@@ -104,6 +105,7 @@ final class LmdbSnapshotFiles {
 	private final long minFreeBytes = Math.max(0L, Long.getLong(
 			LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", 1L << 30));
 	private final Path payload;
+	volatile LmdbSnapshotRouting routing;
 	private final Path descriptor;
 	private final Path changes;
 	private final LmdbAdjacencyMemoryAccount account;
@@ -286,8 +288,10 @@ final class LmdbSnapshotFiles {
 		String phase = "journal";
 		boolean hasReplay;
 		boolean stalePostings;
+		LmdbRoutingResidency lexical;
 		long descriptorBytes;
 		long payloadBytes;
+		Handover handover;
 	}
 
 	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration) throws IOException {
@@ -324,7 +328,7 @@ final class LmdbSnapshotFiles {
 				try (var postings = new LmdbSnapshotSection.Writer(output, account, POSTING_VERSION)) {
 					output.postings = postings;
 					if (metadata == Role.DESCRIPTOR) {
-						LmdbSnapshotCodec.write(base, output);
+						LmdbSnapshotCodec.write(base, output, work.handover, routing != null);
 					} else {
 						base.summaries().writeRecovered(output);
 					}
@@ -340,6 +344,17 @@ final class LmdbSnapshotFiles {
 			meta.publish();
 			body.publish();
 			return digest;
+		}
+	}
+
+	FileChannel openSealedPayload(long length) throws IOException {
+		var file = open(payload);
+		try {
+			LmdbSnapshotCodec.check(file.size() == length && Role.PAYLOAD.matches(file, false));
+			return file;
+		} catch (IOException | RuntimeException | Error failure) {
+			file.close();
+			throw failure;
 		}
 	}
 
@@ -363,17 +378,57 @@ final class LmdbSnapshotFiles {
 	LmdbInMemoryAdjacencyIndex load(byte[] expected, Configuration configuration, long revision,
 			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work)
 			throws IOException {
+		return load(expected, configuration, revision, coverage, regionBytes, projection, work, account);
+	}
+
+	static long mappingScratchBytes() {
+		return MAX_HASH_BYTES + 2L * FRAME;
+	}
+
+	LmdbInMemoryAdjacencyIndex load(byte[] expected, Configuration configuration, long revision,
+			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work,
+			LmdbAdjacencyMemoryAccount budget) throws IOException {
+		var policy = routing;
+		if (policy == null) {
+			return decode(expected, configuration, revision, coverage, regionBytes, projection, work, budget, null);
+		}
+		var attempt = policy.begin(budget, payload.getParent(), LmdbRoutingResidency.Policy.REQUIRED);
+		try {
+			return decode(expected, configuration, revision, coverage, regionBytes, projection, work, budget, attempt);
+		} catch (LmdbRoutingResidency.Refused | LmdbSnapshotCodec.AdmissionRefusedException
+				| LmdbAdjacencyMemoryRefusedException failure) {
+			attempt.refused();
+			if (policy.mode == LmdbSnapshotRouting.Mode.MANDATORY || Thread.currentThread().isInterrupted()
+					|| !(failure instanceof LmdbRoutingResidency.Refused)) {
+				throw failure;
+			}
+			var retry = policy.begin(budget, payload.getParent(), LmdbRoutingResidency.Policy.BEST_EFFORT);
+			try {
+				return decode(expected, configuration, revision, coverage, regionBytes, projection, work, budget,
+						retry);
+			} catch (LmdbRoutingResidency.Refused | LmdbSnapshotCodec.AdmissionRefusedException
+					| LmdbAdjacencyMemoryRefusedException rejected) {
+				retry.refused();
+				throw rejected;
+			}
+		}
+	}
+
+	private LmdbInMemoryAdjacencyIndex decode(byte[] expected, Configuration configuration, long revision,
+			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work,
+			LmdbAdjacencyMemoryAccount budget, LmdbSnapshotRouting.Attempt routing) throws IOException {
 		LmdbInMemoryAdjacencyIndex result = null;
 		boolean success = false;
 		work.phase = "open";
 		try {
-			try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS,
-					MAX_HASH_BYTES + 2L * FRAME);
+			try (var scratch = LmdbSnapshotCodec.charge(budget, MemoryKind.BUILD_COUNTERS,
+					mappingScratchBytes());
 					var meta = open(descriptor);
 					var data = open(payload)) {
 				work.phase = "descriptor";
 				var frames = new FrameReader(meta, expected);
-				var input = new LmdbSnapshotInput(frames, data);
+				work.lexical = routing == null ? null : routing.lexical;
+				var input = new LmdbSnapshotInput(frames, data, work.lexical);
 				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker);
 				int format = input.readInt();
 				LmdbSnapshotCodec.check(format == FORMAT || format == LEGACY_FORMAT);
@@ -391,11 +446,12 @@ final class LmdbSnapshotFiles {
 				}
 				work.phase = "decode";
 				try (var postings = format == FORMAT
-						? new LmdbSnapshotSection.Reader(input, account, POSTING_VERSION)
+						? new LmdbSnapshotSection.Reader(input, budget, POSTING_VERSION)
 						: null) {
 					input.postings = postings;
 					work.stalePostings = input.declinePostings();
-					result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
+					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection,
+							routing);
 					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
 						// The codec has authenticated even the skipped posting bytes. Never carry
 						// parent lexical positions through replay. The final geometry gets fresh facts.
@@ -404,6 +460,9 @@ final class LmdbSnapshotFiles {
 						obsolete.close();
 						result.lexicalFinished("unavailable");
 					}
+				}
+				if (routing != null) {
+					routing.decoded(result);
 				}
 				// The codec requires exact EOF on both streams, including the authenticated frame directory.
 				work.descriptorBytes = frames.size;
@@ -472,11 +531,12 @@ final class LmdbSnapshotFiles {
 		return null;
 	}
 
-	void loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries) throws IOException {
+	void loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries,
+			LmdbRoutingResidency lexical) throws IOException {
 		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
-			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data);
+			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data, lexical);
 			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
 					&& input.readLong() == account.maxBytes() && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
 			LmdbSnapshotCodec.check(Role.POSTINGS.matches(data, false));

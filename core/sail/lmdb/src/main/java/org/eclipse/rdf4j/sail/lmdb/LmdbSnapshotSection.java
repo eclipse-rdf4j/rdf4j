@@ -183,7 +183,7 @@ final class LmdbSnapshotSection {
 				int stored = outer.readInt();
 				check(stored > 0 && version > 0);
 				supported = version == stored;
-				nested = new LmdbSnapshotInput(chunks, outer.payload());
+				nested = new LmdbSnapshotInput(chunks, outer.payload(), outer.lexical);
 				nested.sectionDigest = LmdbSnapshotCodec.sha256();
 			} catch (IOException | RuntimeException | Error failure) {
 				close();

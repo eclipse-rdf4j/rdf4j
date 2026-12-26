@@ -37,7 +37,9 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -473,5 +475,186 @@ class LmdbPostingSectionTest {
 		} finally {
 			repo.shutDown();
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void projectedPostingSlabsOnFullImage() throws Exception {
+		seed();
+		open(true, true);
+		restoreSlabs(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	void projectedPostingSlabsOnRecoveredSidecar() throws Exception {
+		writeImage(true);
+		repairDeclinedPostings();
+		restoreSlabs(true);
+	}
+
+	private void restoreSlabs(boolean recovered) throws Exception {
+		var image = dir.toPath().resolve("adjacency.snapshot");
+		var postings = dir.toPath().resolve("adjacency.snapshot.postings");
+		var original = LmdbSnapshotFileKey.read(image);
+		assertEquals(recovered, Files.exists(postings));
+		var side = recovered ? LmdbSnapshotFileKey.read(postings) : null;
+		refuseBeforePublishing(!recovered);
+		assertEquals(original, LmdbSnapshotFileKey.read(image));
+		if (recovered) {
+			assertEquals(side, LmdbSnapshotFileKey.read(postings));
+		}
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			direct.snapshotRouting(policy);
+			assertTrue(direct.buildNowForTest());
+			var restored = policy.latest();
+			assertNotNull(restored);
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			long lexicalFailures = restored.lexical.usage().unlockFailures();
+			try (var pin = direct.acquire(0)) {
+				assertTrue(pin.servesSnapshot());
+				var base = pin.base();
+				assertTrue(base.lexicalDiagnostics().contains("lexical=restored"), base.lexicalDiagnostics());
+				var label = backing.valueStore().getId(c.getValueFactory().createIRI("urn:label"));
+				var plane = base.eager(base.bindPredicate(label), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var layout = new LmdbLexicalAnchors.Layout();
+				plane.characters.recordAnchorLayout(layout);
+				boolean strict = restored.state() == LmdbSnapshotRouting.State.GUARANTEED;
+				if (strict || Boolean.getBoolean("sc7.requireNative")) {
+					assertEquals(LmdbSnapshotRouting.State.GUARANTEED, restored.state());
+					assertNull(policy.denied());
+					assertTrue(restored.primary.usage().guaranteed() > 0);
+					assertTrue(restored.projection().usage().guaranteed() > 0);
+				} else {
+					assertEquals(LmdbSnapshotRouting.State.BEST_EFFORT, restored.state());
+					var denied = policy.denied();
+					assertNotNull(denied);
+					assertEquals(LmdbSnapshotRouting.State.REFUSED, denied.state());
+					long refusals = denied.primary.usage().refused();
+					if (denied.projection() != null) {
+						refusals += denied.projection().usage().refused();
+						assertEquals(0, denied.projection().usage().mapped());
+					}
+					assertEquals(1, refusals);
+					assertEquals(0, denied.primary.usage().mapped());
+					assertEquals(0, denied.lexical.usage().mapped());
+					for (var usage : List.of(restored.primary.usage(), restored.projection().usage())) {
+						assertEquals(0, usage.guaranteed());
+						assertTrue(usage.bestEffort() > 0);
+						assertEquals(0, usage.lockCalls());
+					}
+				}
+				assertEquals(layout.events, layout.featureEvents);
+				assertEquals(3 * layout.featureEvents, layout.nativeBytes);
+				var lexical = restored.lexical.usage();
+				assertTrue(lexical.mapped() >= layout.nativeBytes && layout.nativeBytes > 0);
+				assertEquals(lexical.mapped(), lexical.active());
+				assertEquals(lexical.mapped(), lexical.guaranteed() + lexical.bestEffort());
+				if (strict && lexical.refused() == 0 || Boolean.getBoolean("sc7.requireNative")) {
+					assertEquals(lexical.mapped(), lexical.guaranteed());
+					assertEquals(0, lexical.bestEffort());
+					assertEquals(0, lexical.refused());
+					assertTrue(lexical.lockCalls() > 0);
+				} else {
+					assertEquals(strict ? 1 : 0, lexical.refused());
+					assertTrue(lexical.bestEffort() > 0);
+					assertEquals(strict, lexical.lockCalls() > 0);
+				}
+				assertTrue(direct.memoryAccount().highWaterBytes() < direct.memoryAccount().maxBytes());
+				assertTrue(layout.nativeReserved > lexical.mapped());
+				if (recovered) {
+					assertEquals(lexical.mapped(), Files.size(postings) - LmdbSnapshotFiles.HEADER);
+				}
+				String ascii = "SELECT ?s WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'" + letters(4096)
+						+ "')) }";
+				try (var rows = c.prepareTupleQuery(ascii).evaluate()) {
+					assertEquals("urn:other", rows.next().getValue("s").stringValue());
+					assertFalse(rows.hasNext());
+				}
+				String where = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'東京')) }";
+				var q = c.prepareTupleQuery("SELECT ?s" + where);
+				try (var rows = q.evaluate()) {
+					assertEquals(List.of("urn:hit", "urn:hit"),
+							rows.stream().map(r -> r.getValue("s").stringValue()).toList());
+				}
+				var work = q.explain(Explanation.Level.Telemetry).toString();
+				// The two-scalar Han pair cannot use small ASCII trigram arrays. Five hash collisions
+				// must be verified and discarded while the hit contributes both graph bindings.
+				for (var metric : List.of("lexicalCandidateScansActual=1", "lexicalFeaturePostingCursorsActual=1",
+						"lexicalFeaturePostingIdsActual=6", "lexicalCandidateIdsActual=6",
+						"nativeRowTermDomainEvaluationsActual=6", "outputRowsActual=2")) {
+					assertTrue(work.contains(metric + ","), work);
+				}
+				try (var rows = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where).evaluate()) {
+					assertEquals("2", rows.next().getValue("n").stringValue());
+					assertFalse(rows.hasNext());
+				}
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				long hit = backing.valueStore().getId(c.getValueFactory().createLiteral("東京!", "ja"));
+				var stream = plane.characters.candidateBatches("東京", false, null);
+				assertNotNull(stream);
+				assertTrue(direct.rebuildNowForTest());
+				assertEquals(LmdbSnapshotRouting.State.RETIRED, restored.state());
+				assertEquals(lexical.mapped(), restored.lexical.usage().retained());
+				assertEquals(lexical.guaranteed(), restored.lexical.usage().guaranteed());
+				assertEquals(lexical.unlockCalls(), restored.lexical.usage().unlockCalls());
+				assertTrue(direct.applierStateForTest().base() != pin.base());
+				var ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+				int n = stream.applyAsInt(ids);
+				assertEquals(6, n);
+				assertTrue(n > 0 && Arrays.stream(ids, 0, n).anyMatch(id -> id == hit));
+				assertEquals(0, stream.applyAsInt(ids));
+			}
+			for (var reservation : List.of(restored.primary, restored.projection(), restored.lexical)) {
+				var closed = reservation.usage();
+				assertEquals(0, closed.mapped());
+				assertEquals(closed.lockCalls(), closed.unlockCalls());
+				assertEquals(reservation == restored.lexical ? lexicalFailures : 0, closed.unlockFailures());
+				assertEquals(0, closed.pending());
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	private void refuseBeforePublishing(boolean headroom) throws Exception {
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.MANDATORY, null);
+		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			var account = direct.memoryAccount();
+			direct.snapshotRouting(policy);
+			try (var hold = headroom ? account.tryCharge(MemoryKind.PENDING, account.availableBytes() - (1 << 20))
+					: null) {
+				if (headroom) {
+					assertNotNull(hold);
+					assertEquals(1 << 20, account.availableBytes());
+				}
+				assertFalse(direct.buildNowForTest());
+				assertEquals(LmdbSnapshotRouting.State.REFUSED, policy.denied().state());
+				assertEquals(headroom ? 0 : 1, policy.denied().primary.usage().refused());
+				assertEquals(0, policy.denied().lexical.usage().mapped());
+				assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+				assertNull(direct.applierStateForTest().base());
+			}
+			var vf = c.getValueFactory();
+			try (var rows = c.getStatements(vf.createIRI("urn:hit"), vf.createIRI("urn:label"),
+					vf.createLiteral("東京!", "ja"), false)) {
+				assertEquals(2, rows.stream().count());
+			}
+			assertNull(direct.applierStateForTest().base());
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
 	}
 }

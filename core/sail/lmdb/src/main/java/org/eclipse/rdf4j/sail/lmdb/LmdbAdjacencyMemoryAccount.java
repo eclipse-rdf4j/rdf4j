@@ -71,6 +71,7 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private final long maxBytes;
 	private final LmdbAdjacencyMemoryAccount parent;
+	private long mappingHeadroom;
 	private final String repositoryId;
 
 	// Refunds can run on the last reader under memory pressure. Keep counter updates allocation-free.
@@ -488,6 +489,23 @@ final class LmdbAdjacencyMemoryAccount {
 		return new LmdbAdjacencyMemoryAccount(bytes, this, repositoryId);
 	}
 
+	// This child competes for the same account as updates. Each growth checks the live parent
+	// atomically, including deferred frees. A capacity snapshot alone would race a committer.
+	LmdbAdjacencyMemoryAccount mappingBudget(long headroom) {
+		if (headroom < 0 || headroom > maxBytes) {
+			throw new IllegalArgumentException("invalid mapping headroom");
+		}
+		var child = childBudget(maxBytes);
+		child.mappingHeadroom = headroom;
+		return child;
+	}
+
+	// Retained columns can later request siblings for ordinary updates. Remove the speculative
+	// floor once all private allocations are finished. Parent accounting remains unchanged.
+	synchronized void finishMapping() {
+		mappingHeadroom = 0;
+	}
+
 	String repositoryId() {
 		return repositoryId;
 	}
@@ -692,7 +710,7 @@ final class LmdbAdjacencyMemoryAccount {
 			return Admission.LIMIT;
 		}
 		if (parent != null) {
-			var result = parent.reserve(kind, bytes, headroom, searchHeapBytes);
+			var result = parent.reserve(kind, bytes, Math.max(headroom, mappingHeadroom), searchHeapBytes);
 			if (result != Admission.GRANTED) {
 				if (result == Admission.LIMIT || searchHeapBytes < 0) {
 					refusedBytes = Math.addExact(refusedBytes, bytes);

@@ -17,15 +17,19 @@ import static org.assertj.core.api.Assertions.assertThatIOException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -60,8 +64,12 @@ class LmdbSnapshotPostingTest {
 	}
 
 	private <T> T read(byte[] bytes, Read<T> destination) throws IOException {
+		return read(bytes, null, destination);
+	}
+
+	private <T> T read(byte[] bytes, LmdbRoutingResidency lexical, Read<T> destination) throws IOException {
 		try (var payload = FileChannel.open(root.resolve("payload"), StandardOpenOption.READ);
-				var in = new LmdbSnapshotInput(new ByteArrayInputStream(bytes), payload)) {
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(bytes), payload, lexical)) {
 			var result = destination.read(in);
 			assertThat(in.read()).isEqualTo(-1);
 			assertThat(payload.position()).isEqualTo(payload.size());
@@ -817,6 +825,308 @@ class LmdbSnapshotPostingTest {
 				folded.merge(index);
 			}
 			assertThat(drain(folded.candidates("abcde", null))).isEqualTo(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void postingSlabCannotSharePhysicalPagesWithAdjacentPayload() throws IOException {
+		byte[] descriptor = write(out -> {
+			out.append(MemorySegment.ofArray(new byte[64]));
+			out.finishExtent();
+		});
+		var payload = root.resolve("payload");
+		byte[] bytes = Files.readAllBytes(payload);
+		try (var arena = Arena.ofShared()) {
+			read(descriptor, input -> {
+				assertThat(input.map(arena, 64).byteSize()).isEqualTo(64);
+				return null;
+			});
+		}
+		try (var file = Files.newOutputStream(payload)) {
+			file.write(0);
+			file.write(bytes);
+		}
+		try (var arena = Arena.ofShared()) {
+			assertThatIOException().isThrownBy(() -> read(descriptor, input -> {
+				input.payload().position(1);
+				return input.map(arena, 64);
+			}));
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void mandatoryLockRefusalReleasesSectionAndPostingSlabs() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.MANDATORY, null);
+		var attempt = policy.begin(account, root, LmdbRoutingResidency.Policy.REQUIRED);
+		byte[] descriptor = postingSection(account, false);
+		try (var loaded = new LmdbLexicalAnchors(account)) {
+			assertThatIOException().isThrownBy(() -> restoreSection(descriptor, account, attempt, loaded))
+					.isInstanceOf(LmdbRoutingResidency.Refused.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(attempt.lexical.usage().refused()).isOne();
+		assertThat(attempt.lexical.usage().mapped()).isZero();
+	}
+
+	private byte[] postingSection(LmdbAdjacencyMemoryAccount account, boolean featureFirst) throws IOException {
+		try (var source = new LmdbLexicalAnchors(account)) {
+			for (int group = 0; group <= (featureFirst ? 901 : 48); group++) {
+				char[] word = group == 0 ? "abcde".toCharArray() : new char[] { '東', (char) (0x5000 + group) };
+				int count = group == 0 ? 4201 : featureFirst ? 1024 : 8192;
+				for (int i = 0; i < count; i++) {
+					long id = ValueIds.createCoreLiteralReferenceId(((long) group << 14) + i + 1,
+							CoreDatatype.XSD.STRING);
+					source.add(id, word, word.length);
+				}
+			}
+			source.sealWorker();
+			source.finishPublication();
+			var layout = new LmdbLexicalAnchors.Layout();
+			source.recordLayout(layout);
+			assertThat(layout.nativeBytes > 0)
+					.isEqualTo(Boolean.getBoolean("rdf4j.lmdb.adjacency.nativeLexicalPostings"));
+			assertThat(layout.featureBlocks > 0).isEqualTo(featureFirst);
+			return write(out -> {
+				try (var section = new LmdbSnapshotSection.Writer(out, account, 1)) {
+					section.write(source::writeSnapshot);
+				}
+			});
+		}
+	}
+
+	private void restoreSection(byte[] descriptor, LmdbAdjacencyMemoryAccount account,
+			LmdbSnapshotRouting.Attempt attempt, LmdbLexicalAnchors loaded) throws IOException {
+		read(descriptor, attempt == null ? null : attempt.lexical, input -> {
+			try (var section = new LmdbSnapshotSection.Reader(input, account, 1)) {
+				return section.read(loaded::readSnapshot);
+			}
+		});
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void sharedPackedSlabsRetireAfterTheLastFoldOwner() throws IOException {
+		checkProtection(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void sharedFeatureOffsetsRetireAfterTheLastFoldOwner() throws IOException {
+		checkProtection(true);
+	}
+
+	private static LmdbRoutingResidency.Locks refusingLocks() {
+		return new LmdbRoutingResidency.Locks() {
+			@Override
+			public int lock(MemorySegment range) {
+				return -1;
+			}
+
+			@Override
+			public int unlock(MemorySegment range) {
+				assertThat(range.scope().isAlive()).isTrue();
+				return 0;
+			}
+		};
+	}
+
+	private void checkProtection(boolean featureFirst) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		byte[] descriptor = postingSection(account, featureFirst);
+		long mapped = Files.size(root.resolve("payload"));
+		assertThat(mapped).isBetween(16384L, 4L << 20);
+		assertThat(account.totalChargedBytes()).isZero();
+		var expected = new HashSet<Long>();
+		for (int i = 1; i <= 4201; i++) {
+			expected.add(ValueIds.createCoreLiteralReferenceId(i, CoreDatatype.XSD.STRING));
+		}
+		for (var policy : List.of(LmdbRoutingResidency.Policy.REQUIRED, LmdbRoutingResidency.Policy.PREFERRED,
+				LmdbRoutingResidency.Policy.BEST_EFFORT)) {
+			boolean strict = policy == LmdbRoutingResidency.Policy.REQUIRED;
+			boolean injected = policy == LmdbRoutingResidency.Policy.PREFERRED;
+			var mode = strict ? LmdbSnapshotRouting.Mode.MANDATORY : LmdbSnapshotRouting.Mode.AUTOMATIC;
+			var routing = new LmdbSnapshotRouting(mode,
+					injected ? refusingLocks() : LmdbRoutingResidency.systemLocks());
+			var attempt = routing.begin(account, root, injected ? LmdbRoutingResidency.Policy.REQUIRED : policy);
+			var residency = attempt.lexical;
+			try (var folded = new LmdbLexicalAnchors(account)) {
+				try (var loaded = new LmdbLexicalAnchors(account)) {
+					restoreSection(descriptor, account, attempt, loaded);
+					assertThat(drain(loaded.candidates("abcde", null))).isEqualTo(expected);
+					var usage = residency.usage();
+					assertThat(usage.mapped()).isEqualTo(mapped);
+					assertThat(usage.active()).isEqualTo(mapped);
+					assertThat(usage.guaranteed()).isEqualTo(strict ? mapped : 0);
+					assertThat(usage.bestEffort()).isEqualTo(strict ? 0 : mapped);
+					assertThat(usage.lockCalls() > 0).isEqualTo(strict || injected);
+					assertThat(usage.refused()).isEqualTo(injected ? 1 : 0);
+					assertThat(usage.unlockCalls()).isEqualTo(injected ? 1 : 0);
+					assertThat(account.totalChargedBytes()).isEqualTo(loaded.bytes()).isGreaterThan(mapped);
+					folded.merge(loaded);
+					assertThat(residency.usage()).isEqualTo(usage);
+					residency.retire();
+					assertThat(residency.usage().retained()).isEqualTo(mapped);
+					assertThat(drain(loaded.candidates("abcde", null))).isEqualTo(expected);
+				}
+				assertThat(residency.usage().retained()).isEqualTo(mapped);
+				assertThat(residency.usage().active()).isZero();
+				assertThat(residency.usage().unlockCalls()).isEqualTo(injected ? 1 : 0);
+				assertThat(drain(folded.candidates("abcde", null))).isEqualTo(expected);
+			} catch (LmdbRoutingResidency.Refused unavailable) {
+				if (!strict || Boolean.getBoolean("sc7.requireNative")) {
+					throw unavailable;
+				}
+				assertThat(residency.usage().refused()).isOne();
+				assertThat(residency.usage().guaranteed()).isZero();
+			}
+			var closed = residency.usage();
+			assertThat(closed.unlockCalls()).isEqualTo(closed.lockCalls());
+			assertThat(closed.pending()).isZero();
+			assertThat(closed.mapped()).isZero();
+			assertThat(closed.retained()).isZero();
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void optionalPostingRefusalDoesNotInvalidateRequiredRouting() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC, refusingLocks());
+		var attempt = policy.begin(account, root, LmdbRoutingResidency.Policy.REQUIRED);
+		byte[] descriptor = postingSection(account, false);
+		try (var loaded = new LmdbLexicalAnchors(account)) {
+			restoreSection(descriptor, account, attempt, loaded);
+			assertThat(drain(loaded.candidates("abcde", null))).hasSize(4201);
+			var usage = attempt.lexical.usage();
+			assertThat(usage.lockCalls()).isOne();
+			assertThat(usage.unlockCalls()).isOne();
+			assertThat(usage.refused()).isOne();
+			assertThat(usage.guaranteed()).isZero();
+			assertThat(usage.bestEffort()).isEqualTo(Files.size(root.resolve("payload"))).isPositive();
+			assertThat(policy.denied()).isNull();
+			assertThat(policy.latest()).isSameAs(attempt);
+		}
+		assertThat(attempt.lexical.usage().mapped()).isZero();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void heapTailsAreNeverLocked() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.MANDATORY, null);
+		var attempt = policy.begin(account, root, LmdbRoutingResidency.Policy.REQUIRED);
+		byte[] descriptor = postingSection(account, false);
+		assertThat(Files.size(root.resolve("payload"))).isZero();
+		try (var loaded = new LmdbLexicalAnchors(account)) {
+			restoreSection(descriptor, account, attempt, loaded);
+			assertThat(drain(loaded.candidates("abcde", null))).hasSize(4201);
+			assertThat(attempt.lexical.usage().mapped()).isZero();
+			assertThat(attempt.lexical.usage().lockCalls()).isZero();
+			assertThat(attempt.lexical.usage().guaranteed()).isZero();
+			assertThat(account.totalChargedBytes()).isGreaterThan(0);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
+	void postingBudgetIncludesLockDescriptorsAndReleasesOnLateAdmissionRefusal() throws IOException {
+		var writer = new LmdbAdjacencyMemoryAccount(64L << 20);
+		byte[] descriptor = postingSection(writer, false);
+		assertThat(writer.totalChargedBytes()).isZero();
+		var control = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var loaded = new LmdbLexicalAnchors(control)) {
+			restoreSection(descriptor, control, null, loaded);
+		}
+		assertThat(control.totalChargedBytes()).isZero();
+		var smaller = new LmdbAdjacencyMemoryAccount(control.highWaterBytes());
+		var policy = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC);
+		var attempt = policy.begin(smaller, root, LmdbRoutingResidency.Policy.BEST_EFFORT);
+		try (var loaded = new LmdbLexicalAnchors(smaller)) {
+			assertThatIOException().isThrownBy(() -> restoreSection(descriptor, smaller, attempt, loaded))
+					.isInstanceOf(LmdbSnapshotCodec.AdmissionRefusedException.class);
+		}
+		assertThat(smaller.searchBudgetRefusals()).isPositive();
+		assertThat(attempt.lexical.usage().mapped()).isZero();
+		assertThat(smaller.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void childQuotaAllowsPrimaryButDeclinesPostingSlab() throws Exception {
+		if (!Boolean.getBoolean("sc7.requireNative")) {
+			return;
+		}
+		var receipt = root.resolve("child.log");
+		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+		var builder = new ProcessBuilder("/bin/sh", "-c",
+				"ulimit -S -l 64 && test \"$(ulimit -S -l)\" = 64 || exit 76; exec \"$@\"", "posting-quota",
+				Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-ea", "-Xmx512m",
+				"--enable-native-access=ALL-UNNAMED", "-XX:ActiveProcessorCount=1", "-Djava.io.tmpdir=" + root,
+				"-Drdf4j.lmdb.adjacency.nativeLexicalPostings=true",
+				"-Drdf4j.lmdb.adjacency.featureFirstPostings=false",
+				"-cp", classpath, LmdbSnapshotPostingTest.class.getName(), root.toString());
+		List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach(builder.environment()::remove);
+		var child = builder.redirectErrorStream(true).redirectOutput(receipt.toFile()).start();
+		try {
+			assertThat(child.waitFor(60, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			if (child.isAlive()) {
+				child.destroyForcibly();
+				assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();
+			}
+		}
+		String text = Files.readString(receipt);
+		assertThat(child.exitValue()).as(text).isZero();
+		assertThat(text).contains("SC7 primary");
+	}
+
+	static void main(String[] args) throws Exception {
+		var fixture = new LmdbSnapshotPostingTest();
+		fixture.root = Path.of(args[0]);
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var attempt = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC)
+				.begin(account, fixture.root, LmdbRoutingResidency.Policy.REQUIRED);
+		var descriptor = fixture.postingSection(account, false);
+		var primary = Files.write(fixture.root.resolve("primary"), new byte[16384]);
+		try (var file = FileChannel.open(primary);
+				var ticket = attempt.primary.reserveRouting(16384, 0);
+				var arena = Arena.ofShared()) {
+			try {
+				ticket.protect(file.map(FileChannel.MapMode.READ_ONLY, 0, 16384, arena));
+				var original = attempt.primary.usage();
+				assertThat(original.guaranteed()).isEqualTo(16384);
+				long before = account.totalChargedBytes();
+				try (var loaded = new LmdbLexicalAnchors(account)) {
+					fixture.restoreSection(descriptor, account, attempt, loaded);
+					assertThat(drain(loaded.candidates("abcde", null))).hasSize(4201);
+					var usage = attempt.lexical.usage();
+					assertThat(usage.lockCalls()).isOne();
+					assertThat(usage.refused()).isOne();
+					assertThat(usage.bestEffort()).isEqualTo(usage.mapped()).isGreaterThan(65536L);
+					assertThat(usage.guaranteed()).isZero();
+					assertThat(attempt.primary.usage()).isEqualTo(original);
+					System.out.println("SC7 primary " + original + " lexical " + usage);
+				}
+				assertThat(attempt.primary.usage()).isEqualTo(original);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+			} finally {
+				ticket.beforeUnmap();
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

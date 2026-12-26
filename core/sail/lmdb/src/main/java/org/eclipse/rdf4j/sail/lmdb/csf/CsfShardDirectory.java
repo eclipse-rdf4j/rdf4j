@@ -129,6 +129,17 @@ final class CsfShardDirectory {
 		}
 	}
 
+	// Same geometry, so preserve every route, rank, partition and untouched subtree.
+	CsfShardDirectory mapped(int from, CsfShard[] replacements) {
+		if (this == EMPTY || from >= size || from <= -replacements.length) {
+			return this;
+		}
+		int at = left.size - from;
+		return new CsfShardDirectory(left.mapped(from, replacements), partition,
+				at >= 0 && at < replacements.length ? replacements[at] : shard,
+				right.mapped(from - left.size - 1, replacements), route);
+	}
+
 	CsfShardDirectory refreshBytes(int index) {
 		if (index == left.size) {
 			return new CsfShardDirectory(left, partition, shard, right, route);

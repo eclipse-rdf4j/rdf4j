@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.SlabCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPostingTelemetry.Witnesses;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -1926,17 +1927,20 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private Slab readSlab(LmdbSnapshotInput in, int size) throws IOException {
-		var charge = account.tryChargeSearch(512, LmdbSnapshotCodec.aligned(size));
+		int aligned = LmdbSnapshotCodec.aligned(size);
+		int ticket = in.lexical == null ? 0 : LmdbRoutingResidency.TICKET_BYTES;
+		var charge = account.tryChargeSearch(512 + ticket, aligned);
 		LmdbSnapshotCodec.admit(charge != null);
 		Arena arena = null;
+		ProtectedReservation protection = null;
 		try {
 			arena = Arena.ofShared();
-			return new Slab(charge, arena, in.map(arena, size));
-		} catch (IOException | RuntimeException | Error failure) {
-			if (arena != null) {
-				arena.close();
+			if (in.lexical != null) {
+				protection = in.lexical.track(charge::close, aligned);
 			}
-			charge.close();
+			return new Slab(charge, arena, in.map(arena, size, protection), protection);
+		} catch (IOException | RuntimeException | Error failure) {
+			Slab.release(arena, protection, charge);
 			throw failure;
 		}
 	}
@@ -2037,7 +2041,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private long lowestBase;
 		private int ownerOffset;
 
-		private Slab(SlabCharge charge, Arena arena, MemorySegment data) {
+		private final ProtectedReservation protection;
+
+		private Slab(SlabCharge charge, Arena arena, MemorySegment data, ProtectedReservation protection) {
+			this.protection = protection;
 			this.charge = charge;
 			this.arena = arena;
 			this.data = data;
@@ -2063,7 +2070,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					// The VM's native allocation limit can be below the configured adjacency limit.
 					return null;
 				}
-				var slab = new Slab(charge, arena, data);
+				var slab = new Slab(charge, arena, data, null);
 				allocated = true;
 				return slab;
 			} finally {
@@ -2082,8 +2089,24 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		void release() {
 			if (references.decrementAndGet() == 0) {
-				arena.close();
-				charge.close();
+				release(arena, protection, charge);
+			}
+		}
+
+		private static void release(Arena arena, ProtectedReservation protection, SlabCharge charge) {
+			try {
+				if (protection != null) {
+					protection.beforeUnmap();
+				}
+			} finally {
+				if (arena != null) {
+					arena.close();
+				}
+				if (protection != null) {
+					protection.close();
+				} else {
+					charge.close();
+				}
 			}
 		}
 	}

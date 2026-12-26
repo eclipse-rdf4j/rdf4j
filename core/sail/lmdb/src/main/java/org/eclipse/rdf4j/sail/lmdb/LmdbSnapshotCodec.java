@@ -107,10 +107,22 @@ final class LmdbSnapshotCodec {
 	}
 
 	static void write(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotOutput out) throws IOException {
+		write(base, out, null);
+	}
+
+	static void write(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotOutput out,
+			ImmutablePagedQuadCsfIndex.Handover handover) throws IOException {
+		write(base, out, handover, false);
+	}
+
+	static void write(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotOutput out,
+			ImmutablePagedQuadCsfIndex.Handover handover, boolean direct) throws IOException {
+		check(!direct || handover == null);
 		check(base.coverage().isFull() && !base.lexicalPending());
 		var predicates = base.predicateCatalog();
 		var contexts = base.contextCatalog();
-		out.writeInt(Math.toIntExact(predicates.size()));
+		int count = Math.toIntExact(predicates.size());
+		out.writeInt(direct ? ~count : count);
 		out.writeInt(Math.toIntExact(contexts.size() - 1));
 		// A fold appends sorted segments. The restored catalog is one segment and must preserve ordinals.
 		long previous = 0;
@@ -127,17 +139,21 @@ final class LmdbSnapshotCodec {
 			out.writeLong(raw);
 			previous = raw;
 		}
-		base.csfBase().writeSnapshot(out, out.payload());
+		if (direct) {
+			base.csfBase().writeRoutingSnapshot(out, out.payload());
+		} else {
+			base.csfBase().writeSnapshot(out, out.payload(), handover);
+		}
 		base.planeStatistics().writeSnapshot(out, predicates);
 		var projection = base.nodePredicateIndexOrNull();
 		if (projection == null) {
 			out.writeByte(0);
 		} else if (out.postings == null) {
 			out.writeByte(1);
-			projection.writeSnapshot(out, out.payload());
+			projection.writeSnapshot(out, out.payload(), direct);
 		} else {
 			out.writeByte(2);
-			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload()));
+			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
 		}
 		var summaries = base.summaries();
 		out.writeBoolean(summaries != null);
@@ -147,9 +163,12 @@ final class LmdbSnapshotCodec {
 	}
 
 	static LmdbInMemoryAdjacencyIndex read(LmdbSnapshotInput in, long revision, LmdbAdjacencyCoverage coverage,
-			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection)
-			throws IOException {
-		int np = in.readInt();
+			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection,
+			LmdbSnapshotRouting.Attempt routing) throws IOException {
+		int encoded = in.readInt();
+		boolean direct = encoded < 0;
+		check(!direct || routing != null);
+		int np = direct ? ~encoded : encoded;
 		int nc = in.readInt();
 		check(coverage.isFull() && np >= 0 && nc >= 0);
 		try (var scratch = charge(account, MemoryKind.BUILD_COUNTERS, 64L + 8L * (np + (long) nc))) {
@@ -161,8 +180,10 @@ final class LmdbSnapshotCodec {
 			try (var dictionary = charge(account, MemoryKind.BASE, plan.capacityBytes());
 					var wrapper = charge(account, MemoryKind.JAVA_METADATA,
 							LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(np));
-					var csf = ImmutablePagedQuadCsfIndex.readSnapshot(in,
-							LmdbAdjacencyCsfMemoryBudget.incremental(account))) {
+					var csf = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, routing.primary)
+							: ImmutablePagedQuadCsfIndex.readSnapshot(in,
+									routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account)
+											: routing.primary)) {
 				check(csf.predicateCount() == np && csf.totalQuadCount(0) == csf.totalQuadCount(1)
 						&& csf.totalQuadCount(2) == csf.totalQuadCount(3));
 				var stats = LmdbAdjacencyPlaneStatistics.readSnapshot(in, rawPredicates, csf, wrapper);
@@ -181,18 +202,26 @@ final class LmdbSnapshotCodec {
 					// can authenticate the rest of a refused projection without allocating it.
 					int tag = in.readUnsignedByte();
 					if (tag == 1) {
-						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection);
+						nodes = LmdbNodePredicateIndex.readSnapshot(in, account, projection, routing, direct);
 					} else if (tag == 2 && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
 							in.postings.readProjection(section -> decoded[0] = LmdbNodePredicateIndex
-									.readSnapshot(section, account, projection));
+									.readSnapshot(section, account, projection, routing, direct));
 						} finally {
 							// Keep the close obligation even when the trailing section digest fails.
 							nodes = decoded[0];
 						}
 					} else {
 						check(tag == 0);
+					}
+					if (routing != null && projection.enabled()) {
+						// A skipped projection is still authenticated, but a later heap rebuild cannot guarantee
+						// its routing pages. Decline this attempt before transferring the primary.
+						if (tag == 0) {
+							throw new LmdbRoutingResidency.Refused("Projection missing from routing image");
+						}
+						admit(nodes != null);
 					}
 					long statements = Math.addExact(csf.totalQuadCount(0), csf.totalQuadCount(2));
 					metadata = wrapper.transfer();

@@ -20,6 +20,7 @@ import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
 
 /**
  * Capability for the native CSF reader. Only the store's checkpoint verifier can supply this descriptor and its
@@ -35,9 +36,15 @@ public final class LmdbSnapshotInput extends DataInputStream {
 
 	MessageDigest sectionDigest;
 	private final FileChannel payload;
+	final LmdbRoutingResidency lexical;
 
 	LmdbSnapshotInput(InputStream verified, FileChannel payload) {
+		this(verified, payload, null);
+	}
+
+	LmdbSnapshotInput(InputStream verified, FileChannel payload, LmdbRoutingResidency lexical) {
 		super(verified);
+		this.lexical = lexical;
 		this.payload = payload;
 	}
 
@@ -56,13 +63,17 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	}
 
 	MemorySegment map(Arena arena, int size) throws IOException {
+		return map(arena, size, null);
+	}
+
+	MemorySegment map(Arena arena, int size, ProtectedReservation protection) throws IOException {
 		LmdbSnapshotCodec.checkCancelled();
 		LmdbSnapshotCodec.check(size > 0 && size == readInt());
 		byte[] expected = new byte[32];
 		readFully(expected);
 		long offset = payload.position();
 		int length = LmdbSnapshotCodec.aligned(size);
-		LmdbSnapshotCodec.check(length <= payload.size() - offset);
+		LmdbSnapshotCodec.check(offset % 16384 == 0 && length <= payload.size() - offset);
 		var extent = payload.map(FileChannel.MapMode.READ_ONLY, offset, length, arena);
 		var digest = LmdbSnapshotCodec.sha256();
 		for (int i = 0; i < length; i += 1 << 20) {
@@ -76,6 +87,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		}
 		LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
 		LmdbSnapshotCodec.checkCancelled();
+		if (protection != null) {
+			protection.protect(extent);
+		}
 		payload.position(offset + length);
 		return extent.asSlice(0, size);
 	}

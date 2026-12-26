@@ -478,6 +478,8 @@ entry FragmentBinding.ForkableFragmentState forkForParallelWorker
 entry FragmentTruthFilter forkForParallelWorker forkForParallelWorker
 entry JaninoKernel fillOrSkip runBound
 entry JaninoKernel.Projection projectBound
+entry LmdbAdjacencyCheckpoint offerMapping
+entry LmdbAdjacencyCheckpoint.MappingSink offer
 entry LmdbAdjacencyOptimizationTelemetry morsel
 entry LmdbAdjacencyProvider tryOpen tryOpenOrdered
 entry LmdbDirectAdjacencyStore offersCompleteProbe offersUniversalCandidate tryOpen tryOpen tryOpen tryOpen tryOpen tryOpenOrdered tryOpenOrdered tryOpenOrdered tryOpenOrdered tryOpenRange tryOpenRange tryOpenUniversal tryOpenUniversal
@@ -690,6 +692,8 @@ partition UNION_WINDOW
 partition WHOLE_ARM
 partition WILDCARD
 registration GenericRootPlan.evaluate "generic dispatch" LmdbNativeAttemptMetrics LmdbNativeDispatchLoop PATH_GENERIC_FALLBACK logDirect originalExpr reason
+registration LmdbAdjacencyCheckpoint.advance account availableBytes current cut headroom mapped offer pending pin sink step target
+registration LmdbAdjacencyCheckpoint.offerMapping account availableBytes base current cut headroom mapped offer pending sink target
 registration LmdbNativeAggregatePlanner.prepareNativeSubquery LmdbNativeAttemptMetrics LmdbNativeExplain PATH_GENERIC_FALLBACK expr recordExecutionPath
 registration LmdbNativeAttemptMetrics.deferStrategy LmdbNativeExplain executedStrategy recordExecutionPath target
 registration LmdbNativeAttemptMetrics.publish LmdbNativeExplain completed recordExecutionPath

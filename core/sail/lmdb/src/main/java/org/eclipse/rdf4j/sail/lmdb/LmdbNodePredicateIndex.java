@@ -402,17 +402,32 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 	}
 
 	void writeSnapshot(DataOutput out, OutputStream payload) throws IOException {
+		writeSnapshot(out, payload, false);
+	}
+
+	void writeSnapshot(DataOutput out, OutputStream payload, boolean direct) throws IOException {
 		out.writeInt(planeMask);
-		csf.writeSnapshot(out, payload);
+		if (direct) {
+			csf.writeRoutingSnapshot(out, payload);
+		} else {
+			csf.writeSnapshot(out, payload);
+		}
 	}
 
 	static LmdbNodePredicateIndex readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
-			LmdbNodePredicateOptions options) throws IOException {
+			LmdbNodePredicateOptions options, LmdbSnapshotRouting.Attempt routing) throws IOException {
+		return readSnapshot(in, account, options, routing, false);
+	}
+
+	static LmdbNodePredicateIndex readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+			LmdbNodePredicateOptions options, LmdbSnapshotRouting.Attempt routing, boolean direct) throws IOException {
 		int mask = in.readInt();
 		LmdbSnapshotCodec.check(options.enabled() && mask == options.planeMask());
 		var budget = new ProjectionBudget(account, ignored -> {
 		});
-		var index = ImmutablePagedQuadCsfIndex.readSnapshot(in, budget);
+		var routed = routing == null ? null : routing.projection(budget.incremental, budget);
+		var index = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, routed)
+				: ImmutablePagedQuadCsfIndex.readSnapshot(in, routed == null ? budget : routed);
 		try {
 			return new LmdbNodePredicateIndex(index, mask, budget.nativeBytes.get(),
 					Math.addExact(index.modeledJavaBytes(), budget.shardMetadataBytes));

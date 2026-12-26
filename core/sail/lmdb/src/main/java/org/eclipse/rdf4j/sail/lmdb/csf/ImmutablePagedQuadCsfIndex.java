@@ -15,7 +15,10 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.foreign.MemorySegment;
 import java.math.BigInteger;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -94,6 +97,22 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	@FunctionalInterface
 	public interface MemoryBudget {
 		MemoryReservation reserve(long nativeBytes, long modeledJavaBytes);
+	}
+
+	/** Internal bridge between the store's placement policy and the verified checkpoint reader. */
+	@InternalUseOnly
+	public interface RoutingBudget extends MemoryBudget {
+		Path projectionDirectory();
+
+		ProtectedReservation reserveRouting(long nativeBytes, long modeledJavaBytes);
+	}
+
+	/** Charged for the whole extent. Unlock the prefix before unmapping and settle the charge after unmapping. */
+	@InternalUseOnly
+	public interface ProtectedReservation extends MemoryReservation {
+		void protect(MemorySegment alignedPrefix) throws IOException;
+
+		void beforeUnmap();
 	}
 
 	/**
@@ -2324,6 +2343,24 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	/** Store the two pointer-free streams of a pinned, immutable base. Neither stream is closed here. */
 	@InternalUseOnly
 	public void writeSnapshot(DataOutput descriptor, OutputStream payload) throws IOException {
+		writeSnapshot(descriptor, payload, null);
+	}
+
+	/** Live writer receipts only. The descriptor still carries the standard extent hashes. */
+	@InternalUseOnly
+	public void writeSnapshot(DataOutput descriptor, OutputStream payload, Handover handover) throws IOException {
+		CsfCheckpoint.check(handover == null || handover.owner == this && handover.count == 0);
+		writeSnapshot(descriptor, payload, false, handover);
+	}
+
+	/** Private-format companion for precharged routing extents. No change to canonical snapshot output. */
+	@InternalUseOnly
+	public void writeRoutingSnapshot(DataOutput descriptor, OutputStream payload) throws IOException {
+		writeSnapshot(descriptor, payload, true, null);
+	}
+
+	private void writeSnapshot(DataOutput descriptor, OutputStream payload, boolean direct, Handover handover)
+			throws IOException {
 		int partitions = Math.multiplyExact(predicateCount, PLANE_COUNT);
 		var sizing = new PageShardDirectorySizing();
 		long routing = 0;
@@ -2339,7 +2376,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		descriptor.writeInt(predicateCount);
 		descriptor.writeInt(shardCount());
 		descriptor.writeBoolean(routes);
-		try (var target = new CsfCheckpoint.Writer(descriptor, payload)) {
+		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct)) {
 			for (int p = 0; p < partitions; p++) {
 				descriptor.writeInt(partitionSize(p));
 				if (routes) {
@@ -2348,13 +2385,111 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					CsfRootDomain.Route.writeSnapshot(target, route, shift);
 				}
 			}
-			target.shards(this);
+			target.shards(this, handover);
+		}
+	}
+
+	/** Single-use writer receipts tied to this exact physical root and its successive replacements. */
+	@InternalUseOnly
+	public static final class Handover {
+		private record Extent(int first, int size, long offset, int bytes, byte[] digest) {
+		}
+
+		private ImmutablePagedQuadCsfIndex owner;
+		private final Extent[] entries;
+		private long position;
+		private int count;
+		private int next;
+
+		public Handover(ImmutablePagedQuadCsfIndex owner, long offset) {
+			this.owner = owner;
+			this.position = offset;
+			this.entries = new Extent[Math.min(owner.shardCount(), 8192)];
+		}
+
+		void record(int first, int size, int bytes, byte[] hash) {
+			if (count >= 0 && count < entries.length) {
+				entries[count++] = new Extent(first, size, position, bytes, hash);
+				position += bytes;
+			} else {
+				count = -1;
+			}
+		}
+
+		public boolean hasNext() {
+			return next < count;
+		}
+
+		public ImmutablePagedQuadCsfIndex advance(ImmutablePagedQuadCsfIndex prior, FileChannel file,
+				MemoryBudget budget) throws IOException {
+			CsfCheckpoint.check(hasNext() && prior == owner);
+			var part = entries[next];
+			long metadata = MODELED_INDEX_FIXED_BYTES
+					+ (long) prior.directory.size * CsfShardDirectory.MODELED_NODE_BYTES;
+			var index = budget.reserve(0, metadata);
+			CsfCheckpoint.check(index != null);
+			boolean adopted = false;
+			try {
+				var reservation = budget.reserve(part.bytes,
+						1024L + (long) part.size * (CsfShard.MODELED_JAVA_BYTES + 8));
+				CsfCheckpoint.check(reservation != null);
+				try (var region = new CsfCheckpoint.Region(reservation)) {
+					file.position(part.offset);
+					var extent = region.verified(file, part.bytes, part.digest, CsfCheckpoint.digest(), null);
+					var replacements = new CsfShard[part.size];
+					try {
+						for (int i = 0; i < part.size; i++) {
+							CsfCheckpoint.checkCancelled();
+							int at = part.first + i;
+							var old = prior.shardAt(at);
+							var shard = old.mappedCopy(extent, region);
+							replacements[i] = shard;
+							CsfCheckpoint.check(old.pageCount() == shard.pageCount()
+									&& old.rowCount() == shard.rowCount()
+									&& old.quadCount() == shard.quadCount() && old.firstRow() == shard.firstRow()
+									&& old.lastRow() == shard.lastRow());
+							shard.checkSnapshotRoots(prior.routeFor(prior.directory.at(at).partition),
+									prior.firstRowOrdinal(at));
+							extent = extent.asSlice(shard.exclusiveNativeBytes());
+						}
+						CsfCheckpoint.check(extent.byteSize() < 16 << 10);
+						var changed = prior.directory.mapped(part.first, replacements);
+						owner = new ImmutablePagedQuadCsfIndex(prior.predicateCount, changed, prior.planeQuads,
+								metadata, index);
+						next++;
+						adopted = true;
+						return owner;
+					} finally {
+						for (var shard : replacements) {
+							if (shard != null) {
+								shard.release();
+							}
+						}
+					}
+				}
+			} finally {
+				if (!adopted) {
+					index.close();
+				}
+			}
 		}
 	}
 
 	/** Restore the complete immutable base before publishing any of its shards. */
 	@InternalUseOnly
 	public static ImmutablePagedQuadCsfIndex readSnapshot(LmdbSnapshotInput input, MemoryBudget budget)
+			throws IOException {
+		return readSnapshot(input, budget, false);
+	}
+
+	/** Read one independently authenticated image with the complete region charged through the last release. */
+	@InternalUseOnly
+	public static ImmutablePagedQuadCsfIndex readRoutingSnapshot(LmdbSnapshotInput input, RoutingBudget budget)
+			throws IOException {
+		return readSnapshot(input, budget, true);
+	}
+
+	private static ImmutablePagedQuadCsfIndex readSnapshot(LmdbSnapshotInput input, MemoryBudget budget, boolean direct)
 			throws IOException {
 		try (var source = new CsfCheckpoint.Reader(input, input.payload(), budget)) {
 			long bytes = input.readLong();
@@ -2383,7 +2518,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 			}
 			CsfCheckpoint.check(total == count);
-			source.shards(count);
+			source.shards(count, direct);
 			var sizing = new PageShardDirectorySizing();
 			for (int p = 0; p < partitions; p++) {
 				for (int i = starts[p]; i < starts[p] + counts[p]; i++) {
@@ -5012,7 +5147,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.rowIdsAddress = pageAddress + rowIdsOffset;
 			this.pageRoots = shard.domainFor(pageAddress);
 			int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
-			this.rowRadixBits = CompactCsfPageAccelerators.rowRadixBits(descriptor);
+			this.rowRadixBits = pageRoots == null ? shard.routingRadixBits(pageAddress, descriptor) : 0;
 			this.rowRadixAddress = rowRadixBits == 0 ? 0
 					: CsfPayloadLocator.payloadBase(pageAddress)
 							+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);

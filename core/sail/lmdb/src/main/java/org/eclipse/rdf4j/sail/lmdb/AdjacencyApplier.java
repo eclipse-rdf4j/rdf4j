@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -175,6 +176,82 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	/** True while applying the log can make progress: a serving state exists or a build worker will consume it. */
 	boolean consuming() {
 		return consuming;
+	}
+
+	/** A queued mapping can still be cancelled. Once claimed the applier alone decides its publication. */
+	static final class MappingStep {
+		private final Thread producer = Thread.currentThread();
+		private final AtomicBoolean pending = new AtomicBoolean(true);
+		private final CountDownLatch completed = new CountDownLatch(1);
+		private boolean progress;
+
+		boolean claim() {
+			return pending.compareAndSet(true, false) && !producer.isInterrupted();
+		}
+
+		void complete(boolean progress) {
+			this.progress = progress;
+			completed.countDown();
+		}
+
+		boolean await() throws InterruptedException {
+			try {
+				completed.await();
+				return progress;
+			} catch (InterruptedException interrupted) {
+				pending.set(false);
+				throw interrupted;
+			}
+		}
+	}
+
+	/** Both arguments are borrowed. The inbox retains the verified replacement until adoption or rejection. */
+	boolean offerMapping(B expected, B mapped, long revision, BooleanSupplier current,
+			MappingStep step) {
+		Thread producer = Thread.currentThread();
+		if (producer.isInterrupted()) {
+			return false;
+		}
+		ops.retainBase(mapped);
+		enqueueOutcome(() -> {
+			var before = published.get();
+			AdjacencyState<B, O> next = null;
+			try {
+				if (closed || closeRequested || suspended || rebuildRequested || buildInFlight
+						|| prepareInFlight >= 0 || compactionInFlight || before.status() != Status.SERVING
+						|| step != null && before.referenceCount() != 1
+						|| before.base() != expected || before.overlays() != null
+						|| before.appliedRevision() != revision
+						|| before.gapFromRevision() != Long.MAX_VALUE || !current.getAsBoolean()
+						|| log.headRevision() != revision
+						|| (step == null ? producer.isInterrupted() : !step.claim())) {
+					return;
+				}
+				next = new AdjacencyState<>(nextEpoch(), mapped, null, revision, before.gapFromRevision(),
+						before.minSnapshotRevision(), before.status(), before.phase(), before.reason(),
+						this::onStateReleased);
+				publish(next, Transition.noChange(), true);
+				if (step == null) {
+					logger.info("Published mapped LMDB adjacency checkpoint at revision {} epoch {}", revision,
+							next.epoch());
+				} else {
+					logger.debug("Published LMDB adjacency checkpoint extent at revision {} epoch {}", revision,
+							next.epoch());
+				}
+			} finally {
+				boolean installed = next != null && published.get() == next;
+				try {
+					if (!installed) {
+						ops.releaseBase(mapped);
+					}
+				} finally {
+					if (step != null) {
+						step.complete(installed && before.referenceCount() == 0);
+					}
+				}
+			}
+		});
+		return true;
 	}
 
 	void requestRebuild() {
@@ -1007,8 +1084,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void startRebuild() {
-		foldWindow = null;
 		AdjacencyState<B, O> current = published.get();
+		if (current.status() == Status.SERVING && ops.restoreOnly()) {
+			// Preserve the current gap boundary and let pending edits apply to the retained base.
+			rebuildRequested = false;
+			return;
+		}
+		foldWindow = null;
 		if (current.base() != null && !ops.secondBaseFits(current.base())) {
 			droppedBaseForRebuild = true;
 			publish(new AdjacencyState<>(nextEpoch(), null, null, current.appliedRevision(),
@@ -1339,6 +1421,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	/** Replaces the published state; the only place the published reference changes. */
 	private void publish(AdjacencyState<B, O> next, Transition transition) {
+		publish(next, transition, false);
+	}
+
+	private void publish(AdjacencyState<B, O> next, Transition transition, boolean physicalOnly) {
 		AdjacencyState<B, O> previous = published.get();
 		ops.beforePublish(previous.overlays(), next.overlays(), transition);
 		if (previous.base() != next.base() || next.status() != Status.SERVING) {
@@ -1347,7 +1433,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		liveStates.add(next);
 		published.set(next);
 		ops.afterPublish(previous.overlays(), next.overlays(), transition);
-		ops.published(previous, next);
+		if (!physicalOnly) {
+			// The same logical publication already started its lexical job and journal.
+			ops.published(previous, next);
+		}
 		previous.release();
 		afterPublish();
 	}

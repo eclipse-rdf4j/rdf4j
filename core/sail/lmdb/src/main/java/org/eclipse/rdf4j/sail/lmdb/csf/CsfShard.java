@@ -412,9 +412,17 @@ final class CsfShard {
 
 	void writeSnapshot(CsfCheckpoint.Writer target) throws IOException {
 		CsfCheckpoint.checkCancelled();
+		writeSnapshotDescriptor(target);
+		writeInline(target);
+	}
+
+	void writeSnapshotDescriptor(CsfCheckpoint.Writer target) throws IOException {
 		target.descriptor.writeLong(integerLow);
 		target.descriptor.writeLong(integerHigh);
 		target.domain(reconstructSnapshotRoots() ? null : roots);
+	}
+
+	private void writeInline(CsfCheckpoint.Writer target) throws IOException {
 		byte[] buffer = target.scratch;
 		int directory = Math.toIntExact(pageAreaOffset(pageCount));
 		UnsafeAccess.copyToArray(address, buffer, 0, directory);
@@ -448,6 +456,10 @@ final class CsfShard {
 		}
 		Arrays.fill(buffer, 0, PackedLongVector.READ_TAIL_PADDING, (byte) 0);
 		target.payload.write(buffer, 0, PackedLongVector.READ_TAIL_PADDING);
+	}
+
+	CsfShard mappedCopy(MemorySegment source, CsfCheckpoint.Region region) throws IOException {
+		return readSnapshot(source, integerLow, integerHigh, reconstructSnapshotRoots() ? null : roots, region);
 	}
 
 	static CsfShard readSnapshot(MemorySegment source, long low, long high, CsfRootDomain domain,
@@ -487,6 +499,133 @@ final class CsfShard {
 		}
 		region.retain();
 		return shard;
+	}
+
+	// The whole extent is authenticated before these lengths and signed displacements can be read.
+	// Check the exact running position on both streams before publishing any address.
+	static CsfShard readSeparated(CsfCheckpoint.Spans spans, long low, long high, CsfRootDomain domain,
+			CsfCheckpoint.Region region) throws IOException {
+		CsfCheckpoint.check(spans.route.byteSize() >= HEADER_BYTES);
+		long start = spans.route.address();
+		int count = UnsafeAccess.getIntLE(start + 8);
+		CsfCheckpoint.check(UnsafeAccess.getIntLE(start) == MAGIC && UnsafeAccess.getIntLE(start + 4) == VERSION
+				&& count > 0 && count <= MAX_PAGES);
+		long next = pageAreaOffset(count);
+		long body = 0;
+		long saved = 0;
+		long used = 0;
+		for (int page = 0; page < count; page++) {
+			CsfCheckpoint.check(next + CompactCsfPageFormat.HEADER_BYTES <= spans.route.byteSize());
+			long offset = UnsafeAccess.getLongLE(start + HEADER_BYTES + (long) page * ENTRY_BYTES + PAGE_ADDRESS_AT);
+			CsfCheckpoint.check(offset == next);
+			long header = start + offset;
+			int removed = CsfPayloadLocator.removedBytes(header);
+			int prefix = CsfPayloadLocator.prefixBytes(header);
+			int bytes = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.USED_AT);
+			CsfCheckpoint.check(prefix >= removed + CompactCsfPageFormat.HEADER_BYTES && (prefix & 7) == 0
+					&& (removed & 7) == 0 && bytes >= prefix && bytes <= NativeSlabAllocator.MAX_PAGE_BYTES
+					&& CsfPayloadLocator.payloadBase(header) + prefix == spans.body.address() + body
+					&& (removed == 0 || domain != null));
+			next += prefix - removed;
+			body += LeBytes.align8(bytes) - prefix;
+			saved += removed;
+			used += bytes - removed;
+		}
+		body += PackedLongVector.READ_TAIL_PADDING;
+		CsfCheckpoint.check(next <= spans.route.byteSize() && body <= spans.body.byteSize());
+		spans.route = spans.route.asSlice(next);
+		spans.body = spans.body.asSlice(body);
+		long length = next + body;
+		var shard = new CsfShard(start, length, length, used, count, UnsafeAccess.getLongLE(start + 16),
+				UnsafeAccess.getLongLE(start + 24), UnsafeAccess.getLongLE(start + 32),
+				UnsafeAccess.getLongLE(start + 40), new CsfShard[0], 1, length, region, low, high);
+		if (domain != null) {
+			domain.retain();
+			shard.roots = domain;
+			shard.omitted = saved;
+		}
+		region.retain();
+		return shard;
+	}
+
+	boolean requiresStage() {
+		return reconstructSnapshotRoots();
+	}
+
+	private int routePrefix(long header) throws IOException {
+		int prefix = CsfPayloadLocator.prefixBytes(header);
+		int length = requiresStage() ? prefix : prefix - CsfPayloadLocator.removedBytes(header);
+		CsfCheckpoint.check(length >= CompactCsfPageFormat.HEADER_BYTES && (length & 7) == 0
+				&& prefix <= UnsafeAccess.getIntLE(header + CompactCsfPageFormat.USED_AT));
+		return length;
+	}
+
+	int routeBytes() throws IOException {
+		int bytes = Math.toIntExact(pageAreaOffset(pageCount));
+		for (int i = 0; i < pageCount; i++) {
+			bytes = Math.addExact(bytes, routePrefix(pageAddress(i)));
+		}
+		return bytes;
+	}
+
+	int writeRoute(CsfCheckpoint.Sink out, int body, MemorySegment staging) throws IOException {
+		CsfCheckpoint.checkCancelled();
+		int start = out.position();
+		int next = Math.toIntExact(pageAreaOffset(pageCount));
+		int cursor = 0;
+		for (int i = 0; i < pageCount; i++) {
+			int entry = HEADER_BYTES + i * ENTRY_BYTES + PAGE_ADDRESS_AT;
+			out.copy(address + cursor, entry - cursor);
+			out.putLong(next);
+			cursor = entry + Long.BYTES;
+			next += routePrefix(pageAddress(i));
+		}
+		out.copy(address + cursor, Math.toIntExact(pageAreaOffset(pageCount)) - cursor);
+		for (int i = 0; i < pageCount; i++) {
+			long header = pageAddress(i);
+			int prefix = CsfPayloadLocator.prefixBytes(header);
+			if (requiresStage() && CsfPayloadLocator.removedBytes(header) != 0) {
+				int used = snapshotUsed(i);
+				staging.asSlice(0, used).fill((byte) 0);
+				CsfPayloadLocator.stageCopy(header, staging.address(), used, domainFor(header));
+				header = staging.address();
+			}
+			int displacement = body - prefix - out.position();
+			CsfCheckpoint.check(displacement != CompactCsfPageFormat.FORMAT_HASH);
+			out.copy(header, CompactCsfPageFormat.FORMAT_HASH_AT);
+			out.putInt(displacement);
+			int rest = CompactCsfPageFormat.FORMAT_HASH_AT + Integer.BYTES;
+			out.copy(header + rest, routePrefix(header) - rest);
+			body = Math.addExact(body,
+					LeBytes.align8(UnsafeAccess.getIntLE(header + CompactCsfPageFormat.USED_AT)) - prefix);
+		}
+		CsfCheckpoint.check(out.position() == start + next);
+		return body + PackedLongVector.READ_TAIL_PADDING;
+	}
+
+	void writeBodies(CsfCheckpoint.Sink out) throws IOException {
+		for (int i = 0; i < pageCount; i++) {
+			CsfCheckpoint.checkCancelled();
+			long header = pageAddress(i);
+			int prefix = CsfPayloadLocator.prefixBytes(header);
+			int bytes = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.USED_AT) - prefix;
+			out.copy(CsfPayloadLocator.payloadBase(header) + prefix, bytes);
+			out.zeros(LeBytes.align8(bytes) - bytes);
+		}
+		out.zeros(PackedLongVector.READ_TAIL_PADDING);
+	}
+
+	CsfShard relocated(long start, CsfCheckpoint.Region region) {
+		var result = new CsfShard(start, exclusiveNativeBytes, nativeBytes, usedPageBytes, pageCount, rowCount,
+				quadCount, firstRow, lastRow, new CsfShard[0], 1, retainedPhysicalBytes, region, integerLow,
+				integerHigh);
+		if (roots != null) {
+			roots.retain();
+			result.roots = roots;
+			result.omitted = omitted;
+		}
+		region.retain();
+		return result;
 	}
 
 	long omittedBytes() {
@@ -715,6 +854,25 @@ final class CsfShard {
 		return summaryLong(localPage, LAST_ROW);
 	}
 
+	// The optional radix is in the suffix alongside neighbors. A split page can always search
+	// its exact prefix vector without faulting that suffix. Borrows retain their original layout.
+	int routingRadixBits(long header, int descriptor) {
+		int bits = CompactCsfPageAccelerators.rowRadixBits(descriptor);
+		return bits == 0 || separatedHeader(header) ? 0 : bits;
+	}
+
+	private boolean separatedHeader(long header) {
+		if (reservation instanceof CsfCheckpoint.Region region) {
+			return region.separated() && owns(header);
+		}
+		for (var dependency : dependencies) {
+			if (dependency.separatedHeader(header)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	int findRow(int localPage, long row) {
 		long pageAddress = validatedPageAddress(localPage);
 		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
@@ -725,7 +883,7 @@ final class CsfShard {
 		long rowIds = pageAddress
 				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
-		int bits = CompactCsfPageAccelerators.rowRadixBits(descriptor);
+		int bits = routingRadixBits(pageAddress, descriptor);
 		if (bits == 0) {
 			return PackedLongVector.nativeBinarySearchUnsigned(rowIds, rows, row);
 		}
@@ -1058,7 +1216,10 @@ final class CsfShard {
 	}
 
 	private boolean owns(long pageAddress) {
-		return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0;
+		// A projected mapped shard's logical size includes a discontiguous suffix. Its last
+		// header is the final owned page even when another shard's directory follows immediately.
+		return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0
+				&& (addressBias == 0 || Long.compareUnsigned(pageAddress, pageAddress(pageCount - 1)) <= 0);
 	}
 
 	private static boolean shouldFlatten(Metrics metrics) {

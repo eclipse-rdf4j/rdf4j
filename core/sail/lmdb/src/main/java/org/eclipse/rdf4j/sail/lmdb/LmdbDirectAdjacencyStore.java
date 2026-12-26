@@ -236,6 +236,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					+ "minimum; the store remains fully usable through LMDB", options.effectiveMaxBytes(),
 					LmdbDirectAdjacencyOptions.MIN_EXPLICIT_BYTES);
 		}
+		if (checkpoint != null && Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "mapOnSave")) {
+			enableSavedMapping(null, null, null, () -> logger.info(
+					"Completed LMDB adjacency checkpoint extent transfer for {}: chargedBytes={}",
+					account.repositoryId(), account.totalChargedBytes()));
+		}
 		this.awaitStartupBuild = !options.memoryRefused() && openedEmpty(tripleStore);
 		applier.start();
 	}
@@ -597,6 +602,44 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	// maintenance requests
 	// ------------------------------------------------------------------
 
+	boolean checkpointIdleForTest() {
+		return checkpoint.idleForTest();
+	}
+
+	void mapSavedBaseForTest(Runnable queued) {
+		mapSavedBaseForTest(() -> {
+		}, queued);
+	}
+
+	void mapSavedBaseForTest(Runnable beforeOffer, Runnable queued) {
+		mapSavedBaseForTest(beforeOffer, queued, null, null);
+	}
+
+	void mapSavedBaseForTest(Runnable beforeOffer, Runnable queued, Runnable beforeFirst, Runnable completed) {
+		enableSavedMapping(beforeOffer, queued, beforeFirst, completed);
+	}
+
+	private void enableSavedMapping(Runnable beforeOffer, Runnable queued, Runnable beforeFirst, Runnable completed) {
+		long floor = options.effectiveMaxBytes() - options.steadyLimitBytes();
+		long updates = saturatingAdd(options.backlogMaxBytes(), saturatingAdd(options.commitMaxBytes(),
+				options.commitMaxBytes()));
+		checkpoint.onSaved(baseArenaRegionBytes, Math.max(floor, updates), beforeFirst, completed,
+				(base, mapped, current, step) -> {
+					if (beforeOffer != null) {
+						beforeOffer.run();
+					}
+					if (applier.offerMapping(base, mapped, mapped.baseRevision(),
+							() -> !closed && current.getAsBoolean(),
+							step)) {
+						if (queued != null) {
+							queued.run();
+						}
+					} else if (step != null) {
+						step.complete(false);
+					}
+				});
+	}
+
 	/** Schedules the repository-local background build; the applier builds when it is not suspended. */
 	void triggerBuild() {
 		requestRebuild();
@@ -745,6 +788,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	// ------------------------------------------------------------------
 
 	/** Deterministic build for tests: requests a rebuild and waits until the current revision is served. */
+	void snapshotRouting(LmdbSnapshotRouting policy) {
+		if (checkpoint == null) {
+			throw new IllegalStateException("Checkpoint disabled");
+		}
+		checkpoint.routing(policy);
+	}
+
 	boolean buildNowForTest() {
 		if (closed || options.memoryRefused()) {
 			return false;
@@ -1442,6 +1492,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					index = checkpoint == null ? null
 							: checkpoint.restore(sourceFamily, coverage, baseArenaRegionBytes, this::replayCheckpoint);
 					if (index == null) {
+						if (checkpoint != null && checkpoint.mandatory()) {
+							throw new LmdbAdjacencyBuildUnavailableException("Required routing image unavailable");
+						}
 						index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 								workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 								valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
@@ -1957,6 +2010,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 
 		@Override
+		public boolean restoreOnly() {
+			return checkpoint != null && checkpoint.mandatory();
+		}
+
+		@Override
 		public boolean secondBaseFits(LmdbInMemoryAdjacencyIndex currentBase) {
 			// A rebuild beside the live base keeps readers exact during the scan. Estimate the new base at the size
 			// of the current one (plus its node-predicate projection); if that does not fit the account, the applier
@@ -2008,6 +2066,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public void afterPublish(LmdbAdjacencyOverlaySet previous, LmdbAdjacencyOverlaySet next,
 				Transition transition) {
 			toGenerationTransition(transition).deactivateRemovals(previous);
+			// A physical-only exchange deliberately skips the logical publication callback.
+			if (checkpoint != null && checkpoint.tracksRouting()) {
+				var state = applierState();
+				checkpoint.routingPublished(state.status() == AdjacencyState.Status.SERVING ? state.base() : null);
+			}
 			if (transition.addedCount() == 1 && transition.removedCount() == 0) {
 				long now = System.nanoTime();
 				appendIntervalNanos = lastAppendNanos == 0 ? 0 : now - lastAppendNanos;

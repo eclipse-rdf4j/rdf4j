@@ -18,9 +18,12 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyApplier.MappingStep;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +54,29 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private StartupSeal startupSeal = StartupSeal.UNUSED;
+
+	synchronized void routing(LmdbSnapshotRouting policy) {
+		if (startupSeal != StartupSeal.UNUSED || files.routing != null || journal != null || stopping) {
+			throw new IllegalStateException("Routing policy must precede restore");
+		}
+		files.routing = java.util.Objects.requireNonNull(policy);
+	}
+
+	boolean mandatory() {
+		return files.routing != null && files.routing.mode == LmdbSnapshotRouting.Mode.MANDATORY;
+	}
+
+	boolean tracksRouting() {
+		return files.routing != null;
+	}
+
+	void routingPublished(LmdbInMemoryAdjacencyIndex current) {
+		var policy = files.routing;
+		if (policy != null && policy.latest() != null) {
+			policy.latest().published(current);
+		}
+	}
+
 	private boolean stopping;
 	private boolean started;
 	private long lastStart;
@@ -117,11 +143,14 @@ final class LmdbAdjacencyCheckpoint {
 			var reference = files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
 			int replayBytes = suffix.size();
 			work.hasReplay = replayBytes > 0;
+			if (files.routing != null && replayBytes != 0) {
+				throw new LmdbRoutingResidency.Refused("Clean routing image required");
+			}
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
 			if (work.stalePostings && reference != null && index.summaries() != null) {
 				try {
-					files.loadRecovered(digest, reference, index.summaries());
+					files.loadRecovered(digest, reference, index.summaries(), work.lexical);
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
@@ -228,7 +257,8 @@ final class LmdbAdjacencyCheckpoint {
 				throw new IOException("Interrupted while restoring LMDB adjacency checkpoint", rejected);
 			}
 			if (rejected instanceof LmdbSnapshotCodec.AdmissionRefusedException
-					|| rejected instanceof LmdbAdjacencyMemoryRefusedException) {
+					|| rejected instanceof LmdbAdjacencyMemoryRefusedException
+					|| rejected instanceof LmdbRoutingResidency.Refused || mandatory()) {
 				synchronized (this) {
 					// Do not replace a potentially much better image with a pressure-limited build.
 					// Preserve only its old seal. Reopening still checks all bytes, including unread ones.
@@ -236,7 +266,9 @@ final class LmdbAdjacencyCheckpoint {
 						startupSeal = StartupSeal.DEFERRED;
 					}
 				}
-				logger.info("Deferring LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
+				logger.info(mandatory()
+						? "Required LMDB routing restore unavailable for {} after {} ms: phase={}, {}"
+						: "Deferring LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
 						account.repositoryId(), elapsed(start), work.phase, rejected.toString());
 				return null;
 			}
@@ -309,20 +341,162 @@ final class LmdbAdjacencyCheckpoint {
 		}
 	}
 
+	@FunctionalInterface
+	interface MappingSink {
+		void offer(LmdbInMemoryAdjacencyIndex source, LmdbInMemoryAdjacencyIndex mapped, BooleanSupplier current,
+				MappingStep step);
+	}
+
+	private record Mapping(long regionBytes, long headroom, Runnable beforeFirst, Runnable completed,
+			MappingSink sink) {
+	}
+
+	private volatile Mapping mapping;
+
+	void onSaved(long regionBytes, long headroom, Runnable beforeFirst, Runnable completed, MappingSink sink) {
+		mapping = new Mapping(regionBytes, headroom, beforeFirst, completed, sink);
+	}
+
+	private synchronized boolean current(LmdbSnapshotJournal pending, long cut) {
+		return !stopping && pending == journal && pending.current(cut);
+	}
+
+	private void offerMapping(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] written,
+			long payloadBytes) {
+		var target = mapping;
+		long cut = base.baseRevision();
+		if (target == null || !current(pending, cut)) {
+			return;
+		}
+		long available = account.availableBytes();
+		if (available < target.headroom() || Math.max(base.retainedBytes(), payloadBytes) > available
+				- target.headroom() - LmdbSnapshotFiles.mappingScratchBytes()) {
+			return;
+		}
+		var budget = account.mappingBudget(target.headroom());
+		try (var mapped = files.load(written, configuration, cut, base.coverage(), target.regionBytes(),
+				projection, new LmdbSnapshotFiles.Work(), budget)) {
+			LmdbSnapshotCodec.check(mapped.statementCount() == base.statementCount()
+					&& (base.nodePredicateIndexOrNull() == null) == (mapped.nodePredicateIndexOrNull() == null)
+					&& (base.summaries() == null ? mapped.summaries() == null
+							: mapped.summaries() != null
+									&& mapped.summaries().knownPages() == base.summaries().knownPages()));
+			LmdbPagedCsfBaseBuilder.buildDegreeSynopses(mapped, budget);
+			LmdbSnapshotCodec.checkCancelled();
+			budget.finishMapping();
+			if (current(pending, cut)) {
+				target.sink()
+						.offer(base, mapped,
+								() -> current(pending, cut) && account.availableBytes() >= target.headroom(), null);
+			}
+		} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
+				| UnsupportedOperationException failure) {
+			logger.debug("Retaining scanned adjacency after optional mapping refusal", failure);
+		}
+	}
+
+	private static final class WriterPin implements AutoCloseable {
+		private LmdbInMemoryAdjacencyIndex base;
+
+		WriterPin(LmdbInMemoryAdjacencyIndex base) {
+			this.base = base;
+		}
+
+		void replace(LmdbInMemoryAdjacencyIndex next) {
+			next.retain();
+			var previous = base;
+			base = next;
+			previous.close();
+		}
+
+		@Override
+		public void close() {
+			base.close();
+		}
+	}
+
+	// Keep a small bounded receipt vector only when a second full image would exceed the working set.
+	private LmdbAdjacencyMemoryAccount.Charge plan(WriterPin pin, LmdbSnapshotFiles.Work work, Mapping target) {
+		var csf = pin.base.csfBase();
+		long available = account.availableBytes();
+		if (files.routing != null || target == null || available <= target.headroom()
+				|| available - target.headroom() - LmdbSnapshotFiles.mappingScratchBytes() >= pin.base
+						.retainedBytes()) {
+			return null;
+		}
+		long bytes = 4096L + 128L * Math.min(csf.shardCount(), 8192);
+		var receipt = account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, target.headroom());
+		if (receipt != null) {
+			try {
+				work.handover = new Handover(csf, LmdbSnapshotFiles.HEADER);
+			} catch (RuntimeException | Error failure) {
+				receipt.close();
+				throw failure;
+			}
+		}
+		return receipt;
+	}
+
+	private void advance(WriterPin pin, LmdbSnapshotJournal pending, Mapping target, LmdbSnapshotFiles.Work work) {
+		long cut = pin.base.baseRevision();
+		try (var file = files.openSealedPayload(work.payloadBytes)) {
+			if (!work.handover.hasNext()) {
+				return;
+			}
+			if (target.beforeFirst() != null) {
+				target.beforeFirst().run();
+			}
+			while (work.handover.hasNext() && current(pending, cut)) {
+				LmdbSnapshotCodec.checkCancelled();
+				var budget = account.mappingBudget(target.headroom());
+				try (var primary = work.handover.advance(pin.base.csfBase(), file,
+						LmdbAdjacencyCsfMemoryBudget.incremental(budget));
+						var mapped = pin.base.mappedPrimary(primary, budget)) {
+					LmdbSnapshotCodec.checkCancelled();
+					budget.finishMapping();
+					var step = new MappingStep();
+					target.sink()
+							.offer(pin.base, mapped,
+									() -> current(pending, cut) && account.availableBytes() >= target.headroom(), step);
+					// Only this writer waits, holding no lock. An interrupt leaves any queued pin with the applier.
+					if (!step.await()) {
+						return;
+					}
+					pin.replace(mapped);
+				}
+			}
+			if (!work.handover.hasNext() && target.completed() != null) {
+				target.completed().run();
+			}
+		} catch (InterruptedException cancelled) {
+			Thread.currentThread().interrupt();
+		} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
+				| UnsupportedOperationException failure) {
+			logger.debug("Keeping last verified physical root after extent mapping refusal", failure);
+		}
+	}
+
 	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
 		long start = System.nanoTime();
 		byte[] written = null;
-		try (base) {
+		// A posting-only refresh keeps the authenticated primary and cannot offer a structural replacement.
+		var target = parent == null ? mapping : null;
+		var work = new LmdbSnapshotFiles.Work();
+		try (var pin = new WriterPin(base); var receipts = target == null ? null : plan(pin, work, target)) {
 			if (parent != null) {
 				written = files.saveRecovered(base, parent);
 				return;
 			}
-			var work = new LmdbSnapshotFiles.Work();
 			written = files.save(base, configuration.scoped(), work);
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, statements={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
 					work.payloadBytes, base.statementCount());
+			if (receipts == null) {
+				offerMapping(base, pending, written, work.payloadBytes);
+			} else {
+				advance(pin, pending, target, work);
+			}
 		} catch (IOException | UncheckedIOException | UnsupportedOperationException failure) {
 			if (!Thread.currentThread().isInterrupted()) {
 				logger.warn("Cannot save optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);
@@ -385,6 +559,10 @@ final class LmdbAdjacencyCheckpoint {
 			recovered = null;
 			recoverable = null;
 		}
+	}
+
+	synchronized boolean idleForTest() {
+		return writer == null;
 	}
 
 	void stopWriter() {
