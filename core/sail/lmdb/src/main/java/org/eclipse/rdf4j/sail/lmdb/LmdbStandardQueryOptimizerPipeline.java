@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -123,6 +124,11 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 					&& !evaluationStatistics.supportsJoinEstimation()) {
 				optimizers.add(new LmdbIndexAwareJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(),
 						new LmdbOrderBlindTripleSource(tripleSource), strategy.getQueryExecutionPolicy()));
+			} else if (!experimental && optimizer instanceof QueryJoinOptimizer
+					&& evaluationStatistics instanceof LmdbEvaluationStatistics lmdbStatistics
+					&& tripleSource instanceof NativeTripleTermSource tripleTerms) {
+				optimizers.add(new LmdbTripleTermJoinOptimizer(optimizer, lmdbStatistics,
+						strategy.isTrackResultSize(), tripleTerms, strategy.getQueryExecutionPolicy()));
 			} else {
 				optimizers.add(optimizer);
 			}
