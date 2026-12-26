@@ -311,7 +311,7 @@ final class CsfShardDirectory {
 					|| shard.firstRow() == key && shard.pageIsContinuation(0, key)) {
 				node = node.left;
 			} else {
-				int local = shard.floorPage(key);
+				int local = shard.candidatePage(key);
 				if (local < 0) {
 					return false;
 				}
