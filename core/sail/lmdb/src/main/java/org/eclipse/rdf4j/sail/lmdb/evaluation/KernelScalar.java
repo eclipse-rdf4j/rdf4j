@@ -607,24 +607,28 @@ final class KernelScalar {
 		}
 	}
 
-	record CivilPair(CalendarField field, CompareOp op, int firstArg, int secondArg) implements PackedInstruction {
+	record CivilPair(CalendarField field, CompareOp op, int firstArg, int secondArg, boolean integerPeer)
+			implements PackedInstruction {
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
 			long left = field.extract(argument(firstArg, first, second, third));
-			long right = field.extract(argument(secondArg, first, second, third));
+			long id = argument(secondArg, first, second, third);
+			long right = integerPeer ? ValueIds.orderedIntegerValue(id) : field.extract(id);
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
 		}
 
 		@Override
 		public String javaExpression() {
 			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
-			return "(" + field.expression("a" + firstArg) + " " + symbol + " "
-					+ field.expression("a" + secondArg) + ")";
+			String id = "a" + secondArg;
+			String right = integerPeer ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
+					: field.expression(id);
+			return "(" + field.expression("a" + firstArg) + " " + symbol + " " + right + ")";
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			key.append("civilPair(")
+			key.append(integerPeer ? "civilIntegerPair(" : "civilPair(")
 					.append(field.name())
 					.append(',')
 					.append(op.name())

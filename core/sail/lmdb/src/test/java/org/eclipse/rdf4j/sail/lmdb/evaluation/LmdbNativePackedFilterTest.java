@@ -897,6 +897,89 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesCivilYearToOrderedInteger(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var timestamp = VF.createIRI("urn:timestamp");
+		var mixed = VF.createIRI("urn:mixed");
+		var limit = VF.createIRI("urn:limit");
+		var field = VF.createIRI("urn:field");
+		var alternate = VF.createIRI("urn:alternate");
+		long[] thresholds = { 12, 1, 31, 1, 23, 5, 30, 0 };
+		// Equal instants on opposite sides of a local year boundary.
+		var utc = VF.createLiteral("1999-12-31T23:30:00Z", CoreDatatype.XSD.DATETIME);
+		var east = VF.createLiteral("2000-01-01T05:00:00+05:30", CoreDatatype.XSD.DATETIME);
+		long[] bounds = { 2000, 2000, -1, 1L << 40 };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					var value = i % 2 == 0 ? utc : east;
+					con.add(subject, timestamp, value);
+					con.add(subject, mixed, value);
+					con.add(subject, limit, VF.createLiteral(bounds[i % 4]));
+					con.add(subject, field, VF.createLiteral(thresholds[i % thresholds.length]));
+					con.add(subject, alternate, VF.createLiteral(bounds[i % 4]));
+				}
+				con.add(VF.createIRI("urn:s0"), timestamp, utc, VF.createIRI("urn:g"));
+				// First out-of-range long. The other producer eliminates it, but either can bind ?y first.
+				con.add(VF.createIRI("urn:s0"), alternate, VF.createLiteral(1L << 55));
+				con.add(VF.createIRI("urn:s1"), VF.createIRI("urn:fraction"),
+						VF.createLiteral("2000-01-01T05:00:00.999Z", CoreDatatype.XSD.DATETIME));
+				con.add(VF.createIRI("urn:s1"), VF.createIRI("urn:date"),
+						VF.createLiteral("2000-01-01", CoreDatatype.XSD.DATE));
+				// A submillisecond literal makes even an otherwise uniform dateTime producer uncertified.
+				con.add(VF.createIRI("urn:s0"), mixed,
+						VF.createLiteral("1998-01-01T00:00:00.0001Z", CoreDatatype.XSD.DATETIME));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String input = " WHERE { ?s <urn:timestamp> ?x . ?s <urn:limit> ?y FILTER (";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				for (String comparison : List.of("YEAR(?x) < ?y", "?y > YEAR(?x)", "YEAR(?x) = ?y",
+						"MONTH(?x) <= ?y", "?y >= DAY(?x)", "HOURS(?x) > ?y", "?y < MINUTES(?x)")) {
+					String plan = checkPair(actual, generic, select + input + comparison + ") }", route, true);
+					String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(plan).as(comparison).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+				}
+				checkPair(actual, generic, select + input.replace("urn:timestamp", "urn:mixed") + "YEAR(?x) < ?y) }",
+						route, false);
+				checkPair(actual, generic, select + input + "SECONDS(?x) < ?y) }", route, false);
+				checkPair(actual, generic, select + " WHERE { ?s <urn:limit> ?y . ?s <urn:timestamp> ?x "
+						+ "FILTER (?y > YEAR(?x)) }", route, true);
+				// The year-sized bounds alone cannot distinguish month, day, hour and minute extraction.
+				String fields = select + " WHERE { ?s <urn:field> ?y . ?s <urn:timestamp> ?x FILTER (";
+				for (String comparison : List.of("?y = MONTH(?x)", "DAY(?x) = ?y", "?y = HOURS(?x)",
+						"MINUTES(?x) = ?y")) {
+					checkPair(actual, generic, fields + comparison + ") }", route, true);
+				}
+				// 1 > 0.999, but 1 is not greater than the extracted millisecond key 999.
+				checkPair(actual, generic, fields.replace("urn:timestamp", "urn:fraction")
+						+ "?y > SECONDS(?x)) }", route, false);
+				checkPair(actual, generic, select + " WHERE { ?s <urn:alternate> ?y . ?s <urn:limit> ?y . "
+						+ "?s <urn:timestamp> ?x FILTER (?y > YEAR(?x)) }", route, false);
+				if (route.startsWith("irAggregate")) {
+					// HOURS(date) is an error. Treating the absent time as midnight would count this row.
+					checkPair(actual, generic, fields.replace("urn:timestamp", "urn:date")
+							+ "HOURS(?x) < ?y) }", route, false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	void comparesCivilFieldsAcrossSlots(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

@@ -468,18 +468,29 @@ final class NativeScalarPlan {
 		}
 		int first = Long.numberOfTrailingZeros(mask);
 		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
-		var field = calendarField(compare.getLeftArg(), first);
+		// Keep the calendar extraction first even when the ordered integer is written on the left.
+		boolean reverse = compare.getLeftArg() instanceof Var;
+		var component = reverse ? compare.getRightArg() : compare.getLeftArg();
+		var peer = reverse ? compare.getLeftArg() : compare.getRightArg();
+		var field = calendarField(component, first);
 		boolean forward = field != null;
 		if (!forward) {
-			field = calendarField(compare.getLeftArg(), second);
+			field = calendarField(component, second);
 		}
-		if (field == null || field != calendarField(compare.getRightArg(), forward ? second : first)) {
+		int peerSlot = forward ? second : first;
+		boolean integerPeer = readsSlot(peer, peerSlot);
+		if (field == null || !integerPeer && field != calendarField(peer, peerSlot)) {
 			return null;
 		}
-		// Only compare identical numeric components. TZ is lexical and epoch functions normalize offsets.
+		// Seconds use millisecond keys, comparable directly only to another seconds extraction.
+		if (integerPeer && field == CalendarField.SECONDS) {
+			return null;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
+				: compare.getOperator();
 		return switch (field) {
-		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> new KernelScalar.CivilPair(field, compare.getOperator(),
-				forward ? firstArg : secondArg, forward ? secondArg : firstArg);
+		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> new KernelScalar.CivilPair(field, op,
+				forward ? firstArg : secondArg, forward ? secondArg : firstArg, integerPeer);
 		default -> null;
 		};
 	}

@@ -1136,17 +1136,22 @@ final class LmdbNativePredicateProof {
 		if (left.type == ValueIds.T_SHORTSTRING && right.type == ValueIds.T_SHORTSTRING) {
 			return plan.stringPair(reads, first, second);
 		}
-		if (!LmdbNativePackedCalendar.supportsType(left.type) || !LmdbNativePackedCalendar.supportsType(right.type)) {
-			return null;
-		}
-		// Civil components ignore offsets. Dates lack time fields, so both inputs must prove a time for those.
 		var civil = plan.civilPair(reads, first, second);
 		if (civil == null) {
 			return null;
 		}
+		var calendar = domains[civil.firstArg()];
+		var peer = domains[civil.secondArg()];
+		boolean validPeer = civil.integerPeer() ? peer.type == ValueIds.T_ORD_INTEGER
+				: LmdbNativePackedCalendar.supportsType(peer.type);
+		if (!validPeer || !LmdbNativePackedCalendar.supportsType(calendar.type)) {
+			return null;
+		}
+		// Dates lack time fields. Require a time on every operand from which one is extracted.
 		return switch (civil.field()) {
 		case YEAR, MONTH, DAY -> civil;
-		case HOURS, MINUTES, SECONDS -> left.dateTime() && right.dateTime() ? civil : null;
+		case HOURS, MINUTES, SECONDS ->
+			calendar.dateTime() && (civil.integerPeer() || peer.dateTime()) ? civil : null;
 		default -> null;
 		};
 	}
