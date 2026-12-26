@@ -248,9 +248,9 @@ final class LmdbMappedSemiAntiCosting {
 				? 0.0d
 				: Math.max(1.0d, rhsRows / Math.max(1.0d, rhsDistinctKeys));
 		LmdbSemiAntiPhysicalCost.DependentRhs dependentRhs = LmdbSemiAntiPhysicalCost.DependentRhs.from(output);
-		double probeWorkRows = dependentRhs.required()
-				? Math.max(boundAccessWorkRows, dependentRhs.workRows())
-				: boundAccessWorkRows;
+		double plannedProbeWork = LmdbSemiAntiPhysicalCost.plannedProbeWork(query, rightRelationId, output);
+		double probeWorkRows = Math.max(Double.isNaN(plannedProbeWork) ? boundAccessWorkRows : plannedProbeWork,
+				dependentRhs.required() ? dependentRhs.workRows() : 0.0d);
 		SurfaceSelectivity surface = populationQualified
 				? frontierSurfaceSelectivity(query.materializeRelation(relationId), semanticKind)
 				: null;
@@ -272,7 +272,10 @@ final class LmdbMappedSemiAntiCosting {
 		double expectedProbeOutputRows = dependentRhs.required() && dependentRhs.resultRows() > 0.0d
 				? dependentRhs.resultRows()
 				: rhsRows;
-		double firstMatchWorkRows = LmdbSemiAntiPhysicalCost.firstMatchWork(probeWorkRows, expectedProbeOutputRows);
+		// The first row of several patterns needs a lookup in each of them, not a share of one range.
+		double firstMatchWorkRows = Double.isNaN(plannedProbeWork)
+				? LmdbSemiAntiPhysicalCost.firstMatchWork(probeWorkRows, expectedProbeOutputRows)
+				: probeWorkRows;
 		double materializationAccessRows = assuredMinus
 				? independent == null ? Double.NaN : independent.workRows()
 				: rhsRows;

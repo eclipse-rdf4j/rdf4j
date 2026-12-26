@@ -98,17 +98,31 @@ record LmdbSemiAntiPhysicalCost(double outerRows, double streamingRowsExamined, 
 	}
 
 	/**
-	 * The work of one probe in the plan the search made for the outer rows, or NaN without such a plan. The probing
-	 * algorithms charge one seek and one open per probe themselves, so these two are left out.
+	 * The work of one probe in the plan the search made for the outer rows, or NaN without such a plan or for a single
+	 * pattern, whose access is priced directly. The statistics of several patterns do not follow the order the probe
+	 * runs them in. The probing algorithms charge one seek and one open per probe themselves, so these two are left
+	 * out.
 	 */
-	static double plannedProbeWork(PackedCostEstimate estimate) {
+	static double plannedProbeWork(PackedQueryView query, int rightRelationId, PackedCostEstimate estimate) {
 		double probes = estimate.plannedDoubleMetric("plannedDependentSubqueryPricedInvocations", Double.NaN);
 		double cost = estimate.plannedDoubleMetric("plannedDependentSubqueryObjectiveCost", Double.NaN);
-		if (!Double.isFinite(probes) || !(probes > 0.0d) || !Double.isFinite(cost) || cost == Double.MAX_VALUE
+		if (statementPatternCount(query, rightRelationId) < 2 || !Double.isFinite(probes) || !(probes > 0.0d)
+				|| !Double.isFinite(cost) || cost == Double.MAX_VALUE
 				|| estimate.plannedDoubleMetric("optimizer.dependentCostEventCount", 0.0d) != 1.0d) {
 			return Double.NaN;
 		}
 		return Math.max(1.0d, cost / probes - 2.0d);
+	}
+
+	private static int statementPatternCount(PackedQueryView query, int relationId) {
+		if (query.isStatementPattern(relationId)) {
+			return 1;
+		}
+		int count = 0;
+		for (int ordinal = 0; ordinal < query.childCount(relationId); ordinal++) {
+			count += statementPatternCount(query, query.childRelationId(relationId, ordinal));
+		}
+		return count;
 	}
 
 	static int memoCapacity() {

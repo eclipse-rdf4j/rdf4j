@@ -39,6 +39,14 @@ final class PackedNodeMetadataArena {
 		return flags & ~INPUT_FRAME_SENSITIVE;
 	}
 
+	/**
+	 * The scope the operands of a join meet in. The marker of a group separates it from what surrounds it, not its own
+	 * operands from each other.
+	 */
+	static int operandScopeFlags(int flags) {
+		return flags & ~VARIABLE_SCOPE_CHANGE;
+	}
+
 	private final Columns relations;
 	private final Columns scalars;
 	private final Columns terms;

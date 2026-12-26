@@ -2496,15 +2496,16 @@ final class PackedIncumbentSearch {
 			return 0;
 		}
 		int leftAssuredMaskId = query.relAssuredMaskId(leftRelationId);
+		int operandScope = PackedNodeMetadataArena.operandScopeFlags(query.relSemanticScope(logicalExpressionId));
 		// The canonical JOIN starts from unbound children. Its left bindings form the RHS lookup layout,
 		// while the prefix population still belongs to the enclosing uncorrelated input.
 		inheritedEvidenceContext.reset(inheritedPrefix, null, 0, inheritedPrefixCount,
 				memo.winnerOutputRows(leftWinnerId),
 				winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, 0,
-				query.relSemanticScope(logicalExpressionId), winnerCostEventId(leftWinnerId));
+				operandScope, winnerCostEventId(leftWinnerId));
 		int expectedContext = memo.internEvidenceContext(inheritedPrefix, null, 0, inheritedPrefixCount,
 				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId,
-				0, query.relSemanticScope(logicalExpressionId), winnerCostEventId(leftWinnerId));
+				0, operandScope, winnerCostEventId(leftWinnerId));
 		int winnerId = joinEnumerator.optimizeWithInheritedPrefix(rightRelationId, inheritedEvidenceContext);
 		workUnits += joinEnumerator.contextualWorkUnits();
 		if (memo.winnerInputContextId(winnerId) != expectedContext

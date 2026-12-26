@@ -2311,16 +2311,29 @@ final class PackedJoinEnumerator {
 
 	int optimizeWithInheritedPrefix(int rootRelationId, int[] prefixRelations, int prefixCount, double prefixRows) {
 		return optimizeWithInheritedPrefix(rootRelationId, prefixRelations, null, prefixCount, prefixRows, 0, 0, 0, 0,
-				0);
+				0, false);
 	}
 
 	int optimizeWithInheritedPrefix(int rootRelationId, int[] prefixRelations, double[] prefixContributionRows,
 			int prefixCount, double prefixRows) {
 		return optimizeWithInheritedPrefix(rootRelationId, prefixRelations, prefixContributionRows, prefixCount,
-				prefixRows, 0, 0, 0, 0, 0);
+				prefixRows, 0, 0, 0, 0, 0, false);
 	}
 
 	int optimizeWithInheritedPrefix(int rootRelationId, PackedEvidenceContext inheritedContext) {
+		return optimizeWithInheritedPrefix(rootRelationId, inheritedContext, false);
+	}
+
+	/**
+	 * Plans the body of an EXISTS, NOT EXISTS or proven MINUS for the outer rows of the context. The body is executed
+	 * once per outer row with that row substituted into it, whether or not its group is a scope of its own.
+	 */
+	private int optimizeSubstitutedBody(int bodyRelationId, PackedEvidenceContext outerContext) {
+		return optimizeWithInheritedPrefix(bodyRelationId, outerContext, true);
+	}
+
+	private int optimizeWithInheritedPrefix(int rootRelationId, PackedEvidenceContext inheritedContext,
+			boolean substitutedBody) {
 		int prefixCount = inheritedContext.prefixCount();
 		int prefixOffset = inheritedContext.prefixOffset();
 		int[] prefixRelations = inheritedContext.prefixRelationIds();
@@ -2335,12 +2348,13 @@ final class PackedJoinEnumerator {
 		return optimizeWithInheritedPrefix(rootRelationId, prefixRelations, prefixContributionRows, prefixCount,
 				inheritedContext.prefixRows(), inheritedContext.evidenceStateId(), inheritedContext.bindingLayoutId(),
 				inheritedContext.correlationMaskId(), inheritedContext.semanticScopeMaskId(),
-				inheritedContext.inputCostEventId());
+				inheritedContext.inputCostEventId(), substitutedBody);
 	}
 
 	private int optimizeWithInheritedPrefix(int rootRelationId, int[] prefixRelations,
 			double[] prefixContributionRows, int prefixCount, double prefixRows, int prefixEvidenceStateId,
-			int bindingLayoutId, int correlationMaskId, int semanticScopeMaskId, int prefixCostEventId) {
+			int bindingLayoutId, int correlationMaskId, int semanticScopeMaskId, int prefixCostEventId,
+			boolean substitutedBody) {
 		contextualFactorWorkUnits = 0;
 		int rootGroupId = memo.logicalGroupId(rootRelationId);
 		int defaultWinnerId = memo.findWinner(rootGroupId, memo.anyPropertyId(), 0, 0, 0);
@@ -2351,7 +2365,7 @@ final class PackedJoinEnumerator {
 			throw new IllegalArgumentException("inherited prefix contributions do not cover the prefix");
 		}
 		if (costSession == null || prefixCount <= 0
-				|| !inheritedPrefixSafe(rootRelationId)) {
+				|| !inheritedPrefixSafe(rootRelationId) && !(substitutedBody && scopedJoinSafe(rootRelationId))) {
 			return defaultWinnerId;
 		}
 		boolean previousObservation = observesPhysicalOrder;
@@ -2849,6 +2863,17 @@ final class PackedJoinEnumerator {
 				&& query.maskContainsAll(query.relAssuredMaskId(inputRelationId),
 						query.scalarDependencyMaskId(conditionId))
 				&& recursivelySafeContextualProbe(inputRelationId);
+	}
+
+	/**
+	 * Whether a join that is a scope of its own holds nothing but patterns and operators that a substituted row can be
+	 * looked up in. As a factor of an outer join such a group is computed on its own; only as a substituted body does
+	 * it see the outer row.
+	 */
+	private boolean scopedJoinSafe(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.JOIN
+				&& recursivelySafeContextualProbe(query.relChild(relationId, 0))
+				&& recursivelySafeContextualProbe(query.relChild(relationId, 1));
 	}
 
 	private boolean recursivelySafeContextualProbe(int relationId) {
@@ -4156,7 +4181,7 @@ final class PackedJoinEnumerator {
 				// The embedded subquery's contextual search is optional even when its predicate is mandatory.
 				boolean previousScope = providerWork != null && providerWork.suspendMandatoryCompletion();
 				try {
-					nested.optimizeWithInheritedPrefix(subqueryRelationId, dependentEvidenceContext);
+					nested.optimizeSubstitutedBody(subqueryRelationId, dependentEvidenceContext);
 				} finally {
 					if (providerWork != null) {
 						providerWork.leaveMandatoryCompletion(previousScope);
@@ -7921,7 +7946,7 @@ final class PackedJoinEnumerator {
 			int contextEvidenceStateId, int contextCostEventId, int[] recipeRelations,
 			double[] recipeContributionRows, int recipeOffset) {
 		int inputContextId = memo.internEvidenceContext(contextRelations, contextContributionRows, 0, contextCount,
-				contextRows, contextEvidenceStateId, 0, 0, query.relSemanticScope(rootRelationId),
+				contextRows, contextEvidenceStateId, 0, 0, factorScope(rootRelationId),
 				contextCostEventId);
 		int leftStateId = recipe.leftStateId(stateId);
 		if (leftStateId == 0) {
@@ -7981,7 +8006,7 @@ final class PackedJoinEnumerator {
 		if (rightStateId == 0) {
 			int rightInputContextId = memo.internEvidenceContext(contextRelations, contextContributionRows, 0,
 					rightContextCount, rightContextRows, rightContextEvidenceStateId, 0, 0,
-					query.relSemanticScope(rootRelationId), rightContextCostEventId);
+					factorScope(rootRelationId), rightContextCostEventId);
 			rightRows = recipe.factorRows(stateId);
 			rightWinnerId = continueRetainedFactorUnderPrefix(rootRelationId, recipe.factorRelationId(stateId),
 					recipe.factorWinnerId(stateId), rightRows, rightInputContextId, contextRelations,
@@ -8090,9 +8115,9 @@ final class PackedJoinEnumerator {
 	private void bindRetainedRightInput(int rootRelationId, int leftCompletion, int[] relations,
 			double[] contributionRows, int count, double rows, int evidenceStateId, int costEventId) {
 		resetInheritedCostContext(relations, count, rows, evidenceStateId, 0, 0,
-				query.relSemanticScope(rootRelationId));
+				factorScope(rootRelationId));
 		int inputContext = memo.internEvidenceContext(relations, contributionRows, 0, count, rows,
-				evidenceStateId, 0, 0, query.relSemanticScope(rootRelationId), costEventId);
+				evidenceStateId, 0, 0, factorScope(rootRelationId), costEventId);
 		// Only the winner's existing PROGRAM certificate can qualify quantities here. Its local metadata is not atomic.
 		activeFactorInputFrame = captureFactorPhysicalCost(costEstimate, costContext, leftCompletion,
 				inputContext, false);
@@ -8135,7 +8160,7 @@ final class PackedJoinEnumerator {
 		contextualRecipeWorkUnits++;
 		resetFactorEstimate(baseRows, factorWork);
 		resetInheritedCostContext(contextRelations, contextCount, contextRows, contextEvidenceStateId,
-				0, 0, query.relSemanticScope(rootRelationId));
+				0, 0, factorScope(rootRelationId));
 		setUnrelatedPrefixRows(contextRelations, contextContributionRows, contextCount, factorRelationId);
 		costSession.estimate(factorRelationId, costContext, costEstimate);
 		if (unavailableFactorWork(costEstimate, factorWork)) {
@@ -8173,7 +8198,7 @@ final class PackedJoinEnumerator {
 		} else if (connected) {
 			factorWinnerId = contextualizeDependentFactor(factorRelationId, defaultWinnerId, contextRelations,
 					contextContributionRows, contextCount, contextRows, contextEvidenceStateId, 0, 0,
-					query.relSemanticScope(rootRelationId), contextCostEventId);
+					factorScope(rootRelationId), contextCostEventId);
 			contextualRecipeWorkUnits = saturatedInt((long) contextualRecipeWorkUnits
 					+ contextualFactorWorkUnits);
 			if (factorWinnerId == 0 || factorWinnerId == defaultWinnerId) {
@@ -8261,7 +8286,7 @@ final class PackedJoinEnumerator {
 		int physicalImplementation = JOIN_IMPLEMENTATION;
 		if (costSession != null) {
 			int factorRelationId = factors[factorOrdinal];
-			int semanticScope = query.relSemanticScope(rootRelationId);
+			int semanticScope = factorScope(rootRelationId);
 			costEstimate.clear();
 			prefixCount = populateDenseCandidatePrefix(factors, stateId, states, prefixRelations,
 					prefixContributionRows);
@@ -8300,7 +8325,7 @@ final class PackedJoinEnumerator {
 			repricedFullSetRows = Double.NaN;
 			factorWinnerId = contextualizeDependentFactor(factors[factorOrdinal], defaultFactorWinnerId,
 					prefixRelations, prefixContributionRows, prefixCount, states.rows[stateId],
-					states.evidenceStateIds[stateId], 0, 0, query.relSemanticScope(rootRelationId),
+					states.evidenceStateIds[stateId], 0, 0, factorScope(rootRelationId),
 					states.costEventIds[stateId]);
 			repricedFullSetRows = fullSetRows;
 			int contextualWorkUnits = contextualFactorWorkUnits;
@@ -8586,7 +8611,7 @@ final class PackedJoinEnumerator {
 		int leftEventId = leftMetadataId == 0 ? 0 : memo.physicalMetadataCostEventId(leftMetadataId);
 		int inputContextId = memo.internEvidenceContext(prefixRelations, prefixContributionRows, 0, prefixCount,
 				rows[parentStateId], evidenceStateIds[parentStateId], 0, 0,
-				query.relSemanticScope(rootRelationId), leftEventId);
+				factorScope(rootRelationId), leftEventId);
 
 		int rightWinnerId;
 		int rightGroupId;
@@ -9651,7 +9676,7 @@ final class PackedJoinEnumerator {
 							factorWinnerId = contextualizeDependentFactor(factors[factorOrdinal],
 									defaultFactorWinnerId, prefixRelations, prefixContributionRows, prefixCount,
 									states.rows(stateId), states.evidenceStateId(stateId), 0, 0,
-									query.relSemanticScope(rootRelationId), prefixCostEventId);
+									factorScope(rootRelationId), prefixCostEventId);
 							workUnits += contextualFactorWorkUnits;
 							if (factorWinnerId == 0) {
 								workUnits++;
@@ -9902,7 +9927,7 @@ final class PackedJoinEnumerator {
 				: memo.physicalMetadataCostEventId(parentMetadataId);
 		factorWinnerId = contextualizeDependentFactor(factors[factorOrdinal], defaultFactorWinnerId,
 				prefixRelations, prefixContributionRows, prefixCount, states.rows(stateId),
-				states.evidenceStateId(stateId), 0, 0, query.relSemanticScope(rootRelationId), prefixCostEventId);
+				states.evidenceStateId(stateId), 0, 0, factorScope(rootRelationId), prefixCostEventId);
 		int workUnits = contextualFactorWorkUnits;
 		if (factorWinnerId == 0) {
 			return workUnits + 1;
@@ -10376,7 +10401,7 @@ final class PackedJoinEnumerator {
 		int leftEventId = leftMetadataId == 0 ? 0 : memo.physicalMetadataCostEventId(leftMetadataId);
 		int inputContextId = memo.internEvidenceContext(prefixRelations, prefixContributionRows, 0, prefixCount,
 				states.rows(leftStateId), states.evidenceStateId(leftStateId), 0, 0,
-				query.relSemanticScope(rootRelationId), leftEventId);
+				factorScope(rootRelationId), leftEventId);
 
 		int rightWinnerId;
 		int rightGroupId;
@@ -10998,7 +11023,7 @@ final class PackedJoinEnumerator {
 		int leftEventId = leftMetadataId == 0 ? 0 : memo.physicalMetadataCostEventId(leftMetadataId);
 		int inputContextId = memo.internEvidenceContext(prefixRelations, prefixContributionRows, 0, prefixCount,
 				states.rows[leftStateId], states.evidenceStateIds[leftStateId], 0, 0,
-				query.relSemanticScope(rootRelationId), leftEventId);
+				factorScope(rootRelationId), leftEventId);
 		int rightWinnerId = states.contextualRightWinnerIds[stateId];
 		if (rightWinnerId == 0) {
 			rightWinnerId = emitRetainedWideCandidate(rootRelationId, factors, states, rightStateId, terminalStateId,
@@ -14134,6 +14159,11 @@ final class PackedJoinEnumerator {
 			}
 		}
 		return adjacency;
+	}
+
+	/** The scope the factors of a join region are priced in against each other. */
+	private int factorScope(int rootRelationId) {
+		return PackedNodeMetadataArena.operandScopeFlags(query.relSemanticScope(rootRelationId));
 	}
 
 	private int factorCount(int rootRelationId) {
