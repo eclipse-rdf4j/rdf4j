@@ -482,10 +482,6 @@ final class NativeScalarPlan {
 		if (field == null || peerField == null && !readsSlot(peer, peerSlot)) {
 			return null;
 		}
-		// Civil extractions must share units. A numeric peer is promoted separately after certification.
-		if (peerField != null && (field == CalendarField.SECONDS) != (peerField == CalendarField.SECONDS)) {
-			return null;
-		}
 		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
 				: compare.getOperator();
 		return new KernelScalar.CivilPair(field, peerField, op,

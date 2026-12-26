@@ -1107,8 +1107,8 @@ class LmdbNativePackedFilterTest {
 				}
 				// The row with x=.999 and y minute 30 passes as seconds but fails as raw 999.
 				// The rows with y minute zero keep this comparison selective.
-				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < MINUTES(?y)) }", route, false);
-				checkPair(actual, generic, select + inputs + "FILTER(MINUTES(?y) > SECONDS(?x)) }", route, false);
+				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < MINUTES(?y)) }", route, true);
+				checkPair(actual, generic, select + inputs + "FILTER(MINUTES(?y) > SECONDS(?x)) }", route, true);
 				checkPair(actual, generic, select + inputs + "FILTER(TZ(?x) < TZ(?y)) }", route, false);
 				checkPair(actual, generic, select + inputs + "FILTER(YEAR(?x) > MONTH(?y)) }", route, true);
 				String datePeer = select + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y FILTER(";
@@ -1136,6 +1136,9 @@ class LmdbNativePackedFilterTest {
 					String count = "SELECT (COUNT(*) AS ?n)";
 					checkPair(actual, generic,
 							count + inputs + ". ?s <urn:third> ?x FILTER(SECONDS(?x) < SECONDS(?y)) }",
+							route, !add);
+					checkPair(actual, generic,
+							count + inputs + ". ?s <urn:third> ?x FILTER(MINUTES(?y) > SECONDS(?x)) }",
 							route, !add);
 					checkPair(actual, generic, count + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y "
 							+ "FILTER(HOURS(?x) = HOURS(?y)) }", route, false);
@@ -1320,6 +1323,76 @@ class LmdbNativePackedFilterTest {
 						+ "FILTER (SECONDS(?x) = ?y) }", route, false);
 				checkPair(actual, generic, select + " WHERE { ?s <urn:when> ?x . ?s <urn:uncertified> ?x . "
 						+ "?s <urn:d> ?y FILTER (SECONDS(?x) = ?y) }", route, false);
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesSecondsWithIntegralCivilFields(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = VF.createIRI("urn:left");
+		var right = VF.createIRI("urn:right");
+		var mixed = VF.createIRI("urn:mixed");
+		var precise = VF.createIRI("urn:precise");
+		String[] seconds = { "00.999Z", "01.000", "01.001-03:30", "30+05:30" };
+		var one = VF.createLiteral("2000-02-29T05:01:59+05:30", CoreDatatype.XSD.DATETIME);
+		var thirty = VF.createLiteral("2000-02-29T00:30:00", CoreDatatype.XSD.DATETIME);
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:row" + i);
+					var x = VF.createLiteral("2000-01-01T00:00:" + seconds[i % 4], CoreDatatype.XSD.DATETIME);
+					var y = i % 4 == 3 ? thirty : one;
+					con.add(subject, left, x);
+					con.add(subject, precise, x);
+					con.add(subject, right, y);
+					con.add(subject, mixed, y);
+				}
+				var invalid = VF.createIRI("urn:invalid");
+				con.add(invalid, left, one);
+				con.add(invalid, mixed, VF.createLiteral("not a timestamp"));
+				con.add(VF.createIRI("urn:absent"), left, one);
+				con.add(VF.createIRI("urn:row0"), precise,
+						VF.createLiteral("2000-01-01T00:00:01.0001Z", CoreDatatype.XSD.DATETIME));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String join = " WHERE { ?s <urn:left> ?x . ?s <urn:right> ?y FILTER(";
+			String eq = "SECONDS(?x) = MINUTES(?y)";
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (String condition : List.of(eq, "SECONDS(?x) < MINUTES(?y)", "MINUTES(?y) < SECONDS(?x)",
+						"MINUTES(?y) = SECONDS(?x)", "SECONDS(?x) > DAY(?y)")) {
+					String plan = checkPair(actual, generic, select + join + condition + ") }", route, true);
+					assertThat(plan).as(condition)
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("packedDirectComparisonsActual=[1-9]");
+				}
+				checkPair(actual, generic, select + join.replace("urn:left", "urn:precise") + eq + ") }", route, false);
+				checkPair(actual, generic, select + join.replace("urn:right", "urn:mixed") + eq + ") }", route, false);
+			}
+			// A missing or incompatible peer stays an error even when the comparison is negated.
+			for (String condition : List.of(eq, "!(" + eq + ")")) {
+				String query = "SELECT ?s WHERE { ?s <urn:left> ?x OPTIONAL { ?s <urn:mixed> ?y } FILTER("
+						+ condition + ") }";
+				try (var rows = actual.prepareTupleQuery(query).evaluate();
+						var expected = generic.prepareTupleQuery(query).evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(128)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+				}
 			}
 		} finally {
 			repo.shutDown();

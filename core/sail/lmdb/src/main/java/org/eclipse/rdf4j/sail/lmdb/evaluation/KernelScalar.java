@@ -614,11 +614,21 @@ final class KernelScalar {
 			return peerField == null;
 		}
 
+		// Only civil integers (at most 8191) can be scaled here. Numeric variables have a separate proof.
+		private static boolean scaleToMillis(CalendarField part, CalendarField other) {
+			return part != null && part != CalendarField.SECONDS && other == CalendarField.SECONDS;
+		}
+
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
 			long left = field.extract(argument(firstArg, first, second, third));
 			long id = argument(secondArg, first, second, third);
 			long right = numericPeer() ? ValueIds.orderedIntegerValue(id) : peerField.extract(id);
+			if (scaleToMillis(field, peerField)) {
+				left *= 1000L;
+			} else if (scaleToMillis(peerField, field)) {
+				right *= 1000L;
+			}
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
 		}
 
@@ -626,9 +636,15 @@ final class KernelScalar {
 		public String javaExpression() {
 			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
 			String id = "a" + secondArg;
+			String left = field.expression("a" + firstArg);
 			String right = numericPeer() ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
 					: peerField.expression(id);
-			return "(" + field.expression("a" + firstArg) + " " + symbol + " " + right + ")";
+			if (scaleToMillis(field, peerField)) {
+				left = "(" + left + " * 1000L)";
+			} else if (scaleToMillis(peerField, field)) {
+				right = "(" + right + " * 1000L)";
+			}
+			return "(" + left + " " + symbol + " " + right + ")";
 		}
 
 		@Override
