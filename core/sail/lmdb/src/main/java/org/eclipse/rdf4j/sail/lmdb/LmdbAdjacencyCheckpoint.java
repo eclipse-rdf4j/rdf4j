@@ -39,7 +39,7 @@ final class LmdbAdjacencyCheckpoint {
 	private final ValueStore values;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final LmdbNodePredicateOptions projection;
-	private final byte[] configuration;
+	private final LmdbSnapshotFiles.Configuration configuration;
 
 	// A concurrent discard or commit must win over a late allocation refusal from the restore worker.
 	private enum StartupSeal {
@@ -280,7 +280,7 @@ final class LmdbAdjacencyCheckpoint {
 		byte[] written = null;
 		try (base) {
 			var work = new LmdbSnapshotFiles.Work();
-			written = files.save(base, configuration, work);
+			written = files.save(base, configuration.scoped(), work);
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
 					+ "descriptorBytes={}, payloadBytes={}, statements={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
@@ -382,9 +382,8 @@ final class LmdbAdjacencyCheckpoint {
 		}
 		try {
 			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()
-					|| !Arrays.equals(configuration,
-							files.bindFiles(
-									LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection)))) {
+					|| !Arrays.equals(configuration.legacy(), files.bindFiles(
+							LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection)).legacy())) {
 				return null;
 			}
 			var suffixDigest = files.saveJournal(journal.contents());

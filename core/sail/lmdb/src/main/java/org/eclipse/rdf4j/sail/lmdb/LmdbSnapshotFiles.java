@@ -111,16 +111,29 @@ final class LmdbSnapshotFiles {
 	// someone exchanges only the triple file between them, the old value seal must not authorize a stale image.
 	// Unsupported filesystems and restored copies simply take the normal build path.
 	byte[] bindFiles(byte[] configuration) throws IOException {
+		return bindFiles(new Configuration(configuration, configuration)).scoped();
+	}
+
+	Configuration bindFiles(Configuration configuration) throws IOException {
+		long heap = Runtime.getRuntime().maxMemory();
+		long reserve = LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
+				System.getProperty("rdf4j.query.breaker.warn.free.mb"));
+		var root = payload.getParent();
+		// Bind both candidates to the same observations, in the original format-3 order.
+		String[] inputs = { Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve),
+				LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb")).toString(),
+				LmdbSnapshotFileKey.read(root.resolve("values/data.mdb")).toString() };
+		byte[] scoped = bind(configuration.scoped(), inputs);
+		return new Configuration(scoped, configuration.legacy() == configuration.scoped()
+				? scoped
+				: bind(configuration.legacy(), inputs));
+	}
+
+	private static byte[] bind(byte[] configuration, String[] inputs) {
 		var digest = LmdbSnapshotCodec.sha256();
 		digest.update(configuration);
-		long heap = Runtime.getRuntime().maxMemory();
-		add(digest, Long.toString(account.maxBytes()));
-		add(digest, Long.toString(heap));
-		add(digest, Long.toString(LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
-				System.getProperty("rdf4j.query.breaker.warn.free.mb"))));
-		for (String name : new String[] { "triples", "values" }) {
-			var db = payload.getParent().resolve(name).resolve("data.mdb");
-			add(digest, LmdbSnapshotFileKey.read(db).toString());
+		for (String input : inputs) {
+			add(digest, input);
 		}
 		return digest.digest();
 	}
@@ -168,26 +181,57 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
+	// Only scoped is written. Older format-3 descriptors with an explicit worker count can still match
+	// the exact original fingerprint. Neither candidate replaces the native seal or live admission.
+	record Configuration(byte[] scoped, byte[] legacy) {
+		private boolean accepts(byte[] stored) {
+			return MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
+		}
+	}
+
 	// Configuration is a compatibility check, never authority for the contents. Do not persist arbitrary properties.
-	static byte[] configuration(byte[] generation, LmdbNodePredicateOptions projection) {
-		var hash = LmdbSnapshotCodec.sha256();
-		hash.update(generation);
-		hash.update((byte) projection.planeMask());
-		add(hash, ByteOrder.nativeOrder().toString());
-		add(hash, Runtime.version().toString());
-		add(hash, Locale.getDefault().toLanguageTag());
+	static Configuration configuration(byte[] generation, LmdbNodePredicateOptions projection) {
+		var scoped = LmdbSnapshotCodec.sha256();
+		var legacy = LmdbSnapshotCodec.sha256();
+		String locale = Locale.getDefault().toLanguageTag();
+		for (var hash : new MessageDigest[] { scoped, legacy }) {
+			hash.update(generation);
+			hash.update((byte) projection.planeMask());
+			add(hash, ByteOrder.nativeOrder().toString());
+			add(hash, Runtime.version().toString());
+			add(hash, locale);
+		}
 		Properties properties = System.getProperties();
-		properties.stringPropertyNames()
+		boolean tuned = false;
+		for (String key : properties.stringPropertyNames()
 				.stream()
 				.filter(key -> key.startsWith("rdf4j.lmdb.adjacency.")
 						|| key.startsWith("rdf4j.lmdb.directAdjacency.")
 								&& !key.startsWith(LmdbAdjacencyCheckpoint.PREFIX))
 				.sorted()
-				.forEach(key -> {
-					add(hash, key);
-					add(hash, properties.getProperty(key, ""));
-				});
-		return hash.digest();
+				.toList()) {
+			String value = properties.getProperty(key, "");
+			add(legacy, key);
+			add(legacy, value);
+			if (key.equals("rdf4j.lmdb.adjacency.lexicalWorkers") && positiveWorkers(value)) {
+				tuned = true;
+				continue;
+			}
+			add(scoped, key);
+			add(scoped, value);
+		}
+		byte[] current = scoped.digest();
+		return new Configuration(current, tuned ? legacy.digest() : current);
+	}
+
+	private static boolean positiveWorkers(String value) {
+		// Integer.getInteger uses decode. Positive widths and the default all enable construction.
+		// Keep disabled and malformed settings exact, even when the runtime would use its default.
+		try {
+			return Integer.decode(value) > 0;
+		} catch (NumberFormatException invalid) {
+			return false;
+		}
 	}
 
 	private static void add(MessageDigest hash, String text) {
@@ -251,6 +295,13 @@ final class LmdbSnapshotFiles {
 	LmdbInMemoryAdjacencyIndex load(byte[] expected, byte[] configuration, long revision,
 			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work)
 			throws IOException {
+		return load(expected, new Configuration(configuration, configuration), revision, coverage, regionBytes,
+				projection, work);
+	}
+
+	LmdbInMemoryAdjacencyIndex load(byte[] expected, Configuration configuration, long revision,
+			LmdbAdjacencyCoverage coverage, long regionBytes, LmdbNodePredicateOptions projection, Work work)
+			throws IOException {
 		LmdbInMemoryAdjacencyIndex result = null;
 		boolean success = false;
 		work.phase = "open";
@@ -266,7 +317,7 @@ final class LmdbSnapshotFiles {
 				var stored = input.readNBytes(HASH);
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
-				LmdbSnapshotCodec.check(MessageDigest.isEqual(stored, configuration));
+				LmdbSnapshotCodec.check(configuration.accepts(stored));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
 				var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
