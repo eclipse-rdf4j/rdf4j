@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -81,6 +82,7 @@ import java.util.stream.IntStream;
 
 import org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap;
 import org.eclipse.collections.impl.map.mutable.primitive.ObjectIntHashMap;
+import org.eclipse.collections.impl.set.mutable.primitive.LongHashSet;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
@@ -4981,6 +4983,7 @@ class LmdbSailStore implements SailStore {
 	/** A caller-owned TripleStore snapshot, stable dictionary IDs, and immutable namespace view. */
 	final class ReadView implements AutoCloseable {
 		private final Txn tripleTxn;
+		private final long tripleTxnLease;
 		private final long tripleTxnVersion;
 		private final Object contextCatalogVersion;
 		private final ValueStore.ReadSnapshot valueSnapshot;
@@ -5008,6 +5011,7 @@ class LmdbSailStore implements SailStore {
 		private ReadView(Txn tripleTxn, ValueStore.ReadSnapshot valueSnapshot, Map<String, String> namespaces,
 				long capturedNamespaceGeneration, long capturedPublicationVersion, ReadViewLease growthLease) {
 			this.tripleTxn = tripleTxn;
+			this.tripleTxnLease = tripleTxn.lease();
 			this.tripleTxnVersion = tripleTxn.version();
 			long revision = tripleTxn.snapshotRevision();
 			this.contextCatalogVersion = revision < 0L ? this : new ContextCatalogVersion(tripleStore, revision);
@@ -5031,13 +5035,20 @@ class LmdbSailStore implements SailStore {
 		}
 
 		ReadView retain() {
+			if (!tryRetain()) {
+				throw new IllegalStateException("LMDB read view has already been released");
+			}
+			return this;
+		}
+
+		private boolean tryRetain() {
 			while (true) {
 				int current = references.get();
 				if (current <= 0) {
-					throw new IllegalStateException("LMDB read view has already been released");
+					return false;
 				}
 				if (references.compareAndSet(current, current + 1)) {
-					return this;
+					return true;
 				}
 			}
 		}
@@ -10656,7 +10667,8 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	CloseableIteration<? extends TripleTerm> createTripleTermIterator(ReadView readView, Resource subj, IRI pred,
+	CloseableIteration<? extends TripleTerm> createTripleTermIterator(ReadView readView, boolean explicit,
+			Resource subj, IRI pred,
 			Value obj) throws IOException {
 		readView.requireDictionaryTermSnapshot();
 		ValueStore.ReadSnapshot valueSnapshot = readView.valueSnapshot();
@@ -10686,7 +10698,162 @@ class LmdbSailStore implements SailStore {
 
 		CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
 		RecordIterator terms = valueStore.getTripleTerms(valueSnapshot, subjID, predID, objID, cancellation);
-		return new LmdbTripleTermIterator(terms, valueStore, valueSnapshot);
+		return new LmdbTripleTermIterator(visibleTripleTerms(readView, explicit, terms, cancellation), valueStore,
+				valueSnapshot);
+	}
+
+	/** Dictionary rows may outlive an aborted publication or belong only to the other statement plane. */
+	private RecordIterator visibleTripleTerms(ReadView view, boolean explicit, RecordIterator terms,
+			CursorCancellation cancellation) {
+		return new RecordIterator() {
+			private final long generation = terms.cancellationGeneration();
+			private final RecordCursorCancellation request = RecordCursorCancellation.active();
+			private boolean closed;
+			private long matched;
+			private long filtered;
+			private LongHashSet nestedTerms;
+
+			@Override
+			public long[] next() {
+				if (closed) {
+					return null;
+				}
+				// Dataset close can release its reference between the dictionary read and the statement probe.
+				// Pin both readers for this pull only, so an idle cursor cannot keep a closed dataset alive.
+				if (!view.tryRetain()) {
+					close();
+					return null;
+				}
+				try (view) {
+					request.checkpoint(cancellation);
+					long[] record;
+					while ((record = terms.next()) != null) {
+						long id = record[TripleIndex.CONTEXT_IDX];
+						view.ensureNativeSnapshotsValid();
+						boolean visible = false;
+						if (explicit || mayHaveInferred) {
+							visible = tripleStore.hasTripleTermReference(view.tripleTxn(), view.tripleTxnLease, id,
+									explicit, cancellation);
+							if (!visible) {
+								if (nestedTerms == null) {
+									nestedTerms = referencedNestedTerms(view, explicit, cancellation, request);
+								}
+								visible = nestedTerms.contains(id);
+							}
+						}
+						if (visible) {
+							request.checkpoint(cancellation);
+							view.ensureNativeSnapshotsValid();
+							matched++;
+							return record;
+						}
+						filtered++;
+					}
+					close();
+					return null;
+				} catch (IOException | RuntimeException | Error failure) {
+					try {
+						close();
+					} catch (RuntimeException | Error cleanup) {
+						if (failure != cleanup) {
+							failure.addSuppressed(cleanup);
+						}
+					}
+					if (failure instanceof IOException io) {
+						throw new SailException("Unable to check triple-term references", io);
+					}
+					if (failure instanceof RuntimeException runtime) {
+						throw runtime;
+					}
+					throw (Error) failure;
+				}
+			}
+
+			@Override
+			public void close() {
+				if (!closed) {
+					closed = true;
+					request.close();
+					nestedTerms = null;
+					terms.close();
+				}
+			}
+
+			@Override
+			public boolean requestCancellation() {
+				boolean accepted = request.request();
+				return RecordIterator.forwardCancellation(terms, generation) || accepted;
+			}
+
+			@Override
+			public String getIndexName() {
+				return terms.getIndexName();
+			}
+
+			@Override
+			public long getSourceRowsScannedActual() {
+				return terms.getSourceRowsScannedActual();
+			}
+
+			@Override
+			public long getSourceRowsMatchedActual() {
+				return matched;
+			}
+
+			@Override
+			public long getSourceRowsFilteredActual() {
+				long physical = terms.getSourceRowsFilteredActual();
+				return physical < 0 ? -1 : physical + filtered;
+			}
+		};
+	}
+
+	private LongHashSet referencedNestedTerms(ReadView view, boolean explicit,
+			CursorCancellation cancellation, RecordCursorCancellation request) throws IOException {
+		// Only nested edges need bookkeeping. Flat dictionaries retain no per-term state. Build the graph once,
+		// since an object-bound parent lookup can otherwise scan the entire default spoc/cspo dictionary.
+		LongObjectHashMap<long[]> children = new LongObjectHashMap<>();
+		ArrayDeque<Long> pending = new ArrayDeque<>();
+		LongHashSet visible = new LongHashSet();
+		try (RecordIterator all = valueStore.getTripleTerms(view.valueSnapshot(), -1, -1, -1, cancellation)) {
+			long[] row;
+			while ((row = all.next()) != null) {
+				request.checkpoint(cancellation);
+				QueryExecutionContext.checkpointReplaySafepoint();
+				if (!isTripleTermId(row[TripleIndex.SUBJ_IDX]) && !isTripleTermId(row[TripleIndex.OBJ_IDX])) {
+					continue;
+				}
+				long id = row[TripleIndex.CONTEXT_IDX];
+				children.put(id, row.clone());
+				view.ensureNativeSnapshotsValid();
+				if (tripleStore.hasTripleTermReference(view.tripleTxn(), view.tripleTxnLease, id, explicit,
+						cancellation)) {
+					pending.addLast(id);
+				}
+			}
+		}
+		while (!pending.isEmpty()) {
+			QueryExecutionContext.checkpointReplaySafepoint();
+			view.ensureNativeSnapshotsValid();
+			request.checkpoint(cancellation);
+			long[] row = children.remove(pending.removeFirst());
+			if (row == null) {
+				continue;
+			}
+			long subject = row[TripleIndex.SUBJ_IDX];
+			long object = row[TripleIndex.OBJ_IDX];
+			if (isTripleTermId(subject) && visible.add(subject)) {
+				pending.addLast(subject);
+			}
+			if (isTripleTermId(object) && visible.add(object)) {
+				pending.addLast(object);
+			}
+		}
+		return visible;
+	}
+
+	private static boolean isTripleTermId(long id) {
+		return ValueIds.termKind(id) == ValueIds.TERM_KIND_TRIPLE;
 	}
 
 	CloseableIteration<? extends Statement> createStatementIterator(
@@ -15331,7 +15498,9 @@ class LmdbSailStore implements SailStore {
 		public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 				throws IOException {
 			lease.readView.requireDictionaryTermSnapshot();
-			return valueStore.getTripleTerms(lease.readView.valueSnapshot(), subj, pred, obj, cancellation);
+			return visibleTripleTerms(lease.readView, explicit,
+					valueStore.getTripleTerms(lease.readView.valueSnapshot(), subj, pred, obj, cancellation),
+					cancellation);
 		}
 
 		@Override
@@ -17103,7 +17272,7 @@ class LmdbSailStore implements SailStore {
 					iteration.close();
 					throw new SailException("Dataset is closed");
 				}
-				return iteration;
+				return visibleTripleTerms(readView, explicit, iteration, cancellation);
 			} finally {
 				nativeSourceLock.unlockRead(readStamp);
 			}
@@ -19627,7 +19796,7 @@ class LmdbSailStore implements SailStore {
 				throws SailException {
 			ensureSnapshot();
 			try {
-				var terms = createTripleTermIterator(readView, subj, pred, obj);
+				var terms = createTripleTermIterator(readView, explicit, subj, pred, obj);
 				return guardSnapshot(semanticScopes == null ? terms : semanticScopes.own(terms));
 			} catch (IOException e) {
 				throw new SailException("Unable to get triple terms", e);

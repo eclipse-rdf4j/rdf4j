@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -46,16 +47,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 
 	private final List<NativeLmdbQuerySource> sources;
 	private final List<NativeLmdbQuerySource> activeSources;
-	private final NativeLmdbQuerySource tripleTermSource;
+	private final boolean supportsTripleTerms;
 	private final Object idSpace;
 
 	private CompositeNativeLmdbQuerySource(List<NativeLmdbQuerySource> sources, Object idSpace) {
 		this.sources = sources;
 		this.activeSources = sources.stream().filter(NativeLmdbQuerySource::hasStatementsInSource).toList();
-		this.tripleTermSource = sources.stream()
-				.filter(NativeLmdbQuerySource::supportsTripleTermScan)
-				.findFirst()
-				.orElse(null);
+		this.supportsTripleTerms = activeSources.stream().allMatch(NativeLmdbQuerySource::supportsTripleTermScan);
 		this.idSpace = idSpace;
 	}
 
@@ -145,7 +143,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 
 	@Override
 	public boolean supportsTripleTermScan() {
-		return tripleTermSource != null;
+		return supportsTripleTerms;
 	}
 
 	@Override
@@ -156,13 +154,171 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 			throws IOException {
-		if (tripleTermSource == null) {
+		if (!supportsTripleTerms) {
 			return NativeLmdbQuerySource.super.tripleTerms(subj, pred, obj);
 		}
-		// Triple terms live in the value dictionary shared by every member's idSpace. Scan that
-		// dictionary once: concatenating the explicit/inferred statement sources would duplicate
-		// each global triple term and invent multiplicity that is not present in the RDF value space.
-		return tripleTermSource.tripleTerms(subj, pred, obj, cancellation);
+		if (activeSources.isEmpty()) {
+			return EmptyRecordIterator.INSTANCE;
+		}
+		if (activeSources.size() == 1) {
+			return activeSources.getFirst().tripleTerms(subj, pred, obj, cancellation);
+		}
+
+		List<RecordIterator> terms = new ArrayList<>(activeSources.size());
+		boolean ordered;
+		try {
+			for (NativeLmdbQuerySource source : activeSources) {
+				terms.add(source.tripleTerms(subj, pred, obj, cancellation));
+			}
+			String index = terms.getFirst().getIndexName();
+			ordered = index != null && OrderedRecordIterator.isPhysicalIndexName(index)
+					&& terms.stream().allMatch(term -> index.equals(term.getIndexName()));
+		} catch (IOException | RuntimeException | Error failure) {
+			closeIterators(terms, failure);
+			throw failure;
+		}
+		// A common physical index orders all four fields. Equal terms are adjacent even when the term ID
+		// is not the leading field. The merge takes ownership of the cursors, including on failure.
+		List<RecordIterator> inputs = ordered
+				? List.of(OrderedRecordIterator.merge(terms, StatementOrder.C, cancellation))
+				: terms;
+		return new RecordIterator() {
+			private final long[] generations = inputs.stream()
+					.mapToLong(RecordIterator::cancellationGeneration)
+					.toArray();
+			private final RecordCursorCancellation request = RecordCursorCancellation.active();
+			private volatile ProbeSelection probe;
+			private long previousId;
+			private int member;
+			private boolean closed;
+			private long matched;
+			private long duplicates;
+
+			@Override
+			public long[] next() {
+				if (closed) {
+					return null;
+				}
+				try {
+					CursorCancellation worker = cancellation == null ? null : cancellation.forWorker();
+					while (member < inputs.size()) {
+						request.checkpoint(worker);
+						long[] record = inputs.get(member).next();
+						if (record == null) {
+							inputs.get(member++).close();
+							continue;
+						}
+						long id = record[TripleIndex.CONTEXT_IDX];
+						if (ordered ? matched != 0 && previousId == id : inEarlierPlane(record, worker)) {
+							duplicates++;
+							continue;
+						}
+						request.checkpoint(worker);
+						previousId = id;
+						matched++;
+						return record;
+					}
+					request.sealExhaustion();
+					request.checkpoint(worker);
+					close();
+					return null;
+				} catch (IOException e) {
+					QueryEvaluationException failure = new QueryEvaluationException(e);
+					KernelRuntime.closeCursor(this, failure);
+					throw failure;
+				} catch (RuntimeException | Error failure) {
+					KernelRuntime.closeCursor(this, failure);
+					throw failure;
+				}
+			}
+
+			// Different or unknown index orders cannot be merged. Give each term to the first plane
+			// containing it, probing all three components instead of retaining every emitted ID.
+			private boolean inEarlierPlane(long[] row, CursorCancellation worker) throws IOException {
+				for (int i = 0; i < member; i++) {
+					try (RecordIterator lookup = activeSources.get(i)
+							.tripleTerms(row[TripleIndex.SUBJ_IDX],
+									row[TripleIndex.PRED_IDX], row[TripleIndex.OBJ_IDX], worker)) {
+						probe = new ProbeSelection(lookup, lookup.cancellationGeneration());
+						request.checkpoint(worker);
+						long[] candidate = lookup.next();
+						if (candidate != null && candidate[TripleIndex.CONTEXT_IDX] == row[TripleIndex.CONTEXT_IDX]) {
+							return true;
+						}
+					} finally {
+						probe = null;
+					}
+				}
+				return false;
+			}
+
+			private record ProbeSelection(RecordIterator iterator, long generation) {
+			}
+
+			@Override
+			public void close() {
+				if (!closed) {
+					closed = true;
+					request.close();
+					Throwable failure = null;
+					for (; member < inputs.size(); member++) {
+						failure = KernelRuntime.closeResource(inputs.get(member), failure);
+					}
+					throwUnchecked(failure);
+				}
+			}
+
+			@Override
+			public boolean requestCancellation() {
+				if (!request.request()) {
+					return false;
+				}
+				for (int i = 0; i < inputs.size(); i++) {
+					RecordIterator.forwardCancellation(inputs.get(i), generations[i]);
+				}
+				ProbeSelection current = probe;
+				if (current != null) {
+					RecordIterator.forwardCancellation(current.iterator(), current.generation());
+				}
+				return true;
+			}
+
+			@Override
+			public String getIndexName() {
+				return ordered ? inputs.getFirst().getIndexName() : "";
+			}
+
+			@Override
+			public long getSourceRowsScannedActual() {
+				long scanned = 0;
+				for (RecordIterator term : terms) {
+					long count = term.getSourceRowsScannedActual();
+					if (count < 0) {
+						return -1;
+					}
+					scanned += count;
+				}
+				return scanned;
+			}
+
+			@Override
+			public long getSourceRowsFilteredActual() {
+				long filtered = duplicates;
+				for (RecordIterator term : terms) {
+					long count = term.getSourceRowsFilteredActual();
+					if (count < 0) {
+						return -1;
+					}
+					filtered += count;
+				}
+				return filtered;
+			}
+
+			@Override
+			public long getSourceRowsMatchedActual() {
+				return matched;
+			}
+		};
 	}
 
 	@Override

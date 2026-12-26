@@ -295,7 +295,7 @@ public class ChangesetTest {
 	}
 
 	@Test
-	void validationHistoryRetainsStatementChangesButNotObservationsOrNamespaces() {
+	void validationHistoryRetainsWritesButNotObservations() {
 		try (Changeset observation = getChangeset();
 				Changeset namespace = getChangeset();
 				Changeset clear = getChangeset();
@@ -307,12 +307,13 @@ public class ChangesetTest {
 			validator.prepend(namespace);
 			validator.prepend(clear);
 			assertFalse(observation.isRetained());
-			assertFalse(namespace.isRetained());
+			assertTrue(namespace.isRetained());
 			assertTrue(clear.isRetained());
 			validator.observe(null, RDF.TYPE, null);
 			assertThrows(SailConflictException.class, validator::prepare);
 			validator.discardHistoryThrough(Long.MAX_VALUE);
 			assertFalse(clear.isRetained());
+			assertFalse(namespace.isRetained());
 			validator.prepare();
 		}
 	}

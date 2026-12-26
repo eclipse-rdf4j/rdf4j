@@ -58,8 +58,139 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CompositeNativeLmdbQuerySourceOrderTest {
+
+	@Test
+	void tripleTermsUseOnlyTheActiveCursor() throws IOException {
+		Object idSpace = new Object();
+		TermSource active = new TermSource(idSpace, "spoc", new long[] { 2, 7, 8, 50 });
+		TermSource inactive = new TermSource(idSpace, "spoc");
+		var source = CompositeNativeLmdbQuerySource.combine(List.of(inactive, active));
+		try (var terms = source.tripleTerms(-1, -1, -1)) {
+			assertThat(inactive.opens).isZero();
+			assertThat(terms).isSameAs(active.cursor);
+			assertThat(terms.next()).containsExactly(2, 7, 8, 50);
+			assertThat(terms.next()).isNull();
+		}
+	}
+
+	@Test
+	void tripleTermsMergeOneHeadPerPlaneInDictionaryOrder() throws IOException {
+		Object idSpace = new Object();
+		TermSource left = new TermSource(idSpace, "spoc", new long[] { 2, 7, 8, 50 }, new long[] { 3, 7, 8, 10 });
+		TermSource right = new TermSource(idSpace, "spoc", new long[] { 1, 7, 8, 90 }, new long[] { 3, 7, 8, 10 });
+		var source = CompositeNativeLmdbQuerySource.combine(List.of(left, right));
+		try (var terms = source.tripleTerms(-1, -1, -1)) {
+			assertThat(terms.next()).containsExactly(1, 7, 8, 90);
+			assertThat(left.reads).isOne();
+			assertThat(right.reads).isOne();
+			assertThat(terms.next()).containsExactly(2, 7, 8, 50);
+			assertThat(terms.next()).containsExactly(3, 7, 8, 10);
+			assertThat(terms.next()).isNull();
+			assertThat(terms.getSourceRowsMatchedActual()).isEqualTo(3);
+		}
+		assertThat(left.opens).isOne();
+		assertThat(right.opens).isOne();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "cspo", "" })
+	void tripleTermsDeduplicateAcrossDifferentIndexOrders(String index) throws IOException {
+		Object idSpace = new Object();
+		TermSource left = new TermSource(idSpace, "spoc", new long[] { 1, 7, 8, 90 }, new long[] { 3, 7, 8, 10 });
+		TermSource right = new TermSource(idSpace, index, new long[] { 3, 7, 8, 10 }, new long[] { 2, 7, 8, 50 },
+				new long[] { 1, 7, 8, 90 });
+		var source = CompositeNativeLmdbQuerySource.combine(List.of(left, right));
+		List<Long> ids = new ArrayList<>();
+		try (var terms = source.tripleTerms(-1, -1, -1)) {
+			long[] row;
+			while ((row = terms.next()) != null) {
+				ids.add(row[TripleIndex.CONTEXT_IDX]);
+			}
+		}
+		assertThat(ids).containsExactlyInAnyOrder(90L, 50L, 10L);
+		assertThat(left.closes).isEqualTo(left.opens);
+		assertThat(right.closes).isEqualTo(right.opens);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc", "" })
+	void tripleTermsCancellationStopsBeforeReturningAnotherRow(String index) throws IOException {
+		Object idSpace = new Object();
+		TermSource left = new TermSource(idSpace, "spoc", new long[] { 1, 7, 8, 90 });
+		TermSource right = new TermSource(idSpace, index, new long[] { 2, 7, 8, 50 });
+		var source = CompositeNativeLmdbQuerySource.combine(List.of(left, right));
+		try (var terms = source.tripleTerms(-1, -1, -1)) {
+			assertThat(terms.next()).containsExactly(1, 7, 8, 90);
+			assertThat(terms.requestCancellation()).isTrue();
+			assertThatThrownBy(terms::next).isInstanceOf(QueryInterruptedException.class);
+			assertThat(terms.requestCancellation()).isFalse();
+		}
+		assertThat(left.closes).isOne();
+		assertThat(right.closes).isOne();
+	}
+
+	private static final class TermSource extends StubSource {
+		private final String index;
+		private final long[][] rows;
+		private int opens;
+		private int closes;
+		private int reads;
+		private RecordIterator cursor;
+
+		private TermSource(Object idSpace, String index, long[]... rows) {
+			super(idSpace);
+			this.index = index;
+			this.rows = rows;
+		}
+
+		@Override
+		public boolean hasStatementsInSource() {
+			return rows.length > 0;
+		}
+
+		@Override
+		public boolean supportsTripleTermScan() {
+			return true;
+		}
+
+		@Override
+		public RecordIterator tripleTerms(long subj, long pred, long obj) {
+			opens++;
+			cursor = new RecordIterator() {
+				private int position;
+				private final long[] buffer = new long[4];
+
+				@Override
+				public long[] next() {
+					reads++;
+					while (position < rows.length) {
+						long[] row = rows[position++];
+						if ((subj < 0 || subj == row[0]) && (pred < 0 || pred == row[1])
+								&& (obj < 0 || obj == row[2])) {
+							System.arraycopy(row, 0, buffer, 0, 4);
+							return buffer;
+						}
+					}
+					return null;
+				}
+
+				@Override
+				public String getIndexName() {
+					return index;
+				}
+
+				@Override
+				public void close() {
+					closes++;
+					position = rows.length;
+				}
+			};
+			return cursor;
+		}
+	}
 
 	@Test
 	void mergedPrefixRepresentativesStayLazyAndValidThroughSeekAndStop(@TempDir Path directory) throws Exception {

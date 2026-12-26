@@ -4238,6 +4238,92 @@ class TripleStore implements Closeable {
 		});
 	}
 
+	/** Reference membership in the caller's snapshot and statement plane, without a fresh reader. */
+	boolean hasTripleTermReference(Txn txn, long term, boolean explicit, CursorCancellation cancellation)
+			throws IOException {
+		return hasTripleTermReference(txn, txn.lease(), term, explicit, cancellation);
+	}
+
+	boolean hasTripleTermReference(Txn txn, long expectedLease, long term, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
+		CursorCancellation probe = cancellation == null ? null : cancellation.forWorker();
+		return withGeneration(txn, generation -> {
+			txn.ensureSnapshotValid(expectedLease);
+			if (probe != null) {
+				probe.checkpoint();
+			}
+			int objectMask = boundMask(-1, -1, term, -1);
+			TripleIndex objectIndex = generation.best[objectMask];
+			boolean objectRange = generation.range[objectMask];
+			TripleIndex predicateObject = objectRange ? null
+					: generation.indexes.stream()
+							.filter(index -> index.getFieldSeq()[0] == 'p' && index.getFieldSeq()[1] == 'o')
+							.findFirst()
+							.orElse(null);
+			boolean objectReferenced = predicateObject == null
+					? tripleExistsUsingIndex(txn, -1, -1, term, -1, explicit, objectIndex, objectRange, probe)
+					: predicateObjectContains(txn, predicateObject, term, explicit, probe);
+			if (objectReferenced) {
+				return true;
+			}
+			// Legacy quoted triples can also be referenced from subject position.
+			int subjectMask = boundMask(term, -1, -1, -1);
+			return tripleExistsUsingIndex(txn, term, -1, -1, -1, explicit, generation.best[subjectMask],
+					generation.range[subjectMask], probe);
+		});
+	}
+
+	/** The caller holds the native read barrier and transaction monitor through withGeneration. */
+	private boolean predicateObjectContains(Txn txn, TripleIndex index, long object, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
+		try (MemoryStack stack = stackPush()) {
+			MDBVal key = MDBVal.malloc(stack);
+			MDBVal value = MDBVal.malloc(stack);
+			ByteBuffer buffer = stack.malloc(TripleIndex.MAX_KEY_LENGTH);
+			PointerBuffer handle = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn.get(), index.getDB(explicit), handle));
+			long cursor = handle.get(0);
+			try {
+				long nextPredicate = 0;
+				while (true) {
+					if (cancellation != null) {
+						cancellation.checkpoint();
+					}
+					buffer.clear();
+					index.getMinKey(buffer, -1, nextPredicate, -1, -1);
+					key.mv_data(buffer.flip());
+					int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
+					if (rc == MDB_NOTFOUND) {
+						return false;
+					}
+					E(rc);
+					long predicate = Varint.readUnsigned(key.mv_data());
+					if (predicate < nextPredicate) {
+						throw new IOException("PO index predicate is outside the nonnegative ordered ID range");
+					}
+					buffer.clear();
+					index.getMinKey(buffer, -1, predicate, object, -1);
+					key.mv_data(buffer.flip());
+					rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
+					if (rc == MDB_SUCCESS) {
+						ByteBuffer found = key.mv_data();
+						if (Varint.readUnsigned(found) == predicate && Varint.readUnsigned(found) == object) {
+							return true;
+						}
+					} else if (rc != MDB_NOTFOUND) {
+						E(rc);
+					}
+					if (predicate == Long.MAX_VALUE) {
+						return false;
+					}
+					nextPredicate = predicate + 1;
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+	}
+
 	private long countAllTriples(Txn txnRef, boolean explicit) throws IOException {
 		return statTripleCount(txnRef, explicit);
 	}

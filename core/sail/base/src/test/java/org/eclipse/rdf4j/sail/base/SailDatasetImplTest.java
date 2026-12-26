@@ -248,6 +248,81 @@ class SailDatasetImplTest {
 	}
 
 	@Test
+	void tripleDifferenceDoesNotRescanBackingTermsAfterGraphClear() {
+		IRI subject = vf.createIRI("urn:subject");
+		IRI predicate = vf.createIRI("urn:predicate");
+		IRI graph = vf.createIRI("urn:cleared");
+		Model statements = new LinkedHashModel();
+		List<TripleTerm> terms = new ArrayList<>();
+		for (int i = 0; i < 16; i++) {
+			TripleTerm term = vf.createTripleTerm(subject, predicate, vf.createLiteral(i));
+			terms.add(term);
+			statements.add(subject, predicate, term, graph);
+		}
+		TripleTerm nested = terms.getFirst();
+		TripleTerm parent = vf.createTripleTerm(subject, predicate, nested);
+		terms.add(parent);
+		statements.add(subject, predicate, parent);
+		AtomicInteger termScans = new AtomicInteger();
+		AtomicInteger statementScans = new AtomicInteger();
+		SailDataset backing = new DelegatingSailDataset(
+				new ReportingModelDataset(statements, terms.toArray(TripleTerm[]::new))) {
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTriples(Resource subj, IRI pred, Value obj) {
+				// Both MemoryStore and NativeStore scan all statements even for a bound object.
+				termScans.incrementAndGet();
+				return super.getTriples(subj, pred, obj);
+			}
+
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				if (subj == null && pred == null && obj == null) {
+					statementScans.incrementAndGet();
+				}
+				return super.getStatements(subj, pred, obj, contexts);
+			}
+		};
+		try (Changeset changes = newChangeset()) {
+			changes.clear(graph);
+			TripleTerm added = vf.createTripleTerm(subject, predicate, terms.get(1));
+			changes.approve(subject, predicate, added, graph);
+			try (SailDataset dataset = new SailDatasetImpl(backing, changes);
+					var triples = dataset.getTriples(null, null, null)) {
+				assertThat(SailDatasetImplTest.<TripleTerm>iterationValues(triples))
+						.containsExactlyInAnyOrder(nested, parent, added, terms.get(1));
+			}
+			assertThat(termScans.get()).isLessThanOrEqualTo(1);
+			assertThat(statementScans.get()).isLessThanOrEqualTo(1);
+		}
+	}
+
+	@Test
+	void tripleDifferenceKeepsPatternAndDeduplicationWhenSwitchingToSurvivingStatements() {
+		IRI subject = vf.createIRI("urn:subject");
+		IRI predicate = vf.createIRI("urn:predicate");
+		TripleTerm direct = vf.createTripleTerm(subject, predicate, vf.createLiteral("direct"));
+		TripleTerm removed = vf.createTripleTerm(subject, predicate, vf.createLiteral("removed"));
+		TripleTerm nested = vf.createTripleTerm(subject, predicate, vf.createLiteral("nested"));
+		TripleTerm parent = vf.createTripleTerm(subject, vf.createIRI("urn:other"), nested);
+		Statement retired = vf.createStatement(subject, predicate, removed);
+		Model statements = new LinkedHashModel();
+		statements.add(subject, predicate, direct);
+		statements.add(retired);
+		statements.add(subject, predicate, parent);
+		SailDataset backing = new ReportingModelDataset(statements, direct, removed, nested, parent);
+		try (Changeset changes = newChangeset()) {
+			changes.deprecate(retired);
+			try (SailDataset dataset = new SailDatasetImpl(backing, changes);
+					var triples = dataset.getTriples(subject, predicate, null)) {
+				assertThat(SailDatasetImplTest.<TripleTerm>iterationValues(triples))
+						.containsExactlyInAnyOrder(direct, nested);
+				assertReporting(triples, "triple-spoc");
+			}
+		}
+	}
+
+	@Test
 	void statementUnionPreservesReporterFromKnownBranch() throws SailException {
 		Statement reported = vf.createStatement(vf.createIRI("urn:subject:reported"), vf.createIRI("urn:predicate"),
 				vf.createLiteral("reported"));

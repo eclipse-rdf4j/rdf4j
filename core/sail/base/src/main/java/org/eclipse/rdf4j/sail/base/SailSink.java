@@ -113,6 +113,14 @@ public interface SailSink extends SailClosable {
 	void observe(Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException;
 
 	/**
+	 * Records namespace reads for serializable branch validation. No prefixes means the complete namespace map,
+	 * including prefixes that were absent. Native sinks whose enclosing branches validate observations need no action.
+	 */
+	@InternalUseOnly
+	default void observeNamespaces(String... prefixes) throws SailException {
+	}
+
+	/**
 	 * Called to indicate matching statements have been observed and must not change their state until after this
 	 * {@link SailSink} is committed, iff this was opened in an isolation level compatible with
 	 * {@link IsolationLevels#SERIALIZABLE}.
