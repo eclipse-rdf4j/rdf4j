@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -77,6 +78,19 @@ class LmdbDigitSiblingPublicationTest {
 		check(directory, Digits.ON, 15L << 20);
 		// Last because this arm replaces the matching object under a pinned reader.
 		check(directory, Digits.REFUSE_SUPPLEMENT, 15L << 20);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@RestoreSystemProperties
+	void parallelDigitSupplementPreservesFundedLabelPostings(@TempDir File directory) throws Exception {
+		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() == 2, "needs two permitted lexical workers");
+		seed(directory, false);
+		// Each sibling forecasts 16 MiB. Together they exceed the held room, even though either fits alone.
+		check(directory, Digits.ON, 24L << 20, Catalogue.LITERALS, Reclamation.NONE, 3);
+		// Run last because the refused arm also replaces the match under a pinned reader.
+		check(directory, Digits.REFUSE_SUPPLEMENT, 24L << 20, Catalogue.LITERALS, Reclamation.NONE, 3);
 	}
 
 	@Test
@@ -155,6 +169,11 @@ class LmdbDigitSiblingPublicationTest {
 
 	private static void check(File directory, Digits digits, long room, Catalogue catalogue, Reclamation reclamation)
 			throws Exception {
+		check(directory, digits, room, catalogue, reclamation, digits == Digits.REFUSE_SUPPLEMENT ? 2 : 0);
+	}
+
+	private static void check(File directory, Digits digits, long room, Catalogue catalogue, Reclamation reclamation,
+			int supplementOpen) throws Exception {
 		boolean mixed = catalogue != Catalogue.LITERALS;
 		// Increase the initial run estimate before the same hold. Neither domain then qualifies
 		// for priority text when the actual posting forecast runs.
@@ -185,10 +204,10 @@ class LmdbDigitSiblingPublicationTest {
 				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
 					assertThat(hold).isNotNull();
 					assertThat(account.availableBytes()).isEqualTo(room);
-					if (digits == Digits.REFUSE_SUPPLEMENT) {
-						// One primary worker. Only the supplemental reader sees the refusal.
+					if (supplementOpen > 0) {
+						// Only refuse search storage after every primary reader has opened.
 						values.beforeLexicalWorkerForTest = () -> {
-							if (opens.incrementAndGet() == 2) {
+							if (opens.incrementAndGet() == supplementOpen && digits == Digits.REFUSE_SUPPLEMENT) {
 								direct.memoryAccount().refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
 							}
 						};
@@ -216,8 +235,10 @@ class LmdbDigitSiblingPublicationTest {
 						}
 					}
 					assertThat(account.searchHeapRefusals()).isZero();
+					if (supplementOpen > 0) {
+						assertThat(opens.get()).as("primaries plus supplement").isEqualTo(supplementOpen);
+					}
 					if (digits == Digits.REFUSE_SUPPLEMENT) {
-						assertThat(opens.get()).isEqualTo(2);
 						assertThat(account.searchBudgetRefusals()).isEqualTo(1);
 					} else {
 						assertThat(account.searchBudgetRefusals()).isZero();
@@ -225,8 +246,10 @@ class LmdbDigitSiblingPublicationTest {
 					assertThat(account.highWaterBytes()).isLessThanOrEqualTo(account.maxBytes());
 				}
 			} finally {
-				if (digits == Digits.REFUSE_SUPPLEMENT) {
+				if (supplementOpen > 0) {
 					values.beforeLexicalWorkerForTest = null;
+				}
+				if (digits == Digits.REFUSE_SUPPLEMENT) {
 					account.clearRefusalForTest();
 				}
 				direct.pauseApplierForTest(false);
@@ -242,6 +265,9 @@ class LmdbDigitSiblingPublicationTest {
 			var numeric = query(connection, CATALOGUE, "-7773-", mixed
 					? List.of("urn:also:a", "urn:also:b", "urn:iri:hit", "urn:s:0")
 					: List.of("urn:also:a", "urn:also:b", "urn:s:0"));
+			if (supplementOpen > 0) {
+				assertSubjects(connection, CATALOGUE, "-8888-", List.of());
+			}
 			if (digits == Digits.ON) {
 				var root = numeric.toGenericPlanNode();
 				assertThat(root.getLongMetricActual("lexicalDigitPostingOpensActual"))

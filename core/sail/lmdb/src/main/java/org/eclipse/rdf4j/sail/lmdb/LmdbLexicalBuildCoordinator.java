@@ -255,6 +255,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			target--;
 		}
 		limit = target;
+		// Only now do we know whether separate writers can compete for the same domain.
+		// Freeze the decision before launch. Retiring a worker cannot restore missed IDs.
+		deferParallelDigits &= limit > 1;
 		if (launched == 0 && !mapIncomplete) {
 			if (noPostingDemand) {
 				runsBudget.allowSurplus();
@@ -960,6 +963,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	private static final long MIN_POSTING_KEYS = 262144;
 	private long minimumPostingKeys = MIN_POSTING_KEYS;
 	private long minimumDigitKeys = MIN_POSTING_KEYS;
+	private boolean deferParallelDigits;
+
+	private long primaryDigitKeys() {
+		return deferParallelDigits ? Long.MAX_VALUE : minimumDigitKeys;
+	}
 
 	// Forecast 64 bytes per key at full sampling, leaving half of the available space for
 	// unsampled features. Each eligible domain also needs its own directory and partial lists,
@@ -1000,6 +1008,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		// A zero sample after priority filtering can still leave posting work outstanding.
 		noPostingDemand = keys == 0;
 		minimumDigitKeys = Math.max(MIN_POSTING_KEYS, keys - available / 64);
+		// A single writer can reclaim its own optional digits. A peer cannot. Even one
+		// large predicate may span several writers when the full forecast exceeds room.
+		deferParallelDigits = transferred && keys > available / 64;
 		long sampleBytes = available / 2;
 		if (keys > sampleBytes / 64) {
 			// The run cache is shared. Even when every domain fits individually, their
@@ -1042,7 +1053,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		long keys = sealed.keyDomain(slot / 4, slot % 4).keyCount();
 		// A bounded digit sample can qualify a medium domain independently of text anchors.
-		return keys >= minimumPostingKeys || keys >= minimumDigitKeys && LmdbTrigramIndex.digitsEnabled()
+		return keys >= minimumPostingKeys || keys >= primaryDigitKeys() && LmdbTrigramIndex.digitsEnabled()
 				? keys
 				: 0;
 	}
@@ -1051,7 +1062,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
 				this::trigramKeys, sampling, slot -> sealed != null
 						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
-				minimumPostingKeys, minimumDigitKeys);
+				minimumPostingKeys, primaryDigitKeys());
 		return languageWorkers;
 	}
 
@@ -1631,7 +1642,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
-		if (table != null && transferred && minimumDigitKeys > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
+		if (table != null && transferred && primaryDigitKeys() > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
 			trigramIndexes += completeDeferredDigits(base, table, predicateCount);
 		}
 		for (int i = 0; i < planes.length; i++) {
@@ -1712,13 +1723,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// after all incumbent merges and installations, spend actual spare capacity on digits.
 	// The table is still private. Reuse one drained worker's scratch and the same ID guard.
 	private long completeDeferredDigits(LmdbInMemoryAdjacencyIndex base, LmdbPageSummaries table, int predicateCount) {
-		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long started = System.nanoTime();
 		long indexes = 0;
 		long added = 0;
 		long attempts = 0;
 		long reads = 0;
-		for (int p = 0; p < predicateCount && !stop && !Thread.currentThread().isInterrupted(); p++) {
+		// Spend spare capacity on explicit predicates first. Inferred predicates only
+		// need a second chance if parallel contention displaced a primary digit index.
+		int domains = deferParallelDigits ? 2 * predicateCount : predicateCount;
+		for (int i = 0; i < domains && !stop && !Thread.currentThread().isInterrupted(); i++) {
+			boolean inferred = i >= predicateCount;
+			int p = inferred ? i - predicateCount : i;
+			int plane = inferred ? LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED
+					: LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 			int slot = p * 4 + plane;
 			var domain = table.plane(slot);
 			if (domain == null || literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
@@ -1727,7 +1744,13 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var characters = LmdbLexicalChanges.postings(domain);
 			var incoming = base.keyDomain(p, plane);
 			long count = incoming.keyCount();
-			if (count < MIN_POSTING_KEYS || count >= minimumDigitKeys || domain.known != domain.pages
+			// Mixed-page corrections are explicit-only. Require the incumbent, complete
+			// literal summary for an inferred predicate so takeDigits checks its weight.
+			if (inferred
+					&& (count < minimumDigitKeys || domain.characters == null || domain.literals != domain.pages)) {
+				continue;
+			}
+			if (count < MIN_POSTING_KEYS || count >= primaryDigitKeys() || domain.known != domain.pages
 					|| domain.literals == 0 || domain.pages - domain.literals > LmdbLexicalChanges.BATCH_SIZE
 					|| (characters == null ? domain.literals == domain.pages : !characters.mayHaveDenseDigits())) {
 				continue;
@@ -1761,7 +1784,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						indexes++;
 					}
 					// Differently paged aliases own separate plane totals but share the same charge.
-					for (int q = p + 1; characters != null && characterSources != null && q < predicateCount; q++) {
+					for (int q = p + 1; !inferred && characters != null && characterSources != null
+							&& q < predicateCount; q++) {
 						if (characterSources[q] == slot) {
 							var alias = table.plane(q * 4 + plane);
 							if (alias != null && alias.characters == characters) {
