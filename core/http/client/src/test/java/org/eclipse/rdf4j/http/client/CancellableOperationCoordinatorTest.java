@@ -391,7 +391,10 @@ class CancellableOperationCoordinatorTest {
 			remoteCalls.incrementAndGet();
 			remoteStarted.countDown();
 			try {
-				releaseRemote.await();
+				// Bound even an inline cancelAsync regression; allow time for both waiters.
+				if (!releaseRemote.await(20, TimeUnit.SECONDS)) {
+					throw new AssertionError("Timed out waiting to release the remote callback");
+				}
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				throw new AssertionError(e);
