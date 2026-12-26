@@ -55,6 +55,7 @@ interface SlotPlan {
 		case NativeAliasJoinPlan alias -> mayReadDictionary(alias.original);
 		case NativeAliasJoinMemoPlan alias -> mayReadDictionary(alias.original);
 		case EntryBindingCompatibilityPlan entry -> mayReadDictionary(entry.arg);
+		case JoinedOperandPlan joined -> mayReadDictionary(joined.arg);
 		case RowDistinctPlan distinct -> mayReadDictionary(distinct.arg);
 		case LmdbNativePackedMorsels.Leaf leaf -> mayReadDictionary(leaf.template);
 		// Filters and unknown or nested evaluators may resolve stored values. Reader admission is lazy.
@@ -90,6 +91,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return requiresPhysicalCells(entry.arg);
+		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return requiresPhysicalCells(joined.arg);
 		}
 		if (plan instanceof RowDistinctPlan distinct) {
 			return requiresPhysicalCells(distinct.arg);
@@ -285,6 +289,9 @@ interface SlotPlan {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return assuredMask(entry.arg) | entry.restoredMask;
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return assuredMask(joined.arg);
+		}
 		if (plan instanceof JoinPlan) {
 			JoinPlan join = (JoinPlan) plan;
 			return assuredMask(join.left) | assuredMask(join.right);
@@ -356,6 +363,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return encounterOrderReplaySafe(entry.arg);
+		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return encounterOrderReplaySafe(joined.arg);
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			if (!encounterOrderReplaySafe(extension.arg)) {
@@ -551,6 +561,9 @@ interface SlotPlan {
 		if (plan instanceof EntryBindingCompatibilityPlan entry) {
 			return discardable(entry.arg);
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return discardable(joined.arg);
+		}
 		return false;
 	}
 
@@ -592,10 +605,14 @@ interface SlotPlan {
 	}
 
 	static SlotPlan lexicalFrameLeftJoin(SlotPlan left, SlotPlan right, int[] problemSlots) {
+		return lexicalFrameLeftJoin(left, right, problemSlots, 0L);
+	}
+
+	static SlotPlan lexicalFrameLeftJoin(SlotPlan left, SlotPlan right, int[] problemSlots, long observedMask) {
 		if (left == EmptyPlan.INSTANCE) {
 			return EmptyPlan.INSTANCE;
 		}
-		return new LeftJoinPlan(left, right, null, false, problemSlots);
+		return new LeftJoinPlan(left, right, null, false, problemSlots, observedMask);
 	}
 
 	static SlotPlan union(SlotPlan left, SlotPlan right) {

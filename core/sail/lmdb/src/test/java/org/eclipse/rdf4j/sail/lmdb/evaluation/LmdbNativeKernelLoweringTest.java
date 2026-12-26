@@ -937,8 +937,10 @@ class LmdbNativeKernelLoweringTest {
 		assertFalse(contains(group.resetColumns(), inheritedColumn),
 				"an unmatched OPTIONAL must retain its already-bound constant-slot binding: "
 						+ lowered.kernel.shapeKey());
-		assertTrue(contains(group.restoreColumns(), inheritedColumn),
-				"an unmatched OPTIONAL must restore the inherited constant-slot value: "
+		BitSet written = new BitSet();
+		group.arm.forEach(node -> node.produced(written));
+		assertTrue(!written.get(inheritedColumn) || contains(group.restoreColumns(), inheritedColumn),
+				"an unmatched OPTIONAL must leave alone or restore the inherited constant-slot value: "
 						+ lowered.kernel.shapeKey());
 		assertTrue(contains(group.resetColumns(), optionalColumn),
 				"an unmatched OPTIONAL must clear values produced only by its right arm: "
@@ -3247,7 +3249,7 @@ class LmdbNativeKernelLoweringTest {
 		try (var compiler = mockStatic(LmdbNativeAggregateCompiler.class)) {
 			QueryEvaluationStep scope = bindings -> QueryEvaluationStep.EMPTY_ITERATION;
 			compiler.when(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(slice, context, strategy,
-					source, Set.of(), Set.of())).thenReturn(scope);
+					source, Set.of(), Set.of(), Set.of())).thenReturn(scope);
 			var root = planner.compileTuple(slice, false);
 			assertTrue(root instanceof NativeSubqueryPlan);
 			assertEquals(1L, root.producedMask());

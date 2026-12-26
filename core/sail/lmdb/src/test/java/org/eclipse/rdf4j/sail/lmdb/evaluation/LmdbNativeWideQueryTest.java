@@ -149,6 +149,25 @@ public class LmdbNativeWideQueryTest {
 	}
 
 	@Test
+	public void demotionKeepsVariablesFixedByAFilter() {
+		// ?y is internal to the group, so it is demoted; the filter fixes ?x, which the rest of the query reads
+		String group = "{ ?x <" + EX + "q0> ?y . FILTER(?x = <" + EX + "x0>) } ";
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			conn.add(vf.createIRI(EX, "hub"), vf.createIRI(EX, "p0"), vf.createIRI(EX, "other"));
+		}
+		String projected = internalHeavyQuery().replace("SELECT ?s WHERE { ", "SELECT ?x WHERE { " + group);
+		String joined = internalHeavyQuery().replace("SELECT ?s WHERE { ",
+				"SELECT ?s WHERE { ?s <" + EX + "p0> ?x . " + group);
+		withProperty(ISLANDS_FLAG, "true", () -> {
+			long demotionsBefore = LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get();
+			assertThat(rows(projected)).containsExactly("x=" + EX + "x0");
+			assertThat(rows(joined)).containsExactly("s=" + EX + "hub");
+			assertThat(LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get() - demotionsBefore).isEqualTo(2);
+		});
+	}
+
+	@Test
 	public void internalHeavyQueryWithoutIslandsStaysHostedAndCorrect() {
 		String query = internalHeavyQuery();
 		withProperty(ISLANDS_FLAG, "false", () -> {

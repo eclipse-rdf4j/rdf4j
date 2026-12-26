@@ -815,9 +815,12 @@ final class MinusCursor implements FactorizedRowCursor {
 		if (boundComparisonMask() == 0L) {
 			return false;
 		}
+		// The right pattern may be all that is left of an OPTIONAL that can never match. It then leaves a shared
+		// variable of the left row unbound, which only the independent evaluation below can compare.
+		boolean assuredRight = (row.boundMask() & sharedMask & ~assuredRightMask) == 0L;
 		// A direct membership probe may correlate shared left values, but it must not see physical bindings from
 		// surrounding joins that the independently evaluated right operand does not own.
-		if (membershipProbe != null
+		if (membershipProbe != null && assuredRight
 				&& (row.boundMask() & ~(sharedMask | row.lexicalInputMask)) == 0L) {
 			int result = membershipProbe.test(row);
 			if (result >= 0) {
@@ -854,8 +857,7 @@ final class MinusCursor implements FactorizedRowCursor {
 				return matched;
 			}
 		}
-		boolean adjacencyEligible = adjacencyProbe != null
-				&& (row.boundMask() & sharedMask & ~assuredRightMask) == 0L;
+		boolean adjacencyEligible = adjacencyProbe != null && assuredRight;
 		if (memoSlots == null) {
 			if (adjacencyEligible) {
 				int served = adjacencyProbe.test(row, sharedMask | row.lexicalInputMask);

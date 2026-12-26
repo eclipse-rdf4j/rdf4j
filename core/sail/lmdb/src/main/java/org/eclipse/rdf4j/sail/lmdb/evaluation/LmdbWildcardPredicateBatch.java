@@ -1266,12 +1266,16 @@ final class LmdbWildcardPredicateBatch {
 			int unresolved = 0;
 			for (int i = 0; i < count; i++) {
 				int physical = selection[i];
-				long root = value(rootTerm, batch, physical, allowedMask);
+				long root = rootValue(rootTerm, batch, physical, allowedMask);
 				if (root == UNKNOWN) {
-					return -1;
+					// Every lane has a value for the root, so this one contradicts a fixed root: it has no match.
+					continue;
 				}
 				roots[unresolved] = root;
 				inputRows[unresolved++] = physical;
+			}
+			if (unresolved == 0) {
+				return compactSelection(selection, count, negated);
 			}
 			sortUnsigned(roots, inputRows, 0, unresolved - 1);
 			int scheduledPredicates = preparePredicateSchedule(adjacency, p, batch, inputRows, unresolved,
@@ -4303,8 +4307,7 @@ final class LmdbWildcardPredicateBatch {
 						continue;
 					}
 					copyInput(prefixBatch, physicalInput, target, output);
-					if (!bind(shape.bySubject ? shape.wildcard.s : shape.wildcard.o, root, target, output)
-							|| !bind(shape.wildcard.p, predicate, target, output)) {
+					if (!bindEdge(root, predicate, target, output)) {
 						continue;
 					}
 					long inputWeight = prefixCursor instanceof WeightedBatchCursor weighted
@@ -4325,6 +4328,14 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public long weight(int physicalRow) {
 			return weights[physicalRow];
+		}
+
+		/** A multiplicity has no neighbor, so a fixed variable at the other end must be written from the pattern. */
+		private boolean bindEdge(long root, long predicate, NativeBatch target, int output) {
+			Term opposite = shape.bySubject ? shape.wildcard.o : shape.wildcard.s;
+			return bind(shape.bySubject ? shape.wildcard.s : shape.wildcard.o, root, target, output)
+					&& bind(shape.wildcard.p, predicate, target, output)
+					&& (!opposite.bindConstant || bind(opposite, opposite.constant, target, output));
 		}
 
 		private int fillRoutedMultiplicities(NativeBatch target, int output) {
@@ -4374,8 +4385,7 @@ final class LmdbWildcardPredicateBatch {
 							continue;
 						}
 						copyInput(prefixBatch, physicalInput, target, output);
-						if (!bind(shape.bySubject ? shape.wildcard.s : shape.wildcard.o, root, target, output)
-								|| !bind(shape.wildcard.p, predicate, target, output)) {
+						if (!bindEdge(root, predicate, target, output)) {
 							continue;
 						}
 						long inputWeight = prefixCursor instanceof WeightedBatchCursor weighted
@@ -4418,7 +4428,7 @@ final class LmdbWildcardPredicateBatch {
 				Term rootTerm = shape.bySubject ? shape.wildcard.s : shape.wildcard.o;
 				for (int selected = 0; selected < prefixBatch.selectedCount; selected++) {
 					int physical = prefixBatch.selection[selected];
-					long root = value(rootTerm, prefixBatch, physical);
+					long root = rootValue(rootTerm, prefixBatch, physical, -1L);
 					if (root != UNKNOWN) {
 						roots[count] = root;
 						inputRows[count++] = physical;
@@ -4812,8 +4822,7 @@ final class LmdbWildcardPredicateBatch {
 				int count = 0;
 				for (int selected = 0; selected < seedBatch.selectedCount; selected++) {
 					Term root = shape.bySubject ? shape.wildcard.s : shape.wildcard.o;
-					long node = root.isConstant() ? root.constant
-							: seedBatch.get(shape.nodeSlot, seedBatch.selection[selected]);
+					long node = rootValue(root, seedBatch, seedBatch.selection[selected], -1L);
 					if (node != UNKNOWN) {
 						nodes[count++] = node;
 					}
@@ -5398,7 +5407,7 @@ final class LmdbWildcardPredicateBatch {
 				int count = 0;
 				for (int selected = 0; selected < prefixBatch.selectedCount; selected++) {
 					int physical = prefixBatch.selection[selected];
-					long root = value(rootTerm, prefixBatch, physical);
+					long root = rootValue(rootTerm, prefixBatch, physical, -1L);
 					if (root != UNKNOWN) {
 						roots[count] = root;
 						inputRows[count++] = physical;
@@ -5847,7 +5856,9 @@ final class LmdbWildcardPredicateBatch {
 			long possibleBindings = (row.boundMask() | leftPlan.producedMask()) & constraintMask;
 			boolean multiplicityOnly = payloadLive == 0L && !right.namedContextScope && !right.contexts.isFixed()
 					&& !right.hasRepeatedSlot() && !Shape.available(opposite, possibleBindings)
-					&& !Shape.available(right.c, possibleBindings);
+					&& !Shape.available(right.c, possibleBindings)
+					// only the payload comparison sees a left value that contradicts a fixed root
+					&& !(root.bindConstant && (possibleBindings & rootBit) != 0L);
 			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			NativeLmdbQuerySource.WildcardAdjacency adjacency = null;
 			LmdbFusedSipFactorizedRuntime.Session memory = LmdbFusedSipFactorizedRuntime.current();
@@ -7944,7 +7955,7 @@ final class LmdbWildcardPredicateBatch {
 		int count = 0;
 		for (int selected = 0; selected < batch.selectedCount; selected++) {
 			int physical = batch.selection[selected];
-			long root = value(rootTerm, batch, physical);
+			long root = rootValue(rootTerm, batch, physical, -1L);
 			if (root != UNKNOWN) {
 				roots[count++] = root;
 			}
@@ -8339,6 +8350,20 @@ final class LmdbWildcardPredicateBatch {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * The id that a row looks up as the root of its runs. {@link LmdbNativeAggregateCompiler#UNKNOWN} means that the
+	 * row has no root, or that it already holds another value for the variable of a constant root.
+	 */
+	private static long rootValue(Term term, NativeBatch batch, int physicalRow, long allowedMask) {
+		if (term.bindConstant && (allowedMask & 1L << term.slot) != 0L) {
+			long current = batch.get(term.slot, physicalRow);
+			if (current != UNKNOWN && current != term.constant) {
+				return UNKNOWN;
+			}
+		}
+		return value(term, batch, physicalRow, allowedMask);
 	}
 
 	private static long value(Term term, NativeBatch batch, int physicalRow) {

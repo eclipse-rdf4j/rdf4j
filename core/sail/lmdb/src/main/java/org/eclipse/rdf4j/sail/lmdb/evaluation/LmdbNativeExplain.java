@@ -441,6 +441,10 @@ final class LmdbNativeExplain {
 			return "EntryBindingCompatibility(mask=" + describeBoundMask(entry.restoredMask, slotNames) + ", arg="
 					+ describe(entry.arg, slotNames, boundMask & ~entry.restoredMask) + ")";
 		}
+		if (plan instanceof JoinedOperandPlan joined) {
+			return "JoinedOperand(hidden=" + describeSlots(joined.hiddenSlots, slotNames) + ", arg="
+					+ describe(joined.arg, slotNames, boundMask & ~NativeSlotOrder.mask(joined.hiddenSlots)) + ")";
+		}
 		if (plan instanceof ExtensionPlan) {
 			ExtensionPlan extension = (ExtensionPlan) plan;
 			return "Extension(copies=" + extension.copies.length + ", arg="
