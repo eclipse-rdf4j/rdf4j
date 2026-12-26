@@ -240,14 +240,19 @@ final class LmdbNodeDomainPresence implements NativeLmdbQuerySource.NodeDomainPr
 		long start = Math.max(firstOrdinal, otherFirstOrdinal);
 		long end = Math.min(Math.addExact(firstOrdinal, span), Math.addExact(otherFirstOrdinal, otherSpan));
 		long count = 0L;
-		for (long ordinal = start; ordinal < end; ordinal += Long.SIZE) {
-			int width = Math.toIntExact(Math.min(Long.SIZE, end - ordinal));
-			long intersection = shiftedWord(words, ordinal - firstOrdinal)
-					& shiftedWord(otherWords, ordinal - otherFirstOrdinal);
-			if (width != Long.SIZE) {
-				intersection &= (1L << width) - 1L;
+		// Match the partitioned intersection's 256-word cancellation interval outside the reduction loop.
+		for (long block = start; block < end; block += 256L * Long.SIZE) {
+			NativeLmdbQuerySource.checkpointCancellation();
+			long limit = Math.min(end, block + 256L * Long.SIZE);
+			for (long ordinal = block; ordinal < limit; ordinal += Long.SIZE) {
+				int width = Math.toIntExact(Math.min(Long.SIZE, end - ordinal));
+				long intersection = shiftedWord(words, ordinal - firstOrdinal)
+						& shiftedWord(otherWords, ordinal - otherFirstOrdinal);
+				if (width != Long.SIZE) {
+					intersection &= (1L << width) - 1L;
+				}
+				count += Long.bitCount(intersection);
 			}
-			count += Long.bitCount(intersection);
 		}
 		return count;
 	}

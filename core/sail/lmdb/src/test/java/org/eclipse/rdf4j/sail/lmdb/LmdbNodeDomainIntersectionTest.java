@@ -27,6 +27,60 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNodeDomainIntersectionTest {
 	@Test
+	void shiftedDenseCountKeepsTailAcrossTiles() {
+		for (int shift : new int[] { 0, 1, 37, 63 }) {
+			for (int tail : new int[] { 1, 63, 64, 65 }) {
+				int overlap = 16 * 257 * Long.SIZE + tail;
+				var left = domain(0, 1, shift + overlap, true);
+				var right = domain(shift, 1, overlap + 63, true);
+				checkDenseTiles(left, right, shift, overlap);
+				checkDenseTiles(right, left, shift, overlap);
+			}
+		}
+	}
+
+	private static void checkDenseTiles(LmdbNodeDomainPresence left, LmdbNodeDomainPresence right,
+			int start, int overlap) {
+		var intersection = LmdbNodeDomainIntersection.create(left, right);
+		int next = start;
+		for (int p = 0; p < intersection.partitionCount(); p++) {
+			int before = next;
+			var cursor = intersection.cursor(p);
+			while (cursor.next()) {
+				long expected = ValueIds.createId(ValueIds.T_URI, next++);
+				if (cursor.nodeId() != expected) {
+					assertThat(cursor.nodeId()).as("partition %s", p).isEqualTo(expected);
+				}
+			}
+			assertThat(intersection.countPartition(p)).isEqualTo(next - before);
+		}
+		assertThat(next).isEqualTo(start + overlap);
+	}
+
+	@Test
+	void shiftedDenseCountsAndEmptyCursorsPollAgainWithinOnePartition() {
+		// One more word than 16 partitions of 256 words. A poll only on entry is insufficient.
+		int roots = 16 * 256 * Long.SIZE / 2 + 2;
+		var even = domain(0, 2, roots, true);
+		var odd = domain(1, 2, roots, true);
+		var empty = LmdbNodeDomainIntersection.create(even, odd);
+		var full = LmdbNodeDomainIntersection.create(domain(0, 1, 2 * roots + 37, true),
+				domain(37, 1, 2 * roots, true));
+		var cursor = empty.cursor(0);
+		assertSecondPollCancels(() -> empty.countPartition(0));
+		assertSecondPollCancels(cursor::next);
+		assertSecondPollCancels(() -> full.countPartition(0));
+	}
+
+	private static void assertSecondPollCancels(Runnable scan) {
+		var cancelled = new CancellationException();
+		try (var source = mockStatic(NativeLmdbQuerySource.class)) {
+			source.when(NativeLmdbQuerySource::checkpointCancellation).thenAnswer(call -> null).thenThrow(cancelled);
+			assertThatThrownBy(scan::run).isSameAs(cancelled);
+		}
+	}
+
+	@Test
 	void emptyWordRunsStillPollForCancellation() {
 		var intersection = LmdbNodeDomainIntersection.create(domain(0, 2, 65536, true),
 				domain(1, 2, 65536, true));

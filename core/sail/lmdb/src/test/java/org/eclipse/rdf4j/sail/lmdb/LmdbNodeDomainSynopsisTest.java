@@ -12,9 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
+import java.util.concurrent.CancellationException;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodeDomainSynopsis.RootCursor;
 import org.junit.jupiter.api.Test;
 
@@ -23,6 +27,67 @@ class LmdbNodeDomainSynopsisTest {
 	private static final int ROOT_COUNT = 100_000;
 	private static final long PREDICATE = uri(10);
 	private static final long MAXIMUM_SYNOPSIS_BYTES = 200_000L;
+
+	@Test
+	void shiftedDensePresenceCountsClippedStripes() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new GappedIncomingScanner(),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17);
+				var presence = LmdbNodeDomainPresence.build(base, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
+						account, MAXIMUM_SYNOPSIS_BYTES)) {
+			assertThat(presence).isNotNull();
+			int type = ValueIds.T_URI;
+			assertThat(presence.intersectionDensePresence()[type]).isNotNull();
+			long[] first = new long[64];
+			int[] spans = new int[64];
+			long[][] dense = new long[64][];
+			for (int shift : new int[] { 0, 1, 37, 63 }) {
+				first[type] = shift;
+				for (int tail : new int[] { 1, 63, 64, 65 }) {
+					int span = 256 * Long.SIZE + tail;
+					spans[type] = span;
+					dense[type] = new long[(span + 63) >>> 6];
+					int expected = 0;
+					// The real base has every even ordinal, including a root with 1,000 statements.
+					for (int bit = 0; bit < span; bit++) {
+						if (bit % 3 == 0 || bit == span - 1) {
+							dense[type][bit >>> 6] |= 1L << (bit & 63);
+							if ((shift + bit) % 2 == 0) {
+								expected++;
+							}
+						}
+					}
+					assertThat(presence.intersectionCardinality(first, spans, dense, new long[64][], new long[0]))
+							.isEqualTo(expected);
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void densePresenceCountPollsAfterEntry() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		try (var base = LmdbPagedCsfBaseBuilder.build(new GappedIncomingScanner(),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17);
+				var presence = LmdbNodeDomainPresence.build(base, plane, account, MAXIMUM_SYNOPSIS_BYTES);
+				var synopsis = LmdbNodeDomainSynopsis.build(base, plane, account, MAXIMUM_SYNOPSIS_BYTES)) {
+			assertThat(presence).isNotNull();
+			assertThat(synopsis).isNotNull();
+			assertThat(presence.intersectionDensePresence()[ValueIds.T_URI]).isNotNull();
+			assertThat(synopsis.intersectionDensePresence()[ValueIds.T_URI]).isNotNull();
+			var cancelled = new CancellationException();
+			try (var source = mockStatic(NativeLmdbQuerySource.class)) {
+				source.when(NativeLmdbQuerySource::checkpointCancellation)
+						.thenAnswer(call -> null)
+						.thenThrow(cancelled);
+				assertThatThrownBy(() -> synopsis.intersectionCardinality(presence)).isSameAs(cancelled);
+			}
+			assertThat(synopsis.intersectionCardinality(presence)).isEqualTo(ROOT_COUNT);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void densePresenceRanksOnlyExistingRootMultiplicities() throws IOException {
