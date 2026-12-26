@@ -61,6 +61,12 @@ class LmdbDigitSiblingPublicationTest {
 		MIXED_WITHOUT_TEXT
 	}
 
+	private enum Reclamation {
+		NONE,
+		FOLD_TOGETHER,
+		FOLD_DELETION_FIRST
+	}
+
 	@Test
 	@DefaultLocale("en")
 	@RestoreSystemProperties
@@ -96,7 +102,16 @@ class LmdbDigitSiblingPublicationTest {
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
 	void mixedDigitSupplementSurvivesRollbackAndRecycledId(@TempDir File directory) throws Exception {
 		seed(directory, true);
-		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT, true);
+		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT, Reclamation.FOLD_TOGETHER);
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@RestoreSystemProperties
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void recycledDigitIdSurvivesLaggingDeletionFoldAndPinnedReader(@TempDir File directory) throws Exception {
+		seed(directory, true);
+		check(directory, Digits.ON, 15L << 20, Catalogue.MIXED_WITHOUT_TEXT, Reclamation.FOLD_DELETION_FIRST);
 	}
 
 	private static LmdbStoreConfig config() {
@@ -135,10 +150,10 @@ class LmdbDigitSiblingPublicationTest {
 	}
 
 	private static void check(File directory, Digits digits, long room, Catalogue catalogue) throws Exception {
-		check(directory, digits, room, catalogue, false);
+		check(directory, digits, room, catalogue, Reclamation.NONE);
 	}
 
-	private static void check(File directory, Digits digits, long room, Catalogue catalogue, boolean recycle)
+	private static void check(File directory, Digits digits, long room, Catalogue catalogue, Reclamation reclamation)
 			throws Exception {
 		boolean mixed = catalogue != Catalogue.LITERALS;
 		// Increase the initial run estimate before the same hold. Neither domain then qualifies
@@ -146,7 +161,7 @@ class LmdbDigitSiblingPublicationTest {
 		boolean withoutText = catalogue == Catalogue.MIXED_WITHOUT_TEXT;
 		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits != Digits.OFF));
 		var options = config();
-		if (recycle) {
+		if (reclamation != Reclamation.NONE) {
 			options.setAsyncValueCleanup(false);
 		}
 		var store = new LmdbStore(directory, options.setNativeEvaluationEnabled(true)
@@ -235,8 +250,8 @@ class LmdbDigitSiblingPublicationTest {
 				assertThat(numeric.toString()).contains("LEXICAL_CANDIDATES");
 				assertThat(root.getLongMetricActual("lexicalDigitPostingIdsActual")).isEqualTo(2L);
 				assertThat(root.getLongMetricActual("lexicalCandidateIdsActual")).isEqualTo(mixed ? 4L : 2L);
-				if (recycle) {
-					checkMixedReuse(repository, store, connection);
+				if (reclamation != Reclamation.NONE) {
+					checkMixedReuse(repository, store, connection, reclamation);
 				}
 			} else {
 				assertThat(numeric.toString()).doesNotContain("lexicalDigitPosting");
@@ -252,8 +267,8 @@ class LmdbDigitSiblingPublicationTest {
 		}
 	}
 
-	private static void checkMixedReuse(SailRepository repository, LmdbStore store, SailRepositoryConnection writer)
-			throws Exception {
+	private static void checkMixedReuse(SailRepository repository, LmdbStore store, SailRepositoryConnection writer,
+			Reclamation reclamation) throws Exception {
 		var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 		var backing = store.getBackingStore();
 		var direct = backing.directAdjacencyStore();
@@ -341,6 +356,46 @@ class LmdbDigitSiblingPublicationTest {
 			assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
 		}
 		assertMixedSubjects(writer, true);
+		if (reclamation == Reclamation.FOLD_DELETION_FIRST) {
+			// Pin only after reclamation. The prefix ends with the old literal absent, even though
+			// the current dictionary already resolves its numeric ID to the replacement.
+			try (var reader = repository.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				try {
+					assertMixedSubjects(reader, true);
+					direct.consolidatePrefixNowForTest(1);
+					try (var view = direct.acquire(initial + 2)) {
+						assertThat(view.fullyApplied()).isTrue();
+						assertThat(view.state().baseRevision()).isEqualTo(initial + 1);
+						assertThat(view.state().appliedRevision()).isEqualTo(initial + 2);
+						assertThat(view.state().overlays().generationCount()).isOne();
+						assertThat(view.state().overlays().generation(0).revision()).isEqualTo(initial + 2);
+						assertThat(view.base().summaries().incomingFoldReads).isZero();
+						assertCorrection(view, catalogue, "-8888-", 0, iriHit, iriMiss, id);
+						assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
+					}
+					assertMixedSubjects(writer, true);
+					// One more binding for the same ID changes the bag without adding a candidate.
+					writer.add(vf.createIRI("urn:s:2"), predicate, after);
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					assertMixedSubjects(reader, true);
+					direct.consolidateNowForTest();
+					try (var view = direct.acquire(initial + 3)) {
+						assertThat(view.fullyApplied()).isTrue();
+						assertThat(view.state().baseRevision()).isEqualTo(initial + 3);
+						assertThat(view.state().overlays()).isNull();
+						assertCorrection(view, catalogue, "-8888-", 0, iriHit, iriMiss, id);
+						assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
+					}
+					assertSubjects(writer, CATALOGUE, "-8888-", List.of("urn:s:1", "urn:s:2"));
+					assertSubjects(writer, CATALOGUE, "-7773x", List.of("urn:iri:miss"));
+					assertMixedSubjects(reader, true);
+				} finally {
+					reader.rollback();
+				}
+			}
+			return;
+		}
 		direct.consolidateNowForTest();
 		assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
 		try (var view = direct.acquire(initial + 2)) {

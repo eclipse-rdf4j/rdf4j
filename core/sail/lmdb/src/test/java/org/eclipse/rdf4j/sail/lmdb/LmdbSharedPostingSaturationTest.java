@@ -405,6 +405,51 @@ class LmdbSharedPostingSaturationTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	@CsvSource({ "true", "false" })
+	void peerSaturatingAfterFirstSealInvalidatesBothMergeOrders(boolean mergeIntoFirst) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 8;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var first = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var peer = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(first);
+			assertNotNull(peer);
+			first.shareSaturation(shared);
+			peer.shareSaturation(shared);
+			char[] label = "abc".toCharArray();
+			int local = 7936;
+			int peerIds = 512;
+			for (int i = 1; i <= local; i++) {
+				first.adjust(i, label, 3, 2, true, true);
+			}
+			first.sealWorker();
+			assertFoldedRange(first, local);
+
+			// The first writer detached at credit 31. Only its peer sees credit 33 cross the two-batch limit.
+			for (int i = 1; i <= peerIds; i++) {
+				peer.adjust(local + i, label, 3, 3, true, true);
+			}
+			peer.sealWorker();
+			assertNull(peer.candidates("abc", false));
+			assertNull(peer.candidateBatches("abc", false, null));
+
+			var merged = mergeIntoFirst ? first : peer;
+			merged.absorbWorker(mergeIntoFirst ? peer : first);
+			long total = 2L * local + 3L * peerIds;
+			assertEquals(total, merged.count(ABC));
+			assertEquals(total, merged.count(0x5000_0000_0061_6263L));
+			assertNull(merged.candidates("abc", false));
+			assertNull(merged.candidateBatches("abc", false, null));
+			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static void assertFoldedRange(LmdbTrigramIndex index, int count) {
 		var batches = index.candidateBatches("abc", false, null);
 		assertNotNull(batches);
