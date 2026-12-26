@@ -48,7 +48,10 @@ class LmdbNativeProjectedWitnessPlanningTest {
 				.setDirectAdjacencyEnabled(false));
 		store.setExperimentalQueryOptimizations(true);
 		var repository = new SailRepository(store);
-		try (var connection = repository.getConnection()) {
+		// The maximum planning time is a real clock even when work is counted: a slow machine must not reach it.
+		try (var ignored = LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis",
+				"60000");
+				var connection = repository.getConnection()) {
 			for (boolean shared : List.of(true, false)) {
 				var expected = replacePopulation(connection, shared);
 				assertThat(store.rebuildFrontierStatistics().availability())

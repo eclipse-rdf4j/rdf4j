@@ -54,6 +54,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -64,6 +66,20 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 // alternative to the filter; the work clock makes the search outcome repeatable.
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbAdjacencyPlannerEvidenceTest {
+	/** The maximum planning time is a real clock even when work is counted: a slow machine must not reach it. */
+	private static LmdbTestSystemProperties maximumPlanningTime;
+
+	@BeforeAll
+	static void raiseMaximumPlanningTime() {
+		maximumPlanningTime = LmdbTestSystemProperties
+				.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
+	}
+
+	@AfterAll
+	static void restoreMaximumPlanningTime() {
+		maximumPlanningTime.close();
+	}
+
 	@Test
 	void afterAnAdjacencyRebuildTheFamilyIsServedFromTheCacheAgain(@TempDir Path root) throws Exception {
 		var vf = SimpleValueFactory.getInstance();

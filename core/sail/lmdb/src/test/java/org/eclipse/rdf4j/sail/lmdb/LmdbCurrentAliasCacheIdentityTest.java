@@ -30,6 +30,8 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -40,6 +42,20 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbCurrentAliasCacheIdentityTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	/** The maximum planning time is a real clock even when work is counted: a slow machine must not reach it. */
+	private static LmdbTestSystemProperties maximumPlanningTime;
+
+	@BeforeAll
+	static void raiseMaximumPlanningTime() {
+		maximumPlanningTime = LmdbTestSystemProperties
+				.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
+	}
+
+	@AfterAll
+	static void restoreMaximumPlanningTime() {
+		maximumPlanningTime.close();
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

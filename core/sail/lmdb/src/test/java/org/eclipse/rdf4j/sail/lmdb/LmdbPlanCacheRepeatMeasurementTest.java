@@ -114,31 +114,35 @@ class LmdbPlanCacheRepeatMeasurementTest {
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = LmdbPlanDecisionCache.REPLACE_NEVER_SERVED_PROPERTY, value = "false")
 	void measureDefaultNeverServedReplacementOff(@TempDir File dataDir) throws Exception {
-		measure("default-replace-off", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measure("default-replace-off", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		}
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = LmdbPlanDecisionCache.REPLACE_NEVER_SERVED_PROPERTY, value = "true")
 	void measureDefaultNeverServedReplacementOn(@TempDir File dataDir) throws Exception {
-		measure("default-replace-on", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measure("default-replace-on", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		}
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = LmdbCacheValueCopies.TEMPLATE_POOL_PROPERTY, value = "false")
 	void measureDefaultTemplatePoolOff(@TempDir File dataDir) throws Exception {
-		measure("default-pool-off", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measure("default-pool-off", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		}
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = LmdbCacheValueCopies.TEMPLATE_POOL_PROPERTY, value = "true")
 	void measureDefaultTemplatePoolOn(@TempDir File dataDir) throws Exception {
-		measure("default-pool-on", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measure("default-pool-on", new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")), false);
+		}
 	}
 
 	@org.junit.jupiter.api.RepeatedTest(3)
@@ -150,16 +154,18 @@ class LmdbPlanCacheRepeatMeasurementTest {
 
 	/** The logs-charged-with-family measurement, switch on: the property default. */
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	void measureWorkingSetLogsWithFamily(@TempDir File dataDir) throws Exception {
-		measureWorkingSet("logs-with-family", dataDir);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measureWorkingSet("logs-with-family", dataDir);
+		}
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.planCache.logsChargedWithFamily", value = "false")
 	void measureWorkingSetLogsInSlack(@TempDir File dataDir) throws Exception {
-		measureWorkingSet("logs-in-slack", dataDir);
+		try (LmdbTestSystemProperties ignored = countedWork()) {
+			measureWorkingSet("logs-in-slack", dataDir);
+		}
 	}
 
 	private static long usedHeapAfterGc() throws InterruptedException {
@@ -321,11 +327,13 @@ class LmdbPlanCacheRepeatMeasurementTest {
 	}
 
 	/**
-	 * The counted-work search for a repeated test. An annotation on a repeated test leaves its property behind for the
-	 * classes that run after this one in the same JVM, so these tests set and restore it themselves.
+	 * The counted-work search. An annotation on a repeated test leaves its property behind for the classes that run
+	 * after this one in the same JVM, so these tests set and restore it themselves. The maximum planning time is a real
+	 * clock even when work is counted: a slow machine must not reach it.
 	 */
 	private static LmdbTestSystemProperties countedWork() {
-		return LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000");
+		return LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000",
+				"rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
 	}
 
 	@Test

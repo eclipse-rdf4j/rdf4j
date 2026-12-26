@@ -78,6 +78,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -97,6 +99,20 @@ class LmdbBuiltinValueCacheAdmissionTest {
 	private static final IRI PREDICATE = SIMPLE.createIRI("urn:builtin-cache:p");
 	private static final String QUERY = "SELECT ?s ?o WHERE { ?s <urn:builtin-cache:p> ?o . "
 			+ "FILTER(STR(?o) = \"selected\") }";
+
+	/** The maximum planning time is a real clock even when work is counted: a slow machine must not reach it. */
+	private static LmdbTestSystemProperties maximumPlanningTime;
+
+	@BeforeAll
+	static void raiseMaximumPlanningTime() {
+		maximumPlanningTime = LmdbTestSystemProperties
+				.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
+	}
+
+	@AfterAll
+	static void restoreMaximumPlanningTime() {
+		maximumPlanningTime.close();
+	}
 
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("immutableBuiltinValues")

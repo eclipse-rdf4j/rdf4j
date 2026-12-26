@@ -42,6 +42,8 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -93,6 +95,20 @@ class LmdbPlanningReadLogStoreTest {
 			+ "SELECT ?s WHERE { ?s ex:name ?n FILTER(STRSTARTS(?n, \"Nobody\")) }";
 
 	// ---------------------------------------------------------------- self-replay and purity (spec tests 1, 2)
+
+	/** The maximum planning time is a real clock even when work is counted: a slow machine must not reach it. */
+	private static LmdbTestSystemProperties maximumPlanningTime;
+
+	@BeforeAll
+	static void raiseMaximumPlanningTime() {
+		maximumPlanningTime = LmdbTestSystemProperties
+				.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "60000");
+	}
+
+	@AfterAll
+	static void restoreMaximumPlanningTime() {
+		maximumPlanningTime.close();
+	}
 
 	@Test
 	void everyPlanningsLogReplaysAsIdenticalRightAfterIt(@TempDir Path directory) throws Exception {
@@ -468,7 +484,10 @@ class LmdbPlanningReadLogStoreTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000000")
 	void aDetachedRefreshIsNotServedByThePackedCache(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, false)) {
+		// At this price the default maximum is a limit of 2,000 units, which this test keeps.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties
+				.set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "2000");
+				Fixture fixture = new Fixture(directory, false)) {
 			LmdbPlanDecisionCache.DetachedRefreshWork refresh = null;
 			String planned = null;
 			for (String query : List.of(JOIN, FILTERED_JOIN, OPTIONAL, FILTER, HAVING, LEAF)) {
