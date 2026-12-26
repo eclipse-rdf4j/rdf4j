@@ -89,3 +89,57 @@ before and after cloning, requires distinct file identities and hashes every pri
 against the pinned manifest. It rejects linked files, adjacency sidecars and partial stores.
 It writes `<dose>-load/seed.json` and `load.json` for successful clones. No full-copy fallback
 is attempted for repositories. Monitor free space throughout subsequent writes separately.
+
+## Verify adjacency on a private seed clone
+
+The optional qualification mode of [prepare.py](prepare.py) uses the
+[fixture helper](../../../../../../scripts/lmdb_fixture.md). Run it from this directory
+in a full source checkout. Ordinary sample preparation and CI keep their existing defaults.
+The qualifying process needs local `lsof` access, more than 256 GiB free on the APFS
+volume and an independently pinned JDK 25 or later. No server or HTTP port is involved.
+
+Select an approved RDF4J server boot JAR with mandatory checkpoint restore support. Use a
+trusted JSON profile outside the candidate cache. This example shows the reference 1% counts.
+Choose memory and time limits for your machine. The timeout applies separately to each open.
+
+```json
+{
+  "schema": 1,
+  "bootJar": "/absolute/path/to/boot.jar",
+  "bootSha256": "<verified package SHA-256>",
+  "jdk": "/absolute/path/to/jdk",
+  "jdkReleaseSha256": "<verified SHA-256 of the JDK release file>",
+  "storedStatements": 79047355,
+  "persistedValues": 22454024,
+  "processors": 3,
+  "heapMiB": 4096,
+  "adjacencyMiB": 4096,
+  "timeoutSeconds": 900
+}
+```
+
+```bash
+python3 -B prepare.py "$CACHE" "$NEW_REPORT" one \
+  --loader-pin "$LOADER_PIN" --seed-sha256 "$SEED_SHA" --verify-adjacency "$PROFILE"
+```
+
+The command validates the selected native manifest using the published sample digest and
+record count. The loader identity, seed manifest SHA-256, stored count and value count come
+from the independently verified capture. No gzip is regenerated. For `ten` supply its own
+pins, counts and appropriate limits. Keep the new report directory separate from the cache.
+A stale reader, incompatible seed or failed restore ends the check without an import retry.
+
+The command extracts the pinned package libraries into scratch and compiles the local
+[probe](SampleAdjacency.java) for Java 25. Two JVMs with the configured processor count (default two) run
+sequentially on the same disposable pair. The probe checks the statement count, a nonempty
+ASK result, and one source visit per statement in each direction on the initial build.
+The second open must restore with zero replay bytes, zero source visits and every eligible
+lexical page installed. The helper checks file identities and image digests around both
+sessions. The success receipt is `checkpoint.json` alongside compile, build and restore logs.
+Each session records the native and image identities, CPU count, source visits, elapsed
+nanoseconds from store construction through close, and four intervals. The intervals cover
+structural readiness, readiness checks plus size and ASK, remaining writer wait, and close.
+They exclude process startup, clone validation and digest checks.
+A successful reopen verifies the preceding close. The final close is unproven, so the receipt
+keeps `lastSealVerified` false. All stores, images and extracted libraries are disposable.
+This is a correctness check. Preparation and hashing can warm the cache.

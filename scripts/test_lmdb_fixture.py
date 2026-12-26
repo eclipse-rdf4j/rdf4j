@@ -1,0 +1,187 @@
+"""Small disposable checks. No external Truthy input is opened by these tests."""
+import dataclasses
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lmdb_fixture import Seed, fixture
+
+RUN = """
+import sys, time
+from pathlib import Path
+db = Path(sys.argv[-1])
+action = sys.argv[1]
+if action == 'sleep':
+    time.sleep(20)
+if action == 'fail':
+    sys.exit(4)
+restore = '-Drdf4j.lmdb.directAdjacency.snapshot.requireRestore=true' in sys.argv
+if restore:
+    print(f'Restored LMDB adjacency checkpoint for {db} with 0 replay bytes')
+else:
+    (db / 'adjacency.snapshot').write_bytes(b'payload')
+    (db / 'adjacency.snapshot.meta').write_bytes(b'meta')
+    print(f'Saved LMDB adjacency checkpoint for {db} at revision 0 in 3 ms: statements=3')
+visits = 0 if restore and action != 'scan' else 6
+print(f'Built in-memory adjacency structures: repository={db}, pass3SourceVisits={visits},')
+"""
+ARGS = (sys.executable, '-I', '-B', '-c', RUN, 'ok', '{snapshot}', '{store}')
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def capture(path):
+    files = {str(p.relative_to(path)): dict(sha256=sha(p), bytes=p.stat().st_size)
+             for p in path.rglob('*') if p.is_file()}
+    manifest = dict(format=10, dose='one', beforeControlClone=True, indexes='spoc,posc',
+                    loader={'jarSha256': 'a' * 64}, sampleSha256='b' * 64, parsedStatements=3,
+                    storedStatements=3, persistedValues=6, inlineValues=0, files=files)
+    pin = path.parent / 'manifest.json'
+    pin.write_text(json.dumps(manifest))
+    return Seed('one', sha(pin), manifest['loader'], 'b' * 64, 3, 3, 6)
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.cache, self.work = self.root / 'cache', self.root / 'work'
+        self.work.mkdir()
+        self.source = self.cache / 'seeds/one/store'
+        for name in ('store.properties', 'config.ttl', 'triples/data.mdb', 'values/data.mdb',
+                     'triples/lock.mdb', 'values/lock.mdb'):
+            p = self.source / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(name)
+        self.seed = capture(self.source)
+        script = Path(__file__).resolve()
+        self.runtime = {script: sha(script)}
+
+
+class Reuse(Setup):
+    def test_opt_out(self):
+        with fixture(self.root / 'absent', self.work, None) as arm:
+            self.assertIsNone(arm)
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_invalid_identity(self):
+        for fields in [dict(manifest_sha256='0' * 64), dict(loader={'jarSha256': 'f' * 64}),
+                       dict(sample_sha256='d' * 64), dict(stored=1), dict(values=2), dict(dose='full')]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                with fixture(self.cache, self.work, dataclasses.replace(self.seed, **fields)):
+                    self.fail('invalid pin admitted')
+        self.assertEqual([], list(self.work.iterdir()))
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'APFS clonefile required')
+class Lease(Setup):
+    def test_reopens_same_native_pair_with_no_scan(self):
+        before = sha(self.source / 'values/data.mdb')
+        with fixture(self.cache, self.work, self.seed) as first:
+            for mode in ('build', 'restore'):
+                first.run(ARGS, self.root / mode, mode=mode, runtime=self.runtime, timeout=10)
+            self.assertEqual('values/data.mdb', (first.store / 'values/data.mdb').read_text())
+            with fixture(self.cache, self.work, self.seed) as other:
+                self.assertFalse((other.store / 'adjacency.snapshot').exists())
+                self.assertFalse(os.path.samefile(first.store / 'values/data.mdb', other.store / 'values/data.mdb'))
+                with self.assertRaises(ValueError):
+                    other.run(ARGS, self.root / 'bad', mode='restore', runtime=self.runtime, timeout=10)
+        self.assertFalse(first.store.exists())
+        self.assertEqual(before, sha(self.source / 'values/data.mdb'))
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_immutable_seed_even_when_log_misplaced(self):
+        with fixture(self.cache, self.work, self.seed) as arm:
+            with self.assertRaises(ValueError):
+                arm.run(ARGS, self.source / 'misplaced.log', mode='build', runtime=self.runtime, timeout=10)
+        self.assertFalse((self.source / 'misplaced.log').exists())
+
+    def test_stop_signal_cleans_clone(self):
+        owner = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_lmdb_fixture import capture, fixture, sha
+cache, work = map(Path, sys.argv[2:])
+seed = capture(cache / 'seeds/one/store')
+child = 'import os, signal; os.kill(os.getppid(), signal.SIGTERM)'
+cmd = (sys.executable, '-c', child, '{snapshot}', '{store}')
+with fixture(cache, work, seed) as arm:
+    script = Path(sys.argv[1]) / 'test_lmdb_fixture.py'
+    arm.run(cmd, work.parent / 'stopped', mode='build', runtime={script: sha(script)}, timeout=10)
+"""
+        case = subprocess.run([sys.executable, '-I', '-B', '-c', owner, Path(__file__).resolve().parent,
+                               self.cache, self.work], timeout=30)
+        self.assertNotEqual(0, case.returncode)
+        self.assertTrue((self.root / 'stopped').exists())
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_stopped_guard(self):
+        with (self.source / 'triples/data.mdb').open('rb'):
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                with fixture(self.cache, self.work, self.seed):
+                    self.fail('live seed accepted')
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_changed_runtime_file(self):
+        reader = self.root / 'reader.jar'
+        reader.write_bytes(b'original')
+        policy = {reader: sha(reader)}
+        reader.write_bytes(b'edited')
+        with fixture(self.cache, self.work, self.seed) as arm:
+            with self.assertRaisesRegex(ValueError, 'runtime'):
+                arm.run(ARGS, self.root / 'wrong', mode='build', runtime=policy, timeout=10)
+        self.assertFalse((self.root / 'wrong').exists())
+
+    def test_modified_seed(self):
+        data = self.source / 'values/data.mdb'
+        data.write_bytes(b'X' * data.stat().st_size)
+        with self.assertRaises(ValueError):
+            with fixture(self.cache, self.work, self.seed):
+                self.fail('checksum mismatch accepted')
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_changed_seal(self):
+        for change in ('copy', 'rewrite', 'config', 'runtime', 'partial'):
+            with self.subTest(change=change), fixture(self.cache, self.work, self.seed) as arm:
+                arm.run(ARGS, self.root / change, mode='build', runtime=self.runtime, timeout=10)
+                db = arm.store
+                if change == 'copy':
+                    shutil.copy2(db / 'values/data.mdb', db / 'new')
+                    (db / 'new').replace(db / 'values/data.mdb')
+                elif change == 'rewrite':
+                    (db / 'adjacency.snapshot').write_bytes(b'changed')
+                elif change == 'config':
+                    (db / 'config.ttl').write_text('different')
+                elif change == 'partial':
+                    (db / '.adjacency.snapshot.meta.part').write_bytes(b'partial')
+                runtime = dict.fromkeys(self.runtime, 'b' * 64) if change == 'runtime' else self.runtime
+                with self.assertRaises(ValueError):
+                    arm.run(ARGS, self.root / 'bad', mode='restore', runtime=runtime, timeout=10)
+                self.assertFalse((self.root / 'bad').exists())
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_refuse_rebuild_or_nonzero_exit(self):
+        for action, error in [('fail', subprocess.CalledProcessError), ('sleep', subprocess.TimeoutExpired),
+                              ('scan', ValueError)]:
+            cmd = tuple(action if s == 'ok' else s for s in ARGS)
+            with self.subTest(action=action), self.assertRaises(error):
+                with fixture(self.cache, self.work, self.seed) as arm:
+                    arm.run(cmd, self.root / action, mode='build', runtime=self.runtime,
+                            timeout=0.3 if action == 'sleep' else 10)
+                    arm.run(cmd, self.root / 'unexpected', mode='restore', runtime=self.runtime, timeout=10)
+            self.assertEqual([], list(self.work.iterdir()))
+
+
+if __name__ == '__main__':
+    unittest.main()

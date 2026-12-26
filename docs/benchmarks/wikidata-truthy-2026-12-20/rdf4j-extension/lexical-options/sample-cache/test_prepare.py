@@ -1,11 +1,13 @@
 """Toy inputs only. Exercise the real scanner and gzip stream."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import prepare
 import seed_cache as seeds
@@ -102,6 +104,56 @@ class Trial(unittest.TestCase):
         self.assertEqual((store / 'values/data.mdb').read_bytes(), b'toy')
         with self.trial('ten') as path:
             self.assertFalse((path / 'spoc-posc').exists())
+
+    def test_adjacency_requires_pinned_seed_and_reader(self):
+        target = self.root / 'trial'
+        profile = self.root / 'reader.json'
+        seeds.emit(profile, {'schema': 0})
+        args = [str(self.cache), str(target), 'one', '--verify-adjacency', str(profile)]
+        with self.assertRaises(SystemExit):
+            prepare._main(args + ['--fresh-import'], self.pins)
+        loader = self.root / 'loader.json'
+        seeds.emit(loader, {'jarSha256': '1' * 64})
+        with self.assertRaisesRegex(ValueError, 'unsupported qualification profile'):
+            prepare._main(args + ['--loader-pin', str(loader), '--seed-sha256', '2' * 64], self.pins)
+        self.assertFalse(target.exists())
+
+    def test_reject_old_reader_and_incomplete_restore(self):
+        from verify_adjacency import _coverage, _extract
+        binary = io.BytesIO()
+        with zipfile.ZipFile(binary, 'w') as jar:
+            jar.writestr('org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyStore.class', b'legacy')
+        boot = self.root / 'server.jar'
+        with zipfile.ZipFile(boot, 'w') as archive:
+            archive.writestr('BOOT-INF/lib/rdf4j-sail-lmdb-1.jar', binary.getvalue())
+        with self.assertRaisesRegex(ValueError, 'mandatory restore'):
+            _extract(boot, self.root)
+        log = self.root / 'restore.log'
+        for state in ('building, lexicalPages=2/2', 'restored, lexicalPages=1/2', 'restored, lexicalPages=0/0'):
+            log.write_text('Published in-memory adjacency structures: lexical=' + state)
+            with self.assertRaises(ValueError):
+                _coverage(log)
+        log.write_text('Published in-memory adjacency structures: lexical=restored, lexicalPages=2/2')
+        self.assertEqual(_coverage(log), 2)
+
+    def test_session_checks_counts_processors_and_identity(self):
+        from verify_adjacency import _session
+        db, log = self.root / 'db', self.root / 'log'
+        for key in ('triples/data.mdb', 'values/data.mdb', 'adjacency.snapshot', 'adjacency.snapshot.meta'):
+            p = db / key
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'fixture')
+        row = ('Verified closed sample statements=3 restored=false processors=3 visits=6 '
+               'readyNs=1 queryNs=2 writerWaitNs=3 closeNs=4 elapsedNs=10')
+        log.write_text(row)
+        observed = _session(db, log, 3, 3, False)
+        self.assertEqual(observed['elapsedNs'], 10)
+        self.assertEqual(observed['image']['adjacency.snapshot'], seeds.identity(db / 'adjacency.snapshot'))
+        self.assertEqual(observed['native'][1], seeds.identity(db / 'triples/data.mdb')[:2])
+        for token in ('processors=3', 'visits=6', 'elapsedNs=10'):
+            log.write_text(row.replace(token, token + '0'))
+            with self.assertRaises(ValueError):
+                _session(db, log, 3, 3, False)
 
     def test_cli_publishes_verified_handoff_only(self):
         target = self.root / 'trial'

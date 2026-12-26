@@ -106,7 +106,11 @@ def _main(argv, pins):
     mode.add_argument('--fresh-import', action='store_true')
     mode.add_argument('--loader-pin', type=Path)
     parser.add_argument('--seed-sha256')
+    parser.add_argument('--verify-adjacency', type=Path, metavar='PROFILE',
+                        help='check build and scan-free restore on a private seed clone, retaining only evidence')
     args = parser.parse_args(argv)
+    if args.verify_adjacency and not args.loader_pin:
+        parser.error('--verify-adjacency requires a pinned seed')
     if bool(args.loader_pin) != bool(args.seed_sha256):
         parser.error('supply --loader-pin and --seed-sha256 together')
     loader = None
@@ -114,6 +118,10 @@ def _main(argv, pins):
         require(0 < samples.identity(args.loader_pin)[2] < 65536, 'loader pin size')
         loader = json.loads(args.loader_pin.read_bytes(), object_pairs_hook=samples.unique)
         require(isinstance(loader, dict), 'loader identity')
+    if args.verify_adjacency:
+        from verify_adjacency import verify
+        verify(args, pins[args.dose], loader)
+        return
     with _trial(args.cache, args.new_trial, args.dose, pins, loader=loader,
                 seed_sha256=args.seed_sha256, keep=True) as target:
         print(target / 'handoff.json')

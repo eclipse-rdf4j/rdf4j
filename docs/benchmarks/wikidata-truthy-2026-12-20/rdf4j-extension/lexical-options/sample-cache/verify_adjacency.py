@@ -1,0 +1,123 @@
+# Copyright (c) 2026 Eclipse RDF4J contributors.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Optional stopped-pair qualification for sample-cache/prepare.py."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+import seed_cache as seeds
+import truthy_samples as samples
+from truthy_samples import require
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE.parents[5] / 'scripts'))
+try:
+    from lmdb_fixture import Seed, fixture
+finally:
+    sys.path.pop(0)
+
+
+def _extract(boot, folder):
+    # Unpack only the independently pinned reader's library jars. No server process is started.
+    jars = []
+    with zipfile.ZipFile(boot) as archive:
+        for name in archive.namelist():
+            if re.fullmatch(r'BOOT-INF/lib/[^/]+\.jar', name):
+                path = folder / Path(name).name
+                require(os.pathsep not in str(path), 'invalid classpath entry')
+                with archive.open(name) as source, path.open('xb') as dest:
+                    shutil.copyfileobj(source, dest)
+                jars.append(path)
+    lmdb = [p for p in jars if re.fullmatch(r'rdf4j-sail-lmdb-[0-9].*\.jar', p.name)]
+    require(len(lmdb) == 1, 'missing or ambiguous LMDB reader')
+    with zipfile.ZipFile(lmdb[0]) as module:
+        ns = 'org/eclipse/rdf4j/sail/lmdb/LmdbDirectAdjacencyStore'
+        require(b'rdf4j.lmdb.directAdjacency.snapshot.requireRestore' in module.read(ns + '.class')
+                and b'Required LMDB adjacency checkpoint unavailable' in module.read(ns + '$IndexOps.class'),
+                'reader lacks mandatory restore support')
+    return jars
+
+
+def _coverage(log):
+    with log.open(errors='replace') as stream:
+        publications = [line for line in stream if 'Published in-memory adjacency structures:' in line]
+    require(len(publications) == 1 and 'lexical=restored,' in publications[0], 'no restored lexical publication')
+    counts = re.findall(r'\blexicalPages=(\d+)/(\d+)\b', publications[0])
+    require(len(counts) == 1 and int(counts[0][0]) == int(counts[0][1]) > 0, 'incomplete lexical restore')
+    return int(counts[0][0])
+
+
+def _session(db, log, count, processors, restore):
+    with log.open(errors='replace') as stream:
+        rows = [line for line in stream if line.startswith('Verified closed sample ')]
+    require(len(rows) == 1, 'missing closed sample evidence')
+    row = dict(re.findall(r'([a-zA-Z]+)=(\d+)\b', rows[0]))
+    metrics = {k: int(row[k]) for k in ('statements', 'processors', 'visits', 'readyNs', 'queryNs',
+                                        'writerWaitNs', 'closeNs', 'elapsedNs')}
+    require(metrics['statements'] == count and metrics['processors'] == processors
+            and metrics['visits'] == (0 if restore else 2 * count)
+            and metrics['elapsedNs'] == sum(metrics[k] for k in ('readyNs', 'queryNs', 'writerWaitNs', 'closeNs')),
+            'unexpected sample observations')
+    native = [db, db / 'triples/data.mdb', db / 'values/data.mdb']
+    metrics['native'] = [[p.stat().st_dev, p.stat().st_ino] for p in native]
+    metrics['image'] = {k: seeds.identity(db / k) for k in ('adjacency.snapshot', 'adjacency.snapshot.meta')}
+    return metrics
+
+
+def verify(args, sample, loader):
+    profile = args.verify_adjacency
+    require(0 < seeds.identity(profile)[2] < 65536, 'qualification profile size')
+    plan = json.loads(profile.read_bytes(), object_pairs_hook=samples.unique)
+    require(isinstance(plan, dict) and plan.get('schema') == 1, 'unsupported qualification profile')
+    require(all(type(plan[k]) is int and plan[k] > 0 for k in
+                ('storedStatements', 'persistedValues', 'heapMiB', 'adjacencyMiB', 'timeoutSeconds')),
+            'missing qualification limit or count')
+    processors = plan.get('processors', 2)
+    require(type(processors) is int and processors > 0, 'positive processor count required')
+    require(not any(os.getenv(k) for k in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS')),
+            'unexpected JVM option override')
+    seed = Seed(args.dose, args.seed_sha256, loader, sample['sample_sha256'], sample['selected'],
+                plan['storedStatements'], plan['persistedValues'])
+    boot, jdk = Path(plan['bootJar']), Path(plan['jdk'])
+    probe = _HERE / 'SampleAdjacency.java'
+    runtime = {boot: plan['bootSha256'], jdk / 'release': plan['jdkReleaseSha256'], probe: seeds.sha(probe)}
+    require(all(seeds.sha(p) == sha for p, sha in runtime.items()), 'wrong benchmark reader or runtime')
+    out = args.new_trial
+    require(args.cache.resolve(strict=True) == args.cache and out.parent.resolve(strict=True) == out.parent
+            and samples.disjoint(args.cache, out), 'independent output directory required')
+    require(shutil.disk_usage(out.parent).free > 256 * seeds.GIB, 'disk headroom')
+    out.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(dir=out, prefix='reader-') as tmp:
+        folder = Path(tmp)
+        jars = _extract(boot, folder)
+        runtime.update((jar, seeds.sha(jar)) for jar in jars)
+        cp = os.pathsep.join(map(str, [folder, *jars]))
+        with (out / 'compile.log').open('xb') as log:
+            subprocess.run([jdk / 'bin/javac', '--release', '25', '-proc:none', '-J-XX:ActiveProcessorCount=2',
+                            '-J-Djava.io.tmpdir=' + tmp, '-cp', cp, '-d', folder, probe],
+                           check=True, timeout=90, stdout=log, stderr=subprocess.STDOUT)
+        compiled = folder / 'org/eclipse/rdf4j/sail/lmdb/SampleAdjacency.class'
+        runtime[compiled] = seeds.sha(compiled)
+        command = [jdk / 'bin/java', f'-Xmx{plan["heapMiB"]}m', f'-XX:ActiveProcessorCount={processors}',
+                   '--enable-native-access=ALL-UNNAMED',
+                   '-Djava.io.tmpdir=' + tmp, '{snapshot}', '-cp', cp, 'org.eclipse.rdf4j.sail.lmdb.SampleAdjacency',
+                   '{store}', seed.stored, plan['adjacencyMiB'], plan['timeoutSeconds'], processors]
+        sessions = {}
+        with fixture(args.cache, out, seed) as arm:
+            for mode in ('build', 'restore'):
+                arm.run(command, out / (mode + '.log'), mode=mode, runtime=runtime, timeout=plan['timeoutSeconds'])
+                sessions[mode] = _session(arm.store, out / (mode + '.log'), seed.stored, processors, mode == 'restore')
+            require(all(sessions['build'][k] == sessions['restore'][k] for k in ('native', 'image')),
+                    'different native pair or image')
+            pages = _coverage(out / 'restore.log')
+            hashes = {name: seeds.sha(arm.store / name) for name in ('adjacency.snapshot', 'adjacency.snapshot.meta')}
+    seeds.emit(out / 'checkpoint.json', dict(dose=args.dose, manifest=seed.manifest_sha256,
+               reader=plan['bootSha256'], statements=seed.stored, restoredPages=pages, hashes=hashes,
+               processors=processors, sessions=sessions, observedRestores=1, lastSealVerified=False))
+    print(out / 'checkpoint.json')

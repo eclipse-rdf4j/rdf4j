@@ -1,0 +1,69 @@
+# Reuse a closed LMDB seed in a focused test or benchmark
+
+[The fixture helper](lmdb_fixture.py) gives each arm its own APFS clone of a verified format-10
+`spoc,posc` seed. An arm can build a checkpoint, stop, and require a scan-free restore on **that
+same native pair**. Use a new arm for each test, implementation or configuration. No shared writeable
+cache, global Maven property or change to ordinary test selection is needed.
+
+Use Python 3.10+ on macOS, a trusted foreground command and a dedicated single-threaded coordinator.
+The coordinator needs permission to run `/usr/sbin/lsof`. Keep the cache and work directory on the
+same APFS volume, using separate absolute paths without symlinks. The example assumes a script
+beside this helper, a frozen benchmark JAR and independent trusted pins. Never compute the expected
+pins from the cache being checked.
+
+```python
+from lmdb_fixture import Seed, fixture
+
+seed = Seed(dose, manifest_sha256, loader_identity, sample_sha256,
+            parsed_statements, stored_statements, persisted_values) if reuse else None
+with fixture(cache, work, seed) as arm:
+    if arm is None:
+        run_fresh_import_test()
+    else:
+        # The harness takes the store as its last argument and waits for a clean repository shutdown.
+        command = [java, '--enable-native-access=ALL-UNNAMED', '{snapshot}',
+                   '-jar', harness, '{store}']
+        runtime = {harness: harness_sha256, jdk_release: release_sha256}
+        arm.run(command, reports / 'first.log', mode='build', runtime=runtime, timeout=600)
+        arm.run(command, reports / 'reopen.log', mode='restore', runtime=runtime, timeout=120)
+```
+
+Use the `one` or `ten` seed under `cache/seeds/<dose>/` described by the
+[whole-subject preparation guide](../docs/benchmarks/wikidata-truthy-2026-12-20/rdf4j-extension/lexical-options/sample-cache/README.md).
+Keep the manifest SHA-256 and loader identity from the approved capture alongside the independently
+pinned sample digest and counts. The manifest covers the exact load options and repository inventory.
+The helper checks the identity and checksums on the private copy without opening the original in RDF4J.
+This can warm the filesystem cache. Measure input preparation separately.
+
+Pass `None` to skip all reuse and run your own fresh import. An invalid requested seed or runtime
+raises an error. Never silently switch a failed restore to a fresh build. Use `mode='seed'` for a
+single command with snapshots disabled. In that mode the helper verifies process exit and closed
+files. The test itself must assert results and perform its own route checks. For a focused
+`mvnf` run, select exactly one fixture-aware method, retain the verify log, and pass the two
+expanded system properties after `--`. A wrapper must forward the store path to that method,
+stream its Java logs and await every fork. Ordinary tests do not consume this fixture automatically.
+
+## Contract for the caller
+
+* Use a dedicated process group without daemons, background writers or detached children. Supply an
+  argument list, never a shell string. Supply one `{store}` argument and one `{snapshot}` argument.
+  The latter expands into two Java system properties controlling snapshot creation and required restore.
+  Avoid hidden overrides from argument files or environment variables. Pin all relevant reader artifacts,
+  runtime release files and external configuration in the nonempty `runtime` map using absolute paths
+  and SHA-256. The helper verifies these before and after the command.
+* Use fresh absolute log paths outside the cache and the private trial. Enable INFO logs for
+  `LmdbDirectAdjacencyStore` and `LmdbAdjacencyCheckpoint`. Wait for publication and save before
+  shutting down. Require a zero exit code. Test query answers independently. Keep the seed content
+  unchanged in paired runs. The helper accepts only a base image and descriptor with zero replay.
+  Repaired posting companions, write workloads and permanent full-dataset pairs need separate supervisors.
+* A successful first process yields only a candidate image. The next open requires the engine's own
+  clean-close proof, matching file identities, settings, descriptor and payload hashes, one restore
+  and zero source visits. Any failed command ends reuse. No checkpoint is copied between native pairs.
+* Leave more than 256 GiB free. The helper checks the disk floor around cloning and while the child
+  runs. Use storage limits appropriate to the workload. Keep all work within the context manager.
+  Normal return, failure, timeout and ordinary termination dispose of owned temporary files after the
+  child group exits. Unknown group status or replaced directory identity prevents deletion. A forced
+  kill of the coordinator cannot execute cleanup. Inspect that individual trial before recovery.
+
+Run `python3 -I -B scripts/test_lmdb_fixture.py -v` from the repository root for disposable checks.
+The cloning tests require APFS and run against tiny synthetic files.
