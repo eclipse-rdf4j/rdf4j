@@ -329,30 +329,75 @@ class NativeExpressionDomainPolicyTest {
 		assertThat(emitted).isEqualTo(texts.size());
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void reorderedBatchSelectionDoesNotInheritAProducerOrderProof(boolean encounterOrderRequired) throws Exception {
+		try (var fixture = new NativeRowTermDomainExecutionTest.Fixture("ordinal", "left", "right", "result")) {
+			var filter = fixture.countedFilter(new FunctionCall(FN.CONTAINS.stringValue(),
+					Var.of("left"), Var.of("right")));
+			var row = automaticRow(fixture);
+			row.encounterOrderRequired = encounterOrderRequired;
+			// VALUES has four ordered runs of 32. Even lanes followed by odd lanes give eight runs in the batch.
+			var values = new ValuesRow[128];
+			for (int i = 0; i < values.length; i++) {
+				values[i] = fixture.values(i, i < 64 ? "α😀" : "shared", i % 64 < 32 ? "😀" : "s");
+			}
+			var batch = batch(values);
+			for (int i = 0; i < values.length; i++) {
+				batch.selection[i] = 2 * (i % 64) + i / 64;
+			}
+			// Only the first and last pairs match. Their surviving physical lanes must keep selection order.
+			int[] expected = Arrays.stream(batch.selection).filter(lane -> lane < 32 || lane >= 96).toArray();
+			long hits = NativeExpressionDomain.HITS.get();
+			try (var cursor = new FilterCursor(SlotPlan.values(values).open(row), current -> {
+				assertThat(current.expressionDomainDecision(filter, filter.scalarPlan()).mode)
+						.isEqualTo(NativeExpressionDomainPolicy.Mode.LAST_TUPLE);
+				assertThat(filter.groupLabels(batch, batch.selection, values.length, current))
+						.isEqualTo(!encounterOrderRequired);
+				assertThat(filter.selectBatch(batch, batch.selection, values.length, current)).isEqualTo(64);
+				return true;
+			}, row)) {
+				assertTrue(row.advance(cursor));
+			}
+			assertThat(batch.selection).startsWith(expected);
+			assertThat(NativeExpressionDomain.HITS.get()).isEqualTo(hits);
+			// The independent exact-pair table needs four evaluations. Inheriting LAST_TUPLE would give eight.
+			assertThat(fixture.evaluations).hasValue(encounterOrderRequired ? 128 : 4);
+		}
+	}
+
 	@Test
-	void reorderedBatchSelectionDoesNotInheritAProducerOrderProof() {
+	void reversedSelectionReusesOnlyTheFourExactPairsWithinTheBatch() {
 		try (var fixture = new NativeRowTermDomainExecutionTest.Fixture("ordinal", "left", "right", "result")) {
 			LmdbNativeCompiledBoolean filter = fixture.countedFilter(new FunctionCall(FN.CONTAINS.stringValue(),
 					new FunctionCall(FN.CONCAT.stringValue(), Var.of("left"), Var.of("right")), Var.of("right")));
-			NativeBatch batch = new NativeBatch(4, 128);
-			Arrays.fill(batch.slots, LmdbNativeAggregateCompiler.UNKNOWN);
-			List<ValuesRow> values = fixture.repeatedRows();
-			for (int index = 0; index < values.size(); index++) {
-				ValuesRow value = values.get(index);
-				for (int cell = 0; cell < value.slots.length; cell++) {
-					batch.set(value.slots[cell], index, value.values[cell]);
-				}
-			}
-			batch.finishRows(values.size());
+			var batch = batch(fixture.repeatedRows().toArray(ValuesRow[]::new));
 			for (int index = 0; index < 128; index++) {
 				batch.selection[index] = 127 - index;
 			}
-			assertThat(filter.selectBatch(batch, batch.selection, 128, automaticRow(fixture))).isEqualTo(128);
+			var row = automaticRow(fixture);
+			long hits = NativeExpressionDomain.HITS.get();
+			assertThat(filter.groupLabels(batch, batch.selection, 128, row)).isTrue();
+			assertThat(filter.selectBatch(batch, batch.selection, 128, row)).isEqualTo(128);
 			for (int index = 0; index < 128; index++) {
 				assertThat(batch.selection[index]).isEqualTo(127 - index);
 			}
-			assertThat(fixture.evaluations).hasValue(128);
+			assertThat(fixture.evaluations).hasValue(4);
+			assertThat(NativeExpressionDomain.HITS.get()).isEqualTo(hits);
 		}
+	}
+
+	private static NativeBatch batch(ValuesRow[] values) {
+		var batch = new NativeBatch(4, values.length);
+		Arrays.fill(batch.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		for (int index = 0; index < values.length; index++) {
+			ValuesRow value = values[index];
+			for (int cell = 0; cell < value.slots.length; cell++) {
+				batch.set(value.slots[cell], index, value.values[cell]);
+			}
+		}
+		batch.finishRows(values.length);
+		return batch;
 	}
 
 	@Test

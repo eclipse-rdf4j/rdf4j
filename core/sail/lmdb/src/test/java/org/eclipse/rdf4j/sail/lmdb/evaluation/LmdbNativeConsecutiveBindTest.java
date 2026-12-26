@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryResults;
@@ -22,6 +23,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -35,17 +37,17 @@ class LmdbNativeConsecutiveBindTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
-	void generatedSliceSpansExtensions(@TempDir File directory) {
+	void generatedSliceSpansExtensions(@TempDir File directory) throws IOException {
 		checkExtensions(directory, "irKernel", "Generated");
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
-	void interpretedSliceSpansExtensions(@TempDir File directory) {
+	void interpretedSliceSpansExtensions(@TempDir File directory) throws IOException {
 		checkExtensions(directory, "irKernelInterpreted", "Interpreted");
 	}
 
-	private static void checkExtensions(File directory, String path, String tier) {
+	private static void checkExtensions(File directory, String path, String tier) throws IOException {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false)
@@ -60,14 +62,30 @@ class LmdbNativeConsecutiveBindTest {
 			var graph = vf.createIRI("urn:g");
 			for (var connection : List.of(actual, generic)) {
 				connection.begin();
-				for (int i = 100; i < 228; i++) {
-					var value = vf.createLiteral("item" + i);
+				// The root must span pages even on a single build worker.
+				for (int i = 10_000; i < 20_000; i++) {
+					var value = vf.createLiteral("id" + i);
 					connection.add(owner, label, value);
 					connection.add(owner, label, value, graph);
 				}
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// The build can cut between neighbors or between the contexts of a single neighbor.
+			// The last quad and the next three always span three physical neighbor fragments.
+			long offset;
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				try (var probe = source.newProbe();
+						var view = probe.adjacency(source.idOf(label), true);
+						var pages = view.openPageCursor()) {
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.quadCount()).isPositive();
+					offset = pages.quadCount() - 1;
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.quadCount()).isGreaterThanOrEqualTo(3L);
+				}
+			}
 			String body = " WHERE { ?s <urn:label> ?o BIND(STRLEN(STR(?s)) AS ?m) ";
 			long firstFragments = 0L;
 			for (int limit : List.of(1, 4)) {
@@ -76,7 +94,7 @@ class LmdbNativeConsecutiveBindTest {
 						"SELECT (STRLEN(STR(?s)) AS ?m) (STRLEN(?o) AS ?n) WHERE { ?s <urn:label> ?o",
 						"SELECT ?m ?n" + body + "BIND(STRLEN(?o) AS ?n)",
 						"SELECT ?m (STRLEN(?o) AS ?n)" + body)) {
-					String query = projection + " } OFFSET 193 LIMIT " + limit;
+					String query = projection + " } OFFSET " + offset + " LIMIT " + limit;
 					var prepared = (SailTupleQuery) actual.prepareTupleQuery(query);
 					prepared.setLmdbResultCacheRequested(false);
 					try (var rows = generic.prepareTupleQuery(query).evaluate(); var result = prepared.evaluate()) {
@@ -99,7 +117,7 @@ class LmdbNativeConsecutiveBindTest {
 						flatFragments = fragments;
 					}
 					assertThat(fragments).isEqualTo(flatFragments);
-					// The four-row window spans three neighbors and crosses a root fragment boundary.
+					// The four-row window crosses a continuation after its first row.
 					if (limit == 1) {
 						firstFragments = fragments;
 					} else {
