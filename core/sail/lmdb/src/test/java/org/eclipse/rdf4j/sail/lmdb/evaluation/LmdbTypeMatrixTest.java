@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -48,10 +49,12 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeProposalFeatures;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -62,6 +65,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -131,8 +135,6 @@ public class LmdbTypeMatrixTest {
 		captureProperty("rdf4j.lmdb.parallel.minWorkEstimate");
 		captureProperty("rdf4j.lmdb.parallel.startupWork");
 		captureProperty("rdf4j.lmdb.irAggregateParallel.enabled");
-		captureProperty("rdf4j.lmdb.costCalibration.enabled");
-		captureProperty("rdf4j.lmdb.adaptiveProbe.enabled");
 		captureProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled");
 		captureProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY);
 		captureProperty(SYNOPSIS_PROPERTY);
@@ -414,19 +416,19 @@ public class LmdbTypeMatrixTest {
 		Expected expected = openRepository(4000, true);
 		AtomicLong parallelMorsels = metric("PARALLEL_ADJACENCY_MORSELS");
 		long before = parallelMorsels.get();
+		// the parallel IR rung pays one worker start per worker, which the structural type-matrix specialist does
+		// not; this test is about the parallel IR rung, so it forces the tier it names
+		String route = janinoEnabled ? "irAggregateTypeMatrixParallel" : "irAggregateTypeMatrixParallelInterpreted";
 
-		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links", route)).isEqualTo(expected.linkage);
 		assertThat(parallelMorsels.get())
 				.as("projection-free linkage should schedule disjoint predicate/root windows")
 				.isGreaterThan(before);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			String telemetry = connection.prepareTupleQuery(LINKAGE_MATRIX)
-					.explain(Explanation.Level.Telemetry)
-					.toString();
+			String telemetry = telemetry(connection, LINKAGE_MATRIX, route);
 			assertThat(telemetry)
 					.as("the type-matrix algorithm must be represented and executed by the native IR")
-					.contains("nativeExecutionPath=" + (janinoEnabled ? "irAggregateTypeMatrixParallel"
-							: "irAggregateTypeMatrixParallelInterpreted"))
+					.contains("nativeExecutionPath=" + route)
 					.contains("nativeIrSelectedOperatorActual=TypeMatrixAggregate")
 					.matches("(?s).*nativeIrParallelPartitionCountActual=(?:[2-9]|[1-9][0-9]+).*")
 					.matches("(?s).*nativeIrParallelWorkersStartedActual=(?:[2-9]|[1-9][0-9]+).*")
@@ -439,6 +441,121 @@ public class LmdbTypeMatrixTest {
 		}
 	}
 
+	@Test
+	public void parallelTypeMatrixMergeIsPricedByTheGroupDomainNotTheJoinedRows() {
+		enableTypeMatrixIr(true);
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		System.setProperty("rdf4j.lmdb.parallel.threads", "4");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		openRepository(4000, true);
+		Map<String, Map<String, Double>> features;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			features = NativeProposalFeatures.offering(prepare(connection, USAGE_MATRIX, null)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode(), "irAggregateTypeMatrixParallel");
+		}
+		Map<String, Double> parallel = features.get("irAggregateTypeMatrixParallel");
+		// Both serial implementations traverse the same edge and type planes. The parallel tier
+		// must also price its share of that traversal, independently of the group merge below.
+		Double traversal = features.get("typeMatrix").get("INTERPRETED_ROW");
+		assertThat(traversal).as("estimated matrix traversal: %s", features).isFinite().isPositive();
+		assertThat(features.get("irAggregateTypeMatrix").get("GENERATED_ROW")).isEqualTo(traversal);
+		assertThat(parallel.get("GENERATED_ROW")).isFinite().isPositive();
+		// the workers' partial tables hold at most one group per (type, predicate) pair: ten types (Person, Employee,
+		// Place, T0..T6) by ten predicates, merged from three of the four workers. The merge used to be priced per
+		// joined row (the analytics theme's usage matrix quoted 44 billion group updates and lost to the serial
+		// kernel at 8x, 2026-11-03)
+		assertThat(parallel.getOrDefault("GROUP_UPDATE", 0D)).as("parallel merge: %s", features)
+				.isLessThanOrEqualTo(10D * 10D * 3D);
+	}
+
+	@ParameterizedTest(name = "generated={0}, parallel={1}")
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void filteredTypeMatrixReusesPredicateDictionaryReader(boolean generated, boolean parallel) {
+		String nativeEnabled = "rdf4j.lmdb.nativeQueryEngine.enabled";
+		captureProperty(nativeEnabled);
+		enableTypeMatrixIr(generated);
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		System.setProperty("rdf4j.lmdb.parallel.threads", parallel ? "2" : "1");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", parallel ? "2" : "1");
+
+		int predicateCount = 64;
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc,psoc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setValueOverlayEnabled(false));
+		repository = new SailRepository(store);
+		String query = LINKAGE_MATRIX.replace("?p != rdf:type",
+				"STRSTARTS(LCASE(STR(?p)), \"" + EX + "keep\")");
+		String route = "irAggregateTypeMatrix" + (parallel ? "Parallel" : "") + (generated ? "" : "Interpreted");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			seedPredicateFilterMatrix(connection, predicateCount);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+					.as(store.getDirectAdjacencyReadinessDescription())
+					.isTrue();
+			System.setProperty(nativeEnabled, "false");
+			SailTupleQuery reference = prepare(connection, query, null);
+			reference.setIncludeInferred(false);
+			reference.setLmdbResultCacheRequested(false);
+			var expected = QueryResults.asList(reference.evaluate());
+			assertThat(expected).hasSize(2);
+
+			System.setProperty(nativeEnabled, "true");
+			SailTupleQuery nativeQuery = prepare(connection, query, route);
+			nativeQuery.setIncludeInferred(false);
+			nativeQuery.setLmdbResultCacheRequested(false);
+			AtomicInteger admissions = new AtomicInteger();
+			Thread coordinator = Thread.currentThread();
+			NativeQuerySourceAccess.setDictionaryAdmissionObserver(store, () -> {
+				if (Thread.currentThread() == coordinator) {
+					admissions.incrementAndGet();
+				}
+			});
+			long readsBefore = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+			long reads;
+			try {
+				assertThat(QueryResults.asList(nativeQuery.evaluate())).containsExactlyElementsOf(expected);
+				reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - readsBefore;
+			} finally {
+				NativeQuerySourceAccess.setDictionaryAdmissionObserver(store, null);
+			}
+			String executed = nativeQuery.explain(Explanation.Level.Telemetry).toString();
+			assertThat(executed).containsPattern("nativeExecutionPath=" + route + "\\b")
+					.contains("nativeIrSelectedOperatorActual=TypeMatrixAggregate");
+			if (parallel) {
+				assertThat(executed)
+						.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=(?:[2-9]|[1-9][0-9]+)\\b");
+			}
+			System.out.printf("%s used %d dictionary admissions for %d raw payload reads%n",
+					route, admissions.get(), reads);
+			assertThat(reads).as("one lexical predicate input per distinct edge predicate")
+					.isGreaterThanOrEqualTo(predicateCount);
+			assertThat(admissions.get()).as("%s coordinator dictionary admissions", route)
+					.isPositive()
+					.isLessThan(predicateCount / 4);
+		}
+	}
+
+	private static void seedPredicateFilterMatrix(SailRepositoryConnection connection, int predicateCount) {
+		ValueFactory factory = connection.getValueFactory();
+		IRI person = factory.createIRI(EX, "Person");
+		IRI employee = factory.createIRI(EX, "Employee");
+		IRI place = factory.createIRI(EX, "Place");
+		IRI target = factory.createIRI(EX, "target");
+		connection.begin();
+		connection.add(target, RDF.TYPE, place);
+		for (int i = 0; i < 32; i++) {
+			IRI source = factory.createIRI(EX, "source" + i);
+			connection.add(source, RDF.TYPE, i % 2 == 0 ? person : employee);
+			for (int p = 0; p < predicateCount; p++) {
+				IRI predicate = factory.createIRI(EX, (p % 2 == 0 ? "KEEP" : "drop") + p);
+				connection.add(source, predicate, target);
+			}
+		}
+		connection.commit();
+	}
+
 	private static void enableTypeMatrixIr(boolean janinoEnabled) {
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(janinoEnabled));
 		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
@@ -448,8 +565,6 @@ public class LmdbTypeMatrixTest {
 		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
 		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
 		System.setProperty("rdf4j.lmdb.irAggregateParallel.enabled", "true");
-		System.setProperty("rdf4j.lmdb.costCalibration.enabled", "false");
-		System.setProperty("rdf4j.lmdb.adaptiveProbe.enabled", "false");
 	}
 
 	@ParameterizedTest(name = "serialJaninoEnabled={0}")
@@ -459,17 +574,16 @@ public class LmdbTypeMatrixTest {
 		System.setProperty("rdf4j.lmdb.parallel.threads", "1");
 		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "1");
 		Expected expected = openRepository(0, true);
+		// the serial IR tier quotes the same price as the structural type-matrix specialist and the tie goes to
+		// the specialist; this test is about the IR tier, so it forces the tier it names
+		String expectedPath = janinoEnabled ? "irAggregateTypeMatrix" : "irAggregateTypeMatrixInterpreted";
 
-		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(expected.usage);
-		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements", expectedPath)).isEqualTo(expected.usage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links", expectedPath))
+				.isEqualTo(expected.linkage);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			String usageTelemetry = connection.prepareTupleQuery(USAGE_MATRIX)
-					.explain(Explanation.Level.Telemetry)
-					.toString();
-			String linkageTelemetry = connection.prepareTupleQuery(LINKAGE_MATRIX)
-					.explain(Explanation.Level.Telemetry)
-					.toString();
-			String expectedPath = janinoEnabled ? "irAggregateTypeMatrix" : "irAggregateTypeMatrixInterpreted";
+			String usageTelemetry = telemetry(connection, USAGE_MATRIX, expectedPath);
+			String linkageTelemetry = telemetry(connection, LINKAGE_MATRIX, expectedPath);
 			assertThat(usageTelemetry)
 					.contains("nativeExecutionPath=" + expectedPath)
 					.contains("nativeIrSelectedOperatorActual=TypeMatrixAggregate");
@@ -903,14 +1017,32 @@ public class LmdbTypeMatrixTest {
 	}
 
 	private Map<String, Long> matrix(String query, String key1, String key2, String countBinding) {
+		return matrix(query, key1, key2, countBinding, null);
+	}
+
+	private Map<String, Long> matrix(String query, String key1, String key2, String countBinding,
+			String forcedStrategy) {
 		Map<String, Long> counts = new HashMap<>();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
-			for (BindingSet bs : QueryResults.asList(conn.prepareTupleQuery(query).evaluate())) {
+			for (BindingSet bs : QueryResults.asList(prepare(conn, query, forcedStrategy).evaluate())) {
 				counts.put(bs.getValue(key1).stringValue() + "|" + bs.getValue(key2).stringValue(),
 						((Literal) bs.getValue(countBinding)).longValue());
 			}
 		}
 		return counts;
+	}
+
+	private static String telemetry(SailRepositoryConnection connection, String query, String forcedStrategy) {
+		return prepare(connection, query, forcedStrategy).explain(Explanation.Level.Telemetry).toString();
+	}
+
+	private static SailTupleQuery prepare(SailRepositoryConnection connection, String query,
+			String forcedStrategy) {
+		SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+		if (forcedStrategy != null) {
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+		}
+		return prepared;
 	}
 
 	private static AtomicLong metric(String name) throws ReflectiveOperationException {

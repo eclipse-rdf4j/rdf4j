@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -38,6 +39,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -304,6 +306,47 @@ class LmdbGrowthCapacityTest {
 	}
 
 	@Test
+	@Timeout(value = 10, unit = TimeUnit.SECONDS)
+	void bufferedNamespaceWarningReopensAdmissionBeforePrepare(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
+				.setTripleDBSize(4096L * 64L)
+				.setValueDBSize(4096L * 64L);
+		LmdbStore store = new LmdbStore(dataDir, config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection writer = repository.getConnection()) {
+			LmdbSailStore backingStore = store.getBackingStore();
+			long initialSize = mapSize(backingStore, "tripleStore");
+			String namespace = "urn:buffered:" + "n".repeat(Math.toIntExact(initialSize));
+			long episodes = backingStore.growthMetricsSnapshot().growthEpisodes();
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			writer.setNamespace("growth", namespace);
+			// Removing an absent prefix issues an unestimated write warning without changing the expected data.
+			writer.removeNamespace("missing");
+			assertTrue(backingStore.growthMetricsSnapshot().growthEpisodes() > episodes,
+					"the buffered namespace must trigger a growth warning");
+
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+			while (backingStore.growthAdmissionClosed() && System.nanoTime() - deadline < 0) {
+				Thread.yield();
+			}
+			assertFalse(backingStore.growthAdmissionClosed(),
+					"the warning must complete while the unread writer is still buffering");
+			try (RepositoryConnection reader = repository.getConnection()) {
+				assertNull(reader.getNamespace("growth"), "growth must not publish the buffered namespace");
+			}
+			assertTrue(writer.isActive());
+			writer.commit();
+			assertTrue(mapSize(backingStore, "tripleStore") > initialSize);
+			try (RepositoryConnection reader = repository.getConnection()) {
+				assertEquals(namespace, reader.getNamespace("growth"));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void bufferedStatementAndNamespacePublicationGrowTheRequiredMaps(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setTripleDBSize(4096L * 64L)
@@ -319,7 +362,7 @@ class LmdbGrowthCapacityTest {
 			String largeNamespace = "urn:growth-namespace:" + "n".repeat(Math.toIntExact(initialTripleMapSize));
 
 			try (RepositoryConnection connection = repository.getConnection()) {
-				connection.begin();
+				beginWriterWithSnapshotRead(connection);
 				try {
 					connection.setNamespace("growth", largeNamespace);
 					for (int index = 0; index < 10_000; index++) {
@@ -376,7 +419,7 @@ class LmdbGrowthCapacityTest {
 			long initialTripleMapSize = mapSize(backingStore, "tripleStore");
 			long initialValueMapSize = mapSize(backingStore, "valueStore");
 			try (RepositoryConnection connection = repository.getConnection()) {
-				connection.begin();
+				beginWriterWithSnapshotRead(connection);
 				for (int index = 0; index < 10_000; index++) {
 					connection.add(VF.createIRI("urn:early-growth-subject:" + index),
 							VF.createIRI("urn:early-growth-predicate"),
@@ -434,7 +477,7 @@ class LmdbGrowthCapacityTest {
 			try {
 				try (RepositoryConnection writer = repository.getConnection()) {
 					try {
-						writer.begin();
+						beginWriterWithSnapshotRead(writer);
 						bufferStatementsUntilGrowthWarning(writer, backingStore, "urn:warning-expiry:subject:");
 						assertTrue(backingStore.growthAdmissionClosed(),
 								"the buffered statement estimate must close admission");
@@ -484,7 +527,7 @@ class LmdbGrowthCapacityTest {
 			try {
 				try (RepositoryConnection writer = repository.getConnection()) {
 					try {
-						writer.begin();
+						beginWriterWithSnapshotRead(writer);
 						bufferStatementsUntilGrowthWarning(writer, backingStore, "urn:warning-restart:subject:");
 						assertTrue(backingStore.growthAdmissionClosed(),
 								"the buffered statement estimate must start an admission phase");
@@ -534,7 +577,7 @@ class LmdbGrowthCapacityTest {
 		ExecutorService readerExecutor = Executors.newSingleThreadExecutor();
 		try (RepositoryConnection writer = repository.getConnection()) {
 			try {
-				writer.begin();
+				beginWriterWithSnapshotRead(writer);
 				bufferStatementsUntilGrowthWarning(writer, backingStore, "urn:warning-no-probe:subject:");
 				long growthEpisodes = backingStore.growthMetricsSnapshot().growthEpisodes();
 
@@ -583,7 +626,7 @@ class LmdbGrowthCapacityTest {
 			LmdbSailStore backingStore = store.getBackingStore();
 			try (RepositoryConnection firstWriter = repository.getConnection();
 					RepositoryConnection secondWriter = repository.getConnection()) {
-				firstWriter.begin();
+				beginWriterWithSnapshotRead(firstWriter);
 				secondWriter.begin();
 				long warningOperations = bufferStatementsUntilGrowthWarning(firstWriter, backingStore,
 						"urn:warning-owner:first:");
@@ -618,7 +661,7 @@ class LmdbGrowthCapacityTest {
 		try {
 			Future<?> preparation = writerExecutor.submit(() -> {
 				try (RepositoryConnection writer = repository.getConnection()) {
-					writer.begin();
+					beginWriterWithSnapshotRead(writer);
 					bufferStatementsUntilGrowthWarning(writer, store.getBackingStore(),
 							"urn:warning-owner:same-thread:");
 					assertTrue(store.getBackingStore().growthAdmissionClosed(),
@@ -657,7 +700,7 @@ class LmdbGrowthCapacityTest {
 				RepositoryConnection writer = repository.getConnection();
 				boolean handedOff = false;
 				try {
-					writer.begin();
+					beginWriterWithSnapshotRead(writer);
 					bufferStatementsUntilGrowthWarning(writer, store.getBackingStore(),
 							"urn:warning-owner:thread-handoff:");
 					assertTrue(store.getBackingStore().growthAdmissionClosed(),
@@ -702,6 +745,13 @@ class LmdbGrowthCapacityTest {
 		} catch (TimeoutException timeout) {
 			operation.cancel(true);
 			throw new AssertionError(failureMessage, timeout);
+		}
+	}
+
+	private static void beginWriterWithSnapshotRead(RepositoryConnection writer) {
+		writer.begin(IsolationLevels.SNAPSHOT);
+		try (var statements = writer.getStatements(null, null, null)) {
+			assertFalse(statements.hasNext(), "the writer must observe the empty store before buffering");
 		}
 	}
 

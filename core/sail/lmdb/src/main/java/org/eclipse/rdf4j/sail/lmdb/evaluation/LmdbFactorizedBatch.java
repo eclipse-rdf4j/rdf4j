@@ -46,6 +46,9 @@ public final class LmdbFactorizedBatch {
 	@FunctionalInterface
 	interface MemoryAccount {
 		boolean claim(long bytes);
+
+		default void release(long bytes) {
+		}
 	}
 
 	@Experimental
@@ -141,13 +144,15 @@ public final class LmdbFactorizedBatch {
 		int parentCount = levelCount == 0 ? rootCount : levels[levelCount - 1].valueCount;
 		Level level = levelCount < levels.length ? levels[levelCount] : null;
 		if (level == null) {
-			level = new Level(parentCount, Math.max(8, parentCount), memory);
 			if (levelCount == levels.length) {
-				if (!memory.claim(levels.length * 8L)) {
+				long oldBytes = levels.length * 8L;
+				if (!memory.claim(oldBytes * 2L)) {
 					throw new FactorizationRefused();
 				}
 				levels = Arrays.copyOf(levels, levels.length << 1);
+				memory.release(oldBytes);
 			}
+			level = new Level(parentCount, Math.max(8, parentCount), memory);
 			levels[levelCount] = level;
 		}
 		level.reset(parentCount, optional);
@@ -374,14 +379,14 @@ public final class LmdbFactorizedBatch {
 	private void ensureRoots(int required) {
 		if (required > roots.length) {
 			int size = Math.max(required, roots.length + (roots.length >>> 1) + 1);
-			long delta = (size - roots.length) * 16L
-					+ (((size + 63L) >>> 6) - rootSurvival.length) * Long.BYTES;
-			if (!memory.claim(delta)) {
+			long oldBytes = roots.length * 16L + rootSurvival.length * (long) Long.BYTES;
+			if (!memory.claim(size * 16L + ((size + 63L) >>> 6) * Long.BYTES)) {
 				throw new FactorizationRefused();
 			}
 			roots = Arrays.copyOf(roots, size);
 			rootMultiplicity = Arrays.copyOf(rootMultiplicity, size);
 			rootSurvival = Arrays.copyOf(rootSurvival, (size + 63) >>> 6);
+			memory.release(oldBytes);
 		}
 	}
 
@@ -430,10 +435,12 @@ public final class LmdbFactorizedBatch {
 
 		void reset(int parents, boolean optional) {
 			if (offsets.length < parents + 1) {
-				if (!memory.claim((parents + 1L - offsets.length) * Integer.BYTES)) {
+				long oldBytes = offsets.length * (long) Integer.BYTES;
+				if (!memory.claim((parents + 1L) * Integer.BYTES)) {
 					throw new FactorizationRefused();
 				}
 				offsets = new int[parents + 1];
+				memory.release(oldBytes);
 			} else {
 				Arrays.fill(offsets, 0, parents + 1, 0);
 			}
@@ -514,9 +521,8 @@ public final class LmdbFactorizedBatch {
 		private void ensureValues(int required) {
 			if (required > values.length) {
 				int size = Math.max(required, values.length + (values.length >>> 1) + 1);
-				long delta = (size - values.length) * 24L
-						+ (((size + 63L) >>> 6) - validity.length) * Long.BYTES;
-				if (!memory.claim(delta)) {
+				long oldBytes = values.length * 24L + validity.length * (long) Long.BYTES;
+				if (!memory.claim(size * 24L + ((size + 63L) >>> 6) * Long.BYTES)) {
 					throw new FactorizationRefused();
 				}
 				values = Arrays.copyOf(values, size);
@@ -524,6 +530,7 @@ public final class LmdbFactorizedBatch {
 				rootOrdinals = Arrays.copyOf(rootOrdinals, size);
 				parentOrdinals = Arrays.copyOf(parentOrdinals, size);
 				validity = Arrays.copyOf(validity, (size + 63) >>> 6);
+				memory.release(oldBytes);
 			}
 		}
 	}

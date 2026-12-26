@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -58,7 +59,7 @@ class LmdbKernelExistsIntersectTest {
 			"}");
 
 	@ParameterizedTest(name = "janinoEnabled={0}, interpreterEnabled={1}, parallelEnabled={2}")
-	@CsvSource({ "false, true, false", "true, false, false", "true, true, true" })
+	@CsvSource({ "false, true, false", "true, false, false", "false, true, true", "true, true, true" })
 	void existsIntersectionAnswersTheDistinctNodeCount(boolean janinoEnabled, boolean interpreterEnabled,
 			boolean parallelEnabled, @TempDir Path dataDir) throws Exception {
 		String previousEnabled = System.getProperty("rdf4j.lmdb.janinoCodegen.enabled");
@@ -71,8 +72,6 @@ class LmdbKernelExistsIntersectTest {
 		String previousParallelWork = System.getProperty("rdf4j.lmdb.parallel.minWorkEstimate");
 		String previousParallelStartup = System.getProperty("rdf4j.lmdb.parallel.startupWork");
 		String previousParallelAggregate = System.getProperty("rdf4j.lmdb.irAggregateParallel.enabled");
-		String previousAdaptiveCost = System.getProperty("rdf4j.lmdb.costCalibration.enabled");
-		String previousAdaptiveProbe = System.getProperty("rdf4j.lmdb.adaptiveProbe.enabled");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", Boolean.toString(janinoEnabled));
 		System.setProperty("rdf4j.lmdb.janinoCodegen.thresholdRows", "0");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
@@ -84,8 +83,6 @@ class LmdbKernelExistsIntersectTest {
 		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
 		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
 		System.setProperty("rdf4j.lmdb.irAggregateParallel.enabled", "true");
-		System.setProperty("rdf4j.lmdb.costCalibration.enabled", "false");
-		System.setProperty("rdf4j.lmdb.adaptiveProbe.enabled", "false");
 		try {
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 					.setNativeEvaluationEnabled(true)
@@ -129,19 +126,22 @@ class LmdbKernelExistsIntersectTest {
 					}
 					Assertions.assertEquals(REFERENCED_ENTITY_COUNT, intersectionCount);
 				}
+				// The parallel rung is priced at one worker start per worker, which no 512-entity fixture amortises
+				// against the serial intersection; the parallel arm is about that rung, so it forces it.
+				String parallelRoute = janinoEnabled ? "irAggregateParallel" : "irAggregateParallelInterpreted";
+				String forcedStrategy = parallelEnabled ? parallelRoute : null;
 				// The referrers themselves are subjects too, and none of them is referenced: expected distinct nodes
 				// with at least one outgoing triple AND at least one incoming reference are the first three quarters.
 				try (SailRepositoryConnection connection = repository.getConnection();
-						TupleQueryResult result = connection.prepareTupleQuery(QUERY).evaluate()) {
+						TupleQueryResult result = prepare(connection, forcedStrategy).evaluate()) {
 					long count = ((org.eclipse.rdf4j.model.Literal) result.next().getValue("count")).longValue();
 					Assertions.assertEquals(REFERENCED_ENTITY_COUNT, count,
 							"distinct referenced subjects, janinoEnabled=" + janinoEnabled
 									+ ", interpreterEnabled=" + interpreterEnabled + ", parallelEnabled="
 									+ parallelEnabled);
 				}
-				KernelExecutionTestAccess.resetCostCalibration();
 				try (SailRepositoryConnection connection = repository.getConnection()) {
-					String plan = connection.prepareTupleQuery(QUERY)
+					String plan = prepare(connection, forcedStrategy)
 							.explain(Explanation.Level.Telemetry)
 							.toString();
 					Assertions.assertTrue(
@@ -155,12 +155,10 @@ class LmdbKernelExistsIntersectTest {
 							plan.contains("nativeIrSelectedOperatorActual=EnumerateNodeDomainIntersection"),
 							"selected-operator telemetry must identify the IR root for serial and parallel execution:\n"
 									+ plan);
-					if (!janinoEnabled && interpreterEnabled && !parallelEnabled) {
-						Assertions.assertTrue(
-								plan.contains("nativeExecutionPath=irAggregateNodeDomainIntersectionInterpreted"),
-								"the interpreter tier must publish its distinct serial node-domain route tag:\n"
-										+ plan);
-					}
+					String serialRoute = "irAggregateNodeDomainIntersection" + (janinoEnabled ? "" : "Interpreted");
+					String expectedRoute = parallelEnabled ? parallelRoute : serialRoute;
+					Assertions.assertTrue(plan.matches("(?s).*nativeExecutionPath=" + expectedRoute + "\\b.*"),
+							"the selected node-domain tier must execute " + expectedRoute + ":\n" + plan);
 					if (janinoEnabled && interpreterEnabled) {
 						Assertions.assertTrue(
 								plan.contains("irAggregateNodeDomainIntersection=")
@@ -169,9 +167,7 @@ class LmdbKernelExistsIntersectTest {
 					}
 					Assertions.assertFalse(plan.contains("filter-not-forkable"),
 							"the set-level IR intersection must not retain the per-row wildcard EXISTS hook:\n" + plan);
-					if (janinoEnabled && parallelEnabled) {
-						Assertions.assertTrue(plan.contains("irAggregateParallel"),
-								"the compiled forced-parallel arm must execute a parallel IR aggregate:\n" + plan);
+					if (parallelEnabled) {
 						Assertions.assertTrue(
 								plan.matches(
 										"(?s).*nativeIrParallelWorkersWithNonZeroWorkActual=(?:[2-9]|[1-9][0-9]+).*"),
@@ -196,9 +192,15 @@ class LmdbKernelExistsIntersectTest {
 			restore("rdf4j.lmdb.parallel.minWorkEstimate", previousParallelWork);
 			restore("rdf4j.lmdb.parallel.startupWork", previousParallelStartup);
 			restore("rdf4j.lmdb.irAggregateParallel.enabled", previousParallelAggregate);
-			restore("rdf4j.lmdb.costCalibration.enabled", previousAdaptiveCost);
-			restore("rdf4j.lmdb.adaptiveProbe.enabled", previousAdaptiveProbe);
 		}
+	}
+
+	private static SailTupleQuery prepare(SailRepositoryConnection connection, String forcedStrategy) {
+		SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+		if (forcedStrategy != null) {
+			prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+		}
+		return prepared;
 	}
 
 	private static void restore(String property, String previousValue) {

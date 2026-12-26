@@ -19,7 +19,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 /**
  * Creates the persisted owning-Sail metadata for tests that assemble a ValueStore and TripleStore directly. In
- * particular, a reopened format-7 dictionary must not be mistaken for a metadata-free standalone dictionary. New
+ * particular, a reopened canonical dictionary must not be mistaken for a metadata-free standalone dictionary. New
  * metadata remains unpublished until both native stores have initialized successfully.
  */
 final class LmdbOwningTestStoreMetadata {

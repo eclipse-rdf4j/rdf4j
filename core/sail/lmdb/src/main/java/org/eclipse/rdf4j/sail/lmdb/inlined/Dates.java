@@ -87,6 +87,10 @@ public class Dates {
 	/** Sentinel in the 7-bit timezone field: the value has no timezone. */
 	private static final int NO_TIMEZONE_BITS = 0x7F;
 
+	private static final class DefaultDatatypeFactory {
+		private static final Class<? extends DatatypeFactory> TYPE = DatatypeFactory.newDefaultInstance().getClass();
+	}
+
 	private static final ThreadLocal<DatatypeFactory> DATATYPE_FACTORY = ThreadLocal.withInitial(() -> {
 		try {
 			return DatatypeFactory.newInstance(); // not guaranteed to be thread-safe
@@ -120,18 +124,19 @@ public class Dates {
 	}
 
 	static Literal unpackDateTime(long value, ValueFactory valueFactory) {
-		XMLGregorianCalendar calendar = decodeFromLong(ValueIds.getValue(value), XSD.DATETIME);
-		return valueFactory.createLiteral(calendar.toXMLFormat(), XSD.DATETIME);
+		return unpackDate(value, valueFactory, XSD.DATETIME);
 	}
 
 	static Literal unpackDateTimeStamp(long value, ValueFactory valueFactory) {
-		XMLGregorianCalendar calendar = decodeFromLong(ValueIds.getValue(value), XSD.DATETIMESTAMP);
-		return valueFactory.createLiteral(calendar.toXMLFormat(), XSD.DATETIMESTAMP);
+		return unpackDate(value, valueFactory, XSD.DATETIMESTAMP);
 	}
 
 	static Literal unpackDate(long value, ValueFactory valueFactory) {
-		XMLGregorianCalendar calendar = decodeFromLong(ValueIds.getValue(value), XSD.DATE);
-		return valueFactory.createLiteral(calendar.toXMLFormat(), XSD.DATE);
+		return unpackDate(value, valueFactory, XSD.DATE);
+	}
+
+	private static Literal unpackDate(long value, ValueFactory valueFactory, XSD datatype) {
+		return valueFactory.createLiteral(formatDateTime(ValueIds.getValue(value), datatype, true), datatype);
 	}
 
 	/**
@@ -260,6 +265,82 @@ public class Dates {
 		case NO_FRACTION -> -1;
 		default -> throw new InliningException("Invalid inlined fractional-second code: " + code);
 		};
+	}
+
+	/** Formats the modern inline date fields used by native value decoding. */
+	@InternalUseOnly
+	public static String formatDateTime(long bits, CoreDatatype datatype) {
+		return formatDateTime(bits, datatype, false);
+	}
+
+	private static String formatDateTime(long bits, CoreDatatype datatype, boolean preserveCalendarValidation) {
+		int year = (int) (bits & 0x1FFF);
+		int month = (int) ((bits >>> 13) & 0x0F);
+		int day = (int) ((bits >>> 17) & 0x1F);
+		int hour = (int) ((bits >>> 22) & 0x1F);
+		int minute = (int) ((bits >>> 27) & 0x3F);
+		int second = (int) ((bits >>> 33) & 0x3F);
+		int fractionPrecision = Dates.fractionalSecondPrecision(bits);
+		int tzBits = (int) ((bits >>> 49) & 0x7F);
+
+		boolean dateOnly = datatype == XSD.DATE;
+		// The default calendar renders the encoder's fields directly. Retain its validation for other payloads and
+		// leave configured providers in charge of ordinary decoding, including their construction and formatting.
+		if (preserveCalendarValidation && (year == 0 || month < 1 || month > 12 || day < 1
+				|| !dateOnly && (hour > 23 || minute > 59 || second > 59)
+				|| tzBits != NO_TIMEZONE_BITS && (tzBits < 8 || tzBits > 120)
+				|| DATATYPE_FACTORY.get().getClass() != DefaultDatatypeFactory.TYPE)) {
+			return decodeFromLong(bits, datatype).toXMLFormat();
+		}
+
+		StringBuilder builder = new StringBuilder(32);
+		appendPadded(builder, year, 4);
+		builder.append('-');
+		appendPadded(builder, month, 2);
+		builder.append('-');
+		appendPadded(builder, day, 2);
+		if (!dateOnly) {
+			builder.append('T');
+			appendPadded(builder, hour, 2);
+			builder.append(':');
+			appendPadded(builder, minute, 2);
+			builder.append(':');
+			appendPadded(builder, second, 2);
+			if (fractionPrecision > 0) {
+				builder.append('.');
+				appendPadded(builder, Dates.fractionalSecondMillis(bits), fractionPrecision);
+			}
+		}
+		appendTimezone(builder, tzBits);
+		return builder.toString();
+	}
+
+	private static void appendTimezone(StringBuilder builder, int tzBits) {
+		if (tzBits == NO_TIMEZONE_BITS) {
+			return;
+		}
+		int offsetMinutes = (tzBits - 64) * 15;
+		if (offsetMinutes == 0) {
+			builder.append('Z');
+			return;
+		}
+		if (offsetMinutes < 0) {
+			builder.append('-');
+			offsetMinutes = -offsetMinutes;
+		} else {
+			builder.append('+');
+		}
+		appendPadded(builder, offsetMinutes / 60, 2);
+		builder.append(':');
+		appendPadded(builder, offsetMinutes % 60, 2);
+	}
+
+	private static void appendPadded(StringBuilder builder, int value, int width) {
+		String text = Integer.toString(value);
+		for (int i = text.length(); i < width; i++) {
+			builder.append('0');
+		}
+		builder.append(text);
 	}
 
 	/**

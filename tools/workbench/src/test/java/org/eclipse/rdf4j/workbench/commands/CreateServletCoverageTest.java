@@ -32,6 +32,8 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 
+import org.eclipse.rdf4j.model.Model;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.repository.manager.RepositoryManager;
@@ -101,7 +103,8 @@ class CreateServletCoverageTest {
 		Map<String, String> values = new LinkedHashMap<>(defaultTemplateValues(template));
 
 		values.put("Repository ID", "memory-coverage");
-		values.put("Repository title", "Memory Coverage");
+		String title = "A \"quoted\" title at C:\\Data";
+		values.put("Repository title", title);
 
 		servlet.setRepositoryManager(manager);
 		when(request.getTypeParameter()).thenReturn("memory");
@@ -112,7 +115,7 @@ class CreateServletCoverageTest {
 		ArgumentCaptor<RepositoryConfig> configCaptor = ArgumentCaptor.forClass(RepositoryConfig.class);
 		verify(manager).addRepositoryConfig(configCaptor.capture());
 		assertThat(configCaptor.getValue().getID()).isEqualTo("memory-coverage");
-		assertThat(configCaptor.getValue().getTitle()).isEqualTo("Memory Coverage");
+		assertThat(configCaptor.getValue().getTitle()).isEqualTo(title);
 		verify(response).sendRedirect("../memory-coverage/summary");
 	}
 
@@ -212,7 +215,7 @@ class CreateServletCoverageTest {
 	}
 
 	@Test
-	void renderOmitsUnsettableLineForRepositoryDefaultAndKeepsExplicitBooleans() {
+	void bindingOmitsUnsettableStatementForRepositoryDefaultAndKeepsExplicitBooleans() {
 		CreateTemplateConfig template = parseTemplate("synthetic", String.join("\n",
 				"# @workbench.template label=\"Synthetic\" order=1",
 				"@prefix ex: <urn:test:> .",
@@ -221,11 +224,13 @@ class CreateServletCoverageTest {
 				"# @workbench.field unset=true",
 				"   ex:after \"kept\" ."));
 
-		assertThat(template.render(Map.of("Enabled", "__workbench_unset__")))
-				.doesNotContain("ex:enabled")
-				.contains("ex:after \"kept\"");
-		assertThat(template.render(Map.of("Enabled", "true"))).contains("ex:enabled true");
-		assertThat(template.render(Map.of("Enabled", "false"))).contains("ex:enabled false");
+		var vf = SimpleValueFactory.getInstance();
+		var enabled = vf.createIRI("urn:test:enabled");
+		Model unset = template.bind(Map.of("Enabled", CreateTemplateConfig.UNSET_VALUE));
+		assertThat(unset.contains(null, enabled, null)).isFalse();
+		assertThat(unset.contains(null, vf.createIRI("urn:test:after"), vf.createLiteral("kept"))).isTrue();
+		assertThat(template.bind(Map.of("Enabled", "true")).contains(null, enabled, vf.createLiteral(true))).isTrue();
+		assertThat(template.bind(Map.of("Enabled", "false")).contains(null, enabled, vf.createLiteral(false))).isTrue();
 	}
 
 	private static Map<String, String> defaultTemplateValues(CreateTemplateConfig template) {

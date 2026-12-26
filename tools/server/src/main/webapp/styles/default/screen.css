@@ -1,10 +1,111 @@
 @import url(../w3-html40-recommended.css);
 
+/*
+ * Colours. The dark set is the dark theme of the RDF4J Workbench. It applies where that theme was chosen in a
+ * Workbench at the same address (head.html.jspf then sets data-theme), and without a choice where the system asks
+ * for a dark page.
+ */
+html {
+	color-scheme: light;
+	--text: #000;
+	--text-soft: #333;
+	--text-disabled: #666;
+	--rule: #666;
+	--link: #0863AD;
+	--page-top: #757575;
+	--page-band: #D0D0D0;
+	--page: #FFFFFF;
+	--on-band: #FFF;
+	--header: white;
+	--current: #DEDEDE;
+	--group: #EFEFEF;
+	--table-rule: #999;
+	--table-heading: #CCC;
+	--table-cell: #FFF;
+	--field-rule: #CCC;
+	--field: #EFEFEF;
+	--frame: black;
+	--error: #F70008;
+	--message-text: #000;
+	--message-error-rule: #F00;
+	--message-error: #FCC;
+	--message-warn-rule: #FF0;
+	--message-warn: #FFC;
+	--message-info-rule: #0863AD;
+	--message-info: #CCF;
+	--logo-filter: none;
+}
+
+html[data-theme="dark"] {
+	color-scheme: dark;
+	--text: #e8f0f3;
+	--text-soft: #cedadf;
+	--text-disabled: #9aabb2;
+	--rule: #687e87;
+	--link: #73c4e2;
+	--page-top: #2a3a40;
+	--page-band: #111a1d;
+	--page: #080e11;
+	--on-band: #e8f0f3;
+	--header: #111a1d;
+	--current: #15323d;
+	--group: #182428;
+	--table-rule: #687e87;
+	--table-heading: #182428;
+	--table-cell: #111a1d;
+	--field-rule: #2a3a40;
+	--field: #182428;
+	--frame: #687e87;
+	--error: #ff7c73;
+	--message-text: #e8f0f3;
+	--message-error-rule: #ff7c73;
+	--message-error: #391b1b;
+	--message-warn-rule: #6b5420;
+	--message-warn: #2e2512;
+	--message-info-rule: #73c4e2;
+	--message-info: #15323d;
+	/* The logo is black and orange on nothing: black becomes white, and the orange stays orange. */
+	--logo-filter: invert(1) hue-rotate(180deg);
+}
+
+@media (prefers-color-scheme: dark) {
+	html:not([data-theme]) {
+		color-scheme: dark;
+		--text: #e8f0f3;
+		--text-soft: #cedadf;
+		--text-disabled: #9aabb2;
+		--rule: #687e87;
+		--link: #73c4e2;
+		--page-top: #2a3a40;
+		--page-band: #111a1d;
+		--page: #080e11;
+		--on-band: #e8f0f3;
+		--header: #111a1d;
+		--current: #15323d;
+		--group: #182428;
+		--table-rule: #687e87;
+		--table-heading: #182428;
+		--table-cell: #111a1d;
+		--field-rule: #2a3a40;
+		--field: #182428;
+		--frame: #687e87;
+		--error: #ff7c73;
+		--message-text: #e8f0f3;
+		--message-error-rule: #ff7c73;
+		--message-error: #391b1b;
+		--message-warn-rule: #6b5420;
+		--message-warn: #2e2512;
+		--message-info-rule: #73c4e2;
+		--message-info: #15323d;
+		--logo-filter: invert(1) hue-rotate(180deg);
+	}
+}
+
 html,body {
 	margin: 0;
 	border: 0;
 	padding: 0;
-	color: #000;
+	color: var(--text);
 	line-height: 100%;
 	font-size: 100%;
 	font-family: Roboto,Libre Franklin,Helvetica Neue,Helvetica,Arial,sans-serif;
@@ -15,14 +116,15 @@ html {
 }
 
 body {
- 	background: linear-gradient(#757575, #D0D0D0 150px, #FFFFFF);
+ 	background: linear-gradient(var(--page-top), var(--page-band) 150px, var(--page));
+	background-color: var(--page);
 	filter: progid:DXImageTransform.Microsoft.gradient(
 		startColorstr='#757575', endColorstr='#ffffff',GradientType=0 ); /* IE6-9 */
 	background-repeat: no-repeat;
 }
 
 a:link,a:active,a:visited,a:hover {
-	color: #0863AD;
+	color: var(--link);
 	text-decoration: underline;
 }
 
@@ -31,7 +133,7 @@ a:active {
 }
 
 h1,h2,h3,h4 {
-	color: #000;
+	color: var(--text);
 	font-family: Roboto, Libre Franklin, Helvetica Neue, Helvetica,Arial, sans-serif;
 	font-weight: bold;
 }
@@ -82,12 +184,12 @@ hr {
 	border: 0;
 	padding: 0;
 	height: 1px;
-	color: #0863AD;
-	background-color: #0863AD;
+	color: var(--link);
+	background-color: var(--link);
 }
 
 #header {
-	background-color: white;
+	background-color: var(--header);
 	border-style: none none solid none;
 	border-color: #da5800;
 	border-width: 10px;
@@ -96,6 +198,10 @@ hr {
 
 .product {
 	margin-left: 20px;
+}
+
+#header img {
+	filter: var(--logo-filter);
 }	
 
 
@@ -118,7 +224,7 @@ hr {
 
 #search input {
 	font-size: 67%;
-	color: #000;
+	color: var(--text);
 }
 
 #search img {
@@ -140,12 +246,12 @@ hr {
 }
 
 #navigation a:link,#navigation a:visited,#navigation a:active,#navigation a:hover {
-	color: #000;
+	color: var(--text);
 	text-decoration: none;
 }
 
 #navigation a:hover {
-	color: #0863AD;
+	color: var(--link);
 	text-decoration: underline;
 }
 
@@ -163,7 +269,7 @@ hr {
 }
 
 #navigation .current {
-	background: #DEDEDE url(images/hr_menu.png);
+	background: var(--current) url(images/hr_menu.png);
 	background-repeat: no-repeat;
 	background-position: bottom;
 }
@@ -171,7 +277,7 @@ hr {
 #navigation ul.group {
 	margin: 1px 0 -4px -10px;
 	padding-bottom: 3px;
-	background: #EFEFEF;
+	background: var(--group);
 	background-repeat: no-repeat;
 	background-position: bottom;
 	font-size: 83%;
@@ -184,12 +290,12 @@ hr {
 
 #navigation .group li.current,#navigation .group li.current a:link,#navigation .group li.current a:visited,#navigation .group li.current a:active,#navigation .group li.current a:hover
 	{
-	color: #0863AD;
+	color: var(--link);
 }
 
 #navigation .group li.current .subgroup,#navigation .group li.current .subgroup a:link,#navigation .group li.current .subgroup a:visited,#navigation .group li.current .subgroup a:active,#navigation .group li.current .subgroup a:hover
 	{
-	color: #000;
+	color: var(--text);
 }
 
 #navigation ul.subgroup {
@@ -202,14 +308,14 @@ hr {
 }
 
 #navigation .subgroup li.current {
-	background: #DEDEDE;
+	background: var(--current);
 }
 
 #contentheader {
 	margin-left: 200px;
 	padding: 10px 20px 10px 15px;
 	height: 55px;
-	color: #FFF;
+	color: var(--on-band);
 	font-weight: bold;
 	font-family: Roboto, Libre Franklin, Helvetica Neue, Helvetica,Arial, sans-seriff;
 	font-size: 100%;
@@ -237,12 +343,12 @@ hr {
 }
 
 #tabs a:link,#tabs a:visited,#tabs a:active {
-	color: #0863AD;
+	color: var(--link);
 	text-decoration: none;
 }
 
 #tabs a:hover {
-	color: #FFF;
+	color: var(--on-band);
 	text-decoration: underline;
 }
 
@@ -253,7 +359,7 @@ hr {
 }
 
 .disabled {
-	color: #666;
+	color: var(--text-disabled);
 }
 
 #content {
@@ -278,7 +384,7 @@ hr {
 #content h1 {
 	margin: 0 0 4px 0;
 	padding: 0 0 16px 0;
-	border-bottom: 1px solid #666;
+	border-bottom: 1px solid var(--rule);
 	font-size: 250%;
 }
 
@@ -295,7 +401,7 @@ hr {
 #content h3 {
 	margin: 0;
 	margin-top: 5px;
-	color: #333;
+	color: var(--text-soft);
 	font-size: 100%;
 }
 
@@ -308,7 +414,7 @@ hr {
 	margin: 0;
 	border: 0;
 	padding: 0;
-	color: #000;
+	color: var(--message-text);
 }
 
 #message img {
@@ -317,31 +423,31 @@ hr {
 }
 
 .ERROR {
-	border: 2px solid #F00;
-	background: #FCC;
+	border: 2px solid var(--message-error-rule);
+	background: var(--message-error);
 }
 
 .WARN {
-	border: 2px solid #FF0;
-	background: #FFC;
+	border: 2px solid var(--message-warn-rule);
+	background: var(--message-warn);
 }
 
 .INFO {
-	border: 2px solid #0863AD;
-	background: #CCF;
+	border: 2px solid var(--message-info-rule);
+	background: var(--message-info);
 }
 
 #footer {
 	clear: both;
 	margin-left: 200px;
 	padding: 0 20px 15px 15px;
-	color: #333;
+	color: var(--text-soft);
 	font-family: Roboto, Libre Franklin, Helvetica Neue, Helvetica,Arial, sans-serif;
 	font-size: 67%;
 }
 
 #footer p {
-	border-top: 1px solid #666;
+	border-top: 1px solid var(--rule);
 	padding-top: 3px;
 }
 
@@ -382,7 +488,7 @@ table.screenshots {
 }
 
 .introduction,.tagline {
-	color: #0863AD;
+	color: var(--link);
 }
 
 .introduction {
@@ -390,7 +496,7 @@ table.screenshots {
 	margin-top: -5px;
 	margin-bottom: 0px;
 	padding: 5px 30px 10px 30px;
-	border-bottom: 1px solid #666;
+	border-bottom: 1px solid var(--rule);
 }
 
 .data th,.data td,.dataentry th,.dataentry td {
@@ -407,16 +513,16 @@ td.input {
 }
 
 table.data,.data th,.data td {
-	border: 1px solid #999;
+	border: 1px solid var(--table-rule);
 	margin-bottom:10px;
 }
 
 .data th {
-	background: #CCC;
+	background: var(--table-heading);
 }
 
 .data td {
-	background: #FFF;
+	background: var(--table-cell);
 }
 
 .dataentry th,.dataentry td {
@@ -428,12 +534,12 @@ table.data,.data th,.data td {
 }
 
 fieldset, .fieldset {
-	border: 1px solid #CCC;
-	background: #EFEFEF;
+	border: 1px solid var(--field-rule);
+	background: var(--field);
 }
 
 .error {
-	color: #F70008;
+	color: var(--error);
 	font-weight: bold;
 }
 
@@ -442,7 +548,7 @@ fieldset, .fieldset {
 }
 
 table.product_overview,.product_overview th,.product_overview td {
-	border: 1px solid black;
+	border: 1px solid var(--frame);
 }
 
 .product_overview th,.product_overview td {

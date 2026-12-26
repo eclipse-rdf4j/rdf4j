@@ -14,12 +14,21 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -58,13 +67,187 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ExtensionIterator;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 class ArrayBindingBasedQueryEvaluationContextTest {
+	@Test
+	void copiesRepeatedListHeadersWithAbsentAndDuplicateColumns() {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String[] targets = copyTargets();
+		var context = copyContext(targets);
+		var columns = new ArrayList<>(List.of(targets));
+		columns.remove("column12");
+		columns.addFirst("foreign");
+		columns.addLast("column7");
+		Value[] values = IntStream.range(0, columns.size()).mapToObj(vf::createLiteral).toArray(Value[]::new);
+		values[columns.indexOf("column7")] = null;
+		var first = new ListBindingSet(columns, values);
+		var immutableHeader = new ListBindingSet(List.copyOf(columns), values);
+		var reversed = new ArrayList<>(columns);
+		Collections.reverse(reversed);
+		var differentOrder = new ListBindingSet(reversed, values);
+
+		for (ListBindingSet source : List.of(first, immutableHeader, differentOrder, first, immutableHeader)) {
+			ArrayBindingSet expected = new ArrayBindingSet(source, Set.of(targets), targets);
+			ArrayBindingSet copy = context.createBindingSet(source);
+			assertEquals(expected, copy);
+			assertEquals(expected.getSortedBindingNames(), copy.getSortedBindingNames());
+			assertEquals(expected.size(), copy.size());
+			assertNull(copy.getValue("column12"));
+			assertNull(copy.getValue("foreign"));
+		}
+		var copy = context.createBindingSet(first);
+		var other = context.createBindingSet(first);
+		assertNull(copy.getValue("column7"));
+		Value original = first.getValue("column0");
+		assertSame(original, copy.getValue("column0"));
+		copy.setBinding("column0", vf.createLiteral("only in the copy"));
+		assertSame(original, first.getValue("column0"));
+		assertSame(original, other.getValue("column0"));
+	}
+
+	@Test
+	void copiesListRowValuesInTargetOrder() {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String[] targets = copyTargets();
+		var columns = new ArrayList<>(List.of(targets));
+		Collections.reverse(columns);
+		var reads = new ArrayList<Integer>();
+		List<Value> values = new AbstractList<>() {
+			@Override
+			public Value get(int slot) {
+				reads.add(slot);
+				return vf.createLiteral(slot);
+			}
+
+			@Override
+			public int size() {
+				return columns.size();
+			}
+		};
+		var context = copyContext(targets);
+		var source = new ListBindingSet(columns, values);
+		for (int copy = 0; copy < 2; copy++) {
+			reads.clear();
+			assertEquals(targets.length, context.createBindingSet(source).size());
+			assertEquals(IntStream.range(0, targets.length).map(i -> targets.length - i - 1).boxed().toList(), reads);
+		}
+	}
+
+	@Test
+	void copiesLaterTargetsWithoutReusingAnIncompleteHeader() {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String[] targets = copyTargets();
+		var context = copyContext(targets);
+		String trailingTarget = targets[targets.length - 1];
+		var incomplete = new ArrayList<>(List.of(targets));
+		incomplete.removeLast();
+		incomplete.add("first extra column");
+		var complete = new ArrayList<>(incomplete);
+		complete.add(trailingTarget);
+		complete.add("second extra column");
+		var longer = new ArrayList<>(complete);
+		longer.addLast(targets[0]);
+		Value[] values = IntStream.range(0, longer.size()).mapToObj(vf::createLiteral).toArray(Value[]::new);
+		var missing = new ListBindingSet(List.copyOf(incomplete), Arrays.copyOf(values, incomplete.size()));
+		var present = new ListBindingSet(List.copyOf(complete), Arrays.copyOf(values, complete.size()));
+		var extra = new ListBindingSet(longer, values);
+
+		var first = context.createBindingSet(missing);
+		assertNull(first.getValue(trailingTarget));
+		for (ListBindingSet source : List.of(present, present, extra)) {
+			var copy = context.createBindingSet(source);
+			assertEquals(targets.length, copy.size());
+			assertSame(values[0], copy.getValue(targets[0]));
+			assertSame(values[incomplete.size()], copy.getValue(trailingTarget));
+		}
+		assertNull(first.getValue(trailingTarget));
+	}
+
+	@Test
+	void copiesCustomListRowLookupsAndGraphProvenance() {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String[] targets = copyTargets();
+		Value[] values = IntStream.range(0, targets.length).mapToObj(vf::createLiteral).toArray(Value[]::new);
+		var context = copyContext(targets);
+		var remapped = new ArrayList<>(List.of(targets)) {
+			@Override
+			public int indexOf(Object name) {
+				return super.indexOf("column0".equals(name) ? "column4" : name);
+			}
+		};
+		assertSame(values[4], context.createBindingSet(new ListBindingSet(remapped, values)).getValue("column0"));
+
+		IRI graph = vf.createIRI("urn:graph-provenance");
+		var frames = GraphFrameBindings.from(GraphFrameBindings.supply(new MapBindingSet(), "column0", graph));
+		Binding explicitNull = mock(Binding.class);
+		doReturn("column1").when(explicitNull).getName();
+		class FramedList extends ListBindingSet implements GraphFrameBindings.Carrier {
+			FramedList() {
+				super(new ArrayList<>(List.of(targets)), values);
+			}
+
+			@Override
+			public Binding getBinding(String name) {
+				return switch (name) {
+				case "column0" -> new SimpleBinding(name, graph);
+				case "column1" -> explicitNull;
+				default -> super.getBinding(name);
+				};
+			}
+
+			@Override
+			public GraphFrameBindings getGraphFrameBindings() {
+				return frames;
+			}
+		}
+		var copy = context.createBindingSet(new FramedList());
+		assertSame(graph, copy.getValue("column0"));
+		assertNull(copy.getValue("column1"));
+		assertEquals(targets.length - 1, copy.size());
+		assertSame(frames, copy.getGraphFrameBindings());
+	}
+
+	@Test
+	void sharesAContextAcrossConcurrentCopiesWithDifferentHeaders() throws Exception {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String[] targets = copyTargets();
+		var context = copyContext(targets);
+		var values = IntStream.range(0, targets.length).mapToObj(vf::createLiteral).toArray(Value[]::new);
+		var reversed = new ArrayList<>(List.of(targets));
+		Collections.reverse(reversed);
+		var first = new ListBindingSet(new ArrayList<>(List.of(targets)), values);
+		var second = new ListBindingSet(List.copyOf(reversed), values);
+		var start = new CyclicBarrier(2);
+		try (var executor = Executors.newFixedThreadPool(2)) {
+			var futures = List.of(first, second).stream().map(source -> executor.submit(() -> {
+				start.await();
+				ArrayBindingSet expected = new ArrayBindingSet(source, Set.of(targets), targets);
+				for (int i = 0; i < 32; i++) {
+					assertEquals(expected, context.createBindingSet(source));
+				}
+				return null;
+			})).toList();
+			for (var future : futures) {
+				future.get();
+			}
+		}
+	}
+
+	private static String[] copyTargets() {
+		return IntStream.range(0, 16).mapToObj(index -> "column" + index).toArray(String[]::new);
+	}
+
+	private static ArrayBindingBasedQueryEvaluationContext copyContext(String[] targets) {
+		return new ArrayBindingBasedQueryEvaluationContext(new QueryEvaluationContext.Minimal((Dataset) null), targets,
+				null);
+	}
 
 	@Test
 	void findAllVariablesUsedInQueryPreservesValuesVariableOrder() {

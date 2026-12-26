@@ -147,7 +147,7 @@ final class NativeAliasJoinPlan implements SlotPlan {
 			return Arrays.equals(left.slots, right.slots) && sameOrderedShape(left.arg, right.arg);
 		}
 		if (original instanceof DrainGuardPlan left && cloned instanceof DrainGuardPlan right) {
-			return left.drainBeforeDelegate == right.drainBeforeDelegate
+			return left.trigger == right.trigger
 					&& sameOrderedShape(left.delegate, right.delegate)
 					&& sameOrderedShape(left.drained, right.drained);
 		}
@@ -217,9 +217,11 @@ final class NativeAliasJoinPlan implements SlotPlan {
 			return new JoinPlan(left, right);
 		}
 		JoinPlan original = new JoinPlan(left, right);
-		if ((rightReads & ~rightMask) != 0L) {
+		if ((rightReads & ~rightMask) != 0L || SlotPlan.changesFilterFrame(right, left.producedMask())
+				|| SlotPlan.changesFilterFrame(base, rightMask | sourceBit | targets)) {
 			// The right fragment depends on values from the original left frame, so it cannot run as the inverted
-			// alternative. It can still be replayed in original order when its declared reads include those key values.
+			// alternative. Also protect a left predicate from values supplied by the right and reverse alias copies.
+			// It can still be replayed in original order when its declared reads include those key values.
 			return SlotPlan.encounterOrderReplaySafe(right)
 					? new NativeAliasJoinPlan(original, null, targets | sourceBit)
 					: original;
@@ -307,8 +309,9 @@ final class NativeAliasJoinPlan implements SlotPlan {
 	}
 
 	/**
-	 * Compare the two legal nested-loop chains using the source-work model. Result cardinalities may be capped by an
-	 * unbound relation's estimate, but physical probe work must retain its own access-path cost.
+	 * Compare the two legal nested-loop chains using the planning channel. Conservative join work has no finite ceiling
+	 * across all runtime fallbacks; that missing proof must not disable an otherwise priceable alternative. These
+	 * sampled prices choose an implementation and never become its physical work bounds.
 	 */
 	SlotPlan select(RowState row, long boundMask, long occupiedMask, boolean ordered) {
 		if (ordered || (occupiedMask & freshMask) != 0L || row == null) {
@@ -317,18 +320,45 @@ final class NativeAliasJoinPlan implements SlotPlan {
 		if (inverted == null) {
 			return memoized;
 		}
-		LmdbNativeWork leftDriven = memoized.estimateWork(row, boundMask);
-		LmdbNativeWork rightDriven = chainWork(inverted.left, inverted.right, row, boundMask);
+		LmdbNativeWork leftDriven = comparisonEstimate(original, row, boundMask);
+		LmdbNativeWork rightDriven = comparisonEstimate(inverted, row, boundMask);
 		return rightDriven.beats(leftDriven) ? inverted : memoized;
 	}
 
-	private static LmdbNativeWork chainWork(SlotPlan outer, SlotPlan inner, RowState row, long boundMask) {
-		return LmdbNativeWork.probeChain(outer, inner, row, boundMask);
+	/**
+	 * Keep the existing cardinality uncertainty when choosing a driving side. A covered wildcard lookup may have no
+	 * degree statistic: its structural estimate must not look like certain work and force a whole-source driver. These
+	 * bands only express planning uncertainty; they are never returned as physical work bounds.
+	 */
+	private static LmdbNativeWork comparisonEstimate(JoinPlan join, RowState row, long boundMask) {
+		LmdbNativeWork left = fragmentEstimate(join.left, row, boundMask);
+		double rows = LmdbNativeCostVectors.rows(join.left, row, boundMask);
+		if (rows == 0D) {
+			return left;
+		}
+		if (!Double.isFinite(rows) || rows < 0D) {
+			return left.plus(LmdbNativeWork.UNKNOWN);
+		}
+		LmdbNativeRowSpread spread = LmdbNativeCostVectors.rowSpread(join.left, row, boundMask);
+		var repetitions = new LmdbNativeWork.RowBounds(rows / spread.down(), rows * spread.up());
+		return left.plus(fragmentEstimate(join.right, row, boundMask | join.left.producedMask()).times(repetitions));
+	}
+
+	private static LmdbNativeWork fragmentEstimate(SlotPlan plan, RowState row, long boundMask) {
+		LmdbNativeWork expected = LmdbNativeWork.planning(plan, row, boundMask);
+		if (expected.equals(LmdbNativeWork.ZERO)) {
+			return expected;
+		}
+		LmdbNativeRowSpread spread = LmdbNativeCostVectors.rowSpread(plan, row, boundMask);
+		return LmdbNativeWork.between(expected.low() / spread.down(), expected.high() * spread.up());
+	}
+
+	SlotPlan select(RowState row, long boundMask) {
+		return select(row, boundMask, boundMask, row != null && row.encounterOrderRequired);
 	}
 
 	SlotPlan select(RowState row) {
-		long boundMask = row.boundMask();
-		return select(row, boundMask, boundMask, row.encounterOrderRequired);
+		return select(row, row.boundMask());
 	}
 
 	@Override
@@ -358,13 +388,12 @@ final class NativeAliasJoinPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		SlotPlan selected = select(row, boundMask, boundMask, row != null && row.encounterOrderRequired);
+		SlotPlan selected = select(row, boundMask);
 		return selected.estimateWork(row, boundMask);
 	}
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return select(row, boundMask, boundMask, row != null && row.encounterOrderRequired)
-				.estimateRows(row, boundMask);
+		return select(row, boundMask).estimateRows(row, boundMask);
 	}
 }

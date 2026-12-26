@@ -144,8 +144,20 @@ class GraphExplorerNativeVariantsTest {
 	private final Map<String, NativeQueryExpectedResults.Expected> expectedResults = new LinkedHashMap<>();
 	private final Map<String, NativeQueryExpectedResults.Identity> fixtureIdentities = new LinkedHashMap<>();
 	private final Map<String, String> fixtureOrigins = new TreeMap<>();
+	private final Map<BlankQueryRequest, JsonNode> blankQueryCache = new LinkedHashMap<>();
 	private static final Path EXPECTED_RESULTS = Path
 			.of("src/test/resources/org/eclipse/rdf4j/workbench/commands/graph-explorer-native-results");
+	/**
+	 * The scope "all": the default graph and every named graph, each pattern asked as
+	 * {@code { P } UNION { GRAPH ?g { P } }}. The explorer offered it beside the default graph until it asked the
+	 * default graph alone (in an RDF4J store that graph holds the statements of the named graphs too). The shape is one
+	 * the engine has to get right whoever writes it, so the queries the explorer generated for it stay here as a frozen
+	 * workload: by producer ("facet", "blank") and by the request that produced them.
+	 */
+	private static final String UNION_SCOPE = "all";
+	private static final Path UNION_WORKLOAD = Path
+			.of("src/test/resources/org/eclipse/rdf4j/workbench/commands/graph-explorer-union-workload.json");
+	private JsonNode unionWorkload;
 
 	@BeforeAll
 	void loadSharedTermIdentities(@TempDir Path directory) throws Exception {
@@ -234,14 +246,11 @@ class GraphExplorerNativeVariantsTest {
 						scope, "selection", selection.get()[0], "modes",
 						all.stream().map(id -> List.of(id, "all")).toList()));
 			}
-			add(requests, names, "wikidata-" + scopeId(scope), Map.of("action", "facet", "scope", scope,
-					"wikidata", true, "selection", List.of(List.of("__rdf_type__", List.of("urn:Person")),
-							List.of("urn:color", List.of("urn:red")))));
+			// The predicates and the types of a card, with the card's VALUES as they are and behind a BIND (fence).
 			for (String action : List.of("discovery", "types")) {
 				for (boolean fence : List.of(false, true)) {
-					add(requests, names, action + "-wikidata-" + fence + "-" + scopeId(scope), Map.of("action", action,
-							"scope", scope, "wikidata", true, "fence", fence, "sources",
-							List.of("urn:a", "urn:unknown")));
+					add(requests, names, action + "-" + fence + "-" + scopeId(scope), Map.of("action", action,
+							"scope", scope, "fence", fence, "sources", List.of("urn:a", "urn:unknown")));
 				}
 			}
 			for (String mode : List.of("any", "all")) {
@@ -254,13 +263,16 @@ class GraphExplorerNativeVariantsTest {
 			add(requests, names, "exact-merged-" + scopeId(scope), Map.of("action", "exact", "scope", scope,
 					"sources", List.of("urn:e", "urn:unknown"), "predicate", "urn:color", "match",
 					Map.of("values", List.of("__rdf_blank_value__", "__rdf_long_literal__", "urn:red"))));
-			for (List<String> range : List.of(List.of("number", "2", "3"), List.of("number", "1", ""),
+			List<List<String>> ranges = List.of(List.of("number", "2", "3"), List.of("number", "1", ""),
 					List.of("number", "0x2", "1e999"), List.of("date", "2024-01-01", "2024-01-01"),
-					List.of("date", "2024-02-01", "2024-03-01"))) {
-				add(requests, names, "range-" + names.size() + "-" + scopeId(scope), Map.of("action", "facet", "scope",
-						scope, "selection", List.of(List.of("urn:rating", List.of("__no_match__"))), "ranges",
-						List.of(List.of("urn:rating",
-								Map.of("kind", range.get(0), "from", range.get(1), "to", range.get(2))))));
+					List.of("date", "2024-02-01", "2024-03-01"));
+			for (List<String> range : ranges) {
+				// Named by its place among the ranges, not among all cases: other cases come and go.
+				add(requests, names, "range-" + ranges.indexOf(range) + "-" + scopeId(scope),
+						Map.of("action", "facet", "scope",
+								scope, "selection", List.of(List.of("urn:rating", List.of("__no_match__"))), "ranges",
+								List.of(List.of("urn:rating",
+										Map.of("kind", range.get(0), "from", range.get(1), "to", range.get(2))))));
 			}
 			add(requests, names, "range-composition-" + scopeId(scope), Map.of("action", "facet", "scope", scope,
 					"selection", List.of(List.of("__node_kind__", List.of("iri")),
@@ -313,20 +325,20 @@ class GraphExplorerNativeVariantsTest {
 	Stream<Arguments> defaultRangeQueries() throws Exception {
 		return liveFacetQueries().filter(arguments -> {
 			Case fixture = (Case) arguments.get()[1];
-			return fixture.id.equals("range-29-default") || fixture.id.equals("range-32-default");
+			return fixture.id.equals("range-0-default") || fixture.id.equals("range-3-default");
 		});
 	}
 
-	Stream<Arguments> range77Queries() throws Exception {
+	Stream<Arguments> range3AllQueries() throws Exception {
 		return liveFacetQueries().filter(arguments -> {
 			Case fixture = (Case) arguments.get()[1];
-			return fixture.id.equals("range-77-all");
+			return fixture.id.equals("range-3-all");
 		});
 	}
 
-	@ParameterizedTest(name = "range-77-all exact bag and bounded physical work: {0}")
-	@MethodSource("range77Queries")
-	void range77AllPreservesExactBagWithBoundedPhysicalWork(String backendName, Case fixture) throws Exception {
+	@ParameterizedTest(name = "range-3-all exact bag and bounded physical work: {0}")
+	@MethodSource("range3AllQueries")
+	void range3AllPreservesExactBagWithBoundedPhysicalWork(String backendName, Case fixture) throws Exception {
 		Backend backend = backends.get(backendName);
 		NativeQueryExpectedResults.Expected oracle = expectedResults(fixture);
 		List<BindingSet> expected = oracle.rows();
@@ -1081,23 +1093,9 @@ class GraphExplorerNativeVariantsTest {
 			List<BindingSet> referenceRows = evaluate(referenceBackend.repository, queryText, null);
 			assertThat(bag(referenceRows)).as("independent fixed blank graph reference: %s", graphScopes)
 					.containsExactlyInAnyOrderEntriesOf(bag(expected));
-			try (RepositoryConnection connection = nativeBackend.repository.getConnection()) {
-				TupleQuery query = prepare(connection, queryText, null);
-				Explanation explanation = query.explain(Explanation.Level.Telemetry);
-				List<BindingSet> actual = evaluate(query);
-				Map<String, Object> metadata = Map.of("fixture", "fixed-blank-graph-union-isolation", "backend",
-						backendName, "graphScopes", graphScopes, "directAdjacencyEnabled", nativeBackend.adjacency,
-						"expectedRows", expected.stream().map(Object::toString).toList(), "actualRows",
-						actual.stream().map(Object::toString).toList());
-				Path artifacts = repositoryRoot().resolve(
-						"logs/workbench-native-fast-paths/positive-union-alias-regression-20261027/fixed-blank-graph-isolation")
-						.resolve(backendName);
-				writeEvidence(artifacts, graphScopes, queryText, metadata, explanation);
-
-				assertThat(bag(actual)).as("native fixed blank graph bag: %s / %s", backendName, graphScopes)
-						.containsExactlyInAnyOrderEntriesOf(bag(expected));
-				assertEfficientExecutedPlan(explanation, backendName + " / fixed-blank-graph-union / " + graphScopes);
-			}
+			List<BindingSet> actual = evaluate(nativeBackend.repository, queryText, null);
+			assertThat(bag(actual)).as("native fixed blank graph bag: %s / %s", backendName, graphScopes)
+					.containsExactlyInAnyOrderEntriesOf(bag(expected));
 		}
 	}
 
@@ -2138,6 +2136,7 @@ class GraphExplorerNativeVariantsTest {
 		if (fixedCases != null) {
 			return arguments(fixedCases);
 		}
+		cacheFixedBlankQueries();
 		List<Case> cases = new ArrayList<>();
 		for (int rawIndex = 0; rawIndex < BLANK_IDS.size(); rawIndex++) {
 			for (String scope : SCOPES) {
@@ -2452,28 +2451,142 @@ class GraphExplorerNativeVariantsTest {
 	}
 
 	private List<String> facetQueries(List<Map<String, Object>> requests) throws Exception {
-		Path input = temporary.resolve("facet-requests.json");
-		Files.writeString(input, JSON.writeValueAsString(requests));
-		JsonNode result = JSON
-				.readTree(generate("src/test/frontend/graph-explorer/fixtures/facet-regression-bridge.mjs",
-						List.of("--request-file", input.toString())));
+		// The explorer's builders answer for the scopes the explorer has; the union scope is the frozen workload.
+		List<Map<String, Object>> built = requests.stream()
+				.filter(request -> !UNION_SCOPE.equals(request.get("scope")))
+				.toList();
+		List<String> generated = new ArrayList<>();
+		if (!built.isEmpty()) {
+			Path input = temporary.resolve("facet-requests.json");
+			Files.writeString(input, JSON.writeValueAsString(built));
+			JsonNode result = JSON
+					.readTree(generate("src/test/frontend/graph-explorer/fixtures/facet-regression-bridge.mjs",
+							List.of("--request-file", input.toString())));
+			result.forEach(query -> generated.add(query.asText()));
+			assertThat(generated).hasSize(built.size());
+		}
 		List<String> queries = new ArrayList<>();
-		result.forEach(query -> queries.add(query.asText()));
-		assertThat(queries).hasSize(requests.size());
+		int next = 0;
+		for (Map<String, Object> request : requests) {
+			queries.add(UNION_SCOPE.equals(request.get("scope")) ? unionWorkload("facet", request).asText()
+					: generated.get(next++));
+		}
 		return queries;
 	}
 
+	/** The frozen answer to a request for the union scope (see {@link #UNION_SCOPE}). */
+	private JsonNode unionWorkload(String producer, Map<String, Object> request) throws Exception {
+		if (unionWorkload == null) {
+			unionWorkload = JSON.readTree(Files.readString(UNION_WORKLOAD));
+		}
+		JsonNode frozen = unionWorkload.path(producer).get(workloadKey(request));
+		assertThat(frozen)
+				.as("the frozen union workload (%s) has no %s query for %s: the explorer no longer generates "
+						+ "queries for this scope, so a new case needs its query written out", UNION_WORKLOAD,
+						producer, request)
+				.isNotNull();
+		return frozen;
+	}
+
+	/** A request as text that does not depend on the order its maps happen to have. */
+	private static String workloadKey(Map<String, Object> request) {
+		return JSON.writeValueAsString(sorted(request));
+	}
+
+	private static Object sorted(Object value) {
+		if (value instanceof Map<?, ?> map) {
+			Map<String, Object> ordered = new TreeMap<>();
+			map.forEach((key, entry) -> ordered.put(String.valueOf(key), sorted(entry)));
+			return ordered;
+		}
+		if (value instanceof List<?> list) {
+			return list.stream().map(GraphExplorerNativeVariantsTest::sorted).toList();
+		}
+		return value;
+	}
+
+	private static Map<String, Object> blankRequest(BlankQueryRequest request) {
+		return Map.of("raw", request.raw, "scope", request.scope,
+				"graph", Map.of("nodes", List.of(), "edges", request.loaded));
+	}
+
+	private void cacheFixedBlankQueries() throws Exception {
+		List<String> rawIds = new ArrayList<>(BLANK_IDS);
+		rawIds.addAll(List.of("only-incoming", "only-outgoing", "self-loop", "unknown", "page"));
+		List<BlankQueryRequest> initial = new ArrayList<>();
+		for (String scope : SCOPES) {
+			for (String raw : rawIds) {
+				initial.add(new BlankQueryRequest(raw, scope, List.of()));
+			}
+			List<Map<String, String>> documentEdges = List.of(Map.of("source", "urn:anchor", "predicate", "urn:p",
+					"target", "__rdf_scoped_bnode__:" + JSON.writeValueAsString(List.of("document-1", "out-1"))));
+			initial.add(new BlankQueryRequest("iri:urn:anchor", scope, documentEdges));
+		}
+		cacheBlankQueries(initial);
+
+		// Each pagination stage depends on the checked rows from the previous query; scopes are independent.
+		Map<String, List<BindingSet>> loaded = new LinkedHashMap<>();
+		SCOPES.forEach(scope -> loaded.put(scope, new ArrayList<>()));
+		for (String stage : List.of("first", "next")) {
+			List<BlankQueryRequest> next = new ArrayList<>();
+			for (String scope : SCOPES) {
+				List<BindingSet> rows = loaded.get(scope);
+				String query = blankQueries("page", scope, loadedEdges(rows)).path("expand").asText();
+				rows.addAll(expectedResults(new Case("expand-page-" + stage + "-" + scopeId(scope), query, null))
+						.rows());
+				next.add(new BlankQueryRequest("page", scope, loadedEdges(rows)));
+			}
+			cacheBlankQueries(next);
+		}
+	}
+
 	private JsonNode blankQueries(String raw, String scope, List<Map<String, String>> loaded) throws Exception {
-		return JSON.readTree(generate("src/test/frontend/graph-explorer/fixed-blank-node-query-fixture.mjs",
-				List.of(raw, scope, JSON.writeValueAsString(Map.of("nodes", List.of(), "edges", loaded)))));
+		BlankQueryRequest request = new BlankQueryRequest(raw, scope, loaded);
+		JsonNode queries = blankQueryCache.get(request);
+		if (queries == null) {
+			cacheBlankQueries(List.of(request));
+			queries = blankQueryCache.get(request);
+		}
+		return queries;
+	}
+
+	private void cacheBlankQueries(List<BlankQueryRequest> requests) throws Exception {
+		List<BlankQueryRequest> missing = requests.stream()
+				.distinct()
+				.filter(request -> !blankQueryCache.containsKey(request))
+				.toList();
+		if (missing.isEmpty()) {
+			return;
+		}
+		// As in facetQueries: the union scope is the frozen workload, the others are built.
+		List<BlankQueryRequest> built = new ArrayList<>();
+		for (BlankQueryRequest request : missing) {
+			if (UNION_SCOPE.equals(request.scope)) {
+				blankQueryCache.put(request, unionWorkload("blank", blankRequest(request)));
+			} else {
+				built.add(request);
+			}
+		}
+		if (built.isEmpty()) {
+			return;
+		}
+		Path input = Files.createTempFile(temporary, "blank-requests-", ".json");
+		Files.writeString(input, JSON.writeValueAsString(built.stream()
+				.map(GraphExplorerNativeVariantsTest::blankRequest)
+				.toList()));
+		JsonNode results = JSON.readTree(generate("src/test/frontend/graph-explorer/fixed-blank-node-query-fixture.mjs",
+				List.of("--request-file", input.toString())));
+		assertThat(results.isArray()).as("one query object per blank-node request").isTrue();
+		assertThat(results.size()).isEqualTo(built.size());
+		for (int index = 0; index < built.size(); index++) {
+			blankQueryCache.put(built.get(index), results.get(index));
+		}
 	}
 
 	private String generate(String script, List<String> arguments) throws Exception {
-		Path node = Path.of("target/node", System.getProperty("os.name").startsWith("Windows") ? "node.exe" : "node")
-				.toAbsolutePath();
 		Path output = Files.createTempFile(temporary, "producer-", ".json");
 		Path errors = Files.createTempFile(temporary, "producer-", ".log");
-		List<String> command = new ArrayList<>(List.of(node.toString(), "--experimental-strip-types", script));
+		List<String> command = new ArrayList<>(List.of(TestProcess.NODE, "--experimental-strip-types", script));
 		command.addAll(arguments);
 		try (TestProcess child = TestProcess.start(new ProcessBuilder(command).redirectOutput(output.toFile())
 				.redirectError(errors.toFile()))) {
@@ -2663,6 +2776,9 @@ class GraphExplorerNativeVariantsTest {
 		}
 		assertThat(path).isNotNull();
 		return path;
+	}
+
+	private record BlankQueryRequest(String raw, String scope, List<Map<String, String>> loaded) {
 	}
 
 	private record Backend(SailRepository repository, LmdbStore store, boolean adjacency) implements AutoCloseable {

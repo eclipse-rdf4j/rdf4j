@@ -1,0 +1,1 @@
+SELECT (COUNT(*) AS ?uses) WHERE { { SELECT DISTINCT ?subject ?object WHERE { GRAPH <urn:ex:graph> { ?subject <urn:ex:relation> ?object . } } LIMIT 10001 } }

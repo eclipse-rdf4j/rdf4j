@@ -110,6 +110,13 @@ final class NativeFilterLease {
 			return new LeftJoinPlan(borrow(leftJoin.left), borrow(leftJoin.right), leftJoin.lexicalSharedSlots,
 					leftJoin.lexicalHashKeys, leftJoin.lexicalProblemSlots);
 		}
+		if (plan instanceof OptionalConditionCheckPlan check) {
+			NativeBooleanFilter[] conditions = new NativeBooleanFilter[check.conditions.length];
+			for (int i = 0; i < conditions.length; i++) {
+				conditions[i] = borrow(check.conditions[i]);
+			}
+			return new OptionalConditionCheckPlan(borrow(check.left), borrow(check.right), conditions);
+		}
 		if (plan instanceof UnionPlan union) {
 			return new UnionPlan(borrow(union.left), borrow(union.right));
 		}
@@ -120,7 +127,7 @@ final class NativeFilterLease {
 			return new RowDistinctPlan(borrow(distinct.arg), distinct.slots);
 		}
 		if (plan instanceof DrainGuardPlan guard) {
-			return new DrainGuardPlan(borrow(guard.delegate), borrow(guard.drained), guard.drainBeforeDelegate);
+			return new DrainGuardPlan(borrow(guard.delegate), borrow(guard.drained), guard.trigger);
 		}
 		if (plan instanceof MinusPlan minus) {
 			return new MinusPlan(borrow(minus.left), borrow(minus.right), minus.sharedMask);
@@ -254,6 +261,15 @@ final class NativeFilterLease {
 		}
 
 		@Override
+		public KernelScalar.Binding scalarBinding() {
+			var binding = entry.attempt.scalarBinding();
+			return binding == null ? null : binding.observe(input -> {
+				entry.used = true;
+				return binding.evaluate().test(input);
+			}, result -> entry.used = true);
+		}
+
+		@Override
 		public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 			entry.used = true;
 			return entry.attempt.selectBatch(batch, sel, n, scratch);
@@ -262,6 +278,11 @@ final class NativeFilterLease {
 		@Override
 		public long batchReadMask() {
 			return entry.attempt.batchReadMask();
+		}
+
+		@Override
+		public NativeScalarCosts.ScalarWork scalarWork() {
+			return entry.attempt.scalarWork();
 		}
 
 		@Override

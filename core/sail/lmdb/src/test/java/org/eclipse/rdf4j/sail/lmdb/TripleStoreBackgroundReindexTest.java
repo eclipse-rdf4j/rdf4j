@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -311,7 +312,11 @@ class TripleStoreBackgroundReindexTest {
 			assertEquals(600, store.countTriples(old, -1, -1, -1, -1, true));
 			assertTrue(store.hasTriples(old, 1, 2, 1_001, 0, true));
 			assertEquals("spoc", store.getIndexName(old, -1, 2, -1, -1));
+			assertEquals(1, store.statementAccessResiduals(old, null, -1, 2, -1, -1));
+			assertEquals(-1, store.statementAccessResiduals(old, StatementOrder.C, -1, -1, -1, -1));
 			try (Txn current = store.getTxnManager().createReadTxn()) {
+				assertEquals(0, store.statementAccessResiduals(current, null, -1, 2, -1, -1));
+				assertEquals(0, store.statementAccessResiduals(current, StatementOrder.C, -1, -1, -1, -1));
 				assertEquals(602, store.countTriples(current, -1, -1, -1, -1, true));
 				assertEquals(1, store.countTriples(current, -1, -1, -1, -1, false));
 				assertFalse(store.hasTriples(current, 1, 2, 1_001, 0, true));

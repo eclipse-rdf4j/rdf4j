@@ -55,13 +55,17 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.ref.Reference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -82,6 +86,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -274,6 +279,32 @@ public class ValueStoreTest {
 	}
 
 	@Test
+	void repeatedTermsBeyondTheCachePrefixSurviveCommitButNotRollback() throws Exception {
+		SimpleValueFactory factory = SimpleValueFactory.getInstance();
+		IRI predicate = factory.createIRI("urn:cache:predicate");
+		IRI first = factory.createIRI("urn:cache:first");
+		Value late = factory.createTripleTerm(first, predicate, factory.createLiteral("late"));
+		for (boolean commit : new boolean[] { false, true }) {
+			valueStore.startTransaction(true);
+			long firstId = valueStore.storeValue(first);
+			for (int i = 0; i < 8192; i++) {
+				valueStore.storeValue(factory.createBNode("prefix-" + i));
+			}
+			long lateId = valueStore.storeValue(late);
+			valueStore.clearCaches();
+			assertEquals(firstId, valueStore.storeValue(first));
+			assertEquals(lateId, valueStore.storeValue(late));
+			if (commit) {
+				valueStore.commit();
+			} else {
+				valueStore.rollback();
+			}
+			assertEquals(commit ? firstId : LmdbValue.UNKNOWN_ID, valueStore.getId(first));
+			assertEquals(commit ? lateId : LmdbValue.UNKNOWN_ID, valueStore.getId(late));
+		}
+	}
+
+	@Test
 	public void freshPreparedValuesPreserveInlineIdsHashCollisionsAndTripleTerms() throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Literal inlined = valueFactory.createLiteral(true);
@@ -344,6 +375,89 @@ public class ValueStoreTest {
 
 		for (int i = 0; i < values.size(); i++) {
 			assertEquals(values.get(i), valueStore.getValue(ids.get(i)));
+		}
+	}
+
+	@Test
+	public void autoGrowWaitsForEnvironmentCopy() throws Exception {
+		CountDownLatch copyStarted = new CountDownLatch(1);
+		CountDownLatch allowCopyToComplete = new CountDownLatch(1);
+		CountDownLatch resizeAttempted = new CountDownLatch(1);
+		CountDownLatch resizeEntered = new CountDownLatch(1);
+		IRI value = Values.iri("urn:copy:committed-value");
+		valueStore.startTransaction(true);
+		long id = valueStore.storeValue(value);
+		valueStore.commit();
+		Path snapshot = dataDir.toPath().resolve("snapshot");
+		ExecutorService executor = Executors.newFixedThreadPool(2);
+		try {
+			Future<?> copy = executor.submit(() -> {
+				try {
+					valueStore.withEnvironmentCopyLock(() -> {
+						copyStarted.countDown();
+						try {
+							if (!allowCopyToComplete.await(10, TimeUnit.SECONDS)) {
+								throw new AssertionError("Timed out waiting to complete the environment copy");
+							}
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(e);
+						}
+						valueStore.copyEnvironment(snapshot, true);
+					});
+				} catch (IOException e) {
+					throw new AssertionError(e);
+				}
+			});
+			assertTrue(copyStarted.await(10, TimeUnit.SECONDS));
+
+			Future<?> resize = executor.submit(() -> {
+				try {
+					resizeAttempted.countDown();
+					valueStore.withMapResizeLock(() -> {
+						resizeEntered.countDown();
+					});
+				} catch (IOException e) {
+					throw new AssertionError(e);
+				}
+			});
+			assertTrue(resizeAttempted.await(10, TimeUnit.SECONDS));
+			assertFalse("resize admission must wait until the guarded native copy completes",
+					resizeEntered.await(200, TimeUnit.MILLISECONDS));
+
+			allowCopyToComplete.countDown();
+			copy.get(10, TimeUnit.SECONDS);
+			resize.get(10, TimeUnit.SECONDS);
+			assertEquals(0L, resizeEntered.getCount());
+			ValueStore restored = new ValueStore(snapshot.toFile(), new LmdbStoreConfig());
+			try {
+				assertEquals(value, restored.getValue(id));
+			} finally {
+				restored.close();
+			}
+		} finally {
+			allowCopyToComplete.countDown();
+			executor.shutdownNow();
+			assertTrue("copy and resize workers must terminate before fixture teardown",
+					executor.awaitTermination(10, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	public void failedEnvironmentCopyReleasesResizeBarrier() throws Exception {
+		Path snapshot = Files.createDirectory(dataDir.toPath().resolve("failed-snapshot"));
+		Files.createFile(snapshot.resolve("data.mdb"));
+		assertThrows(IOException.class, () -> valueStore.copyEnvironment(snapshot, true));
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		try {
+			executor.submit(() -> {
+				valueStore.withMapResizeLock(() -> {
+				});
+				return null;
+			}).get(5, TimeUnit.SECONDS);
+		} finally {
+			executor.shutdownNow();
+			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
 		}
 	}
 
@@ -433,6 +547,53 @@ public class ValueStoreTest {
 	}
 
 	@Test
+	void rollbackInvalidatesOnlyFreshAssignmentsAcrossFamilies() throws Exception {
+		SimpleValueFactory factory = SimpleValueFactory.getInstance();
+		IRI predicate = factory.createIRI("urn:fresh:predicate");
+		IRI subject = factory.createIRI("urn:fresh:subject");
+		Literal literal = factory.createLiteral("a previously committed literal");
+		Value[] committed = { predicate, subject, literal };
+		valueStore.startTransaction(true);
+		ValueStore.FreshValueSession session = valueStore.startFreshValueSessionIfEmpty();
+		assertNotNull(session);
+		ValueStore.FreshValueAssignment first = valueStore.assignFreshValues(session, committed, new int[] { 0 });
+		persistFreshAssignment(session, first);
+
+		valueStore.startTransaction(true);
+		IRI nextPredicate = factory.createIRI("urn:fresh:nextPredicate");
+		IRI nextSubject = factory.createIRI("urn:fresh:nextSubject");
+		TripleTerm inner = factory.createTripleTerm(factory.createBNode(), nextPredicate,
+				factory.createLiteral("pending", factory.createIRI("urn:fresh:datatype")));
+		TripleTerm outer = factory.createTripleTerm(nextSubject, predicate, inner);
+		Value[] pending = { nextPredicate, outer, inner, inner.getSubject(), inner.getObject(), nextSubject };
+		ValueStore.FreshValueAssignment second = valueStore.assignFreshValues(session, pending, new int[] { 0 });
+		ValueStore.FreshValueEncoder encoder = valueStore.freshValueEncoder(session, second);
+		ValueStore.PreparedValueBatch prepared;
+		while ((prepared = encoder.next(2)) != null) {
+			valueStore.persistPreparedValues(prepared);
+			prepared.releasePersistenceData();
+		}
+		// The committed subject falls between the new reserved predicate and the new ordinary IRI.
+		assertTrue(ValueIds.referenceOrdinal(second.ids()[0]) < ValueIds.referenceOrdinal(first.ids()[1]));
+		assertTrue(ValueIds.referenceOrdinal(first.ids()[1]) < ValueIds.referenceOrdinal(second.ids()[5]));
+		List<LmdbValue> provisional = new ArrayList<>();
+		for (long id : second.ids()) {
+			provisional.add(valueStore.getLazyValue(id));
+		}
+		List<LmdbValue> retained = new ArrayList<>();
+		for (long id : first.ids()) {
+			retained.add(valueStore.getLazyValue(id));
+		}
+		valueStore.rollback();
+		valueStore.rollbackFreshValueTransaction(session);
+
+		assertEquals(Arrays.asList(committed), retained);
+		for (LmdbValue value : provisional) {
+			assertThrows(SailException.class, value::init);
+		}
+	}
+
+	@Test
 	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence() throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Value[] values = new Value[67];
@@ -496,6 +657,32 @@ public class ValueStoreTest {
 		} finally {
 			countingValueStore.close();
 		}
+	}
+
+	@Test
+	void batchCapacityUsesDistinctTermsAndBoundsExtrapolation() {
+		assertEquals(20_000, ValueStore.valueCapacityHint(2_048, 1_024, 10_000, 100_000));
+		assertEquals(400_000, ValueStore.valueCapacityHint(2_048, 1_024, 200_000, 1_000_000));
+		assertEquals(9, ValueStore.valueCapacityHint(3, 1_024, Integer.MAX_VALUE, 100_000));
+		assertEquals(4_096, ValueStore.valueCapacityHint(2_048, 1_024, Integer.MAX_VALUE, 4_096));
+		assertEquals(0, ValueStore.valueCapacityHint(1, 0, 1, 4_096));
+	}
+
+	@Test
+	void hintedBatchesRetainOnlyCurrentTransactionIds() throws Exception {
+		Value first = Values.iri("urn:hint:first");
+		Value second = Values.iri("urn:hint:second");
+		long[] ids = new long[2];
+		valueStore.startTransaction(true);
+		valueStore.storeBatchValues(new Value[] { first, second }, ids, 2, 1, 10_000);
+		valueStore.rollback();
+
+		valueStore.startTransaction(true);
+		assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(first, false));
+		valueStore.storeBatchValues(new Value[] { second, first }, ids, 2, 1, 10_000);
+		valueStore.commit();
+		assertEquals(second, valueStore.getValue(ids[0]));
+		assertEquals(first, valueStore.getValue(ids[1]));
 	}
 
 	@Test
@@ -2026,12 +2213,14 @@ public class ValueStoreTest {
 					while (!readerCompleted.get() && System.nanoTime() < deadline) {
 						ThreadInfo state = threadInfo(reader);
 						boolean unsafeNativeAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(state, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(state, TxnManager.class.getName(), "doWithScoped");
 						boolean safeOutOfLockAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "awaitValueReaderAdmission")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate");
 						if (unsafeNativeAdmission || safeOutOfLockAdmission) {
@@ -2053,7 +2242,8 @@ public class ValueStoreTest {
 						ThreadInfo readerState = threadInfo(reader);
 						ThreadInfo writerState = threadInfo(writerThread);
 						boolean readerWaitingForGate = readerState != null
-								&& readerState.getLockOwnerId() == writerThread.threadId()
+								&& readerState.getThreadState() == Thread.State.WAITING
+								&& hasFrame(readerState, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(readerState, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(readerState, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(readerState, TxnManager.class.getName(), "doWithScoped");
@@ -4028,6 +4218,79 @@ public class ValueStoreTest {
 		assertNull(valueStore.getValue(retiredId));
 	}
 
+	@Test
+	public void dictionaryIdEncodingKeepsCallerBufferContract() {
+		long[] ids = { 0, 240, 241, 2287, 2288, 67823, 67824, (1L << 24) - 1, 1L << 24,
+				(1L << 32) - 1, 1L << 32, (1L << 40) - 1, 1L << 40, (1L << 48) - 1, 1L << 48,
+				(1L << 56) - 1, 1L << 56, Long.MAX_VALUE };
+		ByteBuffer[] destinations = { ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16) };
+		for (ByteBuffer destination : destinations) {
+			for (ByteOrder order : List.of(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)) {
+				for (long id : ids) {
+					ByteBuffer encoded = ByteBuffer.allocate(1 + Varint.calcLengthUnsigned(id));
+					encoded.put(ValueStoreRecordCodec.ID_KEY);
+					Varint.writeUnsigned(encoded, id);
+					byte[] expected = encoded.array();
+					assertArrayEquals(expected, ValueStoreRecordCodec.idKey(id));
+					int start = 2;
+					int end = start + expected.length;
+					destination.clear().order(order).limit(end + 1).position(start).mark();
+					destination.put(start - 1, (byte) 17).put(end, (byte) 31);
+					assertSame(destination, valueStore.id2data(destination, id));
+					assertEquals(end, destination.position());
+					assertEquals(end + 1, destination.limit());
+					assertEquals(order, destination.order());
+					assertEquals((byte) 17, destination.get(start - 1));
+					assertEquals((byte) 31, destination.get(end));
+					byte[] written = new byte[expected.length];
+					destination.get(start, written);
+					assertArrayEquals(expected, written);
+					assertEquals(start, destination.reset().position());
+				}
+			}
+		}
+
+		ByteBuffer shortDestination = ByteBuffer.allocateDirect(3).order(ByteOrder.LITTLE_ENDIAN);
+		shortDestination.put(new byte[] { 11, 23, 41 }).position(1).mark();
+		assertThrows(BufferOverflowException.class, () -> valueStore.id2data(shortDestination, Long.MAX_VALUE));
+		ByteBuffer readOnly = shortDestination.asReadOnlyBuffer();
+		assertThrows(ReadOnlyBufferException.class, () -> valueStore.id2data(readOnly, Long.MAX_VALUE));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(readOnly, -1));
+		assertThrows(IllegalArgumentException.class, () -> valueStore.id2data(shortDestination, Long.MIN_VALUE));
+		assertEquals(1, shortDestination.position());
+		assertEquals(1, shortDestination.reset().position());
+		assertEquals(3, shortDestination.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, shortDestination.order());
+		byte[] untouched = new byte[3];
+		shortDestination.get(0, untouched);
+		assertArrayEquals(new byte[] { 11, 23, 41 }, untouched);
+	}
+
+	@Test
+	public void dictionaryIdEncodingKeepsPositionOnUnavailableForeignBuffer() throws Exception {
+		ByteBuffer closed;
+		try (Arena arena = Arena.ofConfined()) {
+			closed = arena.allocate(16).asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+			closed.position(2).mark().limit(15);
+		}
+		assertThrows(IllegalStateException.class, () -> valueStore.id2data(closed, 1L << 24));
+		assertEquals(2, closed.position());
+		assertEquals(2, closed.reset().position());
+		assertEquals(15, closed.limit());
+		assertEquals(ByteOrder.LITTLE_ENDIAN, closed.order());
+
+		try (Arena arena = Arena.ofConfined()) {
+			ByteBuffer confined = arena.allocate(16).asByteBuffer();
+			confined.position(2).mark();
+			var check = new FutureTask<>(() -> assertThrows(WrongThreadException.class,
+					() -> valueStore.id2data(confined, 1L << 24)));
+			Thread.ofPlatform().start(check);
+			check.get();
+			assertEquals(2, confined.position());
+			assertEquals(2, confined.reset().position());
+		}
+	}
+
 	private long persistedRefCount(long id) throws IOException {
 		return valueStore.writeTransaction((stack, txn) -> {
 			int countsDbi = openDatabaseWithTxn(txn, "ref_counts", 0);
@@ -4530,8 +4793,11 @@ public class ValueStoreTest {
 			Value v = valueStore.getValue(values[i].getInternalID());
 			IRI datatype = ((Literal) v).getDatatype();
 			assertEquals(types[i], datatype);
-			assertNotNull(valueStore.getValue(((LmdbValue) datatype).getInternalID()));
-			datatypeIds.remove(((LmdbValue) datatype).getInternalID());
+			// A core datatype decodes to its shared constant, which carries no id; look the dictionary entry up.
+			Long datatypeId = valueStore.getId(datatype);
+			assertNotEquals(LmdbValue.UNKNOWN_ID, datatypeId.longValue());
+			assertNotNull(valueStore.getValue(datatypeId));
+			datatypeIds.remove(datatypeId);
 		}
 
 		assertTrue("Datatype IDs should not have been deleted", datatypeIds.isEmpty());

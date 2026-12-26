@@ -12,8 +12,10 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.DECODED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GROUP_UPDATE;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INDEX_SEEK;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INTERPRETED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.MEMBERSHIP_TEST;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.OPEN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
@@ -21,12 +23,17 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +46,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -46,6 +54,13 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,6 +70,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -158,22 +174,470 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
-	void completeCatalogProofCoversEquivalentSerialAndParallelWildcardProducers() {
-		GenericPlanNode telemetry = explain(PREDICATES, LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE);
-		JsonNode quotes = quotes(telemetry);
-		List<String> equivalent = List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
-				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
+	void filteredFixedPredicateCountsAtObjectRootGrain() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?o), \"1\")) }";
+		String strategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED;
+		assertEquals(List.of("count=\"16\"^^<http://www.w3.org/2001/XMLSchema#integer>"), genericRows(query));
+		assertEquals(genericRows(query), rows(query, strategy));
+		GenericPlanNode telemetry = explain(query, strategy);
+		JsonNode quote = candidate(quotes(telemetry), strategy);
+		assertNotNull(quote);
+		assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), () -> "expected root work: " + quote);
+		assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
+		for (String serial : serialIrStrategies()) {
+			JsonNode rootQuote = rootQuote(query, serial, "O", OBJECT_COUNT);
+			assertEquals(OBJECT_COUNT, expected(rootQuote, DECODED_ROW));
+			assertTrue(rootQuote.path("total").path(INTERPRETED_ROW.name()).path("high").isNull(),
+					"lexical work has no character bound");
+		}
+	}
+
+	@Test
+	void filteredObjectCountsCompareSerialRunsWithBothParallelKernels() throws Exception {
+		// Keep the reservation quote independent of the host's processor count.
+		property("rdf4j.lmdb.parallel.threads", "8");
+		property("rdf4j.lmdb.parallel.maxTasks", "8");
+		property("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		var values = SimpleValueFactory.getInstance();
+		var label = values.createIRI(EX + "label");
+		var category = values.createIRI(EX + "category");
+		// Enough distinct roots to amortize worker startup. Both predicates have the same number of rows.
+		int roots = 65_536;
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < roots; i++) {
+				var value = values.createLiteral((i % 2 == 0 ? "Company " : "Service ") + i);
+				var company = values.createIRI(EX + "company" + i);
+				connection.add(company, label, value);
+				var repeated = values.createLiteral("Company " + i % OBJECT_COUNT);
+				connection.add(company, category, repeated);
+				if (i % 16 == 0) {
+					var affiliate = values.createIRI(EX + "affiliate" + i);
+					connection.add(affiliate, label, value);
+					connection.add(affiliate, category, repeated);
+				}
+			}
+			connection.commit();
+		}
+		repository.shutDown();
+		repository.init();
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+		property(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
+		String count = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + label + "> ?o FILTER ";
+		for (String expression : List.of("CONTAINS(?o, \"omp\")", "REGEX(?o, \"^Com\")")) {
+			String query = count + expression + " }";
+			String repeated = query.replace(label.stringValue(), category.stringValue());
+			List<String> repeatedReference = genericRows(repeated);
+			List<String> reference = genericRows(query);
+			assertEquals(List.of("count=\"" + (roots / 2 + roots / 16)
+					+ "\"^^<http://www.w3.org/2001/XMLSchema#integer>"), reference);
+			for (boolean interpreted : List.of(false, true)) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(!interpreted));
+				System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, Boolean.toString(interpreted));
+				String route = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED
+						: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+				GenericPlanNode plan = explain(query, null);
+				JsonNode inventory = quotes(plan);
+				JsonNode parallel = candidate(inventory, route);
+				JsonNode prefix = candidate(inventory, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
+				assertNotNull(parallel, route);
+				assertNotNull(prefix, "the serial prefix must compete with parallel IR");
+				assertEquals(route, metric(plan, LmdbNativeExplain.EXECUTION_PATH),
+						() -> expression + " on " + roots + " roots: " + plan);
+				assertTrue(price(plan, route) < price(plan, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS));
+				assertEquals(reference, rows(query, null));
+				String serial = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
+						: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+				assertEquals(reference, rows(query, serial));
+				assertEquals(roots, expected(prefix, SCANNED_ROW));
+				assertEquals(roots, expected(prefix, DECODED_ROW));
+				assertEquals(roots, expected(parallel, DECODED_ROW));
+				assertTrue(prefix.path("total").path(INTERPRETED_ROW.name()).path("high").isNull());
+				assertEquals(roots, expected(prefix, GROUP_UPDATE));
+				assertEquals(0D, prefix.path("total").path(GROUP_UPDATE.name()).path("low").asDouble(Double.NaN));
+
+				GenericPlanNode small = explain(repeated, null);
+				assertEquals(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+						metric(small, LmdbNativeExplain.EXECUTION_PATH));
+				assertEquals(OBJECT_COUNT, expected(candidate(quotes(small),
+						LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS), SCANNED_ROW));
+				assertTrue(price(small, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS) < price(small, route));
+				assertEquals(repeatedReference, rows(repeated, null));
+			}
+		}
+	}
+
+	@Test
+	void parallelRootFilterPricesLexicalWorkAtThePhysicalGrain() {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER REGEX(STR(?o), \"1$\") }";
+		assertEquals(List.of("count=\"16\"^^<http://www.w3.org/2001/XMLSchema#integer>"), genericRows(query));
+		for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			assertEquals(genericRows(query), rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
+			assertEquals(OBJECT_COUNT, expected(quote, DECODED_ROW));
+		}
+	}
+
+	@Test
+	void foldedNumericAggregateQuotesItsPureBindingOncePerObjectRoot() {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		String query = "SELECT (SUM(STRLEN(STR(?o))) AS ?sum) WHERE { ?s <" + EX + "p0> ?o }";
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
-				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
-		assertAll("the actual same catalog/demand relation must survive the execution-family choice",
-				equivalent.stream().map(strategy -> (Executable) () -> {
-					JsonNode alternative = candidate(quotes, strategy);
-					assertNotNull(alternative,
-							"the legal alternative must remain in the common inventory: " + strategy);
-					String proof = alternative.path("physicalDominanceProof").asText("");
-					assertTrue(proof.contains("complete visible predicate catalog"),
-							() -> strategy + " needs the same concrete producer/demand proof: " + quotes);
-				}));
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			assertEquals(genericRows(query), rows(query, route));
+			JsonNode quote = candidate(quotes(explain(query, route)), route);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertTrue(quote.path("physicalPlan").asString().contains("direction=O"), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW));
+			assertEquals(2D * OBJECT_COUNT, expected(quote, DECODED_ROW),
+					"Each root decodes the source term for STR and the computed value for SUM");
+		}
+	}
+
+	@Test
+	void aggregateKernelsQuotePointAdjacencyWitnessesAtTheLoweredGrain() {
+		for (String modifier : new String[] { "", "NOT " }) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o "
+					+ "FILTER " + modifier + "EXISTS { ?s <" + EX + "p1> ?w } }";
+			for (String route : serialIrStrategies()) {
+				assertEquals(genericRows(query), rows(query, route));
+				JsonNode quote = candidate(quotes(explain(query, route)), route);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+				assertEquals(SUBJECTS, expected(quote, MEMBERSHIP_TEST));
+				assertEquals(1D, expected(quote, INDEX_SEEK));
+			}
+		}
+	}
+
+	@Test
+	void aggregateKernelsQuoteTheWeightedPlanCountBridge() {
+		property("rdf4j.lmdb.packedFtree.enabled", "true");
+		for (String body : List.of("?s <" + EX + "p0> ?o . ?other <" + EX + "p1> ?o",
+				"?s <" + EX + "p0> ?first ; <" + EX + "p1> ?second ; <" + EX + "p2> ?third")) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { " + body + " }";
+			List<String> reference = genericRows(query);
+			for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED)) {
+				assertEquals(reference, rows(query, strategy));
+				JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+				assertTrue(quote.path("physicalPlan").asText().contains("producer=PlanRows"), quote::toString);
+				assertEquals(1D, expected(quote, GROUP_UPDATE),
+						"an empty weighted projection transfers one count per packed root chunk");
+				assertTrue(expected(quote, SCANNED_ROW) > 0D, "the bridge still pays for its source traversal");
+				assertTrue(expected(quote, LmdbNativeCostVector.Feature.BATCH_ROW) > 0D,
+						"the bridge still pays for packed lane construction and subtree counts");
+			}
+		}
+	}
+
+	@Test
+	void aggregateKernelsQuotePlainAdjacencyJoinsAndFoldTheirCountTail() {
+		property("rdf4j.lmdb.packedFtree.enabled", "false");
+		for (String body : List.of("?s <" + EX + "p0> ?o . ?other <" + EX + "p1> ?o",
+				"?s <" + EX + "p0> ?first ; <" + EX + "p1> ?second ; <" + EX + "p2> ?third")) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { " + body + " }";
+			for (String strategy : serialIrStrategies()) {
+				assertEquals(genericRows(query), rows(query, strategy));
+				JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(),
+						() -> "each admitted adjacency lookup and its weighted tail has a physical quote: " + quote);
+				boolean byObject = body.contains("?other");
+				double runs = byObject ? OBJECT_COUNT : SUBJECTS;
+				assertEquals(runs * (byObject ? 1 : 2), expected(quote, MEMBERSHIP_TEST), quote::toString);
+				assertEquals(runs, expected(quote, SCANNED_ROW), quote::toString);
+				assertEquals(runs, expected(quote, GROUP_UPDATE),
+						"each independent payload contributes its run length to one weighted update per key");
+				assertEquals(1D, expected(quote, INDEX_SEEK));
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void adjacencyLoopVisitsStayAtProducerGrainWhenJoinsExpandBeforeAWitness(boolean readsPayload) {
+		// The packed producer uses a separate weighted PlanRows bridge. Exercise direct adjacency here.
+		property("rdf4j.lmdb.packedFtree.enabled", "false");
+		property("rdf4j.lmdb.parallel.threads", "2");
+		String query = "SELECT (COUNT(" + (readsPayload ? "DISTINCT ?s" : "*") + ") AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?value . ?other <" + EX + "p1> ?value . FILTER EXISTS { ?other <" + EX + "p2> ?w } }";
+		List<String> reference = genericRows(query);
+		// COUNT(*) keeps a run size. COUNT(DISTINCT ?s) reads each neighbor before testing the witness.
+		double matches = readsPayload ? SUBJECTS * SUBJECTS / OBJECT_COUNT : SUBJECTS;
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			assertEquals(reference, rows(query, route));
+			JsonNode quote = candidate(quotes(explain(query, route)), route);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(SUBJECTS, expected(quote, route.contains("Interpreted") ? INTERPRETED_ROW
+					: LmdbNativeCostVector.Feature.GENERATED_ROW), route + " should enter the producer once per input");
+			assertEquals(SUBJECTS + matches, expected(quote, MEMBERSHIP_TEST), quote::toString);
+			assertEquals(SUBJECTS + (readsPayload ? matches : 0D), expected(quote, SCANNED_ROW), quote::toString);
+			assertTrue(expected(quote, GROUP_UPDATE) >= matches, quote::toString);
+		}
+	}
+
+	@Test
+	void aggregateKernelPricesAnExpandedAdjacencyThenPointWitness() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?first ; <" + EX
+				+ "p1> ?second . FILTER EXISTS { ?s <" + EX + "p2> ?w } }";
+		for (String route : serialIrStrategies()) {
+			assertEquals(genericRows(query), rows(query, route));
+			JsonNode quote = candidate(quotes(explain(query, route)), route);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertTrue(expected(quote, MEMBERSHIP_TEST) >= SUBJECTS);
+			assertEquals(1D, expected(quote, INDEX_SEEK));
+		}
+	}
+
+	@Test
+	void aggregateKernelsQuoteTheAdjacencyRunsOfOptionalCounts() {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		for (String extra : new String[] { "", " . ?s <" + EX + "p2> ?third" }) {
+			String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?first "
+					+ "OPTIONAL { ?s <" + EX + "p1> ?second" + extra + " } }";
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+				assertEquals(genericRows(query), rows(query, route));
+				JsonNode quote = candidate(quotes(explain(query, route)), route);
+				assertNotNull(quote);
+				assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+				assertTrue(expected(quote, MEMBERSHIP_TEST) >= SUBJECTS);
+				double seeks = route.contains("Parallel")
+						? LmdbNativeParallelKernelAggregate.aggregateWindows(SUBJECTS, 2, 0L).count()
+						: 1D;
+				assertEquals(seeks, expected(quote, INDEX_SEEK),
+						"serial planes position once; every parallel segment positions its own cursor");
+			}
+		}
+	}
+
+	@Test
+	void optionalCountPricesOneWeightedUpdatePerLeftRun() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o "
+				+ "OPTIONAL { ?other <" + EX + "p1> ?o } }";
+		for (String strategy : serialIrStrategies()) {
+			assertEquals(genericRows(query), rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, MEMBERSHIP_TEST), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, SCANNED_ROW), quote::toString);
+			assertEquals(OBJECT_COUNT, expected(quote, GROUP_UPDATE), quote::toString);
+		}
+	}
+
+	@Test
+	void combinedRootConditionPricesTheTypedScalarTree() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?o), \"1\")) FILTER (STRSTARTS(STR(?o), \"urn:\")) }";
+		for (String strategy : serialIrStrategies()) {
+			JsonNode quote = rootQuote(query, strategy, "O", OBJECT_COUNT);
+			assertEquals(OBJECT_COUNT, expected(quote, DECODED_ROW));
+			assertTrue(expected(quote, INTERPRETED_ROW) >= 5D * OBJECT_COUNT,
+					"the scalar estimate charges both function calls, their STR conversions, and conjunction");
+		}
+	}
+
+	@Test
+	void subjectFiltersAndRejectingOrErroringObjectFiltersPreserveCounts() {
+		String subject = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?s), \"1\")) }";
+		assertEquals(List.of("count=\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"), genericRows(subject));
+		String rejected = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?o), \"absent\")) }";
+		String error = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?o), 1)) }";
+		List<String> zeroCount = List.of("count=\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+		assertEquals(zeroCount, genericRows(rejected));
+		assertEquals(zeroCount, genericRows(error));
+		for (String strategy : serialIrStrategies()) {
+			rootQuote(subject, strategy, "S", SUBJECTS);
+			rootQuote(rejected, strategy, "O", OBJECT_COUNT);
+			assertEquals(zeroCount, rows(error, strategy));
+		}
+	}
+
+	@Test
+	void escapingComparisonHasADecodeCeiling() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o FILTER (?o > 1) }";
+		assertEquals(List.of("count=\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"), genericRows(query));
+		for (String strategy : serialIrStrategies()) {
+			JsonNode quote = rootQuote(query, strategy, "O", OBJECT_COUNT);
+			assertEquals(SUBJECTS, quote.path("total").path(DECODED_ROW.name()).path("high").asDouble(Double.NaN),
+					"the non-ordered IRI arguments can escape to the comparison hook");
+		}
+	}
+
+	@Test
+	void neighborDependentFilterKeepsTheExistingUnpricedContinuation() {
+		String query = "SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX
+				+ "p0> ?o FILTER (STRENDS(STR(?s), STR(?o))) }";
+		for (String strategy : serialIrStrategies()) {
+			assertEquals(genericRows(query), rows(query, strategy));
+			GenericPlanNode telemetry = explain(query, strategy);
+			assertEquals(strategy, metric(telemetry, LmdbNativeExplain.EXECUTION_PATH));
+			JsonNode quote = candidate(quotes(telemetry), strategy);
+			assertNotNull(quote);
+			assertFalse(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+		}
+	}
+
+	@Test
+	void parallelAdmissionCountsPartitionedRootsThatProduceNoMatches() {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		SlotPlan input = mock(SlotPlan.class);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		var producer = new EnumerateAdjKeys(0, 0, 1);
+		var filter = new FilterCompareId(true, Operand.col(0), Operand.constant(0));
+		var aggregate = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() },
+				null, OutputMods.none());
+		var kernel = new Kernel(2, List.of(producer, filter), aggregate);
+		var bindings = new LmdbNativeKernelBindings(
+				new LmdbNativeKernelBindings.AdjacencyRequest[] {
+						new LmdbNativeKernelBindings.AdjacencyRequest(9L, true, true)
+				},
+				new long[] { 11L }, new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+				new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1 }, List.of());
+		var admission = new LmdbNativeKernelExecution.AggregateAdmission(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+				new LmdbNativeKernelLowering.Lowered(kernel, bindings), true);
+		String workFloor = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY;
+		String previousWorkFloor = System.setProperty(workFloor, "2048");
+		try {
+			when(input.estimate(row)).thenReturn(0D);
+			when(source.adjacencyKeyDomainCardinality(9L, true))
+					.thenReturn(OptionalLong.empty(), OptionalLong.of(1L),
+							OptionalLong.of((long) LmdbNativeParallelPipelines.minimumWorkEstimate() + 1L));
+			assertFalse(admission.parallelWorkAdmitted(input, row));
+			assertFalse(admission.parallelWorkAdmitted(input, row));
+			assertTrue(admission.parallelWorkAdmitted(input, row),
+					"a selective terminal still walks the complete partitioned root");
+		} finally {
+			System.setProperty(workFloor, previousWorkFloor);
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void rootDispatchBoundsAndUnknownMetadataPreserveTheirDistinctQuotes() throws Exception {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		NativeLmdbQuerySource.NativeAdjacency adjacency = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		when(probe.adjacency(9L, true)).thenReturn(adjacency);
+		when(adjacency.quadCount()).thenReturn(1_000L, -1L, 1_000L);
+		when(source.adjacencyKeyDomainCardinality(9L, true))
+				.thenReturn(OptionalLong.of(0L), OptionalLong.of(1L), OptionalLong.of(1L), OptionalLong.empty(),
+						OptionalLong.of(1L));
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		try {
+			var producer = new EnumerateAdjKeys(0, 0, 1);
+			var filter = new FilterCompareId(true, Operand.col(0), Operand.constant(0));
+			var aggregate = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() },
+					null, OutputMods.none());
+			var second = new FilterCompareId(true, Operand.col(0), Operand.constant(1));
+			var kernel = new Kernel(2, List.of(producer, filter, second), aggregate);
+			var bindings = new LmdbNativeKernelBindings(
+					new LmdbNativeKernelBindings.AdjacencyRequest[] {
+							new LmdbNativeKernelBindings.AdjacencyRequest(9L, true, true)
+					},
+					new long[] { 11L, 12L }, new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
+					new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1 }, List.of());
+			var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+			var admission = new LmdbNativeKernelExecution.AggregateAdmission(
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED, lowered, true);
+			SlotPlan input = mock(SlotPlan.class);
+
+			var physical = admission.physicalPlan(input, row, false);
+			assertNotNull(physical);
+			var empty = physical.producer().quote(row);
+			assertNotNull(empty);
+			assertEquals(0D, empty.input().highRows());
+			assertEquals(0D, empty.input().operations().high(SCANNED_ROW));
+			assertEquals(0D, empty.extra().high(INTERPRETED_ROW));
+
+			var oneRoot = admission.physicalPlan(input, row, false);
+			assertNotNull(oneRoot);
+			var proof = oneRoot.producer().quote(row);
+			assertEquals(0D, proof.input().lowRows());
+			assertEquals(1D, proof.input().rows());
+			assertEquals(1_000D, proof.input().highRows());
+			var operations = proof.input().operations().plus(proof.extra());
+			assertEquals(1D, operations.low(SCANNED_ROW));
+			assertEquals(1D, operations.expected(SCANNED_ROW));
+			assertEquals(1_000D, operations.high(SCANNED_ROW));
+			assertEquals(2D, operations.low(INTERPRETED_ROW),
+					"traversal and the first filter are required, the second filter can short-circuit");
+			assertEquals(3D, operations.expected(INTERPRETED_ROW));
+			assertEquals(3_000D, operations.high(INTERPRETED_ROW));
+			assertNull(admission.physicalPlan(input, row, false),
+					"without the fallback ceiling the projection keeps the legacy quote");
+			assertNull(admission.physicalPlan(input, row, false),
+					"missing root metadata keeps the candidate on its legacy quote");
+
+			var groupedAggregate = new Aggregate(new int[0],
+					new AggregateOutput[] { AggregateOutput.countStar(), AggregateOutput.countDistinct(0) },
+					null, OutputMods.none());
+			var groupedKernel = new Kernel(2, List.of(producer, filter, second), groupedAggregate);
+			assertTrue(groupedKernel.boundedGroups);
+			var grouped = new LmdbNativeKernelExecution.AggregateAdmission(admission.route(),
+					new LmdbNativeKernelLowering.Lowered(groupedKernel, bindings), true);
+			assertTrue(NativeAggregateKernelInput.canQuoteRootProgram(grouped.lowered(),
+					groupedKernel.pipeline.getFirst(), false));
+			assertNull(grouped.physicalPlan(input, row, false),
+					"the filtered root proof does not certify the retained group's spill sort");
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private JsonNode rootQuote(String query, String strategy, String direction, long roots) {
+		assertEquals(genericRows(query), rows(query, strategy));
+		GenericPlanNode telemetry = explain(query, strategy);
+		assertEquals(strategy, metric(telemetry, LmdbNativeExplain.EXECUTION_PATH));
+		JsonNode quote = candidate(quotes(telemetry), strategy);
+		assertNotNull(quote);
+		assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+		assertTrue(quote.path("physicalPlan").asString().contains("direction=" + direction), quote::toString);
+		assertTrue(quote.path("physicalPlan").asString().contains("outputs=[ROOT],programs=[ROOT]"), quote::toString);
+		JsonNode traversal = quote.path("total").path(SCANNED_ROW.name());
+		assertTrue(traversal.path("low").asDouble(Double.NaN) <= roots);
+		assertEquals(roots, traversal.path("expected").asDouble(Double.NaN));
+		assertEquals(SUBJECTS, traversal.path("high").asDouble(Double.NaN),
+				"continuation fragments or a projection fallback are bounded by the visible quad count");
+		JsonNode updates = quote.path("total").path(GROUP_UPDATE.name());
+		assertEquals(0D, updates.path("low").asDouble(Double.NaN));
+		assertEquals(roots, updates.path("expected").asDouble(Double.NaN));
+		assertEquals(SUBJECTS, updates.path("high").asDouble(Double.NaN));
+		return quote;
+	}
+
+	private static List<String> serialIrStrategies() {
+		return List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED);
 	}
 
 	@Test
@@ -188,16 +652,10 @@ class NativeAggregateMetadataCostTest {
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
-		assertAll("all legal fixed-plane variants retain the same exact metadata proof",
-				strategies.stream().map(strategy -> (Executable) () -> {
-					JsonNode alternative = candidate(inventory, strategy);
-					assertNotNull(alternative,
-							"the legal fixed-plane variant must remain in the common inventory: " + strategy);
-					assertTrue(alternative.path("physicalDominanceProof")
-							.asText("")
-							.contains("same complete visible predicate metadata"),
-							() -> strategy + " must carry the same complete-plane proof: " + inventory);
-				}));
+		assertAll("all legal fixed-plane variants stay in the inventory",
+				strategies.stream()
+						.map(strategy -> (Executable) () -> assertNotNull(candidate(inventory, strategy),
+								"the legal fixed-plane variant must remain in the common inventory: " + strategy)));
 
 		for (String strategy : strategies) {
 			assertEquals(generic, rows(FIXED_PREDICATE_SUBJECTS, strategy),
@@ -233,11 +691,13 @@ class NativeAggregateMetadataCostTest {
 		assertEquals(generic, rows(query, null), "the indexed-count result must preserve exact SPARQL semantics");
 
 		GenericPlanNode telemetry = explain(query, null);
-		assertEquals(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT,
+		// With the adjacency index serving, the exact count is answered from the index catalog, which is priced
+		// below the LMDB cardinality lookup; the indexed count stays admitted and quoted.
+		assertEquals(LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE,
 				metric(telemetry, LmdbNativeExplain.EXECUTION_PATH),
-				"the natural scalar route must execute the prepared exact count");
+				"the natural scalar route must execute an exact metadata count");
 		JsonNode quote = candidate(quotes(telemetry), LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT);
-		assertNotNull(quote, "the selected indexed-count proposal must remain in the quote inventory");
+		assertNotNull(quote, "the admitted indexed-count proposal must remain in the quote inventory");
 		boolean physicalFeaturesKnown = quote.path("physicalFeaturesKnown").asBoolean();
 		assertTrue(physicalFeaturesKnown || !quote.path("workEvidenceComplete").asBoolean(),
 				() -> "metadata work cannot be advertised as a complete row-cost vector without physical evidence: "
@@ -273,8 +733,6 @@ class NativeAggregateMetadataCostTest {
 				() -> "the actual visible root-merge plan has bounded physical work: " + quotes);
 		assertEquals(0D, expected(roots, LmdbNativeCostVector.Feature.HASH_BUILD_ROW),
 				"the ordered domain union retains a cursor heap, not all distinct object terms");
-		assertFalse(roots.path("physicalDominanceProof").asText("").contains("complete visible predicate catalog"),
-				"COUNT DISTINCT object cannot be answered by predicate-plane totals");
 	}
 
 	@Test
@@ -320,6 +778,114 @@ class NativeAggregateMetadataCostTest {
 				"explicit forcing must still open and execute its legal family correctly");
 		assertTrue(LmdbNativeKernelExecution.AGG_OPENED.get() > 0L,
 				"forced capability cannot be a silently substituted metadata answer");
+	}
+
+	@Test
+	void groupedKernelMaterializesTheKnownGroupDomainInsteadOfEveryInputRow() {
+		String query = "SELECT ?p (COUNT(DISTINCT ?o) AS ?count) WHERE { ?s ?p ?o } GROUP BY ?p";
+		List<String> reference = genericRows(query);
+		assertEquals(PREDICATE_COUNT, reference.size());
+		for (String strategy : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED)) {
+			assertEquals(reference, rows(query, strategy));
+			JsonNode quote = candidate(quotes(explain(query, strategy)), strategy);
+			assertNotNull(quote);
+			assertTrue(quote.path("physicalFeaturesKnown").asBoolean(), quote::toString);
+			assertEquals(PREDICATE_COUNT, expected(quote, OUTPUT_MATERIALIZATION),
+					"the snapshot predicate catalog bounds the number of emitted group keys");
+			assertTrue(
+					quote.path("total").path(OUTPUT_MATERIALIZATION.name()).path("high").asDouble() >= PREDICATE_COUNT,
+					"an output estimate must preserve a conservative ceiling");
+		}
+	}
+
+	@ParameterizedTest
+	@MethodSource("parallelPartialQueries")
+	void parallelAggregatePricesKernelPartialsAndEveryCoordinatorMerge(String query) {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		String strategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		assertEquals(genericRows(query), rows(query, strategy));
+		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if (record.point() == LmdbNativeDecisionPoint.GROUP && id.equals(strategy)) {
+				selected.add(
+						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
+			}
+		});
+		GenericPlanNode telemetry;
+		try {
+			telemetry = explain(query, strategy);
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+		}
+		assertEquals(1, selected.size(), "the quoted resident parallel candidate must actually open");
+		assertEquals("canonical-group-partials", metric(telemetry, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC));
+		Long roots = longMetric(telemetry, "nativeIrParallelRootsVisitedActual");
+		Long exchanged = longMetric(telemetry, "nativeIrParallelExchangeRowsActual");
+		assertNotNull(roots, telemetry::toString);
+		assertNotNull(exchanged, telemetry::toString);
+		String workerRows = metric(telemetry, "nativeIrParallelRowsPerWorkerActual");
+		long localPartials = 0L;
+		for (String worker : workerRows.split(",")) {
+			localPartials += Long.parseLong(worker.substring(worker.indexOf(':') + 1));
+		}
+		assertTrue(roots >= 0L && localPartials > 0L && exchanged > 0L,
+				"the physical witness must include root reduction, kernel partials and coordinator exchange: roots="
+						+ roots + ", workerRows=" + workerRows + ", exchanged=" + exchanged);
+		// The COUNT tail's KeyRunCursor loop updates once per root, but only projection cursors publish
+		// rootsVisited. This fixture has exactly one p0 row for each of its 64 subjects.
+		long inputUpdates = query.equals(PREDICATES) ? roots : SUBJECTS;
+		if (!query.equals(PREDICATES)) {
+			assertTrue(candidate(quotes(telemetry), strategy).path("physicalPlan")
+					.asText()
+					.contains("producer=EnumerateAdjKeys"));
+		}
+		long updates = inputUpdates + localPartials + exchanged;
+		assertTrue(selected.getFirst().features().high(GROUP_UPDATE) >= updates,
+				() -> "root updates=" + inputUpdates + ", kernel partial rows=" + workerRows + ", coordinator merges="
+						+ exchanged + ", quote=" + selected.getFirst().features());
+	}
+
+	private static Stream<String> parallelPartialQueries() {
+		return Stream.of("SELECT (COUNT(*) AS ?count) WHERE { ?s <" + EX + "p0> ?o }", PREDICATES);
+	}
+
+	@ParameterizedTest
+	@MethodSource("orderedEventStrategies")
+	void parallelDistinctLengthPricesItsCoordinatorMembershipAndEventSort(String strategy) {
+		property("rdf4j.lmdb.parallel.threads", "2");
+		property("rdf4j.lmdb.parallel.maxTasks", "2");
+		String query = "SELECT (STRLEN(GROUP_CONCAT(DISTINCT ?other; SEPARATOR=\"|\")) AS ?length) WHERE { ?s <" + EX
+				+ "p0> ?o OPTIONAL { ?s <" + EX + "p1> ?other } }";
+		assertEquals(genericRows(query), rows(query, strategy));
+		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
+			if ((record.point() == LmdbNativeDecisionPoint.GROUP
+					|| record.point() == LmdbNativeDecisionPoint.GROUP_PHYSICAL) && id.equals(strategy)) {
+				selected.add(
+						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
+			}
+		});
+		GenericPlanNode telemetry;
+		try {
+			telemetry = explain(query, strategy);
+		} finally {
+			LmdbNativeDispatchLoop.observeSelections(null);
+		}
+		assertEquals("ordered-input-events", metric(telemetry, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC),
+				telemetry::toString);
+		assertEquals(1, selected.size(), () -> "the parallel row-event candidate must actually open: " + telemetry);
+		var features = selected.getFirst().features();
+		assertTrue(features.high(LmdbNativeCostVector.Feature.DISTINCT_UPDATE) >= SUBJECTS,
+				() -> "the coordinator tests membership for every eligible input term: " + features);
+		assertTrue(features.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) > 0D,
+				() -> "the ordered event store owns membership and encounter sorting: " + features);
+	}
+
+	private static Stream<String> orderedEventStrategies() {
+		return Stream.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
 	}
 
 	@Test
@@ -388,6 +954,22 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void mixedResidentGroupQuotePricesTheCheckpointRatherThanRequiringSortWork() {
+		String query = "SELECT ?p (COUNT(?o) AS ?count) (MIN(?o) AS ?min) WHERE { ?s ?p ?o } GROUP BY ?p";
+		String strategy = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+		assertEquals(genericRows(query), rows(query, strategy));
+		JsonNode chosen = candidate(quotes(explain(query, strategy)), strategy);
+		assertNotNull(chosen, "the mixed serial reducer must expose its execution quote");
+		JsonNode sort = chosen.path("total").path("SORT_N_LOG2_N");
+		assertEquals(0D, sort.path("low").asDouble(Double.NaN),
+				"resident compact states have no mandatory sort work");
+		assertTrue(sort.path("high").asDouble() > 0D,
+				"checkpointing and spilling a suffix remain possible");
+		assertTrue(chosen.toString().contains("CHECKPOINTED_STATE"),
+				"the quote should identify the selected storage recipe");
+	}
+
+	@Test
 	void contextActiveAggregateQuotesRemainUnknownForExpandedNamedGraphWork() {
 		List<String> generic = genericRows(NAMED_GRAPH_PREDICATES);
 		assertEquals(List.of("count=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>;g=" + GRAPH), generic,
@@ -426,17 +1008,6 @@ class NativeAggregateMetadataCostTest {
 	void catalogProofDoesNotEscapeItsVisibleDemand(String query) {
 		List<String> generic = genericRows(query);
 		assertEquals(generic, rows(query, null), "unsafe catalog substitution must never alter RDF mappings");
-		GenericPlanNode telemetry = explain(query, null);
-		String inventory = metric(telemetry, NativeAggregateCostQuotes.METRIC);
-		if (inventory != null) {
-			for (JsonNode quote : parse(inventory)) {
-				assertFalse(quote.path("physicalDominanceProof")
-						.asText("")
-						.contains("complete visible predicate catalog"),
-						() -> "the catalog proof must fail closed for this different visible demand: " + query
-								+ "\n" + inventory);
-			}
-		}
 	}
 
 	private static Stream<String> nonCatalogDemands() {
@@ -492,6 +1063,17 @@ class NativeAggregateMetadataCostTest {
 		}
 	}
 
+	private static long price(GenericPlanNode node, String route) {
+		String costs = metric(node, LmdbNativeExplain.STRATEGY_PROPOSAL_COSTS);
+		assertNotNull(costs);
+		for (String proposal : costs.split(",")) {
+			if (proposal.startsWith(route + "=")) {
+				return Long.parseLong(proposal.substring(route.length() + 1));
+			}
+		}
+		throw new AssertionError("Missing price for " + route + " in " + costs);
+	}
+
 	private static JsonNode quotes(GenericPlanNode node) {
 		String inventory = metric(node, NativeAggregateCostQuotes.METRIC);
 		assertNotNull(inventory, () -> "the admitted aggregate must expose common candidate quotes: " + node);
@@ -517,6 +1099,22 @@ class NativeAggregateMetadataCostTest {
 
 	private static double expectedInVector(JsonNode vector, LmdbNativeCostVector.Feature feature) {
 		return vector.path(feature.name()).path("expected").asDouble(Double.NaN);
+	}
+
+	private static Long longMetric(GenericPlanNode node, String key) {
+		Long value = node.getLongMetricActual(key);
+		if (value != null) {
+			return value;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				Long nested = longMetric(child, key);
+				if (nested != null) {
+					return nested;
+				}
+			}
+		}
+		return null;
 	}
 
 	private static String metric(GenericPlanNode node, String key) {

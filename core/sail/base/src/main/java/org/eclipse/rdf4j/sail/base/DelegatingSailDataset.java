@@ -35,7 +35,7 @@ import org.eclipse.rdf4j.sail.SailException;
 @Experimental
 public abstract class DelegatingSailDataset implements SailDataset, TreeOwnedDataset {
 
-	public final SailDataset delegate;
+	private final SailDataset delegate;
 
 	/**
 	 * Wraps an {@link SailDataset} delegating all calls to it.

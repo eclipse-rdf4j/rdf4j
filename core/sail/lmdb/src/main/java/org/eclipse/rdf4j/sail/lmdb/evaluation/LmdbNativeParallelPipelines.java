@@ -16,8 +16,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -129,7 +127,7 @@ final class LmdbNativeParallelPipelines {
 	 */
 	static TaskReservation tryReserveTasks(boolean morselMode, int desiredWorkers) {
 		int minimumWorkers = morselMode ? 2 : 1;
-		if (desiredWorkers < minimumWorkers) {
+		if (!enabled() || desiredWorkers < minimumWorkers) {
 			return null;
 		}
 		int maxTasks = configuredMaxTasks();
@@ -150,7 +148,7 @@ final class LmdbNativeParallelPipelines {
 	static TaskReservation quoteTasks(boolean morselMode, int desiredWorkers) {
 		int minimum = morselMode ? 2 : 1;
 		int granted = Math.min(desiredWorkers, configuredMaxTasks() - RESERVED_TASKS.get());
-		return granted < minimum ? null : new TaskReservation(granted, false);
+		return !enabled() || granted < minimum ? null : new TaskReservation(granted, false);
 	}
 
 	static boolean enabled() {
@@ -238,7 +236,9 @@ final class LmdbNativeParallelPipelines {
 		}
 		PatternPlan root = (PatternPlan) derived.order[0];
 		double totalWork = plan.estimate(consumerRow);
-		if (!(totalWork >= minimumWorkEstimate())) {
+		if (!(totalWork >= minimumWorkEstimate()) && !LmdbNativeForceableStrategies.forces(
+				LmdbNativeEvaluationStrategy.requestedForcedExecutionStrategy(),
+				LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES)) {
 			return reject(step, "below-threshold");
 		}
 		if (!parallelWorkerForkable(plan.filters)) {
@@ -252,14 +252,19 @@ final class LmdbNativeParallelPipelines {
 			rejectRangePartitioning("flag-off");
 		}
 		boolean morselMode = partitions == null;
-		TaskReservation reservation = quoteTasks(morselMode, desiredWorkers);
+		NativeParallelSchedule schedule = morselMode ? null
+				: NativeParallelSchedule.forRanges(partitions, desiredWorkers);
+		TaskReservation reservation = quoteTasks(morselMode, morselMode ? desiredWorkers : schedule.workers());
 		if (reservation == null) {
 			return reject(step, "task-budget");
 		}
 		int workers = reservation.grantedWorkers();
+		if (!morselMode && workers != schedule.workers()) {
+			schedule = NativeParallelSchedule.forRanges(partitions, workers);
+		}
 		int sourceCount = workers + (morselMode ? 1 : 0);
-		double startupCost = LmdbNativeStrategyProposal.parallelStartupCost();
-		double estCost = LmdbNativeStrategyProposal.parallelCost(totalWork, workers, startupCost);
+		double startupCost = LmdbNativeWork.parallelStartupCost();
+		double estCost = LmdbNativeWork.parallelCost(totalWork, workers, startupCost);
 		ParallelCandidate candidate = new ParallelCandidate(step, consumerRow, plan, root, partitions, reservation,
 				workers, sourceCount);
 		// Worker threads, snapshot sources and read transactions are all created before the first row can be
@@ -268,9 +273,35 @@ final class LmdbNativeParallelPipelines {
 		// estRows is a ROWS quantity (gap-analysis C1): prorating a LIMIT slice against work units made the
 		// fraction sliceRows/totalWork vanishingly small and systematically underpriced parallel pipelines under
 		// LIMIT — the exact inversion the startup split above exists to prevent.
+		long boundMask = consumerRow.boundMask();
+		double outputRows = LmdbNativeWork.rowsOut(plan, consumerRow, boundMask);
+		// The opener admits this exact quoted group, or declines if capacity changed. Pricing the configured
+		// maximum instead would claim a speed-up from workers this candidate never owns under contention.
+		double speedup = LmdbNativeStaticPrior.parallelSpeedup(
+				LmdbNativeStaticPrior.ParallelShape.rows(plan, consumerRow, boundMask), workers);
+		// A morsel producer owns the entire scan. Only bindings, filters and the continuation move to the workers.
+		LmdbNativeCostVector scan = morselMode ? LmdbNativeCostVectors.pattern(root, consumerRow, boundMask)
+				: LmdbNativeCostVector.zero();
+		LmdbNativeCostVector workerWork = morselMode
+				? LmdbNativePlanExecutionProfile.batchJoinFromExternalRoot(plan, derived, consumerRow, boundMask)
+				: LmdbNativePlanExecutionProfile.batchJoin(plan, derived, consumerRow, boundMask);
+		LmdbNativeCostVector streaming = scan.plus(LmdbNativeCostVectors.partitionedWorkerWork(workerWork, workers,
+				morselMode ? speedup : schedule.limitSpeedup(speedup)))
+				// Consumer allocations are serial, and sampled output is neither their floor nor their ceiling.
+				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
+						outputRows, LmdbNativeCostVectors.rowBounds(plan, consumerRow, boundMask)));
+		if (step.distinct && step.orderSlots.length == 0) {
+			// This ordinary producer leaves root ID-key deduplication to the serial consumer after worker replay.
+			streaming = streaming.plus(LmdbNativeCostVectors.boundedRows(
+					LmdbNativeCostVector.Feature.DISTINCT_UPDATE, outputRows,
+					LmdbNativeCostVectors.rowBounds(plan, consumerRow, boundMask)));
+		}
+		LmdbNativeCostVector startup = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)
+				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers));
 		return new LmdbNativeStrategyProposal<>(candidate::open, LmdbNativeWork.exact(estCost),
-				LmdbNativeWork.exact(startupCost), LmdbNativeWork.rowsOut(plan, consumerRow, consumerRow.boundMask()),
-				LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES, reservation::close);
+				LmdbNativeWork.exact(startupCost), outputRows,
+				LmdbNativeAttemptMetrics.PATH_PARALLEL_PIPELINES, reservation::close)
+						.withCostQuote(new LmdbNativeCostQuote(startup, streaming, outputRows, false, false));
 	}
 
 	private static RowCursor open(ParallelCandidate candidate) throws IOException {
@@ -635,7 +666,7 @@ final class LmdbNativeParallelPipelines {
 	}
 
 	static final class TaskReservation implements AutoCloseable {
-		final int tasks;
+		private int tasks;
 		private boolean admitted;
 		private boolean closed;
 
@@ -665,23 +696,44 @@ final class LmdbNativeParallelPipelines {
 			return true;
 		}
 
-		int grantedWorkers() {
+		/** Release excess capacity after deduplicating cuts, before any sibling reader is opened. */
+		synchronized int limitTo(int units) {
+			if (closed || units < 1) {
+				throw new IllegalStateException("No usable parallel work");
+			}
+			if (units < tasks) {
+				if (admitted) {
+					RESERVED_TASKS.addAndGet(units - tasks);
+				}
+				tasks = units;
+			}
 			return tasks;
+		}
+
+		synchronized int grantedWorkers() {
+			return tasks;
+		}
+
+		/** Release an unopened stage's capacity while a preceding stage owns the worker pool. */
+		synchronized void releaseBeforeWorkerStart() {
+			if (admitted) {
+				RESERVED_TASKS.addAndGet(-tasks);
+				admitted = false;
+			}
 		}
 
 		@Override
 		public synchronized void close() {
 			if (!closed) {
 				closed = true;
-				if (admitted) {
-					RESERVED_TASKS.addAndGet(-tasks);
-				}
+				releaseBeforeWorkerStart();
 			}
 		}
 	}
 
 	static final class OutputPage {
 		static final OutputPage END = new OutputPage(null);
+		static final OutputPage INPUT_READY = new OutputPage(null);
 
 		final NativeBatch batch;
 
@@ -703,9 +755,10 @@ final class LmdbNativeParallelPipelines {
 		final NativeLmdbQuerySource.ParallelSource[] sources;
 		final long[] entrySlots;
 		final ArrayBlockingQueue<LmdbNativeExchange.Morsel> input;
-		final ConcurrentLinkedQueue<LmdbRootScanPartition> partitions;
+		final LmdbNativeExchange.PartitionClaims partitions;
 		final int plannedPartitionCount;
 		final ArrayBlockingQueue<OutputPage> output;
+		private final AtomicBoolean waitingForInputSpace = new AtomicBoolean();
 		final AtomicReference<Throwable> failure = new AtomicReference<>();
 		final AtomicReference<Throwable> ownerCancellation = new AtomicReference<>();
 		final AtomicBoolean failureCounted = new AtomicBoolean();
@@ -728,6 +781,8 @@ final class LmdbNativeParallelPipelines {
 		boolean producerScanComplete;
 		boolean producerClosed;
 		boolean metricsCommitted;
+		/** A worker was submitted, or a caller took over a worker's accounting through runTask or taskFinished. */
+		volatile boolean started;
 		boolean closed;
 		boolean exhausted;
 
@@ -761,7 +816,7 @@ final class LmdbNativeParallelPipelines {
 			this.sources = sources;
 			this.plannedPartitionCount = plannedPartitions != null ? plannedPartitions.length : 0;
 			this.partitions = plannedPartitions != null
-					? new ConcurrentLinkedQueue<>(Arrays.asList(plannedPartitions))
+					? new LmdbNativeExchange.PartitionClaims(plannedPartitions, workerPlans.length)
 					: null;
 			this.entrySlots = Arrays.copyOf(consumerRow.slots, consumerRow.slots.length);
 			this.input = partitions != null ? null : new ArrayBlockingQueue<>(workerPlans.length * 2);
@@ -781,6 +836,7 @@ final class LmdbNativeParallelPipelines {
 		}
 
 		void start() {
+			started = true;
 			int submitted = 0;
 			try {
 				for (int i = 0; i < workerPlans.length; i++) {
@@ -795,23 +851,11 @@ final class LmdbNativeParallelPipelines {
 					}));
 					submitted++;
 				}
-				pumpProducer();
+				pumpProducer(1);
 			} catch (RuntimeException | Error problem) {
 				recordStartupFailure(problem);
 				cancelled.set(true);
-				for (int i = submitted; i < workerPlans.length; i++) {
-					Throwable filterFailure = closePlanFilters(workerPlans[i], null);
-					if (filterFailure != null) {
-						recordCleanupFailure(filterFailure);
-					}
-					try {
-						sources[i].close();
-					} catch (Throwable closeFailure) {
-						recordCleanupFailure(closeFailure);
-					} finally {
-						taskFinished();
-					}
-				}
+				releaseUnsubmittedWorkers(submitted);
 				closeProducer();
 				awaitTasks();
 				Throwable retained = retainRecordedCleanupFailures(problem);
@@ -825,7 +869,25 @@ final class LmdbNativeParallelPipelines {
 			}
 		}
 
+		/** A worker that was never submitted cannot run its own cleanup or count its task down, so this does both. */
+		private void releaseUnsubmittedWorkers(int firstUnsubmitted) {
+			for (int i = firstUnsubmitted; i < workerPlans.length; i++) {
+				Throwable filterFailure = closePlanFilters(workerPlans[i], null);
+				if (filterFailure != null) {
+					recordCleanupFailure(filterFailure);
+				}
+				try {
+					sources[i].close();
+				} catch (Throwable closeFailure) {
+					recordCleanupFailure(closeFailure);
+				} finally {
+					taskFinished();
+				}
+			}
+		}
+
 		void runTask(IoTask task, MultiJoinPlan ownedPlan, NativeLmdbQuerySource.ParallelSource ownedSource) {
+			started = true;
 			runTask(task, ownedPlan, ownedSource, NativeExecutionContext.captureWorkerContext());
 		}
 
@@ -835,7 +897,11 @@ final class LmdbNativeParallelPipelines {
 				try {
 					worker.activate(replayContext);
 					observeWorkerFilterCloseFailures(ownedPlan);
-					task.run();
+					try (var dictionaryReader = SlotPlan.mayReadDictionary(ownedPlan)
+							? ownedSource.openWorkerDictionaryReader()
+							: null) {
+						task.run();
+					}
 				} catch (Throwable problem) {
 					recordTaskFailure(problem, replayContext);
 				}
@@ -855,7 +921,11 @@ final class LmdbNativeParallelPipelines {
 							NativeScalarPlan.WorkerContext.forSource(ownedSource, workerEvaluationContext));
 					workerPlans[workerIndex] = ownedPlan;
 					observeWorkerFilterCloseFailures(ownedPlan);
-					runWorker(workerIndex, ownedPlan);
+					try (var dictionaryReader = SlotPlan.mayReadDictionary(ownedPlan)
+							? ownedSource.openWorkerDictionaryReader()
+							: null) {
+						runWorker(workerIndex, ownedPlan);
+					}
 				} catch (Throwable problem) {
 					recordTaskFailure(problem, replayContext);
 				}
@@ -971,6 +1041,7 @@ final class LmdbNativeParallelPipelines {
 		}
 
 		void taskFinished() {
+			started = true;
 			tasks.countDown();
 		}
 
@@ -995,11 +1066,22 @@ final class LmdbNativeParallelPipelines {
 		}
 
 		void pumpProducer() {
-			if (partitions != null || producerClosed || cancelled.get() || failure.get() != null) {
+			if (input != null && !producerClosed && output.isEmpty()) {
+				pumpProducer(input.remainingCapacity());
+			}
+		}
+
+		private void pumpProducer(int budget) {
+			if (partitions != null) {
 				return;
 			}
 			try {
-				pumpProducerOwned();
+				// Limit one turn to the available slots even if workers continuously take batches. Stop as
+				// soon as output is available, including a worker END. Never wait while feeding a full queue.
+				while (budget-- > 0 && !producerClosed && !cancelled.get() && failure.get() == null
+						&& !consumerRow.cancellation.isCancellationRequested() && output.isEmpty()) {
+					pumpProducerOwned();
+				}
 			} catch (Throwable problem) {
 				recordTaskFailure(problem);
 				closeProducer();
@@ -1098,7 +1180,8 @@ final class LmdbNativeParallelPipelines {
 					row.boundMask(), step.sourceSlots, step.distinct, metrics);
 			RowCursor leftmost = partitions != null
 					? new LmdbNativeExchange.PartitionCursor(partitions, root, row, failure, cancelled)
-					: new LmdbNativeExchange.MorselCursor(input, root, row, failure, cancelled);
+					: new LmdbNativeExchange.MorselCursor(input, root, row, failure, cancelled,
+							this::inputSpaceAvailable);
 			RowCursor pipeline;
 			try {
 				if (factorized != null) {
@@ -1172,9 +1255,32 @@ final class LmdbNativeParallelPipelines {
 			try {
 				while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
 					LmdbNativeExchange.throwIfAborted(failure, cancelled);
+					// Result close can cancel the shared token while native workers defer delegate cleanup.
+					consumerRow.cancellation.check();
 				}
 			} catch (InterruptedException e) {
 				throw LmdbNativeExchange.interrupted(e);
+			}
+		}
+
+		private void inputSpaceAvailable() {
+			// One wakeup suffices. A full output queue already wakes the producer, so never block here.
+			if (waitingForInputSpace.get() && waitingForInputSpace.compareAndSet(true, false)) {
+				output.offer(OutputPage.INPUT_READY);
+			}
+		}
+
+		private OutputPage awaitProgress() throws InterruptedException {
+			if (input == null || producerClosed) {
+				return output.poll(50, TimeUnit.MILLISECONDS);
+			}
+			// Arm before rechecking capacity. A worker taking the last full slot before this point
+			// leaves room for another pump, one taking it afterwards wakes the blocking poll.
+			waitingForInputSpace.set(true);
+			try {
+				return input.remainingCapacity() > 0 ? output.poll() : output.poll(50, TimeUnit.MILLISECONDS);
+			} finally {
+				waitingForInputSpace.set(false);
 			}
 		}
 
@@ -1187,10 +1293,6 @@ final class LmdbNativeParallelPipelines {
 				if (stopForOwnerCancellation()) {
 					return false;
 				}
-				pumpProducer();
-				if (stopForOwnerCancellation()) {
-					return false;
-				}
 				if (active != null && activeIndex < active.batch.selectedCount) {
 					int physical = active.batch.selection[activeIndex++];
 					active.batch.copyToRow(physical, consumerRow.slots);
@@ -1198,6 +1300,10 @@ final class LmdbNativeParallelPipelines {
 					return true;
 				}
 				active = null;
+				pumpProducer();
+				if (stopForOwnerCancellation()) {
+					return false;
+				}
 				if (endedWorkers == workerPlans.length) {
 					exhausted = true;
 					close(false);
@@ -1214,8 +1320,8 @@ final class LmdbNativeParallelPipelines {
 					throwFailure(failureToThrow());
 				}
 				try {
-					OutputPage page = output.poll(50, TimeUnit.MILLISECONDS);
-					if (page == null) {
+					OutputPage page = awaitProgress();
+					if (page == null || page == OutputPage.INPUT_READY) {
 						continue;
 					}
 					if (page == OutputPage.END) {
@@ -1351,9 +1457,15 @@ final class LmdbNativeParallelPipelines {
 			}
 			closed = true;
 			cancelled.set(true);
+			// Only a cursor no worker ever ran has tasks nobody will count down. A caller that drives runTask or
+			// taskFinished itself owns that worker's cleanup, so releasing it here would close its source twice.
+			boolean noWorkerRan = !started;
+			if (noWorkerRan) {
+				releaseUnsubmittedWorkers(0);
+			}
 			closeProducer();
 			awaitTasks();
-			if (!exhausted && failure.get() == null && cleanupFailures.isEmpty()) {
+			if (!noWorkerRan && !exhausted && failure.get() == null && cleanupFailures.isEmpty()) {
 				CANCELLED_RUNS.incrementAndGet();
 			}
 			reservation.close();

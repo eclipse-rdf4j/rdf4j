@@ -59,7 +59,9 @@ public final class KernelContext {
 	public NativeLmdbQuerySource.NodeDomainIntersection[] nodeDomainIntersections = NO_NODE_DOMAIN_INTERSECTIONS;
 	/** Snapshot-bound primitive views for structural type-matrix terminals. */
 	public TypeMatrixContext[] typeMatrices = NO_TYPE_MATRICES;
-	/** Retains one worker-local type-matrix accumulator across successive disjoint morsel binds. */
+	/** Optional regular-ledger owner of a worker's type-matrix accumulator. */
+	public KernelRuntime.MemoryAccount typeMatrixMemory;
+	/** Retains a type-matrix accumulator across successive disjoint morsel binds. */
 	public boolean typeMatrixAccumulation;
 	/** Optional packed f-tree chunk for topology-specialized factorized kernels. */
 	public PackedFtreeContext packedFtree;
@@ -75,6 +77,9 @@ public final class KernelContext {
 	 * normal executions share identical generated source and one kernel-cache entry.
 	 */
 	public KernelCancellation cancellation;
+
+	/** Preflight reservation for the single private serial hash build, including any subsequent growth. */
+	public KernelRuntime.HashBuildMemory hashBuildMemory;
 
 	/** Root-shared query ledger. The kernel closes only its reservations, never this shared ledger. */
 	public org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.QueryLedger memoryLedger;
@@ -234,6 +239,12 @@ public final class KernelContext {
 	/** Binds snapshot-owned type-matrix views without widening the stable constructor surface. */
 	public KernelContext withTypeMatrices(TypeMatrixContext[] typeMatrices) {
 		this.typeMatrices = typeMatrices == null ? NO_TYPE_MATRICES : typeMatrices;
+		return this;
+	}
+
+	/** Attaches the current worker's regular memory owner to a type-matrix morsel. */
+	public KernelContext withTypeMatrixMemory(KernelRuntime.MemoryAccount memory) {
+		typeMatrixMemory = memory;
 		return this;
 	}
 

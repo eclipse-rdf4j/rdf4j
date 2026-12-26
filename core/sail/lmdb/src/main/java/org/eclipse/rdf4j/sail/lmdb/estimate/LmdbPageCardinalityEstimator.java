@@ -27,6 +27,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -103,6 +104,11 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 			long keyPrefixesRead, long pageCacheHits) {
 	}
 
+	/** First key and approximate physical size of one scan range on a pinned statement index. */
+	@InternalUseOnly
+	public record RankedRange(byte[] firstKey, long estimatedRows) {
+	}
+
 	/** Exact physical key cardinality in a plain bytewise-key database. */
 	public record ExactCount(long entries, ExactWork work) {
 	}
@@ -111,9 +117,50 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	public record PrefixRun(byte[] representativeKey, long entries) {
 	}
 
+	/** Caller-owned storage for a prefix run that will be consumed before the next write to this holder. */
+	@InternalUseOnly
+	public static final class PrefixRunBuffer {
+		private ByteBuffer key;
+		private long entries;
+
+		byte[] storage(int keyLength) {
+			if (key == null || keyLength > key.capacity()) {
+				key = ByteBuffer.allocate(keyLength);
+			}
+			return key.array();
+		}
+
+		void complete(int keyLength, long entries) {
+			key.clear().limit(keyLength);
+			this.entries = entries;
+		}
+
+		/** Readable from position zero to the exact key length after a successful pull. */
+		public ByteBuffer key() {
+			return key;
+		}
+
+		public long entries() {
+			return entries;
+		}
+	}
+
 	/** Thread-confined monotone cursor borrowing its creating ReadView's pinned snapshot. */
 	public interface ExactPrefixCursor extends AutoCloseable {
 		PrefixRun next() throws IOException;
+
+		/** Reads a run into scratch storage. The caller may consume the contents when this method returns true. */
+		@InternalUseOnly
+		default boolean nextInto(PrefixRunBuffer destination) throws IOException {
+			PrefixRun run = next();
+			if (run == null) {
+				return false;
+			}
+			byte[] key = run.representativeKey();
+			System.arraycopy(key, 0, destination.storage(key.length), 0, key.length);
+			destination.complete(key.length, run.entries());
+			return true;
+		}
 
 		ExactWork work();
 
@@ -279,6 +326,21 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 			this.snapshot = snapshot;
 		}
 
+		/** Returns null when the borrowed snapshot cannot certify plain index keys for this inclusive range. */
+		@InternalUseOnly
+		public List<RankedRange> partitionByRank(String dbName, byte[] first, byte[] last, int partitions)
+				throws IOException {
+			SnapshotCache current = openSnapshot();
+			if (current.meta.txnId() != current.txnId) {
+				return null;
+			}
+			LmdbDb db = namedDb(current, dbName);
+			if (db == null || db.isEmpty() || db.flags() != 0) {
+				return null;
+			}
+			return exactCounter(current, dbName).partitionByRank(db, first, last, partitions);
+		}
+
 		public long totalEntries(String dbName) throws IOException {
 			LmdbDb db = namedDb(openSnapshot(), dbName);
 			return db == null ? 0L : db.entries();
@@ -343,6 +405,12 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 				public PrefixRun next() throws IOException {
 					openSnapshot();
 					return cursor.next();
+				}
+
+				@Override
+				public boolean nextInto(PrefixRunBuffer destination) throws IOException {
+					openSnapshot();
+					return cursor.nextInto(destination);
 				}
 
 				@Override

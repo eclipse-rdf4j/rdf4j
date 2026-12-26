@@ -709,28 +709,30 @@ class LmdbDirectAdjacencyCommitTest {
 		long r0 = tripleStore.getDataRevision();
 		assertThat(store.buildNowForTest()).isTrue();
 
-		commitQuads(new long[][] { add(S1, P1, O2, G1, true) });
-		awaitApplier();
-		long r1 = tripleStore.getDataRevision();
+		// Pin each snapshot before a later commit can fold away the history needed by a new acquisition.
+		try (LmdbAdjacencyReadView oldView = store.acquire(r0)) {
+			commitQuads(new long[][] { add(S1, P1, O2, G1, true) });
+			awaitApplier();
+			long r1 = tripleStore.getDataRevision();
+			try (LmdbAdjacencyReadView midView = store.acquire(r1)) {
+				assertThat(oldView.isExact()).isTrue();
+				assertThat(midView.isExact()).isTrue();
+				assertThat(probe(oldView, S1, P1, -1, -1, true)).hasSize(1);
+				assertThat(probe(midView, S1, P1, -1, -1, true)).hasSize(2);
 
-		try (LmdbAdjacencyReadView oldView = store.acquire(r0); LmdbAdjacencyReadView newView = store.acquire(r1)) {
-			assertThat(oldView.isExact()).isTrue();
-			assertThat(newView.isExact()).isTrue();
-			assertThat(probe(oldView, S1, P1, -1, -1, true)).hasSize(1);
-			assertThat(probe(newView, S1, P1, -1, -1, true)).hasSize(2);
-		}
-
-		commitQuads(new long[][] { remove(S1, P1, O1, 0, true) });
-		awaitApplier();
-		long r2 = tripleStore.getDataRevision();
-		try (LmdbAdjacencyReadView midView = store.acquire(r1); LmdbAdjacencyReadView newView = store.acquire(r2)) {
-			assertThat(probe(midView, S1, P1, -1, -1, true)).hasSize(2);
-			List<long[]> rows = probe(newView, S1, P1, -1, -1, true);
-			assertThat(rows).hasSize(1);
-			assertThat(rows.get(0)[2]).isEqualTo(O2);
-			// incoming direction reflects the same commit
-			assertThat(probe(newView, -1, P1, O1, -1, true)).isEmpty();
-			assertThat(probe(midView, -1, P1, O1, -1, true)).hasSize(1);
+				commitQuads(new long[][] { remove(S1, P1, O1, 0, true) });
+				awaitApplier();
+				long r2 = tripleStore.getDataRevision();
+				try (LmdbAdjacencyReadView newView = store.acquire(r2)) {
+					assertThat(probe(midView, S1, P1, -1, -1, true)).hasSize(2);
+					List<long[]> rows = probe(newView, S1, P1, -1, -1, true);
+					assertThat(rows).hasSize(1);
+					assertThat(rows.get(0)[2]).isEqualTo(O2);
+					// incoming direction reflects the same commit
+					assertThat(probe(newView, -1, P1, O1, -1, true)).isEmpty();
+					assertThat(probe(midView, -1, P1, O1, -1, true)).hasSize(1);
+				}
+			}
 		}
 	}
 
@@ -794,6 +796,7 @@ class LmdbDirectAdjacencyCommitTest {
 
 	@Test
 	void removalEmptyingTheGroupPublishesATombstone() throws Exception {
+		store.eagerFoldingForTest(false); // retain the overlay tombstone this test resolves
 		commitQuads(new long[][] { add(S1, P1, O1, 0, true), add(S1, P2, O1, 0, true) });
 		long r0 = tripleStore.getDataRevision();
 		assertThat(store.buildNowForTest()).isTrue();
@@ -839,6 +842,7 @@ class LmdbDirectAdjacencyCommitTest {
 
 	@Test
 	void newNodeNewPredicateAndNewContextAppearAtomically() throws Exception {
+		store.eagerFoldingForTest(false); // exercise node, predicate and context additions in a live generation
 		commitQuads(new long[][] { add(S1, P1, O1, 0, true) });
 		long r0 = tripleStore.getDataRevision();
 		assertThat(store.buildNowForTest()).isTrue();

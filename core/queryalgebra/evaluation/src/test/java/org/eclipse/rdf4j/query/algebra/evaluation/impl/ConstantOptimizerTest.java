@@ -40,6 +40,8 @@ import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.Max;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -93,6 +95,21 @@ public class ConstantOptimizerTest extends QueryOptimizerTest {
 			assertThat(evaluate(strategy, expression, EmptyBindingSet.getInstance())).singleElement()
 					.satisfies(row -> assertThat(row.hasBinding("x")).isFalse());
 		}
+	}
+
+	@Test
+	public void constantRegexWithoutFlagsStillFolds() {
+		EvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		Regex regex = new Regex(
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("yes")),
+				new ValueConstant(SimpleValueFactory.getInstance().createLiteral("^yes$")), null);
+		Extension extension = new Extension(new SingletonSet(), new ExtensionElem(regex, "matches"));
+
+		new ConstantOptimizer(strategy).optimize(extension, null, EmptyBindingSet.getInstance());
+
+		assertThat(extension.getElements().getFirst().getExpr()).isInstanceOf(ValueConstant.class);
+		assertThat(((ValueConstant) extension.getElements().getFirst().getExpr()).getValue())
+				.isEqualTo(BooleanLiteral.TRUE);
 	}
 
 	@Test

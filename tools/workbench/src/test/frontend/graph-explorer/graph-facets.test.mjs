@@ -12,11 +12,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  facetModel,
   NO_MATCH_VALUE,
   TYPE_FACET_ID,
   valuesInRange,
 } from "../../../main/frontend/graph-explorer/graph-facets.ts";
+import { facetModel } from "./support/facet-model.mjs";
 
 const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const LABEL = "http://www.w3.org/2000/01/rdf-schema#label";

@@ -112,6 +112,7 @@ final class LmdbNativeParallelPrefixRuns {
 			if (splits == null || splits.length == 0) {
 				return null;
 			}
+			workers = reservation.limitTo(splits.length + 1);
 			NativeLmdbQuerySource.ParallelSource[] sources = it.source.openParallelSources(workers);
 			if (sources == null || sources.length < workers) {
 				closeAll(sources);
@@ -126,26 +127,34 @@ final class LmdbNativeParallelPrefixRuns {
 				}
 				List<Future<?>> futures = new ArrayList<>(workers);
 				AtomicReference<Throwable> failure = new AtomicReference<>();
-				for (int w = 0; w < workers; w++) {
-					NativeLmdbQuerySource workerSource = sources[w];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
-					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-						try (var replayScope = replayContext.activate()) {
-							Integer range;
-							// abort check: once any worker failed (or the query thread was interrupted while
-							// draining), remaining ranges are abandoned instead of scanned to completion
-							while (failure.get() == null && (range = queue.poll()) != null) {
-								long[] lo = range == 0 ? null : splits[range - 1];
-								long[] hi = range == splits.length ? null : splits[range];
-								rangeResults[range] = collectRange(it, workerSource, subj, pred, obj, context, lo,
-										hi, row.runtimePlan);
+				var cursorOwner = row.cursorCancellation();
+				try {
+					for (int w = 0; w < workers; w++) {
+						NativeLmdbQuerySource workerSource = sources[w];
+						var replayContext = NativeExecutionContext.captureWorkerContext();
+						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+							try (var replayScope = replayContext.activate()) {
+								var cancellation = cursorOwner.forWorker();
+								Integer range;
+								// abort check: once any worker failed (or the query thread was interrupted while
+								// draining), remaining ranges are abandoned instead of scanned to completion
+								while (failure.get() == null && (range = queue.poll()) != null) {
+									long[] lo = range == 0 ? null : splits[range - 1];
+									long[] hi = range == splits.length ? null : splits[range];
+									rangeResults[range] = collectRange(it, workerSource, subj, pred, obj, context, lo,
+											hi, row.runtimePlan, cancellation);
+								}
+								return null;
+							} catch (Throwable t) {
+								failure.compareAndSet(null, t);
+								throw t;
 							}
-							return null;
-						} catch (Throwable t) {
-							failure.compareAndSet(null, t);
-							throw t;
-						}
-					}));
+						}));
+					}
+				} catch (Throwable submissionFailure) {
+					failure.compareAndSet(null, submissionFailure);
+					awaitWorkersBeforeClose(futures, failure);
+					throw submissionFailure;
 				}
 				// Every future must be terminal before the finally below closes the shared worker sources
 				// (gap-analysis S1): a worker still iterating a cursor while its LMDB read transaction is
@@ -233,7 +242,8 @@ final class LmdbNativeParallelPrefixRuns {
 	 */
 	private static List<long[]> collectRange(NativeGroupIteration it, NativeLmdbQuerySource workerSource, long subj,
 			long pred, long obj, long context, long[] lo, long[] hi,
-			LmdbNativeRuntimePlan.Invocation runtimePlan) throws IOException {
+			LmdbNativeRuntimePlan.Invocation runtimePlan, NativeLmdbQuerySource.CursorCancellation cancellation)
+			throws IOException {
 		int groupFieldCount = it.groupSlots.length;
 		int[] groupPositions = new int[groupFieldCount];
 		for (int i = 0; i < groupFieldCount; i++) {
@@ -243,7 +253,7 @@ final class LmdbNativeParallelPrefixRuns {
 		NativeLmdbQuerySource.AdjacencyAccessObserver observer = runtimePlan == null ? null
 				: runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(it.prefixPattern, it.layout));
 		try (LmdbPrefixRunCursor cursor = workerSource.prefixRuns(it.prefixRunPlan, subj, pred, obj, context,
-				it.prefixCountRunRows, observer)) {
+				it.prefixCountRunRows, observer, cancellation)) {
 			if (cursor == null) {
 				throw new QueryEvaluationException("parallel prefix-run worker could not open its cursor");
 			}

@@ -68,7 +68,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private final long snapshotRevision;
 	private final long lifetimeId;
 	private final int applicableGenerationCount;
-	private final boolean baseOnly;
+	/** Whether the currently bound predicate plane has no visible replacements or tombstones. */
+	private boolean baseOnly;
 	private boolean baseAbsent;
 	private long predicate;
 	private long basePredicateOrdinal;
@@ -126,6 +127,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	private long[] domainChangeRuns;
 	/** Prefix sum of logical-domain cardinality changes for {@link #domainChangeKeys}. */
 	private int[] domainCountDeltaPrefix;
+	/** Lazily populated for partition planning only. Bound scratch to one long window per view. */
+	private long[] domainWorkDeltaPrefix;
 	private long domainKeyCount;
 	private long enumeratedOrdinal = -1;
 	private long enumerationBaseOrdinal;
@@ -143,7 +146,6 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		this.snapshotRevision = view.snapshotRevision();
 		this.lifetimeId = view.lifetimeId();
 		this.applicableGenerationCount = applicableGenerationCount(overlays, snapshotRevision);
-		this.baseOnly = applicableGenerationCount == 0;
 		this.plane = plane;
 		this.sources = sources;
 		this.contexts = contexts;
@@ -167,6 +169,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		baseAbsent = newBasePredicateOrdinal < 0L;
 		baseKeys = base.keyDomain(newBasePredicateOrdinal, plane);
 		baseCsf = baseAbsent ? null : base.csfBase();
+		baseOnly = overlays == null || !overlays.hasApplicableRows(snapshotRevision, plane, predicate);
 	}
 
 	private static int applicableGenerationCount(LmdbAdjacencyOverlaySet overlays, long snapshotRevision) {
@@ -219,7 +222,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	private long findUnmemoized(long key) {
-		if (overlays != null && applicableGenerationCount == overlays.generationCount()) {
+		if (!baseOnly && applicableGenerationCount == overlays.generationCount()) {
 			if (overlays.findLatest(key, plane, predicate, latestRowLookup)) {
 				long handle = latestRowLookup.generation().handleAt(latestRowLookup.rowIndex());
 				return handle == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE ? NOT_FOUND
@@ -228,7 +231,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			if (baseAbsent) {
 				return NOT_FOUND;
 			}
-		} else {
+		} else if (!baseOnly) {
 			for (int i = applicableGenerationCount - 1; i >= 0; i--) {
 				long found = overlays.generation(i).find(key, plane, predicate);
 				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
@@ -390,6 +393,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		domainChangeKeys = null;
 		domainChangeRuns = null;
 		domainCountDeltaPrefix = null;
+		domainWorkDeltaPrefix = null;
 		domainKeyCount = 0L;
 		enumeratedOrdinal = -1L;
 		enumerationBaseOrdinal = 0L;
@@ -548,9 +552,14 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		return copied;
 	}
 
-	long countContext(long runHandle, long rawContext, boolean existenceOnly) {
-		resolve(runHandle);
-		return LmdbAdjacencyRunCodec.countContext(contexts, runCursor, rawContext, existenceOnly);
+	long countContext(long runHandle, long rawContext, boolean existenceOnly,
+			LmdbAdjacencyRunCodec.RunCursor cancellationCursor) {
+		if (cancellationCursor == null) {
+			resolve(runHandle);
+			return LmdbAdjacencyRunCodec.countContext(contexts, runCursor, rawContext, existenceOnly);
+		}
+		LmdbAdjacencyRunCodec.resolveContextMetadata(catalogOf(runHandle), localOf(runHandle), cancellationCursor);
+		return LmdbAdjacencyRunCodec.countContext(contexts, cancellationCursor, rawContext, existenceOnly);
 	}
 
 	@Override
@@ -679,6 +688,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (domainChangeKeys.length == 0) {
 			return baseOrdinal;
 		}
+		return Math.addExact(baseOrdinal, domainCountDeltaPrefix[lowerBoundChangeIndex(key)]);
+	}
+
+	private int lowerBoundChangeIndex(long key) {
 		int low = 0;
 		int high = domainChangeKeys.length;
 		while (low < high) {
@@ -689,7 +702,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				high = middle;
 			}
 		}
-		return Math.addExact(baseOrdinal, domainCountDeltaPrefix[low]);
+		return low;
 	}
 
 	@Override
@@ -742,23 +755,109 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	/** Statement scans may skip context-disjoint base pages; native key-domain ordinal windows stay unchanged. */
-	RootScanCursor rootScanCursor(long rawContext) {
-		if (rawContext < 0) {
-			return rootScanCursor();
-		}
-		prepareKeyDomain();
+	RootScanCursor rootScanCursor(long rawContext, Runnable cancellationPoll) {
+		prepareKeyDomain(cancellationPoll);
 		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
-				: baseKeys.contextCandidateCursor(rawContext);
-		return new RootScanCursor(baseCursor, 0L, keyCount(), domainChangeKeys.length != 0, rawContext);
+				: rawContext < 0 ? baseKeys.cursor(0, baseKeys.keyCount())
+						: baseKeys.contextCandidateCursor(rawContext);
+		return new RootScanCursor(baseCursor, 0L, keyCount(), domainChangeKeys.length != 0, rawContext,
+				cancellationPoll);
 	}
 
 	RootScanCursor rootScanCursor(long fromOrdinal, long toOrdinal) {
-		prepareKeyDomain();
+		return rootScanCursor(fromOrdinal, toOrdinal, null);
+	}
+
+	long keyCount(Runnable cancellationPoll) {
+		ensureOpen();
+		prepareKeyDomain(cancellationPoll);
+		return domainKeyCount;
+	}
+
+	RootScanCursor rootScanCursor(long fromOrdinal, long toOrdinal, Runnable cancellationPoll) {
+		prepareKeyDomain(cancellationPoll);
 		boolean merged = domainChangeKeys.length != 0;
-		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
+		int changeIndex = merged ? changesBeforeOrdinal(fromOrdinal) : 0;
+		long baseOrdinal = fromOrdinal - domainCountDeltaPrefix[changeIndex];
 		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
-				: baseKeys.cursor(merged ? 0 : fromOrdinal, merged ? baseCount : toOrdinal);
-		return new RootScanCursor(baseCursor, fromOrdinal, toOrdinal, merged, -1L);
+				: baseKeys.cursor(baseOrdinal, merged ? baseKeys.keyCount() : toOrdinal);
+		return new RootScanCursor(baseCursor, fromOrdinal, toOrdinal, merged, -1L, fromOrdinal, changeIndex,
+				cancellationPoll);
+	}
+
+	/**
+	 * A changed key ends at its base insertion rank plus the previous net membership delta, plus one if visible. These
+	 * exclusive ends are monotone, including equal ends for consecutive tombstones. Test rank <= limit by inspecting
+	 * the base key at limit directly instead of nesting two lower-bound searches.
+	 */
+	private int changesBeforeOrdinal(long ordinal) {
+		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
+		int low = 0;
+		int high = domainChangeKeys.length;
+		while (low < high) {
+			int middle = (low + high) >>> 1;
+			long limit = ordinal - domainCountDeltaPrefix[middle] - (domainChangeRuns[middle] > 0 ? 1L : 0L);
+			if (limit >= baseCount || (limit >= 0
+					&& Long.compareUnsigned(baseKeys.keyAt(limit), domainChangeKeys[middle]) >= 0)) {
+				low = middle + 1;
+			} else {
+				high = middle;
+			}
+		}
+		return low;
+	}
+
+	@Override
+	public long estimatedWorkBeforeKey(long ordinal) {
+		long count = keyCount();
+		if (ordinal < 0 || ordinal > count) {
+			throw new IllegalArgumentException("invalid work ordinal: " + ordinal + " of " + count);
+		}
+		if (domainChangeKeys.length == 0) {
+			return baseKeys == null ? 0L : baseKeys.quadsBeforeKey(ordinal);
+		}
+		if (domainChangeKeys.length >= MATERIALIZE_WINDOW_EDGES) {
+			return -1L;
+		}
+		if (domainWorkDeltaPrefix == null) {
+			long[] deltas = new long[domainChangeKeys.length + 1];
+			LmdbAdjacencyRunCodec.RunCursor cursor = new LmdbAdjacencyRunCodec.RunCursor();
+			for (int i = 0; i < domainChangeKeys.length; i++) {
+				long run = domainChangeRuns[i];
+				long added = 0;
+				if (run > 0) {
+					LmdbAdjacencyRunCodec.resolve(catalogOf(run), localOf(run), cursor);
+					added = cursor.edgeCount();
+				}
+				long removed = 0;
+				if (baseKeys != null) {
+					long previous = base.findRunByOrdinal(domainChangeKeys[i], plane, basePredicateOrdinal,
+							searchContext);
+					if (previous > 0) {
+						LmdbAdjacencyRunCodec.resolve(base.arenaCatalog(), previous, cursor);
+						removed = cursor.edgeCount();
+					}
+				}
+				deltas[i + 1] = Math.addExact(deltas[i], added - removed);
+			}
+			domainWorkDeltaPrefix = deltas;
+		}
+		int changeIndex = changesBeforeOrdinal(ordinal);
+		long baseOrdinal = ordinal - domainCountDeltaPrefix[changeIndex];
+		long baseWork = baseKeys == null ? 0L : baseKeys.quadsBeforeKey(baseOrdinal);
+		return Math.addExact(baseWork, domainWorkDeltaPrefix[changeIndex]);
+	}
+
+	/** Starts both merge inputs at a key bound without replaying the preceding logical domain. */
+	RootScanCursor rootScanCursorFromKey(long key, Runnable cancellationPoll) {
+		prepareKeyDomain(cancellationPoll);
+		long baseOrdinal = baseKeys == null ? 0L : baseKeys.lowerBoundOrdinal(key);
+		int changeIndex = lowerBoundChangeIndex(key);
+		long fromOrdinal = Math.addExact(baseOrdinal, domainCountDeltaPrefix[changeIndex]);
+		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
+				: baseKeys.cursor(baseOrdinal, baseKeys.keyCount());
+		return new RootScanCursor(baseCursor, fromOrdinal, domainKeyCount, domainChangeKeys.length != 0, -1L,
+				fromOrdinal, changeIndex, cancellationPoll);
 	}
 
 	static final class DirectPageCursor
@@ -973,6 +1072,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		private final long fromOrdinal;
 		private final long toOrdinal;
 		private final boolean merged;
+		private final long[] changeKeys;
+		private final long[] changeRuns;
 		private final long boundContext;
 		private final LmdbAdjacencyRunCodec.RunCursor contextRun;
 		private long emittedOrdinal;
@@ -981,18 +1082,34 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		private long key;
 		private long run;
 		private long size = SIZE_UNKNOWN;
+		private final Runnable cancellationPoll;
 		private long contextSpanEnd;
 		private boolean directBaseRun;
 
 		private RootScanCursor(ImmutablePagedQuadCsfIndex.KeyCursor baseCursor, long fromOrdinal, long toOrdinal,
-				boolean merged, long boundContext) {
+				boolean merged, long boundContext, Runnable cancellationPoll) {
+			this(baseCursor, fromOrdinal, toOrdinal, merged, boundContext, merged ? 0L : fromOrdinal, 0,
+					cancellationPoll);
+		}
+
+		private RootScanCursor(ImmutablePagedQuadCsfIndex.KeyCursor baseCursor, long fromOrdinal, long toOrdinal,
+				boolean merged, long boundContext, long emittedOrdinal, int changeIndex, Runnable cancellationPoll) {
+			this.cancellationPoll = cancellationPoll;
 			this.baseCursor = baseCursor;
+			if (baseCursor != null) {
+				baseCursor.setCancellationPoll(cancellationPoll);
+			}
 			this.fromOrdinal = fromOrdinal;
 			this.toOrdinal = toOrdinal;
 			this.merged = merged;
+			// A wildcard view can bind another predicate while this cursor is suspended. Keep the immutable merge
+			// inputs with the cursor, just as the base key cursor already retains its own predicate domain.
+			this.changeKeys = merged ? domainChangeKeys : NO_KEYS;
+			this.changeRuns = merged ? domainChangeRuns : NO_KEYS;
 			this.boundContext = boundContext;
-			this.contextRun = boundContext < 0 ? null : new LmdbAdjacencyRunCodec.RunCursor();
-			this.emittedOrdinal = merged ? 0 : fromOrdinal;
+			this.contextRun = boundContext < 0 ? null : new LmdbAdjacencyRunCodec.RunCursor(cancellationPoll);
+			this.emittedOrdinal = emittedOrdinal;
+			this.changeIndex = changeIndex;
 		}
 
 		@Override
@@ -1056,10 +1173,13 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				return true;
 			}
 			while (true) {
+				if (cancellationPoll != null) {
+					cancellationPoll.run();
+				}
 				if (!baseReady && baseCursor != null) {
 					baseReady = baseCursor.advance();
 				}
-				boolean hasChange = changeIndex < domainChangeKeys.length;
+				boolean hasChange = changeIndex < changeKeys.length;
 				if (!baseReady && !hasChange) {
 					return false;
 				}
@@ -1068,9 +1188,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 					baseReady = false;
 					return true;
 				}
-				long changedKey = domainChangeKeys[changeIndex];
+				long changedKey = changeKeys[changeIndex];
 				if (!baseReady) {
-					long changedRun = domainChangeRuns[changeIndex++];
+					long changedRun = changeRuns[changeIndex++];
 					if (changedRun > 0) {
 						bindChangedCandidate(changedKey, changedRun);
 						return true;
@@ -1085,7 +1205,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 					return true;
 				}
 				if (comparison > 0) {
-					long changedRun = domainChangeRuns[changeIndex++];
+					long changedRun = changeRuns[changeIndex++];
 					if (changedRun > 0) {
 						bindChangedCandidate(changedKey, changedRun);
 						return true;
@@ -1094,7 +1214,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				}
 				// Replacement or tombstone consumes the matching base coordinate.
 				baseReady = false;
-				long changedRun = domainChangeRuns[changeIndex++];
+				long changedRun = changeRuns[changeIndex++];
 				if (changedRun > 0) {
 					bindChangedCandidate(changedKey, changedRun);
 					return true;
@@ -1352,9 +1472,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			return baseKeys.keyAt(keyOrdinal);
 		}
 		if (keyOrdinal != enumeratedOrdinal + 1) {
-			enumeratedOrdinal = -1;
-			enumerationBaseOrdinal = 0;
-			enumerationChangeIndex = 0;
+			enumeratedOrdinal = keyOrdinal - 1;
+			enumerationChangeIndex = changesBeforeOrdinal(keyOrdinal);
+			enumerationBaseOrdinal = keyOrdinal - domainCountDeltaPrefix[enumerationChangeIndex];
 		}
 		while (enumeratedOrdinal < keyOrdinal) {
 			advanceKeyEnumeration();
@@ -1363,11 +1483,15 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	private void prepareKeyDomain() {
+		prepareKeyDomain(null);
+	}
+
+	private void prepareKeyDomain(Runnable cancellationPoll) {
 		if (domainChangeKeys != null) {
 			return;
 		}
 		long baseCount = baseKeys == null ? 0 : baseKeys.keyCount();
-		if (applicableGenerationCount == 0) {
+		if (baseOnly) {
 			domainChangeKeys = NO_KEYS;
 			domainChangeRuns = NO_KEYS;
 			domainCountDeltaPrefix = new int[1];
@@ -1384,6 +1508,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			for (int generationIndex = 0; generationIndex < applicableGenerationCount; generationIndex++) {
 				LmdbAdjacencyDeltaGeneration generation = overlays.generation(generationIndex);
 				for (int row = 0; row < generation.rowCount(); row++) {
+					if (cancellationPoll != null) {
+						cancellationPoll.run();
+					}
 					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
 						candidateCount = Math.incrementExact(candidateCount);
 					}
@@ -1402,6 +1529,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (latestSnapshot) {
 			int[] candidate = { 0 };
 			overlays.forEachLatestRow((generation, generationIndex, row) -> {
+				if (cancellationPoll != null) {
+					cancellationPoll.run();
+				}
 				if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
 					candidates[candidate[0]++] = generation.rowKeyAt(row);
 				}
@@ -1411,6 +1541,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			for (int generationIndex = 0; generationIndex < applicableGenerationCount; generationIndex++) {
 				LmdbAdjacencyDeltaGeneration generation = overlays.generation(generationIndex);
 				for (int row = 0; row < generation.rowCount(); row++) {
+					if (cancellationPoll != null) {
+						cancellationPoll.run();
+					}
 					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
 						candidates[candidate++] = generation.rowKeyAt(row);
 					}
@@ -1428,6 +1561,9 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		for (int i = 0; i < candidates.length;) {
 			long key = candidates[i];
 			do {
+				if (cancellationPoll != null) {
+					cancellationPoll.run();
+				}
 				i++;
 			} while (i < candidates.length && candidates[i] == key);
 			long run = findUnmemoized(key);

@@ -63,7 +63,8 @@ public final class LmdbNativeBulkStore implements AutoCloseable {
 		this.config = config;
 		this.format = format;
 		if (format.getVersion() != LmdbStoreFormat.CANONICAL_IRI_VERSION) {
-			throw new IllegalArgumentException("Bulk generations require LmdbStore format 7");
+			throw new IllegalArgumentException(
+					"Bulk generations require LmdbStore format " + LmdbStoreFormat.CURRENT_VERSION);
 		}
 		if (config.getTripleIndexes() == null || config.getTripleIndexes().isBlank()) {
 			config.setTripleIndexes(DEFAULT_TRIPLE_INDEXES);

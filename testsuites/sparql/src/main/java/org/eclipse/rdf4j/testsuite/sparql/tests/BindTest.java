@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.testsuite.sparql.tests;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.eclipse.rdf4j.model.util.Values.iri;
 import static org.eclipse.rdf4j.model.util.Values.literal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -297,8 +298,30 @@ public class BindTest extends AbstractComplianceTest {
 
 	}
 
+	private void testConstantFilterOnBindVariable(RepositoryConnection conn) {
+		conn.prepareUpdate("""
+				PREFIX ex: <http://example.org/>
+				INSERT DATA { ex:n1 ex:p ex:m1 . ex:n2 ex:p ex:m2 . ex:n3 ex:p ex:m3 . ex:n4 ex:p ex:m4 }
+				""").execute();
+		String select = "PREFIX ex: <http://example.org/> SELECT * { ?s ex:p ?o . BIND(?s AS ?z) FILTER(%s) }";
+		IRI n1 = iri("http://example.org/n1");
+		IRI n3 = iri("http://example.org/n3");
+
+		for (String condition : List.of("?z = ex:n3", "sameTerm(?z, ex:n3)", "?z IN (ex:n3, ex:n99)")) {
+			assertThat(QueryResults.asList(conn.prepareTupleQuery(select.formatted(condition)).evaluate()))
+					.as(condition)
+					.extracting(row -> row.getValue("s"), row -> row.getValue("z"))
+					.containsExactly(tuple(n3, n3));
+		}
+		assertThat(QueryResults.asList(conn.prepareTupleQuery(select.formatted("?z IN (ex:n1, ex:n3)")).evaluate()))
+				.extracting(row -> row.getValue("s"), row -> row.getValue("z"))
+				.containsExactlyInAnyOrder(tuple(n1, n1), tuple(n3, n3));
+		assertThat(QueryResults.asList(conn.prepareTupleQuery(select.formatted("?z = ex:n99")).evaluate())).isEmpty();
+	}
+
 	public Stream<DynamicTest> tests() {
-		return Stream.of(makeTest("GH4499BindFilterNotExist2", this::testGH4499BindFilterNotExist2),
+		return Stream.of(makeTest("ConstantFilterOnBindVariable", this::testConstantFilterOnBindVariable),
+				makeTest("GH4499BindFilterNotExist2", this::testGH4499BindFilterNotExist2),
 				makeTest("GH4499BindFilterNotExist1", this::testGH4499BindFilterNotExist1),
 				makeTest("GH3696Bind", this::testGH3696Bind), makeTest("SelectBindOnly", this::testSelectBindOnly),
 				makeTest("SES2250BindErrorsInPath", this::testSES2250BindErrorsInPath),

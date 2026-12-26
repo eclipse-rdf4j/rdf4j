@@ -1,0 +1,11 @@
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?archive (COUNT(*) AS ?awards) (COUNT(DISTINCT ?supplier) AS ?suppliers)
+WHERE {
+  GRAPH ?archive {
+    { SELECT ?buyer ?award ?supplier ?value ?certificate WHERE {
+       ?award pc:contractingAuthority ?buyer ; pc:awardedTo ?supplier ; pc:awardValue ?value .
+       OPTIONAL { ?supplier pc:holdsCertificate ?certificate }
+    } }
+  }
+}
+GROUP BY ?archive

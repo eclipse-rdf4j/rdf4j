@@ -39,6 +39,8 @@ final class CsfShard {
 	private static final int FIRST_ROW_AT = 8;
 	private static final int FIRST_ROW_ORDINAL_AT = 16;
 	private static final int UNIQUE_ROWS_AT = 24;
+	// The last word of the in-memory directory entry is free. No page or on-disk format changes.
+	private static final int FIRST_QUAD_ORDINAL_AT = 28;
 
 	private static final int MAX_CHAIN_DEPTH = boundedProperty(
 			"org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardMaxChainDepth", 32, 1, 1024);
@@ -180,6 +182,7 @@ final class CsfShard {
 
 			long outputPageBytes = 0;
 			long rowOrdinal = 0;
+			long quadOrdinal = 0;
 			CompactCsfPageReader sourceReader = new CompactCsfPageReader();
 			for (int i = from; i < to; i++) {
 				PageSpec spec = pages[i];
@@ -211,9 +214,12 @@ final class CsfShard {
 						image != null ? image.firstRow() : spec.source.pageFirstRow(spec.sourcePage));
 				UnsafeAccess.putLongLE(entry + FIRST_ROW_ORDINAL_AT, rowOrdinal);
 				UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
+				UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) quadOrdinal);
+				quadOrdinal = Math.addExact(quadOrdinal, image != null ? image.quadCount() : source.quadCount());
 				rowOrdinal = Math.addExact(rowOrdinal, uniqueRows);
 			}
-			if (outputPageBytes != metrics.ownedPageCapacityBytes || rowOrdinal != metrics.rowCount) {
+			if (outputPageBytes != metrics.ownedPageCapacityBytes || rowOrdinal != metrics.rowCount
+					|| quadOrdinal != metrics.quadCount) {
 				throw new IllegalStateException("CSF shard composition did not match its exact sizing pass");
 			}
 			buildPageRadixDirectory(address, metrics.pageCount);
@@ -353,6 +359,18 @@ final class CsfShard {
 
 	long pageFirstRowOrdinal(int localPage) {
 		return UnsafeAccess.getLongLE(entry(localPage) + FIRST_ROW_ORDINAL_AT);
+	}
+
+	long pageFirstQuadOrdinal(int localPage) {
+		if (quadCount <= 0xffff_ffffL) {
+			return Integer.toUnsignedLong(UnsafeAccess.getIntLE(entry(localPage) + FIRST_QUAD_ORDINAL_AT));
+		}
+		// Never truncate ranks if a future encoding packs more than 2^32 quads in a shard.
+		long total = 0;
+		for (int i = 0; i < localPage; i++) {
+			total += UnsafeAccess.getIntLE(validatedPageAddress(i) + CompactCsfPageFormat.QUAD_COUNT_AT);
+		}
+		return total;
 	}
 
 	int pageUniqueRows(int localPage) {
@@ -658,6 +676,18 @@ final class CsfShard {
 					uniqueRows, image.continuation());
 		}
 
+		/** Copies an already encoded staging page without re-reading its source rows or planning its vectors again. */
+		void copyEncodedPage(long source, long fingerprint, long firstRowOrdinal, int uniqueRows) {
+			int capacity = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+			int used = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
+			long target = reservePage(capacity, fingerprint);
+			UnsafeAccess.copyMemory(source, target, used);
+			commitPage(UnsafeAccess.getLongLE(source + CompactCsfPageFormat.FIRST_ROW_AT), capacity, used,
+					UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT), firstRowOrdinal, uniqueRows,
+					(UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT)
+							& CompactCsfPageFormat.FLAG_CONTINUATION) != 0);
+		}
+
 		long reserve(CompactCsfPageEncoder.Layout layout) {
 			return reservePage(layout.capacity, layout.fingerprint);
 		}
@@ -699,6 +729,7 @@ final class CsfShard {
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_AT, firstRow);
 			UnsafeAccess.putLongLE(entry + FIRST_ROW_ORDINAL_AT, firstRowOrdinal);
 			UnsafeAccess.putIntLE(entry + UNIQUE_ROWS_AT, uniqueRows);
+			UnsafeAccess.putIntLE(entry + FIRST_QUAD_ORDINAL_AT, (int) emittedQuads);
 			emittedPages++;
 			emittedCapacity = Math.addExact(emittedCapacity, capacity);
 			emittedUsed = Math.addExact(emittedUsed, usedBytes);

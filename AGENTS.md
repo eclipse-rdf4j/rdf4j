@@ -121,11 +121,8 @@ Always keep untracked artifacts!
 
 ## ExecPlans
 
-When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation.
-
-## ExecPlans
-
-When writing complex features or significant refactors, use an ExecPlan (as described in PLANS.md) from design to implementation.
+For complex features or significant refactors, use an ExecPlan as described in `.agent/PLANS.md` from design through implementation.
+Keep ExecPlans local. Never stage or commit new or updated ExecPlans.
 
 ---
 
@@ -158,6 +155,19 @@ Score the change on these lenses. If any are **High**, prefer **Routine A or D**
     * Only necessary files changed; headers correct for new files.
     * Clear final summary: what changed, why, where, how verified, next steps.
     * **Evidence present:** failing test output (pre‑fix) and passing output (post‑fix) are shown for Routine A; for Routine B show **pre/post green** from the **same selection** plus **Hit Proof**; for Routine D NO EVIDENCE.
+
+### Compatibility and release evidence
+
+Use the [rdf4j-release-evidence skill](.agent/skills/rdf4j-release-evidence/SKILL.md) when a compatibility decision depends on what users received. For source-visible behavior, start with the final tree of a known published release tag. Check artifacts or deployment records when distribution affects the answer or the tag's publication is uncertain.
+
+### Java API visibility and stability
+
+Use the narrowest legal visibility for new Java types (including nested types), methods (including overloads and overrides), constructors, fields, and constants. Apply the same rule when widening an existing declaration.
+
+- Prefer `private`, then package-private. Use `protected` only for an actual subclass contract and `public` only for a concrete caller or requirement that needs public access.
+- Identify who should rely on the declaration and check whether an existing API already meets their need.
+- Justify every new or newly widened `public` or `protected` declaration in the change description, including annotated ones. Prefer RDF4J's `@InternalUseOnly` for integration within the project and `@Experimental` for intentionally external APIs that are still evolving.
+- For unannotated `public` or `protected` declarations, name the intended external users and their use case, and give a credible commitment to maintain source and behavior compatibility for at least the next few years. An override can justify its existing visibility by identifying the stable contract it implements and explaining how it preserves that contract.
 
 ### No Monkey‑Patching or Band‑Aid Fixes (Non‑Negotiable)
 
@@ -619,7 +629,7 @@ Immediately after creating any new Java source file, add the signature comment (
   * Else, use `GH-0000` and note the missing issue number in the final summary/handoff.
 * Do not interrupt feature work to ask for an issue number; complete the request first, then apply the best-available `GH-XXXX` label when/if branching/committing is needed.
 * Branch: `git checkout -b GH-XXXX-your-slug`
-* Stage: `git add -A` (ensure new Java files have the required header).
+* Stage only intended files with `git add -- <path>...`. Ensure new Java files have the required header. Review `git diff --cached` before committing to confirm it contains no new or updated ExecPlan content.
 * Optional: formatter + quick install.
 * Commit: `git commit -m "GH-XXXX <short imperative summary>"`
 * Push & PR: use the default template; fill all fields; include `Fixes #XXXX` when an issue exists (if using `GH-0000`, omit `Fixes #...` and note the missing issue number in the final summary/handoff).
@@ -894,7 +904,8 @@ rdf4j: root project
 
 ## Safety & Boundaries
 
-* Don’t commit or push unless explicitly asked.
+* You may commit your own verified changes locally within the requested scope without separate permission unless the user asks to keep changes uncommitted.
+* Push only when the user explicitly asks.
 * Don’t add new dependencies without explicit approval.
 * Never revert unrelated working tree changes
 

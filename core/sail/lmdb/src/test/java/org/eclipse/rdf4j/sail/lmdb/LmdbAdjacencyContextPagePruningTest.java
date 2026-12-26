@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.junit.jupiter.api.Test;
@@ -44,6 +45,107 @@ class LmdbAdjacencyContextPagePruningTest {
 	private static final long O = uri(201);
 	private static final long G1 = uri(301);
 	private static final long G2 = uri(302);
+
+	@Test
+	void catalogMissIsScopedToThePinnedSnapshot(@TempDir File dataDir) throws Exception {
+		try (Fixture fixture = new Fixture(dataDir)) {
+			fixture.seed();
+			long graph = uri(900);
+			try (var original = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
+				var plan = LmdbPrefixRunPlan.adjacencyOutgoing(new int[] { TripleIndex.SUBJ_IDX })
+						.withContextFilter(new long[] { 0, graph, graph }, true);
+				assertThat(fixture.adjacency.tryPrefixRuns(original, plan, -1, P, -1, -1, true, true))
+						.isSameAs(LmdbPrefixRunCursor.EMPTY);
+				fixture.triples.startTransaction();
+				fixture.triples.storeTriple(S, P, O, graph, true);
+				fixture.commit();
+				fixture.adjacency.awaitCommitCleanupForTest();
+				try (var latest = fixture.adjacency.acquire(fixture.triples.getDataRevision())) {
+					assertThat(fixture.adjacency.tryHas(latest, S, P, O, graph, true)).isOne();
+					assertThat(fixture.adjacency.tryOpen(original, null, S, P, O, graph, true))
+							.isSameAs(EmptyRecordIterator.INSTANCE);
+					assertThat(fixture.adjacency.tryCount(original, -1, -1, -1, graph, true)).isZero();
+					assertThat(fixture.adjacency.tryHas(original, S, P, O, graph, true)).isZero();
+				}
+			}
+		}
+	}
+
+	@Test
+	void absentNamedGraphSkipsArbitration(@TempDir File dataDir) throws Exception {
+		var values = SimpleValueFactory.getInstance();
+		var sail = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyMaxBytes(1L << 28));
+		var repository = new SailRepository(sail);
+		repository.init();
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.add(values.createIRI("urn:s"), values.createIRI("urn:p"), values.createIRI("urn:o"),
+						values.createIRI("urn:g"));
+			}
+			var backing = sail.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.awaitCommitCleanupForTest();
+			direct.awaitCompactionForTest();
+			assertThat(direct.buildNowForTest()).isTrue();
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				long absent = source.idOf(values.createIRI("urn:p"));
+				assertThat(absent).isPositive();
+				try (var rows = source.statements(-1, -1, -1, absent)) {
+					assertThat(rows).isSameAs(EmptyRecordIterator.INSTANCE);
+				}
+				assertThat(source.count(-1, -1, -1, -1)).isOne();
+				assertThat(source.estimate(-1, -1, -1, absent)).isZero();
+				assertThat(source.planRootScanPartitions(-1, -1, -1, absent, 8)).isEmpty();
+				long subject = source.idOf(values.createIRI("urn:s"));
+				long predicate = source.idOf(values.createIRI("urn:p"));
+				long object = source.idOf(values.createIRI("urn:o"));
+				long graph = source.idOf(values.createIRI("urn:g"));
+				assertThat(graph).isPositive();
+				try (var parallel = source.openParallelSources(1)[0]) {
+					for (var reader : List.of(source, parallel)) {
+						try (var probe = reader.newProbe()) {
+							for (long context : new long[] { -1, graph, absent, graph, 0, graph, -1 }) {
+								for (boolean outgoing : new boolean[] { true, false }) {
+									try (var rows = probe.open(outgoing ? subject : -1, predicate,
+											outgoing ? -1 : object, context)) {
+										if (context == absent) {
+											assertThat(rows).isSameAs(EmptyRecordIterator.INSTANCE);
+										} else if (context != 0) {
+											assertThat(rows.next()).isNotNull();
+										}
+										assertThat(rows.next()).isNull();
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			try (var connection = repository.getConnection();
+					var result = connection.prepareTupleQuery("""
+							SELECT ?s ?missing WHERE {
+							  { GRAPH <urn:g> { ?s <urn:p> <urn:o> } }
+							  UNION { GRAPH <urn:p> { ?s ?p ?o } }
+							  OPTIONAL { GRAPH <urn:s> { ?s ?p ?missing } }
+							  MINUS { GRAPH <urn:o> { ?s ?q ?v } }
+							  FILTER EXISTS { GRAPH <urn:g> { ?s ?p ?o } }
+							  FILTER NOT EXISTS { GRAPH <urn:p> { ?s ?q ?x } }
+							}
+							""").evaluate()) {
+				var row = result.next();
+				assertThat(row.getValue("s")).isEqualTo(values.createIRI("urn:s"));
+				assertThat(row.hasBinding("missing")).isFalse();
+				assertThat(result.hasNext()).isFalse();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void boundRowsSkipDisjointContextPageBeforeDecoding(@TempDir File dataDir) throws Exception {

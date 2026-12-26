@@ -10,12 +10,14 @@ In this chapter, we explain how you can install RDF4J Server (the actual databas
 
 ## Required software
 
-RDF4J Server and RDF4J Workbench requires the following software:
+RDF4J Server and RDF4J Workbench require a Java runtime and a compatible Java Servlet Container. The required versions depend on the RDF4J version you are deploying:
 
-- Java 25 or newer
-- A Java Servlet Container that supports Java Servlet API 3.1 and Java Server Pages (JSP) 2.2, or newer.
+| RDF4J Version | Java Version | Jakarta EE / Javax   | Apache Tomcat | Jetty       |
+|---------------|--------------|----------------------|---------------|-------------|
+| 6.x           | Java 25      | Jakarta EE (> EE 10) | Tomcat 11+    | Jetty 12.1+ |
+| 5.x           | Java 11      | Javax (Java EE)      | Tomcat 9      | Jetty 9     |
 
-We recommend using a recent, stable version of [Apache Tomcat](https://tomcat.apache.org/) (version 9.0) or [Jetty](https://jetty.org) (version 9.4)
+We recommend using a recent, stable version of [Apache Tomcat](https://tomcat.apache.org/) (version 11.0) or [Jetty](https://jetty.org) (version 12.1)
 
 ## Running with Docker
 
@@ -299,20 +301,24 @@ loaded makes the whole policy invalid, so every Workbench page answers `503 Serv
 
 #### Namespaces and the prefixes the query editor knows
 
-The Query and Update editors know the namespaces of the repository. They complete a prefix after `PREFIX`, and
-typing a prefixed name such as `skos:Concept` adds the missing `PREFIX skos: <…>` line at the top of the query.
-**Insert prefixes** (under Query settings) adds a line for every repository namespace the query does not declare yet.
+The Workbench always adds `rdf`, `rdfs`, `xsd` and `owl` to the namespaces of every repository, unless the repository
+or `namespaces` already uses that prefix or that namespace. The Query and Update editors know these namespaces. They
+complete a prefix after `PREFIX`, and typing a prefixed name such as `skos:Concept` adds the missing
+`PREFIX skos: <…>` line at the top of the query.
+**Insert prefixes** (under Query settings) adds a line for every namespace the query does not declare yet: the
+repository namespaces, the namespaces of `namespaces`, and those four.
 
 For a prefix that the repository does not define, the editors fall back on a second list of prefixes. Typing a prefixed
 name from this list adds its `PREFIX` line, as for a repository namespace. **Insert prefixes** never adds the fallback
-list. The Workbench ships with an empty fallback list; a deployment sets its own with `namespaces.fallback`.
+list. The Workbench ships with a fallback list of well-known vocabularies (such as `skos`, `foaf` and `dcterms`) and
+RDF4J namespaces; a deployment replaces it with `namespaces.fallback`.
 
 Two keys of `workbench.properties` change this. Neither is part of the packaged defaults. Each takes `prefix:namespace`
 entries separated by commas and/or whitespace. A namespace may be written in angle brackets, which it needs when it
 contains a comma. A prefix may be empty (`:http://example.org/`, the default namespace).
 
 ```properties
-# Namespaces that every repository has, as far as the Workbench is concerned.
+# Namespaces that every repository has, as far as the Workbench is concerned (besides rdf, rdfs, xsd and owl).
 namespaces=dcat:http://www.w3.org/ns/dcat# acme:<https://acme.example/vocab#>
 # The prefixes the editors fall back on; an empty value turns the fallback off.
 namespaces.fallback=schema:https://schema.org/ foaf:http://xmlns.com/foaf/0.1/
@@ -322,8 +328,8 @@ namespaces.fallback=schema:https://schema.org/ foaf:http://xmlns.com/foaf/0.1/
   **Insert prefixes**, and the prefixed names in the result tables, Explore, the Remove preview and the other pages
   that show the repository's prefixes. A prefix that a repository stores keeps the repository's namespace. The
   Namespaces page lists, and changes, only the namespaces the repository stores.
-- `namespaces.fallback`: the fallback list. It replaces the whole bundled list (empty in this release) rather than
-  adding to it. An empty value turns the fallback off.
+- `namespaces.fallback`: the fallback list. It replaces the whole bundled list rather than adding to it. An empty
+  value turns the fallback off.
 
 An entry without a colon, an invalid prefix, a namespace that is not an absolute IRI, or a prefix listed twice makes
 the whole policy invalid. Every Workbench page then answers `503 Service Unavailable`, as described above. The editors
@@ -395,6 +401,12 @@ The different types of repository are:
 - ContextAwareRepository
 
 More information can be found in the [Repository configuration and templates](/documentation/tools/repository-configuration/) section of the documentation.
+
+### Parallel SPARQL JSON responses
+
+The server streams compact SPARQL JSON results in order. Automatic mode uses four encoding workers when the JVM has at least eight available processors and a recent system CPU sample indicates at least four processors' worth of idle capacity. The response must have more than 65,536 rows, with the first 65,536 rows producing at least 4 MiB of JSON. At least half of the sampled rows must contain a literal. The server samples one row per 1,024 rows. It starts sending rows before deciding whether to use workers and continues serially when CPU load is unavailable or encoder workers are occupied.
+
+Set the JVM property `org.eclipse.rdf4j.server.json.workers` to `0` to disable parallel JSON encoding. Set it to `2` or `4` to request that many workers for eligible compact JSON responses and bypass automatic admission based on response size and CPU capacity. Set it to `auto` or leave it unset to use automatic selection.
 
 ### Logging Configuration
 
@@ -756,7 +768,7 @@ Click on “Graph” in the sidebar menu to explore the repository as an interac
 
 Resources are drawn as nodes, coloured by RDF type, and the links between them as edges. Click a node to see its details (types, literal values and links, each link leading to the linked node); double-click it, or use “Expand” in the details, to load its neighbours. A number such as “+12” on a node says how many of its links are not loaded yet; click it, or expand the node again, to load the next ones. Literal values and `rdf:type` links are shown in the details rather than as nodes; “Values” draws them as nodes too. Click a link (or next to it) to see its statement: what the predicate means (its description, domain and range, how many statements use it), and a card for every resource that says something about the statement: RDF 1.2 reifiers (`<< s p o >>` and `{| … |}` annotations), classic `rdf:Statement` reifications, and statements that refer to the triple term `<<( s p o )>>`; each card can be added to the graph. The details of a node offer the same statement card for each of its values and links (“Statement: …”), which also works from the keyboard. A reifier, or a resource that refers to a triple term, is connected to the statement it is about by a dashed line to the middle of the statement's edge. Right-click or long-press a node for more actions, such as expanding a single relation or selecting neighbours; the type names under the graph select the nodes of a type. “Filters” narrows the selection by type and by the values of the nodes' properties, including values the repository has that are not loaded (they load in the background, are kept in the browser for an hour and load again after any change made through the Workbench): the counts always say how many nodes a choice would select, choices that would select nothing are left out, numbers and dates are filtered by a from–to range, and the active filters are listed as chips at the top of the panel. Open the query editor (“Query editor”) to change the query, or to hand it over to the Query page (“Open on the Query page”). The view menu beside “Query editor” (it shows the name of the current view, “Graph” at first) shows the same data as a triple table, cards, an adjacency matrix, a timeline, a map (of WKT points, and of `geo:lat`/`geo:long` or `schema:latitude`/`schema:longitude` values, also on a `schema:geo` node) or value charts (one numeric property at a time); while nodes are selected, these views show only the statements of the selection, and the triple table shows 500 rows at a time. “Tools” downloads the loaded statements as Turtle and the drawn graph as an SVG or PNG image; on a narrow screen it also holds undo, redo, “Values”, “Labels” and full screen, so that the toolbar stays one row. The “?” button near the end of the toolbar lists every mouse, touch and keyboard control.
 
-The page is built for large graphs: 50,000 nodes and 200,000 links load in a few seconds and move smoothly. From 500 drawn nodes it switches to a WebGL renderer that shows labels when zoomed in or for the selected node, the layout is computed in the background (“Arranging…” is shown meanwhile), and the stored copy takes about 12 MB of browser storage.
+The page is built for large graphs: 50,000 nodes and 200,000 links load in a few seconds and move smoothly. The zoom chooses how nodes are drawn: as cards when you are close enough to read them, and below 5% zoom as dots with labels, drawn by a WebGL renderer (cards return from 6.5%); a graph of more than 900 drawn nodes becomes dots below 20% already (cards return from 25%), so that not all of its cards are in view at once. A graph of 500 to 2,000 drawn nodes shows cards for the part in view, with straight links, list cards without rows and no “+N” counts; above 2,000 drawn nodes it stays dots at every zoom. Layout → Show communities, off to begin with, tints a region for each community (nodes with many links among themselves, found by the Leiden algorithm) that the drawing sets apart and names it after its node with the most links, behind cards and among dots alike in a graph of up to 5,000 nodes. Among the dots, links between communities are drawn fainter, and pointing at a region shows its links to the others. In a graph of up to 2,000 links, a link between two communities that has a short way round over other links is drawn along that way, so the long links gather on a few routes and none suggests a connection that is not there. The layout is computed in the background (“Arranging…” is shown meanwhile), and the stored copy takes about 12 MB of browser storage.
 
 All queries are sent through the Workbench to the repository (`/repositories/<id>/graph`), so the credentials of the Workbench session apply and the browser never contacts the RDF4J Server directly. The page honours the `query-execution` feature of the Workbench policy (it answers HTTP 403 when disabled) and the `graph-max-query-length` init parameter of the Workbench servlet (default 150000 characters, HTTP 413 beyond it). It is hidden like any other built-in page with `menu.item.graph.visible=false` or by leaving `graph` out of `menu.items`.
 

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.parser;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 
 /**
@@ -54,10 +55,12 @@ public abstract class ParsedOperation {
 		parseOptions = Objects.requireNonNull(options);
 	}
 
+	@InternalUseOnly
 	public Set<String> getReservedBNodeIDs() {
 		return reservedBNodeIDs;
 	}
 
+	@InternalUseOnly
 	public void setReservedBNodeIDs(Set<String> ids) {
 		reservedBNodeIDs = Set.copyOf(ids);
 	}

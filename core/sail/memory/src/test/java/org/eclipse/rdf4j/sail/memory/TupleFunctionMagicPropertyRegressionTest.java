@@ -39,6 +39,19 @@ class TupleFunctionMagicPropertyRegressionTest {
 			PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 			""";
 
+	@Test
+	void repeatedOutputVariableRequiresEqualTerms() {
+		assertEquals(List.of("2"), query("SELECT ?n WHERE { VALUES ?a { '[2,2,2]' } "
+				+ "?a arrf:unnestWithOrdinality (?n ?n) }", false, "n"));
+	}
+
+	@Test
+	void numericWhitespaceInSeriesDoesNotAbortOtherSolutions() {
+		assertEquals(List.of("1", "2", "2"), query("SELECT ?n WHERE { VALUES ?start { "
+				+ "' 1 '^^<http://www.w3.org/2001/XMLSchema#integer> 2 } "
+				+ "(?start 2) arrf:generateSeries ?n } ORDER BY ?n", false, "n"));
+	}
+
 	static Stream<Arguments> compositions() {
 		return Stream.of(
 				Arguments.of("producer first", "(1 2) arrf:generateSeries ?x . (?x 2) arrf:generateSeries ?y",

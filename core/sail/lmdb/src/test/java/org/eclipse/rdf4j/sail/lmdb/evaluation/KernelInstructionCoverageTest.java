@@ -13,14 +13,29 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Modifier;
 import java.util.*;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.*;
 import org.eclipse.rdf4j.sail.lmdb.factor.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Executed opcode registry. Adding a concrete IR instruction without a parity fixture fails the registry check. */
 public class KernelInstructionCoverageTest {
@@ -82,11 +97,15 @@ public class KernelInstructionCoverageTest {
 		}
 
 		NativeLmdbQuerySource.NativeAdjacency adjacency(long pred) {
+			return adjacency(pred, key -> handle(key, pred));
+		}
+
+		NativeAdjacency adjacency(long pred, LongUnaryOperator lookup) {
 			long[] keys = keys(pred);
 			return new NativeLmdbQuerySource.NativeAdjacency() {
 				@Override
 				public long find(long key) {
-					return handle(key, pred);
+					return lookup.applyAsLong(key);
 				}
 
 				@Override
@@ -1002,5 +1021,53 @@ public class KernelInstructionCoverageTest {
 				terminals.add(type);
 		if (!terminals.equals(Set.of(Emit.class, Aggregate.class, TypeMatrixAggregate.class)))
 			throw new AssertionError("new terminal requires fixture: " + terminals);
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void typeMatrixLinkageRequiresCoverageOfEveryTarget(boolean compiled) throws Exception {
+		long subject = ValueIds.createId(ValueIds.T_URI, 1);
+		long coveredTarget = ValueIds.createId(ValueIds.T_URI, 2);
+		long unresolvedTarget = ValueIds.createId(ValueIds.T_URI, 3);
+		Graph graph = new Graph(tuples(row(subject, 101, 501, 0), row(subject, 102, coveredTarget, 0),
+				row(subject, 102, unresolvedTarget, 0), row(coveredTarget, 101, 601, 0)));
+		Kernel ir = new Kernel(0, List.of(), new TypeMatrixAggregate(0, true, 0, 1));
+		KernelContext missing = typeMatrixContext(graph, graph.adjacency(101));
+		assertEquals(List.of("[501, 601, 1]"), run(ir, missing, compiled, 1));
+
+		KernelContext incomplete = typeMatrixContext(graph, graph.adjacency(101,
+				key -> key == unresolvedTarget ? NativeAdjacency.NOT_COVERED : graph.handle(key, 101)));
+		assertThrows(IllegalStateException.class, () -> run(ir, incomplete, compiled, 1));
+	}
+
+	private static KernelContext typeMatrixContext(Graph graph, NativeAdjacency targetTypes) {
+		return context(graph).withTypeMatrices(new TypeMatrixContext[] {
+				new TypeMatrixContext(graph.adjacency(101), targetTypes, null,
+						new NativeAdjacency[] { graph.adjacency(102) }, new long[] { 102 }) });
+	}
+
+	@ParameterizedTest(name = "compiled={0}, source cursor={1}")
+	@CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+	void typeMatrixCursorClosePreservesPrimaryFailure(boolean compiled, boolean sourceCursor) {
+		IllegalStateException primary = new IllegalStateException("run size failed");
+		IllegalStateException cleanup = new IllegalStateException("cursor close failed");
+		KeyRunCursor cursor = mock(KeyRunCursor.class, CALLS_REAL_METHODS);
+		when(cursor.advance()).thenReturn(true);
+		when(cursor.key()).thenReturn(10L);
+		when(cursor.runSize()).thenThrow(primary);
+		doThrow(cleanup).when(cursor).close();
+		NativeAdjacency failing = mock(NativeAdjacency.class);
+		when(failing.keyCount()).thenReturn(1L);
+		when(failing.openKeyRunCursor(0L, 1L)).thenReturn(cursor);
+
+		Graph graph = new Graph(tuples(row(10, 101, 501, 0), row(10, 102, 20, 0)));
+		NativeAdjacency source = sourceCursor ? failing : graph.adjacency(101);
+		NativeAdjacency edge = sourceCursor ? graph.adjacency(102) : failing;
+		KernelContext ctx = context(graph).withTypeMatrices(new TypeMatrixContext[] {
+				new TypeMatrixContext(source, null, null, new NativeAdjacency[] { edge }, new long[] { 102 }) });
+		Kernel ir = new Kernel(0, List.of(), new TypeMatrixAggregate(0, false, 0, 1));
+		assertSame(primary, assertThrows(IllegalStateException.class, () -> run(ir, ctx, compiled, 1)));
+		assertEquals(List.of(cleanup), List.of(primary.getSuppressed()));
+		verify(cursor).close();
 	}
 }

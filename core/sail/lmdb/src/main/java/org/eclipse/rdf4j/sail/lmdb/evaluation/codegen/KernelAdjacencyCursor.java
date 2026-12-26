@@ -42,19 +42,34 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.Cont
 @InternalUseOnly
 public final class KernelAdjacencyCursor implements AutoCloseable {
 	private static final int BATCH_SIZE = 256;
+	private static final int ARRAY_HEADER_BYTES = 16;
+	static final long MIN_REUSABLE_BATCH_BYTES = reusableBatchBytes(1, 5);
+
+	private enum RunBatch {
+		GRAPH_ROWS(2),
+		FIBERS(2),
+		CONTEXTS(1);
+
+		final int lanes;
+
+		RunBatch(int lanes) {
+			this.lanes = lanes;
+		}
+	}
 
 	private final AdjacencyPageCursor pages;
 	private final NativeAdjacency.KeyRunCursor runs;
 	private final Predicate<AdjacencyPageCursor> pageAccept;
 	private KernelCancellation cancellation;
 	private final LmdbQueryMemoryManager.Reservation reservation;
+	private final LmdbQueryMemoryManager.Reservation reusableBatchMemory;
 	private final int bufferCapacity;
-	private final long[] roots;
-	private final long[] rootQuadCounts;
-	private final long[] neighbors;
-	private final long[] multiplicities;
+	private long[] roots;
+	private long[] rootQuadCounts;
+	private long[] neighbors;
+	private long[] multiplicities;
 	private final long[] contextNeighbors;
-	private final long[] contexts;
+	private long[] contexts;
 
 	private int pageRow = -1;
 	private int pageRows;
@@ -108,19 +123,95 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	private KernelAdjacencyCursor(AdjacencyPageCursor pages, NativeAdjacency.KeyRunCursor runs,
 			Predicate<AdjacencyPageCursor> pageAccept, KernelCancellation cancellation,
-			LmdbQueryMemoryManager.Reservation reservation, int bufferCapacity) {
+			LmdbQueryMemoryManager.Reservation reservation, int bufferCapacity,
+			LmdbQueryMemoryManager.Reservation reusableBatchMemory) {
 		this.pages = pages;
 		this.runs = runs;
 		this.pageAccept = pageAccept;
 		this.cancellation = cancellation;
 		this.reservation = reservation;
+		this.reusableBatchMemory = reusableBatchMemory;
 		this.bufferCapacity = bufferCapacity;
-		this.roots = new long[bufferCapacity];
-		this.rootQuadCounts = new long[bufferCapacity];
-		this.neighbors = new long[bufferCapacity];
-		this.multiplicities = new long[bufferCapacity];
-		this.contextNeighbors = new long[bufferCapacity];
-		this.contexts = new long[bufferCapacity];
+		// Pages always batch roots. A bound run may finish with only scalar reads.
+		this.contextNeighbors = pages == null ? null : new long[bufferCapacity];
+		if (pages != null) {
+			allocateRootBatch();
+			allocateFiberBatch();
+			contexts = new long[bufferCapacity];
+		}
+	}
+
+	private void allocateRootBatch() {
+		rootQuadCounts = new long[bufferCapacity];
+		roots = new long[bufferCapacity];
+	}
+
+	private void allocateFiberBatch() {
+		multiplicities = new long[bufferCapacity];
+		neighbors = new long[bufferCapacity];
+	}
+
+	private static long reusableBatchBytes(int capacity, int lanes) {
+		return lanes * (ARRAY_HEADER_BYTES + (long) capacity * Long.BYTES);
+	}
+
+	private int prepareRunBatch(RunBatch batch, long remaining) {
+		int requested = (int) Math.min(bufferCapacity, remaining);
+		long[] current = switch (batch) {
+		case GRAPH_ROWS -> roots;
+		case FIBERS -> neighbors;
+		case CONTEXTS -> contexts;
+		};
+		int previous = current == null ? 0 : current.length;
+		if (requested <= previous) {
+			return requested;
+		}
+
+		int capacity = bufferCapacity;
+		long reserved = 0L;
+		if (reusableBatchMemory != null) {
+			// One slot per lane is prepaid. Any larger allocation must fit alongside the old arrays.
+			int minimum = Math.max(1, previous);
+			capacity = requested;
+			while (capacity > minimum) {
+				long bytes = reusableBatchBytes(capacity, batch.lanes);
+				if (reusableBatchMemory.tryGrowIfAvailable(bytes)) {
+					reserved = bytes;
+					break;
+				}
+				capacity = Math.max(minimum, capacity / 2);
+			}
+		}
+		if (capacity > previous) {
+			try {
+				replaceRunBatch(batch, capacity);
+			} catch (RuntimeException | Error failure) {
+				if (reserved != 0L) {
+					reusableBatchMemory.release(reserved);
+				}
+				throw failure;
+			}
+			if (reserved != 0L) {
+				reusableBatchMemory.release(reusableBatchBytes(Math.max(1, previous), batch.lanes));
+			}
+		}
+		return Math.min(requested, capacity);
+	}
+
+	private void replaceRunBatch(RunBatch batch, int capacity) {
+		long[] first = new long[capacity];
+		long[] second = batch.lanes == 2 ? new long[capacity] : null;
+		switch (batch) {
+		case GRAPH_ROWS -> {
+			roots = first;
+			rootQuadCounts = second;
+		}
+		case FIBERS -> {
+			neighbors = first;
+			multiplicities = second;
+		}
+		case CONTEXTS -> contexts = first;
+		}
 	}
 
 	/** Opens a cursor using page traversal when this exact view provides it, with context access selected up front. */
@@ -255,7 +346,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			return null;
 		}
 		try {
-			return new KernelAdjacencyCursor(pages, runs, pageAccept, cancellation, reservation, bufferCapacity);
+			return new KernelAdjacencyCursor(pages, runs, pageAccept, cancellation, reservation, bufferCapacity, null);
 		} catch (RuntimeException | Error failure) {
 			Throwable cleanup = closeResource(pages, failure);
 			cleanup = closeResource(runs, cleanup);
@@ -282,15 +373,24 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	/**
-	 * Owns one physical run cursor and its six primitive batch lanes across logical projection activations. The bound
-	 * adjacency cursor remains owned by the kernel's ordinary producer path; this owner only borrows it while a run is
-	 * active and releases the physical cursor state between activations.
+	 * Owns one physical run cursor and its batch lanes across logical projection activations. The bound adjacency
+	 * cursor remains owned by the kernel's ordinary producer path; this owner only borrows it while a run is active and
+	 * releases the physical cursor state between activations.
 	 */
 	static final class ReusableRunOwner implements AutoCloseable {
 		private final ReusableRunCursor runs = new ReusableRunCursor();
+		// Only traversal state is needed to bind a run. The owner retains any bulk buffers across activations.
 		private KernelAdjacencyCursor cursor;
 		private boolean active;
 		private boolean closed;
+
+		ReusableRunOwner() {
+			this(null);
+		}
+
+		ReusableRunOwner(LmdbQueryMemoryManager.Reservation batchMemory) {
+			cursor = new KernelAdjacencyCursor(null, runs, null, null, null, BATCH_SIZE, batchMemory);
+		}
 
 		KernelAdjacencyCursor activateBound(NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor bound, long root,
 				long runSize, KernelCancellation cancellation) {
@@ -302,15 +402,17 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			return activate(cancellation);
 		}
 
-		KernelAdjacencyCursor activateResolved(RunView view, long root, long handle, long runSize,
+		KernelAdjacencyCursor activateResolved(RunView view, long root, long handle,
 				KernelCancellation cancellation) {
 			if (handle <= 0L) {
 				throw new IllegalArgumentException("reusable run activation needs a positive handle");
 			}
+			ensureAvailable();
+			// The size lookup can reposition the backing view. Validate ownership before touching it.
+			long runSize = view.size(handle);
 			if (runSize < 0L) {
 				throw new IllegalArgumentException("reusable run activation needs a non-negative size");
 			}
-			ensureAvailable();
 			runs.bind(view, root, handle, runSize);
 			return activate(cancellation);
 		}
@@ -325,15 +427,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		}
 
 		private KernelAdjacencyCursor activate(KernelCancellation cancellation) {
-			ensureAvailable();
-			if (cursor == null) {
-				cursor = create(null, runs, null, cancellation, BATCH_SIZE, null);
-			} else {
-				// release() reset every traversal field before making this cursor available again; only the new token
-				// changes.
-				cursor.ensureOpen();
-				cursor.cancellation = cancellation;
-			}
+			cursor.ensureOpen();
+			cursor.cancellation = cancellation;
 			active = true;
 			return cursor;
 		}
@@ -563,7 +658,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			return true;
 		}
 		if (runFiberBatchIndex >= runFiberBatchSize) {
-			runFiberBatchSize = runs.copyFibers(runFiberQuadOffset, bufferCapacity, neighbors, 0, multiplicities, 0);
+			int requested = prepareRunBatch(RunBatch.FIBERS, rootQuads - runFiberQuadOffset);
+			runFiberBatchSize = runs.copyFibers(runFiberQuadOffset, requested, neighbors, 0, multiplicities, 0);
 			runFiberBatchIndex = 0;
 			if (runFiberBatchSize <= 0) {
 				throw new IllegalStateException("run fiber cursor made no progress before its declared end");
@@ -659,10 +755,11 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				checkCancelled();
 				// The look-ahead doubles per refill, so a consumer that stops at its first visible row never forces
 				// a full buffer of later contexts.
-				int copied = runSpan.copyAccepted(runs, from, rootQuads, runBatchLimit,
+				int requested = prepareRunBatch(RunBatch.GRAPH_ROWS, Math.min(runBatchLimit, rootQuads - from));
+				int copied = runSpan.copyAccepted(runs, from, rootQuads, requested,
 						roots, 0, rootQuadCounts, 0, wantedContext, null, excludeDefault);
 				checkCancelled();
-				runBatchLimit = Math.min(bufferCapacity, runBatchLimit << 1);
+				runBatchLimit = Math.min(bufferCapacity, requested << 1);
 				if (copied == 0) {
 					from = runSpan.end();
 					continue;
@@ -708,7 +805,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			}
 			if (contextBatchStart < 0L || contextRawPosition < contextBatchStart
 					|| contextRawPosition - contextBatchStart >= contextBatchSize) {
-				int requested = (int) Math.min(bufferCapacity,
+				int requested = prepareRunBatch(RunBatch.CONTEXTS,
 						Math.min(fiberRawEnd, contextReadSpan.end()) - contextRawPosition);
 				int copied = runs.copyContextSpan(contextRawPosition, requested, null, 0, contexts, 0);
 				checkCancelled();
@@ -834,8 +931,13 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private int copyRootContexts(long offset, int requested) {
 		// A span copy reads only the requested rows; a whole-run context copy may materialize spans whose header
 		// already rejected them.
-		int copied = pages == null ? runs.copyContextSpan(offset, requested, null, 0, contexts, 0)
-				: pages.copyRowQuads(pageRow, Math.toIntExact(offset), requested, contextNeighbors, contexts);
+		int copied;
+		if (pages == null) {
+			requested = prepareRunBatch(RunBatch.CONTEXTS, requested);
+			copied = runs.copyContextSpan(offset, requested, null, 0, contexts, 0);
+		} else {
+			copied = pages.copyRowQuads(pageRow, Math.toIntExact(offset), requested, contextNeighbors, contexts);
+		}
 		if (copied <= 0 || copied > requested) {
 			throw new UnsupportedOperationException("exact visible root contexts are unavailable");
 		}
@@ -913,6 +1015,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				}
 			}
 		} else {
+			requested = prepareRunBatch(RunBatch.CONTEXTS, requested);
 			copied = runs.copyContexts(Math.addExact(fiberQuadOffset, contextIndex), requested, contexts, 0);
 			if (copied < 0 || copied > requested) {
 				throw new IllegalStateException("run context cursor returned an invalid copied count: " + copied);

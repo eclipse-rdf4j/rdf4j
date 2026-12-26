@@ -54,7 +54,10 @@ import static org.eclipse.rdf4j.sail.lmdb.inlined.Integers.unpackUnsignedShort;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Strings.packString;
 import static org.eclipse.rdf4j.sail.lmdb.inlined.Strings.unpackString;
 
+import java.math.BigDecimal;
+
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype.XSD;
@@ -79,7 +82,7 @@ public class Values {
 		if (datatype == XSD.DATE || datatype == XSD.DATETIME || datatype == XSD.DATETIMESTAMP) {
 			return Dates.packLegacy(literal, datatype);
 		}
-		return packLiteral(literal, false, false);
+		return packUnchecked(literal, datatype, false, false);
 	}
 
 	/** Decodes calendar IDs with the original format 2 reader. Other inline encodings are unchanged. */
@@ -107,7 +110,117 @@ public class Values {
 	 */
 	@Experimental
 	public static long packLiteral(Literal literal, boolean orderedNumericIds, boolean zeroFractionDateTimeIds) {
-		XSD xsdDataType = literal.getCoreDatatype().asXSDDatatypeOrNull();
+		XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+		long id = packUnchecked(literal, datatype, orderedNumericIds, zeroFractionDateTimeIds);
+		// A matching lexical round trip does not prove the range of a derived integer. Check the already
+		// encoded primitive so admission never parses the literal twice. Format 2 retains its original IDs.
+		return hasValidInlineIntegerRange(id) ? id : 0L;
+	}
+
+	/** Check the facet encoded by an inline integer tag, including IDs supplied directly by a bulk loader. */
+	@InternalUseOnly
+	public static boolean hasValidInlineIntegerRange(long id) {
+		return switch (ValueIds.getIdType(id)) {
+		case ValueIds.T_BYTE, ValueIds.T_UNSIGNEDBYTE -> (ValueIds.getValue(id) & ~0xffL) == 0;
+		case ValueIds.T_UNSIGNEDSHORT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffffL) == 0;
+		case ValueIds.T_UNSIGNEDINT -> (Integers.decodeZigZag(ValueIds.getValue(id)) & ~0xffff_ffffL) == 0;
+		case ValueIds.T_ORD_BYTE -> inRange(ValueIds.orderedIntegerValue(id), Byte.MIN_VALUE, Byte.MAX_VALUE);
+		case ValueIds.T_SHORT, ValueIds.T_ORD_SHORT -> inRange(signedInteger(id), Short.MIN_VALUE, Short.MAX_VALUE);
+		case ValueIds.T_INT, ValueIds.T_ORD_INT -> inRange(signedInteger(id), Integer.MIN_VALUE, Integer.MAX_VALUE);
+		case ValueIds.T_POSITIVE_INTEGER, ValueIds.T_ORD_POSITIVE_INTEGER -> signedInteger(id) > 0;
+		case ValueIds.T_NEGATIVE_INTEGER, ValueIds.T_ORD_NEGATIVE_INTEGER -> signedInteger(id) < 0;
+		case ValueIds.T_NON_NEGATIVE_INTEGER, ValueIds.T_ORD_NON_NEGATIVE_INTEGER -> signedInteger(id) >= 0;
+		case ValueIds.T_NON_POSITIVE_INTEGER, ValueIds.T_ORD_NON_POSITIVE_INTEGER -> signedInteger(id) <= 0;
+		default -> true;
+		};
+	}
+
+	private static boolean inRange(long value, long min, long max) {
+		return value >= min && value <= max;
+	}
+
+	/**
+	 * Encode a validated, canonical numeric result from the native evaluator. Supplying either an exact or an IEEE
+	 * value avoids constructing a literal just to extract the same number. Return zero for dictionary values. The
+	 * caller validates derived integer facets and excludes source terms with an original lexical spelling.
+	 */
+	@InternalUseOnly
+	public static long packCanonicalNumber(XSD type, BigDecimal exact, Double binary, boolean ordered) {
+		if (type == XSD.FLOAT) {
+			return packFloat(Float.intBitsToFloat(Float.floatToIntBits(binary.floatValue())));
+		}
+		if (type == XSD.DOUBLE) {
+			// The double encoder cannot preserve the sign of negative zero. Like parsing "NaN", always
+			// encode the canonical NaN payload, including for an arithmetic result carrying a different payload.
+			long bits = Double.doubleToLongBits(binary);
+			return bits == Long.MIN_VALUE ? 0L : packDouble(Double.longBitsToDouble(bits));
+		}
+		if (type == XSD.DECIMAL) {
+			return packDecimal(exact);
+		}
+		if (exact.precision() > 20) {
+			return 0L;
+		}
+		// unsignedLong deliberately encodes the high end of its range as negative two's-complement bits.
+		if (type != XSD.UNSIGNED_LONG && exact.precision() > 17) {
+			return 0L;
+		}
+		long number = exact.longValue();
+		if (number < Integers.MIN_INTEGER || number > Integers.MAX_INTEGER) {
+			return 0L;
+		}
+		int tag = switch (type) {
+		case INTEGER -> ordered ? ValueIds.T_ORD_INTEGER : ValueIds.T_INTEGER;
+		case LONG -> ordered ? ValueIds.T_ORD_LONG : ValueIds.T_LONG;
+		case INT -> ordered ? ValueIds.T_ORD_INT : ValueIds.T_INT;
+		case SHORT -> ordered ? ValueIds.T_ORD_SHORT : ValueIds.T_SHORT;
+		case BYTE -> ordered ? ValueIds.T_ORD_BYTE : ValueIds.T_BYTE;
+		case POSITIVE_INTEGER -> ordered ? ValueIds.T_ORD_POSITIVE_INTEGER : ValueIds.T_POSITIVE_INTEGER;
+		case NEGATIVE_INTEGER -> ordered ? ValueIds.T_ORD_NEGATIVE_INTEGER : ValueIds.T_NEGATIVE_INTEGER;
+		case NON_NEGATIVE_INTEGER -> ordered ? ValueIds.T_ORD_NON_NEGATIVE_INTEGER : ValueIds.T_NON_NEGATIVE_INTEGER;
+		case NON_POSITIVE_INTEGER -> ordered ? ValueIds.T_ORD_NON_POSITIVE_INTEGER : ValueIds.T_NON_POSITIVE_INTEGER;
+		case UNSIGNED_LONG -> ValueIds.T_UNSIGNEDLONG;
+		case UNSIGNED_INT -> ValueIds.T_UNSIGNEDINT;
+		case UNSIGNED_SHORT -> ValueIds.T_UNSIGNEDSHORT;
+		case UNSIGNED_BYTE -> ValueIds.T_UNSIGNEDBYTE;
+		default -> throw new IllegalArgumentException("Not an integer datatype: " + type);
+		};
+		if (tag == ValueIds.T_BYTE || tag == ValueIds.T_UNSIGNEDBYTE) {
+			return ValueIds.createId(tag, number & 0xffL);
+		}
+		return ValueIds.createId(tag, ordered && ValueIds.isOrderedInteger(ValueIds.createId(tag, 0L))
+				? Integers.encodeBiased(number)
+				: Integers.encodeZigZag(number));
+	}
+
+	/**
+	 * Inline a computed integer (scale -1) or nonnegative-scale decimal using the same bounds as the canonical value
+	 * encoders. Zero requests ordinary interning. The expression evaluator has already checked overflow.
+	 */
+	@InternalUseOnly
+	public static long packCompactExact(long coefficient, int scale, boolean ordered) {
+		if (scale == -1) {
+			if (coefficient < Integers.MIN_INTEGER || coefficient > Integers.MAX_INTEGER) {
+				return 0L;
+			}
+			return ordered ? ValueIds.createId(ValueIds.T_ORD_INTEGER, Integers.encodeBiased(coefficient))
+					: ValueIds.createId(ValueIds.T_INTEGER, Integers.encodeZigZag(coefficient));
+		}
+		if (scale < 0 || scale > Decimals.MAX_DECIMAL_SCALE || coefficient < Decimals.MIN_DECIMAL_VALUE.longValue()
+				|| coefficient > Decimals.MAX_DECIMAL_VALUE.longValue()) {
+			return 0L;
+		}
+		return ValueIds.createId(ValueIds.T_DECIMAL,
+				Integers.encodeZigZag(coefficient) << Decimals.DECIMAL_SCALE_BITS | scale);
+	}
+
+	private static long signedInteger(long id) {
+		return ValueIds.isOrderedInteger(id) ? ValueIds.orderedIntegerValue(id)
+				: Integers.decodeZigZag(ValueIds.getValue(id));
+	}
+
+	private static long packUnchecked(Literal literal, XSD xsdDataType, boolean orderedNumericIds,
+			boolean zeroFractionDateTimeIds) {
 		if (xsdDataType == null) {
 			return 0L;
 		}

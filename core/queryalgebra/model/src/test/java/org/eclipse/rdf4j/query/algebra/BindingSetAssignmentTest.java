@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,6 +34,26 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Test;
 
 class BindingSetAssignmentTest {
+
+	@Test
+	void materializedValuesKeepTheirRowsAndUndefHeadersAcrossSerialization() throws IOException {
+		var value = SimpleValueFactory.getInstance().createLiteral(1);
+		var original = new ListBindingSet(List.of("bound", "undef"), value, null);
+		var source = new ArrayList<BindingSet>(List.of(original, original));
+		var assignment = new BindingSetAssignment();
+		assignment.setBindingSets(BindingSetAssignment.snapshotBindingSets(source));
+		source.clear();
+		original.getBindingNames().clear();
+		var restored = deserialize(serializedForm(assignment));
+		assertThat(restored.getBindingSets()).isInstanceOf(BindingSetAssignment.RepeatableBindingSetSource.class);
+		assertThat(restored.getBindingSets()).hasSize(2).allSatisfy(row -> {
+			assertThat(row).isExactlyInstanceOf(ListBindingSet.class);
+			assertThat(row.getBindingNames()).containsExactly("bound", "undef");
+			assertThat(row.hasBinding("undef")).isFalse();
+			assertThat(row.getValue("bound")).isEqualTo(value);
+			assertThatThrownBy(() -> row.getBindingNames().clear()).isInstanceOf(UnsupportedOperationException.class);
+		});
+	}
 
 	@Test
 	void overriddenUnknownSourcesAreClassifiedWithoutInspection() {

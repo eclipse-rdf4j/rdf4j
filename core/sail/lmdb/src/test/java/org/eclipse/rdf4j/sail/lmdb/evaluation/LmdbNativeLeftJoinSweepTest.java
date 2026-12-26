@@ -19,16 +19,20 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Plan-09 work item 5.3 (join-strategy ExecPlan, Milestone 3): a fully native-fused correlated OPTIONAL whose right
@@ -38,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
  * {@code CorrelatedBenchmark.outerAccumulate} at unit scale, including bare LEFT outers (no fragment rows) and a
  * duplicate outer edge (bag multiplicity).
  */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeLeftJoinSweepTest {
 
 	private static final String EX = "http://example.com/correlated/";
@@ -67,29 +72,33 @@ class LmdbNativeLeftJoinSweepTest {
 			IRI seed = vf.createIRI(EX, "seed");
 			IRI inner = vf.createIRI(EX, "inner");
 			IRI payload = vf.createIRI(EX, "payload");
+			conn.begin();
+			List<Statement> statements = new ArrayList<>(1_281);
 			for (int i = 0; i < 200; i++) {
 				IRI outer = vf.createIRI(EX, "outer" + i);
 				IRI seedNode = vf.createIRI(EX, "seedNode" + i);
-				conn.add(outer, seed, seedNode);
+				statements.add(vf.createStatement(outer, seed, seedNode));
 				// Outers 0..179 have fragment rows (fan-out 2); 180..199 have none (bare LEFT rows).
 				if (i < 180) {
 					for (int f = 0; f < 2; f++) {
 						IRI leaf = vf.createIRI(EX, "leaf" + i + "_" + f);
-						conn.add(seedNode, inner, leaf);
-						conn.add(leaf, payload, vf.createLiteral(i * 10 + f));
+						statements.add(vf.createStatement(seedNode, inner, leaf));
+						statements.add(vf.createStatement(leaf, payload, vf.createLiteral(i * 10 + f)));
 					}
 				}
 			}
 			// Duplicate outer edge: outer0 carries a second seed binding to seedNode1 — bag multiplicity.
-			conn.add(vf.createIRI(EX, "outer0"), seed, vf.createIRI(EX, "seedNode1"));
+			statements.add(vf.createStatement(vf.createIRI(EX, "outer0"), seed, vf.createIRI(EX, "seedNode1")));
 			// Direct payloads on the seed nodes: the single-pattern OPTIONAL shape for the payload-probe floor.
 			IRI direct = vf.createIRI(EX, "direct");
 			for (int i = 0; i < 180; i++) {
 				IRI seedNode = vf.createIRI(EX, "seedNode" + i);
 				for (int f = 0; f < 2; f++) {
-					conn.add(seedNode, direct, vf.createLiteral(i * 100 + f));
+					statements.add(vf.createStatement(seedNode, direct, vf.createLiteral(i * 100 + f)));
 				}
 			}
+			conn.add(statements);
+			conn.commit();
 		}
 		System.setProperty(NATIVE_FLAG, "true");
 		previousPackedAlgebra = System.setProperty(PACKED_ALGEBRA_FLAG, "false");
@@ -134,6 +143,52 @@ class LmdbNativeLeftJoinSweepTest {
 			System.clearProperty(key);
 		} else {
 			System.setProperty(key, value);
+		}
+	}
+
+	@Test
+	void interpretedMemoAndSweepYieldToAnOccupiedQueryBudget() {
+		List<String> expected = rows(QUERY);
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var ledger = manager.openQuery(); var sibling = ledger.reserve(4095L, null)) {
+			for (String sweep : List.of("true", "false")) {
+				System.setProperty(SWEEP_FLAG, sweep);
+				long builds = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
+				long recordings = LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get();
+				assertThat(rows(QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+				assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get()).isEqualTo(builds);
+				assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get()).isEqualTo(recordings);
+				assertThat(manager.usedBytes()).isEqualTo(4095L);
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	void partialSweepAndEarlyCloseReturnTheirReservations() {
+		List<String> expected = rows(QUERY);
+		var manager = LmdbQueryMemoryManager.createForTesting(4096L, 4096L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			System.setProperty(SWEEP_FLAG, "true");
+			long builds = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
+			long recordings = LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get();
+			assertThat(rows(QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get()).isEqualTo(builds);
+			assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_MEMO_MATERIALIZATIONS.get()).isGreaterThan(recordings);
+			assertThat(manager.usedBytes()).isZero();
+			System.setProperty(SWEEP_FLAG, "false");
+			try (var conn = repository.getConnection(); var result = conn.prepareTupleQuery(QUERY).evaluate()) {
+				assertThat(result.hasNext()).isTrue();
+				result.next();
+			}
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
 	}
 

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -27,6 +28,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -34,17 +36,21 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateCollector;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateFunction;
@@ -82,6 +88,7 @@ public class LmdbNativeCustomAggregateTest {
 
 	private static final String EX = "http://example.com/";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String FAIL_ON_UNKNOWN_FUNCTION_PROPERTY = "org.eclipse.rdf4j.query.failOnUnknownFunction";
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n";
 	private static final String NARY_IRI = "http://example.com/aggregate#weightedSum";
 	private static final String NOW_IRI = "http://example.com/aggregate#recordNow";
@@ -232,6 +239,85 @@ public class LmdbNativeCustomAggregateTest {
 
 	private SailRepository repository;
 
+	@Test
+	void nativeEnabledPreparationHonorsTheCapturedVariableAccessor() {
+		var store = (LmdbStore) repository.getSail();
+		var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				PREFIX + "SELECT (SAMPLE(?v) AS ?picked) WHERE { ?s ex:value ?v }", null).getTupleExpr();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var vf = store.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(vf, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var context = new QueryEvaluationContext.Minimal((Dataset) null) {
+				@Override
+				public Function<BindingSet, Value> getValue(String name) {
+					if (!"v".equals(name)) {
+						return super.getValue(name);
+					}
+					class LabelAccessor implements Function<BindingSet, Value>, BlankNodeEffects.Provider {
+						@Override
+						public Value apply(BindingSet row) {
+							return row.hasBinding(name) ? getOrCreateBNode("seen", row, vf) : null;
+						}
+
+						@Override
+						public BlankNodeEffects blankNodeEffects() {
+							return BlankNodeEffects.LABELLED;
+						}
+					}
+					return new LabelAccessor();
+				}
+			};
+			assertThat(evaluate(strategy.precompile(root, context))).singleElement()
+					.satisfies(row -> assertThat(row.getValue("picked")).isInstanceOf(BNode.class));
+		}
+	}
+
+	@Test
+	void foreignCollectorUsesOneDeclaredOriginForAllGroups() {
+		final class ForeignCollectorFactory implements AggregateFunctionFactory, BlankNodeEffects.Provider {
+			@Override
+			public String getIri() {
+				return EX + "externalStop";
+			}
+
+			@Override
+			public BlankNodeEffects blankNodeEffects() {
+				return BlankNodeEffects.foreign(this);
+			}
+
+			@Override
+			public AggregateFunction<AggregateCollector, Value> buildFunction(Function<BindingSet, Value> input) {
+				return new AggregateFunction<>(input) {
+					@Override
+					public void processAggregate(BindingSet row, Predicate<Value> distinct, AggregateCollector target) {
+						evaluate(row);
+					}
+				};
+			}
+
+			@Override
+			public AggregateCollector getCollector() {
+				return () -> SimpleValueFactory.getInstance().createBNode("wire-stop");
+			}
+		}
+		var factory = new ForeignCollectorFactory();
+		var registry = CustomAggregateFunctionRegistry.getInstance();
+		registry.add(factory);
+		String query = PREFIX
+				+ "SELECT ?g (ex:externalStop(?v) AS ?stop) WHERE { ?s ex:group ?g ; ex:value ?v } GROUP BY ?g";
+		try (var conn = repository.getConnection(); var rows = conn.prepareTupleQuery(query).evaluate()) {
+			var output = QueryResults.asList(rows);
+			assertThat(output.size()).isGreaterThan(1);
+			var stop = output.getFirst().getValue("stop");
+			assertThat(stop).isInstanceOf(RemoteBNode.class);
+			assertThat(((RemoteBNode) stop).getProvenance().remoteID()).isEqualTo("wire-stop");
+			assertThat(output).allSatisfy(row -> assertThat(row.getValue("stop")).isEqualTo(stop));
+		} finally {
+			registry.remove(factory);
+		}
+	}
+
 	@BeforeEach
 	public void setUp() {
 		repository = new SailRepository(new LmdbStore(dataDir,
@@ -298,6 +384,25 @@ public class LmdbNativeCustomAggregateTest {
 		assertThat(rows(query, true))
 				.as("native vs generic rows for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(generic);
+	}
+
+	private void assertUnknownFunctionFailure(String query, String expectedMessage) {
+		String previous = System.getProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+		System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, "true");
+		try {
+			for (boolean nativeEnabled : List.of(false, true)) {
+				assertThatThrownBy(() -> rows(query, nativeEnabled))
+						.as("unknown-function failure with native engine enabled=%s", nativeEnabled)
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining(expectedMessage);
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+			} else {
+				System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, previous);
+			}
+		}
 	}
 
 	@Test
@@ -373,6 +478,18 @@ public class LmdbNativeCustomAggregateTest {
 			assertThat(second.getFirst().getValue("now"))
 					.as("a retained custom aggregate must get a fresh query scope per evaluation")
 					.isNotSameAs(first.getFirst().getValue("now"));
+		}
+	}
+
+	@Test
+	void customAggregateArgumentsShareLabelsOnlyWithinEachMember() {
+		String query = PREFIX + "SELECT ?s (<" + NOW_IRI + ">(BNODE('k')) AS ?one) "
+				+ "(SAMPLE(BNODE('k')) AS ?two) WHERE { ?s ex:weight ?w } GROUP BY ?s";
+		try (var conn = repository.getConnection()) {
+			var output = QueryResults.asList(conn.prepareTupleQuery(query).evaluate());
+			assertThat(output).hasSize(12)
+					.allSatisfy(row -> assertThat(row.getValue("one")).isNotNull().isEqualTo(row.getValue("two")));
+			assertThat(output).extracting(row -> row.getValue("one")).doesNotHaveDuplicates();
 		}
 	}
 
@@ -569,7 +686,7 @@ public class LmdbNativeCustomAggregateTest {
 				List<String> routeEvidence = telemetry.lines()
 						.filter(line -> line.contains("nativePhysicalPlan=")
 								|| line.contains("nativeExecutionPath=")
-								|| line.contains("nativeAdaptiveCostDecision=")
+								|| line.contains("nativeDecisionOutcome=")
 								|| line.contains("nativeInvocationsActual=")
 								|| line.contains("rowsScannedActual:")
 								|| line.contains("rowsMatchedActual:")
@@ -595,7 +712,7 @@ public class LmdbNativeCustomAggregateTest {
 				if (expectedRoute.equals("nativeExecutionPath=" + LmdbNativeAttemptMetrics.PATH_AGG_STATE)) {
 					softly.assertThat(telemetry)
 							.as("the forced sequential route must reach native aggregate state")
-							.contains("nativeAdaptiveCostDecision=winner=nestedLoop", "nativeInvocationsActual=1");
+							.contains("nativeDecisionOutcome=winner=nestedLoop", "nativeInvocationsActual=1");
 					if (adjacencyEnabled) {
 						softly.assertThat(telemetry).contains("actualOrder:\n      <not opened; entryPlan=Empty>");
 					} else {
@@ -694,13 +811,83 @@ public class LmdbNativeCustomAggregateTest {
 	}
 
 	@Test
-	public void unknownCustomAggregateStillErrorsLikeGeneric() {
+	public void unknownCustomAggregateIsUnboundLikeGeneric() {
+		// DISTINCT makes the unregistered IRI an aggregate call. It is an expression error for its group, so only
+		// its own result stays unbound.
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertThat(rows(query, false)).containsExactly("{}");
+		assertThat(rows(query, true)).containsExactly("{}");
+
+		String withCount = PREFIX + "SELECT ?g (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) "
+				+ "(COUNT(?v) AS ?n) WHERE { ?s ex:group ?g ; ex:value ?v . } GROUP BY ?g";
+		assertThat(rows(withCount, false)).isNotEmpty()
+				.allSatisfy(row -> assertThat(row).contains("g=", "n=").doesNotContain("x="));
+		assertSameRows(withCount);
+	}
+
+	@Test
+	public void unknownFunctionOverSolutionsIsUnboundLikeGeneric() {
+		// without DISTINCT the unregistered IRI is an ordinary function call, which fails once per solution
 		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
 				+ "?s ex:value ?v . }";
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, true))
-				.hasMessageContaining("aggregate");
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, false))
-				.hasMessageContaining("aggregate");
+		assertThat(rows(query, false)).hasSizeGreaterThan(1).containsOnly("{}");
+		assertSameRows(query);
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredScalarProjection() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown function");
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredDistinctAggregate() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown aggregate function");
+	}
+
+	@Test
+	void unregisteredFunctionInLazyExpressionsMatchesGeneric() {
+		String query = PREFIX + """
+				SELECT (COALESCE(<urn:unregistered>(?v), "fallback") AS ?coalesced)
+				       (IF(BOUND(?v), "selected", <urn:unregistered>(?v)) AS ?selected)
+				WHERE { ?s ex:value ?v }
+				""";
+		assertThat(rows(query, false)).isNotEmpty().containsOnly("{coalesced=\"fallback\", selected=\"selected\"}");
+		assertSameRows(query);
+	}
+
+	@Test
+	void unregisteredCallWithDemandedExecutionFailureMatchesGeneric() {
+		var callback = new org.eclipse.rdf4j.query.algebra.evaluation.function.Function() {
+			@Override
+			public String getURI() {
+				return "urn:lmdb:test:unregistered-argument-execution-failure";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				throw new QueryEvaluationException("registered argument execution failure");
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(callback);
+		try {
+			for (String modifier : List.of("", "DISTINCT ")) {
+				String query = PREFIX + "SELECT (COALESCE(<urn:unregistered>(" + modifier
+						+ "COALESCE(<" + callback.getURI() + ">(), 41)), 42) AS ?result) "
+						+ "WHERE { ?s ex:value ?v }";
+				assertThatThrownBy(() -> rows(query, false))
+						.hasStackTraceContaining("registered argument execution failure");
+				assertThatThrownBy(() -> rows(query, true))
+						.hasStackTraceContaining("registered argument execution failure");
+			}
+		} finally {
+			registry.remove(callback);
+		}
 	}
 
 	private static List<BindingSet> evaluate(QueryEvaluationStep step) {

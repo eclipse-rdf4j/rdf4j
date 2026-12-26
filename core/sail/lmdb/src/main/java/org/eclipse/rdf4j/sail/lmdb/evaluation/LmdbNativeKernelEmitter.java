@@ -66,6 +66,7 @@ final class LmdbNativeKernelEmitter {
 				    private TypeMatrixContext matrix;
 				    private KernelCancellation cancellation;
 				    private KernelRuntime.LongPairCounts counts;
+				    private KernelRuntime.MemoryAccount countMemory;
 				    private final long[] subjects = new long[TYPE_ROOT_MORSEL];
 				    private final int[] typeOffsets = new int[TYPE_ROOT_MORSEL];
 				    private final int[] typeLengths = new int[TYPE_ROOT_MORSEL];
@@ -85,8 +86,14 @@ final class LmdbNativeKernelEmitter {
 				    public void bind(KernelContext context) {
 				        matrix = context.typeMatrices[%d];
 				        cancellation = context.cancellation;
-				        if (!context.typeMatrixAccumulation || counts == null) {
-				            counts = new KernelRuntime.LongPairCounts(Math.max(16, matrix.predicateIds.length * 8));
+				        if (counts == null || countMemory != context.typeMatrixMemory) {
+				            close();
+				            countMemory = context.typeMatrixMemory;
+				            counts = new KernelRuntime.LongPairCounts(Math.max(16, matrix.predicateIds.length * 8),
+				                    countMemory);
+				            emitted = 0;
+				        } else if (!context.typeMatrixAccumulation) {
+				            counts.reset();
 				            emitted = 0;
 				        }
 				        ran = false; pollTick = 0; targetBatch.clear();
@@ -112,13 +119,32 @@ final class LmdbNativeKernelEmitter {
 				        ran = true;
 				    }
 
+				    public void close() {
+				        if (counts != null) {
+				            counts.close();
+				            counts = null;
+				        }
+				        countMemory = null;
+				    }
+
 				    private void runMatrix() {
 				        long sourceCount = matrix.sourceTypes.keyCount();
 				        long to = matrix.sourceToOrdinal < 0L ? sourceCount : matrix.sourceToOrdinal;
 				        for (long from = matrix.sourceFromOrdinal; from < to; from += TYPE_ROOT_MORSEL) {
 				            long windowTo = Math.min(to, from + TYPE_ROOT_MORSEL);
 				            NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor typeRoots = matrix.sourceTypes.openKeyRunCursor(from, windowTo);
-				            try { readTypeWindow(typeRoots); } finally { if (typeRoots != null) typeRoots.close(); }
+				            Throwable typeFailure = null;
+				            try {
+				                readTypeWindow(typeRoots);
+				            } catch (RuntimeException failure) {
+				                typeFailure = failure;
+				                throw failure;
+				            } catch (Error failure) {
+				                typeFailure = failure;
+				                throw failure;
+				            } finally {
+				                KernelRuntime.closeCursor(typeRoots, typeFailure);
+				            }
 				            if (subjectCount == 0) continue;
 				            long firstSubject = subjects[0];
 				            boolean hasUpperBound = windowTo < sourceCount;
@@ -129,9 +155,18 @@ final class LmdbNativeKernelEmitter {
 				                long edgeFrom = edge.lowerBoundKeyOrdinal(firstSubject);
 				                long edgeTo = hasUpperBound ? edge.lowerBoundKeyOrdinal(upperSubject) : edge.keyCount();
 				                NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor roots = edge.openKeyRunCursor(edgeFrom, edgeTo);
+				                Throwable edgeFailure = null;
 				                try {
 				                    if (LINKAGE) scanLinkage(roots); else scanUsage(roots, matrix.predicateIds[predicateIndex]);
-				                } finally { if (roots != null) roots.close(); }
+				                } catch (RuntimeException failure) {
+				                    edgeFailure = failure;
+				                    throw failure;
+				                } catch (Error failure) {
+				                    edgeFailure = failure;
+				                    throw failure;
+				                } finally {
+				                    KernelRuntime.closeCursor(roots, edgeFailure);
+				                }
 				            }
 				        }
 				        if (LINKAGE && matrix.targetTypeLabels == null) flushTargetBatch();
@@ -317,21 +352,26 @@ final class LmdbNativeKernelEmitter {
 		 * State ids whose continuation contains no later resumable producer.
 		 */
 		private final BitSet tailmostStateIds = new BitSet();
+		private final BitSet terminalPlanSites = new BitSet();
 		/**
 		 * Number of {@code LeftGroup} nodes emitted, each of which owns one {@code lgN} match flag field.
 		 */
 		private int nextLeftGroupId;
 		/** Inherited columns saved by each emitted OPTIONAL container. */
 		private final List<int[]> leftGroupRestoreColumns = new ArrayList<>();
+		/** Replay proof of each emitted OPTIONAL container, or null when its arm cannot be cached. */
+		private final List<LmdbNativeOptionalReplay.Plan> leftGroupReplayPlans = new ArrayList<>();
 		/**
 		 * Lexical frames discovered while emitting, used to declare their saved-value and existence fields.
 		 */
 		private final List<LexicalFrameLeftJoin> lexicalFrames = new ArrayList<>();
 		private int nextPredicateEnumId;
 		private int nextKeyRunCursorId;
-		private final IdentityHashMap<Node, Integer> keyRunCursorIds = new IdentityHashMap<>();
-		private int nextBoundRunCursorId;
-		private final IdentityHashMap<Node, Integer> boundRunCursorIds = new IdentityHashMap<>();
+		private int presenceSites;
+		private final BitSet keyRunCursorBuffers = new BitSet();
+		private int nextWildcardBatchId;
+		private final BitSet wildcardPointBuffers = new BitSet();
+		private int nextWildcardBindingId;
 		private final List<Node> boundRunCursorNodes = new ArrayList<>();
 		/**
 		 * Exact-domain guards that keep a direct primitive comparison but publish one aggregated SIP observation.
@@ -351,7 +391,6 @@ final class LmdbNativeKernelEmitter {
 		/**
 		 * Fused sorted-domain/key-domain batches that probe another adjacency with findBatch.
 		 */
-		private final IdentityHashMap<Node, Integer> sipBatchProbeSiteIds = new IdentityHashMap<>();
 		private final List<Node> sipBatchProbeSites = new ArrayList<>();
 		/**
 		 * Semantically lowered filter sites; counters are primitive fields and are published once when the kernel
@@ -382,10 +421,12 @@ final class LmdbNativeKernelEmitter {
 			final int id;
 			final LmdbNativeProducerSchedule schedule;
 			final List<String> programs;
+			final int boundCursorId;
 
-			ProjectionSite(int id, LmdbNativeProducerSchedule schedule) {
+			ProjectionSite(int id, LmdbNativeProducerSchedule schedule, int boundCursorId) {
 				this.id = id;
 				this.schedule = schedule;
+				this.boundCursorId = boundCursorId;
 				this.programs = new ArrayList<>();
 			}
 		}
@@ -420,50 +461,171 @@ final class LmdbNativeKernelEmitter {
 			return -1;
 		}
 
-		/**
-		 * Returns the proof filters which can be evaluated before a producer decodes its neighbor payload. This is
-		 * intentionally conservative: every value filter in the scheduled prefix must have an exact term-kind proof and
-		 * every operand must be a physical root or predicate column. If another value filter is present, preserving its
-		 * original hook order is more important than moving this guard ahead of payload decoding.
-		 */
-		private static List<FilterValue> projectionEarlyProofs(LmdbNativeProducerSchedule schedule) {
-			List<FilterValue> result = new ArrayList<>();
-			for (List<Node> program : schedule.programs) {
-				for (Node node : program) {
-					if (!(node instanceof FilterValue filter)) {
-						continue;
-					}
-					if (filter.pageProof == null || !earlyPhysicalFilter(schedule, filter)) {
-						return List.of();
-					}
-					result.add(filter);
-				}
-			}
-			return result;
-		}
-
-		private static boolean earlyPhysicalFilter(LmdbNativeProducerSchedule schedule, FilterValue filter) {
-			int root = schedule.layout.rootCol();
-			int predicate = schedule.layout.predicateCol();
-			boolean hasPhysicalOperand = false;
-			for (Operand argument : filter.args) {
-				if (argument.kind != Operand.COL || (argument.index != root && argument.index != predicate)) {
-					return false;
-				}
-				hasPhysicalOperand = true;
-			}
-			return hasPhysicalOperand;
-		}
-
 		private int registerLeftGroup(int[] restoreColumns) {
+			return registerLeftGroup(restoreColumns, null);
+		}
+
+		private int registerLeftGroup(int[] restoreColumns, LmdbNativeOptionalReplay.Plan replayPlan) {
 			int id = nextLeftGroupId++;
 			leftGroupRestoreColumns.add(restoreColumns.clone());
+			leftGroupReplayPlans.add(replayPlan);
 			return id;
+		}
+
+		private static String intArray(int[] values) {
+			StringBuilder array = new StringBuilder("new int[] {");
+			for (int i = 0; i < values.length; i++) {
+				array.append(i == 0 ? "" : ", ").append(values[i]);
+			}
+			return array.append('}').toString();
+		}
+
+		/**
+		 * Terminal statement of an OPTIONAL arm: set the match flag, record the arm's output cells for the site's
+		 * replay cache (when one is bound), then continue.
+		 */
+		private String armTerminal(int groupId, String nextTemplate, boolean rerunnable) {
+			LmdbNativeOptionalReplay.Plan plan = leftGroupReplayPlans.get(groupId);
+			StringBuilder terminal = new StringBuilder("lg").append(groupId).append(" = true;\n");
+			if (plan != null) {
+				// A resumable arm whose continuation holds state is re-entered on resume and re-runs this terminal for
+				// the row it had already emitted (the stateful callee then resumes inside it). Recording that row twice
+				// would corrupt the entry, so a flag keeps the record idempotent until the continuation has finished.
+				terminal.append("%I%if (lgrep").append(groupId).append(" != null");
+				if (rerunnable) {
+					terminal.append(" && !lgd").append(groupId);
+				}
+				terminal.append(") {\n");
+				for (int column : plan.outputs()) {
+					terminal.append("%I%    lgrow")
+							.append(groupId)
+							.append('[')
+							.append(column)
+							.append("] = v")
+							.append(column)
+							.append(";\n");
+				}
+				terminal.append("%I%    lgrep").append(groupId).append(".record(lgrow").append(groupId).append(");\n");
+				if (telemetryEnabled()) {
+					terminal.append("%I%    if (armWork")
+							.append(groupId)
+							.append(" != null) armWork")
+							.append(groupId)
+							.append(".matched(false);\n");
+				}
+				if (rerunnable) {
+					terminal.append("%I%    lgd").append(groupId).append(" = true;\n");
+				}
+				terminal.append("%I%}\n");
+			}
+			terminal.append("%I%").append(nextTemplate);
+			if (plan != null && rerunnable) {
+				terminal.append("\n%I%if (!full) lgd").append(groupId).append(" = false;");
+			}
+			return terminal.toString();
+		}
+
+		/**
+		 * Statements that probe the site's cache for the current row. After them {@code lgrrN} is the replay or null
+		 * (the arm must run); {@code lgrpN} is the replay offset.
+		 */
+		private void emitReplayOpen(StringBuilder body, String indent, int groupId) {
+			LmdbNativeOptionalReplay.Plan plan = leftGroupReplayPlans.get(groupId);
+			body.append(indent).append("lgrr").append(groupId).append(" = null;\n");
+			body.append(indent).append("lgrp").append(groupId).append(" = 0;\n");
+			body.append(indent).append("if (lgrep").append(groupId).append(" != null) {\n");
+			for (int column : plan.inputs()) {
+				body.append(indent)
+						.append("    lgrow")
+						.append(groupId)
+						.append('[')
+						.append(column)
+						.append("] = v")
+						.append(column)
+						.append(";\n");
+			}
+			body.append(indent)
+					.append("    lgrr")
+					.append(groupId)
+					.append(" = lgrep")
+					.append(groupId)
+					.append(".open(lgrow")
+					.append(groupId)
+					.append(");\n");
+			if (telemetryEnabled()) {
+				String key = plan.inputs().length == 1 ? "v" + plan.inputs()[0] : "0L";
+				body.append(indent)
+						.append("    if (armWork")
+						.append(groupId)
+						.append(" != null) armWork")
+						.append(groupId)
+						.append(".opened(")
+						.append(key)
+						.append(", lgrr")
+						.append(groupId)
+						.append(" != null);\n");
+				body.append(indent)
+						.append("    if (lgrr")
+						.append(groupId)
+						.append(" != null) workCounters.recordOptionalArmReplay(); else {\n")
+						.append(indent)
+						.append("        workCounters.recordOptionalArmOpen();\n")
+						.append(indent)
+						.append("        if (lgrep")
+						.append(groupId)
+						.append(".lastOpenBypassed()) workCounters.recordOptionalCacheBypass();\n")
+						.append(indent)
+						.append("    }\n");
+			}
+			body.append(indent).append("}");
+			if (telemetryEnabled()) {
+				body.append(" else workCounters.recordOptionalArmOpen();");
+			}
+			body.append('\n');
+		}
+
+		/** Count on offset advancement so resuming a suspended continuation never counts a row twice. */
+		private void emitReplayAdvance(StringBuilder body, String indent, int groupId, String position, int cells) {
+			body.append(indent).append(position).append(" += ").append(cells).append(";\n");
+			if (telemetryEnabled()) {
+				body.append(indent)
+						.append("if (armWork")
+						.append(groupId)
+						.append(" != null) armWork")
+						.append(groupId)
+						.append(".matched(true);\n");
+			}
+		}
+
+		/** Polls cancellation and copies the next cached row of the site into the output columns. */
+		private void emitReplayRow(StringBuilder body, String indent, int groupId) {
+			LmdbNativeOptionalReplay.Plan plan = leftGroupReplayPlans.get(groupId);
+			body.append(indent).append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
+			body.append(indent).append("long[] lgv = lgrr").append(groupId).append(".values();\n");
+			for (int i = 0; i < plan.outputs().length; i++) {
+				body.append(indent)
+						.append('v')
+						.append(plan.outputs()[i])
+						.append(" = lgv[lgrp")
+						.append(groupId)
+						.append(" + ")
+						.append(i)
+						.append("];\n");
+			}
 		}
 
 		Emission(Kernel kernel) {
 			this.kernel = kernel;
+			this.weightedPipeline = kernel.countPlan.weights();
 			this.stride = kernel.stride();
+		}
+
+		private final LmdbNativeWeightedPipeline weightedPipeline;
+		private final List<PathSite> pathSites = new ArrayList<>();
+		private int countedLeftGroupSites;
+		private boolean usesRunCounts;
+
+		private record PathSite(int contextCount, boolean weighted) {
 		}
 
 		private boolean telemetryEnabled() {
@@ -477,7 +639,7 @@ final class LmdbNativeKernelEmitter {
 		String render() {
 			String simpleName = kernel.className().substring(kernel.className().lastIndexOf('.') + 1);
 			boolean aggregate = kernel.terminal instanceof Aggregate;
-			String terminalCall = aggregate ? "update();" : "emitRow();";
+			String terminalCall = weightedPipeline != null ? "updateBy(1L);" : aggregate ? "update();" : "emitRow();";
 			if (kernel.aggregateProjections != null) {
 				nextProjectionMarginalId = kernel.aggregateProjections.layout.columns().length + 1;
 			}
@@ -513,11 +675,16 @@ final class LmdbNativeKernelEmitter {
 								+ factorPlan.plan + "); }"
 						: "updateBy(" + weight + ");";
 			}
-			FlatRootExists flatRootExists = flatRootExists();
+			FlatRootExists flatRootExists = LmdbNativeKernelIr.flatRootExists(kernel);
 			this.flatRootExistsShape = flatRootExists;
-			String firstMethod = flatRootExists == null
-					? emitPipeline(kernel.pipeline, terminalCall, false)
-					: emitFlatRootExists(flatRootExists);
+			int[] scanOffsets = kernel.directScanOffsets();
+			String firstMethod;
+			if (scanOffsets != null) {
+				firstMethod = emitDirectScan(scanOffsets);
+			} else {
+				firstMethod = flatRootExists == null ? emitPipeline(kernel.pipeline, terminalCall, false)
+						: emitFlatRootExists(flatRootExists);
+			}
 
 			if (kernel.aggregateProjections != null) {
 				firstMethod = emitAggregateProjections(firstMethod);
@@ -527,6 +694,9 @@ final class LmdbNativeKernelEmitter {
 			source.append("package org.eclipse.rdf4j.sail.lmdb.gen;\n\n");
 			if (flatRootExists != null || !sipBatchProbeSites.isEmpty()) {
 				source.append("import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;\n");
+			}
+			if (usesRunCounts) {
+				source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRunCounts;\n");
 			}
 			source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;\n")
@@ -541,6 +711,9 @@ final class LmdbNativeKernelEmitter {
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;\n")
+					.append("import ")
+					.append(KernelOptionalReplay.class.getName())
+					.append(";\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelAdjacencyCursor;\n\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;\n\n")
@@ -550,16 +723,43 @@ final class LmdbNativeKernelEmitter {
 							: " implements JaninoKernel, KernelFactorPredicate {\n");
 
 			emitFields(source);
+			if (usesRunCounts) {
+				source.append("    private final KernelRunCounts runCounts = new KernelRunCounts();\n");
+			}
+			if (weightedPipeline != null) {
+				source.append(
+						"    private final KernelRuntime.CountWeights countWeights = new KernelRuntime.CountWeights(")
+						.append(weightedPipeline.sites())
+						.append(");\n");
+			}
+			for (int i = 0; i < countedLeftGroupSites; i++) {
+				source.append("    private int armWeightMark")
+						.append(i)
+						.append(";\n")
+						.append("    private long armCount")
+						.append(i)
+						.append(";\n");
+			}
+			for (int i = 0; i < pathSites.size(); i++) {
+				PathSite site = pathSites.get(i);
+				if (site.weighted()) {
+					source.append(
+							"    private org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo pathCount")
+							.append(i)
+							.append(";\n");
+				}
+				source.append("    private final long[] pathContexts")
+						.append(i)
+						.append(" = new long[")
+						.append(site.contextCount())
+						.append("];\n");
+			}
 			emitBind(source);
 			emitValueFilterMethods();
 			emitFill(source);
 			emitClose(source);
 
-			source.append("    private void run() {\n")
-					.append("        ")
-					.append(firstMethod)
-					.append("();\n")
-					.append("    }\n\n");
+			emitRun(source, firstMethod);
 
 			if (flatRootExists == null) {
 				emitFlush(source);
@@ -574,7 +774,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (kernel.factorCountGuards != null) {
 				emitFactorPredicate(source);
-				if (kernel.compiledCountSpecialization) {
+				if (kernel.countSpecialization) {
 					emitFusedFactorSums(source);
 				}
 			}
@@ -582,25 +782,56 @@ final class LmdbNativeKernelEmitter {
 			return LmdbNativeGeneratedSourceOptimizer.optimize(source.toString(), telemetryEnabled());
 		}
 
-		private int keyRunCursorId(Node producer) {
-			Integer existing = keyRunCursorIds.get(producer);
-			if (existing != null) {
-				return existing;
+		private long materializedRowLimit() {
+			OutputMods mods = kernel.terminal.mods;
+			return !kernel.resumable && kernel.terminal instanceof Emit && mods.limit > 0L && mods.orderKeys == null
+					? NativeSliceMath.limitPlusOffset(mods.limit, mods.offset)
+					: -1L;
+		}
+
+		private void emitRun(StringBuilder source, String firstMethod) {
+			if (materializedRowLimit() < 0L) {
+				source.append("    private void run() {\n        ").append(firstMethod).append("();\n    }\n\n");
+				return;
 			}
-			int id = nextKeyRunCursorId++;
-			keyRunCursorIds.put(producer, id);
+			// Suspend nothing: unwind every activation-local cursor like a completed pipeline. Existing scoped
+			// cleanup attaches any failure to this signal, and the first such failure remains the primary error.
+			source.append("    private static final class RowLimitReached extends RuntimeException {\n")
+					.append("        private RowLimitReached() { super(null, null, true, false); }\n    }\n\n")
+					.append("    private void run() {\n")
+					.append("        try { ")
+					.append(firstMethod)
+					.append("(); }\n")
+					.append("        catch (RowLimitReached stop) {\n")
+					.append("            Throwable[] cleanup = stop.getSuppressed();\n")
+					.append("            if (cleanup.length == 0) return;\n")
+					.append("            Throwable primary = cleanup[0];\n")
+					.append("            for (int i = 1; i < cleanup.length; i++) {\n")
+					.append("                if (cleanup[i] != primary) primary.addSuppressed(cleanup[i]);\n")
+					.append("            }\n")
+					.append("            KernelRuntime.rethrowCloseFailure(primary);\n")
+					.append("        }\n    }\n\n");
+		}
+
+		private String keyRunBuffer(int cursorId) {
+			keyRunCursorBuffers.set(cursorId);
+			return "akb" + cursorId;
+		}
+
+		/** Registers mutable run state for one emitted occurrence, which can outlive a nested continuation. */
+		private int registerBoundRunCursor(Node probe) {
+			int id = boundRunCursorNodes.size();
+			boundRunCursorNodes.add(probe);
 			return id;
 		}
 
-		private int boundRunCursorId(Node probe) {
-			Integer existing = boundRunCursorIds.get(probe);
-			if (existing != null) {
-				return existing;
-			}
-			int id = nextBoundRunCursorId++;
-			boundRunCursorIds.put(probe, id);
-			boundRunCursorNodes.add(probe);
-			return id;
+		private String boundRunCursor(Probe probe) {
+			// The scheduled producer is the only probe in its fallback and programs. The fallback can share its
+			// projection's cursor because only one route runs for a given activation.
+			int id = activeProjectionSite != null && activeProjectionSite.schedule.producer == probe
+					? activeProjectionSite.boundCursorId
+					: registerBoundRunCursor(probe);
+			return "ar" + id;
 		}
 
 		private static int boundRunAdjacency(Node node) {
@@ -669,13 +900,8 @@ final class LmdbNativeKernelEmitter {
 			return id;
 		}
 
-		private int sipBatchProbeSite(Node probe) {
-			Integer existing = sipBatchProbeSiteIds.get(probe);
-			if (existing != null) {
-				return existing;
-			}
+		private int registerSipBatchProbe(Node probe) {
 			int id = sipBatchProbeSites.size();
-			sipBatchProbeSiteIds.put(probe, id);
 			sipBatchProbeSites.add(probe);
 			return id;
 		}
@@ -717,59 +943,14 @@ final class LmdbNativeKernelEmitter {
 		/**
 		 * One global COUNT(*) over unique root keys with an existential linear probe chain.
 		 */
-		private static final class FlatRootExists {
-			final EnumerateAdjKeys root;
-			final Exists exists;
-
-			FlatRootExists(EnumerateAdjKeys root, Exists exists) {
-				this.root = root;
-				this.exists = exists;
-			}
-		}
-
-		/**
-		 * Recognizes the hot aggregate shape produced by the DISTINCT-root existential rewrite. The generic emitter is
-		 * deliberately resumable and stores every column in kernel fields; for a global count it is strictly better to
-		 * keep the whole witness search in one flat method with JVM locals and add the count once. This is a semantic
-		 * shape optimization, not a query-name special case.
-		 */
-		private FlatRootExists flatRootExists() {
-			if (!(kernel.terminal instanceof Aggregate aggregate)
-					|| aggregate.groupCols.length != 0
-					|| aggregate.outputs.length != 1
-					|| aggregate.outputs[0].kind != LmdbNativeKernelIr.AGG_COUNT_STAR
-					|| aggregate.having != null
-					|| aggregate.mods.orderKeys != null
-					|| aggregate.mods.limit >= 0
-					|| aggregate.mods.offset != 0
-					|| kernel.pipeline.size() != 2
-					|| !(kernel.pipeline.get(0) instanceof EnumerateAdjKeys root)
-					|| root.valueCol >= 0
-					|| root.ctxActive()
-					|| !(kernel.pipeline.get(1) instanceof Exists exists)
-					|| exists.negated) {
-				return null;
-			}
-			boolean hasProbe = false;
-			for (Node node : exists.pipeline) {
-				if (node instanceof Probe probe) {
-					if (probe.ctxActive()) {
-						return null;
-					}
-					hasProbe = true;
-				} else if (!(node instanceof BindAlias) && !LmdbNativeKernelIr.isFilter(node)) {
-					return null;
-				}
-			}
-			return hasProbe ? new FlatRootExists(root, exists) : null;
-		}
-
 		private String emitFlatRootExists(FlatRootExists shape) {
 			int pipelineId = nextPipelineId++;
 			String methodName = "fx" + pipelineId;
-			for (Node node : shape.exists.pipeline) {
-				if (node instanceof Probe probe) {
-					boundRunCursorId(probe);
+			int keyCursorId = nextKeyRunCursorId++;
+			int[] probeCursorIds = new int[shape.exists.pipeline.size()];
+			for (int i = 0; i < probeCursorIds.length; i++) {
+				if (shape.exists.pipeline.get(i) instanceof Probe probe) {
+					probeCursorIds[i] = registerBoundRunCursor(probe);
 				}
 			}
 			String decodedMethod = methodName + "d";
@@ -781,13 +962,14 @@ final class LmdbNativeKernelEmitter {
 					+ "            " + genericMethod + "();\n"
 					+ "        }\n"
 					+ "    }\n\n");
-			methods.add(emitFlatRootExistsMethod(shape, decodedMethod, true));
-			methods.add(emitFlatRootExistsMethod(shape, genericMethod, false));
+			methods.add(emitFlatRootExistsMethod(shape, decodedMethod, true, keyCursorId, probeCursorIds));
+			methods.add(emitFlatRootExistsMethod(shape, genericMethod, false, keyCursorId, probeCursorIds));
 			return methodName;
 		}
 
-		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded) {
-			int keyCursorId = keyRunCursorId(shape.root);
+		private String emitFlatRootExistsMethod(FlatRootExists shape, String methodName, boolean decoded,
+				int keyCursorId,
+				int[] probeCursorIds) {
 			String cursor = "ak" + keyCursorId;
 			StringBuilder body = new StringBuilder(2048);
 			body.append("    private void ")
@@ -813,7 +995,8 @@ final class LmdbNativeKernelEmitter {
 					.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			BitSet bound = new BitSet();
 			bound.set(shape.root.keyCol);
-			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound);
+			emitFlatExistsNodesDirect(body, shape.exists.pipeline, 0, "                ", decoded, bound,
+					probeCursorIds);
 			body.append("            }\n")
 					.append("            ")
 					.append(cursor)
@@ -822,13 +1005,14 @@ final class LmdbNativeKernelEmitter {
 					.append(cursor)
 					.append(" = null;\n")
 					.append("        }\n")
+					.append("        workCounters.recordAggregateInput(matchedRoots);\n")
 					.append("        flatCount = matchedRoots;\n")
 					.append("    }\n\n");
 			return body.toString();
 		}
 
 		private void emitFlatExistsNodesDirect(StringBuilder body, List<Node> nodes, int index, String indent,
-				boolean decoded, BitSet boundColumns) {
+				boolean decoded, BitSet boundColumns, int[] probeCursorIds) {
 			if (index == nodes.size()) {
 				body.append(indent)
 						.append("matchedRoots++;\n")
@@ -838,11 +1022,17 @@ final class LmdbNativeKernelEmitter {
 			}
 			Node node = nodes.get(index);
 			if (node instanceof Probe probe) {
-				int cursorId = boundRunCursorId(probe);
-				String cursor = (decoded ? "dr" : "ar") + cursorId;
+				String cursor = (decoded ? "dr" : "ar") + probeCursorIds[index];
 				String suffix = Integer.toString(index);
 				boolean keyBound = operandGuaranteedBound(probe.key, boundColumns);
 				String key = probe.key.token();
+				if (index == nodes.size() - 1 && flatRootExistsShape.exists.presenceTail() == probe) {
+					body.append(indent).append("if (").append(presenceTest(cursor, probe)).append(") {\n");
+					emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "    ", decoded, boundColumns,
+							probeCursorIds);
+					body.append(indent).append("}\n");
+					return;
+				}
 				if (!keyBound) {
 					body.append(indent).append("if (").append(key).append(" != -1L) {\n");
 					indent += "    ";
@@ -884,11 +1074,11 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent)
 							.append("long end")
 							.append(suffix)
-							.append(" = ")
+							.append(" = KernelRuntime.requireCovered(")
 							.append(cursor)
 							.append(".bind(")
 							.append(key)
-							.append(");\n")
+							.append("));\n")
 							.append(indent)
 							.append("if (end")
 							.append(suffix)
@@ -916,7 +1106,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				BitSet nested = (BitSet) boundColumns.clone();
 				nested.set(probe.valueCol);
-				emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "        ", decoded, nested);
+				emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "        ", decoded, nested, probeCursorIds);
 				body.append(indent)
 						.append("    }\n")
 						.append(indent)
@@ -938,7 +1128,7 @@ final class LmdbNativeKernelEmitter {
 				if (operandGuaranteedBound(alias.source, boundColumns)) {
 					nested.set(alias.dstCol);
 				}
-				emitFlatExistsNodesDirect(body, nodes, index + 1, indent, decoded, nested);
+				emitFlatExistsNodesDirect(body, nodes, index + 1, indent, decoded, nested, probeCursorIds);
 				return;
 			}
 			int filterSite = runtimeFilterSite(node);
@@ -961,7 +1151,7 @@ final class LmdbNativeKernelEmitter {
 			if (filterSite >= 0) {
 				body.append(indent).append("    rfAccept").append(filterSite).append("++;\n");
 			}
-			emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "    ", decoded, boundColumns);
+			emitFlatExistsNodesDirect(body, nodes, index + 1, indent + "    ", decoded, boundColumns, probeCursorIds);
 			body.append(indent).append("} else {\n");
 			if (filterSite >= 0) {
 				body.append(indent).append("    factorRejected++;\n");
@@ -980,7 +1170,14 @@ final class LmdbNativeKernelEmitter {
 		// Class skeleton
 		// ------------------------------------------------------------------
 
+		private String presenceTest(String cursor, Probe probe) {
+			return "presence" + presenceSites++ + ".test(" + cursor + ", " + probe.key.token() + ")";
+		}
+
 		private void emitFields(StringBuilder source) {
+			for (int i = 0; i < presenceSites; i++) {
+				source.append("    private KernelRuntime.RunPresence presence").append(i).append(";\n");
+			}
 			for (int i = 0; i < expansionCursorTypes.size(); i++) {
 				source.append("    private org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors.")
 						.append(expansionCursorTypes.get(i))
@@ -991,7 +1188,7 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < kernel.requirements.adjacencies; i++) {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency a").append(i).append(";\n");
 			}
-			for (int i = 0; i < nextBoundRunCursorId; i++) {
+			for (int i = 0; i < boundRunCursorNodes.size(); i++) {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor ar")
 						.append(i)
 						.append(";\n");
@@ -1008,7 +1205,7 @@ final class LmdbNativeKernelEmitter {
 				source.append("    private NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor ak")
 						.append(i)
 						.append(";\n");
-				if (flatRootExistsShape == null) {
+				if (keyRunCursorBuffers.get(i)) {
 					source.append("    private final long[] akb")
 							.append(i)
 							.append(" = new long[")
@@ -1054,17 +1251,21 @@ final class LmdbNativeKernelEmitter {
 			for (int i = 0; i < kernel.requirements.wildcardViews; i++) {
 				source.append("    private NativeLmdbQuerySource.WildcardAdjacency wa")
 						.append(i)
-						.append(";\n")
-						.append("    private final long[] waK")
+						.append(";\n");
+			}
+			for (int i = 0; i < nextWildcardBatchId; i++) {
+				boolean point = wildcardPointBuffers.get(i);
+				if (point) {
+					source.append("    private final long[] waK").append(i).append(" = new long[1];\n");
+				}
+				source.append("    private final long[] waR")
 						.append(i)
 						.append(" = new long[")
-						.append(KEY_CHUNK)
-						.append("];\n")
-						.append("    private final long[] waR")
-						.append(i)
-						.append(" = new long[")
-						.append(KEY_CHUNK)
+						.append(point ? 1 : KEY_CHUNK)
 						.append("];\n");
+			}
+			for (int i = 0; i < nextWildcardBindingId; i++) {
+				source.append("    private int waP").append(i).append(" = -1;\n");
 			}
 			for (int i = 0; i < kernel.requirements.nodeDomainIntersections; i++) {
 				source.append("    private NativeLmdbQuerySource.NodeDomainIntersection ndi")
@@ -1127,6 +1328,28 @@ final class LmdbNativeKernelEmitter {
 			// Emitted after the pipeline has been rendered, so the count is final by the time this runs.
 			for (int i = 0; i < nextLeftGroupId; i++) {
 				source.append("    private boolean lg").append(i).append(";\n");
+				if (leftGroupReplayPlans.get(i) != null) {
+					if (telemetryEnabled()) {
+						source.append("    private KernelWorkCounters.Arm armWork").append(i).append(";\n");
+					}
+					source.append("    private KernelOptionalReplay lgrep")
+							.append(i)
+							.append(";\n")
+							.append("    private KernelOptionalReplay.Rows lgrr")
+							.append(i)
+							.append(";\n")
+							.append("    private int lgrp")
+							.append(i)
+							.append(";\n")
+							.append("    private boolean lgd")
+							.append(i)
+							.append(";\n")
+							.append("    private final long[] lgrow")
+							.append(i)
+							.append(" = new long[")
+							.append(Math.max(1, kernel.columnCount))
+							.append("];\n");
+				}
 				int[] restoreColumns = leftGroupRestoreColumns.get(i);
 				if (restoreColumns.length > 0) {
 					source.append("    private final long[] lgs")
@@ -1147,6 +1370,7 @@ final class LmdbNativeKernelEmitter {
 				}
 			}
 			source.append("    private KernelHooks hooks;\n    private KernelHooks keyHooks;\n")
+					.append("    private boolean directScalarEvaluation;\n")
 					.append("    private KernelContext context;\n")
 					.append("    private KernelRuntime.AggregateMemory aggregateMemory;\n")
 					.append("    private long aggregateArrayBytes;\n")
@@ -1250,7 +1474,10 @@ final class LmdbNativeKernelEmitter {
 						.append(";\n");
 			}
 			if (kernel.vectorTailIndex >= 0) {
-				// Vector-tail scratch: one run slice and its selection, allocated once in bind and reused per run.
+				// A paused producer owns its batch until all selected positions have been consumed.
+				if (kernel.resumable) {
+					source.append("    private int tailLength, tailSelected;\n");
+				}
 				source.append("    private long[] tvec;\n");
 				source.append("    private int[] tsel;\n");
 				if (ctxActive(kernel.pipeline.get(kernel.vectorTailIndex))) {
@@ -1512,6 +1739,52 @@ final class LmdbNativeKernelEmitter {
 					"        aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());\n")
 					.append("        aggregateArrayBytes = 0L;\n")
 					.append("        ran = false;\n");
+			for (int i = 0; i < presenceSites; i++) {
+				source.append("        presence").append(i).append(" = new KernelRuntime.RunPresence();\n");
+			}
+			for (int i = 0; i < pathSites.size(); i++) {
+				PathSite site = pathSites.get(i);
+				if (site.weighted()) {
+					source.append("        pathCount")
+							.append(i)
+							.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPathCountMemo(aggregateMemory, ")
+							.append(site.contextCount())
+							.append(");\n");
+				}
+			}
+			if (leftGroupReplayPlans.stream().anyMatch(plan -> plan != null)) {
+				source.append(
+						"        KernelOptionalReplay.Budget replayBudget = KernelOptionalReplay.budgetFor(context, aggregateMemory);\n");
+				for (int i = 0; i < leftGroupReplayPlans.size(); i++) {
+					LmdbNativeOptionalReplay.Plan plan = leftGroupReplayPlans.get(i);
+					if (plan != null) {
+						source.append("        lgrep")
+								.append(i)
+								.append(" = KernelOptionalReplay.create(replayBudget, ")
+								.append(intArray(plan.inputs()))
+								.append(", ")
+								.append(intArray(plan.outputs()))
+								.append(", ")
+								.append(plan.scanBacked())
+								.append(");\n")
+								.append("        lgrr")
+								.append(i)
+								.append(" = null;\n")
+								.append("        lgd")
+								.append(i)
+								.append(" = false;\n");
+						if (telemetryEnabled()) {
+							source.append("        armWork")
+									.append(i)
+									.append(" = lgrep")
+									.append(i)
+									.append(" == null ? null : workCounters.arm(")
+									.append(plan.ordinal())
+									.append(");\n");
+						}
+					}
+				}
+			}
 			if (flatRootExistsShape == null) {
 				source.append("        outCount = 0;\n")
 						.append("        outPos = 0;\n");
@@ -1569,7 +1842,7 @@ final class LmdbNativeKernelEmitter {
 						.append(mods.offset)
 						.append("L, ")
 						.append(mods.limit)
-						.append("L);\n");
+						.append("L, context.groupMemoryLedger());\n");
 			}
 
 			if (telemetryEnabled()) {
@@ -1635,6 +1908,20 @@ final class LmdbNativeKernelEmitter {
 							.append(".openBoundRunCursor();\n");
 				}
 			}
+			if (telemetryEnabled()) {
+				for (int i = 0; i < boundRunCursorNodes.size(); i++) {
+					int adjacency = boundRunAdjacency(boundRunCursorNodes.get(i));
+					source.append("        if (ar")
+							.append(i)
+							.append(" != null) ar")
+							.append(i)
+							.append(" = workCounters.observeProbe(")
+							.append(adjacency)
+							.append(", ar")
+							.append(i)
+							.append(");\n");
+				}
+			}
 			for (int i = 0; i < kernel.requirements.nodePredicateViews; i++) {
 				source.append("        np").append(i).append(" = context.nodePredicates[").append(i).append("];\n");
 			}
@@ -1651,6 +1938,9 @@ final class LmdbNativeKernelEmitter {
 						.append(" = context.wildcardAdjacencies[")
 						.append(i)
 						.append("];\n");
+			}
+			for (int i = 0; i < nextWildcardBindingId; i++) {
+				source.append("        waP").append(i).append(" = -1;\n");
 			}
 			for (int i = 0; i < kernel.requirements.nodeDomainIntersections; i++) {
 				source.append("        ndi")
@@ -1742,7 +2032,8 @@ final class LmdbNativeKernelEmitter {
 						.append(");\n");
 			}
 			source.append("        hooks = context.hooks;\n")
-					.append("        keyHooks = hooks == null ? null : hooks.keySemantics();\n");
+					.append("        keyHooks = hooks == null ? null : hooks.keySemantics();\n")
+					.append("        directScalarEvaluation = hooks == null || hooks.supportsDirectScalarEvaluation();\n");
 			if (kernel.requirements.scans > 0) {
 				source.append("        scanner = context.scanner;\n");
 			}
@@ -1881,6 +2172,11 @@ final class LmdbNativeKernelEmitter {
 		private void emitClose(StringBuilder source) {
 			source.append("    public void close() {\n")
 					.append("        if (closed) return;\n        closed = true;\n");
+			for (int i = 0; i < pathSites.size(); i++) {
+				if (pathSites.get(i).weighted()) {
+					source.append("        pathCount").append(i).append(" = null;\n");
+				}
+			}
 			source.append("        Throwable closeFailure = null;\n        try {\n");
 			for (int i = 0; i < sipFilterSites.size(); i++) {
 				FilterInConstants filter = sipFilterSites.get(i);
@@ -2087,13 +2383,29 @@ final class LmdbNativeKernelEmitter {
 				source.append("        closeFailure = KernelRuntime.closeResource(aggregateMemory, closeFailure);\n")
 						.append("        aggregateMemory = null;\n");
 			}
+			// A closed kernel may stay referenced (result cursor, pool); it must not pin the cached OPTIONAL rows.
+			// Their
+			// ledger bytes were returned with aggregateMemory above.
+			for (int i = 0; i < leftGroupReplayPlans.size(); i++) {
+				if (leftGroupReplayPlans.get(i) != null) {
+					source.append("        lgrep")
+							.append(i)
+							.append(" = null;\n")
+							.append("        lgrr")
+							.append(i)
+							.append(" = null;\n")
+							.append("        lgd")
+							.append(i)
+							.append(" = false;\n");
+				}
+			}
 			for (int i = 0; i < kernel.requirements.scans; i++) {
 				emitCloseResource(source, "sc" + i);
 			}
 			for (int i = 0; i < expansionCursorTypes.size(); i++) {
 				emitCloseResource(source, "xc" + i);
 			}
-			for (int i = 0; i < nextBoundRunCursorId; i++) {
+			for (int i = 0; i < boundRunCursorNodes.size(); i++) {
 				emitCloseResource(source, "ar" + i);
 				if (flatRootExistsShape != null) {
 					emitCloseResource(source, "dr" + i);
@@ -2211,6 +2523,10 @@ final class LmdbNativeKernelEmitter {
 						.append(kernel.terminal.mods.limit == 0 ? "        return 0;\n"
 								: "        if (!ran) { ran = true; run(); flush(); }\n        return orderedRows.fill(rowBuffer, maxRows);\n")
 						.append("    }\n\n");
+				return;
+			}
+			if (kernel.terminal.mods.limit == 0L) {
+				source.append("    private int fillOpen(long[] rowBuffer, int maxRows) { return 0; }\n\n");
 				return;
 			}
 			source.append("    private int fillOpen(long[] rowBuffer, int maxRows) {\n")
@@ -2398,16 +2714,14 @@ final class LmdbNativeKernelEmitter {
 				if (emit.distinct) {
 					emitDistinctGuard(source, emit);
 				}
-				OutputMods mods = emit.mods;
-				if (mods.limit >= 0 && mods.orderKeys == null) {
+				source.append("        appendRow();\n");
+				long limit = materializedRowLimit();
+				if (limit >= 0L) {
 					source.append("        if ((long) outCount >= ")
-							.append(NativeSliceMath.limitPlusOffset(mods.limit, mods.offset))
-							.append("L) {\n")
-							.append("            return;\n")
-							.append("        }\n");
+							.append(limit)
+							.append("L) throw new RowLimitReached();\n");
 				}
-				source.append("        appendRow();\n")
-						.append("    }\n\n");
+				source.append("    }\n\n");
 			}
 			if (kernel.boundedOrder) {
 				source.append("    private void appendRow() { orderedRows.add(rowScratch); }\n\n");
@@ -2574,7 +2888,9 @@ final class LmdbNativeKernelEmitter {
 			for (boolean e : exact) {
 				body.append(e).append(',');
 			}
-			body.append("}, cancel);\n        Throwable failure = null;\n        try {\n");
+			body.append("}, cancel);\n")
+					.append("        workCounters.recordPlanRowsOpen();\n")
+					.append("        Throwable failure = null;\n        try {\n");
 			boolean countPartitions = LmdbNativeKernelIr.permitsPrefixPartitions(aggregate);
 			if (countPartitions) {
 				body.append("            m.permitPrefixPartitions();\n");
@@ -2763,6 +3079,9 @@ final class LmdbNativeKernelEmitter {
 			StringBuilder source = new StringBuilder("    private void updateMarginal" + request + "(long n) {\n"
 					+ "        updateMarginal" + request + "(n, -1);\n    }\n\n"
 					+ "    private void updateMarginal" + request + "(long n, int g) {\n");
+			if (aggregate.accountsForInput(channels)) {
+				source.append("        workCounters.recordAggregateInput(n);\n");
+			}
 			if (kernel.boundedGroups) {
 				source.append("        if (groupSink != null) {\n");
 				for (int i = 0; i < aggregate.groupCols.length; i++) {
@@ -2914,7 +3233,7 @@ final class LmdbNativeKernelEmitter {
 					.append("        releaseAggregateBytes(oldBytes);\n")
 					.append("    }\n\n");
 
-			source.append("    private void update() {\n");
+			emitAggregateUpdateStart(source, false);
 			emitBoundedCountUpdate(source, aggregate, "1L");
 			if (aggregate.groupCols.length == 0) {
 				source.append("        int g = 0;\n");
@@ -3111,7 +3430,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			source.append("    }\n\n");
 
-			if (bulkCountTail()) {
+			if (needsBulkCountUpdate()) {
 				emitBulkCountUpdate(source, aggregate);
 			}
 
@@ -3256,15 +3575,29 @@ final class LmdbNativeKernelEmitter {
 					.append("    }\n\n");
 		}
 
+		private void emitAggregateUpdateStart(StringBuilder source, boolean weighted) {
+			if (weighted) {
+				source.append("    private void updateBy(long n) {\n")
+						.append("        if (n <= 0L) return;\n");
+				if (weightedPipeline != null) {
+					source.append("        n = countWeights.accepted(n);\n");
+				}
+				source.append("        workCounters.recordAggregateInput(n);\n");
+			} else {
+				source.append("    private void update() {\n")
+						.append("        workCounters.recordAggregateInput(1L);\n");
+			}
+		}
+
 		private void emitStreamingAggregateSupport(StringBuilder source, Aggregate aggregate) {
-			source.append("    private void update() {\n")
-					.append("        beginGroup();\n");
+			emitAggregateUpdateStart(source, false);
+			source.append("        beginGroup();\n");
 			emitStreamingAggregateUpdates(source, aggregate, false);
 			source.append("    }\n\n");
 
-			if (bulkCountTail()) {
-				source.append("    private void updateBy(long n) {\n")
-						.append("        beginGroup();\n");
+			if (needsBulkCountUpdate()) {
+				emitAggregateUpdateStart(source, true);
+				source.append("        beginGroup();\n");
 				emitStreamingAggregateUpdates(source, aggregate, true);
 				source.append("    }\n\n");
 			}
@@ -3499,9 +3832,14 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private String emitPipeline(List<Node> nodes, String terminalStatement, boolean booleanMode,
 				boolean statefulTerminal) {
+			return emitPipeline(nodes, terminalStatement, booleanMode, statefulTerminal, nodes.size());
+		}
+
+		private String emitPipeline(List<Node> nodes, String terminalStatement, boolean booleanMode,
+				boolean statefulTerminal, int end) {
 			int pipelineId = nextPipelineId++;
 			String prefix = (booleanMode ? "q" : "m") + pipelineId + "_";
-			if (nodes.isEmpty()) {
+			if (end == 0) {
 				StringBuilder body = new StringBuilder();
 				body.append("        ").append(terminalStatement).append('\n');
 				methods.add(wrapMethod(prefix + 0, body.toString(), booleanMode, booleanMode));
@@ -3511,7 +3849,11 @@ final class LmdbNativeKernelEmitter {
 			// short-circuiting witnesses (where vectorizing a loop we want to abandon early is pointless) or union
 			// branches, which reach their continuation through a shared method rather than a terminal statement.
 			int tail = nodes == kernel.pipeline && !booleanMode ? kernel.vectorTailIndex : -1;
-			int emitted = tail >= 0 ? tail + 1 : nodes.size();
+			if (tail >= 0 && weightedPipeline != null && weightedPipeline.overlaps(nodes, tail, nodes.size())) {
+				tail = -1;
+			}
+			var joined = nodes == kernel.pipeline && !booleanMode ? kernel.joinedCount : null;
+			int emitted = joined != null ? joined.index() + 1 : tail >= 0 ? tail + 1 : end;
 			for (int i = 0; i < emitted;) {
 				String next;
 				if (i + 1 < emitted) {
@@ -3521,7 +3863,8 @@ final class LmdbNativeKernelEmitter {
 					next = terminalStatement;
 				}
 				LmdbNativeProducerSchedule schedule = kernel.producerSchedules.get(nodes, nodes.get(i));
-				if (schedule != null && schedule.nextIndex <= emitted) {
+				if (schedule != null && schedule.nextIndex <= emitted && (weightedPipeline == null || booleanMode
+						|| !weightedPipeline.overlaps(nodes, i, schedule.nextIndex))) {
 					String scheduledNext;
 					String continuationMethod = null;
 					if (schedule.nextIndex < emitted) {
@@ -3532,19 +3875,20 @@ final class LmdbNativeKernelEmitter {
 					} else {
 						scheduledNext = terminalStatement;
 					}
-					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule);
+					int boundCursorId = schedule.producer instanceof Probe ? registerBoundRunCursor(schedule.producer)
+							: -1;
+					ProjectionSite site = new ProjectionSite(projectionSites.size(), schedule, boundCursorId);
 					projectionSites.add(site);
-					// The fallback contains the producer and its absorbed scalar suffix. It uses the same continuation
-					// as
-					// the projection, so a declined cursor or weighted-numeric capability cannot change query
-					// semantics.
+					// The fallback sees only the producer and its absorbed scalar suffix. Both paths must retain
+					// the same row while a downstream loop or an enclosing continuation is paused.
+					boolean retainOnPause = kernel.resumable && !booleanMode
+							&& (statefulTerminal || !tailmost(nodes, schedule.nextIndex - 1));
 					String fallback;
 					ProjectionSite previous = activeProjectionSite;
 					activeProjectionSite = site;
 					try {
 						fallback = emitPipeline(List.copyOf(nodes.subList(i, schedule.nextIndex)), scheduledNext,
-								booleanMode,
-								statefulTerminal);
+								booleanMode, retainOnPause);
 						for (int level = LmdbNativeProducerSchedule.INPUT; level < LmdbNativeProducerSchedule.GRAINS; level++) {
 							site.programs.add(emitPipeline(schedule.programs.get(level), "return true;", true));
 						}
@@ -3553,11 +3897,10 @@ final class LmdbNativeKernelEmitter {
 					}
 					emitProjectionSupport(site);
 					StringBuilder body = new StringBuilder();
-					boolean retainOnPause = kernel.resumable && !booleanMode
-							&& (statefulTerminal || !tailmost(nodes, schedule.nextIndex - 1));
 					emitScheduledProjection(body, site, fallback, scheduledNext, continuationMethod, booleanMode,
 							retainOnPause);
-					methods.add(wrapMethod(prefix + i, body.toString(), booleanMode, booleanMode));
+					methods.add(wrapProducerMethod(prefix + i, body, booleanMode, booleanMode, schedule.producer,
+							kernel.resumable && !booleanMode));
 					i = schedule.nextIndex;
 					continue;
 				}
@@ -3568,14 +3911,21 @@ final class LmdbNativeKernelEmitter {
 				if (stateIndex >= 0 && !statefulTerminal && tailmost(nodes, i)) {
 					tailmostStateIds.set(stateIndex);
 				}
-				if (i == tail) {
+				if (stateIndex >= 0 && nodes == kernel.pipeline && i + 1 == nodes.size()
+						&& nodes.get(i) instanceof PlanRows && !((Emit) kernel.terminal).distinct) {
+					terminalPlanSites.set(stateIndex);
+				}
+				if (joined != null && i == joined.index()) {
+					emitJoinedCount(body, joined);
+				} else if (i == tail) {
 					emitVectorTail(body, nodes.get(i), nodes.subList(i + 1, nodes.size()), next, stateIndex);
 				} else {
 					emitNode(body, nodes.get(i), next, booleanMode, stateIndex);
 				}
 				boolean completes = booleanMode && i + 1 == emitted && "return true;".equals(terminalStatement)
 						&& stateIndex < 0 && completesBooleanNode(nodes.get(i));
-				methods.add(wrapMethod(prefix + i, body.toString(), booleanMode, completes));
+				methods.add(
+						wrapProducerMethod(prefix + i, body, booleanMode, completes, nodes.get(i), stateIndex >= 0));
 				i++;
 			}
 			return prefix + 0;
@@ -3738,6 +4088,14 @@ final class LmdbNativeKernelEmitter {
 				return;
 			}
 
+			if (!booleanMode && materializedRowLimit() >= 0L) {
+				beginCursorScope(body, indent);
+				body.append(indent).append("    while (ppCursor").append(siteId).append(".advance()) {\n");
+				body.append(next(continuation, indent + "        "));
+				body.append(indent).append("    }\n");
+				endCursorScope(body, indent, "closeProjection" + siteId + "(cursorFailure);");
+				return;
+			}
 			body.append(indent)
 					.append("while (ppCursor")
 					.append(siteId)
@@ -3963,7 +4321,7 @@ final class LmdbNativeKernelEmitter {
 						.append("                    }\n")
 						.append("                };\n");
 			}
-			if (!proofs.isEmpty()) {
+			if (!schedule.earlyPageProofs.isEmpty()) {
 				source.append("\n                @Override\n")
 						.append("                public boolean acceptsPage(long predicate, NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor page) {\n")
 						.append("                    restore(KernelProjectionCursor.PLANE);\n");
@@ -3972,40 +4330,39 @@ final class LmdbNativeKernelEmitter {
 							.append(schedule.layout.predicateCol())
 							.append(" = predicate;\n");
 				}
-				source.append("                    ppPage")
-						.append(id)
-						.append(" = page;\n")
-						.append("                    try {\n");
-				for (int proof = 0; proof < proofs.size(); proof++) {
-					source.append("                        ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" = ppProof")
-							.append(proof)
-							.append(".evaluate(ppReader")
-							.append(proof)
-							.append(");\n")
-							.append("                        if ((ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n");
-				}
-				source.append("                        return true;\n")
-						.append("                    } finally {\n");
-				for (int proof = 0; proof < proofs.size(); proof++) {
-					source.append("                        if (ppFact")
-							.append(id)
-							.append('_')
-							.append(proof)
-							.append(" == 0) ppFact")
+				// An inconclusive proof leaves the later filters for row evaluation. Never reuse their previous page.
+				for (int i = 1; i < schedule.earlyPageProofs.size(); i++) {
+					int proof = projectionProofIndex(schedule, schedule.earlyPageProofs.get(i));
+					source.append("                    ppFact")
 							.append(id)
 							.append('_')
 							.append(proof)
 							.append(" = KernelTermKindProof.ALL_OUTCOMES;\n");
 				}
-				source.append("                        ppPage")
+				source.append("                    ppPage")
+						.append(id)
+						.append(" = page;\n")
+						.append("                    try {\n");
+				for (FilterValue filter : schedule.earlyPageProofs) {
+					int proof = projectionProofIndex(schedule, filter);
+					String fact = "ppFact" + id + "_" + proof;
+					source.append("                        ")
+							.append(fact)
+							.append(" = ppProof")
+							.append(proof)
+							.append(".evaluate(ppReader")
+							.append(proof)
+							.append(");\n")
+							.append("                        if ((")
+							.append(fact)
+							.append(" & KernelTermKindProof.TRUE_BIT) == 0) return false;\n")
+							.append("                        if (")
+							.append(fact)
+							.append(" != KernelTermKindProof.TRUE_BIT) return true;\n");
+				}
+				source.append("                        return true;\n")
+						.append("                    } finally {\n")
+						.append("                        ppPage")
 						.append(id)
 						.append(" = null;\n")
 						.append("                    }\n                }\n");
@@ -4017,13 +4374,13 @@ final class LmdbNativeKernelEmitter {
 				source.append(" = ppOwner")
 						.append(id)
 						.append(".activate(")
-						.append(projectionSourceExpression(schedule, id))
+						.append(projectionSourceExpression(site))
 						.append(", ppProgram")
 						.append(id)
 						.append(", ");
 			} else {
 				source.append(" = KernelProjectionCursor.open(")
-						.append(projectionSourceExpression(schedule, id))
+						.append(projectionSourceExpression(site))
 						.append(", ppProgram")
 						.append(id)
 						.append(", ");
@@ -4051,8 +4408,19 @@ final class LmdbNativeKernelEmitter {
 					.append(";\n    }\n\n");
 			methods.add(source.toString());
 
-			StringBuilder close = new StringBuilder("    private void closeProjection").append(id)
-					.append("() {\n")
+			boolean scopedRowLimit = materializedRowLimit() >= 0L;
+			StringBuilder close = new StringBuilder("    private void closeProjection").append(id);
+			if (scopedRowLimit) {
+				close.append("() { closeProjection")
+						.append(id)
+						.append("(null); }\n\n")
+						.append("    private void closeProjection")
+						.append(id)
+						.append("(Throwable cursorFailure");
+			} else {
+				close.append('(');
+			}
+			close.append(") {\n")
 					.append("        KernelProjectionCursor owned = ppCursor")
 					.append(id)
 					.append(";\n")
@@ -4063,7 +4431,9 @@ final class LmdbNativeKernelEmitter {
 					.append(id)
 					.append(" = false;\n")
 					.append("        if (owned != null) {\n")
-					.append("            try { owned.close(); } finally { workCounters.addProjection(owned); }\n")
+					.append(scopedRowLimit ? "            try { KernelRuntime.closeCursor(owned, cursorFailure); }"
+							: "            try { owned.close(); }")
+					.append(" finally { workCounters.addProjection(owned); }\n")
 					.append("        }\n    }\n\n");
 			methods.add(close.toString());
 
@@ -4078,7 +4448,11 @@ final class LmdbNativeKernelEmitter {
 					}
 				}
 				StringBuilder dispatcher = new StringBuilder("    private void ppUpdate").append(id)
-						.append("(int grain, long weight) {\n        switch (grain) {\n");
+						.append("(int grain, long weight) {\n");
+				if (weightedPipeline != null) {
+					dispatcher.append("        weight = countWeights.accepted(weight);\n");
+				}
+				dispatcher.append("        switch (grain) {\n");
 				for (int grain = LmdbNativeProducerSchedule.INPUT; grain < LmdbNativeProducerSchedule.GRAINS; grain++) {
 					if (schedule.channels[grain].length > 0) {
 						dispatcher.append("        case ")
@@ -4113,12 +4487,15 @@ final class LmdbNativeKernelEmitter {
 						+ "        if ((idFact & KernelTermKindProof.TRUE_BIT) == 0) return false;\n"
 						+ "        if (idFact == KernelTermKindProof.TRUE_BIT) return true;\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return hooks.testFilter(" + filter.filterId + ", a0, a1, a2);\n"
+						+ "        return " + scalarCondition(filter) + ";\n"
 						+ "    }\n\n");
 			}
+			emitEarlyPhysicalProofMethod(site);
 		}
 
-		private String projectionSourceExpression(LmdbNativeProducerSchedule schedule, int siteId) {
+		private String projectionSourceExpression(ProjectionSite site) {
+			LmdbNativeProducerSchedule schedule = site.schedule;
+			int siteId = site.id;
 			Node producer = schedule.producer;
 			if (producer instanceof EnumerateAdjKeys keys) {
 				return keys.wildcard
@@ -4131,8 +4508,8 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (producer instanceof Probe probe) {
 				if (reusableProjection(schedule)) {
-					return "KernelProjectionCursor.probe(ppOwner" + siteId + ", "
-							+ boundRunCursorExpression(probe) + ", " + probe.key.token() + ")";
+					return "KernelProjectionCursor.probe(ppOwner" + siteId + ", ar" + site.boundCursorId + ", "
+							+ probe.key.token() + ")";
 				}
 				return "KernelProjectionCursor.probe(a" + probe.adjacency + ", " + probe.key.token() + ")";
 			}
@@ -4159,12 +4536,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			throw new IllegalStateException("scheduled producer has no physical source: "
 					+ producer.getClass().getSimpleName());
-		}
-
-		private String boundRunCursorExpression(Node probe) {
-			String cursor = "ar" + boundRunCursorId(probe);
-			return flatRootExistsShape == null ? cursor
-					: "(flatDecoded ? dr" + boundRunCursorId(probe) + " : " + cursor + ")";
 		}
 
 		private String projectionArgumentMask(LmdbNativeProducerSchedule schedule, Operand argument, int siteId) {
@@ -4201,25 +4572,20 @@ final class LmdbNativeKernelEmitter {
 			return "KernelTermKindProof.maskForId(ppIdArgs" + siteId + '_' + proof + '[' + argumentPosition + "])";
 		}
 
-		/**
-		 * Emits payload-free rejection guards for exact physical root/predicate proofs in the active fallback.
-		 */
-		private void emitEarlyPhysicalProofGuards(StringBuilder body, String indent) {
-			if (activeProjectionSite == null) {
+		private void emitEarlyPhysicalProofMethod(ProjectionSite site) {
+			if (site.schedule.earlyPhysicalProofs.isEmpty()) {
 				return;
 			}
-			ProjectionSite site = activeProjectionSite;
-			for (FilterValue filter : projectionEarlyProofs(site.schedule)) {
+			StringBuilder method = new StringBuilder("    private boolean rejectPhysical")
+					.append(site.id)
+					.append("() {\n        int fact;\n");
+			for (FilterValue filter : site.schedule.earlyPhysicalProofs) {
 				int proof = projectionProofIndex(site.schedule, filter);
-				if (proof < 0) {
-					continue;
-				}
 				String[] args = { "-1L", "-1L", "-1L" };
 				for (int index = 0; index < filter.args.length; index++) {
 					args[index] = filter.args[index].token();
 				}
-				body.append(indent)
-						.append("if ((ppIdFact")
+				method.append("        fact = ppIdFact")
 						.append(site.id)
 						.append('_')
 						.append(proof)
@@ -4229,7 +4595,31 @@ final class LmdbNativeKernelEmitter {
 						.append(args[1])
 						.append(", ")
 						.append(args[2])
-						.append(") & KernelTermKindProof.TRUE_BIT) == 0) continue;\n");
+						.append(");\n")
+						.append("        if ((fact & KernelTermKindProof.TRUE_BIT) == 0) return true;\n")
+						.append("        if (fact != KernelTermKindProof.TRUE_BIT) return false;\n");
+			}
+			methods.add(method.append("        return false;\n    }\n\n").toString());
+		}
+
+		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent) {
+			emitEarlyPhysicalProofGuard(body, indent, "end = 0L;");
+		}
+
+		private void emitBlockingPhysicalProofGuard(StringBuilder body, String indent) {
+			// Accepted runs already poll in the payload loop. Only rejected runs bypass that poll.
+			emitEarlyPhysicalProofGuard(body, indent,
+					"{ if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); } continue; }");
+		}
+
+		private void emitEarlyPhysicalProofGuard(StringBuilder body, String indent, String onReject) {
+			if (activeProjectionSite != null && !activeProjectionSite.schedule.earlyPhysicalProofs.isEmpty()) {
+				body.append(indent)
+						.append("if (rejectPhysical")
+						.append(activeProjectionSite.id)
+						.append("()) ")
+						.append(onReject)
+						.append('\n');
 			}
 		}
 
@@ -4257,10 +4647,8 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		/**
-		 * Streaming form of the vector tail. It carries one more counter than the scalar producers because it pauses at
-		 * two depths: which slice of the run it is on, and how far into that slice it got. On resume it re-copies the
-		 * current slice and re-runs the vectorized filters from the saved run position — deterministic, and the cost is
-		 * one slice of repeated filtering per {@code fill} boundary, not per row.
+		 * The raw run position advances only after the current selection is exhausted. A nonnegative slice offset
+		 * resumes the retained vectors, including the context column and selection, without repeating work.
 		 */
 		private void emitResumableVectorTail(StringBuilder body, Node producer, List<Node> filters,
 				String nextTemplate, int stateIndex) {
@@ -4290,26 +4678,16 @@ final class LmdbNativeKernelEmitter {
 				keyCol = keyEnumeration.keyCol;
 			}
 			String a = (dynamic ? "dy" : "a") + adjacency;
-			String keyRunCursor = keyEnumeration == null ? null : "ak" + keyRunCursorId(keyEnumeration);
+			String keyRunCursor = keyEnumeration == null ? null : "ak" + nextKeyRunCursorId++;
 			// Probe pauses at (run position, slice offset). Key enumeration retains its physical key/run cursor and
 			// uses the same two counters; stA remains reserved so the state layout stays stable across kernel shapes.
 			String keyState = "stA" + stateIndex;
 			String runState = keyToken != null ? "stA" + stateIndex : "stB" + stateIndex;
 			String sliceState = keyToken != null ? "stB" + stateIndex : "stC" + stateIndex;
 
-			List<Node> vectorized = new ArrayList<>();
-			List<Node> residual = new ArrayList<>();
-			boolean vectorPrefix = true;
-			for (Node filter : filters) {
-				if (vectorPrefix && vectorFilterCall(filter, valueCol, false) != null) {
-					vectorized.add(filter);
-				} else {
-					// Only a leading pure vector prefix may move into a batch pass. In particular, a later ID
-					// guard must not suppress an earlier SERVICE/volatile/error-bearing semantic callback.
-					vectorPrefix = false;
-					residual.add(filter);
-				}
-			}
+			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
+			List<Node> vectorized = filters.subList(0, prefix);
+			List<Node> residual = filters.subList(prefix, filters.size());
 
 			String indent = "        ";
 			String open;
@@ -4320,22 +4698,53 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent).append("long pred = ").append(predicateToken).append(";\n");
 				}
 				body.append(indent)
-						.append("if (key != -1L")
+						.append("if (")
+						.append(runState)
+						.append(" >= 0L || (key != -1L")
 						.append(dynamic ? " && pred != -1L" : "")
-						.append(") {\n");
+						.append(")) {\n");
+				// The run handle and size belong to this activation, including a partially drained vector.
+				String handle = "stC" + stateIndex;
+				String size = "stD" + stateIndex;
+				body.append(indent).append("    if (").append(runState).append(" < 0L) {\n");
 				body.append(indent)
-						.append("    long rh = ")
+						.append("        ")
+						.append(handle)
+						.append(dynamic ? " = " : " = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (dynamic) {
-					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
-							.append("        throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
-					body.append(indent).append("    }\n");
+							.append("        if (")
+							.append(handle)
+							.append(" == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
+					body.append(indent)
+							.append("            throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
+					body.append(indent).append("        }\n");
 				}
+				body.append(indent)
+						.append("        ")
+						.append(size)
+						.append(" = ")
+						.append(handle)
+						.append(" > 0L ? ")
+						.append(a)
+						.append(".size(")
+						.append(handle)
+						.append(") : 0L;\n");
+				if (telemetryEnabled() && !dynamic) {
+					body.append(indent)
+							.append("        workCounters.recordLookup(")
+							.append(adjacency)
+							.append(", key, ")
+							.append(size)
+							.append(");\n");
+				}
+				body.append(indent).append("    }\n");
+				body.append(indent).append("    long rh = ").append(handle).append(";\n");
 				body.append(indent).append("    if (rh > 0L) {\n");
 				open = indent + "        ";
-				runSizeExpression = a + ".size(rh)";
+				runSizeExpression = size;
 			} else {
 				body.append(indent).append("if (").append(keyRunCursor).append(" == null) {\n");
 				body.append(indent)
@@ -4373,47 +4782,27 @@ final class LmdbNativeKernelEmitter {
 			}
 			body.append(open).append("while (").append(runState).append(" < rend) {\n");
 			String loop = open + "    ";
+			body.append(loop).append("int rn = tailLength, cnt = tailSelected;\n");
+			body.append(loop).append("if (").append(sliceState).append(" < 0) {\n");
 			body.append(loop)
-					.append("int rn = (int) Math.min(rend - ")
+					.append("rn = (int) Math.min(rend - ")
 					.append(runState)
 					.append(", (long) KernelRuntime.VECTOR_SIZE);\n");
-			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
-			body.append(loop).append("    tvec = new long[rn];\n");
-			if (!vectorized.isEmpty()) {
-				body.append(loop).append("    tsel = new int[rn];\n");
-			}
 			if (ctx) {
-				body.append(loop).append("    cvec = new long[rn];\n");
+				// Context reads may cross a physical span. Never request more than this fill can consume.
+				body.append(loop).append("rn = Math.min(rn, cap - sinkRows);\n");
+				if (kernel.terminal.mods.limit >= 0L) {
+					body.append(loop)
+							.append("rn = (int) Math.min((long) rn, ")
+							.append(kernel.terminal.mods.limit)
+							.append("L - streamReturned);\n");
+				}
 			}
-			body.append(loop).append("}\n");
-			if (ctx) {
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("rn = contextSpan.copyAccepted(")
-						.append(keyRunCursor == null ? a + ", rh, " : keyRunCursor + ", ")
-						.append(runState)
-						.append(", rend, rn, tvec, 0, cvec, 0, ")
-						.append(contextCopyArguments(producer))
-						.append(");\n");
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("if (rn == 0) { ")
-						.append(runState)
-						.append(" = contextSpan.end(); continue; }\n");
-			} else if (keyRunCursor == null) {
-				body.append(loop)
-						.append(a)
-						.append(".copyNeighbors(rh, ")
-						.append(runState)
-						.append(", rn, tvec, 0);\n");
-			} else {
-				body.append(loop)
-						.append(keyRunCursor)
-						.append(".copyNeighbors(")
-						.append(runState)
-						.append(", rn, tvec, 0);\n");
+			emitVectorRead(body, producer, loop, a, keyRunCursor, runState, !vectorized.isEmpty());
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(loop).append("workCounters.recordDecoded(").append(adjacency).append(", rn);\n");
 			}
-			body.append(loop).append("int cnt = rn;\n");
+			body.append(loop).append("cnt = rn;\n");
 			boolean selected = false;
 			for (Node filter : vectorized) {
 				int filterSite = runtimeFilterSite(filter);
@@ -4466,7 +4855,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				selected = true;
 			}
-			body.append(loop).append("if (").append(sliceState).append(" < 0) {\n");
+			body.append(loop).append("    tailLength = rn; tailSelected = cnt;\n");
 			body.append(loop).append("    ").append(sliceState).append(" = 0;\n");
 			body.append(loop).append("}\n");
 			body.append(loop)
@@ -4514,7 +4903,50 @@ final class LmdbNativeKernelEmitter {
 			}
 		}
 
+		private void emitJoinedCount(StringBuilder body, LmdbNativeKernelIr.JoinedCount join) {
+			usesRunCounts = true;
+			boolean domain = join.domain() != null;
+			body.append("        updateBy(runCounts.")
+					.append(domain ? "domain" : "sum")
+					.append(join.degree() == null ? "Filtered(" : "Optional(")
+					.append(boundRunCursor(join.outer()))
+					.append(", ")
+					.append(domain ? "context, " + join.domain().domain : join.outer().key.token())
+					.append(", ")
+					.append(boundRunCursor(join.inner()))
+					.append(", ");
+			if (join.degree() != null) {
+				body.append("a").append(join.degree().adjacency);
+			} else {
+				body.append(join.filter().target().token()).append(", ");
+				if (domain) {
+					body.append(join.comparesDomainKey()).append(", ");
+				}
+				body.append(join.filter().negated())
+						.append(", a")
+						.append(join.inner().adjacency)
+						.append(".runsNeighborOrdered()");
+			}
+			body.append(domain ? "));\n" : ", cancel));\n");
+		}
+
 		private void emitVectorTail(StringBuilder body, Node producer, List<Node> filters, String nextTemplate) {
+			var filtered = LmdbNativeKernelIr.filteredCount(kernel);
+			if (filtered != null) {
+				usesRunCounts = true;
+				body.append("        updateBy(runCounts.filtered(")
+						.append(boundRunCursor(filtered.probe()))
+						.append(", ")
+						.append(filtered.probe().key.token())
+						.append(", ")
+						.append(filtered.target().token())
+						.append(", ")
+						.append(filtered.negated())
+						.append(", a")
+						.append(filtered.probe().adjacency)
+						.append(".runsNeighborOrdered(), cancel));\n");
+				return;
+			}
 			int adjacency;
 			int valueCol;
 			int keyCol = -1;
@@ -4546,21 +4978,12 @@ final class LmdbNativeKernelEmitter {
 				keyCol = keyEnumeration.keyCol;
 			}
 			String a = (dynamic ? "dy" : "a") + adjacency;
-			String keyRunCursor = keyEnumeration == null ? null : "ak" + keyRunCursorId(keyEnumeration);
+			String keyRunCursor = keyEnumeration == null ? null : "ak" + nextKeyRunCursorId++;
 
-			List<Node> vectorized = new ArrayList<>();
-			List<Node> residual = new ArrayList<>();
-			boolean vectorPrefix = true;
-			for (Node filter : filters) {
-				if (vectorPrefix && vectorFilterCall(filter, valueCol, false) != null) {
-					vectorized.add(filter);
-				} else {
-					// Only a leading pure vector prefix may move into a batch pass. In particular, a later ID
-					// guard must not suppress an earlier SERVICE/volatile/error-bearing semantic callback.
-					vectorPrefix = false;
-					residual.add(filter);
-				}
-			}
+			int prefix = LmdbNativeProducerSchedule.vectorFilterPrefix(producer, filters);
+			List<Node> vectorized = filters.subList(0, prefix);
+			List<Node> residual = filters.subList(prefix, filters.size());
+			boolean countVectorTail = LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
 
 			String indent = "        ";
 			String open;
@@ -4578,14 +5001,20 @@ final class LmdbNativeKernelEmitter {
 						.append(dynamic ? " && pred != -1L" : "")
 						.append(") {\n");
 				body.append(indent)
-						.append("    long rh = ")
+						.append(dynamic ? "    long rh = " : "    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
+						.append(dynamic ? ".runFor(key, pred);\n" : ".find(key));\n");
 				if (dynamic) {
 					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
 					body.append(indent)
 							.append("        throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
 					body.append(indent).append("    }\n");
+				}
+				if (telemetryEnabled() && !dynamic) {
+					body.append(indent)
+							.append("    if (rh <= 0L) workCounters.recordLookup(")
+							.append(adjacency)
+							.append(", key, 0L);\n");
 				}
 				body.append(indent).append("    if (rh > 0L) {\n");
 				open = indent + "        ";
@@ -4593,6 +5022,7 @@ final class LmdbNativeKernelEmitter {
 			} else {
 				body.append(indent).append(keyRunCursor).append(" = ").append(a).append(".openKeyRunCursor();\n");
 				body.append(indent).append("if (").append(keyRunCursor).append(" != null) {\n");
+				beginCursorScope(body, indent + "    ");
 				body.append(indent).append("    while (").append(keyRunCursor).append(".advance()) {\n");
 				body.append(indent)
 						.append("        if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
@@ -4607,6 +5037,9 @@ final class LmdbNativeKernelEmitter {
 			}
 
 			body.append(open).append("long rend = ").append(runSizeExpression).append(";\n");
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(open).append("workCounters.recordLookup(").append(adjacency).append(", key, rend);\n");
+			}
 			body.append(open).append("long rpos = 0L;\n");
 			if (leftProbe) {
 				// A non-empty run suppresses the null arm regardless of what the trailing filters later reject,
@@ -4615,7 +5048,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(open).append("    matched = true;\n");
 				body.append(open).append("}\n");
 			}
-			if (bulkCountTail() && vectorized.isEmpty()) {
+			if (countVectorTail && vectorized.isEmpty()) {
 				// Fully factorized count: nothing downstream reads a neighbor and nothing filters them, so the run's
 				// contribution is its length. No copy, no slice loop, no neighbor ever touched — counting a key's
 				// edges becomes a subtraction instead of work proportional to the number of edges.
@@ -4634,41 +5067,9 @@ final class LmdbNativeKernelEmitter {
 			// Size the scratch to the run actually seen, growing monotonically. A kernel instance is created per
 			// cursor open, and a correlated open happens per outer row, so allocating a full vector up front would
 			// cost 24KB per outer row on exactly the path that must stay allocation-free. Short runs now cost bytes.
-			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
-			body.append(loop).append("    tvec = new long[rn];\n");
-			if (!vectorized.isEmpty()) {
-				body.append(loop).append("    tsel = new int[rn];\n");
-			}
-			if (ctx) {
-				body.append(loop).append("    cvec = new long[rn];\n");
-			}
-			body.append(loop).append("}\n");
-			if (ctx) {
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("rn = contextSpan.copyAccepted(")
-						.append(keyRunCursor == null ? a + ", rh, " : keyRunCursor + ", ")
-						.append("rpos")
-						.append(", rend, rn, tvec, 0, cvec, 0, ")
-						.append(contextCopyArguments(producer))
-						.append(");\n");
-				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
-				body.append(loop)
-						.append("if (rn == 0) { ")
-						.append("rpos")
-						.append(" = contextSpan.end(); continue; }\n");
-			} else if (keyRunCursor == null) {
-				body.append(loop)
-						.append(a)
-						.append(".copyNeighbors(rh, ")
-						.append("rpos")
-						.append(", rn, tvec, 0);\n");
-			} else {
-				body.append(loop)
-						.append(keyRunCursor)
-						.append(".copyNeighbors(")
-						.append("rpos")
-						.append(", rn, tvec, 0);\n");
+			emitVectorRead(body, producer, loop, a, keyRunCursor, "rpos", !vectorized.isEmpty());
+			if (telemetryEnabled() && !dynamic && keyToken != null) {
+				body.append(loop).append("workCounters.recordDecoded(").append(adjacency).append(", rn);\n");
 			}
 			body.append(loop).append("int cnt = rn;\n");
 			boolean selected = false;
@@ -4723,7 +5124,7 @@ final class LmdbNativeKernelEmitter {
 				}
 				selected = true;
 			}
-			if (bulkCountTail()) {
+			if (countVectorTail) {
 				// Factorized counting: the group and every counted column are constant across this slice, so the
 				// surviving row count folds into the accumulator in one step instead of one iteration per row. The
 				// guard matters — a zero-length slice must not intern a group the scalar loop would never have created.
@@ -4757,6 +5158,50 @@ final class LmdbNativeKernelEmitter {
 			body.append(loop).append("rpos = rpos + rn;\n");
 			body.append(open).append("}\n");
 			closeVectorTail(body, indent, keyToken != null, keyRunCursor, leftProbe, valueCol, filters, nextTemplate);
+		}
+
+		private static void emitVectorRead(StringBuilder body, Node producer, String loop, String view,
+				String cursor, String position, boolean selected) {
+			boolean ctx = ctxActive(producer);
+			body.append(loop).append("if (tvec == null || tvec.length < rn) {\n");
+			body.append(loop).append("    tvec = new long[rn];\n");
+			if (selected) {
+				body.append(loop).append("    tsel = new int[rn];\n");
+			}
+			if (ctx) {
+				body.append(loop).append("    cvec = new long[rn];\n");
+			}
+			body.append(loop).append("}\n");
+			body.append(loop).append("int requested = rn;\n");
+			// A fully rejected vector never reaches the selected-lane poll.
+			body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
+			if (ctx) {
+				body.append(loop)
+						.append("rn = contextSpan.copyAccepted(")
+						.append(cursor == null ? view + ", rh, " : cursor + ", ")
+						.append(position)
+						.append(", rend, rn, tvec, 0, cvec, 0, ")
+						.append(contextCopyArguments(producer))
+						.append(");\n");
+				body.append(loop).append("KernelRuntime.checkCancelled(cancel);\n");
+				body.append(loop)
+						.append("if (rn == 0 && contextSpan.end() > ")
+						.append(position)
+						.append(") { ")
+						.append(position)
+						.append(" = contextSpan.end(); continue; }\n");
+			} else {
+				body.append(loop)
+						.append("rn = ")
+						.append(cursor == null ? view : cursor)
+						.append(".copyNeighbors(")
+						.append(cursor == null ? "rh, " : "")
+						.append(position)
+						.append(", rn, tvec, 0);\n");
+			}
+			body.append(loop)
+					.append("if (rn <= 0 || rn > requested) { throw new IllegalStateException(")
+					.append("\"invalid neighbor count from native adjacency\"); }\n");
 		}
 
 		/**
@@ -4802,8 +5247,7 @@ final class LmdbNativeKernelEmitter {
 				// field so
 				// the kernel-wide close method remains idempotent.
 				body.append(indent).append("    }\n");
-				body.append(indent).append("    ").append(keyRunCursor).append(".close();\n");
-				body.append(indent).append("    ").append(keyRunCursor).append(" = null;\n");
+				endKeyCursorScope(body, indent + "    ", keyRunCursor);
 				body.append(indent).append("}\n");
 			} else if (keyed) {
 				body.append(indent).append("    }\n");
@@ -4934,13 +5378,26 @@ final class LmdbNativeKernelEmitter {
 			return id;
 		}
 
+		private static String scalarCondition(FilterValue filter) {
+			String args = "(" + filter.filterId + ", a0, a1, a2)";
+			if (filter.direct != null) {
+				String condition = filter.direct.javaExpression();
+				String result = filter.observed
+						? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
+						: condition;
+				return "(directScalarEvaluation ? " + result + " : hooks.testFilter" + args + ")";
+			}
+			String method = filter.scalar == null ? "testFilter" : "testScalar";
+			return "hooks." + method + args;
+		}
+
 		private void emitValueFilterMethods() {
 			for (int i = 0; i < valueFilterMethods.size(); i++) {
 				FilterValue filter = valueFilterMethods.get(i);
 				methods.add("    private boolean vf" + i
 						+ "(long a0, long a1, long a2) {\n"
 						+ "        workCounters.recordValueFilter();\n"
-						+ "        return hooks.testFilter(" + filter.filterId + ", a0, a1, a2);\n"
+						+ "        return " + scalarCondition(filter) + ";\n"
 						+ "    }\n\n");
 			}
 		}
@@ -4986,11 +5443,10 @@ final class LmdbNativeKernelEmitter {
 
 		/**
 		 * Emits {@code updateBy(long n)}, the factorized counterpart of {@code update()}: it resolves the group exactly
-		 * as {@code update()} does and then folds {@code n} rows into the counting accumulators at once. Only reachable
-		 * when {@link #bulkCountTail()} holds, which is what makes the shortcut sound.
+		 * as {@code update()} does and then folds {@code n} accepted rows into the counting accumulators at once.
 		 */
 		private void emitBulkCountUpdate(StringBuilder source, Aggregate aggregate) {
-			source.append("    private void updateBy(long n) {\n");
+			emitAggregateUpdateStart(source, true);
 			emitBoundedCountUpdate(source, aggregate, "n");
 			if (aggregate.groupCols.length == 0) {
 				source.append("        int g = 0;\n");
@@ -5375,7 +5831,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitResumableSipDomainProbe(StringBuilder body, SipDomainProbe probe, String nextTemplate,
 				String batchState, String laneState, String runState, boolean tailmost) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
 			body.append(indent)
@@ -5435,6 +5891,8 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + laneState + ");\n" : "")
 					.append(indent)
 					.append("            ")
 					.append(runState)
@@ -5479,6 +5937,7 @@ final class LmdbNativeKernelEmitter {
 					.append(".neighborAtInt((int) ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                ", probe);
 			emitPause(body, indent + "                ", runState, tailmost);
@@ -5522,6 +5981,14 @@ final class LmdbNativeKernelEmitter {
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
 				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipDomain, sipDomainOffset + (int) " + batchState + ", sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
+				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
 						.append(" += sipCount;\n")
@@ -5543,11 +6010,11 @@ final class LmdbNativeKernelEmitter {
 					.append(laneState)
 					.append("++) {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
 					.append("[(int) ")
 					.append(laneState)
-					.append("];\n")
+					.append("]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -5584,6 +6051,7 @@ final class LmdbNativeKernelEmitter {
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, " : ".neighborAt(rh, ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -5623,7 +6091,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitResumableSipKeyProbe(StringBuilder body, SipKeyProbe probe, String nextTemplate,
 				String laneState, String countState, String runState, String endState, boolean tailmost) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String domainAdjacency = "a" + probe.domainAdjacency;
 			String adjacency = "a" + probe.probeAdjacency;
 			String cursor = "sipC" + site;
@@ -5710,6 +6178,14 @@ final class LmdbNativeKernelEmitter {
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
 				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipK" + site + ", 0, (int) " + countState)
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
+				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
 						.append(" += ")
@@ -5757,6 +6233,8 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + endState + ");\n" : "")
 					.append(indent)
 					.append("                ")
 					.append(runState)
@@ -5802,6 +6280,7 @@ final class LmdbNativeKernelEmitter {
 					.append(".neighborAtInt((int) ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -5812,11 +6291,11 @@ final class LmdbNativeKernelEmitter {
 					.append(indent)
 					.append("        } else {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
 					.append("[(int) ")
 					.append(laneState)
-					.append("];\n")
+					.append("]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -5849,6 +6328,7 @@ final class LmdbNativeKernelEmitter {
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, " : ".neighborAt(rh, ")
 					.append(runState)
 					.append(");\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			emitPause(body, indent + "                    ", runState, tailmost);
@@ -5896,7 +6376,7 @@ final class LmdbNativeKernelEmitter {
 				String predicateState, String batchState, String laneState, String runState, boolean tailmost) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			body.append(indent)
 					.append("long[] sipDomain = dom")
 					.append(probe.domain)
@@ -6095,10 +6575,10 @@ final class LmdbNativeKernelEmitter {
 				String predicateState, String laneState, String countState, String runState, boolean tailmost) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
-			int cursorId = keyRunCursorId(probe);
+			String runs = "waR" + nextWildcardBatchId++;
+			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
-			String keys = "akb" + cursorId;
+			String keys = keyRunBuffer(cursorId);
 			body.append(indent)
 					.append("if (")
 					.append(predicateState)
@@ -6330,6 +6810,7 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private boolean emitExpansionCursor(StringBuilder body, Node node, String nextTemplate, int stateIndex) {
 			String type, arguments;
+			String beforeOpen = "";
 			int column;
 			if (node instanceof EnumerateTerms terms) {
 				type = "Terms";
@@ -6342,13 +6823,11 @@ final class LmdbNativeKernelEmitter {
 			} else if (node instanceof PathExpand path) {
 				type = "Path";
 				column = path.dstCol;
-				StringBuilder contexts = new StringBuilder("new long[]{");
-				for (int i = 0; i < path.contexts.length; i++) {
-					contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
-				}
-				contexts.append('}');
-				arguments = "a" + path.adjacency + ", " + path.source.token() + ", " + path.minHops + ", " + contexts
-						+ ", cancel";
+				StringBuilder contextAssignments = new StringBuilder();
+				int site = emitPathContexts(contextAssignments, "            ", path, false);
+				beforeOpen = contextAssignments.toString();
+				arguments = "a" + path.adjacency + ", " + path.source.token() + ", " + path.minHops + ", pathContexts"
+						+ site + ", cancel";
 			} else if (node instanceof Intersect intersection) {
 				type = "Intersection";
 				column = intersection.valueCol;
@@ -6368,6 +6847,7 @@ final class LmdbNativeKernelEmitter {
 			body.append("        if (")
 					.append(cursor)
 					.append(" == null) {\n")
+					.append(beforeOpen)
 					.append("            ")
 					.append(cursor)
 					.append(" = new org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors.")
@@ -6412,6 +6892,96 @@ final class LmdbNativeKernelEmitter {
 					.append(state)
 					.append(" = -1L;\n");
 			return true;
+		}
+
+		/** Only the root scan proof permits finishing an entire page without any saved continuation. */
+		private String emitDirectScan(int[] offsets) {
+			ScanQuad scan = (ScanQuad) kernel.pipeline.getFirst();
+			Emit emit = (Emit) kernel.terminal;
+			String cursor = "sc" + scan.scan;
+			String buffer = "qb" + scan.scan;
+			StringBuilder body = new StringBuilder();
+			body.append("        if (").append(cursor).append(" == null) {\n");
+			if (telemetryEnabled()) {
+				body.append("            workCounters.recordScanOpen();\n");
+			}
+			body.append("            ")
+					.append(cursor)
+					.append(" = scanner.open(")
+					.append(scan.scan)
+					.append(", ")
+					.append(scanTerms(scan))
+					.append(");\n        }\n");
+			emitScanBuffer(body, "        ", buffer);
+			body.append("        long[] batch = ")
+					.append(buffer)
+					.append(";\n")
+					.append("        while (!full) {\n")
+					.append("            KernelRuntime.checkCancelled(cancel);\n")
+					.append("            int demand = ")
+					.append(sourceDemand())
+					.append(";\n")
+					.append("            int size = ")
+					.append(cursor)
+					.append(".fill(batch, demand);\n")
+					.append("            if (size == 0) {\n")
+					.append("                KernelQuadCursor closing = ")
+					.append(cursor)
+					.append(";\n")
+					.append("                ")
+					.append(cursor)
+					.append(" = null;\n")
+					.append("                closing.close();\n                return;\n            }\n")
+					.append("            if (size < 0 || size > demand) throw new IllegalStateException(\"scan cursor exceeded row demand\");\n")
+					.append("            for (int pos = 0; pos < 4 * size; pos += 4) {\n");
+			for (int i = 1; i < kernel.pipeline.size(); i++) {
+				Exists exists = (Exists) kernel.pipeline.get(i);
+				Probe probe = (Probe) exists.pipeline.getFirst();
+				body.append("                if (")
+						.append(exists.negated ? "" : "!")
+						.append("presence")
+						.append(presenceSites++)
+						.append(".test(")
+						.append(boundRunCursor(probe))
+						.append(", batch[pos + ")
+						.append(offsets[probe.key.index])
+						.append("])) continue;\n");
+			}
+			if (emit.mods.offset > 0) {
+				body.append("                if (streamSkipped < ")
+						.append(emit.mods.offset)
+						.append("L) { streamSkipped++; continue; }\n");
+			}
+			body.append("                int base = sinkRows++ * ").append(stride).append(";\n");
+			for (int i = 0; i < stride; i++) {
+				body.append("                sink[base + ")
+						.append(i)
+						.append("] = batch[pos + ")
+						.append(offsets[emit.cols[i]])
+						.append("];\n");
+			}
+			if (emit.mods.limit >= 0) {
+				body.append("                if (++streamReturned >= ")
+						.append(emit.mods.limit)
+						.append("L) done = full = true;\n");
+			}
+			body.append("            }\n            if (sinkRows >= cap) full = true;\n        }\n");
+			methods.add(wrapMethod("scanRows", body.toString(), false, false));
+			return "scanRows";
+		}
+
+		private String sourceDemand() {
+			String demand = "Math.min(KernelRuntime.SCAN_BATCH_ROWS, cap - sinkRows)";
+			if (kernel.terminal.mods.limit >= 0) {
+				demand = "(int) Math.min((long) " + demand + ", " + kernel.terminal.mods.limit
+						+ "L - streamReturned)";
+			}
+			if (kernel.terminal.mods.offset > 0) {
+				demand = "(int) Math.min((long) KernelRuntime.SCAN_BATCH_ROWS, " + demand
+						+ " + Math.min((long) KernelRuntime.SCAN_BATCH_ROWS, " + kernel.terminal.mods.offset
+						+ "L - streamSkipped))";
+			}
+			return demand;
 		}
 
 		private boolean emitResumableProducer(StringBuilder body, Node node, String nextTemplate, int stateIndex) {
@@ -6600,7 +7170,7 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof LeftProbe) {
 				LeftProbe probe = (LeftProbe) node;
-				String cursor = "ar" + boundRunCursorId(probe);
+				String cursor = "ar" + registerBoundRunCursor(probe);
 				int groupId = registerLeftGroup(new int[0]);
 				String matched = "lg" + groupId;
 				body.append(indent).append("if (").append(c).append(" < 0) {\n");
@@ -6609,9 +7179,9 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent)
 						.append("    ")
 						.append(b)
-						.append(" = key != -1L ? ")
+						.append(" = key != -1L ? KernelRuntime.requireCovered(")
 						.append(cursor)
-						.append(".bind(key) : 0L;\n");
+						.append(".bind(key)) : 0L;\n");
 				body.append(indent).append("    ").append(c).append(" = 0;\n");
 				body.append(indent).append("    ").append(matched).append(" = false;\n");
 				body.append(indent).append("}\n");
@@ -6810,9 +7380,10 @@ final class LmdbNativeKernelEmitter {
 			if (node instanceof LmdbNativeKernelIr.LeftGroup) {
 				LmdbNativeKernelIr.LeftGroup group = (LmdbNativeKernelIr.LeftGroup) node;
 				int[] restoreColumns = group.restoreColumns();
-				int groupId = registerLeftGroup(restoreColumns);
+				LmdbNativeOptionalReplay.Plan replayPlan = LmdbNativeOptionalReplay.plan(group, kernel);
+				int groupId = registerLeftGroup(restoreColumns, replayPlan);
 				String matched = "lg" + groupId;
-				String armFirst = emitPipeline(group.arm, matched + " = true;\n%I%" + nextTemplate, false,
+				String armFirst = emitPipeline(group.arm, armTerminal(groupId, nextTemplate, !tailmost), false,
 						!tailmost);
 				body.append(indent).append("if (").append(a).append(" < 0) {\n");
 				for (int i = 0; i < restoreColumns.length; i++) {
@@ -6827,12 +7398,55 @@ final class LmdbNativeKernelEmitter {
 				}
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("    ").append(matched).append(" = false;\n");
+				if (replayPlan != null) {
+					emitReplayOpen(body, indent + "    ", groupId);
+				}
 				body.append(indent).append("}\n");
 				body.append(indent).append("if (").append(a).append(" == 0) {\n");
-				body.append(indent).append("    ").append(armFirst).append("();\n");
-				body.append(indent).append("    if (full) {\n");
-				body.append(indent).append("        return;\n");
-				body.append(indent).append("    }\n");
+				if (replayPlan != null) {
+					String rows = "lgrr" + groupId;
+					String position = "lgrp" + groupId;
+					body.append(indent).append("    if (").append(rows).append(" != null) {\n");
+					body.append(indent)
+							.append("        while (")
+							.append(position)
+							.append(" < ")
+							.append(rows)
+							.append(".length()) {\n");
+					// A stateful continuation resumes inside the same replayed row, so the offset only moves once it
+					// finished; a stateless one has handed the row to the sink and must not see it again.
+					int cells = replayPlan.outputs().length;
+					emitReplayRow(body, indent + "            ", groupId);
+					body.append(indent).append("            ").append(matched).append(" = true;\n");
+					if (tailmost) {
+						emitReplayAdvance(body, indent + "            ", groupId, position, cells);
+					}
+					body.append(next(nextTemplate, indent + "            "));
+					body.append(indent).append("            if (full) {\n");
+					body.append(indent).append("                return;\n");
+					body.append(indent).append("            }\n");
+					if (!tailmost) {
+						emitReplayAdvance(body, indent + "            ", groupId, position, cells);
+					}
+					body.append(indent).append("        }\n");
+					body.append(indent).append("    } else {\n");
+					body.append(indent).append("        ").append(armFirst).append("();\n");
+					body.append(indent).append("        if (full) {\n");
+					body.append(indent).append("            return;\n");
+					body.append(indent).append("        }\n");
+					body.append(indent)
+							.append("        if (lgrep")
+							.append(groupId)
+							.append(" != null) lgrep")
+							.append(groupId)
+							.append(".complete();\n");
+					body.append(indent).append("    }\n");
+				} else {
+					body.append(indent).append("    ").append(armFirst).append("();\n");
+					body.append(indent).append("    if (full) {\n");
+					body.append(indent).append("        return;\n");
+					body.append(indent).append("    }\n");
+				}
 				body.append(indent).append("    ").append(a).append(" = 1;\n");
 				body.append(indent).append("}\n");
 				body.append(indent).append("if (").append(a).append(" == 1 && !").append(matched).append(") {\n");
@@ -6897,12 +7511,17 @@ final class LmdbNativeKernelEmitter {
 			}
 			if (node instanceof Probe) {
 				Probe probe = (Probe) node;
-				String cursor = "ar" + boundRunCursorId(probe);
+				String cursor = boundRunCursor(probe);
 				body.append(indent).append("long key = ").append(probe.key.token()).append(";\n");
 				body.append(indent).append("if (key != -1L) {\n");
 				body.append(indent).append("    if (").append(a).append(" < 0) {\n");
 				body.append(indent).append("        ").append(a).append(" = 0;\n");
-				body.append(indent).append("        ").append(b).append(" = ").append(cursor).append(".bind(key);\n");
+				body.append(indent)
+						.append("        ")
+						.append(b)
+						.append(" = KernelRuntime.requireCovered(")
+						.append(cursor)
+						.append(".bind(key));\n");
 				body.append(indent).append("    }\n");
 				body.append(indent)
 						.append("    for (; ")
@@ -6931,97 +7550,37 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append(b).append(" = -1;\n");
 				return true;
 			}
-			if (node instanceof ProbeClose) {
-				ProbeClose close = (ProbeClose) node;
-				String view = (close.dynamic ? "dy" : "a") + close.adjacency;
-				// Both endpoints are known, so this node produces no column — it only decides how many times the
-				// continuation runs. That count is a pure function of the key, the target and the (immutable) view, so
-				// it is recomputed on every entry rather than saved: nothing about it can go stale across a pause.
-				// Multiplicity and semi mode differ only in the count, which lets one loop serve both.
-				body.append(indent).append("long key = ").append(close.key.token()).append(";\n");
-				body.append(indent).append("long target = ").append(close.target.token()).append(";\n");
-				if (close.dynamic) {
-					body.append(indent).append("long pred = ").append(close.predicate.token()).append(";\n");
-				}
-				body.append(indent).append("long reps = 0L;\n");
-				// A -1 operand means "no such term", which matches nothing — never a wildcard, as it would be in a
-				// quad scan term.
+			if (node instanceof ProbeClose close) {
+				// Retain the count for the entire activation, including pauses inside a stateful continuation.
 				body.append(indent)
-						.append("if (key != -1L && target != -1L")
-						.append(close.dynamic ? " && pred != -1L" : "")
-						.append(") {\n");
-				body.append(indent)
-						.append("    long rh = ")
-						.append(view)
-						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
-				if (close.dynamic) {
-					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
-					body.append(indent)
-							.append("        throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
-					body.append(indent).append("    }\n");
-				}
-				body.append(indent).append("    if (rh > 0L) {\n");
-				body.append(indent).append("        long m = 0L;\n");
-				body.append(indent).append("        long end = ").append(view).append(".size(rh);\n");
-				if (close.seek) {
-					body.append(indent)
-							.append("        long off = ")
-							.append(view)
-							.append(".lowerBound(rh, 0L, target, 0L);\n");
-					body.append(indent).append("        if (off >= 0L) {\n");
-					body.append(indent)
-							.append("            for (long i = off; i < end && ")
-							.append(view)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target; i++) {\n"
-									: ".neighborAt(rh, i) == target; i++) {\n");
-					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-					body.append(indent).append("                m++;\n");
-					body.append(indent).append("            }\n");
-					body.append(indent).append("        } else {\n");
-					body.append(indent).append("            for (long i = 0L; i < end; i++) {\n");
-					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-					body.append(indent)
-							.append("                if (")
-							.append(view)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target) {\n"
-									: ".neighborAt(rh, i) == target) {\n");
-					body.append(indent).append("                    m++;\n");
-					body.append(indent).append("                }\n");
-					body.append(indent).append("            }\n");
-					body.append(indent).append("        }\n");
-				} else {
-					body.append(indent).append("        for (long i = 0L; i < end; i++) {\n");
-					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-					body.append(indent)
-							.append("            if (")
-							.append(view)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target) {\n"
-									: ".neighborAt(rh, i) == target) {\n");
-					body.append(indent).append("                m++;\n");
-					body.append(indent).append("            }\n");
-					body.append(indent).append("        }\n");
-				}
-				if (close.multiplicity) {
-					body.append(indent).append("        reps = m;\n");
-				} else {
-					body.append(indent).append("        reps = m > 0L ? 1L : 0L;\n");
-				}
-				body.append(indent).append("    }\n");
-				body.append(indent).append("}\n");
-				body.append(indent).append("if (").append(a).append(" < 0) {\n");
-				body.append(indent).append("    ").append(a).append(" = 0;\n");
-				body.append(indent).append("}\n");
-				body.append(indent)
+						.append("if (")
+						.append(a)
+						.append(" < 0L) {\n")
+						.append(indent)
+						.append("    ")
+						.append(b)
+						.append(" = ")
+						.append(closedRunCount(close, false))
+						.append(";\n")
+						.append(indent)
+						.append("    ")
+						.append(a)
+						.append(" = 0L;\n")
+						.append(indent)
+						.append("}\n")
+						.append(indent)
 						.append("for (; ")
 						.append(a)
-						.append(" < reps; ")
+						.append(" < ")
+						.append(b)
+						.append("; ")
 						.append(a)
-						.append("++) {\n");
-				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				body.append(next(nextTemplate, indent + "    "));
+						.append("++) {\n")
+						.append(indent)
+						.append("    if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
+						.append(next(nextTemplate, indent + "    "));
 				emitPause(body, indent + "    ", a, tailmost);
-				body.append(indent).append("}\n");
-				body.append(indent).append(a).append(" = -1;\n");
+				body.append(indent).append("}\n").append(indent).append(a).append(" = -1L;\n");
 				return true;
 			}
 			if (node instanceof ScanQuad) {
@@ -7029,6 +7588,9 @@ final class LmdbNativeKernelEmitter {
 				String cursor = "sc" + scan.scan;
 				String buffer = "qb" + scan.scan;
 				body.append(indent).append("if (").append(cursor).append(" == null) {\n");
+				if (telemetryEnabled()) {
+					body.append(indent).append("    workCounters.recordScanOpen();\n");
+				}
 				body.append(indent)
 						.append("    ")
 						.append(cursor)
@@ -7041,6 +7603,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append("    ").append(b).append(" = 0;\n");
 				body.append(indent).append("}\n");
 				emitScanBuffer(body, indent, buffer);
+				String demand = sourceDemand();
 				body.append(indent).append("while (true) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 				body.append(indent).append("    if (").append(a).append(" >= ").append(b).append(") {\n");
@@ -7051,7 +7614,9 @@ final class LmdbNativeKernelEmitter {
 						.append(cursor)
 						.append(".fill(")
 						.append(buffer)
-						.append(", KernelRuntime.SCAN_BATCH_ROWS);\n");
+						.append(", ")
+						.append(demand)
+						.append(");\n");
 				body.append(indent).append("        ").append(a).append(" = 0;\n");
 				body.append(indent).append("        if (").append(b).append(" <= 0) {\n");
 				body.append(indent).append("            break;\n");
@@ -7068,11 +7633,18 @@ final class LmdbNativeKernelEmitter {
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 				emitScanColumns(body, indent + "        ", scan, buffer, a);
 				body.append(next(nextTemplate, indent + "        "));
-				emitPause(body, indent + "        ", a, tailmost);
+				if (!tailmost) {
+					emitPause(body, indent + "        ", a, false);
+				}
 				body.append(indent).append("    }\n");
+				if (tailmost) {
+					// A stateless suffix emits at most one row per quad. The complete batch fits the demand.
+					body.append(indent).append("    if (full) { return; }\n");
+				}
 				body.append(indent).append("}\n");
-				body.append(indent).append(cursor).append(".close();\n");
+				body.append(indent).append("KernelQuadCursor closing = ").append(cursor).append(";\n");
 				body.append(indent).append(cursor).append(" = null;\n");
+				body.append(indent).append("closing.close();\n");
 				body.append(indent).append(a).append(" = -1;\n");
 				body.append(indent).append(b).append(" = -1;\n");
 				return true;
@@ -7082,8 +7654,7 @@ final class LmdbNativeKernelEmitter {
 				String cursor = "pc" + plan.plan;
 				String buffer = "pb" + plan.plan;
 				body.append(indent).append("if (").append(cursor).append(" == null) {\n");
-				emitPlanInputs(body, indent + "    ", plan);
-				body.append(indent).append("    ").append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+				emitPlanRowsOpen(body, indent + "    ", plan, cursor);
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("    ").append(b).append(" = 0;\n");
 				body.append(indent).append("}\n");
@@ -7098,7 +7669,10 @@ final class LmdbNativeKernelEmitter {
 						.append(cursor)
 						.append(".fill(")
 						.append(buffer)
-						.append(", KernelRuntime.SCAN_BATCH_ROWS);\n");
+						// Only a one-to-one terminal can safely consume a page of delegated rows.
+						.append(", ")
+						.append(terminalPlanSites.get(stateIndex) ? sourceDemand() : "1")
+						.append(");\n");
 				body.append(indent).append("        ").append(a).append(" = 0;\n");
 				body.append(indent).append("        if (").append(b).append(" <= 0) {\n");
 				body.append(indent).append("            break;\n");
@@ -7118,8 +7692,9 @@ final class LmdbNativeKernelEmitter {
 				emitPause(body, indent + "        ", a, tailmost);
 				body.append(indent).append("    }\n");
 				body.append(indent).append("}\n");
-				body.append(indent).append(cursor).append(".close();\n");
+				body.append(indent).append("KernelPlan.Cursor closing = ").append(cursor).append(";\n");
 				body.append(indent).append(cursor).append(" = null;\n");
+				body.append(indent).append("closing.close();\n");
 				emitPlanRestore(body, indent, plan);
 				body.append(indent).append(a).append(" = -1;\n");
 				body.append(indent).append(b).append(" = -1;\n");
@@ -7140,8 +7715,9 @@ final class LmdbNativeKernelEmitter {
 						.append(enumerate.target == null ? "" : " && target != -1L")
 						.append(") {\n");
 				if (enumerate.wildcard) {
-					String keys = "waK" + enumerate.view;
-					String runs = "waR" + enumerate.view;
+					int batchId = registerWildcardPointBatch();
+					String keys = "waK" + batchId;
+					String runs = "waR" + batchId;
 					body.append(indent).append("    if (").append(a).append(" < 0) {\n");
 					body.append(indent).append("        ").append(a).append(" = 0L;\n");
 					body.append(indent).append("    }\n");
@@ -7178,6 +7754,7 @@ final class LmdbNativeKernelEmitter {
 							.append(a)
 							.append(");\n");
 					body.append(indent).append("            long end = ").append(view).append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "            ");
 					body.append(indent).append("            if (").append(b).append(" < 0) {\n");
 					body.append(indent).append("                ").append(b).append(" = 0L;\n");
 					body.append(indent).append("            }\n");
@@ -7254,6 +7831,7 @@ final class LmdbNativeKernelEmitter {
 							.append(cursor)
 							.append(".runHandle();\n");
 					body.append(indent).append("        long end = ").append(view).append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "        ");
 					body.append(indent)
 							.append("        if (")
 							.append(c)
@@ -7299,7 +7877,8 @@ final class LmdbNativeKernelEmitter {
 					return false;
 				}
 				String view = "wa" + enumerate.view;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				// A suspended outer occurrence and its continuation can use the same IR node simultaneously.
+				String cursor = "ak" + nextKeyRunCursorId++;
 				body.append(indent).append("if (").append(a).append(" < 0) {\n");
 				body.append(indent).append("    ").append(a).append(" = 0;\n");
 				body.append(indent).append("}\n");
@@ -7347,9 +7926,9 @@ final class LmdbNativeKernelEmitter {
 						.append(a)
 						.append(");\n");
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (; ").append(b).append(" < end; ").append(b).append("++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, b);
 				body.append(enumInner)
 						.append("v")
@@ -7378,7 +7957,7 @@ final class LmdbNativeKernelEmitter {
 				EnumerateAdjKeys enumerate = (EnumerateAdjKeys) node;
 				int implicitSipSite = implicitSipDrivenSite(enumerate);
 				String view = (enumerate.wildcard ? "wa" : "a") + enumerate.adjacency;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				String cursor = "ak" + nextKeyRunCursorId++;
 				if (enumerate.valueCol < 0) {
 					body.append(indent).append("if (").append(cursor).append(" == null) {\n");
 					emitOpenKeyCursor(body, indent + "    ", enumerate, view, cursor);
@@ -7444,9 +8023,9 @@ final class LmdbNativeKernelEmitter {
 							.append("++;\n");
 				}
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (; ").append(b).append(" < end; ").append(b).append("++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, b);
 				body.append(enumInner)
 						.append("v")
@@ -7550,6 +8129,12 @@ final class LmdbNativeKernelEmitter {
 			}
 		}
 
+		private void emitPlanRowsOpen(StringBuilder body, String indent, PlanRows plan, String cursor) {
+			emitPlanInputs(body, indent, plan);
+			body.append(indent).append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+			body.append(indent).append("workCounters.recordPlanRowsOpen();\n");
+		}
+
 		private static void emitPlanRestore(StringBuilder body, String indent, PlanRows plan) {
 			for (int col : plan.outCols) {
 				int input = plan.inputForColumn(col);
@@ -7607,56 +8192,24 @@ final class LmdbNativeKernelEmitter {
 			}
 		}
 
-		/**
-		 * The column a run-expanding node writes, for the three node kinds the vector tail can claim.
-		 */
-		private static int tailValueCol(Node producer) {
-			if (producer instanceof Probe) {
-				return ((Probe) producer).valueCol;
-			}
-			if (producer instanceof ProbeVariable) {
-				return ((ProbeVariable) producer).valueCol;
-			}
-			if (producer instanceof LeftProbe) {
-				return ((LeftProbe) producer).valueCol;
-			}
-			return ((EnumerateAdjKeys) producer).valueCol;
-		}
-
 		private static boolean isColumn(Operand operand, int column) {
 			return operand.kind == Operand.COL && operand.index == column;
 		}
 
-		/**
-		 * True when the vector tail may fold a whole run slice into the aggregate accumulators in one step — the
-		 * factorized-counting case. It holds when the terminal counts, when every trailing filter vectorized (anything
-		 * left as a per-row guard forces the loop back), and when neither the group key nor any counted column is the
-		 * tail column, so both are constant for the entire slice. {@code COUNT(DISTINCT outer)} qualifies too: adding
-		 * the same value once is indistinguishable from adding it {@code cnt} times.
-		 */
-		private boolean bulkCountTail() {
+		/** Whether any counting route in this kernel can call {@code updateBy(long n)}. */
+		private boolean needsBulkCountUpdate() {
 			if (!(kernel.terminal instanceof Aggregate)) {
 				return false;
 			}
-			if (LmdbNativeKernelIr.factorPlan(kernel) != null
+			if (weightedPipeline != null || LmdbNativeKernelIr.factorPlan(kernel) != null
 					|| LmdbNativeKernelIr.weightedPlanCount(kernel) || nodeDomainIntersectionBulkCount()
 					|| LmdbNativeKernelIr.intersectionCountTail(kernel)) {
 				return true;
 			}
-			if (wildcardMultiplicityTail()) {
+			if (kernel.wildcardMultiplicityTail != null) {
 				return true;
 			}
-			if (kernel.vectorTailIndex < 0) {
-				return false;
-			}
-			Node producer = kernel.pipeline.get(kernel.vectorTailIndex);
-			if (ctxActive(producer)) {
-				// A context restriction must inspect every entry, and a projected context column varies within the
-				// slice — neither folds into a per-slice count.
-				return false;
-			}
-			int valueCol = tailValueCol(producer);
-			return LmdbNativeProducerSchedule.vectorCountSemantics(kernel, kernel.vectorTailIndex, valueCol);
+			return LmdbNativeProducerSchedule.vectorCountColumn(kernel) >= 0;
 		}
 
 		private boolean nodeDomainIntersectionBulkCount() {
@@ -7670,58 +8223,6 @@ final class LmdbNativeKernelEmitter {
 			}
 			for (AggregateOutput output : aggregate.outputs) {
 				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
-					return false;
-				}
-			}
-			return true;
-		}
-
-		private boolean wildcardMultiplicityTail() {
-			if (kernel.pipeline.isEmpty()) {
-				return false;
-			}
-			return wildcardMultiplicityTail(kernel.pipeline.get(kernel.pipeline.size() - 1));
-		}
-
-		private boolean wildcardMultiplicityTail(Node producer) {
-			if (!(kernel.terminal instanceof Aggregate aggregate)
-					|| kernel.pipeline.isEmpty() || kernel.pipeline.get(kernel.pipeline.size() - 1) != producer) {
-				return false;
-			}
-			int valueCol;
-			int ctxCol;
-			if (producer instanceof EnumeratePredicates enumerate && enumerate.wildcard
-					&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& enumerate.target == null && !enumerate.ctxActive()) {
-				valueCol = enumerate.valueCol;
-				ctxCol = enumerate.ctxCol;
-			} else if (producer instanceof EnumerateWildcard enumerate
-					&& enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !enumerate.ctxActive()) {
-				valueCol = enumerate.valueCol;
-				ctxCol = enumerate.ctxCol;
-			} else if (producer instanceof SipDomainWildcard wildcard
-					&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !wildcard.ctxActive()) {
-				valueCol = wildcard.valueCol;
-				ctxCol = wildcard.ctxCol;
-			} else if (producer instanceof SipKeyWildcard wildcard
-					&& wildcard.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& !wildcard.ctxActive()) {
-				valueCol = wildcard.valueCol;
-				ctxCol = wildcard.ctxCol;
-			} else {
-				return false;
-			}
-			for (int groupCol : aggregate.groupCols) {
-				if (groupCol == valueCol || groupCol == ctxCol) {
-					return false;
-				}
-			}
-			for (AggregateOutput output : aggregate.outputs) {
-				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR
-						&& (output.kind != LmdbNativeKernelIr.AGG_COUNT
-								|| output.col == valueCol || output.col == ctxCol)) {
 					return false;
 				}
 			}
@@ -7742,6 +8243,55 @@ final class LmdbNativeKernelEmitter {
 			return method.toString();
 		}
 
+		private String wrapProducerMethod(String name, StringBuilder body, boolean booleanMode, boolean completes,
+				Node producer, boolean resumable) {
+			int viewIndex = kernel.sharedWildcardView(producer);
+			if (viewIndex < 0) {
+				return wrapMethod(name, body.toString(), booleanMode, completes);
+			}
+			String view = "wa" + viewIndex;
+			// Preserve the caller's plane on return, and separately remember this producer's plane across fills.
+			String savedPredicate = resumable ? "waP" + nextWildcardBindingId++ : null;
+			StringBuilder scoped = new StringBuilder(body.length() + 256);
+			scoped.append("        int callerPredicate = ")
+					.append(view)
+					.append(".boundPredicateOrdinal();\n")
+					.append("        try {\n");
+			if (resumable) {
+				scoped.append("            if (")
+						.append(savedPredicate)
+						.append(" >= 0 && ")
+						.append(savedPredicate)
+						.append(" != callerPredicate) ")
+						.append(view)
+						.append(".bind(")
+						.append(savedPredicate)
+						.append(");\n");
+			}
+			scoped.append(body);
+			if (booleanMode && !completes) {
+				scoped.append("            return false;\n");
+			}
+			scoped.append("        } finally {\n")
+					.append("            int currentPredicate = ")
+					.append(view)
+					.append(".boundPredicateOrdinal();\n");
+			if (resumable) {
+				scoped.append("            ").append(savedPredicate).append(" = full ? currentPredicate : -1;\n");
+			}
+			scoped.append("            if (callerPredicate >= 0 && callerPredicate != currentPredicate) ")
+					.append(view)
+					.append(".bind(callerPredicate);\n")
+					.append("        }\n");
+			return wrapMethod(name, scoped.toString(), booleanMode, true);
+		}
+
+		private int registerWildcardPointBatch() {
+			int id = nextWildcardBatchId++;
+			wildcardPointBuffers.set(id);
+			return id;
+		}
+
 		private static boolean completesBooleanNode(Node node) {
 			return node instanceof BindAlias || node instanceof BindHook || node instanceof EnumerateEntry;
 		}
@@ -7755,7 +8305,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitSipDomainProbe(StringBuilder body, SipDomainProbe probe, String nextTemplate) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
 			body.append(indent)
@@ -7787,6 +8337,8 @@ final class LmdbNativeKernelEmitter {
 					.append("        int end = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + "end" + ");\n" : "")
 					.append(indent)
 					.append("        if (end < 0) {\n");
 			if (telemetryEnabled()) {
@@ -7807,6 +8359,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".neighborAtInt(i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                ", probe);
 			body.append(indent)
@@ -7837,6 +8390,14 @@ final class LmdbNativeKernelEmitter {
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
 				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipDomain, sipDomainOffset + sipBase, sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
+				body.append(indent)
 						.append("        sipBatchTests")
 						.append(site)
 						.append(" += sipCount;\n")
@@ -7848,9 +8409,9 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent)
 					.append("        for (int sipIndex = 0; sipIndex < sipCount; sipIndex++) {\n")
 					.append(indent)
-					.append("            long rh = sipH")
+					.append("            long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
-					.append("[sipIndex];\n")
+					.append("[sipIndex]);\n")
 					.append(indent)
 					.append("            if (rh > 0L) {\n")
 					.append(indent)
@@ -7871,6 +8432,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(adjacency)
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, i);\n" : ".neighborAt(rh, i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                    ", probe);
 			body.append(indent)
@@ -7887,7 +8449,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitSipKeyProbe(StringBuilder body, SipKeyProbe probe, String nextTemplate) {
 			String indent = "        ";
-			int site = sipBatchProbeSite(probe);
+			int site = registerSipBatchProbe(probe);
 			String domainAdjacency = "a" + probe.domainAdjacency;
 			String adjacency = "a" + probe.probeAdjacency;
 			String decodedCursor = "sipDR" + site;
@@ -7931,6 +8493,8 @@ final class LmdbNativeKernelEmitter {
 					.append("                int end = ")
 					.append(decodedCursor)
 					.append(".bindSize(sipKey);\n")
+					.append(telemetryEnabled() ? "workCounters.recordLookup(" + probe.probeAdjacency
+							+ ", sipKey, " + "end" + ");\n" : "")
 					.append(indent)
 					.append("                if (end < 0) {\n");
 			if (telemetryEnabled()) {
@@ -7952,6 +8516,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(decodedCursor)
 					.append(".neighborAtInt(i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, decodedInner));
 			closeCtxEntry(body, indent + "                        ", probe);
 			body.append(indent)
@@ -7972,6 +8537,14 @@ final class LmdbNativeKernelEmitter {
 					.append(", 0);\n");
 			if (telemetryEnabled()) {
 				body.append(indent)
+						.append("workCounters.recordBatch(")
+						.append(probe.probeAdjacency)
+						.append(", ")
+						.append("sipK" + site + ", 0, sipCount")
+						.append(", sipH")
+						.append(site)
+						.append(");\n");
+				body.append(indent)
 						.append("            sipBatchTests")
 						.append(site)
 						.append(" += sipCount;\n")
@@ -7983,9 +8556,9 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent)
 					.append("            for (int sipIndex = 0; sipIndex < sipCount; sipIndex++) {\n")
 					.append(indent)
-					.append("                long rh = sipH")
+					.append("                long rh = KernelRuntime.requireCovered(sipH")
 					.append(site)
-					.append("[sipIndex];\n")
+					.append("[sipIndex]);\n")
 					.append(indent)
 					.append("                if (rh > 0L) {\n")
 					.append(indent)
@@ -8008,6 +8581,7 @@ final class LmdbNativeKernelEmitter {
 					.append(" = ")
 					.append(adjacency)
 					.append(ctxActive(probe) ? ".neighborInContextSpan(rh, i);\n" : ".neighborAt(rh, i);\n")
+					.append(telemetryEnabled() ? "workCounters.recordDecoded(" + probe.probeAdjacency + ", 1);\n" : "")
 					.append(next(nextTemplate, genericInner));
 			closeCtxEntry(body, indent + "                        ", probe);
 			body.append(indent)
@@ -8027,7 +8601,7 @@ final class LmdbNativeKernelEmitter {
 		private void emitSipDomainWildcard(StringBuilder body, SipDomainWildcard probe, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
+			String runs = "waR" + nextWildcardBatchId++;
 			boolean stopPerPredicate = probe.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 					|| probe.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			body.append(indent)
@@ -8105,10 +8679,10 @@ final class LmdbNativeKernelEmitter {
 		private void emitSipKeyWildcard(StringBuilder body, SipKeyWildcard probe, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + probe.wildcardView;
-			String runs = "waR" + probe.wildcardView;
-			int cursorId = keyRunCursorId(probe);
+			String runs = "waR" + nextWildcardBatchId++;
+			int cursorId = nextKeyRunCursorId++;
 			String cursor = "ak" + cursorId;
-			String keys = "akb" + cursorId;
+			String keys = keyRunBuffer(cursorId);
 			boolean stopPerPredicate = probe.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 					|| probe.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			body.append(indent)
@@ -8232,7 +8806,7 @@ final class LmdbNativeKernelEmitter {
 					.append(predicateOrdinal)
 					.append(");\n");
 			if (demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY
-					&& wildcardMultiplicityTail(probe)) {
+					&& kernel.wildcardMultiplicityTail == probe) {
 				body.append(indent).append("updateBy(end);\n");
 				return;
 			}
@@ -8257,35 +8831,7 @@ final class LmdbNativeKernelEmitter {
 		private static void emitWildcardSipPresence(StringBuilder body, String indent, Node probe,
 				LmdbWildcardPhysicalDemand.Demand demand, String view, int predicateCol, String predicateOrdinal,
 				String nextTemplate) {
-			String condition = ctxCondition(probe);
-			int ctxCol = ctxColOf(probe);
-			body.append(indent).append("boolean accepted = end > 0L;\n");
-			if (ctxActive(probe)) {
-				body.append(indent)
-						.append("long acceptedCtx = 0L;\n")
-						.append(indent)
-						.append("accepted = false;\n")
-						.append(indent)
-						.append("for (long ci = 0L; ci < end; ci++) {\n")
-						.append(indent)
-						.append("    long ctx = KernelRuntime.contextInSpan(")
-						.append(view)
-						.append(", rh, ci, contextSpan);\n")
-						.append(indent)
-						.append("    if (")
-						.append(condition == null ? "true" : condition)
-						.append(") {\n")
-						.append(indent)
-						.append("        accepted = true;\n")
-						.append(indent)
-						.append("        acceptedCtx = ctx;\n")
-						.append(indent)
-						.append("        break;\n")
-						.append(indent)
-						.append("    }\n")
-						.append(indent)
-						.append("}\n");
-			}
+			emitWildcardAcceptance(body, indent, probe, view);
 			body.append(indent).append("if (accepted) {\n");
 			String inner = indent + "    ";
 			if (demand != LmdbWildcardPhysicalDemand.Demand.NODE_ANY) {
@@ -8298,9 +8844,6 @@ final class LmdbNativeKernelEmitter {
 						.append(predicateOrdinal)
 						.append(");\n");
 			}
-			if (ctxCol >= 0) {
-				body.append(inner).append("v").append(ctxCol).append(" = acceptedCtx;\n");
-			}
 			body.append(next(nextTemplate, inner));
 			if (demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY
 					|| demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY) {
@@ -8312,8 +8855,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitBoundWildcardDemand(StringBuilder body, EnumeratePredicates enumerate, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + enumerate.view;
-			String keys = "waK" + enumerate.view;
-			String runs = "waR" + enumerate.view;
+			int batchId = registerWildcardPointBatch();
+			String keys = "waK" + batchId;
+			String runs = "waR" + batchId;
 			boolean nodeAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY;
 			body.append(indent).append("long key = ").append(enumerate.key.token()).append(";\n");
 			if (enumerate.target != null) {
@@ -8368,14 +8912,17 @@ final class LmdbNativeKernelEmitter {
 					.append("            long end = ")
 					.append(view)
 					.append(".size(rh);\n");
-			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
+			if (!nodeAny) {
 				body.append(indent)
 						.append("            v")
 						.append(enumerate.predicateCol)
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
-				if (wildcardMultiplicityTail(enumerate)) {
+				emitEarlyPhysicalProofGuard(body, indent + "            ");
+			}
+			if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY) {
+				if (kernel.wildcardMultiplicityTail == enumerate) {
 					body.append(indent).append("            updateBy(end);\n");
 					body.append(indent)
 							.append("        }\n")
@@ -8389,70 +8936,16 @@ final class LmdbNativeKernelEmitter {
 						.append("            for (long i = 0L; i < end; i++) {\n")
 						.append(indent)
 						.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				String inner = indent + "                ";
-				if (enumerate.target != null) {
-					emitHeaderContextGuard(body, inner, enumerate, view, "i");
-					body.append(inner)
-							.append("if (")
-							.append(view)
-							.append(ctxActive(enumerate) ? ".neighborInContextSpan(rh, i) != target) { continue; }\n"
-									: ".neighborAt(rh, i) != target) { continue; }\n");
-				}
-				if (enumerate.ctxActive()) {
-					body.append(inner)
-							.append("long ctx = KernelRuntime.contextInSpan(")
-							.append(view)
-							.append(", rh, i, contextSpan);\n")
-							.append(inner)
-							.append("if (!(")
-							.append(ctxCondition(enumerate))
-							.append(")) { continue; }\n");
-				}
+				String loop = indent + "                ";
+				String inner = emitCtxEntry(body, loop, enumerate, view, "i");
+				emitWildcardTargetGuard(body, inner, enumerate, view);
 				body.append(next(nextTemplate, inner));
+				closeCtxEntry(body, loop, enumerate);
 				body.append(indent).append("            }\n");
 			} else {
-				body.append(indent).append("            boolean accepted = end > 0L;\n");
-				if (enumerate.target != null || enumerate.ctxActive()) {
-					body.append(indent)
-							.append("            accepted = false;\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n");
-					String inner = indent + "                ";
-					if (enumerate.target != null) {
-						emitHeaderContextGuard(body, inner, enumerate, view, "i");
-						body.append(inner)
-								.append("if (")
-								.append(view)
-								.append(ctxActive(enumerate)
-										? ".neighborInContextSpan(rh, i) != target) { continue; }\n"
-										: ".neighborAt(rh, i) != target) { continue; }\n");
-					}
-					if (enumerate.ctxActive()) {
-						body.append(inner)
-								.append("long ctx = KernelRuntime.contextInSpan(")
-								.append(view)
-								.append(", rh, i, contextSpan);\n")
-								.append(inner)
-								.append("if (!(")
-								.append(ctxCondition(enumerate))
-								.append(")) { continue; }\n");
-					}
-					body.append(inner)
-							.append("accepted = true;\n")
-							.append(inner)
-							.append("break;\n")
-							.append(indent)
-							.append("            }\n");
-				}
+				emitWildcardAcceptance(body, indent + "            ", enumerate, view);
 				body.append(indent).append("            if (accepted) {\n");
-				if (!nodeAny) {
-					body.append(indent)
-							.append("                v")
-							.append(enumerate.predicateCol)
-							.append(" = ")
-							.append(view)
-							.append(".predicateAt(po);\n");
-				} else {
+				if (nodeAny) {
 					body.append(indent).append("                wildcardAny = true;\n");
 				}
 				body.append(next(nextTemplate, indent + "                "));
@@ -8469,7 +8962,9 @@ final class LmdbNativeKernelEmitter {
 		private void emitEnumerateWildcard(StringBuilder body, EnumerateWildcard enumerate, String nextTemplate) {
 			String indent = "        ";
 			String view = "wa" + enumerate.view;
-			String cursor = "ak" + keyRunCursorId(enumerate);
+			// Blocking invocations own their cursor until the finally block, even when the continuation reuses the
+			// node.
+			String cursor = "wildcardCursor";
 			boolean nodeAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.NODE_ANY;
 			boolean predicateAny = enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY;
 			if (nodeAny) {
@@ -8484,7 +8979,7 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent).append("    if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			body.append(indent).append("    ").append(view).append(".bind(po);\n");
 			body.append(indent)
-					.append("    ")
+					.append("    NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor ")
 					.append(cursor)
 					.append(" = ")
 					.append(view)
@@ -8499,11 +8994,10 @@ final class LmdbNativeKernelEmitter {
 			}
 			body.append(indent)
 					.append("    while (")
+					.append(predicateAny ? "!predicateAny && " : "")
+					.append(nodeAny ? "!wildcardAny && " : "")
 					.append(cursor)
-					.append(".advance()")
-					.append(predicateAny ? " && !predicateAny" : "")
-					.append(nodeAny ? " && !wildcardAny" : "")
-					.append(") {\n");
+					.append(".advance()) {\n");
 			body.append(indent)
 					.append("        if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 			body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
@@ -8511,11 +9005,9 @@ final class LmdbNativeKernelEmitter {
 			case NODE_ANY:
 			case PREDICATE_ANY:
 			case PAIR_PRESENCE:
-				emitWildcardAcceptance(body, indent + "        ", enumerate, cursor, "end");
-				body.append(indent).append("        if (accepted) {\n");
 				if (enumerate.demand == LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE) {
 					body.append(indent)
-							.append("            v")
+							.append("        v")
 							.append(enumerate.keyCol)
 							.append(" = ")
 							.append(cursor)
@@ -8523,12 +9015,16 @@ final class LmdbNativeKernelEmitter {
 				}
 				if (!nodeAny) {
 					body.append(indent)
-							.append("            v")
+							.append("        v")
 							.append(enumerate.predicateCol)
 							.append(" = ")
 							.append(view)
 							.append(".predicateAt(po);\n");
 				}
+				// A predicate-only proof is invariant across every key in this predicate's plane.
+				emitEarlyPhysicalProofGuard(body, indent + "        ", predicateAny ? "break;" : "end = 0L;");
+				emitWildcardAcceptance(body, indent + "        ", enumerate, cursor);
+				body.append(indent).append("        if (accepted) {\n");
 				if (nodeAny) {
 					body.append(indent).append("            wildcardAny = true;\n");
 				} else if (predicateAny) {
@@ -8550,7 +9046,8 @@ final class LmdbNativeKernelEmitter {
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
-				if (wildcardMultiplicityTail(enumerate)) {
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
+				if (kernel.wildcardMultiplicityTail == enumerate) {
 					body.append(indent).append("        updateBy(end);\n");
 					break;
 				}
@@ -8575,10 +9072,10 @@ final class LmdbNativeKernelEmitter {
 						.append(" = ")
 						.append(view)
 						.append(".predicateAt(po);\n");
+				emitEarlyPhysicalProofGuard(body, indent + "        ");
 				body.append(indent).append("        for (long i = 0L; i < end; i++) {\n");
 				body.append(indent)
 						.append("            if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String payloadInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, "i");
 				body.append(payloadInner)
 						.append("v")
@@ -8598,24 +9095,39 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent).append("}\n");
 		}
 
-		private static void emitWildcardAcceptance(StringBuilder body, String indent, EnumerateWildcard enumerate,
-				String cursor, String end) {
-			String condition = ctxCondition(enumerate);
-			body.append(indent).append("boolean accepted = ").append(end).append(" > 0L;\n");
-			if (condition == null) {
+		/** Presence probes use the same span skipping and cancellation discipline as payload producers. */
+		private static void emitWildcardAcceptance(StringBuilder body, String indent, Node node, String view) {
+			body.append(indent).append("boolean accepted = end > 0L;\n");
+			if (!ctxActive(node) && !(node instanceof EnumeratePredicates bound && bound.target != null)) {
 				return;
 			}
-			body.append(indent).append("accepted = false;\n");
-			body.append(indent).append("for (long ci = 0L; ci < ").append(end).append("; ci++) {\n");
 			body.append(indent)
-					.append("    long ctx = KernelRuntime.contextInSpan(")
-					.append(cursor)
-					.append(", ci, contextSpan);\n");
-			body.append(indent).append("    if (").append(condition).append(") {\n");
-			body.append(indent).append("        accepted = true;\n");
-			body.append(indent).append("        break;\n");
-			body.append(indent).append("    }\n");
+					.append("accepted = false;\n")
+					.append(indent)
+					.append("for (long i = 0L; i < end; i++) {\n")
+					.append(indent)
+					.append("    if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
+			String loop = indent + "    ";
+			String inner = node instanceof EnumerateWildcard
+					? emitKeyRunCtxEntry(body, loop, node, view, "i")
+					: emitCtxEntry(body, loop, node, view, "i");
+			if (node instanceof EnumeratePredicates bound) {
+				emitWildcardTargetGuard(body, inner, bound, view);
+			}
+			body.append(inner).append("accepted = true;\n").append(inner).append("break;\n");
+			closeCtxEntry(body, loop, node);
 			body.append(indent).append("}\n");
+		}
+
+		private static void emitWildcardTargetGuard(StringBuilder body, String indent, EnumeratePredicates bound,
+				String view) {
+			if (bound.target != null) {
+				body.append(indent)
+						.append("if (")
+						.append(view)
+						.append(bound.ctxActive() ? ".neighborInContextSpan(rh, i)" : ".neighborAt(rh, i)")
+						.append(" != target) { continue; }\n");
+			}
 		}
 
 		private String factorScalar(Operand operand) {
@@ -8755,29 +9267,14 @@ final class LmdbNativeKernelEmitter {
 		 */
 		private void emitFusedFactorSums(StringBuilder source) {
 			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			java.util.LinkedHashSet<Long> regions = new java.util.LinkedHashSet<>();
-			regions.add((1L << spec.guards.length) - 1L);
-			for (int i = 0; i < spec.guards.length; i++) {
-				long region = 0L;
-				for (int j = 0; j < spec.guards.length; j++) {
-					if (spec.dependencies[i] == spec.dependencies[j]) {
-						region |= 1L << j;
-					}
-				}
-				regions.add(region);
-				regions.add(1L << i);
-			}
+			long[] regions = spec.fusedRegions();
 			StringBuilder helpers = new StringBuilder();
 			source.append(
 					"    public long sum(long guards, long[][] columns, long[] prefix, long[] weights, long[] selected, int size) {\n");
 			int regionId = 0;
-			for (long region : regions) {
-				long dependencies = 0L;
-				for (long rest = region; rest != 0L; rest &= rest - 1L) {
-					dependencies |= spec.dependencies[Long.numberOfTrailingZeros(rest)];
-				}
-				// A null column broadcasts a scalar. Partial tuple layouts with >2 columns stay generic.
-				if (dependencies == 0L || Long.bitCount(dependencies) > 2) {
+			for (int region = regions.length - 1; region > 0; region--) {
+				long dependencies = regions[region];
+				if (dependencies == 0L) {
 					continue;
 				}
 				int[] positions = new int[Long.bitCount(dependencies)];
@@ -8790,10 +9287,8 @@ final class LmdbNativeKernelEmitter {
 				for (int layout = (1 << positions.length) - 1; layout > 0; layout--) {
 					// Measurements favor separate vector passes for an unbounded range/inequality
 					// conjunction with a scalar broadcast. Keep finite-domain and zipped cases fused.
-					if (Integer.bitCount(layout) == 1 && Long.bitCount(region) > 1
-							&& hasCrossColumnInequality(region)
-							&& finiteFactorDomain(region, positions[Integer.numberOfTrailingZeros(layout)],
-									new java.util.LinkedHashMap<>()) == null) {
+					if (Integer.bitCount(layout) == 1
+							&& !spec.fuseUnary(region, positions[Integer.numberOfTrailingZeros(layout)])) {
 						continue;
 					}
 					source.append("            if (");
@@ -8921,50 +9416,26 @@ final class LmdbNativeKernelEmitter {
 					.append("        }\n        return total;\n    }\n");
 		}
 
-		private boolean hasCrossColumnInequality(long region) {
-			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			for (long rest = region; rest != 0L; rest &= rest - 1L) {
-				int guard = Long.numberOfTrailingZeros(rest);
-				if (spec.guards[guard] instanceof FilterCompareId filter && filter.negated
-						&& Long.bitCount(spec.dependencies[guard]) == 2) {
-					return true;
-				}
-			}
-			return false;
-		}
-
-		/**
-		 * A sound finite superset of accepted IDs; null means no finite-domain specialization.
-		 */
 		private String[] finiteFactorDomain(long region, int varyingPosition,
 				java.util.LinkedHashMap<String, String> constants) {
-			LmdbNativeKernelIr.FactorCountGuards spec = kernel.factorCountGuards;
-			String[] best = null;
-			for (long rest = region; rest != 0L; rest &= rest - 1L) {
-				Node node = spec.guards[Long.numberOfTrailingZeros(rest)];
-				String[] domain = null;
-				if (node instanceof FilterInConstants filter && spec.position(filter.value) == varyingPosition) {
-					domain = new String[filter.constantIndices.length];
-					for (int i = 0; i < domain.length; i++) {
-						domain[i] = fusedFactorConstant("c" + filter.constantIndices[i], constants);
-					}
-				} else if (node instanceof FilterEntryCompatible filter
-						&& spec.position(filter.value) == varyingPosition) {
-					domain = new String[] { "-1L", fusedFactorConstant("c" + filter.constant, constants) };
-				} else if (node instanceof FilterCompareId filter && !filter.negated) {
-					if (spec.position(filter.left) == varyingPosition
-							&& spec.position(filter.right) != varyingPosition) {
-						domain = new String[] { fusedFactorOperand(filter.right, constants) };
-					} else if (spec.position(filter.right) == varyingPosition
-							&& spec.position(filter.left) != varyingPosition) {
-						domain = new String[] { fusedFactorOperand(filter.left, constants) };
-					}
+			var spec = kernel.factorCountGuards;
+			Node domain = spec.finiteDomain(region, varyingPosition);
+			if (domain instanceof FilterInConstants filter) {
+				String[] values = new String[filter.constantIndices.length];
+				for (int i = 0; i < values.length; i++) {
+					values[i] = fusedFactorConstant("c" + filter.constantIndices[i], constants);
 				}
-				if (domain != null && (best == null || domain.length < best.length)) {
-					best = domain;
-				}
+				return values;
 			}
-			return best;
+			if (domain instanceof FilterEntryCompatible filter) {
+				return new String[] { "-1L", fusedFactorConstant("c" + filter.constant, constants) };
+			}
+			if (domain instanceof FilterCompareId filter) {
+				return new String[] { fusedFactorOperand(spec.position(filter.left) == varyingPosition
+						? filter.right
+						: filter.left, constants) };
+			}
+			return null;
 		}
 
 		private String fusedFactorOperand(Operand operand, java.util.LinkedHashMap<String, String> constants) {
@@ -9013,19 +9484,6 @@ final class LmdbNativeKernelEmitter {
 						.append(')');
 			}
 			return mask.isEmpty() ? "0L" : mask.toString();
-		}
-
-		private boolean specializedScalarCount() {
-			if (!kernel.compiledCountSpecialization || !(kernel.terminal instanceof Aggregate aggregate)
-					|| aggregate.groupCols.length != 0) {
-				return false;
-			}
-			for (AggregateOutput output : aggregate.outputs) {
-				if (output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR || output.hookDistinct) {
-					return false;
-				}
-			}
-			return true;
 		}
 
 		/**
@@ -9089,6 +9547,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(plan.scalarOutputs[i]);
 			}
 			body.append("}, cancel);\n");
+			body.append(indent).append("workCounters.recordPlanRowsOpen();\n");
 			body.append(indent).append("try {\n");
 			body.append(indent).append("    if (").append(cursor).append(".grouped()) {\n");
 			body.append(indent).append("        long[] fv = ").append(cursor).append(".values();\n");
@@ -9178,7 +9637,7 @@ final class LmdbNativeKernelEmitter {
 					.append("        while ((n = ")
 					.append(cursor)
 					.append(".nextRowWindow()) != 0) {\n");
-			if (specializedScalarCount()) {
+			if (kernel.specializedScalarCount()) {
 				emitScalarCountWindow(body, plan, indent + "            ");
 			} else {
 				body.append(indent)
@@ -9259,6 +9718,7 @@ final class LmdbNativeKernelEmitter {
 
 		private void emitNode(StringBuilder body, Node node, String nextTemplate, boolean booleanMode, int stateIndex) {
 			String indent = "        ";
+			boolean foldRun = !booleanMode && weightedPipeline != null && weightedPipeline.run(node);
 			if (node instanceof PlanFactors factors) {
 				emitPlanFactors(body, factors, nextTemplate);
 				return;
@@ -9269,6 +9729,9 @@ final class LmdbNativeKernelEmitter {
 			if (node instanceof ScanQuad) {
 				ScanQuad scan = (ScanQuad) node;
 				String buffer = "qb" + scan.scan;
+				if (telemetryEnabled()) {
+					body.append(indent).append("workCounters.recordScanOpen();\n");
+				}
 				body.append(indent)
 						.append("KernelQuadCursor cur = scanner.open(")
 						.append(scan.scan)
@@ -9308,8 +9771,7 @@ final class LmdbNativeKernelEmitter {
 							.append(bagWeights)
 							.append(" = new long[KernelRuntime.SCAN_BATCH_ROWS];\n");
 				}
-				emitPlanInputs(body, indent, plan);
-				body.append(indent).append(cursor).append(" = p").append(plan.plan).append(".open();\n");
+				emitPlanRowsOpen(body, indent, plan, cursor);
 				beginCursorScope(body, indent);
 				emitPlanBuffer(body, indent, buffer, plan.outCols.length);
 				body.append(indent)
@@ -9410,9 +9872,10 @@ final class LmdbNativeKernelEmitter {
 				EnumerateAdjKeys enumerate = (EnumerateAdjKeys) node;
 				int implicitSipSite = implicitSipDrivenSite(enumerate);
 				String adjacency = (enumerate.wildcard ? "wa" : "a") + enumerate.adjacency;
-				String cursor = "ak" + keyRunCursorId(enumerate);
+				int cursorId = nextKeyRunCursorId++;
+				String cursor = "ak" + cursorId;
 				if (enumerate.valueCol < 0) {
-					String keyBuffer = "akb" + keyRunCursorId(enumerate);
+					String keyBuffer = keyRunBuffer(cursorId);
 					emitOpenKeyCursor(body, indent, enumerate, adjacency, cursor);
 					body.append(indent).append("if (").append(cursor).append(" != null) {\n");
 					beginCursorScope(body, indent + "    ");
@@ -9463,9 +9926,16 @@ final class LmdbNativeKernelEmitter {
 							.append("++;\n");
 				}
 				body.append(indent).append("        long end = ").append(cursor).append(".runSize();\n");
+				emitBlockingPhysicalProofGuard(body, indent + "        ");
+				if (foldRun) {
+					emitWeightedContinuation(body, indent + "        ", "end", nextTemplate);
+					body.append(indent).append("    }\n");
+					endKeyCursorScope(body, indent + "    ", cursor);
+					body.append(indent).append("}\n");
+					return;
+				}
 				body.append(indent).append("        for (long i = 0L; i < end; i++) {\n");
 				body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
-				emitEarlyPhysicalProofGuards(body, indent + "            ");
 				String enumInner = emitKeyRunCtxEntry(body, indent + "            ", enumerate, cursor, "i");
 				body.append(enumInner)
 						.append("v")
@@ -9512,7 +9982,11 @@ final class LmdbNativeKernelEmitter {
 				body.append(next(nextTemplate, indent));
 			} else if (node instanceof Probe) {
 				Probe probe = (Probe) node;
-				String cursor = "ar" + boundRunCursorId(probe);
+				if (foldRun) {
+					emitCountedProbe(body, indent, probe.adjacency, probe.key, false, nextTemplate);
+					return;
+				}
+				String cursor = boundRunCursor(probe);
 				body.append(indent)
 						.append("long key = ")
 						.append(probe.key.token())
@@ -9520,9 +9994,9 @@ final class LmdbNativeKernelEmitter {
 						.append(indent)
 						.append("if (key != -1L) {\n")
 						.append(indent)
-						.append("    long end = ")
+						.append("    long end = KernelRuntime.requireCovered(")
 						.append(cursor)
-						.append(".bind(key);\n")
+						.append(".bind(key));\n")
 						.append(indent)
 						.append("    if (end > 0L) {\n")
 						.append(indent)
@@ -9552,8 +10026,9 @@ final class LmdbNativeKernelEmitter {
 						return;
 					}
 					String v = "wa" + enumerate.view;
-					String keys = "waK" + enumerate.view;
-					String runs = "waR" + enumerate.view;
+					int batchId = registerWildcardPointBatch();
+					String keys = "waK" + batchId;
+					String runs = "waR" + batchId;
 					body.append(indent)
 							.append("long key = ")
 							.append(enumerate.key.token())
@@ -9591,9 +10066,9 @@ final class LmdbNativeKernelEmitter {
 							.append(runs)
 							.append(", 0);\n")
 							.append(indent)
-							.append("        long rh = ")
+							.append("        long rh = KernelRuntime.requireCovered(")
 							.append(runs)
-							.append("[0];\n")
+							.append("[0]);\n")
 							.append(indent)
 							.append("        if (rh > 0L) {\n")
 							.append(indent)
@@ -9605,9 +10080,9 @@ final class LmdbNativeKernelEmitter {
 							.append(indent)
 							.append("            long end = ")
 							.append(v)
-							.append(".size(rh);\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n");
+							.append(".size(rh);\n");
+					emitEarlyPhysicalProofGuard(body, indent + "            ");
+					body.append(indent).append("            for (long i = 0L; i < end; i++) {\n");
 					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 					String enumInner = indent + "                ";
 					if (enumerate.target != null) {
@@ -9657,10 +10132,9 @@ final class LmdbNativeKernelEmitter {
 							.append(cursor)
 							.append(" = ")
 							.append(v)
-							.append(".openRow(key);\n")
-							.append(indent)
-							.append("    try {\n")
-							.append(indent)
+							.append(".openRow(key);\n");
+					beginCursorScope(body, indent + "    ");
+					body.append(indent)
 							.append("        if (")
 							.append(cursor)
 							.append(" == null) {\n")
@@ -9688,9 +10162,9 @@ final class LmdbNativeKernelEmitter {
 							.append(indent)
 							.append("            long end = ")
 							.append(v)
-							.append(".size(rh);\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n");
+							.append(".size(rh);\n");
+					emitBlockingPhysicalProofGuard(body, indent + "            ");
+					body.append(indent).append("            for (long i = 0L; i < end; i++) {\n");
 					body.append("if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n");
 					String enumInner = indent + "                ";
 					enumInner = emitCtxEntry(body, enumInner, enumerate, v, "i");
@@ -9705,19 +10179,9 @@ final class LmdbNativeKernelEmitter {
 					body.append(indent)
 							.append("            }\n")
 							.append(indent)
-							.append("        }\n")
-							.append(indent)
-							.append("    } finally {\n")
-							.append(indent)
-							.append("        if (")
-							.append(cursor)
-							.append(" != null) ")
-							.append(cursor)
-							.append(".close();\n")
-							.append(indent)
-							.append("    }\n")
-							.append(indent)
-							.append("}\n");
+							.append("        }\n");
+					endCursorScope(body, indent + "    ", "KernelRuntime.closeCursor(" + cursor + ", cursorFailure);");
+					body.append(indent).append("}\n");
 				}
 			} else if (node instanceof ProbeVariable) {
 				ProbeVariable probe = (ProbeVariable) node;
@@ -9767,119 +10231,25 @@ final class LmdbNativeKernelEmitter {
 						.append("    }\n")
 						.append(indent)
 						.append("}\n");
-			} else if (node instanceof ProbeClose) {
-				ProbeClose close = (ProbeClose) node;
-				String a = (close.dynamic ? "dy" : "a") + close.adjacency;
-				body.append(indent)
-						.append("long key = ")
-						.append(close.key.token())
-						.append(";\n")
-						.append(indent)
-						.append("long target = ")
-						.append(close.target.token())
-						.append(";\n");
-				if (close.dynamic) {
-					body.append(indent).append("long pred = ").append(close.predicate.token()).append(";\n");
-				}
-				body.append(indent)
-						.append("if (key != -1L && target != -1L")
-						.append(close.dynamic ? " && pred != -1L" : "")
-						.append(") {\n")
-						.append(indent)
-						.append("    long rh = ")
-						.append(a)
-						.append(close.dynamic ? ".runFor(key, pred);\n" : ".find(key);\n");
-				if (close.dynamic) {
-					body.append(indent).append("    if (rh == NativeLmdbQuerySource.DynamicAdjacency.NOT_COVERED) {\n");
+			} else if (node instanceof ProbeClose close) {
+				body.append(indent).append("long matches = ").append(closedRunCount(close, booleanMode)).append(";\n");
+				if (foldRun) {
+					emitWeightedContinuation(body, indent, "matches", nextTemplate);
+				} else if (close.multiplicity && !booleanMode) {
 					body.append(indent)
-							.append("        throw new IllegalStateException(\"dynamic adjacency refused a runtime predicate after kernel bind\");\n");
-					body.append(indent).append("    }\n");
-				}
-				body.append(indent)
-						.append("    if (rh > 0L) {\n")
-						.append(indent)
-						.append("        long m = 0L;\n")
-						.append(indent)
-						.append("        long end = ")
-						.append(a)
-						.append(".size(rh);\n");
-				if (close.seek) {
-					// Runs are (neighbor,context)-ordered, so equal neighbors are contiguous: seek to the first
-					// occurrence of the target and count the equal block. lowerBound returns -1 only for a view that
-					// cannot seek, in which case fall back to a full linear scan so the kernel stays correct against
-					// the interface contract.
-					body.append(indent)
-							.append("        long off = ")
-							.append(a)
-							.append(".lowerBound(rh, 0L, target, 0L);\n")
+							.append("for (long r = 0L; r < matches; r++) {\n")
 							.append(indent)
-							.append("        if (off >= 0L) {\n")
+							.append("    if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
+							.append(next(nextTemplate, indent + "    "))
 							.append(indent)
-							.append("            for (long i = off; i < end && ")
-							.append(a)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target; i++) {\n"
-									: ".neighborAt(rh, i) == target; i++) {\n")
-							.append(indent)
-							.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
-							.append(indent)
-							.append("                m++;\n")
-							.append(indent)
-							.append("            }\n")
-							.append(indent)
-							.append("        } else {\n")
-							.append(indent)
-							.append("            for (long i = 0L; i < end; i++) {\n")
-							.append(indent)
-							.append("                if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
-							.append(indent)
-							.append("                if (")
-							.append(a)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target) {\n"
-									: ".neighborAt(rh, i) == target) {\n")
-							.append(indent)
-							.append("                    m++;\n")
-							.append(indent)
-							.append("                }\n")
-							.append(indent)
-							.append("            }\n")
-							.append(indent)
-							.append("        }\n");
+							.append("}\n");
 				} else {
 					body.append(indent)
-							.append("        for (long i = 0L; i < end; i++) {\n")
+							.append("if (matches > 0L) {\n")
+							.append(next(nextTemplate, indent + "    "))
 							.append(indent)
-							.append("            if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
-							.append(indent)
-							.append("            if (")
-							.append(a)
-							.append(ctxActive(node) ? ".neighborInContextSpan(rh, i) == target) {\n"
-									: ".neighborAt(rh, i) == target) {\n")
-							.append(indent)
-							.append("                m++;\n")
-							.append(indent)
-							.append("            }\n")
-							.append(indent)
-							.append("        }\n");
+							.append("}\n");
 				}
-				if (close.multiplicity && !booleanMode) {
-					body.append(indent)
-							.append("        for (long r = 0L; r < m; r++) {\n")
-							.append(indent)
-							.append("            if ((++pollTick & 1023) == 0) { KernelRuntime.checkCancelled(cancel); }\n")
-							.append(next(nextTemplate, indent + "            "))
-							.append(indent)
-							.append("        }\n");
-				} else {
-					body.append(indent)
-							.append("        if (m > 0L) {\n")
-							.append(next(nextTemplate, indent + "            "))
-							.append(indent)
-							.append("        }\n");
-				}
-				body.append(indent)
-						.append("    }\n")
-						.append(indent)
-						.append("}\n");
 			} else if (node instanceof Intersect) {
 				emitIntersect(body, (Intersect) node, nextTemplate, indent);
 			} else if (node instanceof FilterCompareId || node instanceof FilterEntryCompatible
@@ -9923,6 +10293,10 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent).append("}\n");
 			} else if (node instanceof LeftProbe) {
 				LeftProbe probe = (LeftProbe) node;
+				if (foldRun) {
+					emitCountedProbe(body, indent, probe.adjacency, probe.key, true, nextTemplate);
+					return;
+				}
 				String a = "a" + probe.adjacency;
 				body.append(indent)
 						.append("boolean matched = false;\n")
@@ -9933,9 +10307,9 @@ final class LmdbNativeKernelEmitter {
 						.append(indent)
 						.append("if (key != -1L) {\n")
 						.append(indent)
-						.append("    long rh = ")
+						.append("    long rh = KernelRuntime.requireCovered(")
 						.append(a)
-						.append(".find(key);\n")
+						.append(".find(key));\n")
 						.append(indent)
 						.append("    if (rh > 0L) {\n")
 						.append(indent)
@@ -10023,13 +10397,21 @@ final class LmdbNativeKernelEmitter {
 				endCursorScope(body, indent, "KernelRuntime.closeScanCursor(cur, cursorFailure);");
 			} else if (node instanceof LmdbNativeKernelIr.LeftGroup) {
 				LmdbNativeKernelIr.LeftGroup group = (LmdbNativeKernelIr.LeftGroup) node;
+				if (foldRun) {
+					emitCountedLeftGroup(body, indent, group, nextTemplate);
+					return;
+				}
 				// "Did the arm produce anything for this row" cannot be a local: the arm is emitted as its own methods,
 				// which set the flag from inside their own frames. One field per left group, reset on entry, so nesting
 				// and repetition inside a loop each get their own answer.
 				int[] restoreColumns = group.restoreColumns();
-				int groupId = registerLeftGroup(restoreColumns);
+				LmdbNativeOptionalReplay.Plan replayPlan = weightedPipeline != null
+						&& weightedPipeline.weightedArm(group)
+								? null
+								: LmdbNativeOptionalReplay.plan(group, kernel);
+				int groupId = registerLeftGroup(restoreColumns, replayPlan);
 				String flag = "lg" + groupId;
-				String armFirst = emitPipeline(group.arm, flag + " = true;\n%I%" + nextTemplate, booleanMode);
+				String armFirst = emitPipeline(group.arm, armTerminal(groupId, nextTemplate, false), booleanMode);
 				for (int i = 0; i < restoreColumns.length; i++) {
 					body.append(indent)
 							.append("lgs")
@@ -10040,27 +10422,65 @@ final class LmdbNativeKernelEmitter {
 							.append(restoreColumns[i])
 							.append(";\n");
 				}
-				body.append(indent)
-						.append(flag)
-						.append(" = false;\n")
-						.append(indent);
+				body.append(indent).append(flag).append(" = false;\n");
+				String armRun;
 				if (booleanMode) {
 					// A right match suppresses null extension even when the downstream continuation rejects every
 					// matching row. The field records that fact independently from the helper's boolean success result.
-					body.append("if (")
-							.append(armFirst)
-							.append("()) {\n")
-							.append(indent)
-							.append("    return true;\n")
-							.append(indent)
-							.append("}\n")
-							.append(indent);
+					armRun = "if (" + armFirst + "()) {\n" + indent + "    return true;\n" + indent + "}\n";
 				} else {
-					body.append(armFirst).append("();\n").append(indent);
+					armRun = armFirst + "();\n";
 				}
-				body.append("if (!")
-						.append(flag)
-						.append(") {\n");
+				if (replayPlan != null) {
+					String rows = "lgrr" + groupId;
+					String position = "lgrp" + groupId;
+					emitReplayOpen(body, indent, groupId);
+					body.append(indent).append("if (").append(rows).append(" != null) {\n");
+					body.append(indent)
+							.append("    while (")
+							.append(position)
+							.append(" < ")
+							.append(rows)
+							.append(".length()) {\n");
+					emitReplayRow(body, indent + "        ", groupId);
+					body.append(indent).append("        ").append(flag).append(" = true;\n");
+					emitReplayAdvance(body, indent + "        ", groupId, position, replayPlan.outputs().length);
+					body.append(next(nextTemplate, indent + "        "));
+					body.append(indent).append("    }\n");
+					body.append(indent).append("} else {\n");
+					if (!booleanMode && materializedRowLimit() >= 0L) {
+						body.append(indent)
+								.append("    try { ")
+								.append(armFirst)
+								.append("(); }\n")
+								.append(indent)
+								.append("    catch (RowLimitReached stop) {\n")
+								.append(indent)
+								.append("        if (lgrep")
+								.append(groupId)
+								.append(" != null) lgrep")
+								.append(groupId)
+								.append(".abandon();\n")
+								.append(indent)
+								.append("        throw stop;\n")
+								.append(indent)
+								.append("    }\n");
+					} else {
+						body.append(indent)
+								.append("    ")
+								.append(armRun.replace("\n" + indent, "\n" + indent + "    "));
+					}
+					body.append(indent)
+							.append("    if (lgrep")
+							.append(groupId)
+							.append(" != null) lgrep")
+							.append(groupId)
+							.append(".complete();\n");
+					body.append(indent).append("}\n");
+				} else {
+					body.append(indent).append(armRun);
+				}
+				body.append(indent).append("if (!").append(flag).append(") {\n");
 				for (int i = 0; i < restoreColumns.length; i++) {
 					body.append(indent)
 							.append("    v")
@@ -10105,7 +10525,13 @@ final class LmdbNativeKernelEmitter {
 						.append(compatible)
 						.append(") {\n");
 				for (int i = 0; i < lexical.problemCols.length; i++) {
-					rightTerminal.append("%I%    v")
+					rightTerminal.append("%I%    long ")
+							.append(prefix)
+							.append('r')
+							.append(i)
+							.append(" = v")
+							.append(lexical.problemCols[i])
+							.append(";\n%I%    v")
 							.append(lexical.problemCols[i])
 							.append(" = ")
 							.append(prefix)
@@ -10113,7 +10539,17 @@ final class LmdbNativeKernelEmitter {
 							.append(i)
 							.append(";\n");
 				}
-				rightTerminal.append("%I%    ").append(nextTemplate).append("\n%I%}");
+				rightTerminal.append("%I%    try {\n%I%        ").append(nextTemplate).append("\n%I%    } finally {\n");
+				for (int i = 0; i < lexical.problemCols.length; i++) {
+					rightTerminal.append("%I%        v")
+							.append(lexical.problemCols[i])
+							.append(" = ")
+							.append(prefix)
+							.append('r')
+							.append(i)
+							.append(";\n");
+				}
+				rightTerminal.append("%I%    }\n%I%}");
 				String rightFirst = emitPipeline(lexical.right, rightTerminal.toString(), booleanMode);
 
 				StringBuilder leftTerminal = new StringBuilder(prefix).append("Exists = false;\n");
@@ -10154,13 +10590,19 @@ final class LmdbNativeKernelEmitter {
 							.append(lexical.problemCols[i])
 							.append(" = -1L;\n");
 				}
+				boolean scopedRowLimit = !booleanMode && materializedRowLimit() >= 0L;
+				String restoreIndent = scopedRowLimit ? indent + "    " : indent;
 				if (booleanMode) {
 					body.append(indent).append("boolean accepted = ").append(leftFirst).append("();\n");
+				} else if (scopedRowLimit) {
+					body.append(indent).append("try {\n");
+					body.append(restoreIndent).append(leftFirst).append("();\n");
+					body.append(indent).append("} finally {\n");
 				} else {
 					body.append(indent).append(leftFirst).append("();\n");
 				}
 				for (int i = 0; i < lexical.problemCols.length; i++) {
-					body.append(indent)
+					body.append(restoreIndent)
 							.append('v')
 							.append(lexical.problemCols[i])
 							.append(" = ")
@@ -10171,18 +10613,30 @@ final class LmdbNativeKernelEmitter {
 				}
 				if (booleanMode) {
 					body.append(indent).append("if (accepted) { return true; }\n");
+				} else if (scopedRowLimit) {
+					body.append(indent).append("}\n");
 				}
 			} else if (node instanceof Exists) {
 				Exists exists = (Exists) node;
 				// Boolean helper methods append their common `return false` epilogue. Keep the success return inside a
 				// conditional so a straight-line final node (BindAlias/EnumerateEntry) does not make that epilogue
 				// statically unreachable to Janino. For looping probes the generated behavior is identical.
-				String witness = emitPipeline(exists.pipeline, "if (true) { return true; }", true);
+				Probe tail = exists.presenceTail();
+				String witness;
+				if (tail == null) {
+					witness = emitPipeline(exists.pipeline, "if (true) { return true; }", true) + "()";
+				} else {
+					String test = presenceTest(boundRunCursor(tail), tail);
+					int end = exists.pipeline.size() - 1;
+					witness = end == 0 ? test
+							: emitPipeline(exists.pipeline,
+									"if (" + test + ") { return true; }", true, false, end) + "()";
+				}
 				body.append(indent)
 						.append("if (")
 						.append(exists.negated ? "!" : "")
 						.append(witness)
-						.append("()) {\n")
+						.append(") {\n")
 						.append(next(nextTemplate, indent + "    "))
 						.append(indent)
 						.append("}\n");
@@ -10231,11 +10685,19 @@ final class LmdbNativeKernelEmitter {
 						.append(build.payloadCols.length)
 						.append(", ")
 						.append(build.maxRows)
-						.append(");\n")
+						.append(", context.hashBuildMemory);\n")
 						.append(indent)
 						.append(first)
-						.append("();\n")
-						.append(next(nextTemplate, indent));
+						.append("();\n");
+				if (telemetryEnabled()) {
+					body.append(indent)
+							.append("workCounters.recordBuild(")
+							.append(kernel.operatorOrdinal(build))
+							.append(", t")
+							.append(build.tableId)
+							.append(");\n");
+				}
+				body.append(next(nextTemplate, indent));
 			} else if (node instanceof HashProbe) {
 				HashProbe probe = (HashProbe) node;
 				for (int i = 0; i < probe.keys.length; i++) {
@@ -10348,7 +10810,7 @@ final class LmdbNativeKernelEmitter {
 						.append(");\n")
 						.append(next(nextTemplate, indent));
 			} else if (node instanceof PathExpand) {
-				emitPathExpand(body, (PathExpand) node, nextTemplate, indent);
+				emitPathExpand(body, (PathExpand) node, nextTemplate, indent, foldRun);
 			} else {
 				throw new IllegalStateException("unknown IR node " + node.getClass().getSimpleName());
 			}
@@ -10421,12 +10883,121 @@ final class LmdbNativeKernelEmitter {
 			body.append(indent).append("}\n");
 		}
 
-		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent) {
-			StringBuilder contexts = new StringBuilder("new long[]{");
-			for (int i = 0; i < path.contexts.length; i++) {
-				contexts.append(i == 0 ? "" : ", ").append(path.contexts[i].token());
+		private static String closedRunCount(ProbeClose close, boolean booleanMode) {
+			String view = (close.dynamic ? "dy" : "a") + close.adjacency;
+			String predicate = close.dynamic ? close.predicate.token() + ", " : "";
+			return "KernelRuntime.closedRunCount(" + view + ", " + close.key.token() + ", " + predicate
+					+ close.target.token() + ", " + close.seek + ", " + (close.multiplicity && !booleanMode)
+					+ ", cancel)";
+		}
+
+		private void emitCountedProbe(StringBuilder body, String indent, int adjacency, Operand key, boolean optional,
+				String nextTemplate) {
+			body.append(indent)
+					.append("long matches = KernelRuntime.completeRunCount(a")
+					.append(adjacency)
+					.append(", ")
+					.append(key.token())
+					.append(");\n");
+			emitWeightedContinuation(body, indent, optional ? "Math.max(1L, matches)" : "matches", nextTemplate);
+		}
+
+		private void emitWeightedContinuation(StringBuilder body, String indent, String count, String nextTemplate) {
+			body.append(indent).append("if (").append(count).append(" > 0L) {\n");
+			emitWeightedCount(body, indent + "    ", count, nextTemplate);
+			body.append(indent).append("}\n");
+		}
+
+		private void emitWeightedCount(StringBuilder body, String indent, String count, String nextTemplate) {
+			body.append(indent)
+					.append("if ((++pollTick & 1023) == 0) KernelRuntime.checkCancelled(cancel);\n")
+					.append(indent)
+					.append("countWeights.enter(")
+					.append(count)
+					.append(");\n")
+					.append(indent)
+					.append("try {\n")
+					.append(next(nextTemplate, indent + "    "))
+					.append(indent)
+					.append("} finally {\n")
+					.append(indent)
+					.append("    countWeights.leave();\n")
+					.append(indent)
+					.append("}\n");
+		}
+
+		private void emitCountedLeftGroup(StringBuilder body, String indent, LeftGroup group, String nextTemplate) {
+			var join = LmdbNativeKernelIr.countedJoin(kernel, group);
+			if (join != null) {
+				usesRunCounts = true;
+				if (telemetryEnabled()) {
+					body.append(indent).append("workCounters.recordOptionalArmOpen();\n");
+				}
+				body.append(indent)
+						.append("long matches = runCounts.optionalJoin(")
+						.append(boundRunCursor(join.first()))
+						.append(", ")
+						.append(join.first().key.token())
+						.append(", a")
+						.append(join.second().adjacency)
+						.append(", cancel);\n");
+				emitWeightedCount(body, indent, "matches", nextTemplate);
+				return;
 			}
-			contexts.append('}');
+			int site = countedLeftGroupSites++;
+			String mark = "armWeightMark" + site;
+			String count = "armCount" + site;
+			String arm = emitPipeline(group.arm, count + " = countWeights.addSince(" + mark + ", " + count + ");",
+					false);
+			body.append(indent)
+					.append(mark)
+					.append(" = countWeights.mark();\n")
+					.append(indent)
+					.append(count)
+					.append(" = 0L;\n");
+			if (telemetryEnabled()) {
+				body.append(indent).append("workCounters.recordOptionalArmOpen();\n");
+			}
+			body.append(indent).append(arm).append("();\n");
+			emitWeightedCount(body, indent, count + " == 0L ? 1L : " + count, nextTemplate);
+		}
+
+		private int emitPathContexts(StringBuilder body, String indent, PathExpand path, boolean weighted) {
+			int site = pathSites.size();
+			pathSites.add(new PathSite(path.contexts.length, weighted));
+			for (int i = 0; i < path.contexts.length; i++) {
+				body.append(indent)
+						.append("pathContexts")
+						.append(site)
+						.append('[')
+						.append(i)
+						.append("] = ")
+						.append(path.contexts[i].token())
+						.append(";\n");
+			}
+			return site;
+		}
+
+		private void emitPathExpand(StringBuilder body, PathExpand path, String nextTemplate, String indent,
+				boolean weighted) {
+			int site = emitPathContexts(body, indent, path, weighted);
+			String pathContexts = "pathContexts" + site;
+			if (weighted) {
+				body.append(indent)
+						.append("long endpoints = pathCount")
+						.append(site)
+						.append(".completeCount(a")
+						.append(path.adjacency)
+						.append(", ")
+						.append(path.source.token())
+						.append(", ")
+						.append(path.minHops)
+						.append(", ")
+						.append(pathContexts)
+						.append(", cancel);\n");
+				emitWeightedContinuation(body, indent, "endpoints", nextTemplate);
+				return;
+			}
 			body.append(indent)
 					.append("{\n")
 					.append(indent)
@@ -10437,7 +11008,7 @@ final class LmdbNativeKernelEmitter {
 					.append(", ")
 					.append(path.minHops)
 					.append(", ")
-					.append(contexts)
+					.append(pathContexts)
 					.append(", cancel);\n");
 			beginCursorScope(body, indent + "    ");
 			body.append(indent)

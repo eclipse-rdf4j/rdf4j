@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -76,7 +77,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 				: new NativeBindingSetExtensionStep(arg, assignments.toArray(Assignment[]::new));
 	}
 
-	private static boolean matchesGroupBinding(ExtensionElem extensionElem, Group group) {
+	static boolean matchesGroupBinding(ExtensionElem extensionElem, Group group) {
 		for (GroupElem groupElem : group.getGroupElements()) {
 			if (extensionElem.getName().equals(groupElem.getName())
 					&& extensionElem.getExpr().equals(groupElem.getOperator())) {
@@ -91,8 +92,47 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 		this.assignments = assignments;
 	}
 
+	/** Projection aliases are total row transfers and can run after ranking on other columns. */
+	QueryEvaluationStep rewriteOrderPreservingInput(String[] orderBindings,
+			UnaryOperator<QueryEvaluationStep> rewrite) {
+		for (Assignment assignment : assignments) {
+			if (!(assignment.expression() instanceof Var) && !(assignment.expression() instanceof ValueConstant)) {
+				return null;
+			}
+			for (String name : orderBindings) {
+				if (name.equals(assignment.name())) {
+					return null;
+				}
+			}
+		}
+		QueryEvaluationStep input = rewrite.apply(arg);
+		return input == null ? null : new NativeBindingSetExtensionStep(input, assignments);
+	}
+
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, false, demand);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, true, demand);
+	}
+
+	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical, NativeRowDemand demand) {
+		if (!(arg instanceof NativeResultStep nativeStep)) {
+			return null;
+		}
 		int operations = 0;
 		for (Assignment assignment : assignments) {
 			if (assignment.operations() < 0) {
@@ -100,9 +140,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			}
 			operations = Math.addExact(operations, assignment.operations());
 		}
-		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
-				? nativeStep.physicalPlan(bindings)
-				: null;
+		NativePhysicalResultPlan child = boundedLexical ? nativeStep.boundedLexicalPlan(bindings, demand)
+				: nativeStep.physicalPlan(bindings, demand);
 		return child == null ? null : physicalResult(child, operations);
 	}
 
@@ -158,7 +197,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 					NativePhysicalOutputEvidence.Domain.RDF_TERM, NativeAggregateResultDemand.FULL_VALUE,
 					List.of(NativeResultCell.State.BOUND));
 		}
-		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
+		if (expression instanceof FunctionCall function && LmdbNativeFunctionLibrary.entry(function) != null
+				&& FN.STRING_LENGTH.stringValue().equals(function.getURI())
 				&& function.getArgs().size() == 1) {
 			NativePhysicalOutputEvidence.Column argument = outputColumn(function.getArgs().getFirst(), columns,
 					definition);
@@ -183,7 +223,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 		if (expression instanceof Var || expression instanceof ValueConstant) {
 			return 1;
 		}
-		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
+		if (expression instanceof FunctionCall function && LmdbNativeFunctionLibrary.entry(function) != null
+				&& FN.STRING_LENGTH.stringValue().equals(function.getURI())
 				&& function.getArgs().size() == 1) {
 			int child = physicalOperations(function.getArgs().get(0));
 			return child < 0 ? -1 : Math.addExact(1, child);
@@ -197,10 +238,15 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		if (requiresPhysicalResults()) {
-			return NativeResultSteps.rdf(evaluateNative(bindings));
+			return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 		}
-		CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+		CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
 		return new ExtensionIteration(delegate, assignments, NativeExecutionContextCarrier.contextOf(delegate));
 	}
 
@@ -211,7 +257,12 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings);
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings, demand);
 		return NativeResultSteps.map(delegate, source -> {
 			Map<String, Integer> indices = new LinkedHashMap<>();
 			for (int index = 0; index < source.schema().size(); index++) {
@@ -242,6 +293,11 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 	}
 
 	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		LmdbNativeStrategyPreview.inspect(arg, demand);
+	}
+
+	@Override
 	public String nativePhysicalPlan() {
 		String inner = arg instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: arg.getClass().getSimpleName();
@@ -267,7 +323,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			return (row, execution) -> NativeResultCell.term(constant.getValue());
 		}
 		ValueFactory factory = strategy.valueFactory();
-		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
+		if (expression instanceof FunctionCall function && LmdbNativeFunctionLibrary.entry(function) != null
+				&& FN.STRING_LENGTH.stringValue().equals(function.getURI())
 				&& function.getArgs().size() == 1) {
 			PhysicalEvaluator input = physicalEvaluator(function.getArgs().get(0), strategy, context);
 			return (row, execution) -> {
@@ -439,6 +496,12 @@ interface NativeBindingSetValueEvaluator {
 	default NativeValueOutcome evaluate(BindingSet bindings, NativeExecutionContext executionContext) {
 		return evaluate(bindings);
 	}
+
+	/** ORDER BY treats both unbound values and expression errors as a missing key. */
+	default Value evaluateOrNull(BindingSet bindings, NativeExecutionContext executionContext) {
+		NativeValueOutcome outcome = evaluate(bindings, executionContext);
+		return outcome.isBound() ? outcome.value() : null;
+	}
 }
 
 /** Value-led semantic compiler independent of LMDB id availability. */
@@ -457,7 +520,7 @@ final class NativeBindingSetValueCompiler {
 		if (!descriptor.shareableAcrossEvaluations()) {
 			return new EvaluationScopedValueEvaluator(descriptor, strategy, context);
 		}
-		QueryValueEvaluationStep valueStep = strategy.precompile(expression, context);
+		QueryValueEvaluationStep valueStep = descriptor.precompileValue(strategy, context);
 		return new NativeBindingSetValueEvaluator() {
 			@Override
 			public NativeValueOutcome evaluate(BindingSet bindings) {
@@ -466,13 +529,26 @@ final class NativeBindingSetValueCompiler {
 
 			@Override
 			public NativeValueOutcome evaluate(BindingSet bindings, NativeExecutionContext executionContext) {
+				try {
+					return NativeValueOutcome.bound(readValue(bindings, executionContext));
+				} catch (ValueExprEvaluationException e) {
+					return NativeValueOutcome.ERROR;
+				}
+			}
+
+			@Override
+			public Value evaluateOrNull(BindingSet bindings, NativeExecutionContext executionContext) {
+				try {
+					return readValue(bindings, executionContext);
+				} catch (ValueExprEvaluationException e) {
+					return null;
+				}
+			}
+
+			private Value readValue(BindingSet bindings, NativeExecutionContext executionContext) {
 				SyntheticValueSource source = executionContext == null ? null : executionContext.evaluationSource();
 				try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(source)) {
-					try {
-						return NativeValueOutcome.bound(valueStep.evaluate(bindings));
-					} catch (ValueExprEvaluationException e) {
-						return NativeValueOutcome.ERROR;
-					}
+					return valueStep.evaluate(bindings);
 				}
 			}
 		};

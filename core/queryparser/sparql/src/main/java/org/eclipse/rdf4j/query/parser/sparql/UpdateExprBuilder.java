@@ -15,10 +15,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.algebra.Add;
 import org.eclipse.rdf4j.query.algebra.AnnotationTripleRef;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -82,6 +84,15 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 	 */
 	public UpdateExprBuilder(ValueFactory valueFactory) {
 		super(valueFactory);
+	}
+
+	public UpdateExprBuilder(ValueFactory valueFactory, QueryParseOptions options) {
+		super(valueFactory, options);
+	}
+
+	UpdateExprBuilder(ValueFactory valueFactory, QueryParseOptions options,
+			Supplier<ServiceQuerySource> sharedServiceQuerySource) {
+		super(valueFactory, options, sharedServiceQuerySource);
 	}
 
 	@Override

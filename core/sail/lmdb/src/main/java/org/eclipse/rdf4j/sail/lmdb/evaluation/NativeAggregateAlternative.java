@@ -27,6 +27,34 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 		return null;
 	}
 
+	/** The prepared recipe emits complete RDF aggregate rows and can be opened by the physical group dispatcher. */
+	default boolean supportsPhysicalResult() {
+		return false;
+	}
+
+	/** An algorithm that is offered only when its exact invocation can be prepared and quoted. */
+	interface PreparedOnly extends NativeAggregateAlternative {
+		@Override
+		default boolean supportsPhysicalResult() {
+			return true;
+		}
+
+		@Override
+		default LmdbNativeWork estimateWork(NativeLmdbQuerySource source) {
+			return LmdbNativeWork.UNKNOWN;
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			throw new IllegalStateException("A prepared native aggregate invocation is required");
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
+			return evaluate(bindings);
+		}
+	}
+
 	interface Prepared extends NativeAggregatePhysicalPlan.Producer {
 		LmdbNativeWork estimateWork();
 
@@ -44,6 +72,11 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 	/** Exact execution does not imply a complete physical cost or bounded-retention proof. */
 	static Prepared unpriced(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener) {
+		return prepared(row, work, target, tag, opener, null, null);
+	}
+
+	static Prepared prepared(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener,
+			NativeAggregatePhysicalPlan.Retention retention, NativeAggregatePhysicalPlan.Work physicalWork) {
 		long evaluationId = row.cancellation.evaluationId();
 		return new Prepared() {
 			@Override
@@ -53,17 +86,17 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 			@Override
 			public NativeAggregatePhysicalPlan.Retention retention() {
-				return null;
+				return retention;
 			}
 
 			@Override
 			public NativeAggregatePhysicalPlan.Work quote(RowState row) {
-				return null;
+				return physicalWork;
 			}
 
 			@Override
 			public String properties() {
-				return "EXACT_NATIVE[physicalFeatures=UNKNOWN]";
+				return physicalWork == null ? "EXACT_NATIVE[physicalFeatures=UNKNOWN]" : "EXACT_NATIVE[" + tag + ']';
 			}
 
 			@Override
@@ -87,11 +120,25 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 	/** Exact visible plane metadata bounds a root sweep without decoding or enumerating its rows. */
 	static LmdbNativeWork rootSweep(NativeLmdbQuerySource source, boolean outgoing, long predicate) throws IOException {
+		RootSweep sweep = rootSweepCounts(source, outgoing, predicate);
+		return sweep == null ? LmdbNativeWork.UNKNOWN : sweep.work();
+	}
+
+	record RootSweep(int planes, double roots) {
+		LmdbNativeWork work() {
+			double mergeLevels = Math.log(Math.max(1, planes)) / Math.log(2D);
+			// Root decode, grouping update, bounded merge and final output. Distinct roots may overlap across planes.
+			return LmdbNativeWork.between(planes + roots, planes + roots * (3D + mergeLevels));
+		}
+	}
+
+	static RootSweep rootSweepCounts(NativeLmdbQuerySource source, boolean outgoing, long predicate)
+			throws IOException {
 		NativeCancellationToken cancellation = NativeCancellationToken.forSource(source);
 		try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 				NativeLmdbQuerySource.WildcardAdjacency planes = probe.wildcardAdjacency(outgoing)) {
 			if (planes == null) {
-				return LmdbNativeWork.UNKNOWN;
+				return null;
 			}
 			double roots = 0D;
 			for (int index = 0; index < planes.predicateCount(); index++) {
@@ -103,14 +150,11 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 				planes.bind(index);
 				long count = planes.keyCount();
 				if (count < 0L) {
-					return LmdbNativeWork.UNKNOWN;
+					return null;
 				}
 				roots += count;
 			}
-			double planesWork = planes.predicateCount();
-			double mergeLevels = Math.log(Math.max(1, planes.predicateCount())) / Math.log(2D);
-			// Root decode, grouping update, bounded merge and final output. Distinct roots may overlap across planes.
-			return LmdbNativeWork.between(planesWork + roots, planesWork + roots * (3D + mergeLevels));
+			return new RootSweep(planes.predicateCount(), roots);
 		}
 	}
 }

@@ -20,6 +20,10 @@
 # Unified diffs contain literal context markers followed by source indentation.
 core/queryparser/sparql/JavaCC/patches/*.diff -whitespace
 
+# The generated notices page embeds upstream license text verbatim.
+tools/workbench/src/main/webapp/legal/third-party-notices.html -text -whitespace
+tools/workbench/src/main/webapp/legal/third-party-*.json text eol=lf
+
 # dos batch files should retain windows line endings
 *.bat text eol=crlf
 

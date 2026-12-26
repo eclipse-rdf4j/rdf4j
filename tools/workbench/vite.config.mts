@@ -14,6 +14,7 @@ import { rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+import { createLicenseInventory } from "./scripts/license-bundle-inventory.mjs";
 
 /**
  * Builds the React graph explorer island into target/frontend, next to the classic scripts emitted by
@@ -25,6 +26,13 @@ import { defineConfig, type Plugin } from "vite";
  */
 const frontendRoot = fileURLToPath(new URL("./src/main/frontend", import.meta.url));
 const outDir = fileURLToPath(new URL("./target/frontend", import.meta.url));
+const noticeInventoryPath = process.env.RDF4J_NPM_NOTICE_INVENTORY;
+const licenseInventory = noticeInventoryPath
+  ? createLicenseInventory({
+      projectRoot: fileURLToPath(new URL(".", import.meta.url)),
+      outputFile: noticeInventoryPath,
+    })
+  : undefined;
 
 /**
  * target/frontend is shared with the classic tsc output, so Vite must not empty it (emptyOutDir: false). Instead the
@@ -51,7 +59,7 @@ function cleanExplorerOutput(): Plugin {
 export default defineConfig({
   root: frontendRoot,
   base: "./",
-  plugins: [cleanExplorerOutput(), react()],
+  plugins: [cleanExplorerOutput(), react(), licenseInventory?.mainPlugin],
   build: {
     outDir,
     emptyOutDir: false,
@@ -77,6 +85,7 @@ export default defineConfig({
     },
   },
   worker: {
+    plugins: () => licenseInventory ? [licenseInventory.workerPlugin()] : [],
     format: "es",
     rollupOptions: {
       output: {
@@ -90,7 +99,17 @@ export default defineConfig({
     strictPort: true,
     open: "/dev/index.html",
     proxy: {
-      "/rdf4j-workbench": "http://127.0.0.1:8080",
+      "/rdf4j-workbench": {
+        target: "http://127.0.0.1:8080",
+        // The CSRF cookie is scoped to /rdf4j-workbench, so the dev page (/dev/index.html) cannot read it to send the
+        // token header itself. The browser still sends the cookie to the proxy, which copies it into the header.
+        configure(proxy) {
+          proxy.on("proxyReq", (proxyRequest, request) => {
+            const token = /(?:^|;\s*)rdf4j-workbench-csrf=([0-9a-f]{64})/.exec(request.headers.cookie ?? "")?.[1];
+            if (token && !request.headers["x-rdf4j-csrf-token"]) proxyRequest.setHeader("X-RDF4J-CSRF-Token", token);
+          });
+        },
+      },
       "/rdf4j-server": "http://127.0.0.1:8080",
     },
   },

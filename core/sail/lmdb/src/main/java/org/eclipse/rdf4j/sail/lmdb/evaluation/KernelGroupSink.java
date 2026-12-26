@@ -55,11 +55,15 @@ public final class KernelGroupSink implements AutoCloseable {
 		store = new NativeCountGroupStore(groupWidth, distinct,
 				id -> id == 0L ? -1L : context.hooks == null ? id : context.hooks.keySemantics().canonicalTermKey(id),
 				context.cancellation, context.groupMemoryLedger());
+		if (!NativeExecutionContext.aggregateSpillAllowed()) {
+			store.residentOnly();
+		}
 		if (orderKeys != null)
 			store.unorderedOutput();
 		order = orderKeys == null ? null
 				: new KernelOrderSink(row.length, orderKeys, descending,
-						valueOrder ? context.hooks : null, context.cancellation, offset, limit);
+						valueOrder ? context.hooks : null, context.cancellation, offset, limit,
+						context.groupMemoryLedger());
 	}
 
 	public void add(long[] groupIds, long[] inputs, long weight) {

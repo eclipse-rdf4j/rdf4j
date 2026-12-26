@@ -15,8 +15,9 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
-/** Reference-counted ownership for one physical allocation shared by immutable base generations. */
+/** Reference-counted ownership for one physical allocation shared by immutable adjacency structures. */
 final class LmdbAdjacencySharedCharge implements AutoCloseable {
 
 	private final Charge charge;
@@ -26,21 +27,43 @@ final class LmdbAdjacencySharedCharge implements AutoCloseable {
 		this.charge = Objects.requireNonNull(charge, "charge");
 	}
 
+	/** Becomes the first shared owner of a slice of an existing workspace charge. */
+	LmdbAdjacencySharedCharge(Charge workspace, long bytes) {
+		this.charge = workspace.split(bytes);
+	}
+
 	long bytes() {
 		return charge.bytes();
 	}
 
 	void retain() {
+		if (!tryRetain()) {
+			throw new IllegalStateException("shared memory charge already released");
+		}
+	}
+
+	boolean tryRetain() {
 		long current;
 		do {
 			current = references.get();
 			if (current <= 0) {
-				throw new IllegalStateException("shared memory charge already released");
+				return false;
 			}
 			if (current == Long.MAX_VALUE) {
 				throw new IllegalStateException("shared memory charge reference count overflow");
 			}
 		} while (!references.compareAndSet(current, current + 1));
+		return true;
+	}
+
+	/** Reclassifies the charge for the remaining owners while the caller still holds its reference. */
+	void closeReclassifying(MemoryKind retainedKind) {
+		if (references.compareAndSet(1, 0)) {
+			charge.close();
+			return;
+		}
+		charge.reclassify(retainedKind);
+		close();
 	}
 
 	@Override

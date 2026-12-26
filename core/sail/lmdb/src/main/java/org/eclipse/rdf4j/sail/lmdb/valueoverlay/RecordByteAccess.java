@@ -21,6 +21,11 @@ interface RecordByteAccess {
 
 	int byteAt(int index);
 
+	/** Returns an unsigned byte or -1 at and beyond the end. Invalid accesses inside the record still fail. */
+	default int byteAtOrEnd(int index) {
+		return index >= length() ? -1 : byteAt(index);
+	}
+
 	default void copy(int from, byte[] target, int offset, int count) {
 		Objects.checkFromIndexSize(from, count, length());
 		Objects.checkFromIndexSize(offset, count, target.length);

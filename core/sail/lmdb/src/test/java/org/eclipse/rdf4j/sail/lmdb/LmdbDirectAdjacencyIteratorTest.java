@@ -14,7 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -120,6 +126,63 @@ class LmdbDirectAdjacencyIteratorTest {
 		assertThat(iterator.next()[TripleIndex.OBJ_IDX]).isEqualTo(30);
 		assertThat(iterator.next()[TripleIndex.OBJ_IDX]).isEqualTo(40);
 		assertThat(iterator.next()).isNull();
+	}
+
+	@Test
+	void cachedMatchingEdgeChargesTheSharedBudgetOnce() {
+		CursorCancellation owner = mock(CursorCancellation.class);
+		when(owner.forWorker()).thenReturn(owner);
+		when(owner.transferToWorker()).thenReturn(owner);
+		try (var iterator = new LmdbDirectAdjacencyIterator()) {
+			iterator.init(null, catalog, contexts, handle, KEY, PRED, -1, LmdbDirectAdjacencyIterator.BY_SUBJECT,
+					"direct", owner);
+			assertThat(iterator.next()).isNotNull();
+			clearInvocations(owner);
+
+			assertThat(iterator.next()[TripleIndex.CONTEXT_IDX]).isEqualTo(G1);
+			verify(owner).poll();
+			verify(owner, never()).checkpoint();
+		}
+	}
+
+	@Test
+	void boundMatchChargesEachReturnedRowToTheWorker() {
+		var cancellation = mock(CursorCancellation.class);
+		var worker = mock(CursorCancellation.class);
+		when(cancellation.forWorker()).thenReturn(cancellation);
+		when(cancellation.transferToWorker()).thenReturn(worker);
+		when(worker.transferToWorker()).thenReturn(worker);
+		try (var iterator = new LmdbDirectAdjacencyIterator()) {
+			iterator.initBoundNeighbor(null, catalog, contexts, handle, KEY, PRED, 10, -1,
+					LmdbDirectAdjacencyIterator.BY_SUBJECT, "direct", cancellation);
+			clearInvocations(cancellation);
+			assertThat(iterator.nextBoundMatch()).isTrue();
+			verify(worker).poll();
+			clearInvocations(worker);
+			assertThat(iterator.nextBoundMatch()).isTrue();
+			verify(worker).poll();
+			verify(cancellation, never()).poll();
+			assertThat(iterator.nextBoundMatch()).isFalse();
+		}
+	}
+
+	@Test
+	void exhaustedSelectionRejectsCancellationBeforeAndAfterReuse() {
+		try (var iterator = new LmdbDirectAdjacencyIterator()) {
+			iterator.init(null, catalog, contexts, handle, KEY, PRED, G1, LmdbDirectAdjacencyIterator.BY_SUBJECT,
+					"direct");
+			long exhausted = iterator.cancellationGeneration();
+			assertThat(iterator.fill(new long[12], 3)).isEqualTo(2);
+			assertThat(iterator.requestCancellation(exhausted)).isFalse();
+			assertThat(iterator.next()).isNull();
+
+			iterator.init(null, catalog, contexts, handle, KEY, PRED, G2, LmdbDirectAdjacencyIterator.BY_SUBJECT,
+					"direct");
+			assertThat(iterator.requestCancellation(exhausted)).isFalse();
+			assertThat(iterator.next()[TripleIndex.CONTEXT_IDX]).isEqualTo(G2);
+			assertThat(iterator.next()).isNull();
+			assertThat(iterator.requestCancellation()).isFalse();
+		}
 	}
 
 	@Test

@@ -124,12 +124,13 @@ class LmdbValueIdentityTest {
 				}
 			};
 			retire(store, oldId);
-			awaitCollection(source.collected);
+			awaitReclamationEligibility(store, source.collected);
 			// No Sail coordinator owns this standalone dictionary; reclaim the released cohort explicitly.
 			store.completeStoreInitialization(unusedCandidatesWithoutStatementReferences -> {
 				// This standalone dictionary has no external statement references.
 			});
-			store.reclaimPersistedUnusedIdsBatch(4096);
+			assertTrue(store.reclaimPersistedUnusedIdsBatch(4096) > 0,
+					"The retired dictionary cohort must be physically reclaimed before checking ID reuse");
 			store.startTransaction(true);
 			assertEquals(oldId, store.storeValue(VF.createBNode("cache-replacement")),
 					"The late completion must address an actually reassigned native compound ID");
@@ -194,12 +195,13 @@ class LmdbValueIdentityTest {
 			comparison.start();
 			await(comparedRevision);
 			retire(store, oldId);
-			awaitCollection(source.collected);
+			awaitReclamationEligibility(store, source.collected);
 			// No Sail coordinator owns this standalone dictionary; reclaim the released cohort explicitly.
 			store.completeStoreInitialization(unusedCandidatesWithoutStatementReferences -> {
 				// This standalone dictionary has no external statement references.
 			});
-			store.reclaimPersistedUnusedIdsBatch(4096);
+			assertTrue(store.reclaimPersistedUnusedIdsBatch(4096) > 0,
+					"The retired dictionary cohort must be physically reclaimed before checking ID reuse");
 			store.startTransaction(true);
 			try {
 				long replacementId = store.storeValue(shape.payload("replacement"));
@@ -342,21 +344,22 @@ class LmdbValueIdentityTest {
 		store.commit();
 	}
 
-	private void awaitCollection(CountDownLatch collected) throws Exception {
+	private void awaitReclamationEligibility(ValueStore store, CountDownLatch collected) throws Exception {
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
 		while (collected.getCount() != 0 && System.nanoTime() < deadline) {
 			System.gc();
 			collected.await(100, TimeUnit.MILLISECONDS);
 		}
 		assertEquals(0, collected.getCount(), "The initialized model must release its retired Lazy cohort");
-		CountDownLatch cleanup = new CountDownLatch(1);
-		cleaner.register(new Object(), cleanup::countDown);
+		// Cleaner callbacks for the same referent have no ordering guarantee. Observe the store's actual
+		// retirement publication before asking it to reclaim the cohort and reuse its dictionary IDs.
 		deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
-		while (cleanup.getCount() != 0 && System.nanoTime() < deadline) {
+		while (store.hasCleanupValueProtection() && System.nanoTime() < deadline) {
 			System.gc();
-			cleanup.await(100, TimeUnit.MILLISECONDS);
+			Thread.yield();
 		}
-		assertEquals(0, cleanup.getCount(), "The cleaner must finish the dictionary cohort retirement");
+		assertFalse(store.hasCleanupValueProtection(),
+				"The store must release retired value protection before reclaiming the dictionary cohort");
 	}
 
 	private static void await(CountDownLatch latch) {

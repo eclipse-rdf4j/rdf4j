@@ -80,6 +80,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
@@ -1101,7 +1102,7 @@ class LmdbSnapshotValueLifetimeTest {
 	void readCommittedObservedResultCanFinishWithinGrowthGrace(@TempDir File dataDir) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
 				.setForceSync(true)
-				.setTripleDBSize(TRIPLE_STORE_GROWTH_MAP_SIZE)
+				.setTripleDBSize(4L * 1024L * 1024L)
 				.setValueDBSize(128L * 1024L * 1024L)
 				.setMapGrowthThreshold(TRIPLE_STORE_GROWTH_THRESHOLD)
 				.setMapGrowthReadDrainTimeoutMillis(30_000)
@@ -1123,8 +1124,9 @@ class LmdbSnapshotValueLifetimeTest {
 			TripleStore tripleStore = tripleStoreOf(store);
 			long initialMapSize = mapSize(tripleStore);
 			MapGrowthMetrics.Snapshot beforeGrowth = store.getBackingStore().growthMetricsSnapshot();
-			try (SailConnection reader = store.getConnection();
-					ExecutorService writers = Executors.newSingleThreadExecutor()) {
+			// Release the reader before joining the writer if an assertion fails during reader drain.
+			try (ExecutorService writers = Executors.newSingleThreadExecutor();
+					SailConnection reader = store.getConnection()) {
 				reader.begin(IsolationLevels.READ_COMMITTED);
 				try (CloseableIteration<? extends Statement> observed = reader.getStatements(null, observedPredicate,
 						null, false)) {
@@ -1135,12 +1137,9 @@ class LmdbSnapshotValueLifetimeTest {
 					Future<String> writer = writers.submit(() -> {
 						try (SailConnection connection = store.getConnection()) {
 							connection.begin(IsolationLevels.SNAPSHOT);
+							// The map-sized namespace alone requires hard capacity. Keep one statement for retained
+							// publication coverage without spending the test deadline on bulk spill I/O.
 							String namespace = addTripleStoreHardGrowthDemand(connection, tripleStore);
-							for (int i = 0; i < 25_000; i++) {
-								connection.addStatement(
-										VF.createIRI("urn:snapshot-lifetime:grace:growth:" + i), growthPredicate,
-										VF.createLiteral("growth"));
-							}
 							connection.addStatement(publishedSubject, growthPredicate, VF.createLiteral("published"));
 							writesBuffered.countDown();
 							connection.commit();
@@ -1511,10 +1510,21 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 	}
 
-	@Test
+	private enum FirstObject {
+		MATCH,
+		OTHER_PREDICATE,
+		IRI,
+		LITERAL
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, MATCH", "false, OTHER_PREDICATE", "false, IRI",
+			"true, MATCH", "true, OTHER_PREDICATE", "true, IRI", "true, LITERAL" })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void firstTermQueryAfterDictionaryGrowthReplaysCompleteUnobservedSnapshot(@TempDir File dataDir) throws Exception {
+	void firstTermQueryAfterDictionaryGrowthReplaysCompleteUnobservedSnapshot(boolean nativeEvaluation,
+			FirstObject firstObject, @TempDir File dataDir) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEvaluation)
 				.setForceSync(true)
 				.setTripleDBSize(64L * 1024 * 1024)
 				.setValueDBSize(1024L * 1024)
@@ -1522,8 +1532,14 @@ class LmdbSnapshotValueLifetimeTest {
 				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		IRI claims = VF.createIRI("urn:late-term:claims");
-		TripleTerm first = VF.createTripleTerm(VF.createIRI("urn:late-term:first"), PREDICATE,
+		IRI firstSubject = VF.createIRI("urn:late-term:first");
+		Value first = switch (firstObject) {
+		case MATCH -> VF.createTripleTerm(firstSubject, PREDICATE, VF.createLiteral("first"));
+		case OTHER_PREDICATE -> VF.createTripleTerm(firstSubject, VF.createIRI("urn:late-term:other"),
 				VF.createLiteral("first"));
+		case IRI -> firstSubject;
+		case LITERAL -> VF.createLiteral("first");
+		};
 		TripleTerm second = VF.createTripleTerm(VF.createIRI("urn:late-term:second"), PREDICATE,
 				VF.createLiteral("second"));
 		repository.init();
@@ -1559,7 +1575,9 @@ class LmdbSnapshotValueLifetimeTest {
 							subjects.add(result.next().getValue("s"));
 						}
 					}
-					assertEquals(Set.of(first.getSubject(), second.getSubject()), subjects,
+					Set<Value> expected = firstObject == FirstObject.MATCH ? Set.of(firstSubject, second.getSubject())
+							: Set.of(second.getSubject());
+					assertEquals(expected, subjects,
 							"a late dictionary term conflict must replay the complete query and its TripleStore snapshot");
 					assertTrue(store.getBackingStore().growthMetricsSnapshot().replayAccepted() > 0);
 					Set<Value> owners = new HashSet<>();
@@ -1777,6 +1795,17 @@ class LmdbSnapshotValueLifetimeTest {
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
 	void pairedSnapshotAdmissionReleasesBothReaderSlotsWhileWriterOwnsAssociationGate(@TempDir File dataDir)
 			throws Exception {
+		runPairedSnapshotAdmissionWhileWriterOwnsAssociationGate(dataDir, false);
+	}
+
+	@Test
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void pairedSnapshotAdmissionWithAmbientCleanupReader(@TempDir File dataDir) throws Exception {
+		runPairedSnapshotAdmissionWhileWriterOwnsAssociationGate(dataDir, true);
+	}
+
+	private void runPairedSnapshotAdmissionWhileWriterOwnsAssociationGate(File dataDir, boolean holdCleanupReader)
+			throws Exception {
 		AdmissionObservationStore store = new AdmissionObservationStore(dataDir);
 		List<SailDataset> heldSnapshots = new ArrayList<>();
 		ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -1803,6 +1832,15 @@ class LmdbSnapshotValueLifetimeTest {
 			LmdbGcTestMaintenance.awaitPostReady(store);
 			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS),
 					"requested statement and term layouts must finish before paired reader slots are measured");
+			if (holdCleanupReader) {
+				store.holdNextCleanupReader();
+				assertEquals(TxnManager.POOL_SIZE - 2,
+						store.valueStore.getTxnManager().availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+						"the real cleanup worker must hold one ordinary ValueStore slot during fixture preparation");
+			}
+			// Exact paired-reader accounting needs exclusive ownership of ordinary slots; post-ready and index
+			// completion do not wait for the independent asynchronous cleanup worker.
+			store.getBackingStore().stopAsyncValueCleanupForShutdown();
 
 			TxnManager tripleManager = store.tripleStore.getTxnManager();
 			TxnManager valueManager = store.valueStore.getTxnManager();
@@ -1839,8 +1877,6 @@ class LmdbSnapshotValueLifetimeTest {
 			});
 			assertTrue(store.nativeCommitReached.await(5, TimeUnit.SECONDS),
 					"the writer must pause after its native commit while it still owns associationGate");
-			Thread writerThread = store.nativeCommitThread.get();
-			assertNotNull(writerThread, "the commit seam must identify the actual association-gate owner");
 
 			pendingAdmission = executor.submit(() -> {
 				readerThread.set(Thread.currentThread());
@@ -1848,7 +1884,7 @@ class LmdbSnapshotValueLifetimeTest {
 				return source.dataset(IsolationLevels.SNAPSHOT_READ);
 			});
 			assertTrue(readerStarted.await(5, TimeUnit.SECONDS), "the paired snapshot reader must start");
-			ThreadInfo waitingReader = awaitPairedAdmissionWait(readerThread.get(), writerThread);
+			ThreadInfo waitingReader = awaitPairedAdmissionWait(readerThread.get());
 			assertTrue(hasStackFrame(waitingReader, LmdbSailStore.class.getName(), "createFreshReadView"),
 					"the waiter must be the outer paired read-view admission path: " + waitingReader);
 			assertTrue(hasStackFrame(waitingReader, ValueStore.class.getName(), "awaitValueReaderAdmission"),
@@ -1898,6 +1934,7 @@ class LmdbSnapshotValueLifetimeTest {
 			throw failure;
 		} finally {
 			store.releaseNativeCommit.countDown();
+			store.releaseCleanupReader.countDown();
 			Exception cleanupFailure = null;
 			if (writerCommit != null) {
 				try {
@@ -2766,11 +2803,13 @@ class LmdbSnapshotValueLifetimeTest {
 		private final CountDownLatch nativeCommitReached = new CountDownLatch(1);
 		private final CountDownLatch releaseNativeCommit = new CountDownLatch(1);
 		private final AtomicBoolean pauseNextNativeCommit = new AtomicBoolean();
-		private final AtomicReference<Thread> nativeCommitThread = new AtomicReference<>();
 		private final AtomicReference<Runnable> deferredPostReadyStart = new AtomicReference<>();
 		private final CountDownLatch postReadyValueAdmissionReached = new CountDownLatch(1);
 		private final CountDownLatch releasePostReadyValueAdmission = new CountDownLatch(1);
 		private final AtomicReference<AdmissionObservation> postReadyValueAdmission = new AtomicReference<>();
+		private final AtomicBoolean holdNextCleanupReader = new AtomicBoolean();
+		private final CountDownLatch cleanupReaderHeld = new CountDownLatch(1);
+		private final CountDownLatch releaseCleanupReader = new CountDownLatch(1);
 		private final Map<Txn, AdmissionObservation> admissions = Collections
 				.synchronizedMap(new IdentityHashMap<>());
 		private final boolean deferPostReadyStart;
@@ -2804,6 +2843,13 @@ class LmdbSnapshotValueLifetimeTest {
 			}
 		}
 
+		void holdNextCleanupReader() throws InterruptedException {
+			holdNextCleanupReader.set(true);
+			getBackingStore().asyncValueCleanupCoordinator().signal();
+			assertTrue(cleanupReaderHeld.await(10, TimeUnit.SECONDS),
+					"the real cleanup worker must acquire its reader before fixture preparation");
+		}
+
 		@Override
 		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
@@ -2827,6 +2873,12 @@ class LmdbSnapshotValueLifetimeTest {
 						throw new IllegalStateException("Post-ready maintenance start was captured more than once");
 					}
 				}
+
+				@Override
+				void stopAsyncValueCleanupForShutdown() {
+					releaseCleanupReader.countDown();
+					super.stopAsyncValueCleanupForShutdown();
+				}
 			};
 			valueStore.getTxnManager().setAdmissionObserverForTest(txn -> recordAdmission("ValueStore", txn));
 			tripleStore.getTxnManager().setAdmissionObserverForTest(txn -> recordAdmission("TripleStore", txn));
@@ -2837,6 +2889,18 @@ class LmdbSnapshotValueLifetimeTest {
 			AdmissionObservation observation = new AdmissionObservation(txn, manager, Thread.currentThread(),
 					Thread.currentThread().getStackTrace());
 			admissions.put(txn, observation);
+			if (manager.equals("ValueStore") && Thread.currentThread().getName().equals("LmdbValueCleanup")
+					&& holdNextCleanupReader.compareAndSet(true, false)) {
+				cleanupReaderHeld.countDown();
+				try {
+					if (!releaseCleanupReader.await(20, TimeUnit.SECONDS)) {
+						throw new AssertionError("The test must release the held cleanup reader");
+					}
+				} catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+					throw new IllegalStateException("The held cleanup reader was interrupted", interrupted);
+				}
+			}
 			if (deferPostReadyStart && manager.equals("ValueStore")
 					&& hasStackFrame(observation.stack(), ValueStore.class.getName(),
 							"estimatePersistedUnusedBatchWriteBytes")
@@ -2891,7 +2955,6 @@ class LmdbSnapshotValueLifetimeTest {
 			int commitWriteTransaction(long transaction) {
 				int result = super.commitWriteTransaction(transaction);
 				if (result == MDB_SUCCESS && pauseNextNativeCommit.compareAndSet(true, false)) {
-					nativeCommitThread.set(Thread.currentThread());
 					nativeCommitReached.countDown();
 					try {
 						if (!releaseNativeCommit.await(20, TimeUnit.SECONDS)) {
@@ -2907,13 +2970,14 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 	}
 
-	private static ThreadInfo awaitPairedAdmissionWait(Thread reader, Thread writer) {
+	private static ThreadInfo awaitPairedAdmissionWait(Thread reader) {
 		ThreadMXBean threadBean = ManagementFactory.getThreadMXBean();
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
 		ThreadInfo lastObserved = null;
 		do {
 			lastObserved = threadBean.getThreadInfo(reader.threadId(), 100);
-			if (lastObserved != null && lastObserved.getLockOwnerId() == writer.threadId()
+			if (lastObserved != null && lastObserved.getThreadState() == Thread.State.WAITING
+					&& hasStackFrame(lastObserved, ValueAssociationGate.class.getName(), "readInterruptibly")
 					&& hasStackFrame(lastObserved, LmdbSailStore.class.getName(), "createFreshReadView")
 					&& hasStackFrame(lastObserved, ValueStore.class.getName(), "awaitValueReaderAdmission")) {
 				return lastObserved;

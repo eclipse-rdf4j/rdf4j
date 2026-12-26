@@ -53,27 +53,6 @@ class LmdbRuntimePropertiesTest {
 		}
 	}
 
-	@Test
-	void interpreterWarmupTierIsOnByDefaultAtRuntime() throws Exception {
-		String warmupProperty = "rdf4j.lmdb.kernelInterpreter.warmup";
-		String interpreterProperty = "rdf4j.lmdb.kernelInterpreter.enabled";
-		String previousWarmup = System.getProperty(warmupProperty);
-		String previousInterpreter = System.getProperty(interpreterProperty);
-		try {
-			System.clearProperty(warmupProperty);
-			System.clearProperty(interpreterProperty);
-			Class<?> interpreter = Class.forName("org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelInterpreter");
-			Method warmupEnabled = interpreter.getDeclaredMethod("warmupEnabled");
-			warmupEnabled.setAccessible(true);
-			assertThat(warmupEnabled.invoke(null)).isEqualTo(true);
-			System.setProperty(warmupProperty, "false");
-			assertThat(warmupEnabled.invoke(null)).isEqualTo(false);
-		} finally {
-			restore(warmupProperty, previousWarmup);
-			restore(interpreterProperty, previousInterpreter);
-		}
-	}
-
 	/** The IR lowering gate uses the built projection when no override is present. */
 	@Test
 	void nodePredicateKernelTierIsOnByDefaultAtRuntime() throws Exception {

@@ -69,6 +69,7 @@ public class StringCast extends CastFunction {
 			if (QueryEvaluationUtility.isSimpleLiteral(literal)) {
 				return valueFactory.createLiteral(literal.getLabel(), CoreDatatype.XSD.STRING);
 			} else if (!Literals.isLanguageLiteral(literal)) {
+				String label = literal.getLabel();
 				if (datatype != null && datatype.isNumericDatatype()
 						|| datatype == CoreDatatype.XSD.BOOLEAN
 						|| datatype == CoreDatatype.XSD.DATETIME || datatype == CoreDatatype.XSD.DATETIMESTAMP) {
@@ -80,17 +81,11 @@ public class StringCast extends CastFunction {
 					//
 					// See
 					// http://www.w3.org/TR/xpath-functions/#casting-from-primitive-to-primitive
-					if (XMLDatatypeUtil.isValidValue(literal.getLabel(), datatype)) {
-						String normalizedValue = XMLDatatypeUtil.normalize(literal.getLabel(),
-								datatype);
-						return valueFactory.createLiteral(normalizedValue, CoreDatatype.XSD.STRING);
-					} else {
-						return valueFactory.createLiteral(literal.getLabel(), CoreDatatype.XSD.STRING);
+					if (XMLDatatypeUtil.isValidValue(label, datatype)) {
+						label = XMLDatatypeUtil.normalize(label, datatype);
 					}
-				} else {
-					// for unknown datatypes, just use the lexical value.
-					return valueFactory.createLiteral(literal.getLabel(), CoreDatatype.XSD.STRING);
 				}
+				return valueFactory.createLiteral(label, CoreDatatype.XSD.STRING);
 			}
 		}
 

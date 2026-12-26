@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.common.iteration;
 import java.util.NoSuchElementException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * A CloseableIteration that wraps another Iteration, applying a filter on the objects that are returned. Subclasses
@@ -120,7 +121,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 
 					result = wrappedIter.next();
 				} catch (NoSuchElementException e) {
-					close();
+					closeWithSuppressed(e);
 					throw e;
 				}
 				E candidate = result;
@@ -165,7 +166,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		try {
 			wrappedIter.remove();
 		} catch (IllegalStateException e) {
-			close();
+			closeWithSuppressed(e);
 			throw e;
 		}
 	}
@@ -184,14 +185,52 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 	 */
 	@Override
 	public final void close() {
-		if (!closed) {
-			closed = true;
+		closeWithSuppressed(null);
+	}
+
+	/**
+	 * Closes the filter and retains cleanup failures on the supplied failure. With no supplied failure, throws the
+	 * first cleanup failure with later failures suppressed.
+	 */
+	@InternalUseOnly
+	protected final void closeWithSuppressed(Throwable primary) {
+		if (closed) {
+			return;
+		}
+		closed = true;
+		Thread caller = Thread.currentThread();
+		boolean interrupted = caller.isInterrupted();
+		try {
+			Throwable failure = primary;
 			try {
 				wrappedIter.close();
-			} finally {
-				handleClose();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
 			}
+			try {
+				handleClose();
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
+			}
+			if (primary == null && failure != null) {
+				if (failure instanceof RuntimeException runtimeFailure) {
+					throw runtimeFailure;
+				}
+				throw (Error) failure;
+			}
+		} finally {
+			Iterations.restoreInterrupt(caller, interrupted);
 		}
+	}
+
+	private static Throwable retainCloseFailure(Throwable failure, Throwable closeFailure) {
+		if (failure == null) {
+			return closeFailure;
+		}
+		if (failure != closeFailure) {
+			failure.addSuppressed(closeFailure);
+		}
+		return failure;
 	}
 
 	@Experimental

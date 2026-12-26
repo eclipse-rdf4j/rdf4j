@@ -44,11 +44,17 @@ async function openExplore(page, iri) {
 test('the explored resource card keeps its actions on one row', async ({ page }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });
 	await openExplore(page, BSBM_INSTANCES + 'ProductType2');
-	const query = page.locator('#explore-resource-card .explore-resource-card__query');
-	const add = page.locator('#explore-resource-card .workbench-add-to-graph');
-	await expect(query).toBeVisible();
-	await expect(add).toBeVisible();
-	const [queryBox, addBox] = [await query.boundingBox(), await add.boundingBox()];
+	// The label and comment arrive independently and move the entire row.
+	const card = page.locator('#explore-resource-card');
+	await expect(card.locator('h2')).toBeVisible();
+	await expect(card.locator('.explore-resource-card__comment')).toBeVisible();
+	const actions = ['.explore-resource-card__query', '.workbench-add-to-graph'];
+	for (const selector of actions) {
+		await expect(card.locator(selector)).toBeVisible();
+	}
+	const [queryBox, addBox] = await card.evaluate((element, selectors) =>
+		selectors.map(selector =>
+			element.querySelector(selector).getBoundingClientRect().toJSON()), actions);
 	expect(Math.round(queryBox.y), 'both actions start on the same row').toBe(Math.round(addBox.y));
 	expect(addBox.x, 'Add to graph follows Query this resource').toBeGreaterThan(queryBox.x + queryBox.width);
 });
@@ -178,6 +184,9 @@ test('New Repository says what the chosen type is', async ({ page }) => {
 	await waitForRoute(page, 'create');
 	const description = page.locator('#type-description');
 	await expect(page.locator('#type')).toHaveAttribute('aria-describedby', 'type-description');
+	await expect(page.locator('#type')).toHaveValue('lmdb');
+	await expect(description).toHaveText('Stores the data on disk in LMDB, a memory-mapped database, for large data.');
+	await page.locator('#type').selectOption('memory');
 	await expect(description).toHaveText('Keeps all data in memory and can save it to disk.');
 	await page.locator('#type').selectOption('native-shacl');
 	await expect(description).toHaveText('Stores the data on disk in B-tree indexes, for data larger than memory. '

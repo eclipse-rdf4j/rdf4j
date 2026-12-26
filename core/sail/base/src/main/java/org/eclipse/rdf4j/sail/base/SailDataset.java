@@ -119,6 +119,17 @@ public interface SailDataset extends SailClosable {
 			Resource... contexts) throws SailException;
 
 	/**
+	 * Optional cursor for a fully specified subject, predicate and object. Yields one true marker for each row of the
+	 * corresponding unordered statement lookup, including rows from different contexts. Null declines the optimization
+	 * and the caller opens the normal statement cursor.
+	 */
+	@InternalUseOnly
+	default CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) throws SailException {
+		return null;
+	}
+
+	/**
 	 * Counts statements that have a specific subject, predicate and/or object.
 	 *
 	 * @param subj     A Resource specifying the subject, or <var>null</var> for a wildcard.
@@ -223,6 +234,7 @@ public interface SailDataset extends SailClosable {
 	 *
 	 * @return {@code true} if this dataset is compatible with the current admission
 	 */
+	@InternalUseOnly
 	default boolean isSnapshotCompatibleWithCurrentAdmission() {
 		return true;
 	}

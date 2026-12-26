@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.math;
 
 import java.math.BigInteger;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * mathf:pow: the first argument raised to the power of the second (XPath {@code math:pow}, always {@code xsd:double}),
  * returned as an {@code xsd:double}.
  */
+@InternalUseOnly
 public class Pow extends BinaryDoubleFunction {
 
 	@Override

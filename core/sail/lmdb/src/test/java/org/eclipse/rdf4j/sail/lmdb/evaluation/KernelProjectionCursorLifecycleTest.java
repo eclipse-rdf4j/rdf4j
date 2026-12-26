@@ -12,12 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -32,7 +35,75 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
 import org.junit.jupiter.api.Test;
 
+import com.sun.management.ThreadMXBean;
+
 class KernelProjectionCursorLifecycleTest {
+
+	@Test
+	void missingRunsLeaveThePhysicalBatchUnallocated() {
+		assertNoBatchForScalarProbe(3L, false);
+	}
+
+	@Test
+	void singletonRunsLeaveThePhysicalBatchUnallocated() {
+		assertNoBatchForScalarProbe(4L, true);
+	}
+
+	private static void assertNoBatchForScalarProbe(long key, boolean hit) {
+		var platformBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(platformBean instanceof ThreadMXBean);
+		var bean = (ThreadMXBean) platformBean;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		long minimum = Long.MAX_VALUE;
+		var program = new CollectingProgram();
+		int fiber = 1 << KernelProjectionCursor.FIBER;
+		try (var bound = new BoundFixture().openBoundRunCursor()) {
+			for (int i = 0; i < 5; i++) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				try (var owner = KernelProjectionCursor.Owner.open(null, 0);
+						var cursor = owner.activate(KernelProjectionCursor.probe(owner, bound, key), program, fiber,
+								fiber, false, false, -1L, false, null)) {
+					if (hit) {
+						assertTrue(cursor.advance());
+						assertEquals(1L, cursor.neighborValuesCopied());
+						assertEquals(0L, cursor.contextValuesCopied());
+					}
+					assertFalse(cursor.advance());
+				}
+				minimum = Math.min(minimum, bean.getCurrentThreadAllocatedBytes() - before);
+			}
+		}
+		// The neighbor and multiplicity lanes alone would exceed this bound.
+		assertTrue(minimum < 2L * 256 * Long.BYTES, "scalar activation allocated " + minimum + " bytes");
+	}
+
+	@Test
+	void retainedSourceCannotAllocateAfterOwnerClose() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery();
+				var bound = new BoundFixture().openBoundRunCursor()) {
+			KernelProjectionCursor.Source retained;
+			try (var owner = KernelProjectionCursor.Owner.open(ledger, 0)) {
+				retained = KernelProjectionCursor.probe(owner, bound, 1L);
+				assertTrue(retained.advance());
+			}
+			assertEquals(0L, ledger.usedBytes());
+			assertThrows(IllegalStateException.class, () -> retained.open(null, false, null));
+		}
+	}
+
+	@Test
+	void retainedPlaneCannotReadTheRunAfterOwnerClose() {
+		var view = new DynamicFixture();
+		KernelProjectionCursor.Source retained;
+		try (var owner = KernelProjectionCursor.Owner.open(null, 0)) {
+			retained = KernelProjectionCursor.dynamic(owner, view, 1L, 10L);
+			assertTrue(retained.advance());
+		}
+		assertEquals(1, view.lookups);
+		assertThrows(IllegalStateException.class, () -> retained.open(null, false, null));
+		assertEquals(0, view.sizeReads, "the view may no longer be positioned or even open");
+	}
 
 	@Test
 	void ownerReusesBoundSourceAcrossMissingAndEmptyKeysAndRetainsAdmission() {
@@ -47,7 +118,7 @@ class KernelProjectionCursorLifecycleTest {
 			try {
 				KernelProjectionCursor.Source firstSource = null;
 				KernelProjectionCursor firstCursor = null;
-				for (long root : new long[] { 1L, 3L, 2L, 4L, 1L }) {
+				for (long root : new long[] { -1L, 3L, 2L, 1L, 4L, 1L }) {
 					KernelProjectionCursor.Source source = KernelProjectionCursor.probe(owner, bound, root);
 					if (firstSource == null) {
 						firstSource = source;
@@ -63,10 +134,17 @@ class KernelProjectionCursorLifecycleTest {
 					} else {
 						assertSame(firstCursor, cursor, "one producer site must retain one physical projection cursor");
 					}
-					List<Binding> rows = drain(cursor, program);
+					long activeBytes;
+					try (cursor) {
+						while (cursor.advance()) {
+						}
+						activeBytes = ledger.usedBytes();
+					}
 					int expected = root == 1L ? 3 : root == 4L ? 1 : 0;
-					assertEquals(expected, rows.size(), "missing and empty runs must produce no rows");
-					assertEquals(retained, ledger.usedBytes(), "activation close must retain the owner admission");
+					assertEquals(expected, program.bindings.size(), "missing and empty runs must produce no rows");
+					assertTrue(activeBytes >= retained, "an activation must preserve already allocated capacity");
+					assertEquals(activeBytes, ledger.usedBytes(), "activation close must retain the owner admission");
+					retained = activeBytes;
 				}
 				assertEquals(5, fixture.binds);
 				assertEquals(1, fixture.opens);
@@ -79,6 +157,24 @@ class KernelProjectionCursorLifecycleTest {
 			}
 		}
 		assertEquals(1, fixture.closes);
+	}
+
+	@Test
+	void ownerKeepsItsSourceKindAfterAnEmptyFirstActivation() {
+		var dynamic = new DynamicFixture();
+		try (var bound = new BoundFixture().openBoundRunCursor();
+				var first = KernelProjectionCursor.Owner.open(null, 0);
+				var second = KernelProjectionCursor.Owner.open(null, 0)) {
+			var missing = KernelProjectionCursor.probe(first, bound, -1L);
+			var program = new CollectingProgram();
+			assertTrue(drain(activate(first, missing, program, false, false, -1L, false, null), program).isEmpty());
+			assertThrows(IllegalStateException.class, () -> KernelProjectionCursor.dynamic(first, dynamic, 1L, 10L));
+			var plane = KernelProjectionCursor.dynamic(second, dynamic, -1L, 10L);
+			assertTrue(drain(activate(second, plane, program, false, false, -1L, false, null), program).isEmpty());
+			assertThrows(IllegalStateException.class, () -> KernelProjectionCursor.probe(second, bound, 1L));
+			assertEquals(0, dynamic.lookups);
+			assertEquals(0, program.inputEntries);
+		}
 	}
 
 	@Test
@@ -139,7 +235,7 @@ class KernelProjectionCursorLifecycleTest {
 
 	@Test
 	void ownerAdmissionHappensBeforeSourceLookupOrProgramExecution() {
-		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_096L, 4_096L);
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(512L, 512L);
 		BoundFixture boundFixture = new BoundFixture();
 		DynamicFixture dynamicFixture = new DynamicFixture();
 		CollectingProgram program = new CollectingProgram();
@@ -391,6 +487,7 @@ class KernelProjectionCursorLifecycleTest {
 		private final long[][] neighbors = { { 501L, 502L }, {} };
 		private final long[][] contexts = { { 7L, 0L }, {} };
 		int lookups;
+		int sizeReads;
 
 		@Override
 		public long runFor(long node, long rawPredicate) {
@@ -400,6 +497,7 @@ class KernelProjectionCursorLifecycleTest {
 
 		@Override
 		public long size(long handle) {
+			sizeReads++;
 			return neighbors[Math.toIntExact(handle - 1L)].length;
 		}
 

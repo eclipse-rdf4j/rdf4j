@@ -282,7 +282,7 @@ class LmdbDirectAdjacencyOptionsTest {
 	}
 
 	@Test
-	void buildThreadsLeaveOneForegroundProcessorAndAllowAllVisibleProcessorsExplicitly() {
+	void buildThreadsAlwaysLeaveOneForegroundProcessor() {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
@@ -293,7 +293,7 @@ class LmdbDirectAdjacencyOptionsTest {
 
 		Map<String, String> allProcessors = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "16");
 		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, allProcessors::get, 16).buildThreads())
-				.isEqualTo(16);
+				.isEqualTo(15);
 		Map<String, String> tooMany = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "17");
 		assertThatIllegalArgumentException()
 				.isThrownBy(() -> LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, tooMany::get, 16));

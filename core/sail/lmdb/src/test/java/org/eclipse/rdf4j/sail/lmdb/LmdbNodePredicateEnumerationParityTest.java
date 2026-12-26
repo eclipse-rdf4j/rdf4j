@@ -283,6 +283,7 @@ class LmdbNodePredicateEnumerationParityTest {
 
 	@Test
 	void answersMatchTheDiskTreesAtEveryLifecyclePoint() throws Exception {
+		store.eagerFoldingForTest(false); // observe the live-overlay lifecycle point before requesting fold-down
 		loadBaseFixture();
 		assertThat(store.buildNowForTest()).isTrue();
 		assertThat(store.publishedStateForTest().base().nodePredicateIndexOrNull()).isNotNull();
@@ -331,11 +332,6 @@ class LmdbNodePredicateEnumerationParityTest {
 		assertThat(assertParity("after an object-only fold-down")).isPositive();
 	}
 
-	/**
-	 * Folds every live overlay generation into a new base. Automatic consolidation only fires when the generation count
-	 * crosses the configured threshold, and it needs at least two generations to have anything to merge, so the
-	 * fold-down is requested explicitly rather than inferred from a commit count.
-	 */
 	/** Folds every live overlay generation into a new base through the applier's fold task. */
 	private void foldDown() throws IOException {
 		if (store.publishedStateForTest().overlays() == null) {

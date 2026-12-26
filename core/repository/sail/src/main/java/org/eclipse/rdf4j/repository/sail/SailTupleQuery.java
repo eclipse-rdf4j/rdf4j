@@ -14,6 +14,7 @@
 package org.eclipse.rdf4j.repository.sail;
 
 import java.util.ArrayList;
+import java.util.List;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
@@ -58,10 +60,8 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 			TupleExpr tupleExpr = SailRepositoryConnection.prepareQueryAlgebra(getParsedQuery().getTupleExpr(),
 					getBindings());
 			SailConnection sailCon = getConnection().getSailConnection();
-			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder
-					.set(getParsedQuery().getSourceString(), Query.QueryType.TUPLE, getForcedLmdbExecutionStrategy(),
-							isLmdbResultCacheRequested());
 			try (BlankNodeAllocationScope.Activation allocation = createBlankNodeAllocationScope().activate()) {
+				SlowQueryContextHolder.SlowQueryContext previous = beginSlowQueryContext();
 				try {
 					bindingsIter = sailCon.evaluate(tupleExpr, getActiveDataset(), getBindings(), getIncludeInferred());
 					bindingsIter = getConnection().exposeIteration(bindingsIter, SailResultValueExtractor.BINDING_SETS);
@@ -70,9 +70,13 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 				}
 			}
 			endEvaluationTimeLimit(timeLimit);
+			var exposed = bindingsIter;
 			bindingsIter = enforceMaxQueryTime(bindingsIter, timeLimit);
-
-			return new IteratingTupleQueryResult(new ArrayList<>(tupleExpr.getBindingNames()), bindingsIter);
+			var names = new ArrayList<>(tupleExpr.getBindingNames());
+			if (exposed instanceof Utf8BindingSet.Source source) {
+				return new ProjectedResult(names, bindingsIter, source);
+			}
+			return new IteratingTupleQueryResult(names, bindingsIter);
 		} catch (Throwable e) {
 			QueryInterruptedException timeout;
 			try {
@@ -89,6 +93,22 @@ public class SailTupleQuery extends SailQuery implements TupleQuery {
 				throw new QueryEvaluationException(e.getMessage(), e);
 			}
 			throw e;
+		}
+	}
+
+	/** Forward only the delivery preference. All pulls and cleanup still go through the time limit. */
+	private static final class ProjectedResult extends IteratingTupleQueryResult implements Utf8BindingSet.Source {
+		private final Utf8BindingSet.Source source;
+
+		ProjectedResult(List<String> names, CloseableIteration<? extends BindingSet> rows,
+				Utf8BindingSet.Source source) {
+			super(names, rows);
+			this.source = source;
+		}
+
+		@Override
+		public void enableUtf8Results() {
+			source.enableUtf8Results();
 		}
 	}
 

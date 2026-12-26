@@ -13,9 +13,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.SplittableRandom;
 
 import org.junit.jupiter.api.Test;
@@ -82,9 +85,11 @@ public class VarintTest {
 
 	@Test
 	public void testVarintSequential() {
+		ByteBuffer bb = ByteBuffer.allocate(9).order(ByteOrder.nativeOrder());
 		for (long i = 0; i < 99999999; i++) {
-			ByteBuffer bb = ByteBuffer.allocate(9).order(ByteOrder.nativeOrder());
+			Arrays.fill(bb.array(), (byte) 0);
 			bb.clear();
+			bb.order(ByteOrder.nativeOrder());
 			Varint.writeUnsigned(bb, i);
 			bb.flip();
 			try {
@@ -97,8 +102,9 @@ public class VarintTest {
 
 		for (long i = 99999999; i < 999999999999999L; i += 10000000) {
 			try {
-				ByteBuffer bb = ByteBuffer.allocate(9).order(ByteOrder.nativeOrder());
+				Arrays.fill(bb.array(), (byte) 0);
 				bb.clear();
+				bb.order(ByteOrder.nativeOrder());
 				Varint.writeUnsigned(bb, i);
 				bb.flip();
 
@@ -110,8 +116,9 @@ public class VarintTest {
 		}
 
 		for (long i = Long.MAX_VALUE; i > Long.MAX_VALUE - 999999L; i -= 1) {
-			ByteBuffer bb = ByteBuffer.allocate(9).order(ByteOrder.nativeOrder());
+			Arrays.fill(bb.array(), (byte) 0);
 			bb.clear();
+			bb.order(ByteOrder.nativeOrder());
 			Varint.writeUnsigned(bb, i);
 			bb.flip();
 			try {
@@ -176,6 +183,40 @@ public class VarintTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void heapArrayDecodeMatchesRecordBytesForAllLeadValues() {
+		var random = new SplittableRandom(0x452B2L);
+		for (int offset : new int[] { 0, 1, 7 }) {
+			for (int lead = 0; lead < 256; lead++) {
+				int width = Varint.firstToLength(lead);
+				byte[] data = new byte[offset + width + 3];
+				data[offset] = (byte) lead;
+				assertHeapArrayDecode(data, offset, width);
+				for (int i = 1; i < width; i++) {
+					data[offset + i] = (byte) random.nextInt();
+				}
+				assertHeapArrayDecode(data, offset, width);
+				for (int remaining = 0; remaining < width; remaining++) {
+					byte[] truncated = Arrays.copyOf(data, offset + remaining);
+					var previous = ByteBuffer.wrap(truncated).position(offset);
+					assertThrows(BufferUnderflowException.class, () -> Varint.readUnsignedHeap(previous));
+					assertThrows(BufferUnderflowException.class, () -> readHeapArray(truncated, offset));
+				}
+			}
+		}
+	}
+
+	private static void assertHeapArrayDecode(byte[] data, int offset, int width) {
+		var reference = ByteBuffer.wrap(data).position(offset);
+		assertEquals(Varint.readUnsignedHeap(reference), readHeapArray(data, offset));
+		assertEquals(offset + width, reference.position());
+	}
+
+	private static long readHeapArray(byte[] data, int offset) {
+		int lead = Varint.readUnsignedByte(data, offset);
+		return Varint.readUnsignedHeap(data, offset, lead);
 	}
 
 	private static long valueWithEncodedLength(int encodedLength, int sample, SplittableRandom random) {

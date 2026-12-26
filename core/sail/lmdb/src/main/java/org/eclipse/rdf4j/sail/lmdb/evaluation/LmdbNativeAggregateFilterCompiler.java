@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
@@ -67,10 +68,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 @Experimental
 abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValuesCompiler {
+	QueryAlgebraBindingAnalysis lexicalBindingAnalysis;
 
 	/**
 	 * When set, {@link #compileExtensionCopies(Extension)} may compile a computed, non-inline BIND (e.g.
@@ -96,11 +100,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		StatementPattern pattern = (StatementPattern) exists.getSubQuery();
-		Set<String> hidden = new HashSet<>();
+		Set<String> seen = new HashSet<>();
 		for (Var var : pattern.getVarList()) {
-			if (!var.hasValue() && !bindingScope.retainsAllBindings()
-					&& !bindingScope.bindingNames().contains(var.getName()) && !hidden.add(var.getName())) {
-				// An unbound term is a wildcard, so repeated local names need the ordinary pattern's equality check.
+			if (!var.hasValue() && !seen.add(var.getName())) {
+				// A correlated term may also be unbound at runtime. The direct probe treats it as a wildcard
+				// and cannot enforce equality between repeated positions; PatternPlan.bind can.
 				return null;
 			}
 		}
@@ -370,6 +374,16 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		for (int i = 0; i < copies.length; i++) {
 			PendingAggregateExpression pending = pendingAggregateExpressions.get(i);
+			// Keep fixed arguments as ordinary constant aliases. Structural reducers can then recognize the
+			// constant, and workers can merge DISTINCT sets using the same private column as other expressions.
+			Value constant = constantValue(pending.expression);
+			if (constant != null) {
+				long id = idOfExtensionConstant(constant, slotNames.get(pending.slot));
+				if (id != UNKNOWN) {
+					copies[i] = CopyBinding.constant(pending.slot, id);
+					continue;
+				}
+			}
 			LmdbNativeCompiledInlineId computed = LmdbNativeExpressionCompiler
 					.compileInlineId(pending.expression, source, this::slot, strict);
 			if (computed != null) {
@@ -415,7 +429,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		LeftJoin leftJoin = (LeftJoin) filter.getArg();
-		if (leftJoin.hasCondition() && !isNativeRepeatable(leftJoin.getCondition())) {
+		// The witness below tests only the outer filter. A separate join condition must also hold.
+		if (leftJoin.hasCondition()) {
 			return null;
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
@@ -467,11 +482,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask) {
+		return compileBoolean(expr, assuredMask, expr instanceof And || expr instanceof Or
+				? Collections.newSetFromMap(new IdentityHashMap<>())
+				: null);
+	}
+
+	private NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask, Set<ValueExpr> declined) {
 		// EXISTS-bearing expressions are exempt from the synthetic-var short-circuit (plan 22, Step 0): the guard's
 		// purpose — never raw-id-compare a plan-local synthetic id against store ids — is enforced recursively at every
 		// non-EXISTS leaf compiler. Exempting only an EXISTS at the root poisoned a surrounding AND/OR into one
 		// unintrospectable generic predicate, hiding both its ordinary local conditions and its witness sub-plan.
-		if (!containsExists(expr) && !syntheticVarNames.isEmpty()
+		if (!syntheticVarNames.isEmpty() && !containsExists(expr)
 				&& !Collections.disjoint(VarNameCollector.process(expr), syntheticVarNames)) {
 			// raw-id shortcuts (IN, sameTerm, = against constants) must never compare a plan-local
 			// synthetic id against a real store id; the generic path materializes values instead
@@ -486,15 +507,26 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				return comparison.plannedBy(recipe);
 			}
 		}
-		if (expr instanceof And) {
-			NativeBooleanFilter left = compileBoolean(((And) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((And) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, true);
-		}
-		if (expr instanceof Or) {
-			NativeBooleanFilter left = compileBoolean(((Or) expr).getLeftArg(), assuredMask);
-			NativeBooleanFilter right = compileBoolean(((Or) expr).getRightArg(), assuredMask);
-			return left == null || right == null ? null : new BooleanCombinationFilter(left, right, false);
+		if (expr instanceof And || expr instanceof Or) {
+			BinaryValueOperator booleanExpr = (BinaryValueOperator) expr;
+			// A direct ID-only child cannot share text with its sibling. A nested comparison, however, can
+			// sit between two users of the same text and must not prevent compiling their common parent.
+			if (declined != null && !declined.contains(expr) && !isIdComparison(booleanExpr.getLeftArg())
+					&& !isIdComparison(booleanExpr.getRightArg())) {
+				var shared = LmdbNativeExpressionCompiler.compileSharedBoolean(expr, source, this::existingSlot,
+						strictCompare(), assuredMask, declined);
+				if (shared != null) {
+					return fragmentBacked(expr, shared);
+				}
+				// Only a partial compilation can leave independent children with useful sharing.
+				if (!declined.contains(expr)) {
+					declined = null;
+				}
+			}
+			NativeBooleanFilter left = compileBoolean(booleanExpr.getLeftArg(), assuredMask, declined);
+			NativeBooleanFilter right = compileBoolean(booleanExpr.getRightArg(), assuredMask, declined);
+			return left == null || right == null ? null
+					: new BooleanCombinationFilter(left, right, expr instanceof And);
 		}
 		if (expr instanceof Not && cannotProduceError(((Not) expr).getArg())) {
 			// Native leaves collapse type errors to false at the row gate. Negation is safe only when the
@@ -547,6 +579,17 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 
 		return guardConstantFalse(expr, fragmentBacked(expr, compileSemanticBoolean(expr)));
+	}
+
+	/** Keep a dedicated ID comparison available when it is a leaf in the planner's Boolean tree. */
+	private static boolean isIdComparison(ValueExpr expr) {
+		if (expr instanceof Compare compare) {
+			ValueExpr left = compare.getLeftArg();
+			ValueExpr right = compare.getRightArg();
+			return (left instanceof Var || left instanceof ValueConstant) && (right instanceof Var
+					|| right instanceof ValueConstant);
+		}
+		return false;
 	}
 
 	/**
@@ -662,7 +705,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		// Preserve both the slot-aware reads and the evaluation source when semantic expressions re-enter native
 		// EXISTS.
-		return new NativeValueOutcomeBooleanFilter(compileSemanticValue(strategy, expr, slotAwareContext()),
+		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
+				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
 				genericReadMask(expr));
 	}
 
@@ -693,6 +737,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	/**
 	 * Condition input columns must survive argument folding even when their only read is implicit VALUES correlation.
 	 */
+	@Override
 	Set<String> filterConditionInputNames(Filter filter) {
 		var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
 		if (reads.complete()) {
@@ -815,8 +860,12 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	 * fragment. Constants have mask zero and are safe to call as entry-depth hooks.
 	 */
 	private long genericReadMask(ValueExpr expr) {
+		var reads = FilterBindingScope.conditionBindingReads(expr);
+		if (!reads.complete()) {
+			return -1L;
+		}
 		long mask = 0L;
-		for (String name : VarNameCollector.process(expr)) {
+		for (String name : reads.bindingNames()) {
 			Integer slot = slots.get(name);
 			if (slot == null || slot < 0 || slot >= Long.SIZE) {
 				return -1L;
@@ -859,10 +908,12 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	 */
 	long placeableFilterMask(ValueExpr condition) {
 		if (containsExists(condition)) {
-			if (!isNativeRepeatable(condition)) {
+			NativeExpressionFacts facts = NativeExpressionFacts.of(condition);
+			if (!facts.repeatable() || !facts.readsComplete()) {
 				return -1L;
 			}
 			long mask = 0L;
+			Set<String> frame = conditionInputFrame(condition);
 			for (String name : conditionVarNames(condition, false)) {
 				Integer slot = slots.get(name);
 				if (slot == null) {
@@ -870,9 +921,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				}
 				mask |= 1L << slot;
 			}
-			for (String name : conditionVarNames(condition, true)) {
+			// Include implicit tuple reads such as VALUES columns, not only Var nodes. Exclude names outside the
+			// owning input frame even if compiling the witness has already allocated slots for them.
+			for (String name : facts.requiredNames()) {
 				Integer slot = slots.get(name);
-				if (slot != null) {
+				if (slot != null && (frame == null || frame.contains(name))) {
 					mask |= 1L << slot;
 				}
 			}
@@ -890,6 +943,27 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			mask |= 1L << slot;
 		}
 		return mask;
+	}
+
+	/**
+	 * Witness compilation allocates its local slots in the same table as the outer plan. Those slots are not outer
+	 * correlations merely because they now exist. Retain the owning condition's possible input names, including
+	 * nullable incoming join bindings. Nested witness scopes remain conservative unless their frame is explicit.
+	 */
+	private Set<String> conditionInputFrame(ValueExpr condition) {
+		if (lexicalBindingAnalysis != null) {
+			return lexicalBindingAnalysis.contextAt(condition).maybeBoundNames();
+		}
+		QueryModelNode root = condition;
+		while (root.getParentNode() != null) {
+			root = root.getParentNode();
+		}
+		if (root instanceof TupleExpr tuple) {
+			return QueryAlgebraBindingAnalysis.withBindingValues(tuple, EmptyBindingSet.getInstance())
+					.contextAt(condition)
+					.maybeBoundNames();
+		}
+		return null;
 	}
 
 	/**
@@ -945,10 +1019,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	/**
-	 * Snapshot-local EXISTS over one statement pattern is deterministic for fixed bindings even though the generic
-	 * expression classifier conservatively treats EXISTS as a scope-sensitive operator. Recognizing this narrow form
-	 * lets a null-rejecting OPTIONAL become an inner join while retaining the EXISTS exactly at its algebraic scope;
-	 * the resulting direct adjacency semijoin is especially important for grouped OPTIONAL+EXISTS shapes.
+	 * Snapshot-local witness repeatability is a recursive semantic proof, independent of lexical placement and the
+	 * compiled predicate's read/effect capabilities. Scope-sensitive operators retain their own binding frames.
 	 */
 	static boolean isNativeRepeatable(ValueExpr expr) {
 		return NativeExpressionFacts.of(expr).repeatable();

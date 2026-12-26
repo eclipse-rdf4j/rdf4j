@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class KernelProjectionCursorTest {
 
@@ -68,6 +71,42 @@ class KernelProjectionCursorTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(longs = { 1L, 601L })
+	void reusableProjectionFitsWithoutAFullBatch(long multiplicity) {
+		SingleFiber adjacency = new SingleFiber(multiplicity);
+		var manager = LmdbQueryMemoryManager.createForTesting(1024L, 1024L);
+		try (var ledger = manager.openQuery();
+				var bound = adjacency.openBoundRunCursor();
+				var owner = KernelProjectionCursor.Owner.open(ledger, 0)) {
+			assertNotNull(owner);
+			var program = new CountingProgram() {
+				@Override
+				public boolean enter(int grain, long predicate, KernelAdjacencyCursor cursor) {
+					if (grain == KernelProjectionCursor.QUAD) {
+						assertEquals(entries[grain] + 1L, cursor.contextId());
+					}
+					return super.enter(grain, predicate, cursor);
+				}
+			};
+			try (var cursor = owner.activate(KernelProjectionCursor.probe(owner, bound, 11L), program,
+					1 << KernelProjectionCursor.QUAD, 1 << KernelProjectionCursor.QUAD,
+					true, false, 0L, false, null)) {
+				assertNotNull(cursor);
+				long rows = 0L;
+				while (cursor.advance()) {
+					assertEquals(1L, cursor.weight());
+					rows++;
+				}
+				assertEquals(multiplicity, rows);
+			}
+			assertEquals(multiplicity, adjacency.contextReads);
+			owner.close();
+			assertEquals(0L, ledger.usedBytes());
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
 	private static KernelProjectionCursor open(SingleFiber adjacency, CountingProgram program,
 			KernelCancellation cancellation, LmdbQueryMemoryManager.QueryLedger ledger) {
 		return KernelProjectionCursor.open(KernelProjectionCursor.fixed(adjacency), program,
@@ -75,7 +114,7 @@ class KernelProjectionCursorTest {
 				false, false, 0L, false, cancellation, ledger, 0);
 	}
 
-	private static final class CountingProgram implements KernelProjectionCursor.Program {
+	private static class CountingProgram implements KernelProjectionCursor.Program {
 		final int[] entries = new int[5];
 
 		@Override

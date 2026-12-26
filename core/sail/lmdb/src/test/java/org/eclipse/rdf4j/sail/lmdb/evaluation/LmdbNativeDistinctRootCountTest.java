@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.DistinctRootCountCandidates.Domain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -62,6 +63,47 @@ class LmdbNativeDistinctRootCountTest {
 				System.setProperty(key, value);
 			}
 		});
+	}
+
+	@Test
+	void disjointWideCatalogOnlyReservesItsMetadata() throws Exception {
+		int predicates = 65_536;
+		Source source = new Source(DistinctRootCountCandidates.fixture(predicates, predicates, "DISJOINT", "DENSE"));
+		var manager = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			var result = count(source, new NativeCancellationToken());
+			assertThat(result).isNotNull();
+			assertThat(result.count()).isEqualTo(predicates);
+			assertThat(result.scratchBytes()).isEqualTo(manager.peakUsedBytes());
+			assertThat(source.openCursors.get()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void countsWithAsManyWorkersAsTheEnclosingQueryCanAdmit() throws Exception {
+		Source source = new Source(DistinctRootCountCandidates.fixture(131072, 8, "INTERLEAVED", "DENSE"));
+		long twoWorkers = LmdbNativeDistinctRootCount.scratchBytes(8, 2);
+		var manager = LmdbQueryMemoryManager.createForTesting(8L << 20, 4L << 20);
+		var scope = new LmdbNativeQueryMemoryScope();
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (var held = scope.ledger(manager).reserve((4L << 20) - twoWorkers, null)) {
+			var token = new NativeCancellationToken(null, scope);
+			var result = count(source, token);
+			assertThat(result.count()).isEqualTo(131072);
+			assertThat(result.workers()).isEqualTo(2);
+			assertThat(scope.ledger(manager).usedBytes()).isEqualTo(held.bytes());
+			assertThat(held.tryGrow(twoWorkers - 1)).isTrue();
+			assertThat(count(source, token)).isNull();
+		} finally {
+			scope.close();
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
 	}
 
 	@Test
@@ -108,7 +150,7 @@ class LmdbNativeDistinctRootCountTest {
 				Source source = new Source(domains);
 				var result = count(source, new NativeCancellationToken());
 				assertThat(result.count()).as("trial %s workers %s", trial, workers).isEqualTo(oracle.size());
-				assertThat(result.scratchBytes()).isLessThanOrEqualTo(LmdbNativeDistinctRootCount.MEMORY_LIMIT);
+				assertThat(result.scratchBytes()).isLessThanOrEqualTo(256L << 20);
 				assertThat(source.openCursors.get()).isZero();
 				assertThat(source.closedSiblings.get()).isEqualTo(source.openedSiblings.get());
 			}

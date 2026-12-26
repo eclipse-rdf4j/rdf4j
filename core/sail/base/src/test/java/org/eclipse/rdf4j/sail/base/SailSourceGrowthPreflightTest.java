@@ -81,7 +81,7 @@ class SailSourceGrowthPreflightTest {
 	@Test
 	void preflightIncludesBufferedRemovalsAlongsideAdditions() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		Statement addition = VF.createStatement(VF.createIRI("urn:growth-preflight:add"),
 				VF.createIRI("urn:growth-preflight:p"), VF.createLiteral("new"));
 		Statement removal = VF.createStatement(VF.createIRI("urn:growth-preflight:remove"),
@@ -102,7 +102,7 @@ class SailSourceGrowthPreflightTest {
 	@Test
 	void bufferedWriteStartsPreflightBeforeTheChangesetIsFlushedOrPrepared() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		List<Statement> additions = new ArrayList<>();
 		for (int i = 0; i < WARNING_OPERATIONS; i++) {
 			additions.add(VF.createStatement(VF.createIRI("urn:growth-preflight:early:" + i),
@@ -132,9 +132,30 @@ class SailSourceGrowthPreflightTest {
 	}
 
 	@Test
+	void activeWarningSkipsRepeatedCapacityChecksButNotRenewalOrFinalPreflight() throws Exception {
+		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
+		IRI predicate = VF.createIRI("urn:growth-preflight:p");
+		try (branch; SailSink changes = branch.sink(IsolationLevels.NONE)) {
+			for (int i = 0; i < 3 * WARNING_OPERATIONS; i++) {
+				if (i == 2 * WARNING_OPERATIONS) {
+					assertEquals(1, backing.capacityChecks, "an active lease already covers this warning");
+					backing.expired = true;
+				}
+				changes.approve(VF.createIRI("urn:growth-preflight:" + i), predicate, VF.createLiteral(i), null);
+			}
+			assertEquals(2, backing.capacityChecks);
+			assertEquals(2, backing.writeWarningCount, "an expired warning must be replaced");
+			changes.flush();
+			branch.prepare();
+			assertEquals(3 * WARNING_OPERATIONS, backing.preflightStatements.getFirst().size());
+		}
+	}
+
+	@Test
 	void namespaceAndClearOnlyChangesStillStartPreflight() throws Exception {
 		RecordingSource backing = new RecordingSource("root", new ArrayList<>());
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; SailSink changes = branch.sink(IsolationLevels.NONE)) {
 			changes.setNamespace("large", "urn:growth-preflight:" + "n".repeat(4096));
@@ -161,9 +182,11 @@ class SailSourceGrowthPreflightTest {
 		List<String> events = new ArrayList<>();
 		RecordingSource explicitBacking = new RecordingSource("explicit", events);
 		RecordingSource inferredBacking = new RecordingSource("inferred", events);
-		SailSourceBranch explicit = new SailSourceBranch(explicitBacking, new DynamicModelFactory(), false);
-		SailSourceBranch inferred = new SailSourceBranch(inferredBacking, new DynamicModelFactory(), false);
-		UnionSailSource union = new UnionSailSource(explicit, inferred);
+		CoordinatedSailSourceBranch explicit = new CoordinatedSailSourceBranch(explicitBacking,
+				new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch inferred = new CoordinatedSailSourceBranch(inferredBacking,
+				new DynamicModelFactory(), false);
+		CoordinatedUnionSailSource union = new CoordinatedUnionSailSource(explicit, inferred);
 
 		try (union) {
 			addBufferedStatement(explicit, "explicit");
@@ -188,7 +211,8 @@ class SailSourceGrowthPreflightTest {
 		List<String> events = new ArrayList<>();
 		RecordingSource backing = new RecordingSource("root", events);
 		DelegatingSailSource delegating = new DelegatingSailSource(backing, false);
-		SailSourceBranch branch = new SailSourceBranch(delegating, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(delegating, new DynamicModelFactory(),
+				false);
 
 		try (branch) {
 			addBufferedStatement(branch, "delegated");
@@ -201,7 +225,7 @@ class SailSourceGrowthPreflightTest {
 		}
 	}
 
-	private static void addBufferedStatement(SailSourceBranch branch, String name) throws Exception {
+	private static void addBufferedStatement(CoordinatedSailSourceBranch branch, String name) throws Exception {
 		try (SailSink changes = branch.sink(IsolationLevels.NONE)) {
 			changes.approve(VF.createIRI("urn:growth-preflight:" + name), VF.createIRI("urn:growth-preflight:p"),
 					VF.createLiteral(name), null);
@@ -214,6 +238,8 @@ class SailSourceGrowthPreflightTest {
 		private final List<String> events;
 		private final List<List<Statement>> preflightStatements = new ArrayList<>();
 		private int writeWarningCount;
+		private int capacityChecks;
+		private boolean expired;
 
 		private RecordingSource(String name, List<String> events) {
 			this.name = name;
@@ -239,6 +265,7 @@ class SailSourceGrowthPreflightTest {
 
 		@Override
 		public boolean shouldPreflightWrite(long bufferedOperations, boolean hasUnestimatedOperations) {
+			capacityChecks++;
 			return hasUnestimatedOperations || bufferedOperations >= WARNING_OPERATIONS;
 		}
 
@@ -248,10 +275,21 @@ class SailSourceGrowthPreflightTest {
 		}
 
 		@Override
-		public SailClosable beginWriteWarning() {
+		public WriteWarning beginWriteWarning(Object writeOwner) {
 			writeWarningCount++;
+			expired = false;
 			events.add(name + ":warning");
-			return () -> events.add(name + ":warning-close");
+			return new WriteWarning() {
+				@Override
+				public boolean isActive() {
+					return !expired;
+				}
+
+				@Override
+				public void close() {
+					events.add(name + ":warning-close");
+				}
+			};
 		}
 
 		@Override

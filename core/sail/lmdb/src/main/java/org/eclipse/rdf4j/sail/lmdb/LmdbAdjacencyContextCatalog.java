@@ -229,6 +229,37 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 		if (!hasExtensions()) {
 			return this;
 		}
+		return new LmdbAdjacencyContextCatalog(copyExtensionSegments(consolidationArena));
+	}
+
+	/**
+	 * Copies extensions with their own arena reference and charges, so a suffix can retain this catalog after its base
+	 * is replaced. Takes ownership of the charges only on success; the caller keeps its original arena reference.
+	 */
+	LmdbAdjacencyContextCatalog copyExtensions(LmdbAdjacencyArena consolidationArena, Charge nativeCharge,
+			Charge metadataCharge) {
+		Objects.requireNonNull(consolidationArena, "consolidationArena");
+		Objects.requireNonNull(nativeCharge, "nativeCharge");
+		Objects.requireNonNull(metadataCharge, "metadataCharge");
+		if (!hasExtensions()) {
+			throw new IllegalArgumentException("an owned context copy requires extension segments");
+		}
+		Segment[] copy = copyExtensionSegments(consolidationArena);
+		consolidationArena.retainOwner();
+		boolean transferred = false;
+		try {
+			LmdbAdjacencyContextCatalog result = new LmdbAdjacencyContextCatalog(copy, null, consolidationArena,
+					nativeCharge, metadataCharge);
+			transferred = true;
+			return result;
+		} finally {
+			if (!transferred) {
+				consolidationArena.close();
+			}
+		}
+	}
+
+	private Segment[] copyExtensionSegments(LmdbAdjacencyArena consolidationArena) {
 		Segment[] copy = new Segment[segments.length];
 		for (int i = 0; i < segments.length; i++) {
 			Segment old = segments[i];
@@ -242,7 +273,13 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 			target.copyFrom(old.rawIds);
 			copy[i] = new Segment(old.firstOrdinal, old.count, target, false);
 		}
-		return new LmdbAdjacencyContextCatalog(copy);
+		return copy;
+	}
+
+	/** Charges owned by this catalog itself, independent of any base that originally published it. */
+	long ownedBytes() {
+		return Math.addExact(nativeCharge == null ? 0L : nativeCharge.bytes(),
+				metadataCharge == null ? 0L : metadataCharge.bytes());
 	}
 
 	boolean hasExtensions() {

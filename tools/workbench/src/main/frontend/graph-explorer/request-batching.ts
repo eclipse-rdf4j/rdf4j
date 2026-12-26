@@ -29,11 +29,14 @@ type Pending<T> = {
   reject: (e: unknown) => void;
   users: Set<symbol>;
 };
+type CancelConsumer = (reason: DOMException) => void;
+type SignalConsumers = {consumers: Set<CancelConsumer>; abort: () => void};
 const abortError = () => new DOMException("Request cancelled", "AbortError");
 
 /** Endpoint/template-local accumulation. One cancellation never cancels another consumer. */
 export class AdaptiveBatchLoader<T> {
   private pending = new Map<string, Pending<T>>();
+  private signals = new WeakMap<AbortSignal, SignalConsumers>();
   private queued = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private active:
@@ -70,6 +73,30 @@ export class AdaptiveBatchLoader<T> {
     this.fetchBatch = fetchBatch;
     this.options = options;
     this.stats.batchSize = options.initialSize ?? 32;
+  }
+  /** The keys of one metadata request share a signal. One native listener cancels the whole round;
+   * other consumers of the same pending values retain their individual subscriptions. */
+  private subscribe(signal: AbortSignal, cancel: CancelConsumer) {
+    let group = this.signals.get(signal);
+    if (!group) {
+      const consumers = new Set<CancelConsumer>();
+      const abort = () => {
+        this.signals.delete(signal);
+        const reason = abortError();
+        for (const notify of consumers) notify(reason);
+        const batch = this.active;
+        if (batch && [...batch.entries.values()].every(entry => !entry.users.size)) batch.controller.abort();
+      };
+      group = {consumers, abort};
+      this.signals.set(signal, group);
+      signal.addEventListener("abort", abort, {once: true});
+    }
+    group.consumers.add(cancel);
+    return () => {
+      if (!group.consumers.delete(cancel) || group.consumers.size || signal.aborted) return;
+      signal.removeEventListener("abort", group.abort);
+      this.signals.delete(signal);
+    };
   }
   load(key: string, signal?: AbortSignal): Promise<T | undefined> {
     if (this.disposed || signal?.aborted) return Promise.reject(abortError());
@@ -111,24 +138,20 @@ export class AdaptiveBatchLoader<T> {
     }
     const captured = entry;
     return new Promise((resolve, reject) => {
+      let unsubscribe: (() => void) | undefined;
       const cleanup = () => {
-        signal?.removeEventListener("abort", cancel);
+        unsubscribe?.();
         captured.users.delete(user);
       };
-      const cancel = () => {
+      const cancel = (reason: DOMException) => {
         cleanup();
-        reject(abortError());
-        if (!captured.users.size && this.queued.delete(key)) {
+        reject(reason);
+        if (!captured.users.size && this.pending.get(key) === captured && this.queued.delete(key)) {
           this.pending.delete(key);
-          captured.reject(abortError());
+          captured.reject(reason);
         }
-        if (
-          this.active &&
-          [...this.active.entries.values()].every((item) => !item.users.size)
-        )
-          this.active.controller.abort();
       };
-      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal) unsubscribe = this.subscribe(signal, cancel);
       captured.promise.then(
         (value) => {
           cleanup();

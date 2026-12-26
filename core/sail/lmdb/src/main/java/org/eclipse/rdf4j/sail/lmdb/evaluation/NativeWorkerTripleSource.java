@@ -43,6 +43,25 @@ final class NativeWorkerTripleSource implements TripleSource {
 	}
 
 	@Override
+	public CloseableIteration<? extends Resource> getContextIDs() {
+		var indexed = openIndexedCatalog(source);
+		if (indexed == null) {
+			throw new IllegalStateException("A pinned LMDB worker must expose its indexed context catalog");
+		}
+		return indexed;
+	}
+
+	static CloseableIteration<? extends Resource> openIndexedCatalog(NativeLmdbQuerySource source) {
+		var catalog = source.contextCatalog();
+		if (catalog == null) {
+			return null;
+		}
+		return source instanceof SyntheticValueSource synthetic && synthetic.executionContext() != null
+				? synthetic.executionContext().openContextCatalog(catalog, NativeCancellationToken.forSource(source))
+				: catalog.open().get();
+	}
+
+	@Override
 	public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
 			Resource... contexts) {
 		long subjectId = subject == null ? UNKNOWN : source.idOf(subject);
@@ -65,6 +84,8 @@ final class NativeWorkerTripleSource implements TripleSource {
 		}
 		var contextIds = requested.iterator();
 		NativeCancellationToken cancellation = NativeCancellationToken.forSource(source);
+		NativeLmdbQuerySource.CursorCancellation cursorCancellation = NativeLmdbQuerySource
+				.captureCursorCancellation(cancellation);
 		return new LookAheadIteration<Statement>() {
 			private RecordIterator records;
 
@@ -77,7 +98,8 @@ final class NativeWorkerTripleSource implements TripleSource {
 							if (!contextIds.hasNext()) {
 								return null;
 							}
-							records = source.statements(subjectId, predicateId, objectId, contextIds.next());
+							records = source.statements(subjectId, predicateId, objectId, contextIds.next(), null,
+									cursorCancellation);
 						}
 						long[] record = records.next();
 						if (record != null) {

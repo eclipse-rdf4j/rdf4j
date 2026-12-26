@@ -35,6 +35,63 @@ class ExtensionAggregateBoundaryRegressionTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@ParameterizedTest
+	@MethodSource("quantileFactories")
+	void quantilesUseDeclaredPrecisionAndAcceptPaddedInputs(AbstractNAryAggregateFactory factory) {
+		ExtensionCollector collector = factory.getCollector();
+		collector.addTuple(List.of(VF.createLiteral(" 1.25 ", XSD.DECIMAL), VF.createLiteral(" 1 ", XSD.DECIMAL)));
+		collector.addTuple(List.of(VF.createLiteral(" 2 ", XSD.BYTE), VF.createLiteral("1.00000001", XSD.FLOAT)));
+		collector.addTuple(List.of(VF.createLiteral(" 3 ", XSD.INTEGER), VF.createLiteral(" 1 ", XSD.INTEGER)));
+		Value result = collector.getFinalValue();
+		if (factory instanceof PercentileDiscAggregateFactory) {
+			assertEquals(VF.createLiteral(" 3 ", XSD.INTEGER), result);
+		} else {
+			assertEquals(3.0, ((Literal) result).doubleValue());
+		}
+	}
+
+	@Test
+	void exactAndFloatingTiesHaveAConsistentOrder() {
+		Literal low = VF.createLiteral(" 9007199254740991.75 ", XSD.DECIMAL);
+		Literal middle = VF.createLiteral(9007199254740992.0);
+		Literal high = VF.createLiteral("9007199254740993", XSD.INTEGER);
+		for (var order : List.of(List.of(low, high, middle), List.of(middle, low, high), List.of(high, middle, low))) {
+			QuantileCollector collector = new QuantileCollector(false, new BigDecimal("0.5"));
+			order.forEach(collector::add);
+			assertEquals(middle, collector.getFinalValue());
+		}
+	}
+
+	@ParameterizedTest
+	@MethodSource("quantileFactories")
+	void floatAndItsWidenedDoubleRepresentTheSameFraction(AbstractNAryAggregateFactory factory) {
+		ExtensionCollector collector = factory.getCollector();
+		collector.addTuple(List.of(VF.createLiteral(1), VF.createLiteral("0.1", XSD.FLOAT)));
+		collector.addTuple(List.of(VF.createLiteral(2), VF.createLiteral((double) 0.1f)));
+		assertDoesNotThrow(collector::getFinalValue);
+	}
+
+	@ParameterizedTest
+	@ValueSource(doubles = { Double.MIN_VALUE, 1e-200, 1e200, Double.MAX_VALUE })
+	void correlationHandlesIndependentScalesAndNegativeSlope(double magnitude) {
+		ExtensionCollector collector = new CorrAggregateFactory().getCollector();
+		collector.addTuple(List.of(VF.createLiteral(0.0), VF.createLiteral(0.0)));
+		collector.addTuple(List.of(VF.createLiteral(magnitude), VF.createLiteral(-2.0)));
+		collector.addTuple(List.of(VF.createLiteral(-magnitude), VF.createLiteral(2.0)));
+		assertEquals(-1.0, ((Literal) collector.getFinalValue()).doubleValue(), 1e-15);
+	}
+
+	@Test
+	void continuousInterpolationHandlesExtremeAndEqualEndpoints() {
+		for (double low : new double[] { -Double.MAX_VALUE, Double.MAX_VALUE }) {
+			QuantileCollector collector = new QuantileCollector(true, new BigDecimal("0.25"));
+			collector.add(VF.createLiteral(low));
+			collector.add(VF.createLiteral(Double.MAX_VALUE));
+			double expected = low < 0 ? -Double.MAX_VALUE / 2 : low;
+			assertEquals(expected, ((Literal) collector.getFinalValue()).doubleValue(), Math.ulp(expected));
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "100000000000000000000000000000000000000",
 			"-100000000000000000000000000000000000000", "0.00000000000000000000000000000000000001" })
 	void medianKeepsAllExactDigits(String first) {

@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import {computeEdgePorts, optimizeEdgeBends, placeEdgeLabels, edgeGeometry, edgePortKey, graphNodeSize, edgeLabelSize, boxIntersectionArea, segmentDistance, segmentDistanceWithin} from "../../../main/frontend/graph-explorer/graph-geometry.ts";
+import {computeEdgePorts, optimizeEdgeBends, placeEdgeLabels, edgeGeometry, edgePortKey, graphNodeSize, graphNodeFootprint, graphNodeDisplayBoxes, moreBadgeWidth, edgeLabelSize, boxIntersectionArea, segmentDistance, segmentDistanceWithin} from "../../../main/frontend/graph-explorer/graph-geometry.ts";
 import {routeReadability} from './fixtures/readability-measurements.mjs';
 
 const cases = JSON.parse(await readFile(new URL("./fixtures/geometry-reference.json", import.meta.url)));
@@ -50,6 +50,29 @@ test("node sizing responds to edited labels and node kinds", () => {
   assert.ok(graphNodeSize(node).width > before.width);
   node.kind = "literal";
   assert.equal(graphNodeSize(node).height, 38);
+});
+
+test("an organic branch reserves the displayed link-count badge around the card center", () => {
+  const node = {label: "Organisations", kind: "iri"};
+  const body = graphNodeSize(node);
+  assert.deepEqual(graphNodeFootprint(node), body);
+  for (const [badge, width] of [["+2", 25], ["1000+", 44.5]]) {
+    assert.equal(moreBadgeWidth(badge), width);
+    assert.deepEqual(graphNodeFootprint(node, width), {
+      width: body.width + width, height: body.height + 18,
+    });
+  }
+  assert.deepEqual(graphNodeSize(node), body);
+});
+
+test("spacing a fan uses the separate visible outlines of a card and its optional badge", () => {
+  const node = {label: "Dataset", kind: "iri"};
+  const {width, height} = graphNodeSize(node);
+  const body = {minX: -width / 2, minY: -height / 2, maxX: width / 2, maxY: height / 2};
+  assert.deepEqual(graphNodeDisplayBoxes(node), [body]);
+  assert.deepEqual(graphNodeDisplayBoxes(node, 32), [body,
+    {minX: body.maxX - 16, minY: body.minY - 9, maxX: body.maxX + 16, maxY: body.minY + 9},
+  ]);
 });
 
 test('bounded segment distance never discards a routing conflict', () => {

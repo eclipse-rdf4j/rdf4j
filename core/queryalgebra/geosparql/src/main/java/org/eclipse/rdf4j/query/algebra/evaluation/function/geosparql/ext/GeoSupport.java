@@ -102,7 +102,8 @@ public final class GeoSupport {
 	}
 
 	public static Literal toLiteral(ValueFactory vf, Geometry geometry, String crs) {
-		String wkt = new WKTWriter().write(geometry);
+		// JTS only emits Z and M when present. Its default writer silently discards both.
+		String wkt = new WKTWriter(4).write(geometry);
 		if (!CRS84.equals(crs)) {
 			wkt = "<" + crs + "> " + wkt;
 		}

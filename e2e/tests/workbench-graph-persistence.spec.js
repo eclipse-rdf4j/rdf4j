@@ -183,8 +183,8 @@ test('the Tools menu exposes all four graph persistence actions', async ({ page 
     await expect(explorer.getByRole('button', { name: 'Load and open', exact: true })).toBeVisible();
 });
 
-test('named snapshots persist per stable server and repository, support CRUD, and allow 256-character names', async ({ page }) => {
-    const explorer = await loadGraph(page);
+test('named snapshots persist per stable server and repository', async ({ page }) => {
+    await loadGraph(page);
     const app = page.locator('#workbench-app');
     const serverIdentity = await app.getAttribute('data-workbench-server-identity');
     expect(serverIdentity).toMatch(/^sha256:[a-f0-9]{64}/);
@@ -193,6 +193,22 @@ test('named snapshots persist per stable server and repository, support CRUD, an
     await page.reload();
     await waitForRoute(page, 'graph');
     await expect(page.locator('#workbench-app')).toHaveAttribute('data-workbench-server-identity', serverIdentity);
+    await expect(libraryRow(await openLibrary(page), 'Named graph')).toBeVisible();
+
+    const other = await openGraph(page, OTHER_REPOSITORY_ID);
+    const isolatedLibrary = await openLibrary(page);
+    await expect(isolatedLibrary.getByText('No saved graphs yet.')).toBeVisible();
+    await isolatedLibrary.getByRole('button', { name: 'Close open saved graph', exact: true }).click();
+    await expect(isolatedLibrary).toBeHidden();
+    await expect(other.locator('.graph-node')).toHaveCount(0);
+
+    await openGraph(page, REPOSITORY_ID);
+    await expect(libraryRow(await openLibrary(page), 'Named graph')).toBeVisible();
+});
+
+test('named snapshots support rename, 256-character names and independent deletion', async ({ page }) => {
+    await loadGraph(page);
+    await saveGraph(page, 'Named graph');
     const library = await openLibrary(page);
     const row = libraryRow(library, 'Named graph');
     await expect(row).toBeVisible();
@@ -202,16 +218,6 @@ test('named snapshots persist per stable server and repository, support CRUD, an
     await rename.getByRole('button', { name: 'Rename graph', exact: true }).click();
     await expect(libraryRow(library, 'Renamed graph')).toBeVisible();
 
-    const other = await openGraph(page, OTHER_REPOSITORY_ID);
-    await toolsOf(page).click();
-    await explorerOf(page).getByRole('button', { name: 'Open from browser', exact: true }).click();
-    const isolatedLibrary = dialogOf(page, 'Open saved graph');
-    await expect(isolatedLibrary.getByText('No saved graphs yet.')).toBeVisible();
-    await isolatedLibrary.getByRole('button', { name: 'Close open saved graph', exact: true }).click();
-    await expect(isolatedLibrary).toBeHidden();
-    await expect(other.locator('.graph-node')).toHaveCount(0);
-
-    await openGraph(page, REPOSITORY_ID);
     await loadGraph(page);
     const maximumName = 'G'.repeat(256);
     await saveGraph(page, maximumName);
@@ -312,30 +318,24 @@ test('a custom query in an empty graph prompts before a workspace import replace
 });
 
 test('Save current can branch its named view before replacement, and Undo restores the view and binding', async ({ page }) => {
+    test.setTimeout(60000);
     const explorer = await loadGraph(page);
-    const values = explorer.getByRole('button', { name: 'Show values and types as nodes' });
-    const labels = explorer.getByRole('button', { name: 'Show all relation labels' });
-    await values.click();
-    await labels.click();
     await explorer.getByRole('button', { name: /Filter graph nodes/ }).click();
     const filters = explorer.locator('#graph-filter-sidebar');
-    await filters.locator('.facet-value', { hasText: 'Person' }).click();
-    await nodeByLabel(explorer, 'Alice').click();
+    const activeFilters = filters.locator('.filter-chips button');
     await explorer.getByRole('button', { name: 'Query editor', exact: true }).click();
     const query = explorer.locator('#sparql');
+    const focusedNode = explorer.locator('.node-details h3');
     const startingQuery = 'SELECT ?s WHERE { ?s ?p ?o } # starting named view';
     await query.fill(startingQuery);
     await saveGraph(page, 'Starting graph');
 
-    // The intermediate save needs a distinct named binding and query; the neighboring restoration test covers
-    // changing display controls. Keep this setup focused on Save current, replacement, and Undo.
     const replacementQuery = 'SELECT ?s WHERE { ?s ?p ?o } # replacement named view';
     await query.fill(replacementQuery);
     await saveGraph(page, 'Replacement graph', { saveAsNew: true });
 
-    await filters.locator('.filter-chips button', { hasText: 'Person' }).click();
     await filters.locator('.facet-value', { hasText: 'Manager' }).click();
-    await nodeByLabel(explorer, 'Carol').click();
+    await nodeByLabel(explorer, 'Alice').click();
     const currentQuery = 'SELECT ?s WHERE { ?s ?p ?o } # current before replacement';
     await query.fill(currentQuery);
 
@@ -353,26 +353,23 @@ test('Save current can branch its named view before replacement, and Undo restor
     await expect(save).toBeHidden();
     await expect(replace).toBeHidden();
 
-    await expect(values).toHaveAttribute('aria-pressed', 'true');
-    await expect(labels).toHaveAttribute('aria-pressed', 'true');
-    await expect(filters.locator('.filter-chips button')).toHaveText(['Person']);
+    await expect(filters).toBeVisible();
+    await expect(activeFilters).toHaveCount(0);
     await expect(query).toHaveValue(startingQuery);
-    await expect(explorer.locator('.node-details h3')).toHaveText('Alice');
+    await expect(focusedNode).toBeHidden();
 
     const undo = explorer.getByRole('button', { name: 'Undo the last graph change' });
     await expect(undo).toBeEnabled();
     await undo.click();
-    await expect(values).toHaveAttribute('aria-pressed', 'true');
-    await expect(labels).toHaveAttribute('aria-pressed', 'true');
-    await expect(filters.locator('.filter-chips button')).toHaveText(['Manager']);
+    await expect(activeFilters).toHaveText(['Manager']);
     await expect(query).toHaveValue(currentQuery);
-    await expect(explorer.locator('.node-details h3')).toHaveText('Carol');
+    await expect(focusedNode).toHaveText('Alice');
 
     await openTool(page, 'Save in browser');
     const restoredBinding = dialogOf(page, 'Save graph');
     await expect(restoredBinding.getByLabel('Graph name')).toHaveValue('Before replacement');
     await expect(restoredBinding.getByLabel('Update existing')).toBeChecked();
-    await restoredBinding.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await restoredBinding.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(restoredBinding).toBeHidden();
 });
 

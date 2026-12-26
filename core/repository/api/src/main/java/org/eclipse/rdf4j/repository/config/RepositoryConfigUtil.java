@@ -17,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
@@ -44,6 +45,7 @@ public class RepositoryConfigUtil {
 	 * @return the parsed and validated configuration
 	 * @throws RepositoryConfigException if the model is invalid, ambiguous, or identifies another repository
 	 */
+	@InternalUseOnly
 	public static RepositoryConfig validateRepositoryConfig(Model model, String repositoryID) {
 		RepositoryConfigSecrets.rejectMarkers(model);
 		if (repositoryID == null || repositoryID.isEmpty()) {

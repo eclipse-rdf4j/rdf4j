@@ -143,7 +143,7 @@ class TypesAndGraphsPageDataTest {
 		MockHttpServletRequest request = request("types");
 		request.addParameter("counts", "true");
 
-		assertThat(BrowseList.BROWSE_BUDGET_MILLIS).isEqualTo(TimeUnit.MINUTES.toMillis(5));
+		assertThat(BrowseList.BROWSE_BUDGET_MILLIS).isEqualTo(TimeUnit.SECONDS.toMillis(60));
 		// A shorter budget keeps the test fast.
 		List<JsonNode> records = run(new TypesServlet(300), "types", slowCountingStore(), request);
 
@@ -240,7 +240,7 @@ class TypesAndGraphsPageDataTest {
 		MockHttpServletRequest request = request("contexts");
 		request.addParameter("counts", "true");
 
-		// A shorter budget than the five minutes keeps the test fast.
+		// A shorter budget keeps the test fast.
 		List<JsonNode> records = run(new ContextsServlet(300), "contexts", slowCountingStore(), request);
 
 		assertThat(slowCounts.getCount()).as("the response did not wait for the count").isEqualTo(1);

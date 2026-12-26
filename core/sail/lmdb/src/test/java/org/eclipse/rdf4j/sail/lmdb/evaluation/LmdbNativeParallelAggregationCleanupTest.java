@@ -15,10 +15,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -888,6 +890,51 @@ class LmdbNativeParallelAggregationCleanupTest {
 	}
 
 	@Test
+	void inlineProducerFeedsAvailableSlotsBeforeWaitingForAResultPage() throws Exception {
+		CloseTrackingSource worker = new CloseTrackingSource(null);
+		CloseTrackingSource producer = new CloseTrackingSource(null) {
+			@Override
+			public RecordIterator statements(long subj, long pred, long obj, long context) {
+				return new RecordIterator() {
+					int remaining = 2 * LmdbNativeExchange.MORSEL_ROWS + 1;
+
+					@Override
+					public long[] next() {
+						return remaining-- > 0 ? new long[] { remaining + 1L, 7, 8, 0 } : null;
+					}
+
+					@Override
+					public void close() {
+					}
+				};
+			}
+		};
+		NativeRowsStep step = twoPatternStep(worker);
+		MultiJoinPlan plan = (MultiJoinPlan) step.arg;
+		RowState row = new RowState(worker, step.layout, EmptyBindingSet.getInstance());
+		// Drive the real pump with a stationary consumer. No thread timing or timeout is part of the assertion.
+		try (var cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(step, row,
+				(PatternPlan) plan.children[0], new MultiJoinPlan[] { plan },
+				new NativeLmdbQuerySource.ParallelSource[] { worker, producer },
+				new LmdbNativeParallelPipelines.TaskReservation(0), false)) {
+			cursor.pumpProducer();
+			assertThat(cursor.input).extracting(batch -> batch.rows)
+					.containsExactly(LmdbNativeExchange.MORSEL_ROWS, LmdbNativeExchange.MORSEL_ROWS);
+			assertThat(cursor.producerClosed).isFalse();
+			cursor.input.remove();
+			cursor.input.remove();
+			cursor.pumpProducer();
+			assertThat(cursor.input.remove().rows).isOne();
+			assertThat(cursor.input.remove()).isSameAs(LmdbNativeExchange.Morsel.POISON);
+			assertThat(cursor.producerClosed).isTrue();
+		} finally {
+			row.memoryScope.close();
+		}
+		assertThat(worker.closeCalls).isOne();
+		assertThat(producer.closeCalls).isOne();
+	}
+
+	@Test
 	void ownerCancellationUnblocksConsumerAlreadyWaitingForWorkerOutput() throws Exception {
 		CountDownLatch workerProbeEntered = new CountDownLatch(1);
 		CountDownLatch releaseWorkerProbe = new CountDownLatch(1);
@@ -1126,6 +1173,26 @@ class LmdbNativeParallelAggregationCleanupTest {
 	}
 
 	@Test
+	void closeOfACursorThatNeverStartedReleasesItsWorkersWithoutWaiting() {
+		SetupParallelSource worker = new SetupParallelSource(null, null);
+		SetupParallelSource producer = new SetupParallelSource(null, null);
+		NativeRowsStep step = twoPatternStep(worker);
+		MultiJoinPlan plan = (MultiJoinPlan) step.arg;
+		RowState consumerRow = new RowState(worker, step.layout, EmptyBindingSet.getInstance());
+		LmdbNativeParallelPipelines.ParallelRowCursor cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(step,
+				consumerRow, (PatternPlan) plan.children[0], new MultiJoinPlan[] { plan },
+				new NativeLmdbQuerySource.ParallelSource[] { worker, producer },
+				new LmdbNativeParallelPipelines.TaskReservation(0), false);
+
+		assertTimeoutPreemptively(Duration.ofSeconds(30), cursor::close,
+				"no worker exists to count the task down, so close must not wait for one");
+
+		assertThat(cursor.tasks.getCount()).isZero();
+		assertThat(((CloseTrackingSource) worker).closeCalls).isOne();
+		assertThat(((CloseTrackingSource) producer).closeCalls).isOne();
+	}
+
+	@Test
 	void closeSourcesClosesEverySiblingAndSuppressesLaterFailures() {
 		IllegalStateException firstFailure = new IllegalStateException("synthetic first sibling close failure");
 		AssertionError secondFailure = new AssertionError("synthetic second sibling close failure");
@@ -1182,6 +1249,123 @@ class LmdbNativeParallelAggregationCleanupTest {
 		assertThat(budget.tryReserve(1, 2))
 				.as("a repeated close must not release the grouped reservation twice")
 				.isFalse();
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"exact-limit, 1, 1",
+			"above-limit, 2, 3",
+			"no-entry, 1, 2",
+			"no-ledger, 1, 2",
+			"no-pair-ledger, 2, 3",
+			"no-scratch, 1, 2",
+			"no-pair-array, 2, 3"
+	})
+	void groupedTailReplaysOrStreamsExactCounts(String scenario, int firstOpens, int totalOpens) throws IOException {
+		int keys = switch (scenario) {
+		case "exact-limit" -> FactorizedTail.MAX_CACHED_VALUES;
+		case "above-limit" -> FactorizedTail.MAX_CACHED_VALUES + 1;
+		default -> 16;
+		};
+		int[] cursors = new int[2];
+		int[] firstScanRecords = { 0 };
+		int duplicates = 2 * FactorizedTail.FILL_ROWS;
+		NativeLmdbQuerySource source = new CloseTrackingSource(null) {
+			@Override
+			public RecordIterator statements(long subj, long pred, long obj, long context) {
+				assertThat(cursors[0]).isEqualTo(cursors[1]);
+				cursors[0]++;
+				return new RecordIterator() {
+					private final boolean firstScan = cursors[0] == 1;
+					private int record;
+					private boolean closed;
+
+					@Override
+					public long[] next() {
+						if (record == keys + duplicates) {
+							return null;
+						}
+						int key = record >= keys ? 1 : record + 1;
+						if (firstScan) {
+							firstScanRecords[0]++;
+						}
+						return new long[] { record++ + 1L, 7L, key, 0L };
+					}
+
+					@Override
+					public void close() {
+						if (!closed) {
+							closed = true;
+							cursors[1]++;
+						}
+					}
+				};
+			}
+		};
+		FactorizedTail.MemoBudget budget = new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES);
+		int otherMemoEntries = "no-entry".equals(scenario) ? FactorizedTail.MEMO_MAX_ENTRIES : 0;
+		long otherMemoValues = switch (scenario) {
+		case "no-scratch" -> FactorizedTail.MEMO_MAX_STORED_VALUES;
+		// The initial bucket arrays require 129 longs, leaving room for just 31 of the 32 pair cells.
+		case "no-pair-array" -> FactorizedTail.MEMO_MAX_STORED_VALUES - 160L;
+		default -> 0L;
+		};
+		assertThat(budget.tryReserve(otherMemoEntries, otherMemoValues)).isTrue();
+		PatternPlan pattern = new PatternPlan(Term.unbound(), Term.constant(7), Term.slot(0), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1D);
+		Branch branch = new Branch(pattern, new int[0], new int[0], false, false, -1, -1, budget,
+				new NativeBooleanFilter[0], new int[0], new int[0]);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("total", 0, false, AggKind.COUNT),
+				AggregateSpec.slot("distinct", 0, true, AggKind.COUNT)
+		};
+		FactorizedTail tail = new FactorizedTail(new Branch[] { branch }, budget, specs,
+				new int[] { 0, 0 }, new int[] { -1, 0 }, TripleIndex.OBJ_IDX, true, new NativeBooleanFilter[0]);
+		RowState row = rowState(source);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		long headroom = switch (scenario) {
+		case "no-ledger" -> 0L;
+		// The first memo entry and bucket arrays fit in 2 KiB, but adding 32 pair cells would exceed it.
+		case "no-pair-ledger" -> 2_048L;
+		default -> ledger.regularRemainingBytes();
+		};
+		long blockingBytes = ledger.regularRemainingBytes() - headroom;
+		var blocker = blockingBytes > 0L ? ledger.reserve(blockingBytes, null) : null;
+		assertThat(ledger.regularRemainingBytes()).isEqualTo(headroom);
+		long previousUsage = ledger.usedBytes();
+		LongAggStateMap groups = new LongAggStateMap();
+		AggContext context = new AggContext(source, true);
+		try {
+			tail.aggregateGrouped(row, groups, context);
+			if ("exact-limit".equals(scenario)) {
+				assertThat(ledger.usedBytes()).isGreaterThan(2L * keys * Long.BYTES);
+			} else if ("no-ledger".equals(scenario)) {
+				assertThat(ledger.usedBytes()).isEqualTo(previousUsage);
+				assertThat(tail.groupedMemo).isNullOrEmpty();
+			} else if ("no-pair-ledger".equals(scenario)) {
+				assertThat(tail.groupedMemo.values()).containsExactly(FactorizedTail.GROUPED_TOO_LARGE);
+				assertThat(ledger.usedBytes()).isGreaterThan(previousUsage);
+			}
+			assertThat(cursors).containsExactly(firstOpens, firstOpens);
+			if ("above-limit".equals(scenario)) {
+				assertThat(firstScanRecords[0]).isLessThan(keys + duplicates);
+			}
+			assertThat(groups.get(1L).counts[0]).isEqualTo(duplicates + 1L);
+			tail.aggregateGrouped(row, groups, context);
+			assertThat(cursors).containsExactly(totalOpens, totalOpens);
+			assertThat(groups.get(1L).counts[0]).isEqualTo(2L * (duplicates + 1L));
+			assertThat(groups.get(keys).counts[0]).isEqualTo(2L);
+			assertThat(groups.get(1L).distinctSets[1].size).isOne();
+		} finally {
+			tail.close();
+			if (blocker != null) {
+				blocker.close();
+			}
+		}
+		assertThat(ledger.usedBytes()).isZero();
+		budget.release(otherMemoEntries, otherMemoValues);
+		assertThat(budget.tryReserve(FactorizedTail.MEMO_MAX_ENTRIES, FactorizedTail.MEMO_MAX_STORED_VALUES))
+				.isTrue();
 	}
 
 	@Test

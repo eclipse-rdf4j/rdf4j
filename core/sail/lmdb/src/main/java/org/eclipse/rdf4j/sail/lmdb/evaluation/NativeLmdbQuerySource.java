@@ -14,23 +14,38 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 
 /**
@@ -46,11 +61,215 @@ public interface NativeLmdbQuerySource {
 
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
-		NativeCancellationToken.checkCurrent();
-		LmdbNativeProbeDeadline.poll(0);
+		NativeCancellationToken.checkpoint();
+	}
+
+	/** Capture the active owner once when entering a native scan session. */
+	static CursorCancellation captureCursorCancellation() {
+		return captureCursorCancellation(NativeCancellationToken.current());
+	}
+
+	static CursorCancellation captureCursorCancellation(NativeCancellationToken token) {
+		return captureCursorCancellation(token, CancellationSignal.NONE);
+	}
+
+	/** A synchronous statement count must observe its caller even when no native evaluation is active. */
+	@InternalUseOnly
+	static CursorCancellation captureCountCancellation() {
+		return captureCursorCancellation(NativeCancellationToken.current(), CancellationSignal.current());
+	}
+
+	private static CursorCancellation captureCursorCancellation(NativeCancellationToken token,
+			CancellationSignal countCancellation) {
+		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.currentOrNull();
+		return token == null && deadline == null && countCancellation == CancellationSignal.NONE
+				? null
+				: new CursorCancellation(token, deadline, countCancellation,
+						token == null ? null : token.memoryScope());
+	}
+
+	/** Delivers a wrapper's already-published local stop on the consuming thread. */
+	static void checkpointRecordCancellation() {
+		throw recordCancellation(null);
+	}
+
+	static void checkpointRecordCancellation(CursorCancellation cancellation) {
+		throw cancellation == null ? recordCancellation(null) : cancellation.cancelled();
+	}
+
+	private static RuntimeException recordCancellation(NativeCancellationToken token) {
+		if (token == null) {
+			return new QueryInterruptedException("LMDB record iteration cancelled");
+		}
+		token.check();
+		return new KernelQueryCancelledException(token, token);
+	}
+
+	/** Cancellation for native work and synchronous counts, including any private probe deadline. */
+	final class CursorCancellation {
+		private final NativeCancellationToken token;
+		private final LmdbNativeQueryMemoryScope memoryScope;
+		private final Thread workThread;
+		private final NativeCancellationToken.CursorWork work;
+		private final LmdbNativeProbeDeadline deadline;
+		private final CancellationSignal countCancellation;
+		private final NativeCancellationToken.CursorWork deadlineWork;
+		private volatile Runnable graphContinuationPoll;
+
+		private CursorCancellation(NativeCancellationToken token, LmdbNativeProbeDeadline deadline,
+				CancellationSignal countCancellation, LmdbNativeQueryMemoryScope memoryScope) {
+			this.token = token;
+			this.memoryScope = memoryScope;
+			this.workThread = Thread.currentThread();
+			this.countCancellation = countCancellation;
+			this.work = token != null ? token.cursorWork(workThread)
+					: countCancellation == CancellationSignal.NONE ? null : new NativeCancellationToken.CursorWork();
+			this.deadline = deadline;
+			this.deadlineWork = deadline == null ? null : deadline.cursorWork(workThread);
+		}
+
+		static CursorCancellation forRow(RowState row) {
+			return new CursorCancellation(row.cancellation, LmdbNativeProbeDeadline.currentOrNull(),
+					CancellationSignal.NONE, row.memoryScope);
+		}
+
+		/** Shared memory owner for statement cursors that must sort their input. */
+		@InternalUseOnly
+		public LmdbQueryMemoryManager.QueryLedger queryMemoryLedger() {
+			return memoryScope == null ? null : memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		}
+
+		/** Returns the count signal when it can be polled on its own, or null when native polling is needed. */
+		@InternalUseOnly
+		public CancellationSignal countOnlySignal() {
+			return token == null && deadline == null ? countCancellation : null;
+		}
+
+		public void checkpoint() {
+			poll(true);
+		}
+
+		/** Checks both owning signals at a boundary that already bounds the amount of work between calls. */
+		public void checkpointNow() {
+			checkpointQueryCancellation();
+			checkpointProbeDeadline();
+		}
+
+		private void checkpointQueryCancellation() {
+			if (token != null) {
+				token.check();
+			}
+			if (countCancellation != CancellationSignal.NONE
+					&& (countCancellation.isCancelled() || Thread.currentThread().isInterrupted())) {
+				throw new QueryInterruptedException("LMDB statement count cancelled");
+			}
+		}
+
+		private boolean queryCancellationPublished() {
+			return token != null && token.cancellationPublished() || countCancellation.isCancelled();
+		}
+
+		/** Observe an already-published terminal stop before handing out prefetched rows. */
+		public void checkpointPublishedCancellation() {
+			if (queryCancellationPublished()) {
+				checkpointQueryCancellation();
+			}
+		}
+
+		/** Observes published stops without reading the deadline clock. */
+		public void checkpointPublishedStops() {
+			checkpointPublishedCancellation();
+			if (deadline != null && deadline.tripped()) {
+				checkpointProbeDeadline();
+			}
+		}
+
+		/** Charges one internal work unit before it executes. */
+		public void poll() {
+			poll(false);
+		}
+
+		private void poll(boolean exactDeadline) {
+			if (work != null && (work.pollDue(token) || exactDeadline && queryCancellationPublished())) {
+				checkpointQueryCancellation();
+			}
+			// An unrelated attempt must never use up this deadline's opportunity to be checked.
+			if (deadlineWork != null && (deadlineWork.pollDue() || exactDeadline)) {
+				checkpointProbeDeadline();
+			}
+		}
+
+		/** Reusable callback for synchronous graph proofs over CSF continuations. */
+		public Runnable graphContinuationPoll() {
+			Runnable poll = graphContinuationPoll;
+			if (poll == null) {
+				poll = this::pollGraphContinuation;
+				graphContinuationPoll = poll;
+			}
+			return poll;
+		}
+
+		private void pollGraphContinuation() {
+			if (workThread != Thread.currentThread()) {
+				// A borrowed owner can check both signals without changing its owning thread's work budget.
+				checkpointNow();
+				return;
+			}
+			poll();
+		}
+
+		/** The same signals, with a work budget belonging to the worker that opens this scan. */
+		public CursorCancellation forWorker() {
+			return workThread == Thread.currentThread() ? this
+					: new CursorCancellation(token, deadline, countCancellation, memoryScope);
+		}
+
+		/** Checks both signals on transfer of an already-open cursor, preserving both workers' countdowns. */
+		public CursorCancellation transferToWorker() {
+			CursorCancellation worker = forWorker();
+			if (worker != this) {
+				worker.checkpointNow();
+			}
+			return worker;
+		}
+
+		/** Reads the owning signals without delivering either under the native transaction lease. */
+		public boolean checkpointSignalled() {
+			return queryCancellationPublished() || deadline != null && deadline.expired();
+		}
+
+		public void checkpointProbeDeadline() {
+			if (deadline != null && deadline.expired()) {
+				// A terminal cancellation wins over speculative replay, including an unpublished interrupt.
+				checkpointQueryCancellation();
+				throw LmdbNativeProbeDeadlineExceeded.INSTANCE;
+			}
+		}
+
+		public RuntimeException cancelled() {
+			return recordCancellation(token);
+		}
 	}
 
 	long idOf(Value value) throws QueryEvaluationException;
+
+	/** Non-null only when this source preserves one statement and context relation across physical probes. */
+	default Runnable stableGraphRestrictionValidator() {
+		return null;
+	}
+
+	/**
+	 * An exact store catalog and its immutable snapshot identity. Equal snapshots enumerate the same context index in
+	 * the same order, so a reader can resume by ordinal on its own transaction after a shared cache is reclaimed.
+	 */
+	@InternalUseOnly
+	record ContextCatalog(Object snapshot, Supplier<CloseableIteration<? extends Resource>> open) {
+	}
+
+	/** Returns null when the source cannot supply the same named contexts as ordinary GRAPH enumeration. */
+	default ContextCatalog contextCatalog() {
+		return null;
+	}
 
 	/** Resolves a spelling with its destination role; the mask affects cache retention, never RDF identity. */
 	default long idOf(Value value, int positionMask) throws QueryEvaluationException {
@@ -78,9 +297,72 @@ public interface NativeLmdbQuerySource {
 
 	Value lazyValue(long id) throws QueryEvaluationException;
 
+	/**
+	 * Installs a thread-confined dictionary reader scope for synchronous input evaluation. A null result leaves
+	 * ordinary access in place, as does the default no-op scope. Close the scope on the calling thread before handing
+	 * control to the consumer.
+	 */
+	@InternalUseOnly
+	default SailClosable openWorkerDictionaryReader() {
+		return () -> {
+		};
+	}
+
 	/** Materializes a value using the complete static position mask of its lexical binding. */
 	default Value lazyValue(long id, int positionMask) throws QueryEvaluationException {
 		return lazyValue(id);
+	}
+
+	/** Materializes a projected id with its read owner's value scope, which may be absent. */
+	default Value lazyValue(long id, int positionMask, ValueResolutionScope valueScope)
+			throws QueryEvaluationException {
+		return lazyValue(id, positionMask);
+	}
+
+	/** Exact backing snapshot for projected handle reuse, or {@code null} if this source cannot certify one. */
+	default Object projectedValueSnapshot() {
+		return null;
+	}
+
+	/** Revalidates a previous handle for this snapshot and read owner, or returns {@code null} to request lookup. */
+	default Value reuseProjectedValue(Object snapshot, long id, int positionMask, ValueResolutionScope valueScope,
+			Value supplied, long semanticVersion) {
+		return null;
+	}
+
+	/** Borrows the paired store snapshot for internal lazy-handle lookup only. The access must not escape the call. */
+	default boolean withProjectedValueAccess(ValueResolutionScope scope, Predicate<ProjectedValueAccess> capture) {
+		return false;
+	}
+
+	interface ProjectedValueAccess {
+		Object snapshot();
+
+		/**
+		 * A null result declines the remaining row so its original source can resolve it outside the borrowed scope.
+		 */
+		Value lookup(long id, int positionMask, ValueResolutionScope scope);
+
+		Value reuse(long id, int positionMask, ValueResolutionScope scope, Value supplied, long semanticVersion);
+
+		/** Stable reuse epoch for independently owned RDF payloads, or negative when reuse is unavailable. */
+		default long detachedProjectionEpoch() {
+			return -1L;
+		}
+
+		/**
+		 * The current {@link #detachedProjectionEpoch()}, readable after this access has ended and without its lock, or
+		 * null when the epoch cannot be followed that way. A pull that captures rows ahead of handing them out asks it
+		 * again before each of them leaves.
+		 */
+		default LongSupplier detachedProjectionEpochSource() {
+			return null;
+		}
+
+		/** Captures a term without borrowing mutable semantic state from the dictionary cache. */
+		default Value lookupDetached(long id, int positionMask, ValueResolutionScope scope) {
+			return null;
+		}
 	}
 
 	/**
@@ -89,6 +371,10 @@ public interface NativeLmdbQuerySource {
 	 */
 	default boolean supportsTripleTermScan() {
 		return false;
+	}
+
+	/** Preserve the term scan's snapshot check when a bound value proves the result empty without a cursor. */
+	default void requireTripleTermSnapshot() {
 	}
 
 	/**
@@ -129,6 +415,12 @@ public interface NativeLmdbQuerySource {
 		return idSpace instanceof ValueStore ? new LmdbNativeValueCodec((ValueStore) idSpace) : null;
 	}
 
+	/** The immutable query policy carried by this source and its parallel snapshots. */
+	@InternalUseOnly
+	default QueryExecutionPolicy queryExecutionPolicy() {
+		return QueryExecutionPolicy.DEFAULT;
+	}
+
 	/**
 	 * Returns an identity object for the LMDB value-id space. Native rows can only move IDs across source boundaries
 	 * when this object is shared.
@@ -157,21 +449,77 @@ public interface NativeLmdbQuerySource {
 	}
 
 	/**
-	 * The owning store's persistence and regime signals for the adaptive cost model, or {@code null} when the source
-	 * has no backing store directory (tests, synthetic sources) — the model then degrades to a single steady regime
-	 * with no persistence. Wrappers delegate to their backing store, exactly like {@link #costModelIdentity()}.
+	 * What the advisory learner needs from the owning store, or {@code null} when the source has no backing store
+	 * directory (tests, synthetic sources), which leaves the learner off for it. Wrappers delegate to their backing
+	 * store, exactly like {@link #costModelIdentity()}.
 	 */
 	default LmdbNativeCostModelContext costModelContext() {
 		return null;
 	}
 
 	/**
-	 * Releases the adaptive model registered under a closing store's {@link #costModelIdentity()} token. This is an
-	 * internal lifecycle bridge for the LMDB store package; query-source wrappers must not call it when only a dataset
-	 * or evaluation closes because their backing persistent store is still live.
+	 * Releases the learner registered under a closing store's {@link #costModelIdentity()} token. This is an internal
+	 * lifecycle bridge for the LMDB store package; query-source wrappers must not call it when only a dataset or
+	 * evaluation closes because their backing persistent store is still live.
 	 */
 	static void releaseCostModel(Object identity) {
-		LmdbNativeAdaptiveCostModel.release(identity);
+		LmdbNativeAdvisoryLearner.release(identity);
+	}
+
+	default long count(long subj, long pred, long obj, long context, CursorCancellation cancellation)
+			throws IOException {
+		return count(subj, pred, obj, context);
+	}
+
+	default boolean has(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation) throws IOException {
+		return has(subj, pred, obj, context, observer);
+	}
+
+	/** Open against an operator's captured scan owner. Sources without owned storage may use their ordinary route. */
+	default RecordIterator statements(long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return statements(subj, pred, obj, context, observer);
+	}
+
+	default RecordIterator statementsInEncounterOrder(long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return statementsInEncounterOrder(subj, pred, obj, context, observer);
+	}
+
+	default RecordIterator lmdbStatements(long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return lmdbStatements(subj, pred, obj, context, observer);
+	}
+
+	default RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return statements(subj, pred, obj, context, range, observer);
+	}
+
+	default RecordIterator statements(StatementOrder order, long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return statements(order, subj, pred, obj, context, observer);
+	}
+
+	default RecordIterator lmdbStatements(StatementOrder order, long subj, long pred, long obj, long context,
+			AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		return lmdbStatements(order, subj, pred, obj, context, observer);
+	}
+
+	default RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+			LmdbRootScanPartition partition,
+			CursorCancellation cancellation) throws IOException {
+		return statements(subj, pred, obj, context, partition);
+	}
+
+	default RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
+			throws IOException {
+		return tripleTerms(subj, pred, obj);
+	}
+
+	default NativeProbe newProbe(CursorCancellation cancellation) {
+		return newProbe();
 	}
 
 	RecordIterator statements(long subj, long pred, long obj, long context) throws IOException;
@@ -335,6 +683,12 @@ public interface NativeLmdbQuerySource {
 	}
 
 	default LmdbPrefixRunCursor prefixRuns(LmdbPrefixRunPlan plan, long subj, long pred, long obj, long context,
+			boolean countRunRows, AdjacencyAccessObserver observer, CursorCancellation cancellation)
+			throws IOException {
+		return prefixRuns(plan, subj, pred, obj, context, countRunRows, observer);
+	}
+
+	default LmdbPrefixRunCursor prefixRuns(LmdbPrefixRunPlan plan, long subj, long pred, long obj, long context,
 			boolean countRunRows) throws IOException {
 		return null;
 	}
@@ -484,6 +838,17 @@ public interface NativeLmdbQuerySource {
 		}
 
 		/**
+		 * The query-owned form also admits bounded overlay corrections on {@code ledger}. The caller closes the
+		 * returned summary after consuming it, before the probe closes. A shared cached summary has no query-owned
+		 * storage and its close is a no-op. Sources without correction storage may use the borrowed overload.
+		 */
+		@InternalUseOnly
+		default DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject, DatatypeSummaryBuildObserver observer,
+				LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
+			return nodeDomainDatatypeSummary(bySubject, observer);
+		}
+
+		/**
 		 * A borrowed, revision-valid view of every node's predicate row for this direction, or {@code null} when the
 		 * projection cannot serve the complete probe stage. The returned object belongs to this probe, is invalid once
 		 * it closes, and must never be cached in a plan or a reusable kernel object: a fresh instance is allocated per
@@ -552,6 +917,11 @@ public interface NativeLmdbQuerySource {
 		long cardinality();
 
 		boolean contains(long rootId);
+
+		/** Metadata and row-probe work needed to prepare this exact snapshot's cardinality. */
+		default long estimatedWork() {
+			return 1L;
+		}
 
 		/**
 		 * Counts the exact intersection without scalar root enumeration, or returns {@code -1} when the physical
@@ -626,11 +996,16 @@ public interface NativeLmdbQuerySource {
 		void literalHeaderBatch(boolean uniformDatatype);
 	}
 
-	/** Exact datatype groups and their all-predicate quad multiplicities for one immutable SOC/OSC root domain. */
+	/** Exact datatype groups, quad multiplicities and optional distinct-root totals for one snapshot's root domain. */
 	@Experimental
-	interface DatatypeSummary {
+	interface DatatypeSummary extends AutoCloseable {
 
 		GroupCursor cursor();
+
+		/** Releases query-owned correction storage; borrowed cached summaries retain their owner's storage. */
+		@Override
+		default void close() {
+		}
 
 		/** Allocation-free cursor over the retained datatype groups. */
 		@Experimental
@@ -647,6 +1022,11 @@ public interface NativeLmdbQuerySource {
 			boolean referenced();
 
 			long quadMultiplicity();
+
+			/** Exact number of distinct root IDs in this bucket, or {@code -1} when unavailable. */
+			default long distinctObjectCount() {
+				return -1L;
+			}
 		}
 	}
 
@@ -2223,6 +2603,14 @@ public interface NativeLmdbQuerySource {
 			return -1L;
 		}
 
+		/**
+		 * Monotone cumulative scan work for keys in [0, ordinal), in the same snapshot as {@link #keyCount()}. The end
+		 * ordinal is valid. Returns -1 when a cheap estimate is unavailable.
+		 */
+		default long estimatedWorkBeforeKey(long ordinal) {
+			return -1L;
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");
@@ -2254,7 +2642,8 @@ public interface NativeLmdbQuerySource {
 		 * Opens a key-and-run cursor. The fallback is intentionally only one object per enumeration, not per key;
 		 * native implementations override it to preserve their physical row coordinates and avoid every
 		 * {@code keyAt -> find} round trip. It still emits every logical key when a fallback lookup returns no run,
-		 * exposing a zero-sized run so key-only consumers retain complete domain semantics.
+		 * exposing a zero-sized run for a known miss. An uncovered run allows key-only traversal but cannot supply a
+		 * multiplicity.
 		 */
 		default KeyRunCursor openKeyRunCursor() {
 			if (!supportsKeyEnumeration()) {
@@ -2291,6 +2680,7 @@ public interface NativeLmdbQuerySource {
 
 				@Override
 				public long runSize() {
+					KernelRuntime.requireCovered(handle);
 					return size;
 				}
 
@@ -2363,6 +2753,14 @@ public interface NativeLmdbQuerySource {
 
 	long count(long subj, long pred, long obj, long context) throws IOException;
 
+	/**
+	 * Whether {@link #count} answers a count of everything in {@code context} from the context catalog alone. When it
+	 * cannot, that count walks an index or the exact view, so it must not be priced as a lookup.
+	 */
+	default boolean countsContextFromMetadata(long context) throws IOException {
+		return false;
+	}
+
 	boolean has(long subj, long pred, long obj, long context) throws IOException;
 
 	default boolean has(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
@@ -2377,7 +2775,7 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.empty();
 	}
 
-	/** Sampled distinct probe-key estimate for a predicate side — the cardinality behind {@link #meanFanOut}. */
+	/** Distinct probe-key evidence for a predicate side, from exact metadata or samples. */
 	default OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 		return OptionalDouble.empty();
 	}
@@ -2403,9 +2801,56 @@ public interface NativeLmdbQuerySource {
 		return OptionalDouble.of(Math.min(1D, distinct / candidateKeys));
 	}
 
+	/**
+	 * Whether a covered, fixed-predicate adjacency view supports borrowing terminal counts for planning. This does not
+	 * establish coverage or guarantee that a particular run will export a descriptor.
+	 */
+	@InternalUseOnly
+	default boolean supportsBorrowedFactorCounts() {
+		return false;
+	}
+
 	/** Exact distinct-key count for a revision-valid adjacency entry, used for cost admission before opening it. */
 	default OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return OptionalLong.empty();
+	}
+
+	/**
+	 * Conservative, non-opening capability for wildcard views. False means the source knows such views are disabled,
+	 * not merely that metadata or a current view is unavailable. Unknown sources remain possible, and wrappers must
+	 * preserve the capability of their actual data sources. A true result never guarantees a successful later bind.
+	 */
+	default boolean mayHaveWildcardViews() {
+		return true;
+	}
+
+	/**
+	 * The number of distinct predicates the snapshot's complete adjacency plane catalog holds, for pricing the group
+	 * domain of a variable-predicate slot before any plane is opened; empty when no exact full-coverage view serves the
+	 * snapshot.
+	 */
+	default OptionalLong predicateDomainCardinality() {
+		return OptionalLong.empty();
+	}
+
+	/**
+	 * Advisory mean number of statements one node carries across every predicate on its subject (or object) side: the
+	 * expected rows of a variable-predicate probe from that bound end. Known when an exact full-coverage adjacency
+	 * snapshot serves the read: the side's quads over its node count, the node count taken as the geometric mean of its
+	 * bounds (the largest single predicate's key domain below, the sum of the key domains above). Measured 2026-11-03
+	 * on the three-tier FOAF fixtures (600 and 5000 people): true out-degree 3.5, estimated 3.9; true in-degree 1.7,
+	 * estimated 3.8; the sum alone halves the out-degree and the maximum alone more than doubles it.
+	 */
+	default OptionalDouble meanNodeDegree(boolean bySubject) {
+		return OptionalDouble.empty();
+	}
+
+	/**
+	 * Advisory mean number of distinct predicates one node carries on its subject (or object) side: the (node,
+	 * predicate) pairs a predicate-plane sweep delivers per node, from the same statistics as {@link #meanNodeDegree}.
+	 */
+	default OptionalDouble meanNodePredicates(boolean bySubject) {
+		return OptionalDouble.empty();
 	}
 
 	/** Exact degree when a revision-valid adjacency entry contains the requested predicate direction. */
@@ -2416,6 +2861,132 @@ public interface NativeLmdbQuerySource {
 	/** Exact statement count across all contexts, available only from bounded, snapshot-valid predicate metadata. */
 	default OptionalLong exactPredicateCount(long predicate) {
 		return OptionalLong.empty();
+	}
+
+	/** Planning evidence from the same read state that will serve the access. */
+	@InternalUseOnly
+	default AccessMetadata accessMetadata() {
+		return AccessMetadata.UNAVAILABLE;
+	}
+
+	@InternalUseOnly
+	interface AccessMetadata {
+		AccessMetadata UNAVAILABLE = new AccessMetadata() {
+		};
+
+		/** Shared by verified reader forks. Null means the reader cannot certify reuse. */
+		default SnapshotScope scope() {
+			return null;
+		}
+
+		default AccessStatistics statistics(StorageRequest request) {
+			return AccessStatistics.UNKNOWN;
+		}
+
+		default AccessCapabilities capabilities(StorageRequest request) {
+			return AccessCapabilities.UNKNOWN;
+		}
+
+		default DegreeFact degree(StorageRequest request, long key) {
+			return DegreeFact.UNKNOWN;
+		}
+
+		default Optional<DegreeSynopsis> degreeSynopsis(StorageRequest request) {
+			return Optional.empty();
+		}
+	}
+
+	/** Identity of a pinned read state, with no reference to its resources. */
+	@InternalUseOnly
+	final class SnapshotScope {
+	}
+
+	/** Quad requests preserve graph multiplicity. Dataset requests may restrict or merge the graphs. */
+	@InternalUseOnly
+	enum GraphScope {
+		QUADS,
+		NAMED,
+		DATASET
+	}
+
+	/** Storage constraints shared by quote and bind. An unbound field uses {@link #UNKNOWN_ID}. */
+	@InternalUseOnly
+	record StorageRequest(long subject, long predicate, long object, long context, boolean bySubject,
+			GraphScope graphScope, StatementOrder order, LmdbKeyRange range) {
+		public StorageRequest {
+			Objects.requireNonNull(graphScope, "graph scope");
+		}
+	}
+
+	@InternalUseOnly
+	enum AccessEvidence {
+		SNAPSHOT_EXACT,
+		SAMPLED,
+		UNKNOWN
+	}
+
+	/** Row and distinct counts are exact when present. Sampled quantities retain their own provenance. */
+	@InternalUseOnly
+	record AccessStatistics(OptionalLong rows, OptionalLong distinctKeys, OptionalDouble conditionalMean,
+			OptionalDouble sampledDistinctKeys, AccessEvidence evidence) {
+		static final AccessStatistics UNKNOWN = new AccessStatistics(OptionalLong.empty(), OptionalLong.empty(),
+				OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	record KeyDegree(long key, long degree) {
+	}
+
+	/** A complete Bernoulli sample from the positive degrees covered by one read scope. */
+	@InternalUseOnly
+	record DegreeSynopsis(SnapshotScope scope, long seed, int hashVersion, double probability, long keys, long rows,
+			long largest, List<KeyDegree> sample, List<KeyDegree> heavy) {
+		public static final int HASH_VERSION = 1;
+
+		public DegreeSynopsis {
+			Objects.requireNonNull(scope, "scope");
+			if (!(probability > 0D && probability <= 1D) || keys < 0L || rows < keys || largest < 0L
+					|| probability == 1D && sample.size() != keys) {
+				throw new IllegalArgumentException("invalid degree synopsis population");
+			}
+			sample = List.copyOf(sample);
+			heavy = List.copyOf(heavy);
+		}
+
+		/** Stable sampling coordinate derived from a dictionary-local key. */
+		public static double inclusion(long seed, long key) {
+			long value = key ^ seed;
+			value = (value ^ value >>> 30) * 0xbf58476d1ce4e5b9L;
+			value = (value ^ value >>> 27) * 0x94d049bb133111ebL;
+			value ^= value >>> 31;
+			return (value >>> 11) * 0x1.0p-53;
+		}
+	}
+
+	/** Absence of a degree differs from an exact, covered miss with degree zero. */
+	@InternalUseOnly
+	record DegreeFact(OptionalLong exact, OptionalDouble estimated, AccessEvidence evidence) {
+		static final DegreeFact UNKNOWN = new DegreeFact(OptionalLong.empty(), OptionalDouble.empty(),
+				AccessEvidence.UNKNOWN);
+	}
+
+	@InternalUseOnly
+	enum AdjacencyRepresentation {
+		NONE,
+		PACKED_OR_DECODED
+	}
+
+	/** The pinned index chooser supplies one scan descriptor for this request. */
+	@InternalUseOnly
+	record IndexDescriptor(String name, int prefixMask, StatementOrder order, boolean appliesRange) {
+	}
+
+	/** Each capability is independent of the availability of population evidence. */
+	@InternalUseOnly
+	record AccessCapabilities(boolean knownKey, boolean allKeys, boolean enumerateKeys, boolean nonemptyKeys,
+			boolean windows, boolean aggregateCount, AdjacencyRepresentation representation, IndexDescriptor index) {
+		static final AccessCapabilities UNKNOWN = new AccessCapabilities(false, false, false, false, false, false,
+				AdjacencyRepresentation.NONE, null);
 	}
 
 	/**
@@ -2499,6 +3070,18 @@ public interface NativeLmdbQuerySource {
 	 */
 	default ParallelSource[] openParallelSources(int count) throws IOException {
 		return null;
+	}
+
+	/**
+	 * Metadata-only upper bound on the number of partitions returned by {@link #planRootScanPartitions} for this exact
+	 * pattern and target, or empty when no bound is available. A present bound must be nonnegative. It does not prove
+	 * that partitioning is supported, that the scan is nonempty, or that the returned count equals the bound.
+	 * Implementations must not plan ranges, open probes or read records to answer this question. Composite sources must
+	 * account for every active member rather than treating the requested target as a global partition count.
+	 */
+	default OptionalLong rootScanPartitionCountUpperBound(long subj, long pred, long obj, long context,
+			int targetPartitions) {
+		return OptionalLong.empty();
 	}
 
 	/**

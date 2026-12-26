@@ -12,6 +12,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile-${APP_SERVER:-tomcat}
+      args:
+        - SKIP_TOMCAT_APT_UPGRADE
     restart: always
     volumes:
       - rdf4j_data:/var/rdf4j

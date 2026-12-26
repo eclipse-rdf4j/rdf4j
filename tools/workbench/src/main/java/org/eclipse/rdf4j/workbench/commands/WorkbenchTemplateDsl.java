@@ -165,6 +165,22 @@ final class WorkbenchTemplateDsl {
 		FieldSpec merge(UiHints overridingHints) {
 			return new FieldSpec(displayName, uiHints.merge(overridingHints), property);
 		}
+
+		FieldSpec withRestrictionsFrom(FieldSpec occurrence) {
+			boolean readonly = uiHints.readonly() || occurrence.uiHints.readonly();
+			boolean unsettable = uiHints.unsettable() || occurrence.uiHints.unsettable();
+			if (readonly && unsettable) {
+				throw new IllegalArgumentException(
+						"Repeated repository template field cannot be both readonly and unsettable: "
+								+ displayName);
+			}
+			if (readonly == uiHints.readonly() && unsettable == uiHints.unsettable()) {
+				return this;
+			}
+			return new FieldSpec(displayName, new UiHints(uiHints.len, uiHints.rows, uiHints.cols, uiHints.placeholder,
+					uiHints.control, unsettable, readonly, uiHints.group), property);
+		}
+
 	}
 
 	static final class UiHints {
@@ -289,7 +305,9 @@ final class WorkbenchTemplateDsl {
 				lineSpecs.computeIfPresent(target, (ignored, spec) -> spec.merge(directive.uiHints));
 			}
 
-			lineSpecs.forEach(fieldSpecs::putIfAbsent);
+			// A field can select several object slots. A readonly declaration on any
+			// occurrence must make the whole field readonly.
+			lineSpecs.forEach((name, spec) -> fieldSpecs.merge(name, spec, FieldSpec::withRestrictionsFrom));
 		}
 	}
 

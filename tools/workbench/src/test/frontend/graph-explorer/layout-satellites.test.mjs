@@ -119,7 +119,7 @@ test('same-typed nodes that share a neighbour are pulled together by similarity 
   const edges = [['p1', 'u1'], ['p2', 'u1'], ['p1', 'u2'], ['p2', 'u3'], ['u2', 'u3'], ['p3', 'u4'], ['p3', 'u5'], ['u4', 'u5'], ['u3', 'u4']]
     .map(([a, b]) => ({ id: `${a}-${b}`, source: a, target: b, predicate: 'urn:educatedAt', label: 'educated at' }));
   const graph = { nodes, edges, revision: 1 };
-  const springs = similaritySprings(graph, peelSatellites(graph, {}));
+  const springs = similaritySprings(peelSatellites(graph, {}));
   assert.deepEqual(springs.map((s) => [s.source, s.target].sort().join('+')), ['p1+p2']);
   const plain = computeNetworkLayout(graph, { seed: 42 }).positions;
   const sprung = computeNetworkLayout(graph, { seed: 42, springs }).positions;
@@ -183,7 +183,7 @@ test('a ring of resources with eight values each keeps the fans apart', async ()
 
 test('similarity springs discount a shared hub: papers linked only through the conference get none', () => {
   const graph = conferenceHub();
-  const springs = similaritySprings(graph, peelSatellites(graph, {}));
+  const springs = similaritySprings(peelSatellites(graph, {}));
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const papers = springs.filter((s) => byId.get(s.source).label.startsWith('Paper') && byId.get(s.target).label.startsWith('Paper'));
   const authorsOf = (id) => new Set(graph.edges.filter((e) => e.source === id && e.label === 'author').map((e) => e.target));

@@ -12,6 +12,12 @@ The tool is pinned to Maven Central's
 `067da95992b900106afa7b775dcd32a4a044078863d6e57bb7b551f44baf5d13`.
 The BNR grammar recognizes a complete raw IRIREF before decoding it once. WHERE and DATA offsets refer to the original source, including CR, LF and CRLF lines. Preserve ASTBNodeRef and ASTAnnotationSuffix behavior and customized ASTWhereClause/ASTUpdateContainer offset metadata through the recorded patches.
 
+The patches also preserve API boundaries for newly added implementation helpers:
+parser-only productions are private, AST source-metadata setters are package-private,
+and cross-package metadata reads and DATA parsing are marked `InternalUseOnly`.
+Keep these customizations in the patches when regenerating; the public AST visitor
+and node contracts remain available to extensions.
+
 The checker verifies this digest even when an explicit local jar is supplied.
 Use Python 3.10+, Git, Maven, and Java 25+ on Linux or macOS.
 

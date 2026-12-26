@@ -89,6 +89,22 @@ public interface KernelHooks {
 	 */
 	boolean testFilter(int filterId, long a0, long a1, long a2);
 
+	/** Whether closed scalar fragments may replace this binding's filter callback. */
+	@InternalUseOnly
+	default boolean supportsDirectScalarEvaluation() {
+		return false;
+	}
+
+	/** Publishes an already evaluated fragment result when its wrapper tracks usage or selectivity. */
+	default boolean recordScalarOutcome(int filterId, boolean accepted) {
+		return accepted;
+	}
+
+	/** A lowered operand evaluator. Custom bindings can use their exact row evaluator. */
+	default boolean testScalar(int filterId, long a0, long a1, long a2) {
+		return testFilter(filterId, a0, a1, a2);
+	}
+
 	/**
 	 * Resolves one canonical fragment escape site: the compiled fragment could not decide, so the engine's exact tier
 	 * evaluates the site's bound fallback over the raw argument ids and returns the final filter-site decision (error

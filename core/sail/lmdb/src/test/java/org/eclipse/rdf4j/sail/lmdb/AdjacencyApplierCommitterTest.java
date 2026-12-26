@@ -171,8 +171,8 @@ class AdjacencyApplierCommitterTest {
 		}
 
 		@Override
-		public Object pending() {
-			return this;
+		public AdjacencyPending pending() {
+			return null; // this fixture serves only applied snapshots
 		}
 
 		@Override

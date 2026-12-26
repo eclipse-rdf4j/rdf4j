@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.DeleteData;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -87,6 +88,9 @@ import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunction;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunctionFactory;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateNAryFunctionRegistry;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdateContainer;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ParseException;
+import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.StatementCollector;
@@ -98,6 +102,25 @@ import org.junit.jupiter.api.Test;
  * @author jeen
  */
 public class SPARQLParserTest {
+
+	@Test
+	public void signedAdditiveTermRetainsMultiplicativePrecedence() {
+		SPARQLParser parser = new SPARQLParser();
+		for (List<String> expressions : List.of(
+				List.of("1+1*2", "1 + +1 * 2"),
+				List.of("10-4/2", "10 + -4 / 2"),
+				List.of("10-4/2*3+1", "10 + -4 / 2 * 3 + +1"),
+				List.of("1+1e0*2", "1 + +1e0 * 2"),
+				List.of("8-.5*2", "8 + -.5 * 2"),
+				List.of("2+3*-4/2", "2 + +3 * -4 / 2"))) {
+			String compact = expressions.get(0);
+			String spaced = expressions.get(1);
+			TupleExpr expected = parser.parseQuery("SELECT (" + spaced + " AS ?v) WHERE {}", null).getTupleExpr();
+			TupleExpr actual = parser.parseQuery("SELECT (" + compact + " AS ?v) WHERE {}", null).getTupleExpr();
+
+			assertEquals(expected, actual, compact);
+		}
+	}
 
 	@Test
 	public void acceptsZeroArgumentConcat() {
@@ -147,6 +170,7 @@ public class SPARQLParserTest {
 				"SELECT ?key (COUNT(DISTINCT ?item) AS ?count) " + body + "GROUP BY ?key HAVING(COUNT(?item) > 1)",
 				"SELECT ?key (SUM(?item) AS ?total) " + body + "GROUP BY ?key HAVING(COUNT(*) > 1) ORDER BY ?total",
 				"SELECT (COUNT(?item) AS ?count) " + body + "HAVING(COUNT(?item) > 1)",
+				"SELECT (COUNT(?item) + 1 AS ?count) " + body,
 				"SELECT ?key (COUNT(?item) AS ?count) " + body + "GROUP BY ?key ORDER BY (COUNT(?item))",
 				"SELECT ?key (SUM(?item) + COUNT(?item) AS ?combined) " + body + "GROUP BY ?key HAVING(COUNT(*) > 1)",
 				"SELECT ?key WHERE { { SELECT ?key (COUNT(?item) AS ?count) " + body
@@ -168,6 +192,23 @@ public class SPARQLParserTest {
 		}
 	}
 
+	@Test
+	public void describeJoinsTrailingValuesClause() {
+		TupleExpr tupleExpr = parser
+				.parseQuery("DESCRIBE ?s WHERE { ?s a <urn:T> } VALUES ?s { <urn:a> }", null)
+				.getTupleExpr();
+
+		List<BindingSetAssignment> values = new ArrayList<>();
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(BindingSetAssignment node) {
+				values.add(node);
+			}
+		});
+
+		assertThat(values).hasSize(1);
+	}
+
 	/**
 	 * Test method for
 	 * {@link org.eclipse.rdf4j.query.parser.sparql.SPARQLParser#parseQuery(java.lang.String, java.lang.String)} .
@@ -179,6 +220,18 @@ public class SPARQLParserTest {
 		ParsedQuery q = parser.parseQuery(simpleSparqlQuery, null);
 
 		assertThat(q.getSourceString()).isEqualTo(simpleSparqlQuery);
+	}
+
+	@Test
+	void updateContainersRetainTheOriginalRequest() throws ParseException {
+		String update = """
+				DROP ALL;
+				INSERT { ?s <urn:copy> ?o } WHERE { SERVICE <urn:service> { ?s <urn:p> ?o } };
+				CLEAR DEFAULT
+				""";
+		assertThat(SyntaxTreeBuilder.parseUpdateSequence(update).getUpdateContainers())
+				.extracting(ASTUpdateContainer::getSourceString)
+				.containsExactly(update, update, update);
 	}
 
 	@Test

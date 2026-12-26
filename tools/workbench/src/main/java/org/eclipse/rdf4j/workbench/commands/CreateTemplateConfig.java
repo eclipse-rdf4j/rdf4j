@@ -31,12 +31,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.io.IOUtil;
+import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.repository.config.ConfigTemplate;
 import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 
@@ -50,7 +52,8 @@ final class CreateTemplateConfig {
 
 	static final String UNSET_VALUE = "__workbench_unset__";
 
-	private static final Pattern TEMPLATE_TOKEN_PATTERN = Pattern.compile("\\{%.*?%\\}");
+	private static final Pattern CACHEABLE_TYPE = Pattern.compile("[a-z0-9][a-z0-9-]*");
+	private static final Map<String, CreateTemplateConfig> CACHE = new ConcurrentHashMap<>();
 
 	private static final String REPOSITORY_ID_PROPERTY = "config:rep.id";
 
@@ -181,16 +184,17 @@ final class CreateTemplateConfig {
 	private final String label;
 	private final int order;
 	private final boolean hidden;
-	private final ConfigTemplate configTemplate;
+	private final WorkbenchTemplateBindings bindings;
 	private final List<Field> fields;
 
-	private CreateTemplateConfig(String type, String label, int order, boolean hidden, ConfigTemplate configTemplate,
+	private CreateTemplateConfig(String type, String label, int order, boolean hidden,
+			WorkbenchTemplateBindings bindings,
 			List<Field> fields) {
 		this.type = type;
 		this.label = label;
 		this.order = order;
 		this.hidden = hidden;
-		this.configTemplate = configTemplate;
+		this.bindings = bindings;
 		this.fields = List.copyOf(fields);
 	}
 
@@ -214,20 +218,27 @@ final class CreateTemplateConfig {
 		return fields;
 	}
 
-	String render(Map<String, String> values) {
-		List<String> unsetFields = unsetFields(values);
-		if (unsetFields.isEmpty()) {
-			return configTemplate.render(values);
-		}
-
-		Map<String, String> filteredValues = new LinkedHashMap<>(values);
-		unsetFields.forEach(filteredValues::remove);
-		return new ConfigTemplate(removeUnsetLines(configTemplate.getTemplate(), unsetFields)).render(filteredValues);
+	Model bind(Map<String, String> values) {
+		return bindings.bind(values);
 	}
 
 	static CreateTemplateConfig load(String type) throws IOException {
-		String templateText = readTemplate(type);
-		return parse(type, templateText);
+		// Cache only ordinary classpath filenames. Do not retain arbitrary spellings
+		// of resource paths supplied as a request type.
+		if (type == null || !CACHEABLE_TYPE.matcher(type).matches()) {
+			return parse(type, readTemplate(type));
+		}
+		try {
+			return CACHE.computeIfAbsent(type, name -> {
+				try {
+					return parse(name, readTemplate(name));
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+			});
+		} catch (UncheckedIOException e) {
+			throw e.getCause();
+		}
 	}
 
 	static List<CreateTemplateConfig> loadBuiltin() throws IOException {
@@ -265,7 +276,7 @@ final class CreateTemplateConfig {
 
 		return new CreateTemplateConfig(type, metadata.label != null ? metadata.label : type,
 				metadata.order != null ? metadata.order : Integer.MAX_VALUE, metadata.hidden != null && metadata.hidden,
-				configTemplate, fields);
+				WorkbenchTemplateBindings.compile(templateText, fields), fields);
 	}
 
 	private static FieldControl defaultControl(ConfigTemplate configTemplate, String rawFieldName,
@@ -293,42 +304,6 @@ final class CreateTemplateConfig {
 
 	private static String defaultValue(List<String> values) {
 		return values.isEmpty() ? "" : values.get(0);
-	}
-
-	private List<String> unsetFields(Map<String, String> values) {
-		List<String> unsetFields = new ArrayList<>();
-		for (Field field : fields) {
-			if (field.isUnsettable() && UNSET_VALUE.equals(values.get(field.getName()))) {
-				unsetFields.add(field.getName());
-			}
-		}
-		return unsetFields;
-	}
-
-	private static String removeUnsetLines(String templateText, List<String> unsetFields) {
-		StringBuilder retained = new StringBuilder(templateText.length());
-		for (String line : templateText.split("(?<=\\R)", -1)) {
-			if (!containsUnsetPlaceholder(line, unsetFields)) {
-				retained.append(line);
-			}
-		}
-		return retained.toString();
-	}
-
-	private static boolean containsUnsetPlaceholder(String line, List<String> unsetFields) {
-		Matcher matcher = TEMPLATE_TOKEN_PATTERN.matcher(line);
-		while (matcher.find()) {
-			if (unsetFields.contains(rawTokenName(matcher.group()))) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static String rawTokenName(String tokenText) {
-		String content = tokenText.substring(2, tokenText.length() - 2);
-		int separator = content.indexOf('|');
-		return (separator >= 0 ? content.substring(0, separator) : content).trim();
 	}
 
 	private static String defaultId(String property, String displayName) {

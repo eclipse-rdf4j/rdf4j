@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -25,9 +26,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Timeout;
@@ -36,6 +39,87 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbWriterAuthorityTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 15, unit = TimeUnit.SECONDS)
+	void privateAdditionsRetainOnlyOneWriterReservation(boolean commit, @TempDir Path directory) {
+		SchedulingStore store = new SchedulingStore(directory, new LmdbStoreConfig().setTripleDBSize(512L << 20));
+		store.init();
+		try (var writer = store.getConnection()) {
+			var source = store.getBackingStore().getExplicitSailSource();
+			var vf = store.getValueFactory();
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			writer.addStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"), vf.createLiteral("object"));
+			AtomicInteger releases = new AtomicInteger();
+			store.beforeRelease.set(owner -> {
+				if (owner == writer) {
+					releases.incrementAndGet();
+				}
+			});
+			writer.prepare();
+			try (var competing = source.tryBeginPublication(new Object())) {
+				assertNull(competing);
+			}
+			assertEquals(0, releases.get(), "Private prepare should not acquire and release a publication lease");
+			if (commit) {
+				writer.commit();
+			} else {
+				writer.rollback();
+				assertEquals(1, releases.get(), "Rollback must retire just the connection reservation");
+			}
+			try (var follower = source.beginPublication(new Object())) {
+				assertNotNull(follower);
+			}
+			assertEquals(commit ? 1 : 0, writer.size());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 15, unit = TimeUnit.SECONDS)
+	void preparedReservationAndPublicationShareWriterAuthority(boolean closePreparedFirst, @TempDir Path directory) {
+		SchedulingStore store = new SchedulingStore(directory);
+		store.init();
+		Object owner = new Object();
+		Object follower = new Object();
+		AtomicInteger releases = new AtomicInteger();
+		store.beforeRelease.set(candidate -> {
+			if (candidate == owner) {
+				releases.incrementAndGet();
+			}
+		});
+		AtomicInteger promotions = new AtomicInteger();
+		store.beforePromotion.set(candidate -> {
+			if (candidate == owner) {
+				promotions.incrementAndGet();
+			}
+		});
+		try {
+			var source = store.getBackingStore().getExplicitSailSource();
+			try (var prepared = source.beginPreparedWrite(owner);
+					var publication = source.beginPublication(owner);
+					var nested = source.beginPreparedWrite(owner)) {
+				if (closePreparedFirst) {
+					prepared.close();
+				}
+				publication.close();
+				try (var competing = source.tryBeginPublication(follower)) {
+					assertNull(competing, "A prepared lease must outlive publication and exclude another owner");
+				}
+				assertEquals(1, promotions.get(), "A retained writer should not queue for promotion again");
+			}
+			assertEquals(3, releases.get(), "All three scopes must independently retire their writer leases");
+			// tryBeginPublication may also decline when unrelated bookkeeping holds the publication gate.
+			try (var competing = source.beginPublication(follower)) {
+				assertNotNull(competing, "Closing the last reservation must free the writer");
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -146,7 +230,11 @@ class LmdbWriterAuthorityTest {
 		private final AtomicReference<Consumer<Object>> beforePromotion = new AtomicReference<>();
 
 		private SchedulingStore(Path directory) {
-			super(directory.toFile(), new LmdbStoreConfig().setForceSync(false));
+			this(directory, new LmdbStoreConfig());
+		}
+
+		private SchedulingStore(Path directory, LmdbStoreConfig config) {
+			super(directory.toFile(), config.setForceSync(false));
 		}
 
 		@Override

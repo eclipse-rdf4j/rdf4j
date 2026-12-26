@@ -117,7 +117,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 	@Test
 	void synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(@TempDir Path directory)
 			throws Exception {
-		LmdbStore store = initializedStore(directory);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		LmdbSailStore.GuardedEstimatorStatementSource source = backingStore.new GuardedEstimatorStatementSource(
 				emptyStatementSource());
@@ -311,7 +311,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 	@EnumSource(DelegatedFailure.class)
 	void delegateConstructionFailuresReleaseAdmissionAndGuard(DelegatedFailure kind, @TempDir Path directory)
 			throws Exception {
-		LmdbStore store = initializedStore(directory);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		TxnManager triples = backingStore.getTripleStore().getTxnManager();
 		int initialAvailableSlots = triples.availableReadTxnSlots(Integer.MAX_VALUE, 0);
@@ -352,7 +352,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void delegateCloseFailureIsIdempotentAndReleasesGuard(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		TxnManager triples = backingStore.getTripleStore().getTxnManager();
 		int initialAvailableSlots = triples.availableReadTxnSlots(Integer.MAX_VALUE, 0);
@@ -677,10 +677,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void emptyCapturedContextDefersWithoutCreatingAnotherReadView(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		// Post-ready work and index maintenance take dictionary readers in the background; settle them before
-		// capturing absolute reader-slot baselines. The default configuration starts no sketch rebuild.
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		LmdbSailStore.GuardedEstimatorStatementSource source = backingStore.new GuardedEstimatorStatementSource(
 				emptyStatementSource());
@@ -707,7 +704,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void singletonCapturedContextBorrowsParentViewAcrossNestedScope(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		LmdbSailStore.MapGrowthObserver observer = (kind, token, deadlineNanos, attempts, views) -> false;
 		LmdbSailStore.ReadAttemptLease attempt = backingStore.registerReadAttempt(observer);
@@ -797,7 +794,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void ordinaryConnectionReadScopeBorrowsItsUnboundViewForEstimatorLookup(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -871,8 +868,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 	@EnumSource(CallbackFailure.class)
 	void realConnectionCallbackFailureRestoresReadResourcesAndAllowsLaterLookup(CallbackFailure kind,
 			@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -947,8 +943,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void observedIterationFailureRestoresItsReadResourceContext(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -995,8 +990,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 	@EnumSource(CallbackFailure.class)
 	void capturedParentSurvivesEstimatorDelegateFailureAndSupportsLaterLookup(CallbackFailure kind,
 			@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -1197,6 +1191,20 @@ class LmdbEstimatorPublicationAdmissionTest {
 		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig());
 		store.init();
 		return store;
+	}
+
+	private static LmdbStore readAdmissionFixture(Path directory) throws Exception {
+		// Even an idle cleanup worker borrows ordinary ValueStore readers.
+		LmdbStoreConfig config = new LmdbStoreConfig().setAsyncValueCleanup(false);
+		LmdbStore store = new LmdbStore(directory.toFile(), config);
+		store.init();
+		try {
+			awaitReadAdmissionFixtureSetup(store);
+			return store;
+		} catch (Exception | Error failure) {
+			LmdbTestUtil.cleanup(failure, store::shutDown);
+			throw failure;
+		}
 	}
 
 	private static void awaitReadAdmissionFixtureSetup(LmdbStore store) throws Exception {

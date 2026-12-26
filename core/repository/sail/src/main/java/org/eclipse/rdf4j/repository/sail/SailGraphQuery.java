@@ -67,9 +67,8 @@ public class SailGraphQuery extends SailQuery implements GraphQuery {
 			TupleExpr tupleExpr = SailRepositoryConnection.prepareQueryAlgebra(getParsedQuery().getTupleExpr(),
 					getBindings());
 			SailConnection sailCon = getConnection().getSailConnection();
-			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder
-					.set(getParsedQuery().getSourceString(), Query.QueryType.GRAPH, getForcedLmdbExecutionStrategy());
 			try (BlankNodeAllocationScope.Activation allocation = createBlankNodeAllocationScope().activate()) {
+				SlowQueryContextHolder.SlowQueryContext previous = beginSlowQueryContext();
 				try {
 					bindingsIter1 = sailCon.evaluate(tupleExpr, getActiveDataset(), getBindings(),
 							getIncludeInferred());

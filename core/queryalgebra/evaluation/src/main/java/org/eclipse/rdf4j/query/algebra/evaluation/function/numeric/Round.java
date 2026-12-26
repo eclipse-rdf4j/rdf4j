@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.numeric;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -21,6 +20,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 
 /**
  * The SPARQL built-in {@link Function} ROUND, as defined in
@@ -47,14 +47,20 @@ public class Round implements Function {
 
 			// function accepts only numeric literals
 			if (datatype != null && datatype.isNumericDatatype()) {
+				if (QueryOperands.validatedNumericOperand(literal, datatype) == null) {
+					throw new ValueExprEvaluationException("Invalid numeric operand: " + literal);
+				}
 				if (datatype.isIntegerDatatype()) {
 					return literal;
 				} else if (datatype.isDecimalDatatype()) {
-					BigDecimal rounded = literal.decimalValue().setScale(0, RoundingMode.HALF_UP);
-					return valueFactory.createLiteral(rounded.toPlainString(), datatype);
-				} else if (datatype.isFloatingPointDatatype()) {
-					double ceilingValue = Math.round(literal.doubleValue());
-					return valueFactory.createLiteral(Double.toString(ceilingValue), datatype);
+					BigDecimal rounded = QueryOperands.round(QueryOperands.decimalValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
+				} else if (datatype == CoreDatatype.XSD.FLOAT) {
+					float rounded = (float) QueryOperands.round(QueryOperands.floatValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
+				} else if (datatype == CoreDatatype.XSD.DOUBLE) {
+					double rounded = QueryOperands.round(QueryOperands.doubleValue(literal));
+					return QueryOperands.numericResult(valueFactory, rounded);
 				} else {
 					throw new ValueExprEvaluationException("unexpected datatype for function operand: " + args[0]);
 				}

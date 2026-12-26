@@ -30,3 +30,15 @@ export function redone<T>(stacks: HistoryStacks<T>, current: T, limit: number) {
   if (snapshot === undefined) return null;
   return { snapshot, stacks: { past: [...stacks.past.slice(-(limit - 1)), current], future: stacks.future.slice(1) } };
 }
+
+/**
+ * A set of ids as a snapshot restores it: the set that is shown now when it holds the same ids, so that what follows
+ * the set (the layout does: it runs again when the unfolded lists change) is left alone by a snapshot that changes
+ * nothing about it.
+ */
+export function restoredIds(current: ReadonlySet<string>, restored: Iterable<string>): ReadonlySet<string> {
+  const next = new Set(restored);
+  if (next.size !== current.size) return next;
+  for (const id of next) if (!current.has(id)) return next;
+  return current;
+}

@@ -71,12 +71,22 @@ class AdjacencyApplierShutdownTest {
 			scheduler.drain();
 			assertEquals(AdjacencyState.Status.CLOSED, applier.state().status());
 			assertEquals(1, predecessor.referenceCount(), "only queued preparation still holds the predecessor");
+			verify(delta, never()).releaseRows();
+			assertEquals(0, log.unappliedBytes());
+			assertEquals(log.headRevision(), log.floorRevision());
 			applier.close();
 			assertTrue(workers.awaitIdle(0, TimeUnit.NANOSECONDS));
 			assertFalse(applier.prepareInFlight());
 			assertEquals(0, predecessor.referenceCount());
 			verify(ops, times(1)).releaseBase(base);
+			verify(delta, times(1)).releaseRows();
 			verify(ops, never()).prepare(any(AdjacencyCommitLog.Record.class), any(), any());
+			AdjacencyDelta subsequent = mock(AdjacencyDelta.class);
+			when(subsequent.revision()).thenReturn(2L);
+			log.stage(2, CompletableFuture.completedFuture(subsequent));
+			log.confirm();
+			assertEquals(2, log.floorRevision(), "the closed applier detached from the log");
+			verify(subsequent).releaseRows();
 			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
 		} finally {
 			release.countDown();

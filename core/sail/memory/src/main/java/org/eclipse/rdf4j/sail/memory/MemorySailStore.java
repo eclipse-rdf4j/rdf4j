@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.common.concurrent.locks.diagnostics.ConcurrentCleaner;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -46,8 +47,11 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource.StatementObjectTerms;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -58,6 +62,7 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
+import org.eclipse.rdf4j.sail.base.StableStatementSailDataset;
 import org.eclipse.rdf4j.sail.memory.model.MemBNode;
 import org.eclipse.rdf4j.sail.memory.model.MemIRI;
 import org.eclipse.rdf4j.sail.memory.model.MemResource;
@@ -110,7 +115,7 @@ class MemorySailStore implements SailStore {
 	private final MemValueFactory valueFactory = new MemValueFactory();
 
 	// Share the same read-only preparer across explicit and inferred datasets, including their union.
-	private final Function<Value, Value> readValuePreparer = value -> {
+	private final StatementInputLookup readValuePreparer = value -> {
 		MemValue existing = valueFactory.getMemValue(value);
 		return existing == null ? value : RemoteBNode.preserveProvenance(value, existing);
 	};
@@ -548,7 +553,20 @@ class MemorySailStore implements SailStore {
 			return EMPTY_TRIPLE_ITERATION;
 		}
 
-		// TODO there is no separate index for Triples, so for now we iterate over all statements to find matches.
+		if (memSubj != null && memPred != null && memObj != null) {
+			MemTripleTerm term = (MemTripleTerm) valueFactory
+					.getMemValue(SimpleValueFactory.getInstance().createTripleTerm(memSubj, memPred, memObj));
+			if (term != null) {
+				// One visible statement with this object proves that the unique exact match is present.
+				try (var direct = new MemTripleIterator<>(term.getObjectStatementList(), memSubj, memPred, memObj,
+						snapshot)) {
+					if (direct.hasNext()) {
+						return new SingletonIteration<>(term);
+					}
+				}
+			}
+		}
+		// A term may occur only as a component of a statement object.
 		return new MemTripleIterator<>(statements, memSubj, memPred, memObj, snapshot);
 	}
 
@@ -881,6 +899,11 @@ class MemorySailStore implements SailStore {
 			return MemorySailStore.this == store;
 		}
 
+		/**
+		 * MemoryStore's own transactions run on the plain branch and never freeze a batch, so nothing in this store
+		 * reaches the frozen-owner protocol of this sink. It is kept for a coordinating branch placed on top of the
+		 * store, which is how {@code MemoryFrozenFlushTest} drives it.
+		 */
 		@Override
 		public void beginFrozenFlush(Object owner) {
 			synchronized (preparedSinks) {
@@ -1417,7 +1440,12 @@ class MemorySailStore implements SailStore {
 	/**
 	 * @author James Leigh
 	 */
-	private final class MemorySailDataset implements SailDataset {
+	private final class MemorySailDataset implements SailDataset, StableStatementSailDataset, StatementObjectTerms {
+
+		@Override
+		public boolean hasStableStatementRelation() {
+			return snapshot >= 0;
+		}
 
 		private final boolean explicit;
 
@@ -1559,7 +1587,7 @@ class MemorySailStore implements SailStore {
 			// Filter more thoroughly by considering snapshot and read-mode
 			// parameters
 			try (MemStatementIterator iter = new MemStatementIterator(contextStatements, null, null,
-					null, null, snapshot, null)) {
+					null, explicit, snapshot, null)) {
 				return iter.hasNext();
 			}
 		}

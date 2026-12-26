@@ -49,16 +49,13 @@ final class NativeTypedGroupingProducer implements NativeAggregatePhysicalPlan.P
 				return null;
 			}
 		}
-		boolean reducedMaterialization = false;
 		for (AggregateSpec aggregate : iteration.aggregates) {
 			if (aggregate.reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE
 					|| aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.ORDERED_CONCAT) {
 				return null;
 			}
-			reducedMaterialization |= aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.LEXICAL_LENGTH
-					&& aggregate.resultDemand == NativeAggregateResultDemand.LEXICAL_LENGTH;
 		}
-		return reducedMaterialization ? new NativeTypedGroupingProducer(plan, iteration) : null;
+		return new NativeTypedGroupingProducer(plan, iteration);
 	}
 
 	@Override
@@ -109,8 +106,7 @@ final class NativeTypedGroupingProducer implements NativeAggregatePhysicalPlan.P
 		// A successful quote above has already proved this recipe's actual prefix and every membership channel.
 		// Do not reread metadata or substitute another child's quote after those facts have been captured.
 		return new NativeAggregatePhysicalPlan.ColdAnchor(
-				"the selected complete visible group-prefix producer computes demanded lexical lengths directly, "
-						+ "without constructing full concatenated text or retaining its input events",
+				"the selected input delivers a complete visible group prefix and updates only the current reducer state",
 				"a query-owned input cursor and current group/key use bounded state; the query ledger owns the reducers, "
 						+ "one last member per MONOTONIC channel or one value per CONSTANT_ONCE channel, "
 						+ "and the current output adapter; no cross-group membership or concatenated full text is retained");

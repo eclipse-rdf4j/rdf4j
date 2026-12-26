@@ -36,6 +36,8 @@ final class LmdbAdjacencyMemoryAccount {
 		BASE,
 		DELTA,
 		PENDING,
+		/** Pending-key arrays still held by a reader after their commit-log record releases them. */
+		RETAINED_PENDING_KEYS,
 		RETAINED_SNAPSHOT,
 		BUILD_COUNTERS,
 		BUILD_OUTPUT,
@@ -52,11 +54,14 @@ final class LmdbAdjacencyMemoryAccount {
 		/** Bit-packed fixed-predicate root-to-label-pattern synopses and their routing metadata. */
 		LABEL_SYNOPSIS,
 		/** Bit-packed all-predicate root-domain synopses and their exact quad multiplicities. */
-		DOMAIN_SYNOPSIS
+		DOMAIN_SYNOPSIS,
+		/** Optional directional degree histograms and coordinated key samples. */
+		DEGREE_SYNOPSIS
 	}
 
 	private final long maxBytes;
 	private final LmdbAdjacencyMemoryAccount parent;
+	private final String repositoryId;
 
 	private final Map<MemoryKind, Long> chargedByKind = new EnumMap<>(MemoryKind.class);
 
@@ -162,8 +167,9 @@ final class LmdbAdjacencyMemoryAccount {
 				throw new IllegalArgumentException(
 						"split of " + childBytes + " bytes exceeds remaining charge of " + bytes);
 			}
+			Charge child = new Charge(account, kind, childBytes);
 			bytes -= childBytes;
-			return new Charge(account, kind, childBytes);
+			return child;
 		}
 
 		@Override
@@ -186,15 +192,20 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	LmdbAdjacencyMemoryAccount(long maxBytes) {
-		this(maxBytes, null);
+		this(maxBytes, "unknown");
 	}
 
-	private LmdbAdjacencyMemoryAccount(long maxBytes, LmdbAdjacencyMemoryAccount parent) {
+	LmdbAdjacencyMemoryAccount(long maxBytes, String repositoryId) {
+		this(maxBytes, null, repositoryId);
+	}
+
+	private LmdbAdjacencyMemoryAccount(long maxBytes, LmdbAdjacencyMemoryAccount parent, String repositoryId) {
 		if (maxBytes < 0) {
 			throw new IllegalArgumentException("maxBytes must not be negative: " + maxBytes);
 		}
 		this.maxBytes = maxBytes;
 		this.parent = parent;
+		this.repositoryId = repositoryId;
 		for (MemoryKind kind : MemoryKind.values()) {
 			chargedByKind.put(kind, 0L);
 		}
@@ -202,7 +213,11 @@ final class LmdbAdjacencyMemoryAccount {
 
 	/** A bounded owner whose allocations are also charged to this repository's account. */
 	LmdbAdjacencyMemoryAccount childBudget(long bytes) {
-		return new LmdbAdjacencyMemoryAccount(bytes, this);
+		return new LmdbAdjacencyMemoryAccount(bytes, this, repositoryId);
+	}
+
+	String repositoryId() {
+		return repositoryId;
 	}
 
 	long maxBytes() {
@@ -252,8 +267,25 @@ final class LmdbAdjacencyMemoryAccount {
 	 * Attempts to reserve {@code bytes} for {@code kind}. Returns {@code false} and records the refusal when the
 	 * reservation would exceed the hard limit.
 	 */
-	synchronized boolean tryReserve(MemoryKind kind, long bytes) {
+	boolean tryReserve(MemoryKind kind, long bytes) {
+		return tryReserve(kind, bytes, 0);
+	}
+
+	/** A speculative workspace charge that leaves room for output in this account and its parent. */
+	Charge tryChargeKeepingHeadroom(MemoryKind kind, long bytes, long headroom) {
+		return tryReserve(kind, bytes, headroom) ? new Charge(this, kind, bytes) : null;
+	}
+
+	synchronized long availableBytes() {
+		long local = maxBytes - totalChargedBytes;
+		return parent == null ? local : Math.min(local, parent.availableBytes());
+	}
+
+	private synchronized boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
 		requireKindAndNonNegative(kind, bytes);
+		if (headroom > 0 && maxBytes - totalChargedBytes - bytes < headroom) {
+			return false;
+		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
 			refusedBytes += bytes;
 			refusedCount++;
@@ -265,7 +297,7 @@ final class LmdbAdjacencyMemoryAccount {
 			refusedCount++;
 			return false;
 		}
-		if (parent != null && !parent.tryReserve(kind, bytes)) {
+		if (parent != null && !parent.tryReserve(kind, bytes, headroom)) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
 			return false;
@@ -358,8 +390,9 @@ final class LmdbAdjacencyMemoryAccount {
 
 		nextProgressLogBytes = nextProgressBoundary(newTotal);
 		logger.info(
-				"In-memory adjacency structures memory milestone reached: usedBytes={} ({} MiB), maxBytes={} ({} MiB), "
-						+ "kind={}, allocationBytes={}, byKind={}",
+				"In-memory adjacency structures memory milestone reached: repository={}, usedBytes={} ({} MiB), "
+						+ "maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}",
+				repositoryId,
 				newTotal,
 				mib(newTotal),
 				maxBytes,

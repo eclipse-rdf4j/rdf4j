@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.federation;
 
 import java.nio.charset.StandardCharsets;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
@@ -45,6 +46,7 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 	protected EvaluationStrategy strategy;
 	private final QueryEvaluationStep scalarRight;
 	private final BlankNodeAllocationScope allocation;
+	private final ServiceEvaluationContext serviceContext;
 
 	/**
 	 * Construct a service join iteration to use vectored evaluation. The constructor automatically starts evaluation.
@@ -60,21 +62,41 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 		this(leftIter, service, bindings, strategy, input -> strategy.evaluate(service, input));
 	}
 
+	@InternalUseOnly
 	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
 			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight)
 			throws QueryEvaluationException {
 		this(leftIter, service, bindings, strategy, scalarRight, BlankNodeAllocationScope.currentOrNew());
 	}
 
+	@InternalUseOnly
 	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
 			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight,
 			BlankNodeAllocationScope allocation) {
+		this(leftIter, service, bindings, strategy, scalarRight, allocation, ServiceEvaluationContext.empty());
+	}
+
+	/**
+	 * Construct a service join iteration to use vectored evaluation. The constructor automatically starts evaluation.
+	 *
+	 * @param serviceContext information about the invoking query evaluation that is passed to the
+	 *                       {@link FederatedService}
+	 */
+	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
+			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight,
+			BlankNodeAllocationScope allocation, ServiceEvaluationContext serviceContext) {
 		super(leftIter, service, bindings);
+		this.serviceContext = serviceContext == null ? ServiceEvaluationContext.empty() : serviceContext;
 		this.service = service;
 		this.strategy = strategy;
 		this.scalarRight = scalarRight;
 		this.allocation = allocation;
-		run();
+		try {
+			run();
+		} catch (RuntimeException | Error failure) {
+			ExternalValuePreparation.closeWithSuppressed(this, failure);
+			throw failure;
+		}
 	}
 
 	@Override
@@ -126,28 +148,33 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 						estimateUtf8Bytes(service.getServiceExpressionString()));
 			}
 			long started = runtimeTelemetryEnabled ? System.nanoTime() : 0L;
+			CloseableIteration<BindingSet> result = null;
 			try {
-				CloseableIteration<BindingSet> result;
-				ExternalValuePreparation.initializeQueryModel(service);
-				CloseableIteration<BindingSet> checkedInputs = new ConvertingIteration<>(leftIter) {
-					@Override
-					protected BindingSet convert(BindingSet input) {
-						return ServiceQueryEvaluationStep.prepareOutgoingBindings(service, input, receivingScope,
-								referenceSupport, canonicalIDs);
+				try {
+					ExternalValuePreparation.initializeQueryModel(service);
+					CloseableIteration<BindingSet> checkedInputs = new ConvertingIteration<>(leftIter) {
+						@Override
+						protected BindingSet convert(BindingSet input) {
+							return ServiceQueryEvaluationStep.prepareOutgoingBindings(service, input, receivingScope,
+									referenceSupport, canonicalIDs);
+						}
+					};
+					CloseableIteration<BindingSet> externalBindings = ExternalValuePreparation
+							.initializeBindings(checkedInputs);
+					try (var active = allocation.activate();
+							QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
+						result = fs.evaluate(service, externalBindings, service.getBaseURI(), serviceContext);
 					}
-				};
-				CloseableIteration<BindingSet> externalBindings = ExternalValuePreparation
-						.initializeBindings(checkedInputs);
-				try (var active = allocation.activate();
-						QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
-					result = fs.evaluate(service, externalBindings, service.getBaseURI());
+				} finally {
+					if (runtimeTelemetryEnabled) {
+						recordRequestLatency(service, started);
+					}
 				}
-				addResultAfterReplaySafepoint(result, runtimeTelemetryEnabled);
-			} finally {
-				if (runtimeTelemetryEnabled) {
-					recordRequestLatency(service, started);
-				}
+			} catch (RuntimeException | Error failure) {
+				ExternalValuePreparation.closeWithSuppressed(result, failure);
+				throw failure;
 			}
+			addResultAfterReplaySafepoint(result, runtimeTelemetryEnabled);
 		} catch (Exception e) {
 			if (runtimeTelemetryEnabled && !fallbackEvaluation) {
 				incrementLongMetric(service, TelemetryMetricNames.REMOTE_ERROR_COUNT_ACTUAL);

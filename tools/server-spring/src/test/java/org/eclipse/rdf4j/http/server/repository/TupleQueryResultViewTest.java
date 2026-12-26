@@ -19,12 +19,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,15 +45,25 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.MutableTupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.QueryResultParseException;
+import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultParser;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.binary.BinaryQueryResultWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLBooleanJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONParserFactory;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriterFactory;
+import org.eclipse.rdf4j.query.resultio.sparqlxml.SPARQLResultsXMLWriterFactory;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -65,6 +77,60 @@ public class TupleQueryResultViewTest {
 	@AfterEach
 	public void tearDown() throws Exception {
 		resetGlobalBreaker();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void jsonViewsDefaultToCompactAndRespectExplicitPrettyPrint() throws Exception {
+		String key = BasicWriterSettings.PRETTY_PRINT.getKey();
+		String original = System.getProperty(key);
+		try {
+			System.clearProperty(key);
+			assertThat(renderJsonTuple()).isEqualTo("{\"head\":{\"vars\":[\"value\"]},\"results\":{\"bindings\":[]}}");
+			assertThat(renderJsonBoolean()).isEqualTo("{\"head\":{},\"boolean\":true}");
+
+			System.setProperty(key, "true");
+			assertThat(renderJsonTuple()).contains("\n");
+			assertThat(renderJsonBoolean()).contains("\n");
+
+			System.setProperty(key, "false");
+			assertThat(renderJsonTuple(new SPARQLResultsJSONWriterFactory() {
+				@Override
+				public TupleQueryResultWriter getWriter(OutputStream out) {
+					var writer = super.getWriter(out);
+					writer.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, true);
+					return writer;
+				}
+			})).contains("\n");
+		} finally {
+			if (original == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, original);
+			}
+		}
+	}
+
+	private static String renderJsonTuple() throws Exception {
+		return renderJsonTuple(new SPARQLResultsJSONWriterFactory());
+	}
+
+	private static String renderJsonTuple(SPARQLResultsJSONWriterFactory factory) throws Exception {
+		var result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("value"));
+		var response = new MockHttpServletResponse();
+		view.render(Map.of(QueryResultView.FACTORY_KEY, factory,
+				QueryResultView.QUERY_RESULT_KEY, result), new MockHttpServletRequest(), response);
+		return response.getContentAsString();
+	}
+
+	private static String renderJsonBoolean() throws Exception {
+		var response = new MockHttpServletResponse();
+		BooleanQueryResultView.getInstance()
+				.render(Map.of(QueryResultView.FACTORY_KEY, new SPARQLBooleanJSONWriterFactory(),
+						QueryResultView.QUERY_RESULT_KEY, true, QueryResultView.HEADERS_ONLY, false),
+						new MockHttpServletRequest(), response);
+		return response.getContentAsString();
 	}
 
 	@Test
@@ -179,6 +245,53 @@ public class TupleQueryResultViewTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "json,false", "json,true", "xml,false", "xml,true" })
+	void interruptionWhileCheckingTheFirstRowReturns503(String format, boolean heartbeatEnabled) throws Exception {
+		var request = new MockHttpServletRequest();
+		var response = new MockHttpServletResponse();
+		var result = new MutableTupleQueryResult(List.of("x"), new MapBindingSet()) {
+			int closes;
+
+			@Override
+			public boolean hasNext() {
+				Thread.currentThread().interrupt();
+				return true;
+			}
+
+			@Override
+			public BindingSet next() {
+				throw new NoSuchElementException("iteration interrupted");
+			}
+
+			@Override
+			public void close() {
+				closes++;
+				Thread.interrupted();
+			}
+		};
+		var factory = format.equals("json") ? new SPARQLResultsJSONWriterFactory()
+				: new SPARQLResultsXMLWriterFactory();
+		Map<String, Object> model = new HashMap<>();
+		model.put(QueryResultView.QUERY_RESULT_KEY, result);
+		model.put(QueryResultView.FACTORY_KEY, factory);
+		try (var heartbeat = new QueryResponseHeartbeat(response.getOutputStream(), Duration.ofHours(1), () -> {
+		})) {
+			if (heartbeatEnabled) {
+				var writer = factory.getWriter(heartbeat.getOutputStream());
+				TupleQueryResultView.configureWriter(writer, request);
+				heartbeat.start(writer);
+				model.put(QueryResultView.RESPONSE_HEARTBEAT_KEY, heartbeat);
+				model.put(QueryResultView.RESPONSE_WRITER_KEY, writer);
+			}
+			view.render(model, request, response);
+			assertThat(response.getStatus()).isEqualTo(503);
+			assertThat(result.closes).isOne();
+		} finally {
+			Thread.interrupted();
+		}
+	}
+
 	@Test
 	public void testRender_QueryEvaluationErrorBeforeHeartbeatKeepsTheErrorStatus() throws Exception {
 		var request = new MockHttpServletRequest();
@@ -231,6 +344,44 @@ public class TupleQueryResultViewTest {
 
 		assertThat(response.getContentAsByteArray()).isNotEmpty();
 		assertThat(response.getContentAsByteArray()).endsWith((byte) 0);
+	}
+
+	@Test
+	void committedJsonInterruptionAfterRowsAppendsAnInvalidationByteWithoutAProbe() throws Exception {
+		var request = new MockHttpServletRequest();
+		var response = new MockHttpServletResponse();
+		TupleQueryResult result = mock(TupleQueryResult.class);
+		when(result.getBindingNames()).thenReturn(List.of("value"));
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("value", SimpleValueFactory.getInstance().createLiteral("first-" + "x".repeat(100_000)));
+		when(result.hasNext()).thenReturn(true).thenAnswer(invocation -> {
+			response.flushBuffer();
+			throw new QueryInterruptedException("deadline");
+		});
+		when(result.next()).thenReturn(row);
+
+		QueryResponseHeartbeat heartbeat = new QueryResponseHeartbeat(response.getOutputStream(), Duration.ofHours(1),
+				() -> {
+				});
+		var factory = new SPARQLResultsJSONWriterFactory();
+		var writer = factory.getWriter(heartbeat.getOutputStream());
+		assertThat(heartbeat.start(writer)).isTrue();
+		Map<String, Object> model = new HashMap<>();
+		model.put(TupleQueryResultView.FACTORY_KEY, factory);
+		model.put(TupleQueryResultView.QUERY_RESULT_KEY, result);
+		model.put(TupleQueryResultView.RESPONSE_HEARTBEAT_KEY, heartbeat);
+		model.put(TupleQueryResultView.RESPONSE_WRITER_KEY, writer);
+
+		assertThatThrownBy(() -> view.render(model, request, response))
+				.isInstanceOf(QueryInterruptedException.class)
+				.hasMessage("deadline");
+		assertThat(heartbeat.hasPayload()).isTrue();
+		assertThat(heartbeat.hasProbed()).isFalse();
+		assertThat(response.getContentAsString()).contains("first-");
+		assertThat(response.getContentAsByteArray()).endsWith((byte) 0);
+		var parser = new SPARQLResultsJSONParserFactory().getParser();
+		assertThatThrownBy(() -> parser.parseQueryResult(new ByteArrayInputStream(response.getContentAsByteArray())))
+				.isInstanceOf(QueryResultParseException.class);
 	}
 
 	@Test

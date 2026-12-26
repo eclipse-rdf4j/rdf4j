@@ -1,0 +1,7 @@
+PREFIX pc: <urn:rdf4j:lmdb:procurement:>
+SELECT ?buyer ?award ?supplier
+WHERE {
+  { SELECT ?award ?buyer ?supplier WHERE {
+      ?award pc:contractingAuthority ?buyer ; pc:awardedTo ?supplier ; pc:awardDate ?date .
+    } ORDER BY DESC(?date) ?award OFFSET 100 LIMIT 20000 }
+}

@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -30,9 +31,13 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
@@ -40,6 +45,7 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -74,7 +80,7 @@ class LmdbZeroFractionDateTimeTest {
 		}
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo("8");
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		SailRepository reopened = new SailRepository(new LmdbStore(directory, config));
 		try {
@@ -179,6 +185,82 @@ class LmdbZeroFractionDateTimeTest {
 	}
 
 	@Test
+	void ordinaryCalendarProjectionAndRetrievedValuesKeepTheirLexicalsAndMutableCopies() throws Exception {
+		Literal inline = VF.createLiteral("2000-02-29T23:15:00.010-14:00", XSD.DATETIME);
+		Literal negative = VF.createLiteral("-0500-07-01", XSD.DATE);
+		Literal padded = VF.createLiteral("00001-03-01", XSD.DATE);
+		Literal leapSecond = VF.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal endOfDay = VF.createLiteral("2024-12-31T24:00:00Z", XSD.DATETIME);
+		Literal yearZero = VF.createLiteral("0000-01-01", XSD.DATE);
+		var inputs = List.of(inline, negative, padded, leapSecond, endOfDay, yearZero);
+		var validParts = Map.of(inline, List.of("2000", "2"), negative, List.of("-500", "7"),
+				leapSecond, List.of("2016", "12"), endOfDay, List.of("2025", "1"));
+		var registry = FunctionRegistry.getInstance();
+		var year = registry.get(FN.YEAR_FROM_DATETIME.stringValue()).orElseThrow();
+		var month = registry.get(FN.MONTH_FROM_DATETIME.stringValue()).orElseThrow();
+		var config = config().setNativeEvaluationEnabled(false)
+				.setDirectAdjacencyEnabled(false)
+				.setInlineLiterals(true);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.begin();
+				for (int i = 0; i < inputs.size(); i++) {
+					connection.add(subject(i), PREDICATE, inputs.get(i));
+				}
+				connection.commit();
+				var query = connection.prepareTupleQuery("""
+						SELECT ?s ?stamp (YEAR(?stamp) AS ?year) (MONTH(?stamp) AS ?month) WHERE {
+						  ?s <urn:date:value> ?stamp .
+						} ORDER BY ?s
+						""");
+				try (var answers = query.evaluate()) {
+					for (Literal expected : inputs) {
+						var row = answers.next();
+						assertThat(row.getValue("stamp")).isEqualTo(expected);
+						var parts = validParts.get(expected);
+						// The registered functions determine whether malformed terms bind a date part.
+						Value expectedYear = parts == null ? evaluateCalendarPart(year, expected)
+								: VF.createLiteral(parts.get(0), XSD.INTEGER);
+						Value expectedMonth = parts == null ? evaluateCalendarPart(month, expected)
+								: VF.createLiteral(parts.get(1), XSD.INTEGER);
+						assertThat(row.getValue("year")).as("YEAR(%s)", expected).isEqualTo(expectedYear);
+						assertThat(row.getValue("month")).as("MONTH(%s)", expected).isEqualTo(expectedMonth);
+					}
+					assertThat(answers.hasNext()).isFalse();
+				}
+			}
+			var values = (ValueStore) store.getValueFactory();
+			assertThat(((Literal) values.getValue(values.getId(padded))).calendarValue().getYear()).isOne();
+			long id = values.getId(inline);
+			assertThat(ValueIds.isInlined(id)).isTrue();
+			for (Literal dictionary : inputs.subList(1, inputs.size())) {
+				assertThat(ValueIds.isInlined(values.getId(dictionary))).as("dictionary term %s", dictionary).isFalse();
+			}
+			var retrieved = (LmdbLiteral) values.getValue(id);
+			assertThat(retrieved.getLabel()).isEqualTo(inline.getLabel());
+			var callerCopy = retrieved.calendarValue();
+			callerCopy.setYear(1997);
+			assertThat(retrieved.calendarValue().getYear()).isEqualTo(2000);
+			retrieved.setLabel("2012-06-10T00:00:00Z");
+			assertThat(retrieved.calendarValue().getYear()).isEqualTo(2012);
+			assertThat(retrieved.calendarValue().getMonth()).isEqualTo(6);
+			assertThat(values.getValue(id)).isEqualTo(inline);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static Value evaluateCalendarPart(Function function, Literal literal) {
+		try {
+			return function.evaluate(VF, literal);
+		} catch (ValueExprEvaluationException malformed) {
+			return null;
+		}
+	}
+
+	@Test
 	void unknownDateEncodingCapabilityIsRejected() {
 		LmdbStore initial = new LmdbStore(directory, config());
 		initial.init();
@@ -187,16 +269,20 @@ class LmdbZeroFractionDateTimeTest {
 		assertThat(properties.load()).isTrue();
 		properties.setDateTimeIdEncoding("unknown-future-encoding").save();
 		LmdbStore reopened = new LmdbStore(directory, config());
-		assertThatThrownBy(reopened::init).isInstanceOf(SailException.class)
-				.hasStackTraceContaining("Unsupported date-time-id-encoding: unknown-future-encoding");
+		try (var cleanup = LmdbTestUtil.onClose(reopened::shutDown)) {
+			assertThatThrownBy(reopened::init).isInstanceOf(SailException.class)
+					.hasStackTraceContaining("Unsupported date-time-id-encoding: unknown-future-encoding");
+		}
 	}
 
 	@Test
 	void futureStoreVersionIsRejectedBeforeReadingValues() {
-		new StoreProperties(directory).setVersion("8").save();
+		new StoreProperties(directory).setVersion("9").save();
 		LmdbStore store = new LmdbStore(directory, config());
-		assertThatThrownBy(store::init).isInstanceOf(SailException.class)
-				.hasStackTraceContaining("supported persisted formats are 2 and 7");
+		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
+			assertThatThrownBy(store::init).isInstanceOf(SailException.class)
+					.hasStackTraceContaining("supported persisted formats are 2 and 8");
+		}
 	}
 
 	@Test
@@ -204,7 +290,7 @@ class LmdbZeroFractionDateTimeTest {
 		try (LmdbNativeBulkStore ignored = new LmdbNativeBulkStore(directory.toPath(), config())) {
 			StoreProperties properties = new StoreProperties(directory);
 			assertThat(properties.load()).isTrue();
-			assertThat(properties.getVersion()).isEqualTo("7");
+			assertThat(properties.getVersion()).isEqualTo("8");
 			assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		}
 	}
@@ -229,7 +315,7 @@ class LmdbZeroFractionDateTimeTest {
 
 		StoreProperties properties = new StoreProperties(target.toFile());
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo("8");
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 
 		List<Literal> literals = zeroFractions();

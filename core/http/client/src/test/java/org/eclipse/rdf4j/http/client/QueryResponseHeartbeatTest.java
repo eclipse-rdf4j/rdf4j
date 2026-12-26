@@ -315,6 +315,22 @@ class QueryResponseHeartbeatTest {
 	}
 
 	@Test
+	void abortsSerializerPayloadWithoutAProbeWithAnIllegalByte() throws Exception {
+		ByteArrayOutputStream output = new ByteArrayOutputStream();
+		QueryResponseHeartbeat heartbeat = new QueryResponseHeartbeat(output, Duration.ofHours(1), () -> {
+		});
+		assertThat(heartbeat.start(TupleQueryResultFormat.JSON, new WriterConfig(), List.of())).isTrue();
+		heartbeat.getOutputStream().write("{}".getBytes(StandardCharsets.UTF_8));
+		assertThat(heartbeat.hasPayload()).isTrue();
+		assertThat(heartbeat.hasProbed()).isFalse();
+
+		heartbeat.abort();
+
+		assertThat(output.toByteArray()).containsExactly((byte) '{', (byte) '}', (byte) 0);
+		heartbeat.close();
+	}
+
+	@Test
 	void emitsAValidEmptyNdjsonRecordAfterACommittedHeartbeat() throws Exception {
 		RecordingOutputStream output = new RecordingOutputStream(1);
 		QueryResponseHeartbeat heartbeat = new QueryResponseHeartbeat(output, Duration.ofMillis(1), () -> {

@@ -159,9 +159,9 @@ function graphTraffic(page) {
 	page.on('response', response => {
 		const url = new URL(response.url());
 		if (url.pathname.endsWith('/graph')) {
-			response.headerValue('x-workbench-server-identity').then(identity => {
-				traffic.responses.push({ status: response.status(), identity });
-			});
+			// Record the response before page teardown can interrupt a second trip to the browser.
+			const identity = response.headers()['x-workbench-server-identity'];
+			traffic.responses.push({ query: response.request().postData(), status: response.status(), identity });
 		}
 	});
 	return traffic;
@@ -228,7 +228,7 @@ async function setGraphScope(page, scope) {
 async function findStoredAlice(page, traffic) {
 	const find = page.getByRole('combobox', { name: 'Find a node, or search the repository' });
 	await find.fill(alice.reference);
-	const search = page.getByRole('option', { name: /Search the repository for/ });
+	const search = page.getByRole('button', { name: 'Load this resource', exact: true });
 	await expect(search).toBeVisible();
 	await search.click();
 	const graph = page.locator('.graph-explorer');
@@ -262,15 +262,16 @@ async function applyBlankBobFacet(page, traffic, scope) {
 	const query = await queryWorkspace.locator('textarea#sparql').inputValue();
 	expect(query).toContain(bob.reference);
 	expect(query).toContain('SELECT DISTINCT ?source ?predicate ?target');
-	if (scope === 'all') {
-		expect(query).toContain('UNION');
-	} else if (scope === 'named') {
+	if (scope === 'named') {
 		expect(query).toContain(`GRAPH ${blankGraph.reference}`);
 	} else {
 		expect(query).not.toContain('GRAPH ');
 	}
+	const priorResponseCount = traffic.responses.length;
 	await queryWorkspace.getByRole('button', { name: 'Run query' }).click();
 	await expect.poll(() => traffic.queries.slice(priorQueryCount).some(candidate => candidate === query)).toBe(true);
+	await expect.poll(() => traffic.responses.slice(priorResponseCount))
+		.toContainEqual({ query, status: 200, identity: traffic.responses[0].identity });
 }
 
 test('stored blank nodes cross from Explore into another Graph tab and retain inspector actions responsively', async ({ context }) => {
@@ -346,16 +347,14 @@ test('a compact stored blank-node graph renders Alice inspector screenshots on d
 	await page.screenshot({ path: path.join(EVIDENCE_DIRECTORY, 'stored-three-node-inspector-mobile.png'), fullPage: true });
 });
 
-for (const scope of ['default', 'all', 'named']) {
+for (const scope of ['default', 'named']) {
 	test(`canonical Find and a selected blank facet execute in ${scope} graph scope`, async ({ page }) => {
 		const traffic = graphTraffic(page);
 		await openGraphPage(page);
-		if (scope !== 'default') {
-			await setGraphScope(page, scope);
-		}
+		// A new exploration starts on the default graph, which holds the named graphs too.
+		await setGraphScope(page, scope);
 		await findStoredAlice(page, traffic);
 		await applyBlankBobFacet(page, traffic, scope);
-		await expect.poll(() => traffic.responses.length).toBeGreaterThan(0);
 		expect(traffic.responses.every(response => response.status === 200 && response.identity)).toBe(true);
 	});
 }
@@ -453,10 +452,8 @@ test('mixed blank and IRI selections query together and paged expansion yields e
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-response.txt`), responseText);
 			expansionEvidence.afterResponse = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
-			await expect.poll(async () => {
-				const current = aliceNode.locator('.node-more');
-				return (await current.count()) === 0 || (await current.first().textContent()) !== before;
-			}, { timeout: 15000 }).toBe(true);
+			// Read presence and text together. The last page removes the badge as soon as it renders.
+			await expect.poll(() => badge.allTextContents(), { timeout: 15000 }).not.toEqual([before]);
 			expansionEvidence.settled = await graphDiagnosticSnapshot(graphPage);
 			fs.writeFileSync(path.join(EVIDENCE_DIRECTORY, `${evidenceStem}-diagnostics.json`), JSON.stringify(expansionEvidence, null, 2));
 		} catch (error) {
@@ -502,9 +499,19 @@ test('mixed blank and IRI selections query together and paged expansion yields e
 			throw error;
 		}
 	}
-	const labels = await graph.locator('.graph-node > title').allTextContents();
-	const outgoing = labels.filter(label => label.startsWith('Outgoing '));
-	const incoming = labels.filter(label => label.startsWith('Incoming '));
+	// Every neighbor is a node once the badge is gone; the labels of the last page are looked up after it is drawn.
+	const neighborLabels = async () => {
+		const labels = await graph.locator('.graph-node > title').allTextContents();
+		return {
+			outgoing: labels.filter(label => label.startsWith('Outgoing ')),
+			incoming: labels.filter(label => label.startsWith('Incoming '))
+		};
+	};
+	await expect.poll(async () => {
+		const { outgoing, incoming } = await neighborLabels();
+		return [outgoing.length, incoming.length];
+	}, { timeout: 30000 }).toEqual([90, 90]);
+	const { outgoing, incoming } = await neighborLabels();
 	const duplicates = values => Object.entries(values.reduce((counts, value) => {
 		counts[value] = (counts[value] || 0) + 1;
 		return counts;

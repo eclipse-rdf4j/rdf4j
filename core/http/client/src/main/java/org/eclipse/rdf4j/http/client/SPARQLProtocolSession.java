@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -72,6 +73,8 @@ import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.UnsupportedQueryLanguageException;
 import org.eclipse.rdf4j.query.impl.BackgroundGraphResult;
 import org.eclipse.rdf4j.query.impl.DatasetUtils;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
+import org.eclipse.rdf4j.query.impl.RepositoryBNode;
 import org.eclipse.rdf4j.query.resultio.BooleanQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.BooleanQueryResultParser;
 import org.eclipse.rdf4j.query.resultio.BooleanQueryResultParserRegistry;
@@ -81,6 +84,7 @@ import org.eclipse.rdf4j.query.resultio.QueryResultParseException;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultParser;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultParserRegistry;
+import org.eclipse.rdf4j.query.resultio.TupleResultValueFactory;
 import org.eclipse.rdf4j.query.resultio.helpers.BackgroundTupleResult;
 import org.eclipse.rdf4j.query.resultio.helpers.QueryResultCollector;
 import org.eclipse.rdf4j.repository.RepositoryException;
@@ -166,6 +170,95 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 	@InternalUseOnly
 	public void setBNodeOriginEnabled(boolean enabled) {
 		bNodeOriginEnabled = enabled;
+	}
+
+	protected void addBNodeOriginHeader(HttpRequest method) {
+		if (bNodeOriginEnabled) {
+			method.addHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
+		}
+	}
+
+	private static final ThreadLocal<TupleResponseAdmission> TUPLE_RESPONSE_ADMISSION = new ThreadLocal<>();
+
+	/** Scopes decoding to the HTTP request made by an existing tuple-query entry point. */
+	@InternalUseOnly
+	public TupleResponseAdmission admitTupleResponse(RemoteBNode.ResponseScope response) {
+		TupleResponseAdmission previous = TUPLE_RESPONSE_ADMISSION.get();
+		TupleResponseAdmission admission = new TupleResponseAdmission(this, response, previous);
+		TUPLE_RESPONSE_ADMISSION.set(admission);
+		return admission;
+	}
+
+	/**
+	 * Preserves decoder admission when an RDF4J query implementation decorates the result returned by this session.
+	 * Only the exact admitted result in the current session's scope may transfer its identity to a decorator.
+	 */
+	@InternalUseOnly
+	public void transferTupleResponseAdmission(TupleQueryResult original, TupleQueryResult replacement) {
+		Objects.requireNonNull(original, "Original result was null");
+		Objects.requireNonNull(replacement, "Replacement result was null");
+		TupleResponseAdmission admission = TUPLE_RESPONSE_ADMISSION.get();
+		if (admission != null && admission.session == this && admission.result == original) {
+			admission.result = replacement;
+		}
+	}
+
+	@InternalUseOnly
+	public static final class TupleResponseAdmission implements AutoCloseable {
+		private final SPARQLProtocolSession session;
+		private final RemoteBNode.ResponseScope scope;
+		private final TupleResponseAdmission previous;
+		private TupleQueryResult result;
+		private TupleQueryResultHandler handler;
+		private boolean used;
+
+		private TupleResponseAdmission(SPARQLProtocolSession session, RemoteBNode.ResponseScope scope,
+				TupleResponseAdmission previous) {
+			this.session = session;
+			this.scope = scope;
+			this.previous = previous;
+		}
+
+		public boolean admitted(TupleQueryResult rows) {
+			return result != null && result == rows;
+		}
+
+		public boolean admitted(TupleQueryResultHandler target) {
+			return handler != null && handler == target;
+		}
+
+		@Override
+		public void close() {
+			if (previous == null) {
+				TUPLE_RESPONSE_ADMISSION.remove();
+			} else {
+				TUPLE_RESPONSE_ADMISSION.set(previous);
+			}
+		}
+	}
+
+	private TupleResponseAdmission takeTupleResponseAdmission() {
+		TupleResponseAdmission admission = TUPLE_RESPONSE_ADMISSION.get();
+		if (admission == null || admission.session != this || admission.used) {
+			return null;
+		}
+		admission.used = true;
+		return admission;
+	}
+
+	private ValueFactory tupleResultFactory(boolean origins, TupleResponseAdmission admission) {
+		ValueFactory factory = getValueFactory();
+		if (admission == null) {
+			return origins ? new TupleResultValueFactory(factory, BNodeOriginTransport::decodeLabel, false) : factory;
+		}
+		RemoteBNode.ResponseScope scope = admission.scope;
+		return new TupleResultValueFactory(factory, label -> {
+			if (!origins) {
+				return scope.admitDecodedLabel(label, true);
+			}
+			RepositoryBNode node = BNodeOriginTransport.decodeLabel(label);
+			return scope.admitDecodedLabel(node.isReference() ? node.getRawID() : label, node.isReference());
+		}, true);
 	}
 
 	private TupleQueryResultFormat preferredTQRFormat = TupleQueryResultFormat.SPARQL;
@@ -369,6 +462,16 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 		return getBackgroundTupleQueryResult(method, callerRef);
 	}
 
+	/** Runs cleanup after the background tuple response releases its transport. */
+	@InternalUseOnly
+	public TupleQueryResult sendTupleQueryWithResponseCleanup(QueryLanguage ql, String query, String baseURI,
+			Dataset dataset, boolean includeInferred, int maxQueryTime, Runnable responseCleanup, Binding... bindings)
+			throws IOException, RepositoryException, MalformedQueryException, UnauthorizedException,
+			QueryInterruptedException {
+		HttpRequest method = getQueryMethod(ql, query, baseURI, dataset, includeInferred, maxQueryTime, bindings);
+		return getBackgroundTupleQueryResult(method, null, Objects.requireNonNull(responseCleanup));
+	}
+
 	public void sendTupleQuery(QueryLanguage ql, String query, String baseURI, Dataset dataset, boolean includeInferred,
 			int maxQueryTime, TupleQueryResultHandler handler, Binding... bindings)
 			throws IOException, TupleQueryResultHandlerException, RepositoryException, MalformedQueryException,
@@ -423,6 +526,20 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 			return getRDFBackground(method, false, callerRef);
 		} catch (RDFHandlerException e) {
 			// Found a bug in TupleQueryResultBuilder?
+			throw new RepositoryException(e);
+		}
+	}
+
+	/** Runs cleanup after the background graph response releases its transport. */
+	@InternalUseOnly
+	public GraphQueryResult sendGraphQueryWithResponseCleanup(QueryLanguage ql, String query, String baseURI,
+			Dataset dataset, boolean includeInferred, int maxQueryTime, Runnable responseCleanup, Binding... bindings)
+			throws IOException, RepositoryException, MalformedQueryException, UnauthorizedException,
+			QueryInterruptedException {
+		try {
+			HttpRequest method = getQueryMethod(ql, query, baseURI, dataset, includeInferred, maxQueryTime, bindings);
+			return getRDFBackground(method, false, null, Objects.requireNonNull(responseCleanup));
+		} catch (RDFHandlerException e) {
 			throw new RepositoryException(e);
 		}
 	}
@@ -655,7 +772,14 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 	@Deprecated(since = "4.1.2")
 	protected TupleQueryResult getBackgroundTupleQueryResult(HttpRequest method, WeakReference<?> callerRef)
 			throws RepositoryException, QueryInterruptedException, MalformedQueryException, IOException {
+		return getBackgroundTupleQueryResult(method, callerRef, null);
+	}
 
+	private TupleQueryResult getBackgroundTupleQueryResult(HttpRequest method, WeakReference<?> callerRef,
+			Runnable responseCleanup)
+			throws RepositoryException, QueryInterruptedException, MalformedQueryException, IOException {
+
+		TupleResponseAdmission admission = takeTupleResponseAdmission();
 		boolean submitted = false;
 
 		// Specify which formats we support
@@ -674,10 +798,12 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 			QueryResultFormat format = TupleQueryResultFormat.matchMIMEType(mimeType, tqrFormats)
 					.orElseThrow(() -> new RepositoryException(
 							"Server responded with an unsupported file format: " + mimeType));
-			TupleQueryResultParser parser = QueryResultIO.createTupleParser(format, getValueFactory());
-			tRes = background.parse(parser, responseClosingStream(response), callerRef);
-			if (negotiatedBNodeOrigin(method, response, TupleQueryResultFormat.BINARY.equals(format))) {
-				tRes = BNodeOriginTransport.map(tRes, BNodeOriginTransport::decode);
+			boolean origins = negotiatedBNodeOrigin(method, response, TupleQueryResultFormat.BINARY.equals(format));
+			TupleQueryResultParser parser = QueryResultIO.createTupleParser(format,
+					tupleResultFactory(origins, admission));
+			tRes = background.parse(parser, responseClosingStream(response, responseCleanup), callerRef);
+			if (admission != null) {
+				admission.result = tRes;
 			}
 			submitted = true;
 			return tRes;
@@ -695,6 +821,7 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 	protected void getTupleQueryResult(HttpRequest method, TupleQueryResultHandler handler)
 			throws IOException, TupleQueryResultHandlerException, RepositoryException, MalformedQueryException,
 			UnauthorizedException, QueryInterruptedException {
+		TupleResponseAdmission admission = takeTupleResponseAdmission();
 		// Specify which formats we support
 		Set<QueryResultFormat> tqrFormats = TupleQueryResultParserRegistry.getInstance().getKeys();
 		if (tqrFormats.isEmpty()) {
@@ -713,14 +840,18 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 
 				// Check if we can pass through to the writer directly
 				boolean origins = negotiatedBNodeOrigin(method, response, TupleQueryResultFormat.BINARY.equals(format));
-				if (!origins && handler instanceof Sink && passThrough(response, format, ((Sink) handler))) {
+				if (admission == null && !origins && handler instanceof Sink
+						&& passThrough(response, format, ((Sink) handler))) {
 					return;
 				}
 
 				// we need to parse the result and re-serialize.
-				TupleQueryResultParser parser = QueryResultIO.createTupleParser(format, getValueFactory());
-				parser.setQueryResultHandler(
-						origins ? BNodeOriginTransport.map(handler, BNodeOriginTransport::decode) : handler);
+				TupleQueryResultParser parser = QueryResultIO.createTupleParser(format,
+						tupleResultFactory(origins, admission));
+				parser.setQueryResultHandler(handler);
+				if (admission != null) {
+					admission.handler = handler;
+				}
 				parser.parseQueryResult(response.getBodyAsStream());
 			} catch (QueryResultParseException e) {
 				throw new RepositoryException("Malformed query result from server", e);
@@ -748,9 +879,7 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 	private HttpResponse sendTupleQueryViaHttp(HttpRequest method, Set<QueryResultFormat> tqrFormats)
 			throws RepositoryException, IOException, QueryInterruptedException, MalformedQueryException {
 
-		if (bNodeOriginEnabled) {
-			method.addHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
-		}
+		addBNodeOriginHeader(method);
 		final List<String> acceptValues = new ArrayList<>(tqrFormats.size());
 		for (QueryResultFormat format : tqrFormats) {
 
@@ -794,6 +923,13 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 			WeakReference<?> callerRef)
 			throws IOException, RDFHandlerException, RepositoryException, MalformedQueryException,
 			UnauthorizedException, QueryInterruptedException {
+		return getRDFBackground(method, requireContext, callerRef, null);
+	}
+
+	private GraphQueryResult getRDFBackground(HttpRequest method, boolean requireContext,
+			WeakReference<?> callerRef, Runnable responseCleanup)
+			throws IOException, RDFHandlerException, RepositoryException, MalformedQueryException,
+			UnauthorizedException, QueryInterruptedException {
 
 		boolean submitted = false;
 
@@ -831,7 +967,8 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 			}
 
 			String baseURI = method.getUri().toASCIIString();
-			gRes = background.parse(parser, responseClosingStream(response), charset, baseURI, callerRef);
+			gRes = background.parse(parser, responseClosingStream(response, responseCleanup), charset, baseURI,
+					callerRef);
 			if (negotiatedBNodeOrigin(method, response, RDFFormat.BINARY.equals(format))) {
 				gRes = BNodeOriginTransport.map(gRes, BNodeOriginTransport::decode);
 			}
@@ -923,9 +1060,7 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 			Set<RDFFormat> rdfFormats)
 			throws RepositoryException, IOException, QueryInterruptedException, MalformedQueryException {
 
-		if (bNodeOriginEnabled) {
-			method.addHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
-		}
+		addBNodeOriginHeader(method);
 		List<String> acceptParams = RDFFormat.getAcceptParams(rdfFormats, requireContext, getPreferredRDFFormat());
 
 		method.addHeader(ACCEPT_PARAM_NAME, String.join(", ", acceptParams));
@@ -1149,14 +1284,21 @@ public class SPARQLProtocolSession implements HttpClientDependent, AutoCloseable
 	 * is closed. This is used when the response body is consumed by a background thread: the background thread closes
 	 * the stream when parsing completes, which in turn releases the underlying HTTP connection.
 	 */
-	private static InputStream responseClosingStream(HttpResponse response) throws IOException {
+	private static InputStream responseClosingStream(HttpResponse response, Runnable responseCleanup)
+			throws IOException {
 		return new FilterInputStream(response.getBodyAsStream()) {
 			@Override
 			public void close() throws IOException {
 				try {
 					super.close();
 				} finally {
-					response.close();
+					try {
+						response.close();
+					} finally {
+						if (responseCleanup != null) {
+							responseCleanup.run();
+						}
+					}
 				}
 			}
 		};

@@ -9,16 +9,17 @@ work_root="${RDF4J_CANONICAL_BENCH_WORKDIR:-${repo_root}/target/canonical-iri-be
 current_classpath_file=
 format_six_classpath_file=
 output_directory=
+current_format=8
 size=4096
 warmups=2
 repetitions=5
 
 usage() {
-    cat <<'HELP'
+    cat <<HELP
 Usage: scripts/benchmark-canonical-iri-storage.sh [options]
 
 By default, builds and verifies the actual 6.1.0 release, the pinned pre-change binary, and the
-current implementation. Measures supported current formats 2/7, then the old format-6 binary
+current implementation. Measures supported current formats 2/${current_format}, then the old format-6 binary
 in a separate process for dictionary and import comparisons. Current code does not support 6.
 To reuse already built, independent runtimes, supply BOTH classpath files:
 
@@ -65,8 +66,8 @@ if [[ -z ${output_directory} ]]; then
 fi
 mkdir -p "${output_directory}"
 output_directory="$(cd -- "${output_directory}" && pwd)"
-for artifact in environment.json dictionary-current-formats-2-7.csv dictionary-prechange-format-6.csv \
-    imports-prechange-format-6.csv imports-canonical-format-7.csv; do
+for artifact in environment.json dictionary-current-formats-2-${current_format}.csv dictionary-prechange-format-6.csv \
+    imports-prechange-format-6.csv imports-canonical-format-${current_format}.csv; do
     if [[ -e ${output_directory}/${artifact} ]]; then
         echo "Refusing to replace existing benchmark evidence: ${output_directory}/${artifact}" >&2
         exit 2
@@ -115,11 +116,12 @@ java_args=(-Xms512m -Xmx1g -XX:ActiveProcessorCount=2 -XX:+UseG1GC --enable-nati
 # Snapshot each LMDB jar before compilation and measurement. A benchmark class compiled against one CURRENT_VERSION
 # is never reused for the other runtime; the benchmark also validates the selected persisted format at runtime.
 python3 - "${run_root}" "${output_directory}" "${current_classpath_file}" "${format_six_classpath_file}" \
-    "${source_verification}" "${size}" "${warmups}" "${repetitions}" "${benchmark_source}" <<'PY'
+    "${source_verification}" "${size}" "${warmups}" "${repetitions}" "${benchmark_source}" "${current_format}" <<'PY'
 import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -127,7 +129,8 @@ from pathlib import Path
 from zipfile import ZipFile
 
 run, output, current, old = map(Path, sys.argv[1:5])
-verification, size, warmups, repetitions, source = sys.argv[5:]
+verification, size, warmups, repetitions, source, current_format = sys.argv[5:]
+current_format = int(current_format)
 class_name = "org/eclipse/rdf4j/sail/lmdb/ValueStore.class"
 producers = {}
 for name, cp_file in (("current", current), ("format6", old)):
@@ -147,6 +150,14 @@ for name, cp_file in (("current", current), ("format6", old)):
     (directory / "runner").mkdir(parents=True)
     snapshot = directory / "rdf4j-sail-lmdb.jar"
     shutil.copyfile(jars[0], snapshot)
+    expected = current_format if name == "current" else 6
+    constants = subprocess.check_output(
+        ["javap", "-constants", "-classpath", str(snapshot), "org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat"],
+        text=True)
+    match = re.search(r"\bint CURRENT_VERSION = (\d+);", constants)
+    actual = int(match.group(1)) if match else None
+    if actual != expected:
+        raise SystemExit(f"{name} LMDB jar: expected format {expected}, found {actual}")
     (directory / "dependencies.txt").write_text(os.pathsep.join(
         str(snapshot) if Path(entry) == jars[0] else entry for entry in entries))
     with ZipFile(snapshot) as archive:
@@ -175,7 +186,7 @@ metadata = {
     "case_order_seed": "0x43414e4f4e + iteration",
     "force_sync": False, "inline_literals": False, "value_overlay": False,
     "prechange_source_commit": "db572a45a401d9e7284b321efba0adbd6d577e6c",
-    "supported_current_formats": [2, 7],
+    "supported_current_formats": [2, current_format],
     "unsupported_prechange_format": 6,
     "matrix_order": ["current dictionary", "format6 dictionary", "format6 imports", "current imports"],
     "producer_source_verification": verification,
@@ -204,9 +215,9 @@ run_matrix() {
         | tee "${run_root}/${filename}.log"
 }
 
-run_matrix current dictionary dictionary-current-formats-2-7
+run_matrix current dictionary dictionary-current-formats-2-${current_format}
 run_matrix format6 dictionary dictionary-prechange-format-6
 run_matrix format6 imports imports-prechange-format-6
-run_matrix current imports imports-canonical-format-7
+run_matrix current imports imports-canonical-format-${current_format}
 echo "Raw measurements: ${output_directory}"
 echo "Immutable runtime jars, separately compiled harnesses, and logs: ${run_root}"

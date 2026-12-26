@@ -208,7 +208,8 @@ class NativeExpressionDomainFailureTest {
 					factory.createTripleTerm(factory.createIRI("urn:runtime:s"), factory.createIRI("urn:runtime:p"),
 							factory.createLiteral("object")),
 					factory.createLiteral(""),
-					factory.createLiteral("invalid-number", XSD.INTEGER) };
+					factory.createLiteral("invalid-number", XSD.INTEGER),
+					factory.createLiteral("256", XSD.UNSIGNED_BYTE), factory.createLiteral(" \t+007 ", XSD.INT) };
 			var literal = LmdbNativeExpressionCompiler.compileBoolean(new IsLiteral(Var.of("value")),
 					fixture.source, fixture.slots::get, false);
 			var iri = LmdbNativeExpressionCompiler.compileBoolean(new IsURI(Var.of("value")), fixture.source,
@@ -242,7 +243,7 @@ class NativeExpressionDomainFailureTest {
 							.isEqualTo(value.isLiteral());
 					assertThat(iri.accept(row)).isEqualTo(value.isIRI());
 					assertThat(blank.accept(row)).isEqualTo(value.isBNode());
-					assertThat(numeric.accept(row)).isEqualTo(value == values[3] || value == values[6]);
+					assertThat(numeric.accept(row)).isEqualTo(value == values[3] || value == values[8]);
 					assertThat(resource.accept(row)).isEqualTo(value.isResource());
 					assertThat(triple.accept(row)).isEqualTo(value.isTripleTerm());
 					assertThat(notLiteral.accept(row)).isEqualTo(!value.isLiteral());

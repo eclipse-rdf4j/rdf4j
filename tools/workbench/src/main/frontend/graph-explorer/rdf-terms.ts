@@ -274,7 +274,3 @@ export function sparqlFacetValueToken(nodeId: string): string | null {
   }
   return value;
 }
-
-export function sparqlTermValue(nodeId: string) {
-  return sparqlTermFromNodeId(nodeId)?.value;
-}

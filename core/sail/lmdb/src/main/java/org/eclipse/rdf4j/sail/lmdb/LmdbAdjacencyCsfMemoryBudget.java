@@ -14,9 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 
-/** Splits exact native and metadata reservations from two precharged pools. */
+/** Admits CSF allocations from exact precharged pools or incrementally from the repository account. */
 final class LmdbAdjacencyCsfMemoryBudget implements ImmutablePagedQuadCsfIndex.MemoryBudget, AutoCloseable {
 
 	private final Charge nativeRemainder;
@@ -26,6 +27,33 @@ final class LmdbAdjacencyCsfMemoryBudget implements ImmutablePagedQuadCsfIndex.M
 	LmdbAdjacencyCsfMemoryBudget(Charge nativeRemainder, Charge metadataRemainder) {
 		this.nativeRemainder = Objects.requireNonNull(nativeRemainder, "nativeRemainder");
 		this.metadataRemainder = Objects.requireNonNull(metadataRemainder, "metadataRemainder");
+	}
+
+	/** Each streamed shard or root owns its charges independently, including after fragment roots are merged. */
+	static ImmutablePagedQuadCsfIndex.MemoryBudget incremental(LmdbAdjacencyMemoryAccount account) {
+		Objects.requireNonNull(account, "account");
+		return (nativeBytes, modeledJavaBytes) -> {
+			Charge nativeCharge = account.tryCharge(MemoryKind.BASE, nativeBytes);
+			if (nativeCharge == null) {
+				throw new LmdbAdjacencyMemoryRefusedException(
+						"paged CSF native reservation of " + nativeBytes + " bytes refused");
+			}
+			Charge metadataCharge = null;
+			try {
+				metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, modeledJavaBytes);
+				if (metadataCharge == null) {
+					throw new LmdbAdjacencyMemoryRefusedException(
+							"paged CSF metadata reservation of " + modeledJavaBytes + " bytes refused");
+				}
+				return new Reservation(nativeCharge, metadataCharge);
+			} catch (RuntimeException | Error failure) {
+				if (metadataCharge != null) {
+					metadataCharge.close();
+				}
+				nativeCharge.close();
+				throw failure;
+			}
+		};
 	}
 
 	@Override

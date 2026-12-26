@@ -108,6 +108,18 @@ class NativeTripleTermMatchingTest {
 		assertTrue(collect(step(source, s, p, o, t).evaluate(EmptyBindingSet.getInstance())).isEmpty());
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "term", "o" })
+	void constantNameDoesNotAliasAVariable(String name) {
+		Source source = new Source(List.of(TERM));
+		var evaluator = new NativeTripleTermQueryEvaluationStep(Var.of(name, S, true, true), Var.of("p"),
+				Var.of("o"), Var.of("term"), source, new QueryEvaluationContext.Minimal(null));
+		var rows = collect(evaluator.evaluate(EmptyBindingSet.getInstance()));
+		assertEquals(1, rows.size());
+		assertEquals(O, rows.get(0).getValue("o"));
+		assertEquals(TERM, rows.get(0).getValue("term"));
+	}
+
 	private static final class Source implements NativeTripleTermSource {
 		private final List<TripleTerm> terms;
 		private List<Value> request;

@@ -44,11 +44,13 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.http.client.BNodeOriginTransport;
 import org.eclipse.rdf4j.http.client.SharedHttpClientSessionManager;
 import org.eclipse.rdf4j.http.client.spi.RDF4JHttpClientConfig;
 import org.eclipse.rdf4j.model.IRI;
@@ -62,6 +64,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.http.HTTPRepository;
+import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFHandlerException;
@@ -73,6 +76,7 @@ import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
 import org.eclipse.rdf4j.workbench.util.WorkbenchRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 
@@ -166,6 +170,63 @@ class ExportServletCoverageTest {
 
 	@Test
 	void exportDownloadsCanBePlainGzipOrZipAndRetainNamedGraphs() throws Exception {
+		assertExportDownloads("sample-repo", null, "export");
+		assertExportDownloads("sample-repo", "2026-12-09T08-04-05", "sample-repo-2026-12-09T08-04-05");
+		assertExportDownloads("sample-repo", "../invalid\r\nname", "export");
+		assertExportDownloads("../Données liées.v2", "2026-12-09T08-04-05", "Donnees-liees-v2-2026-12-09T08-04-05");
+	}
+
+	/**
+	 * Download names use only the POSIX portable filename characters, start with a letter or digit and hold a dot only
+	 * before the extension, so no operating system, shell, archive tool or HTTP client has to quote, rename or hide
+	 * them.
+	 */
+	@ParameterizedTest
+	@CsvSource(delimiterString = " => ", value = {
+			"sample-repo => sample-repo",
+			"my.repo => my-repo",
+			"CON.data => CON-data",
+			"../etc/passwd => etc-passwd",
+			"-rf => rf",
+			".hidden => hidden",
+			"repo_name => repo_name",
+			"__under__ => under",
+			"'  spaced \t name  ' => spaced-name",
+			"Données liées => Donnees-liees",
+			"ﬁle => file",
+			"a:b*c?d\"e<f>g|h\\i => a-b-c-d-e-f-g-h-i",
+			"'a - b' => a-b",
+			"データ => export",
+			"... => export",
+			"'' => export" })
+	void exportFilenamePrefixKeepsOnlyPortableCharacters(String repositoryId, String prefix) {
+		assertThat(ExportServlet.filenamePrefix(repositoryId)).isEqualTo(prefix);
+		assertThat(ExportServlet.filenamePrefix(repositoryId) + "-2026-12-09T08-04-05.nq.gz")
+				.matches("[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}[.]nq[.]gz");
+	}
+
+	@Test
+	void exportFilenamePrefixIsBoundedAndHasNoRepositoryFallback() {
+		assertThat(ExportServlet.filenamePrefix(null)).isEqualTo("export");
+		assertThat(ExportServlet.filenamePrefix("a".repeat(200))).isEqualTo("a".repeat(64));
+		assertThat(ExportServlet.filenamePrefix("a".repeat(63) + "-b")).isEqualTo("a".repeat(63));
+	}
+
+	@Test
+	void exportPageDataNamesTheDownloadPrefix() throws Exception {
+		ExportServlet servlet = new ExportServlet();
+		RepositoryInfo repositoryInfo = new RepositoryInfo();
+		repositoryInfo.setId("../Données liées.v2");
+		servlet.setRepositoryInfo(repositoryInfo);
+		WorkbenchRequest request = mock(WorkbenchRequest.class);
+		TupleResultBuilder builder = mock(TupleResultBuilder.class);
+
+		servlet.service(request, null, builder, mock(RepositoryConnection.class));
+
+		verify(builder).metadata("export-file-prefix", "Donnees-liees-v2");
+	}
+
+	private void assertExportDownloads(String repositoryId, String timestamp, String stem) throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		IRI context = valueFactory.createIRI("urn:graph:export");
 		Statement statement = valueFactory.createStatement(valueFactory.createIRI("urn:subject"),
@@ -181,6 +242,10 @@ class ExportServletCoverageTest {
 			CapturingServletOutputStream output = new CapturingServletOutputStream();
 
 			servlet.setRepository(repository);
+			RepositoryInfo repositoryInfo = new RepositoryInfo();
+			repositoryInfo.setId(repositoryId);
+			servlet.setRepositoryInfo(repositoryInfo);
+			when(request.getParameter("export-timestamp")).thenReturn(timestamp);
 			when(repository.getConnection()).thenReturn(connection);
 			when(request.isParameterPresent("Accept")).thenReturn(true);
 			when(request.getParameter("Accept")).thenReturn(RDFFormat.NQUADS.getDefaultMIMEType());
@@ -200,30 +265,81 @@ class ExportServletCoverageTest {
 			if ("gzip".equals(compression)) {
 				verify(response).setContentType("application/gzip");
 				verify(response).setHeader("Content-disposition",
-						"attachment; filename=export." + rdfExtension + ".gz");
+						"attachment; filename=" + stem + "." + rdfExtension + ".gz");
 				try (InputStream compressed = new GZIPInputStream(new ByteArrayInputStream(output.bytes()))) {
 					rdf = compressed.readAllBytes();
 				}
 			} else if ("zip".equals(compression)) {
 				verify(response).setContentType("application/zip");
-				verify(response).setHeader("Content-disposition", "attachment; filename=export.zip");
+				verify(response).setHeader("Content-disposition", "attachment; filename=" + stem + ".zip");
 				try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(output.bytes()),
 						StandardCharsets.UTF_8)) {
 					ZipEntry entry = zip.getNextEntry();
 					assertThat(entry).isNotNull();
-					assertThat(entry.getName()).isEqualTo("export." + rdfExtension);
+					assertThat(entry.getName()).isEqualTo(stem + "." + rdfExtension);
 					rdf = zip.readAllBytes();
 					zip.closeEntry();
 					assertThat(zip.getNextEntry()).isNull();
 				}
 			} else {
 				verify(response).setContentType(RDFFormat.NQUADS.getDefaultMIMEType());
-				verify(response).setHeader("Content-disposition", "attachment; filename=export." + rdfExtension);
+				verify(response).setHeader("Content-disposition", "attachment; filename=" + stem + "." + rdfExtension);
 				rdf = output.bytes();
 			}
 			verify(response, never()).setHeader("Content-Encoding", "gzip");
 			Model parsed = Rio.parse(new ByteArrayInputStream(rdf), "urn:base:", RDFFormat.NQUADS);
 			assertThat(parsed).contains(statement);
+		}
+	}
+
+	@Test
+	void exportDownloadNegotiatesRemoteBlankNodeOriginsAndKeepsNQuadsParseable() throws Exception {
+		AtomicReference<String> requestedOrigin = new AtomicReference<>();
+		HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		server.createContext("/protocol", exchange -> {
+			byte[] version = "12".getBytes(StandardCharsets.UTF_8);
+			exchange.sendResponseHeaders(200, version.length);
+			try (exchange; OutputStream body = exchange.getResponseBody()) {
+				body.write(version);
+			}
+		});
+		server.createContext("/repositories/remote/statements", exchange -> {
+			requestedOrigin.set(exchange.getRequestHeaders().getFirst(BNodeOriginTransport.HEADER));
+			byte[] statements = "_:stored <urn:predicate> \"exported\" <urn:graph> .\n"
+					.getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set("Content-Type", RDFFormat.NQUADS.getDefaultMIMEType());
+			exchange.sendResponseHeaders(200, statements.length);
+			try (exchange; OutputStream body = exchange.getResponseBody()) {
+				body.write(statements);
+			}
+		});
+		server.start();
+
+		HTTPRepository repository = new HTTPRepository(
+				"http://127.0.0.1:" + server.getAddress().getPort() + "/repositories/remote");
+		ExportServlet servlet = new ExportServlet();
+		WorkbenchRequest request = mock(WorkbenchRequest.class);
+		HttpServletResponse response = mock(HttpServletResponse.class);
+		CapturingServletOutputStream output = new CapturingServletOutputStream();
+		servlet.setRepository(repository);
+		when(request.getParameter("action")).thenReturn("download");
+		when(request.isParameterPresent("Accept")).thenReturn(true);
+		when(request.getParameter("Accept")).thenReturn(RDFFormat.NQUADS.getDefaultMIMEType());
+		when(response.getOutputStream()).thenReturn(output);
+
+		try {
+			servlet.service(request, response);
+
+			assertThat(requestedOrigin.get()).isEqualTo(BNodeOriginTransport.VERSION);
+			Model parsed = Rio.parse(new ByteArrayInputStream(output.bytes()), "urn:base:", RDFFormat.NQUADS);
+			assertThat(parsed).hasSize(1);
+			Statement statement = parsed.iterator().next();
+			assertThat(statement.getPredicate()).isEqualTo(SimpleValueFactory.getInstance().createIRI("urn:predicate"));
+			assertThat(statement.getObject()).isEqualTo(SimpleValueFactory.getInstance().createLiteral("exported"));
+			assertThat(statement.getContext()).isEqualTo(SimpleValueFactory.getInstance().createIRI("urn:graph"));
+		} finally {
+			repository.shutDown();
+			server.stop(0);
 		}
 	}
 

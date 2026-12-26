@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.base;
 
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -21,14 +22,19 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -56,6 +62,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.rdfparser.RdfParserQuerySupport;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryModelTreeToGenericPlanNode;
@@ -100,6 +107,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 */
 	private final Map<UpdateContext, SailDataset> datasets = new HashMap<>();
 
+	/** Held for the entire mutation, including callbacks that may use the same dataset again. */
+	private final ReentrantLock datasetsLock = new ReentrantLock();
+
 	/**
 	 * Outstanding changes that are underway, but not yet realized, by an active operation.
 	 */
@@ -119,6 +129,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Outstanding inferred statements that are not yet flushed by a read operation.
 	 */
 	private volatile SailSink inferredOnlySink;
+
+	/**
+	 * The read datasets the reads of the current transaction share, one for each {@link IncludeInferred} selection. The
+	 * array is also the monitor that guards its elements and writes of {@link #sharedReadDatasetsRetired}.
+	 */
+	private final SharedReadDataset[] sharedReadDatasets = new SharedReadDataset[IncludeInferred.values().length];
+
+	/**
+	 * Whether the current transaction has stopped sharing read datasets: it opened a sink, so later reads have to see
+	 * what it writes, or it began to prepare. Only the start of a transaction clears it.
+	 */
+	private volatile boolean sharedReadDatasetsRetired = true;
 
 	/**
 	 * {@link ValueFactory} used by this connection.
@@ -233,6 +255,11 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		this.federatedServiceResolver = resolver;
 	}
 
+	/** Support declared by the active factory; concrete connections must also opt in to GRAPH algebra. */
+	protected final boolean supportsGraphAlgebraEvaluation() {
+		return evalStratFactory.supportsGraphAlgebra();
+	}
+
 	protected EvaluationStrategy getEvaluationStrategy(Dataset dataset, TripleSource tripleSource) {
 		EvaluationStrategy evalStrat = evalStratFactory.createEvaluationStrategy(dataset, tripleSource,
 				store.getEvaluationStatistics(), getSailBase().getQueryExecutionPolicy());
@@ -249,14 +276,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		logger.trace("Incoming query model:\n{}", tupleExpr);
 
 		SlowQueryContextHolder.SlowQueryContext slowQueryContext = SlowQueryContextHolder.get();
-		long slowQueryThresholdSeconds = getSailBase().getSlowQueryLogThresholdSeconds();
-		long slowQueryFirstResultThresholdSeconds = getSailBase().getSlowQueryLogFirstResultThresholdSeconds();
-		boolean slowQueryLoggingEnabled = (slowQueryThresholdSeconds > 0 || slowQueryFirstResultThresholdSeconds > 0)
-				&& slowQueryContext != null;
-		TupleExpr unoptimizedTupleExpr = tupleExpr;
+		SlowQuerySupport.Configuration slowQueryConfiguration = slowQueryContext == null ? null
+				: slowQueryContext.getLoggingConfiguration(getSailBase());
+		boolean slowQueryLoggingEnabled = slowQueryConfiguration != null
+				&& (slowQueryConfiguration.thresholdSeconds() > 0
+						|| slowQueryConfiguration.firstResultThresholdSeconds() > 0);
+		SlowQueryLogInfo.PlanSnapshot unoptimizedPlan = null;
 		long slowQueryStartMillis = 0L;
 		if (slowQueryLoggingEnabled) {
 			slowQueryStartMillis = SlowQuerySupport.getTimestampMillis(getSailBase());
+			unoptimizedPlan = SlowQueryLogInfo.capturePlan(tupleExpr);
 		}
 
 		if (cloneTupleExpression) {
@@ -278,14 +307,17 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 		SailDataset rdfDataset = null;
 		CloseableIteration<BindingSet> iteration = null;
+		SailDatasetTripleTermSource preparingSource = null;
 		try {
-			rdfDataset = datasetForRead(IncludeInferred.fromBoolean(includeInferred));
+			rdfDataset = acquireQueryDataset(tupleExpr, includeInferred);
 			if (rdfDataset instanceof TreeOwnedDataset owned) {
 				// The interlock below closes the operator tree, and with it every cursor, before this dataset.
 				owned.cursorsCloseBeforeDataset();
 			}
 
-			TripleSource tripleSource = new SailDatasetTripleTermSource(vf, rdfDataset);
+			SailDatasetTripleTermSource tripleSource = new SailDatasetTripleTermSource(vf, rdfDataset);
+			preparingSource = tripleSource;
+			tripleSource.beginPreparation();
 			EvaluationStrategy strategy = getEvaluationStrategy(dataset, tripleSource);
 			if (trackResultSize) {
 				strategy.setTrackResultSize(trackResultSize);
@@ -295,31 +327,37 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				strategy.setTrackTime(trackTime);
 			}
 
-			tupleExpr = strategy.optimize(tupleExpr, store.getEvaluationStatistics(), bindings);
+			tupleExpr = ScopeChangeOptimizer.optimizeForEmptyInput(strategy, tupleExpr, store.getEvaluationStatistics(),
+					bindings, tripleSource, tripleSource::hasStableStatementRelation);
 			if (runtimeTelemetryEnabled) {
 				setRuntimeTelemetryEnabled(tupleExpr, true);
 			}
 			if (executionSummaryEnabled) {
 				setExecutionSummaryEnabled(tupleExpr, true);
 			}
+			logger.trace("Optimized query model:\n{}", tupleExpr);
+			QueryEvaluationStep qes = strategy.precompile(tupleExpr);
 			SlowQueryLogInfo slowQueryLogInfo = null;
 			if (slowQueryLoggingEnabled) {
 				slowQueryLogInfo = new SlowQueryLogInfo(getSailBase().getClass().getName(),
-						slowQueryThresholdSeconds, slowQueryFirstResultThresholdSeconds,
+						slowQueryConfiguration.thresholdSeconds(), slowQueryConfiguration.firstResultThresholdSeconds(),
 						slowQueryContext.getQueryType(),
 						slowQueryContext.getRawQueryText(),
-						unoptimizedTupleExpr, tupleExpr, dataset,
-						bindings == null ? Set.of() : bindings.getBindingNames());
+						unoptimizedPlan, tupleExpr, dataset, bindings,
+						captureSlowQueryMetadata(slowQueryContext, slowQueryConfiguration, includeInferred, tupleExpr,
+								strategy));
 			}
 
-			logger.trace("Optimized query model:\n{}", tupleExpr);
-			QueryEvaluationStep qes = strategy.precompile(tupleExpr);
 			iteration = QueryExplanationContext.isPreview() ? new EmptyIteration<>()
 					: qes.evaluate(EmptyBindingSet.getInstance());
-			iteration = interlock(iteration, rdfDataset);
+			IntSupplier bufferedRows = slowQueryLoggingEnabled || !allowsBufferedQueryResult(strategy)
+					? null
+					: BufferedIteration.bufferedRowsSource(iteration);
+			iteration = interlock(iteration, bufferedRows, rdfDataset);
 			rdfDataset = null; // The iteration now owns the dataset, including any acquired source.
 			if (slowQueryLogInfo != null) {
-				iteration = new SlowQueryLoggingIteration<>(iteration, getSailBase(), slowQueryLogInfo,
+				iteration = new SlowQueryLoggingIteration<>(iteration, getSailBase(), slowQueryConfiguration,
+						slowQueryLogInfo,
 						new SlowQueryLogFormatter(), slowQueryStartMillis);
 			}
 			return iteration;
@@ -330,7 +368,91 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		} catch (RuntimeException | Error failure) {
 			closeFailedRead(failure, iteration, rdfDataset);
 			throw failure;
+		} finally {
+			if (preparingSource != null) {
+				preparingSource.endPreparation();
+			}
 		}
+	}
+
+	/** Records slow consumption of a cached result without running the optimizer or evaluator again. */
+	@InternalUseOnly
+	protected final CloseableIteration<BindingSet> wrapCachedQueryLogging(CloseableIteration<BindingSet> result,
+			TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred, long startMillis,
+			SlowQuerySupport.Configuration configuration) {
+		SlowQueryContextHolder.SlowQueryContext context = SlowQueryContextHolder.get();
+		if (context == null) {
+			return result;
+		}
+		if (configuration == null
+				|| configuration.thresholdSeconds() <= 0 && configuration.firstResultThresholdSeconds() <= 0) {
+			return result;
+		}
+		Map<String, String> metadata = captureSlowQueryMetadata(context, configuration, includeInferred, expression,
+				null);
+		metadata.put("resultCacheHit", "true");
+		metadata.put("evaluationStrategy", "cache");
+		metadata.put("optimizedPlanAvailability", "not-produced-cache-hit");
+		SlowQueryLogInfo info = new SlowQueryLogInfo(getSailBase().getClass().getName(),
+				configuration.thresholdSeconds(),
+				configuration.firstResultThresholdSeconds(), context.getQueryType(), context.getRawQueryText(),
+				SlowQueryLogInfo.capturePlan(expression), null, dataset, bindings, metadata);
+		return new SlowQueryLoggingIteration<>(result, getSailBase(), configuration, info, new SlowQueryLogFormatter(),
+				startMillis);
+	}
+
+	private Map<String, String> captureSlowQueryMetadata(SlowQueryContextHolder.SlowQueryContext context,
+			SlowQuerySupport.Configuration configuration, boolean includeInferred, TupleExpr expression,
+			EvaluationStrategy strategy) {
+		Map<String, String> metadata = new HashMap<>(context.getMetadata());
+		metadata.computeIfAbsent("executionId", ignored -> UUID.randomUUID().toString());
+		metadata.put("evaluationId", UUID.randomUUID().toString());
+		metadata.putIfAbsent("queryStartTimeMillis", Long.toString(System.currentTimeMillis()));
+		metadata.putIfAbsent("threadId", Long.toString(Thread.currentThread().threadId()));
+		metadata.putIfAbsent("threadName", Thread.currentThread().getName());
+		metadata.put("sailInstanceId", Integer.toHexString(System.identityHashCode(getSailBase())));
+		metadata.put("sailConnectionId", Integer.toHexString(System.identityHashCode(this)));
+		metadata.put("includeInferred", Boolean.toString(includeInferred));
+		metadata.putIfAbsent("forcedExecutionStrategy", context.getForcedExecutionStrategy() == null ? "default"
+				: context.getForcedExecutionStrategy());
+		metadata.putIfAbsent("resultCacheRequested", Boolean.toString(context.isResultCacheRequested()));
+		metadata.put("slowQueryLogFile", configuration.logFile() == null || configuration.logFile().isBlank()
+				? "logger"
+				: configuration.logFile());
+		try {
+			String dataDirectory = configuration.dataDir() == null ? "in-memory"
+					: configuration.dataDir().getAbsolutePath();
+			metadata.put("repositoryDataDir", dataDirectory);
+			metadata.putIfAbsent("repositoryId", configuration.dataDir() == null
+					? getSailBase().getClass().getName() + "@" + metadata.get("sailInstanceId")
+					: dataDirectory);
+			metadata.put("transactionActive", Boolean.toString(isActive()));
+			IsolationLevel isolationLevel = getIsolationLevel();
+			metadata.put("isolationLevel",
+					String.valueOf(isolationLevel == null ? defaultIsolationLevel : isolationLevel));
+			metadata.put("queryEvaluationMode", String.valueOf(strategy == null ? queryEvaluationMode
+					: strategy.getQueryEvaluationMode()));
+			metadata.put("evaluationStrategyFactory", evalStratFactory.getClass().getName());
+			metadata.put("querySolutionCacheThreshold",
+					Long.toString(evalStratFactory.getQuerySolutionCacheThreshold()));
+			metadata.put("optimizerPipeline", evalStratFactory.getOptimizerPipeline()
+					.map(pipeline -> pipeline.getClass().getName())
+					.orElse("default"));
+			metadata.put("experimentalQueryOptimizations", Boolean.toString((strategy == null
+					? getSailBase().getQueryExecutionPolicy()
+					: strategy.getQueryExecutionPolicy()).experimentalQueryOptimizations()));
+			metadata.put("runtimeTelemetryEnabled", Boolean.toString(expression.isRuntimeTelemetryEnabled()));
+			metadata.put("executionSummaryEnabled", Boolean.toString(expression.isExecutionSummaryEnabled()));
+			if (strategy != null) {
+				metadata.put("evaluationStrategy", strategy.getClass().getName());
+				metadata.put("trackTime", Boolean.toString(strategy.isTrackTime()));
+				metadata.put("trackResultSize", Boolean.toString(strategy.isTrackResultSize()));
+				metadata.put("resultCacheHit", "false");
+			}
+		} catch (RuntimeException | AssertionError failure) {
+			metadata.put("evaluationMetadataError", failure.toString());
+		}
+		return metadata;
 	}
 
 	@Override
@@ -440,6 +562,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns the tuple expression to use when building an explanation. Implementations that optimize a detached
 	 * attempt-specific expression may override this to expose the expression that was actually evaluated.
 	 */
+	@InternalUseOnly
 	protected TupleExpr getTupleExprForExplanation(TupleExpr tupleExpr) {
 		return tupleExpr;
 	}
@@ -541,6 +664,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * @return a scope that releases any admission resources when closed
 	 * @throws SailException if the read view cannot be admitted
 	 */
+	@InternalUseOnly
 	protected SailClosable beginDatasetAcquisition(IsolationLevel level) throws SailException {
 		return SailSource.DatasetAcquisition.wrap(() -> {
 		}, true);
@@ -550,6 +674,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns this connection's explicit source for operations that do not use a transaction branch. Implementations
 	 * may provide a connection-owned source while preserving the store's default source for other isolation levels.
 	 */
+	@InternalUseOnly
 	protected SailSource getExplicitSailSource() throws SailException {
 		return store.getExplicitSailSource();
 	}
@@ -558,6 +683,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns this connection's inferred source for operations that do not use a transaction branch. Implementations
 	 * may provide a connection-owned source while preserving the store's default source for other isolation levels.
 	 */
+	@InternalUseOnly
 	protected SailSource getInferredSailSource() throws SailException {
 		return store.getInferredSailSource();
 	}
@@ -568,6 +694,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * buffered changes. Such sources are used directly, including after transaction completion, because their retained
 	 * admission already owns the read lifetime.
 	 */
+	@InternalUseOnly
 	protected boolean useTransactionReadBranch() {
 		return true;
 	}
@@ -577,10 +704,12 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Internal mutation probes/scans may use a current-writer view without changing caller read snapshots. */
+	@InternalUseOnly
 	protected SailDataset acquireMutationDataset(SailSource source, IsolationLevel level) throws SailException {
 		return withDatasetAcquisition(level, () -> source.dataset(level), true);
 	}
 
+	@InternalUseOnly
 	protected SailClosable beginMutationDatasetAcquisition(IsolationLevel level) throws SailException {
 		return beginDatasetAcquisition(level);
 	}
@@ -597,6 +726,14 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private <T> T withDatasetAcquisition(IsolationLevel level, DatasetAcquisitionOperation<T> operation,
 			boolean mutation) throws SailException {
+		if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE) && useTransactionReadBranch()
+				&& store instanceof SnapshotSailStore snapshotStore) {
+			SailDatasetSnapshot snapshot = SailDatasetSnapshot.snapshotOf(explicitOnlyBranch);
+			if (snapshot != null) {
+				// A store may pin its transaction view in beginDatasetAcquisition, before opening either source.
+				snapshotStore.retainSerializableHistory(snapshot, level);
+			}
+		}
 		int retries = 0;
 		while (true) {
 			SailClosable admission = mutation ? beginMutationDatasetAcquisition(level) : beginDatasetAcquisition(level);
@@ -624,9 +761,22 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/**
+	 * Opens the sink and both datasets that inferred mutations use, or only the datasets if they were released while
+	 * the sink buffers changes.
+	 */
+	private void ensureInferredMutationState(IsolationLevel level) throws SailException {
+		if (inferredOnlySink == null || explicitOnlyDataset == null || inferredOnlyDataset == null) {
+			assert explicitOnlyDataset == null && inferredOnlyDataset == null : "both datasets share one read view";
+			acquireInferredAndExplicitDatasets(level);
+		}
+	}
+
 	private void acquireInferredAndExplicitDatasets(IsolationLevel level) throws SailException {
 		SailSource inferredBranch = branch(IncludeInferred.inferredOnly);
 		SailSource explicitBranch = branch(IncludeInferred.explicitOnly);
+		// Before the admission below: closing a shared read dataset can publish what it observed.
+		stopSharingReadDatasets();
 		withDatasetAcquisition(level, () -> {
 			SailDataset inferredDataset = null;
 			SailDataset explicitDataset = null;
@@ -635,7 +785,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			try {
 				inferredDataset = inferredBranch.dataset(level);
 				explicitDataset = explicitBranch.dataset(level);
-				inferredSink = inferredBranch.sink(level);
+				if (inferredOnlySink == null) {
+					inferredSink = openSink(inferredBranch, level);
+				}
 			} catch (Throwable acquisitionFailure) {
 				failure = acquisitionFailure;
 			}
@@ -647,7 +799,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			}
 			inferredOnlyDataset = inferredDataset;
 			explicitOnlyDataset = explicitDataset;
-			inferredOnlySink = inferredSink;
+			if (inferredSink != null) {
+				inferredOnlySink = inferredSink;
+			}
 			return null;
 		}, true);
 	}
@@ -681,6 +835,12 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	@Override
 	protected CloseableIteration<? extends Resource> getContextIDsInternal() throws SailException {
 		return readIteration(IncludeInferred.explicitOnly, SailDataset::getContextIDs);
+	}
+
+	/** Read a distinct context catalog for stores that expose separate explicit and inferred catalogs. */
+	@InternalUseOnly
+	protected final CloseableIteration<? extends Resource> getContextIDsFromBothDatasets() {
+		return readIteration(IncludeInferred.all, SailDataset::getContextIDs);
 	}
 
 	@Override
@@ -740,14 +900,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		assert explicitOnlyBranch == null;
 		assert inferredOnlyBranch == null;
 		assert includeInferredBranch == null;
+		synchronized (sharedReadDatasets) {
+			sharedReadDatasetsRetired = false;
+		}
 		IsolationLevel level = getTransactionIsolation();
 		if (!IsolationLevels.NONE.isCompatibleWith(level)) {
 			// only create transaction branches if transaction is isolated
 			transactionExplicitRoot = store.getExplicitSailSource();
 			transactionInferredRoot = store.getInferredSailSource();
 			try {
-				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
-					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot()) {
+				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)
+						&& SailBranches.sharesDatasetSnapshot(transactionExplicitRoot, transactionInferredRoot)) {
+					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot(true)) {
 						explicitOnlyBranch = snapshot.fork(transactionExplicitRoot, this);
 						inferredOnlyBranch = snapshot.fork(transactionInferredRoot, this);
 					}
@@ -755,7 +919,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					explicitOnlyBranch = transactionExplicitRoot.fork(this);
 					inferredOnlyBranch = transactionInferredRoot.fork(this);
 				}
-				includeInferredBranch = new UnionSailSource(inferredOnlyBranch, explicitOnlyBranch);
+				includeInferredBranch = SailBranches.union(inferredOnlyBranch, explicitOnlyBranch);
 			} catch (RuntimeException | Error failure) {
 				SourceClosingSailDataset.closeAfterFailure(failure, explicitOnlyBranch, inferredOnlyBranch);
 				explicitOnlyBranch = null;
@@ -768,13 +932,49 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Returns the original explicit root of the attached isolated transaction, or null for NONE. */
+	@InternalUseOnly
 	protected final SailSource getTransactionExplicitRoot() {
 		return transactionExplicitRoot;
 	}
 
 	/** Returns the original inferred root of the attached isolated transaction, or null for NONE. */
+	@InternalUseOnly
 	protected final SailSource getTransactionInferredRoot() {
 		return transactionInferredRoot;
+	}
+
+	/**
+	 * Prepares the attached isolated transaction if it has written nothing: what it read at SERIALIZABLE is validated
+	 * as {@link SailSource#prepare()} would validate it, but nothing is published.
+	 *
+	 * @return {@code true} if the transaction is prepared and has nothing left to publish, {@code false} if it has
+	 *         writes and needs its ordinary preparation
+	 * @throws SailConflictException if something the transaction read has changed
+	 */
+	@InternalUseOnly
+	protected final boolean prepareTransactionWithoutPublication() throws SailException {
+		SailSource transactionBranch = includeInferredBranch;
+		if (transactionBranch == null) {
+			return false;
+		}
+		if (transactionBranch.hasNothingToPublish()) {
+			return true;
+		}
+		if (!transactionBranch.hasOnlyObservations()) {
+			return false;
+		}
+		transactionBranch.validateObservations();
+		return transactionBranch.hasNothingToPublish();
+	}
+
+	/**
+	 * Whether the attached isolated transaction has buffered nothing that preparing or flushing it would publish. A
+	 * store connection that wraps the flush in work of its own uses this to leave that work out as well.
+	 */
+	@InternalUseOnly
+	protected final boolean transactionHasNothingToPublish() {
+		SailSource transactionBranch = includeInferredBranch;
+		return transactionBranch != null && transactionBranch.hasNothingToPublish();
 	}
 
 	@Override
@@ -785,12 +985,23 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/** Only the owning connection can borrow its private additions. Commit obtains retained replay ownership. */
+	@InternalUseOnly
+	protected final Supplier<SailSource.FlushBatch> preparePrivateAdditions(SailSource source, long limit,
+			BooleanSupplier capacity) {
+		return source == includeInferredBranch && source instanceof CoordinatedUnionSailSource union
+				? union.preparePrivateAdditions(this, limit, capacity)
+				: null;
+	}
+
 	/** Prepares the still-attached logical transaction source. */
+	@InternalUseOnly
 	protected void prepareTransaction(SailSource source) throws SailException {
 		source.prepare();
 	}
 
 	/** Flushes the still-attached logical transaction source. */
+	@InternalUseOnly
 	protected void flushTransaction(SailSource source) throws SailException {
 		source.flush();
 	}
@@ -809,8 +1020,20 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			transactionExplicitRoot = null;
 			transactionInferredRoot = null;
 			queryEvaluationMode = getSailBase().getDefaultQueryEvaluationMode();
-			if (toCloseInferredBranch != null) {
-				toCloseInferredBranch.close();
+			// Preparation normally retired them already; a transaction must never leave one to the next.
+			Throwable failure = retireSharedReadDatasets(null, false);
+			try {
+				if (toCloseInferredBranch != null) {
+					toCloseInferredBranch.close();
+				}
+			} catch (RuntimeException | Error closeFailure) {
+				if (failure != null && failure != closeFailure) {
+					closeFailure.addSuppressed(failure);
+				}
+				throw closeFailure;
+			}
+			if (failure != null) {
+				rethrow(failure);
 			}
 		}
 	}
@@ -824,6 +1047,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Replaces the logical branches of a read-only transaction while preserving connection-level query settings. This
 	 * is used only when a backing snapshot must be retried before any result has escaped to the caller.
 	 */
+	@InternalUseOnly
 	protected final void restartBranchesForReadReplay() throws SailException {
 		QueryEvaluationMode queryMode = queryEvaluationMode;
 		retireBranchesForReadReplay();
@@ -832,11 +1056,13 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Closes the current unobserved transaction branches without creating replacement branches. */
+	@InternalUseOnly
 	protected final void retireBranchesForReadReplay() throws SailException {
 		closeTransactionBranchesForReadReplay();
 	}
 
 	/** Starts replacement transaction branches after a read-replay handoff has completed. */
+	@InternalUseOnly
 	protected final void startBranchesForReadReplay() throws SailException {
 		startTransactionInternal();
 	}
@@ -845,28 +1071,23 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Releases transaction-managed read datasets before preparing a write transaction. The write sinks and transaction
 	 * branches remain open so their buffered changes and validation state are preserved for the prepare phase.
 	 */
+	@InternalUseOnly
 	protected final void releaseReadDatasetsBeforePrepare() throws SailException {
-		List<SailDataset> toCloseDatasets = new ArrayList<>();
-		synchronized (datasets) {
-			toCloseDatasets.addAll(datasets.values());
-			datasets.clear();
-			if (explicitOnlyDataset != null) {
-				toCloseDatasets.add(explicitOnlyDataset);
-				explicitOnlyDataset = null;
-			}
-			if (inferredOnlyDataset != null) {
-				toCloseDatasets.add(inferredOnlyDataset);
-				inferredOnlyDataset = null;
-			}
+		List<SailDataset> toCloseDatasets;
+		datasetsLock.lock();
+		try {
+			toCloseDatasets = detachMutationDatasets();
+		} finally {
+			datasetsLock.unlock();
 		}
 
-		Throwable failure = null;
-		for (SailDataset dataset : toCloseDatasets) {
-			failure = closeResource(failure, dataset);
-		}
+		Throwable failure = closeMutationDatasets(toCloseDatasets);
+		failure = retireSharedReadDatasets(failure, false);
 		SailSource transactionBranch = includeInferredBranch;
 		if (transactionBranch != null) {
 			try {
+				// A store may ask whether anything is to be published, or freeze the branch, before it prepares.
+				transactionBranch.publishReaderObservations();
 				transactionBranch.retireSnapshotsPreservingBorrowers();
 			} catch (RuntimeException | Error retireFailure) {
 				if (failure == null) {
@@ -881,6 +1102,75 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/**
+	 * Closes the read datasets that mutations of the current transaction keep between statements, if no mutation is
+	 * using them. This covers direct, inferred and update-operation writes, but not results that are still being read.
+	 * The next mutation that needs a dataset opens a new one; buffered changes are not affected. Transactions at
+	 * {@link IsolationLevels#SNAPSHOT} or higher keep their datasets, because their reads must not move to a newer
+	 * state. The lock is acquired without waiting.
+	 *
+	 * @return {@code true} if a dataset was closed or a mutation is currently using this connection, so that it is
+	 *         worth checking again whether the dataset still holds resources; {@code false} if there is nothing to
+	 *         release
+	 */
+	@InternalUseOnly
+	protected final boolean tryReleaseIdleMutationDatasets(BooleanSupplier currentTransaction) throws SailException {
+		// A listener may be committing on a second connection on this very thread.
+		if (datasetsLock.isHeldByCurrentThread()) {
+			return false;
+		}
+		if (!datasetsLock.tryLock()) {
+			return true;
+		}
+		try {
+			IsolationLevel level = getTransactionIsolation();
+			if (!currentTransaction.getAsBoolean() || level == null || IsolationLevels.NONE.isCompatibleWith(level)
+					|| level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
+				return false;
+			}
+			if (store instanceof SnapshotSailStore snapshotStore) {
+				try (SailClosable guard = snapshotStore.tryLockForDatasetRelease()) {
+					return guard == null || releaseMutationDatasets();
+				}
+			}
+			return releaseMutationDatasets();
+		} finally {
+			datasetsLock.unlock();
+		}
+	}
+
+	private boolean releaseMutationDatasets() {
+		List<SailDataset> idle = detachMutationDatasets();
+		Throwable failure = closeMutationDatasets(idle);
+		if (failure != null) {
+			rethrow(failure);
+		}
+		return !idle.isEmpty();
+	}
+
+	private List<SailDataset> detachMutationDatasets() {
+		assert datasetsLock.isHeldByCurrentThread();
+		List<SailDataset> detached = new ArrayList<>(datasets.values());
+		datasets.clear();
+		if (explicitOnlyDataset != null) {
+			detached.add(explicitOnlyDataset);
+			explicitOnlyDataset = null;
+		}
+		if (inferredOnlyDataset != null) {
+			detached.add(inferredOnlyDataset);
+			inferredOnlyDataset = null;
+		}
+		return detached;
+	}
+
+	private static Throwable closeMutationDatasets(List<SailDataset> detached) {
+		Throwable failure = null;
+		for (SailDataset dataset : detached) {
+			failure = closeResource(failure, dataset);
+		}
+		return failure;
+	}
+
 	private void closeTransactionBranchesForReadReplay() throws SailException {
 		closeTransactionBranches(false, true);
 	}
@@ -891,7 +1181,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private void closeTransactionBranches(boolean resetQueryEvaluationMode, boolean abandonUnobserved)
 			throws SailException {
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			List<SailDataset> toCloseDatasets = new ArrayList<>();
 			List<SailSink> toCloseExplicitSinks = new ArrayList<>();
 			if (abandonUnobserved) {
@@ -933,6 +1224,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			for (SailDataset dataset : toCloseDatasets) {
 				failure = closeTransactionResource(failure, dataset, abandonUnobserved);
 			}
+			failure = retireSharedReadDatasets(failure, abandonUnobserved);
 			for (SailSink sink : toCloseExplicitSinks) {
 				failure = closeResource(failure, sink);
 			}
@@ -945,6 +1237,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			if (failure != null) {
 				rethrow(failure);
 			}
+		} finally {
+			datasetsLock.unlock();
 		}
 
 	}
@@ -978,23 +1272,42 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (op != null) {
 			IsolationLevel level = getIsolationLevel();
 			flush();
-			synchronized (datasets) {
-				assert !datasets.containsKey(op);
-				SailSource source;
-				if (op.isIncludeInferred() && inferredOnlyBranch == null) {
-					// IsolationLevels.NONE
-					SailSource explicit = getExplicitSailSource();
-					SailSource inferred = getInferredSailSource();
-					source = new UnionSailSource(explicit, inferred);
-				} else if (op.isIncludeInferred()) {
-					source = new UnionSailSource(explicitOnlyBranch, inferredOnlyBranch);
-				} else {
-					source = branch(IncludeInferred.explicitOnly);
-				}
+			datasetsLock.lock();
+			try {
+				assert !explicitSinks.containsKey(op);
+				SailSource source = mutationSource(op);
 				datasets.put(op, acquireMutationDataset(source, level));
-				explicitSinks.put(op, source.sink(level));
+				explicitSinks.put(op, openSink(source, level));
+			} finally {
+				datasetsLock.unlock();
 			}
 		}
+	}
+
+	private SailSource mutationSource(UpdateContext op) {
+		if (op == null || !op.isIncludeInferred()) {
+			return branch(IncludeInferred.explicitOnly);
+		}
+		if (inferredOnlyBranch == null) {
+			// IsolationLevels.NONE
+			return SailBranches.union(getExplicitSailSource(), getInferredSailSource());
+		}
+		return SailBranches.union(explicitOnlyBranch, inferredOnlyBranch);
+	}
+
+	/**
+	 * Returns the dataset that mutations of the given operation read from, opening it if necessary. The caller holds
+	 * {@link #datasetsLock} for as long as it uses the dataset.
+	 */
+	private SailDataset mutationDataset(UpdateContext op) throws SailException {
+		SailDataset dataset = datasets.get(op);
+		if (dataset == null) {
+			// Explicit updates acquire eagerly at startUpdate. Growth may have retired the cached view.
+			assert op == null || explicitSinks.containsKey(op) : "the update operation has not been started";
+			dataset = acquireMutationDataset(mutationSource(op), getIsolationLevel());
+			datasets.put(op, dataset);
+		}
+		return dataset;
 	}
 
 	@Override
@@ -1002,23 +1315,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			// Sample the listener state once: a pure insertion consumes no read view, but a listener needs the
 			// dataset to preserve duplicate notifications. The notification path below must follow the same
 			// decision even when a listener registers concurrently.
 			boolean notifyListeners = hasConnectionListeners();
-			if (op == null && (!explicitSinks.containsKey(null)
-					|| notifyListeners && !datasets.containsKey(null))) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				if (notifyListeners && !datasets.containsKey(null)) {
-					datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				}
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(op);
-			add(subj, pred, obj, datasets.get(op), explicitSinks.get(op), notifyListeners, contexts);
+			SailDataset dataset = notifyListeners ? mutationDataset(op) : null;
+			SailSink sink = op == null ? explicitInsertionSink() : explicitSinks.get(op);
+			assert sink != null;
+			add(subj, pred, obj, dataset, sink, notifyListeners, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 		if (op != null) {
 			recordDataImportMetricsStatementsAdded(contexts);
@@ -1036,7 +1344,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (hasConnectionListeners()) {
 			return super.addStatementsInternal(statements, contexts);
 		}
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			if (bulkApprovalOwner() != getClass()) {
 				long count = 0;
 				for (Statement statement : statements) {
@@ -1090,6 +1399,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				trackedStatements = trackedIterator::get;
 			}
 			return sink.approveAll(trackedStatements, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1097,7 +1408,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (!explicitSinks.containsKey(null)) {
 			// Insertion without listeners needs no read view. Later probes retain connection admission.
 			SailSource source = branch(IncludeInferred.explicitOnly);
-			explicitSinks.put(null, source.sink(getIsolationLevel()));
+			explicitSinks.put(null, openSink(source, getIsolationLevel()));
 		}
 		return explicitSinks.get(null);
 	}
@@ -1132,25 +1443,27 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (op == null && !datasets.containsKey(null)) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(op);
-			remove(subj, pred, obj, false, datasets.get(op), explicitSinks.get(op), contexts);
+		datasetsLock.lock();
+		try {
+			SailDataset dataset = mutationDataset(op);
+			SailSink sink = op == null ? explicitInsertionSink() : explicitSinks.get(op);
+			assert sink != null;
+			remove(subj, pred, obj, false, dataset, sink, contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 		removeStatementsInternal(subj, pred, obj, contexts);
 	}
 
 	@Override
 	protected void endUpdateInternal(UpdateContext op) throws SailException {
-		synchronized (datasets) {
-			if (inferredOnlySink == null && explicitOnlyDataset == null && inferredOnlyDataset == null
-					&& datasets.isEmpty() && explicitSinks.isEmpty()) {
+		// A callback from an in-flight add may end its own update and then resume using the old sink.
+		boolean reentrant = datasetsLock.isHeldByCurrentThread();
+		datasetsLock.lock();
+		try {
+			boolean explicitOnly = inferredOnlySink == null && explicitOnlyDataset == null
+					&& inferredOnlyDataset == null && datasets.isEmpty();
+			if (explicitOnly && explicitSinks.isEmpty()) {
 				return;
 			}
 
@@ -1181,31 +1494,39 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 								toCloseInferredDataset.close();
 							}
 						} finally {
-							SailSink explicit = null;
 							try {
-								explicit = explicitSinks.remove(op);
-								if (explicit != null) {
-									explicit.flush();
-								}
+								finishExplicitUpdate(op, explicitOnly && !reentrant);
 							} finally {
-								try {
-									if (explicit != null) {
-										explicit.close();
-									}
-								} finally {
-									SailDataset toCloseDataset = null;
-									try {
-										toCloseDataset = datasets.remove(op);
-									} finally {
-										if (toCloseDataset != null) {
-											toCloseDataset.close();
-										}
-									}
+								SailDataset dataset = datasets.remove(op);
+								if (dataset != null) {
+									dataset.close();
 								}
 							}
 						}
 					}
 				}
+			}
+		} finally {
+			datasetsLock.unlock();
+		}
+	}
+
+	private void finishExplicitUpdate(UpdateContext op, boolean privateUpdate) {
+		SailSink sink = explicitSinks.remove(op);
+		if (sink == null) {
+			return;
+		}
+		boolean adopted = false;
+		try {
+			adopted = privateUpdate && op == null && explicitSinks.isEmpty()
+					&& explicitOnlyBranch instanceof CoordinatedSailSourceBranch branch
+					&& branch.adoptPrivateUpdate(this, sink);
+			if (!adopted) {
+				sink.flush();
+			}
+		} finally {
+			if (!adopted) {
+				sink.close();
 			}
 		}
 	}
@@ -1215,10 +1536,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		verifyIsOpen();
 		verifyIsActive();
 		IsolationLevel level = getIsolationLevel();
-		synchronized (datasets) {
-			if (inferredOnlySink == null) {
-				acquireInferredAndExplicitDatasets(level);
-			}
+		datasetsLock.lock();
+		try {
+			ensureInferredMutationState(level);
 			boolean modified = false;
 			if (contexts.length == 0 || contexts.length == 1 && contexts[0] == null) {
 				if (!hasStatement(explicitOnlyDataset, subj, pred, obj, NULL_CTX)) {
@@ -1260,6 +1580,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				}
 			}
 			return modified;
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1313,17 +1635,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
+		datasetsLock.lock();
+		try {
 			IsolationLevel level = getIsolationLevel();
-			if (inferredOnlySink == null) {
-				acquireInferredAndExplicitDatasets(level);
-			}
+			ensureInferredMutationState(level);
 			removeStatementsInternal(subj, pred, obj, contexts);
 			boolean removed = remove(subj, pred, obj, true, inferredOnlyDataset, inferredOnlySink, contexts);
 			if (removed) {
 				setStatementsRemoved();
 			}
 			return removed;
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1354,19 +1677,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	protected void clearInternal(Resource... contexts) throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (!datasets.containsKey(null)) {
-				SailSource source = branch(IncludeInferred.explicitOnly);
-				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
-				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
-				}
-			}
-			assert explicitSinks.containsKey(null);
+		datasetsLock.lock();
+		try {
+			SailDataset dataset = mutationDataset(null);
+			SailSink sink = explicitInsertionSink();
 			if (this.hasConnectionListeners()) {
-				remove(null, null, null, false, datasets.get(null), explicitSinks.get(null), contexts);
+				remove(null, null, null, false, dataset, sink, contexts);
 			}
-			explicitSinks.get(null).clear(contexts);
+			sink.clear(contexts);
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1374,16 +1694,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	public void clearInferred(Resource... contexts) throws SailException {
 		verifyIsOpen();
 		verifyIsActive();
-		synchronized (datasets) {
-			if (inferredOnlySink == null) {
-				IsolationLevel level = getIsolationLevel();
-				acquireInferredAndExplicitDatasets(level);
-			}
+		datasetsLock.lock();
+		try {
+			ensureInferredMutationState(getIsolationLevel());
 			if (this.hasConnectionListeners()) {
 				remove(null, null, null, true, inferredOnlyDataset, inferredOnlySink, contexts);
 			}
 			inferredOnlySink.clear(contexts);
 			setStatementsRemoved();
+		} finally {
+			datasetsLock.unlock();
 		}
 	}
 
@@ -1398,7 +1718,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.setNamespace(prefix, name);
 			sink.flush();
 		} finally {
@@ -1420,7 +1740,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.removeNamespace(prefix);
 			sink.flush();
 		} finally {
@@ -1442,7 +1762,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.clearNamespaces();
 			sink.flush();
 		} finally {
@@ -1487,7 +1807,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	private SailSource branch(IncludeInferred includeinferred) throws SailException {
 		if (!useTransactionReadBranch()) {
 			SailSource retainedSource = switch (includeinferred) {
-			case all -> new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			case all -> SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 			case inferredOnly -> getInferredSailSource();
 			case explicitOnly -> getExplicitSailSource();
 			};
@@ -1507,7 +1827,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return new DelegatingSailSource(explicitOnlyBranch, false);
 		} else if (includeinferred == IncludeInferred.all && active) {
 			// don't actually branch source
-			return new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			return SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 		} else if (includeinferred == IncludeInferred.inferredOnly && active) {
 			// don't actually branch source
 			return getInferredSailSource();
@@ -1516,7 +1836,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return getExplicitSailSource();
 		} else if (includeinferred == IncludeInferred.all) {
 			// create a new branch for read operation
-			return new UnionSailSource(getInferredSailSource().fork(), getExplicitSailSource().fork());
+			return SailBranches.union(getInferredSailSource().fork(), getExplicitSailSource().fork());
 		} else if (includeinferred == IncludeInferred.inferredOnly) {
 			// create a new branch for read operation
 			return getInferredSailSource().fork();
@@ -1524,6 +1844,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			// create a new branch for read operation
 			return getExplicitSailSource().fork();
 		}
+	}
+
+	/** Whether this connection owns the selected strategy's callback-free query producers. */
+	@InternalUseOnly
+	protected boolean allowsBufferedQueryResult(EvaluationStrategy strategy) {
+		return false;
+	}
+
+	/** Acquires the statement and catalog view held until the prepared query's result closes. */
+	@InternalUseOnly
+	protected SailDataset acquireQueryDataset(TupleExpr expression, boolean includeInferred) {
+		return datasetForRead(IncludeInferred.fromBoolean(includeInferred));
 	}
 
 	private SailDataset datasetForRead(IncludeInferred includeInferred) {
@@ -1556,6 +1888,10 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private <T> CloseableIteration<T> readIteration(IncludeInferred includeInferred,
 			Function<SailDataset, CloseableIteration<? extends T>> operation) {
+		SharedReadDataset shared = enterSharedReadDataset(includeInferred);
+		if (shared != null) {
+			return readShared(shared, operation);
+		}
 		SailDataset dataset = datasetForRead(includeInferred);
 		CloseableIteration<? extends T> iteration = null;
 		try {
@@ -1567,6 +1903,204 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		}
 	}
 
+	/**
+	 * Whether the reads of a transaction that has not written anything share one dataset instead of each opening its
+	 * own. Sharing is sound where a transaction at {@link IsolationLevels#SNAPSHOT} or higher reads one pinned view for
+	 * as long as it has not written: every dataset it could open in that time shows the same statements. The shared
+	 * dataset is checked against the read view of each read's own admission before it is used.
+	 */
+	@InternalUseOnly
+	protected boolean sharesTransactionReadDatasets() {
+		return false;
+	}
+
+	/**
+	 * Returns the dataset this read shares with the other reads of its transaction, entered for one cursor to be
+	 * opened, or {@code null} when the read has to open a dataset of its own.
+	 */
+	private SharedReadDataset enterSharedReadDataset(IncludeInferred includeInferred) {
+		if (sharedReadDatasetsRetired || !sharesTransactionReadDatasets() || !isActive()
+				|| !useTransactionReadBranch()) {
+			return null;
+		}
+		IsolationLevel level = getIsolationLevel();
+		if (!level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
+			return null;
+		}
+		// Every read keeps its own admission: the store pins and records the read view there.
+		return withDatasetAcquisition(level, () -> {
+			int index = includeInferred.ordinal();
+			SharedReadDataset shared;
+			synchronized (sharedReadDatasets) {
+				if (sharedReadDatasetsRetired) {
+					return null;
+				}
+				shared = sharedReadDatasets[index];
+			}
+			if (shared != null && shared.enter()) {
+				boolean compatible = false;
+				try {
+					compatible = shared.dataset.isSnapshotCompatibleWithCurrentAdmission();
+				} finally {
+					if (!compatible) {
+						shared.exit(null);
+					}
+				}
+				if (compatible) {
+					return shared;
+				}
+			}
+			SharedReadDataset opened = new SharedReadDataset(datasetForReadWithinAdmission(includeInferred, level));
+			opened.enter();
+			SharedReadDataset replaced = null;
+			boolean retired;
+			synchronized (sharedReadDatasets) {
+				retired = sharedReadDatasetsRetired;
+				if (!retired) {
+					replaced = sharedReadDatasets[index];
+					sharedReadDatasets[index] = opened;
+				}
+			}
+			try {
+				if (retired) {
+					// The transaction stopped sharing meanwhile: this read alone uses the dataset.
+					opened.retire(false);
+				} else if (replaced != null) {
+					replaced.retire(false);
+				}
+			} catch (RuntimeException | Error failure) {
+				opened.exit(failure);
+				throw failure;
+			}
+			return opened;
+		});
+	}
+
+	private <T> CloseableIteration<T> readShared(SharedReadDataset shared,
+			Function<SailDataset, CloseableIteration<? extends T>> operation) {
+		CloseableIteration<? extends T> iteration = null;
+		try {
+			iteration = operation.apply(shared.dataset);
+		} catch (RuntimeException | Error failure) {
+			shared.exit(failure);
+			throw failure;
+		}
+		try {
+			shared.exit(null);
+			// The cursor retains the dataset: retiring the shared dataset while it is open only stops new cursors.
+			return SailClosingIteration.makeClosable(iteration);
+		} catch (RuntimeException | Error failure) {
+			if (iteration != null) {
+				SourceClosingSailDataset.closeAfterFailure(failure, iteration::close);
+			}
+			throw failure;
+		}
+	}
+
+	/** Every sink of this connection is opened here: once a transaction can write, its reads stop sharing datasets. */
+	private SailSink openSink(SailSource source, IsolationLevel level) throws SailException {
+		stopSharingReadDatasets();
+		return source.sink(level);
+	}
+
+	private void stopSharingReadDatasets() throws SailException {
+		if (!sharedReadDatasetsRetired) {
+			Throwable failure = retireSharedReadDatasets(null, false);
+			if (failure != null) {
+				rethrow(failure);
+			}
+		}
+	}
+
+	private Throwable retireSharedReadDatasets(Throwable failure, boolean abandon) {
+		SharedReadDataset[] retired;
+		synchronized (sharedReadDatasets) {
+			sharedReadDatasetsRetired = true;
+			retired = sharedReadDatasets.clone();
+			Arrays.fill(sharedReadDatasets, null);
+		}
+		for (SharedReadDataset shared : retired) {
+			if (shared != null) {
+				try {
+					shared.retire(abandon);
+				} catch (RuntimeException | Error retireFailure) {
+					if (failure == null) {
+						failure = retireFailure;
+					} else if (failure != retireFailure) {
+						failure.addSuppressed(retireFailure);
+					}
+				}
+			}
+		}
+		return failure;
+	}
+
+	/**
+	 * A read dataset and the reads that are opening a cursor on it. Retiring it closes the dataset once no read is
+	 * between entering and leaving, so that no read meets a dataset that closes under it; cursors that are already open
+	 * retain what they read from.
+	 */
+	private static final class SharedReadDataset {
+		private final SailDataset dataset;
+		private int entered;
+		private boolean retired;
+		private boolean abandon;
+
+		private SharedReadDataset(SailDataset dataset) {
+			this.dataset = dataset;
+		}
+
+		private synchronized boolean enter() {
+			if (retired) {
+				return false;
+			}
+			entered++;
+			return true;
+		}
+
+		private void exit(Throwable primary) {
+			boolean release;
+			synchronized (this) {
+				release = --entered == 0 && retired;
+			}
+			if (release) {
+				try {
+					release();
+				} catch (RuntimeException | Error failure) {
+					if (primary == null) {
+						throw failure;
+					}
+					if (primary != failure) {
+						primary.addSuppressed(failure);
+					}
+				}
+			}
+		}
+
+		private void retire(boolean abandon) {
+			boolean release;
+			synchronized (this) {
+				if (retired) {
+					return;
+				}
+				retired = true;
+				this.abandon = abandon;
+				release = entered == 0;
+			}
+			if (release) {
+				release();
+			}
+		}
+
+		private void release() {
+			if (abandon) {
+				dataset.abandonUnobserved();
+			} else {
+				dataset.close();
+			}
+		}
+	}
+
 	private static void closeFailedRead(Throwable failure, CloseableIteration<?> iteration, SailDataset dataset) {
 		if (iteration != null) {
 			SourceClosingSailDataset.closeAfterFailure(failure, iteration::close);
@@ -1575,8 +2109,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	private <T> CloseableIteration<T> interlock(
-			CloseableIteration<T> iter, SailClosable... closes) {
-		return new SailClosingIteration<>(iter, closes) {
+			CloseableIteration<T> iter, IntSupplier bufferedRows, SailClosable... closes) {
+		return new SailClosingIteration<>(iter, bufferedRows, closes) {
 
 			@Override
 			protected void handleSailException(SailException e) throws QueryEvaluationException {

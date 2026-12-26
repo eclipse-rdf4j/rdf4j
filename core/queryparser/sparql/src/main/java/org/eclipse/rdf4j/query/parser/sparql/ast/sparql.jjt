@@ -1342,15 +1342,20 @@ void AdditiveExpression() #void :
 	(
 	  <PLUS> MultiplicativeExpression() {jjtThis.setOperator(MathOp.PLUS);} #Math(2)
 	| <MINUS> MultiplicativeExpression() {jjtThis.setOperator(MathOp.MINUS);} #Math(2)
-	| NumericLiteralPositive() {jjtThis.setOperator(MathOp.PLUS);} #Math(2)
-	| NumericLiteralNegative() {jjtThis.setOperator(MathOp.PLUS);} #Math(2)
+	| NumericLiteralPositive() MultiplicativeSuffix() {jjtThis.setOperator(MathOp.PLUS);} #Math(2)
+	| NumericLiteralNegative() MultiplicativeSuffix() {jjtThis.setOperator(MathOp.PLUS);} #Math(2)
 	)*
 }
 
 void MultiplicativeExpression() #void :
 {}
 {
-	UnaryExpression()
+	UnaryExpression() MultiplicativeSuffix()
+}
+
+void MultiplicativeSuffix() #void :
+{}
+{
 	(
 	  <STAR> UnaryExpression() {jjtThis.setOperator(MathOp.MULTIPLY);} #Math(2)
 	| <SLASH> UnaryExpression() {jjtThis.setOperator(MathOp.DIVIDE);} #Math(2)

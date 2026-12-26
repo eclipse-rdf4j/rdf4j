@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 
 /**
  * A triple source that can be queried for (the existence of) certain triples in certain contexts. This interface
@@ -38,6 +40,16 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 public interface TripleSource extends AvailableStatementOrder {
 
 	EmptyIteration<? extends Statement> EMPTY_ITERATION = new EmptyIteration<>();
+
+	/**
+	 * Identifies the read view that permits scoped join planning to vary statement and graph-catalog demand. It
+	 * certifies a stable relation whose reads have no source-specific effects or failures that depend on which
+	 * compatible operand runs first. An order-only planning view returns the same identity as its delegate.
+	 */
+	@InternalUseOnly
+	default TripleSource scopeJoinOrderingOwner() {
+		return null;
+	}
 
 	/**
 	 * Gets all statements that have a specific subject, predicate and/or object. All three parameters may be null to
@@ -54,6 +66,29 @@ public interface TripleSource extends AvailableStatementOrder {
 	 */
 	CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws QueryEvaluationException;
+
+	/**
+	 * Opens an unordered scan for an internal consumer that finishes each statement within its active read scope. A
+	 * source may honor the demand only through transparent statement iterators that cannot expose a statement outside
+	 * that consumer.
+	 */
+	@InternalUseOnly
+	default CloseableIteration<? extends Statement> getStatementsForEvaluation(StatementFieldSelection.Demand demand,
+			Resource subj, IRI pred, Value obj, Resource... contexts) {
+		return getStatements(subj, pred, obj, contexts);
+	}
+
+	/**
+	 * Optionally opens an unordered lookup for a bound subject, predicate and object. The iterator must yield one
+	 * {@link Boolean#TRUE} for each statement that {@link #getStatements(Resource, IRI, Value, Resource...)} would
+	 * yield for the same operands and contexts, preserving multiplicity and the read view. Consumers can stop after any
+	 * match and close the cursor. A null return declines the lookup and allows ordinary statement retrieval.
+	 */
+	@InternalUseOnly
+	default CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return null;
+	}
 
 	/** Returns each non-null named storage context once, from the same read view as statement retrieval. */
 	default CloseableIteration<? extends Resource> getContextIDs() throws QueryEvaluationException {
@@ -211,10 +246,23 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * equal store-native value and retain a lookup result for the current read view, including a missing identifier. It
 	 * must not mutate caller values or retain the closed read view through returned values. A null preparer leaves
 	 * ordinary values and factory conversion unchanged. When a capturer is also supplied, both functions belong to this
-	 * same captured read view and must accept one another's owned representations.
+	 * same captured read view and must accept one another's owned representations. Sources may return a
+	 * {@link StatementInputLookup} when preparation is part of a physical statement lookup.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValuePreparer() {
 		return null;
+	}
+
+	/**
+	 * A store-owned lookup that may be omitted together with a statement access in a certified restricted plan. It only
+	 * resolves an equal representation in the current read view. Validation, application callbacks and errors that must
+	 * be observed independently of the physical access belong in an ordinary value preparer. Failures of lookups
+	 * actually performed still propagate.
+	 */
+	@FunctionalInterface
+	@InternalUseOnly
+	interface StatementInputLookup extends Function<Value, Value> {
 	}
 
 	/**
@@ -224,6 +272,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * the same captured read view as {@link #getValuePreparer()}, rather than the connection's later current
 	 * transaction.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValueCapturer() {
 		return null;
 	}

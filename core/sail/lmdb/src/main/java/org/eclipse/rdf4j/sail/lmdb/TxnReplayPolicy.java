@@ -184,9 +184,13 @@ final class TxnReplayPolicy {
 					valueMutationGeneration);
 		}
 
+		static Decision frozenReplay(TxnReplayPolicy policy) {
+			// No history is observed. Each physical attempt still owns its own failure state.
+			return new Decision(policy, false, false, false, true, 0L, 0L, 0L);
+		}
+
 		Decision forFrozenReplay() {
-			return new Decision(policy, false, false, false, true, tripleHighWater, valueHighWater,
-					valueMutationGeneration);
+			return frozenReplay(policy);
 		}
 
 		void check() throws LmdbTransactionRetryException {

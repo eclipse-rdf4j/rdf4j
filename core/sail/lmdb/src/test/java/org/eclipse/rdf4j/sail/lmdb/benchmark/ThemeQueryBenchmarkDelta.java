@@ -111,7 +111,6 @@ public class ThemeQueryBenchmarkDelta {
 	private static final List<String> IR_ENABLED_PROPERTIES = List.of(
 			"rdf4j.lmdb.janinoCodegen.enabled",
 			"rdf4j.lmdb.kernelInterpreter.enabled",
-			"rdf4j.lmdb.kernelInterpreter.warmup",
 			"rdf4j.lmdb.irAggregateParallel.enabled",
 			"rdf4j.lmdb.irKernelParallel.enabled",
 			"rdf4j.lmdb.kernelDistinct.enabled",

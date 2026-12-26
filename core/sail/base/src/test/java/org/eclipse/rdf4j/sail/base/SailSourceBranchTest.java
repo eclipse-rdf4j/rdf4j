@@ -88,7 +88,8 @@ class SailSourceBranchTest {
 						throw e.getCause();
 					}
 				});
-		SailSourceBranch branch = new SailSourceBranch(intercepted, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(intercepted, new DynamicModelFactory(),
+				false);
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:branch-preflight:p");
 		Statement first = SimpleValueFactory.getInstance()
 				.createStatement(
@@ -124,8 +125,9 @@ class SailSourceBranchTest {
 
 	private static void assertForkRemainsPrivate(boolean withWriteOwner) throws SailException {
 		PublicationCountingBackingSource backing = new PublicationCountingBackingSource();
-		SailSourceBranch autoFlushRoot = new SailSourceBranch(backing, new DynamicModelFactory(), true);
-		SailSourceBranch transactionBranch = (SailSourceBranch) (withWriteOwner
+		CoordinatedSailSourceBranch autoFlushRoot = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				true);
+		CoordinatedSailSourceBranch transactionBranch = (CoordinatedSailSourceBranch) (withWriteOwner
 				? autoFlushRoot.fork(new Object())
 				: autoFlushRoot.fork());
 		IRI subject = SimpleValueFactory.getInstance().createIRI("urn:fork-auto-flush:s");
@@ -154,7 +156,7 @@ class SailSourceBranchTest {
 		AtomicInteger closeCount = new AtomicInteger();
 		TrackingBackingSource backing = new TrackingBackingSource(
 				ignored -> new CloseCountingDataset(closeCount));
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		SailDataset first = branch.dataset(IsolationLevels.SNAPSHOT);
 		SailDataset second = branch.dataset(IsolationLevels.SNAPSHOT);
@@ -181,7 +183,7 @@ class SailSourceBranchTest {
 		Statement pending = valueFactory.createStatement(valueFactory.createIRI("urn:publication-snapshot:pending"),
 				predicate, valueFactory.createLiteral("pending"));
 		PublicationBarrierBackingSource backing = new PublicationBarrierBackingSource(initial);
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; ExecutorService executor = Executors.newFixedThreadPool(2)) {
 			try (SailDataset initialView = branch.dataset(IsolationLevels.SNAPSHOT)) {
@@ -237,7 +239,7 @@ class SailSourceBranchTest {
 		AtomicInteger closeCount = new AtomicInteger();
 		TrackingBackingSource backing = new TrackingBackingSource(
 				ignored -> new CloseCountingDataset(closeCount));
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try {
 			SailDataset completed = branch.dataset(IsolationLevels.SNAPSHOT);
@@ -265,7 +267,7 @@ class SailSourceBranchTest {
 	@Test
 	void drainRetirementPreservesLiveSerializableObservationForPrepare() throws Exception {
 		PublicationCountingBackingSource backing = new PublicationCountingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		IRI subject = SimpleValueFactory.getInstance().createIRI("urn:drain-serializable:s");
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:drain-serializable:p");
 
@@ -312,7 +314,7 @@ class SailSourceBranchTest {
 	@Test
 	void readersAfterFlushUseNewSnapshotGeneration() throws SailException {
 		PinnedBackingSource backing = new PinnedBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		IRI subject = SimpleValueFactory.getInstance().createIRI("urn:s");
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:p");
 		IRI object = SimpleValueFactory.getInstance().createIRI("urn:o");
@@ -346,7 +348,7 @@ class SailSourceBranchTest {
 		TrackingBackingSource backing = new TrackingBackingSource(index -> index == 0
 				? new SnapshotTrackingDataset(oldCloseCount, oldSnapshotCurrent::get)
 				: new CloseCountingDataset(replacementCloseCount));
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), true);
 
 		SailDataset oldReader = branch.dataset(IsolationLevels.SNAPSHOT);
 		oldSnapshotCurrent.set(false);
@@ -372,7 +374,7 @@ class SailSourceBranchTest {
 		AtomicInteger closeCount = new AtomicInteger();
 		TrackingBackingSource backing = new TrackingBackingSource(
 				ignored -> new SnapshotTrackingDataset(closeCount, () -> false));
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:p");
 		IRI object = SimpleValueFactory.getInstance().createIRI("urn:o");
 		SailSink firstChange = branch.sink(IsolationLevels.NONE);
@@ -396,7 +398,7 @@ class SailSourceBranchTest {
 	@Test
 	void readCommittedAdmissionWaitsOutsideBranchLockForPublication() throws Exception {
 		PublicationLockBackingSource backing = new PublicationLockBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; ExecutorService executor = Executors.newFixedThreadPool(2)) {
 			SailClosable publication = backing.beginPublication();
@@ -422,7 +424,7 @@ class SailSourceBranchTest {
 	@Test
 	void interruptedRefreshableAdmissionStopsAfterClosingRetryScope() throws SailException {
 		InterruptingRetryBackingSource backing = new InterruptingRetryBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		SailDataset returned = null;
 		SailException failure = null;
 		try {
@@ -457,7 +459,7 @@ class SailSourceBranchTest {
 	@Test
 	void waitingForSnapshotAdmissionDoesNotBlockDirectDatasetCalls() throws Exception {
 		BlockingAdmissionBackingSource backing = new BlockingAdmissionBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), true);
 
 		try (branch;
 				ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -495,7 +497,7 @@ class SailSourceBranchTest {
 	@Test
 	void waitingReaderIsNotFailedByTheAdmittingReadersFailure() throws Exception {
 		FailingOwnerBackingSource backing = new FailingOwnerBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		AtomicReference<Thread> waiterThread = new AtomicReference<>();
 
 		try (branch; ExecutorService executor = Executors.newFixedThreadPool(2)) {
@@ -527,7 +529,7 @@ class SailSourceBranchTest {
 		AtomicInteger closeCount = new AtomicInteger();
 		TrackingBackingSource backing = new TrackingBackingSource(
 				ignored -> new CloseCountingDataset(closeCount));
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		branch.dataset(IsolationLevels.SNAPSHOT).close();
 		branch.dataset(IsolationLevels.SERIALIZABLE).close();
@@ -542,7 +544,7 @@ class SailSourceBranchTest {
 		AtomicInteger closeCount = new AtomicInteger();
 		CloseCountingDataset backingDataset = new CloseCountingDataset(closeCount, new SailException("snapshot close"));
 		TrackingBackingSource backing = new TrackingBackingSource(ignored -> backingDataset);
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		SailDataset observer = branch.dataset(IsolationLevels.SNAPSHOT);
 
 		branch.close();
@@ -557,7 +559,7 @@ class SailSourceBranchTest {
 	@Test
 	void failedUnusedAdmissionCloseReleasesObserverAndSuppressesRetiredSnapshotClose() throws Exception {
 		AdmissionCloseBackingSource backing = new AdmissionCloseBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; ExecutorService executor = Executors.newSingleThreadExecutor()) {
 			Future<SailDataset> lowIsolationReader = executor.submit(() -> branch.dataset(IsolationLevels.NONE));
@@ -607,7 +609,7 @@ class SailSourceBranchTest {
 	@Test
 	void datasetAndAutoFlushScopesStartOutsideBranchSemaphore() throws Exception {
 		BranchLockProbeBackingSource backing = new BranchLockProbeBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), true);
 		backing.branch.set(branch);
 
 		try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
@@ -637,11 +639,26 @@ class SailSourceBranchTest {
 				assertEquals(tryPublicationScopesClosedBeforeObserverClose + 1,
 						backing.tryPublicationScopesClosed.get());
 
+				// An explicit flush only opens a publication for buffered changes; an observer keeps them buffered.
+				SailDataset pinned = branch.dataset(IsolationLevels.NONE);
+				SailSink buffered = branch.sink(IsolationLevels.NONE);
+				buffered.approve(SimpleValueFactory.getInstance().createIRI("urn:s2"),
+						SimpleValueFactory.getInstance().createIRI("urn:p"),
+						SimpleValueFactory.getInstance().createIRI("urn:o"), null);
+				buffered.flush();
+				buffered.close();
+				assertFalse(branch.hasNothingToPublish());
 				int publicationScopesBeforeFlush = backing.publicationScopes.get();
 				int publicationScopesClosedBeforeFlush = backing.publicationScopesClosed.get();
 				branch.flush();
 				assertEquals(publicationScopesBeforeFlush + 1, backing.publicationScopes.get());
 				assertEquals(publicationScopesClosedBeforeFlush + 1, backing.publicationScopesClosed.get());
+				pinned.close();
+
+				// With nothing left to publish, an explicit flush has no publication to linearize.
+				assertTrue(branch.hasNothingToPublish());
+				branch.flush();
+				assertEquals(publicationScopesBeforeFlush + 1, backing.publicationScopes.get());
 
 				int publicationScopesBeforeClose = backing.publicationScopes.get();
 				int publicationScopesClosedBeforeClose = backing.publicationScopesClosed.get();
@@ -661,7 +678,7 @@ class SailSourceBranchTest {
 	@Test
 	void abandoningUnobservedDatasetDoesNotPublishBufferedChangesOrSerializableObservations() throws Exception {
 		PublicationCountingBackingSource backing = new PublicationCountingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), true);
 		SailDataset dataset = branch.dataset(IsolationLevels.SERIALIZABLE);
 		IRI subject = SimpleValueFactory.getInstance().createIRI("urn:abandon:s");
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:abandon:p");
@@ -694,7 +711,7 @@ class SailSourceBranchTest {
 	@Test
 	void ordinaryDatasetCloseStillAutoFlushesBufferedChanges() throws SailException {
 		PublicationCountingBackingSource backing = new PublicationCountingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), true);
 		SailDataset dataset = branch.dataset(IsolationLevels.READ_COMMITTED);
 		IRI subject = SimpleValueFactory.getInstance().createIRI("urn:ordinary-close:s");
 		IRI predicate = SimpleValueFactory.getInstance().createIRI("urn:ordinary-close:p");
@@ -739,9 +756,11 @@ class SailSourceBranchTest {
 	@Test
 	void nestedSourceWrappersDelegateSnapshotAndScopeHooks() throws SailException {
 		ScopeTrackingBackingSource backing = new ScopeTrackingBackingSource();
-		SailSourceBranch autoFlushBranch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
-		SailSourceBranch transactionBranch = new SailSourceBranch(autoFlushBranch, new DynamicModelFactory(), false);
-		SailSource wrapped = new UnionSailSource(
+		CoordinatedSailSourceBranch autoFlushBranch = new CoordinatedSailSourceBranch(backing,
+				new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch transactionBranch = new CoordinatedSailSourceBranch(autoFlushBranch,
+				new DynamicModelFactory(), false);
+		SailSource wrapped = new CoordinatedUnionSailSource(
 				new DelegatingSailSource(transactionBranch, false),
 				new DelegatingSailSource(transactionBranch, false));
 		SailDataset dataset = new CloseCountingDataset(new AtomicInteger());
@@ -761,8 +780,10 @@ class SailSourceBranchTest {
 	@Test
 	void autoFlushSkipsBusyWriterWithoutHoldingInferredBranchSemaphore() throws Exception {
 		WriterLeaseBackingSource backing = new WriterLeaseBackingSource();
-		SailSourceBranch explicitBranch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
-		SailSourceBranch inferredBranch = new SailSourceBranch(backing, new DynamicModelFactory(), true);
+		CoordinatedSailSourceBranch explicitBranch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				false);
+		CoordinatedSailSourceBranch inferredBranch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				true);
 		try (explicitBranch;
 				inferredBranch;
 				SailDataset inferredObserver = inferredBranch.dataset(IsolationLevels.NONE)) {
@@ -832,7 +853,7 @@ class SailSourceBranchTest {
 	@Test
 	void preparedChangesetReservesBackingBeforeRetainingBranchSemaphore() throws Exception {
 		PreparedWriteTrackingBackingSource backing = new PreparedWriteTrackingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		backing.branch.set(branch);
 
 		try (branch; ExecutorService executor = Executors.newSingleThreadExecutor()) {
@@ -859,7 +880,7 @@ class SailSourceBranchTest {
 	@Test
 	void readOnlySerializableChangesetsReserveWriterUntilTheirBranchLockCloses() throws Exception {
 		PreparedWriteTrackingBackingSource backing = new PreparedWriteTrackingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		backing.branch.set(branch);
 
 		try (branch;
@@ -880,7 +901,7 @@ class SailSourceBranchTest {
 	@Test
 	void observationPrepareFailureReleasesItsWriterReservation() throws Exception {
 		PreparedWriteTrackingBackingSource backing = new PreparedWriteTrackingBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 		backing.branch.set(branch);
 		try (branch;
 				ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -901,14 +922,16 @@ class SailSourceBranchTest {
 	@Test
 	void unionPreparationUsesOnePreparedWriteReservationAcrossBothRoots() throws Exception {
 		PreparedWriteTrackingBackingSource backing = new PreparedWriteTrackingBackingSource();
-		SailSourceBranch primary = new SailSourceBranch(backing, new DynamicModelFactory(), false);
-		SailSourceBranch additional = new SailSourceBranch(backing, new DynamicModelFactory(), false);
-		UnionSailSource union = new UnionSailSource(primary, additional);
+		CoordinatedSailSourceBranch primary = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				false);
+		CoordinatedSailSourceBranch additional = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				false);
+		CoordinatedUnionSailSource union = new CoordinatedUnionSailSource(primary, additional);
 		backing.branch.set(primary);
 
 		try (union; ExecutorService executor = Executors.newSingleThreadExecutor()) {
 			backing.executor = executor;
-			for (SailSourceBranch branch : List.of(primary, additional)) {
+			for (CoordinatedSailSourceBranch branch : List.of(primary, additional)) {
 				try (SailSink sink = branch.sink(IsolationLevels.SERIALIZABLE)) {
 					sink.approve(SimpleValueFactory.getInstance().createIRI("urn:s"),
 							SimpleValueFactory.getInstance().createIRI("urn:p"),
@@ -931,20 +954,22 @@ class SailSourceBranchTest {
 	@Test
 	void unionReleasesPreparedWriteReservationWhenAdditionalPrepareFails() throws Exception {
 		PreparedWriteTrackingBackingSource backing = new PreparedWriteTrackingBackingSource();
-		SailSourceBranch primary = new SailSourceBranch(backing, new DynamicModelFactory(), false);
-		SailSourceBranch additional = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch primary = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				false);
+		CoordinatedSailSourceBranch additional = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(),
+				false);
 		SailSource failingAdditional = new DelegatingSailSource(additional, false) {
 			@Override
 			public void prepare() throws SailException {
 				throw new SailException("additional prepare failed");
 			}
 		};
-		UnionSailSource union = new UnionSailSource(primary, failingAdditional);
+		CoordinatedUnionSailSource union = new CoordinatedUnionSailSource(primary, failingAdditional);
 		backing.branch.set(primary);
 
 		try (union; ExecutorService executor = Executors.newSingleThreadExecutor()) {
 			backing.executor = executor;
-			for (SailSourceBranch branch : List.of(primary, additional)) {
+			for (CoordinatedSailSourceBranch branch : List.of(primary, additional)) {
 				try (SailSink sink = branch.sink(IsolationLevels.SERIALIZABLE)) {
 					sink.approve(SimpleValueFactory.getInstance().createIRI("urn:s"),
 							SimpleValueFactory.getInstance().createIRI("urn:p"),
@@ -965,12 +990,14 @@ class SailSourceBranchTest {
 		PublicationOrderCoordinator coordinator = new PublicationOrderCoordinator();
 		PublicationOrderBackingSource primaryBacking = new PublicationOrderBackingSource(coordinator, true);
 		PublicationOrderBackingSource additionalBacking = new PublicationOrderBackingSource(coordinator, false);
-		SailSourceBranch primary = new SailSourceBranch(primaryBacking, new DynamicModelFactory(), false);
-		SailSourceBranch additional = new SailSourceBranch(additionalBacking, new DynamicModelFactory(), false);
-		UnionSailSource union = new UnionSailSource(primary, additional);
+		CoordinatedSailSourceBranch primary = new CoordinatedSailSourceBranch(primaryBacking, new DynamicModelFactory(),
+				false);
+		CoordinatedSailSourceBranch additional = new CoordinatedSailSourceBranch(additionalBacking,
+				new DynamicModelFactory(), false);
+		CoordinatedUnionSailSource union = new CoordinatedUnionSailSource(primary, additional);
 
 		try (union; ExecutorService executor = Executors.newFixedThreadPool(2)) {
-			for (SailSourceBranch branch : List.of(primary, additional)) {
+			for (CoordinatedSailSourceBranch branch : List.of(primary, additional)) {
 				try (SailSink sink = branch.sink(IsolationLevels.SERIALIZABLE)) {
 					sink.approve(SimpleValueFactory.getInstance().createIRI("urn:s"),
 							SimpleValueFactory.getInstance().createIRI("urn:p"),
@@ -1031,8 +1058,11 @@ class SailSourceBranchTest {
 			boolean nested)
 			throws Exception {
 		WriterLeaseBackingSource backing = new WriterLeaseBackingSource();
-		SailSourceBranch parent = nested ? new SailSourceBranch(backing, new DynamicModelFactory(), false) : null;
-		SailSourceBranch branch = new SailSourceBranch(nested ? parent : backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch parent = nested
+				? new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false)
+				: null;
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(nested ? parent : backing,
+				new DynamicModelFactory(), false);
 		CountDownLatch prepared = new CountDownLatch(1);
 		CountDownLatch allowCommit = new CountDownLatch(1);
 		CountDownLatch competingWriterAcquired = new CountDownLatch(1);
@@ -1105,7 +1135,7 @@ class SailSourceBranchTest {
 	@Test
 	void closingBranchDuringSnapshotAdmissionDoesNotReopenIt() throws Exception {
 		CloseDuringAdmissionBackingSource backing = new CloseDuringAdmissionBackingSource();
-		SailSourceBranch branch = new SailSourceBranch(backing, new DynamicModelFactory(), false);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(backing, new DynamicModelFactory(), false);
 
 		try (branch; ExecutorService executor = Executors.newSingleThreadExecutor()) {
 			Future<SailDataset> inFlight = executor.submit(() -> branch.dataset(IsolationLevels.SNAPSHOT));
@@ -1393,7 +1423,7 @@ class SailSourceBranchTest {
 	}
 
 	private static final class BranchLockProbeBackingSource extends BackingSailSource {
-		private final AtomicReference<SailSourceBranch> branch = new AtomicReference<>();
+		private final AtomicReference<CoordinatedSailSourceBranch> branch = new AtomicReference<>();
 		private final AtomicInteger datasetAcquisitionScopes = new AtomicInteger();
 		private final AtomicInteger datasetAcquisitionScopesClosed = new AtomicInteger();
 		private final AtomicInteger publicationScopes = new AtomicInteger();
@@ -1591,7 +1621,7 @@ class SailSourceBranchTest {
 	}
 
 	private static final class PreparedWriteTrackingBackingSource extends BackingSailSource {
-		private final AtomicReference<SailSourceBranch> branch = new AtomicReference<>();
+		private final AtomicReference<CoordinatedSailSourceBranch> branch = new AtomicReference<>();
 		private final AtomicInteger acquisitions = new AtomicInteger();
 		private final AtomicInteger releases = new AtomicInteger();
 		private final AtomicInteger activeReservations = new AtomicInteger();

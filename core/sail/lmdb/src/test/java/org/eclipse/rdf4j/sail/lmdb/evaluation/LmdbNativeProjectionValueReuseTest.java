@@ -25,6 +25,7 @@ import java.util.Map;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
@@ -43,6 +44,7 @@ class LmdbNativeProjectionValueReuseTest {
 	@Test
 	void independentExpressionsShareTheDecodedValueOfAnUnchangedSlot() {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.queryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
 		LmdbNativeValueCodec codec = mock(LmdbNativeValueCodec.class);
 		String label = "Grønn \uD83C\uDF32";
 		var literal = SimpleValueFactory.getInstance().createLiteral(label, "nb");

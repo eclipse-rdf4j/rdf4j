@@ -142,8 +142,8 @@ class ThreeTierEngagementCensusTest {
 	 * The acceptance for those cells is deliberately not "every new cell is red". That would be wrong: a bound-node
 	 * cell engages the interpreted row path as soon as construction is switched on, while a generated kernel remains a
 	 * costed alternative. Each cell therefore records the adjacency-tier route with the switches off and on, together
-	 * with whether the projection declined. Dedicated kernel tests own compiler-lowering coverage; this census does not
-	 * override the common physical-strategy arbiter.
+	 * with whether the projection declined. The payload fallback checks explicitly exercise wildcard batching when the
+	 * projection is off, while their warm-up still exercises automatic selection.
 	 *
 	 * <p>
 	 * A cell listed here is exempt from {@link #ADJACENCY_SERVED}, because this ledger is strictly stronger: it asserts
@@ -156,8 +156,13 @@ class ThreeTierEngagementCensusTest {
 		// The flagship: a bounded type lookup joined to an unbound-predicate dump of each matching instance. The type
 		// half engages the planes either way, so the route alone says nothing here — what moves is the decline count,
 		// which is one per matching instance while the switches are off and zero once they are on.
+		// Measured 2026-11-03 on this fixture (warm, forced): wildcardPredicateReduced 7 to 8 ms, the wildcard kernels
+		// 9 to 11 ms, the plain kernels 12 ms, nestedLoop 20 ms. The measured selector therefore routes the cell
+		// through
+		// the wildcard specialist, which asks the planes for the instances' predicates and records the decline while
+		// the projection switches are off; the compiled kernel it used to take did not ask.
 		ledger.put(ThreeTierParityCorpus.CLASS_PREDICATE_MATRIX,
-				new Ledger(Route.ADJACENCY, Route.ADJACENCY, false));
+				new Ledger(Route.ADJACENCY, Route.ADJACENCY, true));
 		ledger.put(ThreeTierParityCorpus.REPEATED_NODE_DUMP,
 				new Ledger(Route.ADJACENCY, Route.ADJACENCY, true));
 		ledger.put(ThreeTierParityCorpus.VARIABLE_PREDICATE_JOIN,
@@ -280,7 +285,7 @@ class ThreeTierEngagementCensusTest {
 			// Ladder order matters: the LMDB pass must run before any kernel has ever been compiled in this JVM, and
 			// the Janino pass last, so a compiled kernel cannot leak backwards into a lower regime's observations.
 			for (ThreeTierRegime regime : ThreeTierRegime.values()) {
-				observations.put(regime, observe(regime, datasets, cells));
+				observations.put(regime, observe(regime, datasets, cells, projectionOn));
 			}
 		} finally {
 			ThreeTierRegime.restore(previous);
@@ -295,18 +300,17 @@ class ThreeTierEngagementCensusTest {
 
 	/** Runs every cell once under one regime and records the engagement deltas around each execution. */
 	private Map<ThreeTierParityCorpus, Observation> observe(ThreeTierRegime regime, List<Dataset> datasets,
-			List<ThreeTierParityCorpus> cells) {
+			List<ThreeTierParityCorpus> cells, boolean projectionOn) {
 		Map<Dataset, Fixture> fixtures = new EnumMap<>(Dataset.class);
 		Map<ThreeTierParityCorpus, Observation> observed = new EnumMap<>(ThreeTierParityCorpus.class);
 		try {
 			datasets.forEach(dataset -> fixtures.put(dataset, ThreeTierParityFixtures.openIsolated(dataset, regime)));
 			for (ThreeTierParityCorpus cell : cells) {
-				KernelExecutionTestAccess.resetCostCalibration();
 				Fixture fixture = fixtures.get(cell.dataset());
 				LmdbStore store = fixture.store();
 				// Warm first (and, in the Janino regime, wait for compilation) so the counted execution reflects the
 				// steady state of the regime rather than one-time planning and compilation work.
-				fixture.prepare(cell);
+				long warmRows = fixture.prepare(cell);
 
 				long adjacencyBefore = adjacency(store);
 				long kernelViewsBefore = AdjacencyEngagementTestAccess.kernelViewsServed();
@@ -314,7 +318,14 @@ class ThreeTierEngagementCensusTest {
 				long enumerationDeclinesBefore = AdjacencyEngagementTestAccess.predicateEnumerationFallbacks(store);
 				long variablePredicateBefore = LmdbNativeKernelIrTestAccess.variablePredicateLowerings();
 
-				long rows = fixture.execute(cell);
+				boolean verifyProjectionFallback = !projectionOn && regime == ThreeTierRegime.ADJACENCY
+						&& (cell == ThreeTierParityCorpus.REPEATED_NODE_DUMP
+								|| cell == ThreeTierParityCorpus.VARIABLE_PREDICATE_JOIN);
+				long rows = verifyProjectionFallback ? fixture.execute(cell, "wildcardPredicateBatch")
+						: fixture.execute(cell);
+				if (verifyProjectionFallback) {
+					assertEquals(warmRows, rows, cell.benchmarkMethodName() + " differed from automatic selection");
+				}
 
 				observed.put(cell, new Observation(rows,
 						adjacency(store) - adjacencyBefore,

@@ -14,9 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.Serializable;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -25,6 +24,10 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbTripleTerm;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
@@ -244,11 +247,21 @@ public interface ValueStoreRevision {
 		public boolean resolveValue(long id, LmdbValue value) {
 			if (valueStore != null && valueStore.resolveValue(id, value, this)) {
 				valueStore.protectDecodedExternalValue(value);
-				// set unwrapped version of revision
-				value.setInternalID(id, revision);
+				setDecodedIdentity(id, value);
 				return true;
 			}
 			return false;
+		}
+
+		void setDecodedIdentity(long id, LmdbValue value) {
+			Class<?> type = value.getClass();
+			if (association != null && association.isCommitted() && idEpoch() != null
+					&& (type == LmdbIRI.class || type == LmdbBNode.class || type == LmdbLiteral.class
+							|| type == LmdbTripleTerm.class)) {
+				value.setInternalIdentity(new LmdbValue.InternalIdentity(id, revision, true));
+			} else {
+				value.setInternalID(id, revision);
+			}
 		}
 
 		@Override
@@ -347,12 +360,14 @@ public interface ValueStoreRevision {
 				return;
 			}
 			while (true) {
-				List<LmdbValue> pending = values.drainLiveValues();
-				if (pending.isEmpty()) {
+				WeakReference<?>[] pending = values.drainReferences();
+				if (pending.length == 0) {
 					return;
 				}
-				for (LmdbValue value : pending) {
-					value.init();
+				for (WeakReference<?> reference : pending) {
+					if (reference != null && reference.get() instanceof LmdbValue value) {
+						value.init();
+					}
 				}
 			}
 		}
@@ -404,8 +419,17 @@ public interface ValueStoreRevision {
 		}
 
 		static final class TrackedValues {
+			private static final WeakReference<?>[] NO_REFERENCES = new WeakReference<?>[0];
+
 			private final ReferenceQueue<LmdbValue> collectedValues = new ReferenceQueue<>();
 			private final Set<ValueReference> values = new HashSet<>();
+			/**
+			 * Values registered through {@link #addOnce(LmdbValue)}. Their caller registers each value once, so they
+			 * need neither an identity lookup nor a reference queue: collected entries are dropped when the array is
+			 * full.
+			 */
+			private WeakReference<?>[] once = NO_REFERENCES;
+			private int onceSize;
 			private boolean frozen;
 			private Thread materializationThread;
 
@@ -415,6 +439,48 @@ public interface ValueStoreRevision {
 				}
 				removeCollectedValues();
 				values.add(new ValueReference(value, collectedValues));
+			}
+
+			/**
+			 * Registers a value that the caller registers at most once, for example because it marks the value as
+			 * registered. A value registered twice after all is only materialized twice, which is harmless.
+			 */
+			synchronized void addOnce(LmdbValue value) {
+				if (frozen && Thread.currentThread() != materializationThread) {
+					throw new SailException("ValueStore is closed; retry the read operation");
+				}
+				if (onceSize == once.length) {
+					compactOnce();
+				}
+				once[onceSize++] = new WeakReference<>(value);
+			}
+
+			/** Drops collected entries; grows only while more than half of the entries are still alive. */
+			private void compactOnce() {
+				int live = 0;
+				for (int i = 0; i < onceSize; i++) {
+					WeakReference<?> reference = once[i];
+					if (!reference.refersTo(null)) {
+						once[live++] = reference;
+					}
+				}
+				Arrays.fill(once, live, onceSize, null);
+				onceSize = live;
+				if (live > once.length / 2 || once.length == 0) {
+					once = Arrays.copyOf(once, Math.max(64, once.length * 2));
+				}
+			}
+
+			/** The number of live registrations; a diagnostic for tests. */
+			synchronized int registrations() {
+				removeCollectedValues();
+				int live = values.size();
+				for (int i = 0; i < onceSize; i++) {
+					if (!once[i].refersTo(null)) {
+						live++;
+					}
+				}
+				return live;
 			}
 
 			synchronized void freezeForMaterialization() {
@@ -430,24 +496,35 @@ public interface ValueStoreRevision {
 				}
 			}
 
-			synchronized List<LmdbValue> drainLiveValues() {
+			/**
+			 * Detach registrations under the lock, keeping them weak until each individual decode. Promoting a whole
+			 * scan to strong references here pins every decoded payload until the last value is ready. Values
+			 * registered during decoding are handled by the next drain.
+			 */
+			synchronized WeakReference<?>[] drainReferences() {
 				removeCollectedValues();
-				List<LmdbValue> liveValues = new ArrayList<>(values.size());
-				for (ValueReference reference : values) {
-					LmdbValue value = reference.get();
-					if (value != null) {
-						liveValues.add(value);
-					}
+				// The common addOnce-only path can hand off the existing array, including its unused null tail.
+				WeakReference<?>[] pending = once;
+				if (!values.isEmpty()) {
+					pending = values.toArray(new WeakReference<?>[values.size() + onceSize]);
+					System.arraycopy(once, 0, pending, values.size(), onceSize);
+					values.clear();
 				}
-				values.clear();
-				return liveValues;
+				clearOnce();
+				return pending;
 			}
 
 			synchronized void clear() {
 				values.clear();
+				clearOnce();
 				while (collectedValues.poll() != null) {
 					// drain queue
 				}
+			}
+
+			private void clearOnce() {
+				once = NO_REFERENCES;
+				onceSize = 0;
 			}
 
 			private void removeCollectedValues() {

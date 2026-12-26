@@ -69,6 +69,10 @@ import org.mockito.Mockito;
 
 class LmdbBulkLoadTest {
 
+	// A leaked value minimum is observable only when it exceeds the triple map's platform-dependent default.
+	private static final long VALUE_MINIMUM_MIB = (new LmdbStoreConfig().getTripleDBSize() >> 20) + 64;
+	private static final long VALUE_MINIMUM_BYTES = VALUE_MINIMUM_MIB << 20;
+
 	@TempDir
 	Path temporaryDirectory;
 
@@ -115,10 +119,12 @@ class LmdbBulkLoadTest {
 		ByteArrayOutputStream standardOutput = new ByteArrayOutputStream();
 		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
 
+		// Four partitions avoid creating and forcing hundreds of empty dictionary indexes for tiny option fixtures.
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", store.toString(),
 				"--input", input.toString(),
-				"--value-capacity", "min:64MiB",
+				"--partitions", "4",
+				"--value-capacity", "min:" + VALUE_MINIMUM_MIB + "MiB",
 				"--triple-capacity", "factor:2",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput),
@@ -126,15 +132,14 @@ class LmdbBulkLoadTest {
 
 		assertThat(exitCode).as(standardError.toString(StandardCharsets.UTF_8)).isZero();
 		LmdbStoreConfig config = readStoreConfiguration(store);
-		long minimumCapacity = 64L * 1024 * 1024;
-		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(minimumCapacity);
+		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(VALUE_MINIMUM_BYTES);
 		assertThat(config.getTripleDBSize())
 				.as("a value-store minimum does not become a triple-store minimum")
-				.isLessThan(minimumCapacity);
+				.isLessThan(VALUE_MINIMUM_BYTES);
 		assertThat(config.getValueDBSize()).isEqualTo(persistedMapSize(store.resolve("values")));
 		assertThat(config.getTripleDBSize()).isEqualTo(persistedMapSize(store.resolve("triples")));
 		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
-				.contains("value-capacity=min:" + minimumCapacity)
+				.contains("value-capacity=min:" + VALUE_MINIMUM_BYTES)
 				.contains("triple-capacity=factor:2")
 				.contains("config=" + store.resolve("config.ttl"));
 	}
@@ -151,6 +156,7 @@ class LmdbBulkLoadTest {
 
 			int exitCode = LmdbBulkLoad.run(new String[] {
 					"--store", store.toString(), "--input", input.toString(),
+					"--partitions", "4",
 					"--value-capacity", "factor:1.5", "--triple-capacity", "min:1", "--progress", "none"
 			}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
 
@@ -306,6 +312,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", store.toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--statement-indexes", "ospc,spoc,posc",
 				"--triple-term-indexes", "posc",
 				"--inline-literals", "false",
@@ -683,7 +690,7 @@ class LmdbBulkLoadTest {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");
 		Path store = temporaryDirectory.resolve("interactive-capacity-store");
-		String answers = String.join("\n", "unknown", "minimum size", "0", "64MiB",
+		String answers = String.join("\n", "unknown", "minimum size", "0", VALUE_MINIMUM_MIB + "MiB",
 				"factor", "NaN", "0.5", "1.5") + "\n";
 		ByteArrayOutputStream standardOutput = new ByteArrayOutputStream();
 		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
@@ -704,10 +711,10 @@ class LmdbBulkLoadTest {
 				.contains("Minimum capacity bytes must be positive")
 				.contains("Capacity factor must be finite and at least 1");
 		LmdbStoreConfig config = readStoreConfiguration(store);
-		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(64L * 1024 * 1024);
-		assertThat(config.getTripleDBSize()).isLessThan(64L * 1024 * 1024);
+		assertThat(config.getValueDBSize()).isGreaterThanOrEqualTo(VALUE_MINIMUM_BYTES);
+		assertThat(config.getTripleDBSize()).isLessThan(VALUE_MINIMUM_BYTES);
 		assertThat(standardOutput.toString(StandardCharsets.UTF_8))
-				.contains("value-capacity=min:67108864")
+				.contains("value-capacity=min:" + VALUE_MINIMUM_BYTES)
 				.contains("triple-capacity=factor:1.5");
 	}
 
@@ -738,6 +745,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", store.toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--triple-term-indexes", "none",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
@@ -1080,6 +1088,7 @@ class LmdbBulkLoadTest {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", inputDirectory.toString(),
 				"--input", third.toString(),
+				"--partitions", "4",
 				"--workers", "2",
 				"--queue-batches", "2",
 				"--progress", "plain"
@@ -1111,6 +1120,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("indexed-progress-store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--statement-indexes", "spoc,posc",
 				"--triple-term-indexes", "none",
 				"--progress", "plain"
@@ -1137,6 +1147,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("json-indexed-progress-store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--parser", "fast",
 				"--statement-indexes", "spoc,posc",
 				"--triple-term-indexes", "spoc,cspo",
@@ -1190,6 +1201,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("empty-index-progress-store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--statement-indexes", "spoc,posc",
 				"--triple-term-indexes", "none",
 				"--progress", "plain"
@@ -1216,6 +1228,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression", "7",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
@@ -1239,6 +1252,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression", "none",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
@@ -1261,6 +1275,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
 
@@ -1280,6 +1295,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("turtle-store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
 
@@ -1303,6 +1319,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression-runs", "fast",
 				"--compression-staged", "17",
 				"--progress", "none"
@@ -1331,6 +1348,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression", "12",
 				"--compression-runs", "fast",
 				"--progress", "none"
@@ -1358,6 +1376,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression", "fastest",
 				"--compression-artifact", "id-quads=none",
 				"--compression-artifact", "staged-statements=17",
@@ -1386,6 +1405,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", temporaryDirectory.resolve("store").toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--compression-artifact", "sorters=none",
 				"--progress", "none"
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(standardOutput), new PrintStream(standardError));
@@ -1439,6 +1459,7 @@ class LmdbBulkLoadTest {
 			int exitCode = LmdbBulkLoad.run(new String[] {
 					"--store", temporaryDirectory.resolve("store-" + level).toString(),
 					"--input", input.toString(),
+					"--partitions", "4",
 					"--compression-runs", "none",
 					"--compression-staged", Integer.toString(level),
 					"--progress", "none"
@@ -1719,6 +1740,7 @@ class LmdbBulkLoadTest {
 		int exitCode = LmdbBulkLoad.run(new String[] {
 				"--store", store.toString(),
 				"--input", input.toString(),
+				"--partitions", "4",
 				"--temporary-directory", spill.toString()
 		}, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()),
 				new PrintStream(standardError), temporaryDirectory, monitor);

@@ -41,11 +41,29 @@ final class LmdbNativeMorselRange {
 
 	/** The optional boundary function can only extend a cut, never shrink or wrap it. */
 	Range claim(LongUnaryOperator boundary) {
+		return claim(boundary, 0);
+	}
+
+	/**
+	 * Recompute the share after every successful claim, including duplicate-boundary extensions. Spread a short final
+	 * wave across the workers still competing for work. Stop shrinking at one worker's share of a full claim, so the
+	 * tail cannot degenerate into a long sequence of one-row requests.
+	 */
+	Range claim(LongUnaryOperator boundary, int workers) {
 		for (;;) {
 			long from = next.get();
 			if (from >= size)
 				return null;
-			long proposed = from + Math.min(rows, size - from);
+			long remaining = size - from;
+			long width = Math.min(rows, remaining);
+			if (workers > 0) {
+				long pieces = Math.max(workers, 1 + (remaining - 1) / rows);
+				long floor = workers == 1 ? 1
+						: 1 + (Math.min(rows, 1 + (size - 1) / workers) - 1) / workers;
+				width = Math.min(width, Math.max(floor,
+						1 + (remaining - 1) / pieces));
+			}
+			long proposed = from + width;
 			long to = boundary == null || proposed == size ? proposed : boundary.applyAsLong(proposed);
 			if (to < proposed || to > size)
 				throw new IllegalStateException("morsel boundary is outside its domain");

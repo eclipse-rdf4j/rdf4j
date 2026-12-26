@@ -22,7 +22,7 @@ import {segmentIntersectsBounds} from './graph-curve-collision.ts';
 import {graphNodeSize} from './graph-geometry.ts';
 import {layoutNodeFixed} from './graph-layout-topology.ts';
 import {LAYOUT_SPACING as gap} from './graph-layout-spacing.ts';
-import type {Graph, GraphNode, PointerPosition} from './graph-types.ts';
+import type {Graph, PointerPosition} from './graph-types.ts';
 import type {LayoutOptions} from './graph-layout-engine.ts';
 
 /** A hanging subtree larger than this is a community of its own and stays in the skeleton. */
@@ -88,12 +88,6 @@ export function isPureStar(graph: Graph) {
   const {neighbors} = adjacency(graph);
   const hubs = neighbors.filter(set => set.size === graph.nodes.length - 1).length;
   return hubs === 1 && neighbors.every(set => set.size === 1 || set.size === graph.nodes.length - 1);
-}
-
-/** Spoke length a fan of these cards takes around its anchor when it may use the widest arc. */
-export function fanRadius(anchor: GraphNode, satellites: readonly GraphNode[]) {
-  const arc = satellites.reduce((sum, node) => sum + graphNodeSize(node).width + gap.nodeGapX, 0);
-  return Math.max(MIN_FAN_RADIUS, graphNodeSize(anchor).height / 2 + 90, arc / FAN_SPAN);
 }
 
 /** Lateral room an arc needs for these footprints. */
@@ -200,12 +194,12 @@ export type LayoutSpring = {source: string; target: string; ideal: number; elast
  * Force-layout springs between skeleton nodes of the same first type that share at least one neighbour: nodes that
  * play the same role end up side by side. They are never statements, never drawn, scored or routed.
  */
-export function similaritySprings(graph: Graph, peeled: PeeledGraph): LayoutSpring[] {
+export function similaritySprings(peeled: PeeledGraph): LayoutSpring[] {
   const skeleton = peeled.skeleton;
   const {neighbors} = adjacency(skeleton);
   const typeOf = skeleton.nodes.map(node => node.types?.[0]?.id ?? '');
   const shared = new Map<string, number>();
-  skeleton.nodes.forEach((node, v) => {
+  skeleton.nodes.forEach((_, v) => {
     if (!typeOf[v]) return;
     let seen = 0;
     for (const w of neighbors[v]) {

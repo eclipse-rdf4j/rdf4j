@@ -29,7 +29,6 @@ function generate(request) {
   let query;
   if (request.action === "facet") {
     query = generatedFacetQuery(new Map(request.selection.map(([id, values]) => [id, new Set(values)])), {
-      wikidata: request.wikidata ?? false,
       ranges: new Map(request.ranges ?? []),
       scope: request.scope ?? "default",
       modes: new Map(request.modes ?? []),
@@ -47,9 +46,9 @@ function generate(request) {
   } else if (request.action === "value-labels") {
     query = valueLabelQuery(request.values, request.properties ?? [], request.scope ?? "default");
   } else if (request.action === "discovery") {
-    query = discoveryQuery(request.sources, request.scope ?? "default", request.wikidata ?? false, request.fence ?? false);
+    query = discoveryQuery(request.sources, request.scope ?? "default", request.fence ?? false);
   } else if (request.action === "types") {
-    query = typesQuery(request.sources, request.scope ?? "default", request.wikidata ?? false, request.fence ?? false);
+    query = typesQuery(request.sources, request.scope ?? "default", request.fence ?? false);
   } else if (request.action === "probe") {
     query = predicateProbeQuery(request.source, request.predicates, request.scope ?? "default");
   } else {

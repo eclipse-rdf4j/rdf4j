@@ -12,22 +12,27 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
@@ -38,9 +43,74 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbAdjacencyAggregateMetadataTest {
+	@Test
+	void groupedDistinctReusesOneFinerCursorAcrossChangedRows() throws Exception {
+		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
+		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		try {
+			Fixture fixture = new Fixture();
+			fixture.quads.add(new long[] { 103L, 9L, 202L, 1L });
+			fixture.quads.add(new long[] { 103L, 9L, 202L, 2L });
+			fixture.quads.add(new long[] { 103L, 9L, 203L, 2L });
+			fixture.unknownRootCounts.addAll(Set.of(101L, 103L));
+			List<BindingSet> result = fixture.evaluateGrouped(true, Term.unbound());
+			assertThat(result).extracting(binding -> binding.getValue("neighbors").stringValue())
+					.containsExactly("1", "1", "2");
+			assertThat(result).extracting(binding -> binding.getValue("rows").stringValue())
+					.containsExactly("1", "1", "3");
+			assertThat(fixture.fineSeekRoots).containsExactly(101L, 103L);
+			assertThat(fixture.fineVisitedRoots).containsOnly(101L, 103L);
+			assertThat(fixture.rootOpens)
+					.as("one root stream and one retained finer stream avoid rebuilding the key domain for every row")
+					.hasValue(2);
+		} finally {
+			restore(previous);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "true,2", "false,2", "true,512", "false,512" })
+	void groupedDistinctRepairsOnlyTheUnknownReplacementRow(boolean outgoing, int replacementNeighbors)
+			throws Exception {
+		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
+		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		try {
+			Fixture fixture = new Fixture();
+			fixture.quads.clear();
+			for (long root : new long[] { 100L, 200L, 300L }) {
+				int neighbors = root == 200L ? replacementNeighbors : 32;
+				for (int neighbor = 0; neighbor < neighbors; neighbor++) {
+					for (long context : new long[] { 1L, 2L }) {
+						fixture.quads.add(outgoing ? new long[] { root, 9L, 1000L + neighbor, context }
+								: new long[] { 1000L + neighbor, 9L, root, context });
+					}
+				}
+			}
+			fixture.unknownRootCounts.add(200L);
+			// A tombstoned row is absent from the visible root stream even when its old metadata still exists.
+			fixture.unknownRootCounts.add(250L);
+			List<BindingSet> result = fixture.evaluateGrouped(outgoing, Term.unbound());
+			String group = outgoing ? "s" : "o";
+			assertThat(result).extracting(binding -> binding.getValue(group).stringValue())
+					.containsExactly("urn:root:100", "urn:root:200", "urn:root:300");
+			assertThat(result).extracting(binding -> binding.getValue("neighbors").stringValue())
+					.containsExactly("32", Integer.toString(replacementNeighbors), "32");
+			assertThat(result).extracting(binding -> binding.getValue("rows").stringValue())
+					.containsExactly("64", Integer.toString(replacementNeighbors * 2), "64");
+			assertThat(fixture.fineSeekRoots).as("only the changed replacement row needs a finer-grain probe")
+					.containsExactly(200L);
+			assertThat(fixture.fineVisitedRoots).as("clean rows retain their exact counts without decoding neighbors")
+					.containsOnly(200L);
+			assertThat(fixture.rootOpens).as("one root stream plus the changed row's finer-grain cursor").hasValue(2);
+		} finally {
+			restore(previous);
+		}
+	}
+
 	@Test
 	void completeVisibleNodeDomainsAnswerDistinctCountsWithoutOpeningRootStreams() throws Exception {
 		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
@@ -69,6 +139,33 @@ class LmdbAdjacencyAggregateMetadataTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void completeVisiblePresenceAnswersDistinctCountsWhenNodeProjectionCannotCount(boolean unknownProjection)
+			throws Exception {
+		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
+		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
+		try {
+			Fixture fixture = new Fixture();
+			fixture.presenceMetadata = true;
+			fixture.unknownProjection = unknownProjection;
+			BindingSet result = fixture.evaluate(Term.unbound());
+			assertThat(result.getValue("subjects").stringValue()).isEqualTo("3");
+			assertThat(result.getValue("objects").stringValue()).isEqualTo("2");
+			assertThat(fixture.rootOpens).as("exact presence cardinalities need no root enumeration").hasValue(0);
+			assertThat(fixture.presenceLookups).hasValue(2);
+			fixture.evaluate(Term.constant(1L));
+			assertThat(fixture.rootOpens.get()).as("graph-restricted counts still use their exact visible streams")
+					.isGreaterThan(0);
+			assertThat(fixture.presenceLookups).as("a global presence count is not a graph-local proof").hasValue(2);
+			assertThat(fixture.quote(Term.unbound()).low())
+					.as("both repaired directions must contribute their measured probe work to the quote")
+					.isGreaterThanOrEqualTo(46D);
+		} finally {
+			restore(previous);
+		}
+	}
+
 	@Test
 	void constrainedGraphCountsKeepTheirVisibleRootStreamsInsteadOfUsingGlobalDomains() throws Exception {
 		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
@@ -82,95 +179,6 @@ class LmdbAdjacencyAggregateMetadataTest {
 			assertThat(scoped.getValue("objects").stringValue()).isEqualTo("2");
 			assertThat(fixture.rootOpens.get()).isGreaterThan(0);
 			assertThat(fixture.nodeLookups.get()).as("global cardinality is not a graph-local cardinality").isZero();
-		} finally {
-			restore(previous);
-		}
-	}
-
-	@Test
-	void globalAdjacencyRootHeapKeyDoesNotClaimGroupingOrHashing() throws Exception {
-		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
-		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
-		try {
-			Fixture fixture = new Fixture();
-			LmdbNativePhysicalVariantKey key = fixture.globalPhysicalKey();
-			assertThat(key.groupingMode()).isEqualTo(LmdbNativePhysicalVariantKey.GroupingMode.NONE);
-			assertThat(key.requiresHashing()).isFalse();
-			assertThat(key.physicalOrderAndProperties()).contains("rootHeap=true");
-		} finally {
-			restore(previous);
-		}
-	}
-
-	@ParameterizedTest
-	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void coldUnpricedSelectionUsesTheBoundedRootRecipeIndependentlyOfLabelsAndOfferOrder(
-			boolean swapLabels, boolean reverseOffers) throws Exception {
-		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
-		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
-		try {
-			Fixture fixture = new Fixture();
-			BindingSet expected = fixture.evaluate(Term.unbound());
-			assertThat(expected.getValue("subjects").stringValue()).isEqualTo("3");
-			assertThat(expected.getValue("objects").stringValue()).isEqualTo("2");
-			assertThat(fixture.rootOpens.get()).as("the real domain merge must admit this input").isPositive();
-			PatternPlan input = fixture.pattern(Term.unbound());
-			LmdbAdjacencyAggregatePlan physical = LmdbAdjacencyAggregatePlan.tryCreate(input, new int[0],
-					fixture.aggregates);
-			assertThat(physical).isNotNull();
-			AtomicInteger rootExecutions = new AtomicInteger();
-			AtomicInteger residentExecutions = new AtomicInteger();
-			LmdbNativeAdaptiveCostModel model = new LmdbNativeAdaptiveCostModel(new LmdbNativeMachineCostModel(),
-					new LmdbNativeStoreCostModel(), new LmdbNativeAdaptiveCostModel.Configuration(true, true));
-			RowState row = fixture.row();
-			try (NativeGroupIteration owner = new NativeGroupIteration(fixture.source, input, fixture.layout,
-					new int[0], fixture.aggregates, false, EmptyBindingSet.getInstance(), null, null, false, false,
-					null, 0L, null, physical, null, null);
-					LmdbNativeStrategyArbiter<List<BindingSet>> arbiter = LmdbNativeStrategyArbiter.forModel(null,
-							-1D, model)) {
-				assertThat(owner.initialize(row)).isTrue();
-				assertThat(physical.quote(row)).as("the actual root recipe has complete visible-domain work")
-						.isNotNull();
-				String rootLabel = swapLabels ? "irAggregateParallel" : "adjacencyAggregate";
-				String residentLabel = swapLabels ? "adjacencyAggregate" : "irAggregateParallel";
-				LmdbNativeStrategyProposal<List<BindingSet>> root = new LmdbNativeStrategyProposal<>(() -> {
-					rootExecutions.incrementAndGet();
-					return physical.evaluate(owner, row);
-				}, LmdbNativeWork.exact(4D), rootLabel, () -> {
-				});
-				root.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input,
-						NativeAggregatePhysicalPlan.Retention.STREAMING, physical));
-				// This counterfactual opener isolates arbitration. Its already verified exact answer is not a
-				// measured execution or a claim that this fixture exercised a real parallel resident kernel.
-				LmdbNativeStrategyProposal<List<BindingSet>> resident = new LmdbNativeStrategyProposal<>(() -> {
-					residentExecutions.incrementAndGet();
-					return List.of(expected);
-				}, LmdbNativeWork.exact(4D), residentLabel, () -> {
-				});
-				resident.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input,
-						NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, null,
-						new NativeAggregatePhysicalPlan.KeyProperties(LmdbNativePhysicalVariantKey.GroupingMode.NONE,
-								true)));
-				NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(owner, row, null, false);
-				quotes.attach(root);
-				quotes.attach(resident);
-				for (var proposal : List.of(root, resident)) {
-					var prediction = model.predict(proposal.adaptiveEstimate(-1D));
-					assertThat(prediction.priceBasis()).isEqualTo(LmdbNativeCostPrediction.PriceBasis.ORDINAL_ONLY);
-					assertThat(prediction.exactCompletedCount()).isZero();
-				}
-				arbiter.offer(() -> reverseOffers ? resident : root);
-				arbiter.offer(() -> reverseOffers ? root : resident);
-				try (var selected = arbiter.selectWithObservation()) {
-					assertThat(selected.value()).containsExactly(expected);
-					assertThat(rootExecutions).as("an unpriced choice uses the proved bounded domain recipe")
-							.hasValue(1);
-					assertThat(residentExecutions).as("an unrelated strategy label cannot replace the producer proof")
-							.hasValue(0);
-				}
-			} finally {
-				row.closeDecodedInputs();
-			}
 		} finally {
 			restore(previous);
 		}
@@ -207,86 +215,6 @@ class LmdbAdjacencyAggregateMetadataTest {
 		}
 	}
 
-	@ParameterizedTest
-	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void aRealCompletedRootRemainsTheNormalFallbackWhileRivalsHaveNoCompletedExecution(
-			boolean swapLabels, boolean reverseOffers) throws Exception {
-		String previous = System.getProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
-		System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "true");
-		try {
-			Fixture fixture = new Fixture();
-			BindingSet expected = fixture.evaluate(Term.unbound());
-			assertThat(expected.getValue("subjects").stringValue()).isEqualTo("3");
-			assertThat(expected.getValue("objects").stringValue()).isEqualTo("2");
-			assertThat(fixture.rootOpens).as("the exact domain producer is independently admitted").hasValue(4);
-			LmdbNativeAdaptiveCostModel model = new LmdbNativeAdaptiveCostModel(new LmdbNativeMachineCostModel(),
-					new LmdbNativeStoreCostModel(), new LmdbNativeAdaptiveCostModel.Configuration(true, true));
-			AtomicInteger rootExecutions = new AtomicInteger();
-			AtomicInteger residentExecutions = new AtomicInteger();
-			for (int dispatch = 0; dispatch < 3; dispatch++) {
-				PatternPlan input = fixture.pattern(Term.unbound());
-				LmdbAdjacencyAggregatePlan physical = LmdbAdjacencyAggregatePlan.tryCreate(input, new int[0],
-						fixture.aggregates);
-				assertThat(physical).isNotNull();
-				RowState row = fixture.row();
-				try (NativeGroupIteration owner = new NativeGroupIteration(fixture.source, input, fixture.layout,
-						new int[0], fixture.aggregates, false, EmptyBindingSet.getInstance(), null, null, false, false,
-						null, 0L, null, physical, null, null);
-						LmdbNativeStrategyArbiter<List<BindingSet>> arbiter = LmdbNativeStrategyArbiter.forModel(null,
-								-1D, model)) {
-					assertThat(owner.initialize(row)).isTrue();
-					LmdbNativeStrategyProposal<List<BindingSet>> root = new LmdbNativeStrategyProposal<>(() -> {
-						rootExecutions.incrementAndGet();
-						return physical.evaluate(owner, row);
-					}, LmdbNativeWork.exact(4D), swapLabels ? "irAggregateParallel" : "adjacencyAggregate", () -> {
-					});
-					root.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input,
-							NativeAggregatePhysicalPlan.Retention.STREAMING, physical));
-					// As above, this exact counterfactual result is only an arbitration control. There is no
-					// probe harness at this site. A shared posterior after the first completion is not an actual
-					// completed rival execution and must not restore an unbounded preferred rival.
-					LmdbNativeStrategyProposal<List<BindingSet>> resident = new LmdbNativeStrategyProposal<>(() -> {
-						residentExecutions.incrementAndGet();
-						return List.of(expected);
-					}, LmdbNativeWork.exact(4D), swapLabels ? "adjacencyAggregate" : "irAggregateParallel", () -> {
-					});
-					resident.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input,
-							NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, null,
-							new NativeAggregatePhysicalPlan.KeyProperties(
-									LmdbNativePhysicalVariantKey.GroupingMode.NONE,
-									true)));
-					NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(owner, row, null, false);
-					quotes.attach(root);
-					quotes.attach(resident);
-					LmdbNativeCostPrediction rival = model.predict(resident.adaptiveEstimate(-1D));
-					assertThat(rival.exactCompletedCount()).isZero();
-					assertThat(rival.evidenceSource())
-							.isNotEqualTo(LmdbNativeCostPrediction.EvidenceSource.EXACT_VARIANT);
-					assertThat(rival.priceBasis()).isEqualTo(dispatch == 0
-							? LmdbNativeCostPrediction.PriceBasis.ORDINAL_ONLY
-							: LmdbNativeCostPrediction.PriceBasis.DIRECT_POSTERIOR);
-					arbiter.offer(() -> reverseOffers ? resident : root);
-					arbiter.offer(() -> reverseOffers ? root : resident);
-					try (var selected = arbiter.selectWithObservation()) {
-						assertThat(selected.value()).containsExactly(expected);
-						assertThat(rootExecutions).as("dispatch " + dispatch + " keeps the viable measured producer")
-								.hasValue(dispatch + 1);
-						assertThat(residentExecutions).as("an unpriced rival needs an admitted bounded trial")
-								.hasValue(0);
-						selected.exhausted();
-						assertThat(model.predict(root.adaptiveEstimate(-1D)).exactCompletedCount())
-								.as("only the real completed root execution supplies this observation")
-								.isEqualTo(dispatch + 1L);
-					}
-				} finally {
-					row.closeDecodedInputs();
-				}
-			}
-		} finally {
-			restore(previous);
-		}
-	}
-
 	private static void restore(String previous) {
 		if (previous == null) {
 			System.clearProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled");
@@ -299,18 +227,25 @@ class LmdbAdjacencyAggregateMetadataTest {
 		final List<long[]> quads = new ArrayList<>(List.of(new long[] { 101L, 9L, 201L, 1L },
 				new long[] { 102L, 9L, 201L, 1L }, new long[] { 101L, 10L, 202L, 1L },
 				new long[] { 103L, 10L, 201L, 1L }));
-		final NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		final NativeLmdbQuerySource source = mockScanSource(NativeLmdbQuerySource.class);
 		final NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "o", 2), null);
 		final AggregateSpec[] aggregates = { AggregateSpec.slot("subjects", 0, true, AggKind.COUNT),
 				AggregateSpec.slot("objects", 2, true, AggKind.COUNT) };
 		final AtomicInteger rootOpens = new AtomicInteger(), nodeLookups = new AtomicInteger(),
-				cardinalityLookups = new AtomicInteger();
+				cardinalityLookups = new AtomicInteger(), presenceLookups = new AtomicInteger();
 		final Map<LmdbPrefixRunPlan, Prefix> plans = new IdentityHashMap<>();
+		final Set<Long> unknownRootCounts = new HashSet<>();
+		final List<Long> fineSeekRoots = new ArrayList<>();
+		final Set<Long> fineVisitedRoots = new HashSet<>();
 		boolean metadata;
+		boolean presenceMetadata;
+		boolean unknownProjection;
 
 		Fixture() throws IOException {
 			layout.freeze(List.of("s", "p", "o"));
 			when(source.hasCanonicalIds()).thenReturn(true);
+			when(source.lazyValue(anyLong(), anyInt())).thenAnswer(call -> SimpleValueFactory.getInstance()
+					.createIRI("urn:root:" + call.<Long>getArgument(0)));
 			when(source.adjacencyKeyDomainCardinality(anyLong(), anyBoolean())).thenAnswer(call -> {
 				cardinalityLookups.incrementAndGet();
 				long predicate = call.getArgument(0);
@@ -341,15 +276,29 @@ class LmdbAdjacencyAggregateMetadataTest {
 					return catalog;
 				});
 				when(probe.nodePredicates(anyBoolean())).thenAnswer(request -> {
-					if (!metadata) {
+					if (!metadata && !unknownProjection) {
 						return null;
 					}
 					nodeLookups.incrementAndGet();
 					int field = (boolean) request.getArgument(0) ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 					NativeLmdbQuerySource.NodePredicates projection = mock(NativeLmdbQuerySource.NodePredicates.class);
 					when(projection.nodeCount())
-							.thenReturn(quads.stream().mapToLong(quad -> quad[field]).distinct().count());
+							.thenReturn(unknownProjection ? -1L
+									: quads.stream().mapToLong(quad -> quad[field]).distinct().count());
 					return projection;
+				});
+				when(probe.nodeDomainPresence(anyBoolean())).thenAnswer(request -> {
+					if (!presenceMetadata) {
+						return null;
+					}
+					presenceLookups.incrementAndGet();
+					int field = (boolean) request.getArgument(0) ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
+					NativeLmdbQuerySource.NodeDomainPresence presence = mock(
+							NativeLmdbQuerySource.NodeDomainPresence.class);
+					when(presence.cardinality())
+							.thenReturn(quads.stream().mapToLong(quad -> quad[field]).distinct().count());
+					when(presence.estimatedWork()).thenReturn(23L);
+					return presence;
 				});
 				return probe;
 			});
@@ -405,11 +354,85 @@ class LmdbAdjacencyAggregateMetadataTest {
 			}
 			LmdbPrefixRunCursor cursor = mock(LmdbPrefixRunCursor.class);
 			AtomicInteger position = new AtomicInteger(-1);
-			when(cursor.next()).thenAnswer(call -> position.incrementAndGet() < representatives.size());
+			long[][] stopBefore = { null };
+			boolean fine = prefix.fields.length == 2 && prefix.fields[0] != TripleIndex.PRED_IDX;
+			when(cursor.next()).thenAnswer(call -> {
+				int current = position.incrementAndGet();
+				if (current >= representatives.size()
+						|| stopBefore[0] != null && compare(representatives.get(current), prefix, stopBefore[0]) >= 0) {
+					return false;
+				}
+				if (fine) {
+					fineVisitedRoots.add(representatives.get(current)[prefix.fields[0]]);
+				}
+				return true;
+			});
+			when(cursor.seekTo(any(long[].class))).thenAnswer(call -> {
+				long[] key = call.getArgument(0);
+				if (fine) {
+					fineSeekRoots.add(key[0]);
+				}
+				int next = position.get() + 1;
+				while (next < representatives.size() && compare(representatives.get(next), prefix, key) < 0) {
+					next++;
+				}
+				position.set(next - 1);
+				return next < representatives.size();
+			});
+			doAnswer(call -> {
+				stopBefore[0] = call.getArgument(0);
+				return null;
+			}).when(cursor).stopBefore(any(long[].class));
 			when(cursor.prefixValue(anyInt()))
 					.thenAnswer(call -> representatives.get(position.get())[(int) call.getArgument(0)]);
 			when(cursor.runRowCount()).thenAnswer(call -> counts.get(position.get()));
+			when(cursor.distinctNeighborCount()).thenAnswer(call -> {
+				int rootField = prefix.fields[0];
+				long root = representatives.get(position.get())[rootField];
+				if (prefix.fields.length != 1 || rootField == TripleIndex.PRED_IDX
+						|| unknownRootCounts.contains(root)) {
+					return -1L;
+				}
+				int neighborField = rootField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+				return selected.stream()
+						.filter(quad -> quad[rootField] == root)
+						.mapToLong(quad -> quad[neighborField])
+						.distinct()
+						.count();
+			});
 			return cursor;
+		}
+
+		private static int compare(long[] quad, Prefix prefix, long[] key) {
+			for (int i = 0; i < key.length; i++) {
+				int compared = Long.compareUnsigned(quad[prefix.fields[i]], key[i]);
+				if (compared != 0) {
+					return compared;
+				}
+			}
+			return 0;
+		}
+
+		List<BindingSet> evaluateGrouped(boolean outgoing, Term context) throws Exception {
+			PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(2), context,
+					ContextConstraint.UNRESTRICTED, false, quads.size());
+			int[] groupSlots = { outgoing ? 0 : 2 };
+			AggregateSpec[] grouped = { AggregateSpec.star("rows"),
+					AggregateSpec.slot("neighbors", outgoing ? 2 : 0, true, AggKind.COUNT) };
+			LmdbAdjacencyAggregatePlan plan = LmdbAdjacencyAggregatePlan.tryCreate(pattern, groupSlots, grouped);
+			assertThat(plan).isNotNull();
+			try (NativeGroupIteration owner = new NativeGroupIteration(source, pattern, layout, groupSlots, grouped,
+					false, EmptyBindingSet.getInstance(), null, null, false, null)) {
+				List<BindingSet> result = plan.evaluate(owner, row());
+				assertThat(result).as("the grouped adjacency producer must retain its admitted source").isNotNull();
+				try {
+					return List.copyOf(result);
+				} finally {
+					if (result instanceof AutoCloseable closeable) {
+						closeable.close();
+					}
+				}
+			}
 		}
 
 		PatternPlan pattern(Term context) {
@@ -437,26 +460,6 @@ class LmdbAdjacencyAggregateMetadataTest {
 
 		LmdbNativeWork quote(Term context) {
 			return LmdbAdjacencyAggregatePlan.tryCreate(pattern(context), new int[0], aggregates).estimateWork(row());
-		}
-
-		LmdbNativePhysicalVariantKey globalPhysicalKey() {
-			PatternPlan input = pattern(Term.unbound());
-			LmdbAdjacencyAggregatePlan physical = LmdbAdjacencyAggregatePlan.tryCreate(input, new int[0], aggregates);
-			assertThat(physical).isNotNull();
-			try (NativeGroupIteration owner = new NativeGroupIteration(source, input, layout, new int[0], aggregates,
-					false, EmptyBindingSet.getInstance(), null, null, false, false, null, 0L, null, physical, null,
-					null);
-					LmdbNativeStrategyProposal<List<BindingSet>> proposal = new LmdbNativeStrategyProposal<>(
-							() -> List.of(), LmdbNativeWork.exact(1D),
-							LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE, () -> {
-							})) {
-				RowState row = row();
-				assertThat(owner.initialize(row)).isTrue();
-				proposal.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input,
-						NativeAggregatePhysicalPlan.Retention.STREAMING, physical));
-				new NativeAggregateCostQuotes(owner, row, null, false).attach(proposal);
-				return proposal.adaptiveEstimate(-1D).variantKey();
-			}
 		}
 
 		NativeAggregatePhysicalPlan.ColdAnchor coldAnchor(Term context, boolean bareStreaming) {

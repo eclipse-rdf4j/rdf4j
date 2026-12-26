@@ -54,13 +54,61 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@Test
-	void newStoreAuthorsFormatSeven() throws Exception {
+	void newStoreAuthorsFormatEight() throws Exception {
 		openAndClose(true);
 		Properties properties = readProperties();
-		assertThat(properties.getProperty("version")).isEqualTo("7");
+		assertThat(properties.getProperty("version")).isEqualTo("8");
+		assertThat(RetiredValueIdStore.readNativeFormatVersion(directory.resolve("values").toFile())).isEqualTo(8);
 		assertThat(properties.getProperty("literal-reference-encoding")).isEqualTo("core-v1");
 		assertThat(Files.readString(directory.resolve("lmdbrdf.ver")))
 				.isEqualTo(LmdbStore.CORE_LITERAL_REFERENCE_MARKER);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void formatSevenRejectsOrdinaryAndPreparedStoreAdmission(boolean prepared) throws Exception {
+		if (prepared) {
+			LmdbBulkLoader.builder(directory, config(true))
+					.workers(1)
+					.partitionCount(2)
+					.memoryBudgetBytes(16L * 1024L * 1024L)
+					.build()
+					.load(new ByteArrayInputStream(
+							"<urn:format:s> <urn:format:p> \"17\"^^<http://www.w3.org/2001/XMLSchema#int> ."
+									.getBytes(StandardCharsets.UTF_8)),
+							"urn:format:", RDFFormat.NTRIPLES);
+			assertThat(directory.resolve(PreparedBulkStore.FILE_NAME)).isRegularFile();
+		} else {
+			LmdbStore store = new LmdbStore(directory.toFile(), config(true));
+			store.init();
+			try (NotifyingSailConnection connection = store.getConnection()) {
+				SimpleValueFactory vf = SimpleValueFactory.getInstance();
+				connection.begin();
+				connection.addStatement(vf.createIRI("urn:format:s"), vf.createIRI("urn:format:p"),
+						vf.createLiteral(17));
+				connection.commit();
+			} finally {
+				store.shutDown();
+			}
+		}
+		Properties properties = readProperties();
+		properties.setProperty("version", "7");
+		writeProperties(properties);
+		Path marker = directory.resolve(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE);
+		byte[] markerBefore = Files.readAllBytes(marker);
+		byte[] metadata = Files.readAllBytes(directory.resolve("store.properties"));
+		byte[] values = Files.readAllBytes(directory.resolve("values/data.mdb"));
+		byte[] triples = Files.readAllBytes(directory.resolve("triples/data.mdb"));
+
+		LmdbStore reopened = new LmdbStore(directory.toFile(), config(true));
+		assertThatThrownBy(() -> {
+			reopened.init();
+			reopened.shutDown();
+		}).isInstanceOf(SailException.class).hasMessageContaining("Unsupported LmdbStore version: 7");
+		assertThat(Files.readAllBytes(marker)).isEqualTo(markerBefore);
+		assertThat(Files.readAllBytes(directory.resolve("store.properties"))).isEqualTo(metadata);
+		assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(values);
+		assertThat(Files.readAllBytes(directory.resolve("triples/data.mdb"))).isEqualTo(triples);
 	}
 
 	@Test
@@ -68,7 +116,7 @@ class LmdbStoreFormatCompatibilityTest {
 		Path config = directory.resolve("config.ttl");
 		Files.writeString(config, "repository manager configuration");
 		openAndClose(true);
-		assertThat(readProperties().getProperty("version")).isEqualTo("7");
+		assertThat(readProperties().getProperty("version")).isEqualTo("8");
 		assertThat(Files.readString(config)).isEqualTo("repository manager configuration");
 	}
 
@@ -235,7 +283,7 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "1", "3", "4", "5", "6", "8", "-1", "garbage" })
+	@ValueSource(strings = { "1", "3", "4", "5", "6", "7", "9", "-1", "garbage" })
 	void unsupportedVersionRejectsBeforeCreatingEnvironments(String version) throws Exception {
 		Properties properties = legacyProperties();
 		properties.setProperty("version", version);

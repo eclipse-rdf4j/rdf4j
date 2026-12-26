@@ -52,9 +52,10 @@ import org.slf4j.LoggerFactory;
 final class LmdbInitialRunImport implements Closeable {
 
 	// Older format-6 binaries delete their marker's generation before checking store.properties. They must not
-	// recognize an interrupted format-7 generation as their own, even when the lexical records happen to be simple.
-	static final String MARKER_FILE_NAME = ".lmdb-initial-import-v7.incomplete";
-	static final String LEGACY_MARKER_FILE_NAME = ".lmdb-initial-import.incomplete";
+	// recognize an interrupted current generation as their own, even when the lexical records happen to be simple.
+	private static final String MARKER_PREFIX = ".lmdb-initial-import";
+	static final String MARKER_FILE_NAME = MARKER_PREFIX + "-v" + LmdbStoreFormat.CURRENT_VERSION + ".incomplete";
+	static final String LEGACY_MARKER_FILE_NAME = MARKER_PREFIX + ".incomplete";
 	static final String RUN_DIRECTORY_NAME = ".lmdb-initial-import-runs";
 	private static final String RESET_STATE_PREFIX = "rdf4j-lmdb-initial-import-reset-v1:";
 	private static final int MAX_MARKER_BYTES = 128;
@@ -295,17 +296,25 @@ final class LmdbInitialRunImport implements Closeable {
 	 * @return true when an interrupted import was found and reset
 	 */
 	static boolean resetInterruptedImport(Path dataDir, LmdbStoreFormat format) throws IOException {
-		boolean currentMarker = Files.exists(dataDir.resolve(MARKER_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
-		boolean legacyMarker = Files.exists(dataDir.resolve(LEGACY_MARKER_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
-		if (!currentMarker && !legacyMarker) {
+		// Never interpret an interrupted generation as complete or let a different writer authorize deletion.
+		boolean currentMarker = false;
+		try (DirectoryStream<Path> markers = Files.newDirectoryStream(dataDir, MARKER_PREFIX + "*.incomplete")) {
+			for (Path entry : markers) {
+				String name = entry.getFileName().toString();
+				if (!MARKER_FILE_NAME.equals(name)) {
+					throw new IOException("Unsupported initial import marker: " + name);
+				}
+				currentMarker = true;
+			}
+		}
+		if (!currentMarker) {
 			return false;
 		}
 		if (format == null || !format.usesCanonicalIriEncoding()) {
 			throw new IOException("Cannot reset an initial import without a supported persisted format");
 		}
 		Path marker = dataDir.resolve(markerFileName(format));
-		if (legacyMarker
-				|| !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
+		if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
 			throw new IOException("Initial import marker disagrees with persisted LmdbStore format "
 					+ format.getVersion());
 		}
@@ -373,7 +382,8 @@ final class LmdbInitialRunImport implements Closeable {
 
 	static String markerFileName(LmdbStoreFormat format) {
 		if (format == null || !format.usesCanonicalIriEncoding()) {
-			throw new IllegalArgumentException("Initial import requires canonical LmdbStore format 7");
+			throw new IllegalArgumentException(
+					"Initial import requires canonical LmdbStore format " + LmdbStoreFormat.CURRENT_VERSION);
 		}
 		return MARKER_FILE_NAME;
 	}

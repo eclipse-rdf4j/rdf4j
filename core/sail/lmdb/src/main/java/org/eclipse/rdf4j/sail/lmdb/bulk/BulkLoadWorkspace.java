@@ -686,7 +686,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		String version = properties.getProperty("version");
 		if ("2".equals(version)) {
 			// This schema belongs to the unreleased format-6 writer. Refuse it before considering checksums or
-			// another state revision: staged records must never be reinterpreted as canonical format-7 output.
+			// another state revision. Staged records cannot be reused as current canonical output.
 			throw new IOException("Unsupported LMDB bulk-load store format 6 workspace: " + path.getParent());
 		}
 		if (version != null && !STATE_VERSION.equals(version)) {

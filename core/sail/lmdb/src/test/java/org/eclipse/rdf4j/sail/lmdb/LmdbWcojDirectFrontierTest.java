@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -21,6 +22,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -28,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.JoinDispatchTestAccess;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -337,13 +340,124 @@ public class LmdbWcojDirectFrontierTest {
 		}
 	}
 
-	private void openRepositoryWithTriangles() {
+	// An enumerating fallback on these repeated edges could attempt 10^18 iterations.
+	@Test
+	@Timeout(120)
+	void unmatchedCycleDoesNotOverflowOnPrefixMultiplicity() {
+		openRepositoryWithRepeatedEdges();
+		// The first ten edges have 100^10 combinations, but q ends at b, which has no outgoing p.
+		assertThat(rows("SELECT * WHERE { " + cyclePatterns(14, 10) + "}", WCOJ_STRATEGY)).isEmpty();
+		assertThat(JoinDispatchTestAccess.leapfrogOpened()).isPositive();
+	}
+
+	@Test
+	@Timeout(120)
+	void acceptedCyclePreservesExactMultiplicityAndReportsRealOverflow() {
+		openRepositoryWithRepeatedEdges();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(cycleCount(conn, 9)).isEqualTo("1000000000000000000");
+			assertThatThrownBy(() -> cycleCount(conn, 14))
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("COUNT overflow");
+		}
+	}
+
+	private static String cycleCount(SailRepositoryConnection conn, int edges) {
+		String count = "SELECT (COUNT(*) AS ?n) WHERE { " + cyclePatterns(edges, -1) + "}";
+		SailTupleQuery query = (SailTupleQuery) conn.prepareTupleQuery(count);
+		query.setForcedLmdbExecutionStrategy(WCOJ_STRATEGY);
+		try (var result = query.evaluate()) {
+			String value = result.next().getValue("n").stringValue();
+			assertThat(result.hasNext()).isFalse();
+			return value;
+		}
+	}
+
+	@Test
+	@Timeout(120)
+	void parallelSuffixFilterCanRejectAnOverflowingSingletonPrefix() {
+		openRepositoryWithRepeatedEdges();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI a = vf.createIRI("urn:a");
+			IRI fork = vf.createIRI("urn:fork");
+			IRI back = vf.createIRI("urn:back");
+			conn.begin();
+			for (int i = 0; i < 100; i++) {
+				IRI graph = vf.createIRI("urn:g" + i);
+				IRI choice = vf.createIRI("urn:choice" + (i % 2));
+				conn.add(a, fork, choice, graph);
+				conn.add(choice, back, a, graph);
+			}
+			conn.commit();
+		}
+		// Both choices fail the filter only after the ten repeated edges have formed the singleton prefix.
+		String query = """
+				SELECT * WHERE {
+				  ?x0 <urn:p> ?x1 . ?x1 <urn:p> ?x2 . ?x2 <urn:p> ?x3 . ?x3 <urn:p> ?x4 .
+				  ?x4 <urn:p> ?x5 . ?x5 <urn:p> ?x6 . ?x6 <urn:p> ?x7 . ?x7 <urn:p> ?x8 .
+				  ?x8 <urn:p> ?x9 . ?x9 <urn:p> ?x10 . ?x10 <urn:fork> ?choice . ?choice <urn:back> ?x12 .
+				  ?x12 <urn:p> ?x13 . ?x13 <urn:p> ?x0 .
+				  FILTER (?x0 = ?choice)
+				}
+				""";
+		String minimum = "rdf4j.lmdb.wcoj.parallelMinCandidates";
+		String previousMinimum = System.setProperty(minimum, "2");
+		String previousThreads = System.setProperty(PARALLEL_THREADS_PROPERTY, "2");
+		try {
+			assertThat(rows(query, WCOJ_STRATEGY)).isEmpty();
+			assertThat(JoinDispatchTestAccess.leapfrogParallelRuns()).isPositive();
+		} finally {
+			restore(minimum, previousMinimum);
+			restore(PARALLEL_THREADS_PROPERTY, previousThreads);
+		}
+	}
+
+	private static String cyclePatterns(int edges, int brokenEdge) {
+		StringBuilder query = new StringBuilder();
+		for (int i = 0; i < edges; i++) {
+			query.append("?x")
+					.append(i)
+					.append(i == brokenEdge ? " <urn:q> " : " <urn:p> ")
+					.append("?x")
+					.append((i + 1) % edges)
+					.append(" . ");
+		}
+		return query.toString();
+	}
+
+	private void openRepositoryWithRepeatedEdges() {
+		previousNative = System.getProperty(NATIVE_FLAG);
+		previousDirectFrontiers = System.getProperty("rdf4j.lmdb.wcoj.directFrontiers.enabled");
+		System.setProperty(NATIVE_FLAG, "true");
+		openRepository();
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI a = vf.createIRI("urn:a");
+			IRI b = vf.createIRI("urn:b");
+			IRI p = vf.createIRI("urn:p");
+			IRI q = vf.createIRI("urn:q");
+			conn.begin();
+			for (int i = 0; i < 100; i++) {
+				IRI graph = vf.createIRI("urn:g" + i);
+				conn.add(a, p, a, graph);
+				conn.add(a, q, b, graph);
+			}
+			conn.commit();
+		}
+	}
+
+	private void openRepository() {
 		JoinDispatchTestAccess.resetMetrics();
 		store = new LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,ospc,psoc,posc")
 						.setNativeEvaluationEnabled(true)
 						.setDirectAdjacencyEnabled(true));
 		repository = new SailRepository(store);
+	}
+
+	private void openRepositoryWithTriangles() {
+		openRepository();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
 			IRI knows = vf.createIRI(EX, "knows");

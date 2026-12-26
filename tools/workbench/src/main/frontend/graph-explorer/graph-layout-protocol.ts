@@ -12,7 +12,10 @@ import type { Graph } from "./graph-types.ts";
 import type { computeGraphLayout, LayoutOptions } from "./graph-layout-engine.ts";
 
 export type GraphLayoutResult = Awaited<ReturnType<typeof computeGraphLayout>>;
-export type GraphLayoutRequest = { requestId: number; graph: Graph; options: LayoutOptions };
+export type ExpansionStep = {kind: 'place'; anchorIds: readonly string[]} | {kind: 'route'; totalEdges: number; flow?: boolean} |
+  /** Routes for a drawing as it stands (see routeDrawing); `only` are the arrows whose routes no longer fit it. */
+  {kind: 'reroute'; only?: readonly string[]};
+export type GraphLayoutRequest = { requestId: number; graph: Graph; options: LayoutOptions; expansion?: ExpansionStep };
 export type GraphLayoutReply =
   | { requestId: number; result: GraphLayoutResult }
   | { requestId: number; error: string };

@@ -13,12 +13,17 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 
 /**
  * One immutable published base of the strictly in-memory direct adjacency index (plan 27).
@@ -36,11 +41,12 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	static final long NOT_FOUND = -1L;
 	static final long NOT_COVERED = -2L;
+	static final long SINGLE_PAGE_CONTEXT_MISS = -3L;
 
 	private final long baseRevision;
 	private final LmdbAdjacencyArenaCatalog arenaCatalog;
 	private final LmdbAdjacencyPredicateCatalog predicateCatalog;
-	private final LmdbAdjacencyContextCatalog contextCatalog;
+	private final LmdbAdjacencyContextCatalog contextCatalog; // owning; suffix overlays may retain copied extensions
 	private final LmdbAdjacencyCoverage coverage;
 	private final ImmutablePagedQuadCsfIndex csfBase; // non-owning; retained by arenaCatalog
 	private final LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only
@@ -50,6 +56,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long statementCount;
 	private final long incidenceCount;
 	private final LmdbAdjacencyPlaneStatistics planeStatistics;
+	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
+	private Charge retainedDegreeDirectory;
 	private Object[] labelSynopsisStates;
 	private Charge labelSynopsisRoutingCharge;
 	private static final Object LABEL_SYNOPSIS_REFUSED = new Object();
@@ -82,6 +90,101 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		this.statementCount = statementCount;
 		this.incidenceCount = incidenceCount;
 		this.planeStatistics = planeStatistics;
+	}
+
+	private record DegreeDirection(long predicateOrdinal, int plane) {
+	}
+
+	/** Optional build-time metadata. The immutable base owns every synopsis until its final lease closes. */
+	void buildDegreeSynopses(LmdbAdjacencyMemoryAccount account, int maximumDirections, Runnable poll) {
+		if (maximumDirections <= 0) {
+			return;
+		}
+		Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> built = new HashMap<>();
+		try {
+			for (long predicate = 0; predicate < predicateCatalog.size()
+					&& built.size() < maximumDirections; predicate++) {
+				for (int plane = 0; plane < ImmutablePagedQuadCsfIndex.PLANE_COUNT
+						&& built.size() < maximumDirections; plane++) {
+					poll.run();
+					var domain = keyDomain(predicate, plane);
+					if (domain == null || domain.keyCount() == 0L) {
+						continue;
+					}
+					try (var builder = LmdbAdjacencyDegreeSynopsis.reserve(account, domain.keyCount(), 32, 256, 384,
+							0x730023ea12b543a7L)) {
+						if (builder == null) {
+							degreeSynopses = Map.copyOf(built);
+							return;
+						}
+						var cursor = domain.cursor();
+						for (long keyCount = 0L; cursor.advance(); ++keyCount) {
+							if ((keyCount & 4095L) == 0L) {
+								poll.run();
+							}
+							builder.add(cursor.key(), cursor.edgeCount());
+						}
+						var synopsis = builder.finish();
+						try {
+							built.put(new DegreeDirection(predicate, plane), synopsis);
+						} catch (RuntimeException | Error failure) {
+							synopsis.close();
+							throw failure;
+						}
+					}
+				}
+			}
+			degreeSynopses = Map.copyOf(built);
+		} catch (RuntimeException | Error failure) {
+			built.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+			throw failure;
+		}
+	}
+
+	/** Consolidation preserves stable ordinals and can reuse a direction if the folded prefix never touched it. */
+	void retainDegreeSynopses(LmdbInMemoryAdjacencyIndex previous, LmdbAdjacencyOverlaySet folded,
+			LmdbAdjacencyMemoryAccount account) {
+		if (previous.degreeSynopses.isEmpty()) {
+			return;
+		}
+		Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> retained = new HashMap<>();
+		var reservation = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.DEGREE_SYNOPSIS,
+				64L + 64L * previous.degreeSynopses.size());
+		if (reservation == null) {
+			return;
+		}
+		try (reservation) {
+			for (var entry : previous.degreeSynopses.entrySet()) {
+				var direction = entry.getKey();
+				long predicate = previous.predicateCatalog.rawForOrdinal(direction.predicateOrdinal());
+				if (!folded.hasApplicableRows(baseRevision, direction.plane(), predicate)) {
+					var synopsis = entry.getValue();
+					synopsis.retain();
+					try {
+						retained.put(direction, synopsis);
+					} catch (RuntimeException | Error failure) {
+						synopsis.close();
+						throw failure;
+					}
+				}
+			}
+			if (!retained.isEmpty()) {
+				var directory = Map.copyOf(retained);
+				retainedDegreeDirectory = reservation.transfer();
+				degreeSynopses = directory;
+			}
+		} catch (RuntimeException | Error failure) {
+			retained.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+			throw failure;
+		}
+	}
+
+	Optional<DegreeSynopsis> degreeSynopsis(long predicate, int plane, SnapshotScope scope) {
+		if (degreeSynopses.isEmpty()) {
+			return Optional.empty();
+		}
+		var synopsis = degreeSynopses.get(new DegreeDirection(bindPredicate(predicate), plane));
+		return synopsis == null ? Optional.empty() : synopsis.evidence(scope);
 	}
 
 	long baseRevision() {
@@ -119,6 +222,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		for (Charge charge : ownedNativeCharges) {
 			bytes = saturatingAdd(bytes, charge.bytes());
 		}
+		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
 		if (nodePredicateIndex != null) {
 			bytes = saturatingAdd(bytes, nodePredicateIndex.nativeBytes());
@@ -213,6 +317,35 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
+	/** Returns an already-built exact root domain without allocating routing state or scanning the base. */
+	synchronized LmdbNodeDomainSynopsis cachedNodeDomainSynopsis(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT
+				|| nodeDomainSynopsisStates == null) {
+			return null;
+		}
+		return nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis ? synopsis : null;
+	}
+
+	/** Reuses a cached full synopsis before a membership-only cache; never constructs either representation. */
+	synchronized NativeLmdbQuerySource.NodeDomainPresence cachedNodeDomainPresence(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
+			return null;
+		}
+		if (nodeDomainSynopsisStates != null
+				&& nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
+			return synopsis;
+		}
+		return nodeDomainPresenceStates != null
+				&& nodeDomainPresenceStates[plane] instanceof LmdbNodeDomainPresence presence ? presence : null;
+	}
+
+	/** Returns only an existing datatype total; sparse repairs must not first build a whole-domain histogram. */
+	synchronized NativeLmdbQuerySource.DatatypeSummary cachedNodeDomainDatatypeSummary(int plane,
+			ValueStoreRevision valueRevision) {
+		LmdbNodeDomainSynopsis synopsis = cachedNodeDomainSynopsis(plane);
+		return synopsis == null ? null : synopsis.cachedDatatypeSummary(valueRevision);
+	}
+
 	/**
 	 * Lazily builds the exact union of every predicate's root domain for one plane. Root IDs and their total quad
 	 * multiplicities are retained; neighbor and context columns are never decoded. Refusal is memoized and leaves the
@@ -267,14 +400,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	synchronized NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(int plane,
-			LmdbAdjacencyMemoryAccount account, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			LmdbAdjacencyMemoryAccount account, ValueStoreRevision valueRevision,
+			LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
 		LmdbNodeDomainSynopsis synopsis = nodeDomainSynopsis(plane, account);
 		if (synopsis == null) {
 			return null;
 		}
 		long remaining = remainingSynopsisBytes(account);
-		return synopsis.datatypeSummary(lookup, observer, account, remaining);
+		return synopsis.datatypeSummary(valueRevision, lookup, observer, account, remaining);
 	}
 
 	private boolean allocateNodeDomainSynopsisRouting(LmdbAdjacencyMemoryAccount account) {
@@ -360,7 +494,33 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	long findRun(long rawKey, int plane, long rawPredicateId, LmdbAdjacencyLookupContext searchContext,
 			long rawContext) {
-		return findRunByOrdinal(rawKey, plane, bindPredicate(rawPredicateId, searchContext), searchContext, rawContext);
+		return findRun(rawKey, plane, rawPredicateId, searchContext, rawContext, null);
+	}
+
+	long findRun(long rawKey, int plane, long rawPredicateId, LmdbAdjacencyLookupContext searchContext,
+			long rawContext, Runnable cancellationPoll) {
+		return findRunByOrdinal(rawKey, plane, bindPredicate(rawPredicateId, searchContext), searchContext, rawContext,
+				cancellationPoll);
+	}
+
+	/** A one-shot lookup that distinguishes a page-proved graph miss from a regular absent row. */
+	long findRunWithContextMissProof(long rawKey, int plane, long rawPredicateId, long rawContext, Runnable poll) {
+		long predicateOrdinal = bindPredicate(rawPredicateId);
+		if (predicateOrdinal < 0) {
+			return predicateOrdinal;
+		}
+		var cursor = new ImmutablePagedQuadCsfIndex.LookupCursor(true);
+		long reference = csfBase.findLocalReference(predicateOrdinal, plane, rawKey, cursor, rawContext, poll);
+		if (reference != 0L) {
+			return arenaCatalog.packCsfHandle(reference);
+		}
+		// A compacted base may retain context extensions. Restrict this proof to a bounded catalog lookup.
+		if (cursor.singlePageContextMiss()
+				&& (rawContext == 0L || contextCatalog.segmentCount() == 1
+						&& contextCatalog.ordinalForRaw(rawContext) >= 0L)) {
+			return SINGLE_PAGE_CONTEXT_MISS;
+		}
+		return NOT_FOUND;
 	}
 
 	/**
@@ -406,12 +566,17 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	long findRunByOrdinal(long rawKey, int plane, long predicateOrdinal,
 			LmdbAdjacencyLookupContext searchContext, long rawContext) {
+		return findRunByOrdinal(rawKey, plane, predicateOrdinal, searchContext, rawContext, null);
+	}
+
+	long findRunByOrdinal(long rawKey, int plane, long predicateOrdinal,
+			LmdbAdjacencyLookupContext searchContext, long rawContext, Runnable cancellationPoll) {
 		if (predicateOrdinal < 0) {
 			return predicateOrdinal;
 		}
 		long localReference = csfBase.findLocalReference(predicateOrdinal, plane, rawKey,
 				searchContext == null ? new ImmutablePagedQuadCsfIndex.LookupCursor() : searchContext.csfCursor(),
-				rawContext);
+				rawContext, cancellationPoll);
 		return localReference == 0 ? NOT_FOUND : arenaCatalog.packCsfHandle(localReference);
 	}
 
@@ -444,6 +609,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 		} while (!refs.compareAndSet(current, current - 1));
 		if (current == 1) {
+			degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
+			if (retainedDegreeDirectory != null) {
+				retainedDegreeDirectory.close();
+			}
 			if (nodeDomainPresenceStates != null) {
 				for (Object state : nodeDomainPresenceStates) {
 					if (state instanceof LmdbNodeDomainPresence presence) {
@@ -484,6 +653,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				nodePredicateIndex.close();
 			}
 			arenaCatalog.close();
+			contextCatalog.release();
 			sharedBaseCharge.close();
 			for (Charge nativeCharge : ownedNativeCharges) {
 				nativeCharge.close();

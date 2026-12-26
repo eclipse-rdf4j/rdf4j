@@ -339,7 +339,7 @@ Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native e
 fallback for these repositories, even when native evaluation is enabled.
 
 Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader publishes a new format-6 repository and requires an empty target; it does not
+writes. The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot
 replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
@@ -407,14 +407,15 @@ native database files must not be modified by the callback. Resuming a current l
 publishes configuration with the completed native generation. Older interrupted workspaces without required integrity
 metadata must be restarted from their inputs using a new workspace.
 
-A genuinely new, empty repository uses format 6. It records an older-reader rejection marker and cannot be opened by
-the format-2 implementation, even when optional query optimizations and all three accelerators are disabled. To move
-format-6 data to an older release, export RDF with a format-6-capable reader, then import it into a fresh repository created
-by the older code. A backup of the format-6 directory remains format 6 and cannot be opened by the older reader.
+A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
+Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
+accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
+into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
 
-Experimental branch formats 3, 4 and 5 are not supported. Export those repositories using the code that created them,
-then import into a new repository. Unsupported versions and inconsistent format metadata are rejected before storage
-writers open. Removing or changing format metadata is not a supported conversion.
+Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
+created the repository and import it into a new repository. Restart interrupted imports from their original input
+in a fresh directory. Startup rejects unsupported formats and conflicting import markers before recovering data.
+Changing the version number cannot validate existing inline IDs.
 
 ## Optional query optimizations
 
@@ -581,6 +582,86 @@ More up-to-date information about LMDB can be found at: https://www.symas.com/sy
 Especially the [SSD-benchmarks](http://www.lmdb.tech/bench/optanessd/imdt.html) may be of interest.
 
 ## Backup and restore
+
+`LmdbStore.getBackupService()` provides coordinated native full snapshots by default. A full
+snapshot holds one publication boundary across the separate value and triple databases and includes
+namespace and store-format metadata. It does not require incremental journaling and is safe while
+writers are active. Do not replace it with separate live copies of the two LMDB environments.
+
+Incremental backups and point-in-time recovery (PITR) are an explicit, startup-only opt-in:
+
+```java
+LmdbStoreConfig config = new LmdbStoreConfig().setBackupJournalEnabled(true);
+LmdbStore store = new LmdbStore(dataDirectory, config);
+store.init();
+// First create a FULL backup. Use its end transaction ID as the incremental baseline.
+```
+
+The RDF configuration property is `lmdb:backupJournalEnabled`, where `lmdb:` is
+`http://rdf4j.org/config/sail/lmdb#`. Its default is `false`, including when an older configuration
+omits it. Changing the configuration object after opening a store does not change the running mode.
+Close and reopen the store to change modes.
+
+With journaling disabled, ordinary writes do not capture backup records, create an outbox or publish
+transaction journals. Their existing `forceSync` durability policy is unchanged. Full snapshots
+force their copied files, metadata and directory entries independently of journaling. A full-only
+snapshot restores its exact transaction boundary; it cannot recover intervening writes.
+
+### Enabling, disabling, and upgrading
+
+After first enabling journaling, upgrading an existing store to this explicit-opt-in implementation,
+or reopening after any disabled interval, create a **fresh full backup** before requesting an
+incremental. A full backup taken while journaling was disabled is not an incremental baseline.
+An uninterrupted enabled restart retains its existing generation, usable baseline and pending
+publication recovery. Incrementals also require a retained full baseline of that generation in
+the requested backup directory.
+
+Backup transaction IDs identify committed logical mutations, including namespace-only commits;
+they are not native LMDB transaction IDs. They continue advancing during disabled writes, without
+producing recovery records. The durable `backup-journal.properties` file records the journal
+generation and baseline. New journal headers and artifact metadata carry that generation, so
+missing journals or a disabled interval cannot be silently joined into a recovery chain, even if
+no writes occurred during the disabled interval. Keep this file with the complete live store.
+Malformed state fails closed. Missing state starts a fresh generation and requires a new full backup.
+
+Already published legacy full/incremental backups and version-1/version-2 journals remain readable.
+They cannot consume new-generation journals. Older RDF4J versions cannot read version-3 journals;
+keep pre-upgrade backups and test any downgrade using a separate copy rather than downgrading a
+live journaled store in place. A recreated store or restored fork should use a separate backup
+directory; conflicting journal filenames are rejected, never overwritten.
+
+Enabled commits retain records in a durable, store-local `backup-outbox` until an ordered background
+publisher has persisted their journals. Publication runs after native writer locks are released.
+If publication fails, later journals cannot skip the failed change. Repair the destination and
+reopen with journaling still enabled to retry retained changes. Disabling journaling abandons this
+automatic publication continuity. On the next enable, any old outbox is preserved under
+`backup-outbox-archive` as diagnostic/recovery evidence, but those unpublished stages are **not**
+automatically replayed as part of the new generation. Published historical artifacts remain intact;
+only targets with complete published journal coverage remain restorable. Archives are excluded
+from new full snapshots and are not automatically pruned.
+
+Journaled commits explicitly flush native dictionary state before the authoritative triples commit
+and flush both environments before external publication acknowledgement. These flushes also apply
+with `forceSync=false` and add durability-related I/O to writes. Store shutdown settles admitted
+writers and backup operations, then drains publication while the service remains available.
+Durability requires a filesystem and storage stack that honor file and directory flushes.
+
+### Safe restore destinations
+
+A restore validates its full snapshot and journal predecessor/generation chain, replays only changes
+after that snapshot through the requested transaction, and publishes a complete restored directory
+from a sibling staging directory. The destination must be **absent or empty** and must not overlap
+the live store or backup directory, including through symbolic links. Nonempty destinations are
+rejected and left untouched. This is stricter than the earlier implementation, which deleted the
+destination: choose a new empty directory, validate the restored store, then switch your application
+to it. Atomic directory moves must be supported by the destination filesystem.
+
+Restored stores start with journaling disabled and a restore-local backup directory. Replay and later
+writes never publish into the source backup. To journal a restored fork, explicitly enable journaling
+when opening it and create another full baseline. Full snapshots preserve the source's persisted
+format and capabilities in `store.properties` and establish an independent publication baseline
+rather than copying the source's pending outbox.
+
 LMDB provides a set of [command line tools](http://www.lmdb.tech/doc/tools.html) that can be used
 to backup and restore the value and triple databases.
 Those tools can typically be used while the databases are in use as LMDB permits concurrent use

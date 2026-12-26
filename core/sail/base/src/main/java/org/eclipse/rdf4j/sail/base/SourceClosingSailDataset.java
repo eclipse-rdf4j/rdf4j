@@ -21,7 +21,7 @@ import org.eclipse.rdf4j.model.Value;
 /**
  * Transfers ownership of an acquired source to its dataset, releasing the dataset before the source.
  */
-final class SourceClosingSailDataset extends DelegatingSailDataset {
+final class SourceClosingSailDataset extends StatementPreservingSailDataset {
 
 	private final SailDataset dataset;
 	private final SailSource source;
@@ -80,18 +80,23 @@ final class SourceClosingSailDataset extends DelegatingSailDataset {
 
 	/**
 	 * Attempts every cleanup while keeping the initiating failure primary.
+	 *
+	 * @return whether all cleanup completed successfully
 	 */
-	static void closeAfterFailure(Throwable failure, SailClosable... resources) {
+	static boolean closeAfterFailure(Throwable failure, SailClosable... resources) {
+		boolean succeeded = true;
 		for (SailClosable resource : resources) {
 			if (resource != null) {
 				try {
 					resource.close();
 				} catch (RuntimeException | Error cleanupFailure) {
+					succeeded = false;
 					if (cleanupFailure != failure) {
 						failure.addSuppressed(cleanupFailure);
 					}
 				}
 			}
 		}
+		return succeeded;
 	}
 }

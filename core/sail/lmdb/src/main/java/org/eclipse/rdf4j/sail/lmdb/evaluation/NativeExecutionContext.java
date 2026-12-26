@@ -19,7 +19,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -35,14 +37,18 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
@@ -67,6 +73,46 @@ final class NativeExecutionContext implements AutoCloseable {
 	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null);
 	private static final QueryExecutionContext.Activation NO_WORKER_ACTIVATION = () -> {
 	};
+
+	private static final ThreadLocal<SpillScope> SPILL_SCOPE = new ThreadLocal<>();
+
+	/** Forbids aggregate spill I/O on the current thread until the scope closes. */
+	static SpillScope refuseAggregateSpill() {
+		SpillScope scope = new SpillScope(SPILL_SCOPE.get());
+		SPILL_SCOPE.set(scope);
+		return scope;
+	}
+
+	static boolean aggregateSpillAllowed() {
+		return SPILL_SCOPE.get() == null;
+	}
+
+	static void checkAggregateSpillAllowed() {
+		if (!aggregateSpillAllowed()) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
+	}
+
+	static final class SpillScope implements AutoCloseable {
+		private final SpillScope previous;
+
+		private SpillScope(SpillScope previous) {
+			this.previous = previous;
+		}
+
+		@Override
+		public void close() {
+			if (SPILL_SCOPE.get() != this) {
+				throw new IllegalStateException(
+						"Aggregate spill scopes must close in order on their owning thread");
+			}
+			if (previous == null) {
+				SPILL_SCOPE.remove();
+			} else {
+				SPILL_SCOPE.set(previous);
+			}
+		}
+	}
 
 	/** Captures ownership before dispatch; capture holds no worker resources if submission is rejected. */
 	static WorkerContext captureWorkerContext() {
@@ -350,9 +396,12 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	private static final AtomicLong NEXT_EXECUTION_ID = new AtomicLong();
+	private static final ScopedValue<Object> LEXICAL_EXECUTION_IDENTITY = ScopedValue.newInstance();
 
 	/** Owner of query-wide state; nested synthetic catalogs retain separate runtime-id maps but share this owner. */
 	private final NativeExecutionContext queryScopeOwner;
+	/** The prepared operator that opened this execution, shared with workers and nested frames. */
+	private final PreparedEntry entry;
 	/** One terminal query signal; operator-local and worker tokens retain it as their parent. */
 	private final NativeCancellationToken cancellation;
 	/** Owned by the root evaluation and released only after the last retained consumer finishes. */
@@ -369,6 +418,9 @@ final class NativeExecutionContext implements AutoCloseable {
 	private final Object runtimeValuesLock = new Object();
 	/** One admission budget across the separately owned runtime-ID spaces of nested native roots. */
 	private volatile NativeRuntimeValueTable.Budget runtimeValueBudget;
+	private final boolean memoryOnlyRuntimeValues;
+	/** A private catalog without a query context borrows the calling operator's ledger. */
+	private final LmdbQueryMemoryManager.QueryLedger runtimeValueLedger;
 	private final LmdbNativeQueryMemoryScope memoryScope = new LmdbNativeQueryMemoryScope();
 	/** Query-scoped representatives (notably NOW), shared by nested native catalogs of this evaluation. */
 	private final ConcurrentHashMap<RdfTermKey, Value> queryScopedValues = new ConcurrentHashMap<>();
@@ -379,8 +431,8 @@ final class NativeExecutionContext implements AutoCloseable {
 	private Function<Value, Value> valueCapturer;
 	private final AtomicLong nextId = new AtomicLong(RUNTIME_INTERN_BASE);
 	private final AtomicLong nextSolutionId = new AtomicLong(1L);
-	private final AtomicLong nextBNodeId = new AtomicLong();
-	private final ConcurrentHashMap<BNodeKey, BNode> labeledBNodes = new ConcurrentHashMap<>();
+	private BlankNodeAllocationScope blankNodes;
+	private Map<BNodeKey, BNode> labeledBNodes;
 	/** Per-evaluation generic-step cache: one prepared step per descriptor per evaluation, keyed by identity. */
 	private final ConcurrentHashMap<GenericSubplanDescriptor, Object> genericSteps = new ConcurrentHashMap<>();
 	/** Per-evaluation semantic-native operator state, keyed by the compiled plan object's identity. */
@@ -395,8 +447,10 @@ final class NativeExecutionContext implements AutoCloseable {
 	private final ThreadLocal<Set<Object>> initializingNativeStates = ThreadLocal.withInitial(HashSet::new);
 	/** The evaluation-local generic context (owns the query scope: NOW, BNODE labels); created lazily at first use. */
 	private volatile QueryEvaluationContext genericContext;
+	/** A retained generic root can prepare additional expressions while its input is being consumed. */
+	private volatile Object hostedExecutionIdentity;
 	/** Structural identity, rather than context equality or first-use order, selects a subtree's view. */
-	private final Map<QueryEvaluationContext, QueryEvaluationContext> genericContexts = new IdentityHashMap<>();
+	private final Map<QueryEvaluationContext, EvaluationScopedQueryEvaluationContext> genericContexts = new IdentityHashMap<>();
 	/** The root synthetic source's authority callback for retaining query-scoped representatives such as NOW. */
 	private volatile Consumer<Value> queryScopedValueRegistrar;
 	/** Caller-supplied bindings at the outermost query evaluation, distinct from nested correlation inputs. */
@@ -416,25 +470,62 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	NativeExecutionContext(QueryExecutionPolicy policy) {
+		this(policy, null);
+	}
+
+	NativeExecutionContext(QueryExecutionPolicy policy, PreparedEntry entry) {
+		this(policy, entry, false, null);
+	}
+
+	private NativeExecutionContext(QueryExecutionPolicy policy, PreparedEntry entry,
+			boolean memoryOnlyRuntimeValues, LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
 		this.queryScopeOwner = this;
-		this.cancellation = new NativeCancellationToken();
+		this.entry = entry;
+		this.cancellation = new NativeCancellationToken(null, memoryScope);
 		this.queryFrameOwner = this;
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
 		this.valueResolutionCacheEnabled = !"false".equalsIgnoreCase(System.getProperty(NativeValueResolver.PROPERTY));
+		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
+		this.runtimeValueLedger = runtimeValueLedger;
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent) {
+		this(parent, false);
+	}
+
+	private NativeExecutionContext(NativeExecutionContext parent, boolean memoryOnlyRuntimeValues) {
 		this.queryScopeOwner = parent.queryScopeOwner;
+		this.entry = parent.entry;
 		this.cancellation = new NativeCancellationToken(parent.cancellation);
 		this.queryFrameOwner = parent.queryFrameOwner;
 		this.termOwner = this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
+		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
+		this.runtimeValueLedger = null;
+	}
+
+	/** Creates an independent ID space for an operator that declines if its catalog needs to spill. */
+	static NativeExecutionContext memoryOnlyRuntimeValues(NativeExecutionContext parent,
+			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return operatorRuntimeValues(parent, ledger, true);
+	}
+
+	static NativeExecutionContext operatorRuntimeValues(NativeExecutionContext parent,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean memoryOnly) {
+		return parent == null
+				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, null, memoryOnly,
+						Objects.requireNonNull(ledger))
+				: new NativeExecutionContext(parent, memoryOnly);
 	}
 
 	NativeCancellationToken cancellation() {
 		return cancellation;
+	}
+
+	boolean ownsQueryMemory() {
+		return queryScopeOwner == this;
 	}
 
 	LmdbNativeQueryMemoryScope memoryScope() {
@@ -445,17 +536,203 @@ final class NativeExecutionContext implements AutoCloseable {
 		return memoryScope().ledger(LmdbNativeHashJoin.queryMemory());
 	}
 
+	CloseableIteration<? extends Resource> openContextCatalog(NativeLmdbQuerySource.ContextCatalog catalog,
+			NativeCancellationToken reader) {
+		reader.check();
+		CachedContextCatalog cached = queryScopeOwner.nativeState(new ContextCatalogKey(catalog.snapshot()),
+				() -> new CachedContextCatalog(memoryLedger()));
+		return cached.open(catalog, reader);
+	}
+
+	private record ContextCatalogKey(Object snapshot) {
+	}
+
+	private static final class CachedContextCatalog implements LmdbQueryMemoryManager.Reclaimable, AutoCloseable {
+		private volatile List<Resource> names = new ArrayList<>();
+		private final LmdbQueryMemoryManager.Reservation memory;
+		private volatile boolean complete;
+		// Amortize ledger updates during a scan. At most one page of regular memory is prepaid.
+		private long credit;
+
+		private CachedContextCatalog(LmdbQueryMemoryManager.QueryLedger ledger) {
+			// Register for shedding without evicting another operator to start an optional cache.
+			memory = ledger.reserve(0L, this);
+			if (memory == null || !memory.tryGrowIfAvailable(64L)) {
+				close();
+			}
+		}
+
+		@Override
+		public boolean shed() {
+			// Called under the memory manager lock. Never wait on a reader or touch its transaction here.
+			names = null;
+			return true;
+		}
+
+		private CloseableIteration<? extends Resource> open(NativeLmdbQuerySource.ContextCatalog catalog,
+				NativeCancellationToken reader) {
+			return new LookAheadIteration<Resource>() {
+				private int position;
+				private int indexedPosition;
+				private CloseableIteration<? extends Resource> indexed;
+
+				@Override
+				protected Resource getNextElement() {
+					reader.check();
+					if (isCancellationRequested()) {
+						return null;
+					}
+					// A completed list is immutable until shed. It is safe to read without a monitor.
+					if (complete) {
+						var snapshot = names;
+						if (snapshot != null) {
+							return position < snapshot.size() ? snapshot.get(position++) : null;
+						}
+					}
+					if ((indexed == null || indexedPosition != position) && names != null) {
+						synchronized (CachedContextCatalog.this) {
+							var prefix = names;
+							if (prefix != null && position < prefix.size()) {
+								return prefix.get(position++);
+							}
+						}
+					}
+					// A reader may have prefetched past its logical position before another operator shed
+					// the prefix. Restart only that reader, on its own pinned transaction.
+					if (indexedPosition > position) {
+						indexed.close();
+						indexed = null;
+						indexedPosition = 0;
+					}
+					boolean extendingReopenedPrefix = indexed == null && position > 0 && names != null;
+					if (indexed == null) {
+						indexed = catalog.open().get();
+					}
+					while (indexedPosition < position) {
+						if (isCancellationRequested()) {
+							return null;
+						}
+						checkCatalogProgress();
+						if (!indexed.hasNext()) {
+							reader.check();
+							throw new IllegalStateException("Context catalog shortened within a pinned snapshot");
+						}
+						indexed.next();
+						indexedPosition++;
+					}
+					Resource name = nextIndexed();
+					if (name != null) {
+						// The first scan stays lazy. When a fresh cursor had to reread a prefix of N
+						// names, replenish it to 2N while the cursor is positioned there. Another
+						// short scan can only repeat that work after crossing the larger prefix.
+						long end = 2L * position;
+						position++;
+						while (extendingReopenedPrefix && names != null && !complete && indexedPosition < end
+								&& !isCancellationRequested()) {
+							checkCatalogProgress();
+							if (nextIndexed() == null) {
+								break;
+							}
+						}
+					}
+					return isCancellationRequested() ? null : name;
+				}
+
+				private void checkCatalogProgress() {
+					reader.check();
+					LmdbNativeProbeDeadline.poll(indexedPosition);
+				}
+
+				private Resource nextIndexed() {
+					if (!indexed.hasNext()) {
+						reader.check();
+						synchronized (CachedContextCatalog.this) {
+							var prefix = names;
+							if (prefix != null && prefix.size() == indexedPosition) {
+								complete = true;
+							}
+						}
+						return null;
+					}
+					Resource name = indexed.next();
+					int ordinal = indexedPosition++;
+					return names == null ? name : retain(ordinal, name);
+				}
+
+				@Override
+				protected boolean forwardCancellation() {
+					return true; // The reader polls the request between indexed entries.
+				}
+
+				@Override
+				protected void handleClose() {
+					if (indexed != null) {
+						indexed.close();
+					}
+				}
+			};
+		}
+
+		private synchronized Resource retain(int position, Resource name) {
+			var prefix = names;
+			if (prefix == null) {
+				return name;
+			}
+			if (position < prefix.size()) {
+				return prefix.get(position);
+			}
+			RdfTermKey key = RdfTermKey.of(name);
+			long bytes = 96L + 2L * key.lexicalLength();
+			if (credit < bytes) {
+				long needed = bytes - credit;
+				long request = Math.max(needed, Math.min(4096L, position * 96L));
+				if (memory.tryGrowIfAvailable(request)) {
+					credit += request;
+				} else if (request > needed && memory.tryGrowIfAvailable(needed)) {
+					credit += needed;
+				} else {
+					close();
+					return name;
+				}
+			}
+			credit -= bytes;
+			Resource detached = (Resource) key.toValue();
+			prefix.add(detached);
+			return detached;
+		}
+
+		@Override
+		public void close() {
+			names = null;
+			if (memory != null) {
+				memory.close();
+			}
+		}
+	}
+
+	LmdbNativeStringMatcher stringMatcher(LmdbNativeStringMatcher.Recipe recipe) {
+		// A matcher's immutable pattern is shared across workers and released with the query's native states.
+		// Only the first evaluation needs the synchronized state initialization path.
+		NativeExecutionContext owner = queryScopeOwner;
+		LmdbNativeStringMatcher prepared = owner.publishedNativeState(recipe);
+		return prepared == null ? owner.initializeNativeState(recipe, () -> recipe.prepare(owner.memoryLedger()))
+				: prepared;
+	}
+
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet projectedQueryBase) {
 		this(parent, projectedQueryBase, true);
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent, BindingSet input, boolean shareTermSpace) {
 		this.queryScopeOwner = parent.queryScopeOwner;
+		this.entry = parent.entry;
 		this.cancellation = new NativeCancellationToken(parent.cancellation);
 		this.queryFrameOwner = this;
 		this.termOwner = shareTermSpace ? parent.termOwner : this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
+		this.memoryOnlyRuntimeValues = false;
+		this.runtimeValueLedger = null;
 		this.queryBase = NativeEntryBindings.snapshot(input);
 	}
 
@@ -526,6 +803,9 @@ final class NativeExecutionContext implements AutoCloseable {
 				context = genericContext;
 				if (context == null) {
 					context = factory.get();
+					if (context instanceof EvaluationScopedQueryEvaluationContext scoped) {
+						scoped.installMemoryScope(memoryScope());
+					}
 					installRegistrar(context);
 					// Do not publish a context until its query-scope registrar is installed. Concurrent fast-path
 					// readers
@@ -538,7 +818,8 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	/** Shares query scalar state while retaining the exact structural context of this compiled subtree. */
-	QueryEvaluationContext genericContext(QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy) {
+	EvaluationScopedQueryEvaluationContext genericContext(QueryEvaluationContext structural,
+			LmdbNativeEvaluationStrategy strategy) {
 		if (queryScopeOwner != this) {
 			return queryScopeOwner.genericContext(structural, strategy);
 		}
@@ -546,7 +827,7 @@ final class NativeExecutionContext implements AutoCloseable {
 			if (closed) {
 				throw new IllegalStateException("execution context is closed");
 			}
-			QueryEvaluationContext existing = genericContexts.get(structural);
+			EvaluationScopedQueryEvaluationContext existing = genericContexts.get(structural);
 			if (existing != null) {
 				return existing;
 			}
@@ -555,7 +836,7 @@ final class NativeExecutionContext implements AutoCloseable {
 			if (!(shared instanceof EvaluationScopedQueryEvaluationContext scoped)) {
 				throw new IllegalStateException("generic query scope must preserve structural views");
 			}
-			QueryEvaluationContext view = scoped.withStructuralContext(structural);
+			EvaluationScopedQueryEvaluationContext view = scoped.withStructuralContext(structural);
 			genericContexts.put(structural, view);
 			return view;
 		}
@@ -564,6 +845,49 @@ final class NativeExecutionContext implements AutoCloseable {
 	/** Returns the already-created query scope without allocating one for a worker that cannot supply its factory. */
 	QueryEvaluationContext genericContextOrNull() {
 		return queryScopeOwner == this ? genericContext : queryScopeOwner.genericContextOrNull();
+	}
+
+	void initializeHostedScope(QueryEvaluationContext structural, LmdbNativeEvaluationStrategy strategy) {
+		genericContext(structural, strategy);
+		hostedExecutionIdentity = structural.getExecutionIdentity();
+	}
+
+	boolean hosts(QueryEvaluationContext context) {
+		return hostedExecutionIdentity != null && hostedExecutionIdentity == context.getExecutionIdentity();
+	}
+
+	/** Prepared operators in one query share a structural identity but have distinct entry points. */
+	static final class PreparedEntry {
+		private final Object identity;
+
+		PreparedEntry(QueryEvaluationContext context) {
+			identity = context.getExecutionIdentity();
+		}
+	}
+
+	/** A low-level coordinator can quote a lexical child before a prepared root has opened. */
+	<T> T withLexicalScope(QueryEvaluationContext context, Supplier<T> action) {
+		if (entry != null || context == null) {
+			return action.get();
+		}
+		return ScopedValue.where(LEXICAL_EXECUTION_IDENTITY, context.getExecutionIdentity()).call(action::get);
+	}
+
+	boolean sharesQueryScope(PreparedEntry child) {
+		// Re-entering the very step that opened this evaluation starts a new invocation of the retained plan.
+		if (entry == child) {
+			return false;
+		}
+		if (entry != null && entry.identity == child.identity) {
+			return true;
+		}
+		if (entry == null && LEXICAL_EXECUTION_IDENTITY.isBound()
+				&& LEXICAL_EXECUTION_IDENTITY.get() == child.identity) {
+			return true;
+		}
+		// Subplans prepared lazily against an evaluation-local view use that view's execution identity.
+		QueryEvaluationContext scope = genericContextOrNull();
+		return scope != null && scope.getExecutionIdentity() == child.identity;
 	}
 
 	/**
@@ -649,8 +973,24 @@ final class NativeExecutionContext implements AutoCloseable {
 		return (T) genericSteps.computeIfAbsent(descriptor, d -> d.prepare(factory));
 	}
 
-	@SuppressWarnings("unchecked")
 	<T> T nativeState(Object plan, Supplier<T> factory) {
+		T existing = publishedNativeState(plan);
+		return existing == null ? initializeNativeState(plan, factory) : existing;
+	}
+
+	@SuppressWarnings("unchecked")
+	private <T> T publishedNativeState(Object plan) {
+		// The concurrent map publishes initialized state. Check for terminal close after the read.
+		// As on the initialization path, the caller's execution scope owns the lifetime of the result.
+		Object existing = nativeStates.get(plan);
+		if (closed) {
+			throw new IllegalStateException("execution context is closed");
+		}
+		return (T) existing;
+	}
+
+	@SuppressWarnings("unchecked")
+	private <T> T initializeNativeState(Object plan, Supplier<T> factory) {
 		NativeStateInitialization initialization;
 		boolean create;
 		Set<Object> initializing = initializingNativeStates.get();
@@ -817,7 +1157,7 @@ final class NativeExecutionContext implements AutoCloseable {
 		if (!queryScopeOwner.queryScopedValues.isEmpty()) {
 			RdfTermKey key = spelling != null ? spelling : RdfTermKey.of(value);
 			Value representative = queryScopeOwner.queryScopedValues.get(key);
-			if (representative != null) {
+			if (representative != null && NativeRuntimeValueTable.sameSpelling(value, representative)) {
 				value = representative;
 				preserveRepresentative = true;
 			}
@@ -841,7 +1181,7 @@ final class NativeExecutionContext implements AutoCloseable {
 				table = runtimeValues;
 				if (table == null) {
 					runtimeValues = table = new NativeRuntimeValueTable(nextId, runtimeValueBudget(), cancellation,
-							this::authoritativeQueryScopedValue);
+							this::authoritativeQueryScopedValue, memoryOnlyRuntimeValues);
 				}
 			}
 		}
@@ -857,7 +1197,8 @@ final class NativeExecutionContext implements AutoCloseable {
 			synchronized (runtimeValuesLock) {
 				budget = runtimeValueBudget;
 				if (budget == null) {
-					runtimeValueBudget = budget = NativeRuntimeValueTable.Budget.configured(memoryLedger());
+					runtimeValueBudget = budget = NativeRuntimeValueTable.Budget
+							.configured(runtimeValueLedger == null ? memoryLedger() : runtimeValueLedger);
 				}
 			}
 		}
@@ -900,6 +1241,10 @@ final class NativeExecutionContext implements AutoCloseable {
 		NativeRuntimeValueTable table = runtimeValues;
 		return (table != null && table.contains(id)) || (queryScopeOwner.hasQueryScopedStoreValues
 				&& queryScopeOwner.queryScopedStoreValuesById.containsKey(id));
+	}
+
+	boolean mayShadowProjectedStoreValues() {
+		return termOwner.runtimeValues != null || queryScopeOwner.hasQueryScopedStoreValues;
 	}
 
 	/** Metadata-only diagnostics; no scan or materialization of retained terms. */
@@ -945,7 +1290,8 @@ final class NativeExecutionContext implements AutoCloseable {
 			return value;
 		}
 		Value representative = queryScopeOwner.queryScopedValues.get(RdfTermKey.of(value));
-		return representative != null ? representative : value;
+		return representative != null && NativeRuntimeValueTable.sameSpelling(value, representative) ? representative
+				: value;
 	}
 
 	long nextLogicalSolutionIdentity() {
@@ -958,30 +1304,34 @@ final class NativeExecutionContext implements AutoCloseable {
 		return nextSolutionId.getAndIncrement();
 	}
 
-	BNode getOrCreateBNode(long solutionIdentity, String label) {
-		if (queryScopeOwner != this) {
-			return queryScopeOwner.getOrCreateBNode(solutionIdentity, label);
-		}
+	BNode getOrCreateBNode(long solutionIdentity, String label, QueryEvaluationContext structural) {
+		return queryScopeOwner.labelledBNode(new BNodeKey(solutionIdentity, label), structural);
+	}
+
+	private synchronized BNode labelledBNode(BNodeKey key, QueryEvaluationContext structural) {
 		if (closed) {
 			throw new IllegalStateException("execution context is closed");
 		}
-		BNodeKey key = new BNodeKey(solutionIdentity, label);
-		return labeledBNodes.computeIfAbsent(key, ignored -> newBNode(label));
+		if (labeledBNodes == null) {
+			labeledBNodes = new HashMap<>();
+		}
+		return labeledBNodes.computeIfAbsent(key, ignored -> allocateBNode(structural));
 	}
 
-	BNode createBNode() {
-		if (queryScopeOwner != this) {
-			return queryScopeOwner.createBNode();
-		}
+	BNode createBNode(QueryEvaluationContext structural) {
+		return queryScopeOwner.allocateBNode(structural);
+	}
+
+	private synchronized BNode allocateBNode(QueryEvaluationContext structural) {
 		if (closed) {
 			throw new IllegalStateException("execution context is closed");
 		}
-		return newBNode("native");
-	}
-
-	private BNode newBNode(String prefix) {
-		return SimpleValueFactory.getInstance()
-				.createBNode(prefix + "_" + executionId + "_" + nextBNodeId.getAndIncrement());
+		if (blankNodes == null) {
+			blankNodes = genericContext(() -> new EvaluationScopedQueryEvaluationContext(structural))
+					.getBlankNodeAllocationScope();
+			blankNodes.reserve(queryBase);
+		}
+		return blankNodes.createBNode(SimpleValueFactory.getInstance());
 	}
 
 	int internedCount() {
@@ -1195,13 +1545,15 @@ final class NativeExecutionContext implements AutoCloseable {
 			if (genericContext instanceof EvaluationScopedQueryEvaluationContext scoped) {
 				scoped.clearQueryScopedValueRegistrar();
 			}
-			labeledBNodes.clear();
+			labeledBNodes = null;
+			blankNodes = null;
 		}
 		if (queryFrameOwner == this) {
 			genericSteps.clear();
 			queryBase = null;
 			evaluationSource = null;
 		}
+		hostedExecutionIdentity = null;
 		if (queryScopeOwner == this) {
 			genericContext = null;
 			genericContexts.clear();

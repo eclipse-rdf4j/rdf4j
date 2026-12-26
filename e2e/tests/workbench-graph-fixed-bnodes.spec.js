@@ -190,9 +190,10 @@ test('Find uses the fixed blank reference as a SPARQL resource operand', async (
     await loadGraph(page);
     const find = page.getByRole('combobox', { name: 'Find a node, or search the repository' });
     await find.fill('<_:alice>');
-    const repositorySearch = page.getByRole('option', { name: /Search the repository for “<_:alice>”/ });
+    const repositorySearch = page.getByRole('button', { name: 'Load this resource', exact: true });
     await expect(repositorySearch).toBeVisible();
     await repositorySearch.click();
+    await expect(find).toBeFocused();
 
     await expect.poll(() => postedQueries.some((query) => /VALUES \?source\s*\{\s*<_:alice>\s*\}/.test(query))).toBe(true);
     const searchQuery = postedQueries.find((query) => /VALUES \?source\s*\{\s*<_:alice>\s*\}/.test(query));

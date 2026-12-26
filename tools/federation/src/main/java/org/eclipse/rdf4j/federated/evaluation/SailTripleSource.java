@@ -84,7 +84,8 @@ public class SailTripleSource extends TripleSourceBase {
 		Value objValue = QueryAlgebraUtil.getVarValue(stmt.getObjectVar(), bindings);
 
 		EndpointIdentity identity = new EndpointIdentity(endpoint, queryInfo);
-		if (identity.isForeignLocalValue(subjValue) || identity.isForeignLocalValue(objValue)) {
+		if (subjValue != null && !(subjValue instanceof Resource) || predValue != null && !(predValue instanceof IRI)
+				|| identity.isForeignLocalValue(subjValue) || identity.isForeignLocalValue(objValue)) {
 			return new EmptyIteration<>();
 		}
 		Resource subject = (Resource) identity.outgoing(subjValue);
@@ -104,11 +105,6 @@ public class SailTripleSource extends TripleSourceBase {
 				repoResult = conn.getStatements(subject, (IRI) predValue, object,
 						queryInfo.getIncludeInferred(), contexts);
 
-				// XXX implementation remark and TODO taken from Sesame
-				// The same variable might have been used multiple times in this
-				// StatementPattern, verify value equality in those cases.
-
-				// an iterator that converts the statements to var bindings
 				resultHolder
 						.set(identity.incoming(new StatementConversionIteration(repoResult, bindings, stmt), bindings));
 

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Bounded newest-version-wins merge of one node-predicate projection row and its visible immutable delta rows.
@@ -30,7 +31,7 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 
 	private final LmdbInMemoryAdjacencyIndex base;
 	private final LmdbAdjacencyPredicateCatalog predicateCatalog;
-	private final ImmutablePagedQuadCsfIndex.RowCursor baseRow = new ImmutablePagedQuadCsfIndex.RowCursor();
+	private final ImmutablePagedQuadCsfIndex.RowCursor baseRow;
 	private final LmdbAdjacencyLookupContext baseSearchContext = new LmdbAdjacencyLookupContext();
 	private final LmdbAdjacencyDeltaGeneration[] generations;
 	private final int[] generationSourceIndexes;
@@ -40,6 +41,7 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 	private final long node;
 	private final long basePredicateCount;
 	private final LmdbDirectNodeIterator.InconsistencyListener inconsistencyListener;
+	private final Runnable cancellationPoll;
 
 	private long basePredicateIndex;
 	private long baseChunkStart;
@@ -52,6 +54,11 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 
 	LmdbNodePredicateRowCursor(LmdbAdjacencyReadView view, int plane, long node,
 			LmdbDirectNodeIterator.InconsistencyListener inconsistencyListener) {
+		this(view, plane, node, inconsistencyListener, null);
+	}
+
+	LmdbNodePredicateRowCursor(LmdbAdjacencyReadView view, int plane, long node,
+			LmdbDirectNodeIterator.InconsistencyListener inconsistencyListener, Runnable cancellationPoll) {
 		LmdbAdjacencyPublishedState state = view.state();
 		this.base = state.base();
 		this.predicateCatalog = base.predicateCatalog();
@@ -59,40 +66,50 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 		this.plane = plane;
 		this.node = node;
 		this.inconsistencyListener = inconsistencyListener;
+		this.cancellationPoll = cancellationPoll;
+		this.baseRow = new ImmutablePagedQuadCsfIndex.RowCursor(cancellationPoll);
 
-		long localReference = projection.findLocalReference(plane, node, baseSearchContext.csfCursor());
-		if (localReference == 0L) {
-			basePredicateCount = 0L;
-		} else {
-			projection.resolve(localReference, baseRow);
-			basePredicateCount = baseRow.edgeCount();
-		}
+		try {
+			pollCancellation();
+			long localReference = projection.findLocalReference(plane, node, baseSearchContext.csfCursor());
+			if (localReference == 0L) {
+				basePredicateCount = 0L;
+			} else {
+				projection.resolve(localReference, baseRow);
+				basePredicateCount = baseRow.edgeCount();
+			}
 
-		LmdbAdjacencyOverlaySet overlays = state.overlays();
-		int retained = overlays == null ? 0 : overlays.generationCount();
-		int applicable = 0;
-		for (int i = 0; i < retained; i++) {
-			if (overlays.generation(i).revision() <= view.snapshotRevision()) {
-				applicable++;
+			LmdbAdjacencyOverlaySet overlays = state.overlays();
+			int retained = overlays == null ? 0 : overlays.generationCount();
+			int applicable = 0;
+			for (int i = 0; i < retained; i++) {
+				pollCancellation();
+				if (overlays.generation(i).revision() <= view.snapshotRevision()) {
+					applicable++;
+				}
 			}
-		}
-		generations = new LmdbAdjacencyDeltaGeneration[applicable];
-		generationSourceIndexes = new int[applicable];
-		generationPositions = new int[applicable];
-		generationEnds = new int[applicable];
-		int slot = 0;
-		for (int i = 0; i < retained; i++) {
-			LmdbAdjacencyDeltaGeneration generation = overlays.generation(i);
-			if (generation.revision() > view.snapshotRevision()) {
-				continue;
+			generations = new LmdbAdjacencyDeltaGeneration[applicable];
+			generationSourceIndexes = new int[applicable];
+			generationPositions = new int[applicable];
+			generationEnds = new int[applicable];
+			int slot = 0;
+			for (int i = 0; i < retained; i++) {
+				pollCancellation();
+				LmdbAdjacencyDeltaGeneration generation = overlays.generation(i);
+				if (generation.revision() > view.snapshotRevision()) {
+					continue;
+				}
+				long range = generation.nodeRange(node, plane);
+				generations[slot] = generation;
+				// Kernel source zero is the base; retained generation i occupies source i + 1.
+				generationSourceIndexes[slot] = i + 1;
+				generationPositions[slot] = (int) (range >>> 32);
+				generationEnds[slot] = (int) range;
+				slot++;
 			}
-			long range = generation.nodeRange(node, plane);
-			generations[slot] = generation;
-			// Kernel source zero is the base; retained generation i occupies source i + 1.
-			generationSourceIndexes[slot] = i + 1;
-			generationPositions[slot] = (int) (range >>> 32);
-			generationEnds[slot] = (int) range;
-			slot++;
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeCursor(baseSearchContext, failure);
+			throw failure;
 		}
 	}
 
@@ -100,6 +117,7 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 	boolean advance() {
 		ensureOpen();
 		while (true) {
+			pollCancellation();
 			long basePredicate = basePredicateIndex < basePredicateCount ? basePredicateAt(basePredicateIndex) : -1L;
 			if (basePredicate != -1L) {
 				addWork();
@@ -107,6 +125,7 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 			long chosen = basePredicate;
 			boolean any = basePredicate != -1L;
 			for (int i = 0; i < generations.length; i++) {
+				pollCancellation();
 				if (generationPositions[i] < generationEnds[i]) {
 					addWork();
 					long candidate = generations[i].rowPredicateAt(generationPositions[i]);
@@ -124,6 +143,7 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 			boolean tombstone = false;
 			long resolvedRun = 0L;
 			for (int i = generations.length - 1; i >= 0; i--) {
+				pollCancellation();
 				if (generationPositions[i] < generationEnds[i]
 						&& generations[i].rowPredicateAt(generationPositions[i]) == chosen) {
 					addWork();
@@ -186,6 +206,12 @@ final class LmdbNodePredicateRowCursor implements AutoCloseable {
 	private void addWork() {
 		if (work != Long.MAX_VALUE) {
 			work++;
+		}
+	}
+
+	private void pollCancellation() {
+		if (cancellationPoll != null) {
+			cancellationPoll.run();
 		}
 	}
 

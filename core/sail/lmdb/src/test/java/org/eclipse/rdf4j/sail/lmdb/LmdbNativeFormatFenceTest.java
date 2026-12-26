@@ -27,6 +27,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_put;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,7 +45,9 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
@@ -55,6 +58,70 @@ class LmdbNativeFormatFenceTest {
 
 	@TempDir
 	Path directory;
+
+	private static List<Arguments> rawBulkObjects() {
+		// Each pair straddles a datatype boundary. The invalid payload still fits the physical ID.
+		return List.of(
+				Arguments.of("statement", ValueIds.T_POSITIVE_INTEGER, 2L, 0L),
+				Arguments.of("encoded", ValueIds.T_UNSIGNEDINT, 0x1_ffff_fffeL, 0x2_0000_0000L),
+				Arguments.of("term-index", ValueIds.T_ORD_NEGATIVE_INTEGER, ValueIds.ORDERED_BIAS - 1,
+						ValueIds.ORDERED_BIAS),
+				Arguments.of("statement", ValueIds.T_BYTE, 255L, 256L),
+				Arguments.of("encoded", ValueIds.T_ORD_BYTE, ValueIds.ORDERED_BIAS - 128, ValueIds.ORDERED_BIAS - 129),
+				Arguments.of("term-index", ValueIds.T_SHORT, 65_535L, 65_537L),
+				Arguments.of("terms", ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + Integer.MAX_VALUE,
+						ValueIds.ORDERED_BIAS + Integer.MAX_VALUE + 1),
+				Arguments.of("terms", ValueIds.T_UNSIGNEDBYTE, 255L, 256L));
+	}
+
+	@ParameterizedTest
+	@MethodSource("rawBulkObjects")
+	void rawBulkObjectsMustMeetCurrentIntegerRanges(String route, int tag, long valid, long invalid) throws Exception {
+		appendObject(directory.resolve("valid"), route, ValueIds.createId(tag, valid));
+		assertThatThrownBy(() -> appendObject(directory.resolve("invalid"), route, ValueIds.createId(tag, invalid)))
+				.isInstanceOf(IOException.class)
+				.hasMessageContaining("inline integer");
+	}
+
+	private static void appendObject(Path target, String route, long object) throws IOException {
+		long subject = ValueIds.createId(ValueIds.T_URI, 1);
+		long predicate = ValueIds.createId(ValueIds.T_URI, 2);
+		long term = ValueIds.createId(ValueIds.T_TRIPLE, 3);
+		LmdbStoreConfig config = config().setInlineLiterals(true)
+				.setOrderedNumericIds(ValueIds.isOrderedInteger(object));
+		try (LmdbNativeBulkStore store = new LmdbNativeBulkStore(target, config)) {
+			store.appendValueRecords(() -> null, 1, 1024L);
+			switch (route) {
+			case "statement" ->
+				store.appendExplicitIndex("posc", oneQuad(predicate, object, subject, 0)::next, 1, 1024L);
+			case "encoded" -> {
+				byte[] key = TripleIndex.encodeKey("posc", subject, predicate, object, 0);
+				byte[] quad = ByteBuffer.allocate(4 * Long.BYTES)
+						.putLong(subject)
+						.putLong(predicate)
+						.putLong(object)
+						.putLong(0)
+						.array();
+				var records = List.of(new ValueStore.BulkRecord(key, quad)).iterator();
+				store.appendExplicitEncodedIndex("posc", () -> records.hasNext() ? records.next() : null, 1, 1024L);
+			}
+			case "term-index" -> store.appendTripleTermIndex("cspo", oneQuad(term, subject, predicate, object), 1);
+			case "terms" -> store.appendTripleTerms(oneQuad(subject, predicate, object, term), 1);
+			default -> throw new AssertionError(route);
+			}
+		}
+	}
+
+	private static ValueStore.BulkLongQuadSource oneQuad(long... quad) {
+		var rows = List.of(quad).iterator();
+		return result -> {
+			if (!rows.hasNext()) {
+				return false;
+			}
+			System.arraycopy(rows.next(), 0, result, 0, 4);
+			return true;
+		};
+	}
 
 	@Test
 	void newGenerationFencePrecedesDeferredBulkDictionaryWrites() throws Exception {
@@ -68,7 +135,7 @@ class LmdbNativeFormatFenceTest {
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
 			assertThat(fence)
 					.as("the native catalog must identify its writer before the first bulk record")
-					.containsExactly((byte) 7);
+					.containsExactly((byte) 8);
 		} finally {
 			values.close();
 		}
@@ -77,12 +144,12 @@ class LmdbNativeFormatFenceTest {
 	@Test
 	void newFenceSurvivesClearGcAndReopen() throws Exception {
 		createStore(true);
-		assertThat(readFence()).containsExactly((byte) 7);
+		assertThat(readFence()).containsExactly((byte) 8);
 		writeMetadata((byte) 127, new byte[] { 42 });
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		store.init();
 		store.shutDown();
-		assertThat(readFence()).containsExactly((byte) 7);
+		assertThat(readFence()).containsExactly((byte) 8);
 		assertThat(readMetadata((byte) 127)).containsExactly((byte) 42);
 	}
 
@@ -107,7 +174,7 @@ class LmdbNativeFormatFenceTest {
 			assertThat(values.getValue(id)).isEqualTo(node);
 			assertThat(values.getId(node, false)).isEqualTo(id);
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
-			assertThat(fence).containsExactly((byte) 7);
+			assertThat(fence).containsExactly((byte) 8);
 		} finally {
 			values.close();
 		}
@@ -120,9 +187,9 @@ class LmdbNativeFormatFenceTest {
 		try {
 			ValueStore values = (ValueStore) store.getValueFactory();
 			assertThat(values.getFormat().usesCoreDatatypeLiteralReferences()).isTrue();
-			assertThat(values.getFormat().getVersion()).isEqualTo(7);
+			assertThat(values.getFormat().getVersion()).isEqualTo(8);
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
-			assertThat(fence).containsExactly((byte) 7);
+			assertThat(fence).containsExactly((byte) 8);
 			var literal = SimpleValueFactory.getInstance().createLiteral("fresh prepared dictionary identity");
 			values.startTransaction(true);
 			ValueStore.FreshValueSession session = values.startFreshValueSessionIfEmpty();
@@ -155,8 +222,8 @@ class LmdbNativeFormatFenceTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false,-1", "true,-1", "false,2", "true,2", "false,6", "true,6", "false,8", "true,8", "false,99",
-			"true,99" })
+	@CsvSource({ "false,-1", "true,-1", "false,2", "true,2", "false,6", "true,6", "false,7", "true,7",
+			"false,9", "true,9", "false,99", "true,99" })
 	void missingOrInconsistentNativeFenceRejectsBeforeMutation(boolean clear, int marker) throws Exception {
 		createStore(clear);
 		writeMetadata(FORMAT_KEY,
@@ -165,7 +232,7 @@ class LmdbNativeFormatFenceTest {
 	}
 
 	@Test
-	void formatSevenNativeCatalogCannotBeRelabeledLegacy() throws Exception {
+	void currentFormatNativeCatalogCannotBeRelabeledLegacy() throws Exception {
 		createStore(false);
 		writeLegacyProperties();
 		Files.delete(directory.resolve("lmdbrdf.ver"));
@@ -173,7 +240,7 @@ class LmdbNativeFormatFenceTest {
 	}
 
 	@Test
-	void existingFormatSevenCannotRecreateMissingNativeGeneration() throws Exception {
+	void currentFormatCannotRecreateMissingNativeGeneration() throws Exception {
 		createStore(true);
 		Files.delete(directory.resolve("values/data.mdb"));
 		byte[] properties = Files.readAllBytes(directory.resolve("store.properties"));

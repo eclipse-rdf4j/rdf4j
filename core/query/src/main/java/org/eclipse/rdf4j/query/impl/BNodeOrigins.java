@@ -27,7 +27,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
  */
 @InternalUseOnly
 public final class BNodeOrigins {
-	public static final int MAX_CACHED_LOOKUPS = 65_536;
+	private static final int MAX_CACHED_LOOKUPS = 65_536;
 	private final ValueFactory factory;
 	private final Map<String, Boolean> stored = new LinkedHashMap<>(256, 0.75f, true) {
 		private static final long serialVersionUID = 1L;

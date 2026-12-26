@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -63,18 +62,18 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 	private static final int GROUPS = 48;
 	private static final long ROWS_PER_GROUP = 2L;
 	private static final long PREDICATE = 77L;
-	private static final long REPLAY_LIMIT = 16_384L;
+	private static final long GROUP_LIMIT = 16_384L;
 	private static final String ADJACENCY_ENABLED_PROPERTY = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled";
 
 	@ParameterizedTest(name = "grouped adjacency output is bounded for root field {0}")
 	@MethodSource("directions")
-	void directionalGroupedOutputSpillsWhileThePrefixSourceIsAdvanced(Direction direction) throws Exception {
+	void directionalGroupedOutputStaysInMemoryWhileThePrefixSourceIsAdvanced(Direction direction) throws Exception {
 		String oldAggregate = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		String oldReplayLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		String oldGroupLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
 		System.setProperty(ADJACENCY_ENABLED_PROPERTY, "true");
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(REPLAY_LIMIT));
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(GROUP_LIMIT));
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		try (Fixture fixture = new Fixture(direction, -1)) {
 			Set<String> originalSpills = resultSpills();
@@ -86,7 +85,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 
 			List<BindingSet> results = fixture.plan.evaluate(fixture.owner, row);
 			assertNotNull(results, "the admitted prefix source must produce the grouped result");
-			Set<String> liveSpills = difference(resultSpills(), originalSpills);
+			assertEquals(originalSpills, resultSpills(), "a live replay must stay in memory");
 			List<String> actual = bindings(results, direction.bindingName);
 			List<String> expected = expectedBindings(direction);
 			long retained = fixture.ledger.usedBytes() - baseline;
@@ -103,18 +102,17 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 			assertEquals(1, fixture.cursorCloses.get(), "the source cursor closes once after output production");
 			assertTrue(fixture.peakLedgerBytes.get() > baseline,
 					"the output reservation must become visible before the source cursor reaches EOF");
-			assertTrue(retained > 0L,
-					"the returned full-RDF output retains bounded memory or spill ownership while it is live");
+			assertTrue(retained > GROUP_LIMIT,
+					"the query ledger accounts for the full RDF payload beyond the group limit");
 			assertTrue(retained <= fixture.ledger.maxBytes(), "result ownership stays inside the query byte limit");
 			assertTrue(replayOwned,
 					"a multi-group result must expose closeable bounded replay ownership, not an untracked ArrayList");
-			assertFalse(liveSpills.isEmpty(), "long RDF group values must force the bounded result replay to spill");
 			assertEquals(baseline, fixture.ledger.usedBytes(), "closing the result releases its ledger reservation");
-			assertEquals(originalSpills, resultSpills(), "closing the result removes every result-replay spill file");
+			assertEquals(originalSpills, resultSpills(), "closing replay must not create any files");
 			row.closeDecodedInputs();
 		} finally {
 			restore(ADJACENCY_ENABLED_PROPERTY, oldAggregate);
-			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldReplayLimit);
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldGroupLimit);
 			LmdbNativeHashJoin.queryMemoryOverride = oldManager;
 		}
 		assertEquals(0L, manager.usedBytes(), "the whole isolated execution must release all query memory");
@@ -123,11 +121,11 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 	@Test
 	void failedPrefixScanClosesItsCursorAndReleasesPartialOutput() throws Exception {
 		String oldAggregate = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		String oldReplayLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		String oldGroupLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
 		System.setProperty(ADJACENCY_ENABLED_PROPERTY, "true");
-		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(REPLAY_LIMIT));
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(GROUP_LIMIT));
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		try (Fixture fixture = new Fixture(new Direction(TripleIndex.SUBJ_IDX, "s", 0), 20)) {
 			Set<String> originalSpills = resultSpills();
@@ -142,11 +140,11 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 			assertEquals(1, fixture.cursorCloses.get(), "the failed source cursor still closes exactly once");
 			assertEquals(baseline, fixture.ledger.usedBytes(),
 					"failed materialization releases every partial result claim");
-			assertEquals(originalSpills, resultSpills(), "failed materialization removes every partial spill file");
+			assertEquals(originalSpills, resultSpills(), "failed materialization must not create any files");
 			row.closeDecodedInputs();
 		} finally {
 			restore(ADJACENCY_ENABLED_PROPERTY, oldAggregate);
-			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldReplayLimit);
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldGroupLimit);
 			LmdbNativeHashJoin.queryMemoryOverride = oldManager;
 		}
 		assertEquals(0L, manager.usedBytes(), "failure cleanup leaves no query-memory reservation");
@@ -155,7 +153,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 	@Test
 	void variablePredicateObjectDistinctAccountsItsCatalogAndPrimitiveMergeHeads() throws Exception {
 		String oldAggregate = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		String oldReplayLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		String oldGroupLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(8_192L, 8_192L);
 		System.setProperty(ADJACENCY_ENABLED_PROPERTY, "true");
@@ -210,7 +208,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 			row.closeDecodedInputs();
 		} finally {
 			restore(ADJACENCY_ENABLED_PROPERTY, oldAggregate);
-			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldReplayLimit);
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldGroupLimit);
 			LmdbNativeHashJoin.queryMemoryOverride = oldManager;
 		}
 		assertEquals(0L, manager.usedBytes(), "the canonical variable-p query releases the complete test ledger");
@@ -219,7 +217,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 	@Test
 	void partialPredicateMergeOpenClosesEveryCursorAndRetainsTheOpenFailure() throws Exception {
 		String oldAggregate = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		String oldReplayLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		String oldGroupLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(8_192L, 8_192L);
 		System.setProperty(ADJACENCY_ENABLED_PROPERTY, "true");
@@ -249,7 +247,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 			row.closeDecodedInputs();
 		} finally {
 			restore(ADJACENCY_ENABLED_PROPERTY, oldAggregate);
-			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldReplayLimit);
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldGroupLimit);
 			LmdbNativeHashJoin.queryMemoryOverride = oldManager;
 		}
 		assertEquals(0L, manager.usedBytes(), "partial-open failure leaves no query-memory reservation");
@@ -258,7 +256,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 	@Test
 	void partialPredicateMergeOpenPreservesPrimaryWhenCursorCloseThrowsTheSameFailure() throws Exception {
 		String oldAggregate = System.getProperty(ADJACENCY_ENABLED_PROPERTY);
-		String oldReplayLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		String oldGroupLimit = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
 		LmdbQueryMemoryManager oldManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(8_192L, 8_192L);
 		System.setProperty(ADJACENCY_ENABLED_PROPERTY, "true");
@@ -284,7 +282,7 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 			row.closeDecodedInputs();
 		} finally {
 			restore(ADJACENCY_ENABLED_PROPERTY, oldAggregate);
-			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldReplayLimit);
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, oldGroupLimit);
 			LmdbNativeHashJoin.queryMemoryOverride = oldManager;
 		}
 		assertEquals(0L, manager.usedBytes(), "same-exception cleanup leaves no query-memory reservation");
@@ -322,12 +320,6 @@ class NativeAdjacencyAggregateOutputMemoryTest {
 					.filter(name -> name.startsWith("rdf4j-lmdb-result-") && name.endsWith(".spill"))
 					.collect(java.util.stream.Collectors.toCollection(TreeSet::new));
 		}
-	}
-
-	private static Set<String> difference(Set<String> current, Set<String> original) {
-		Set<String> added = new TreeSet<>(current);
-		added.removeAll(original);
-		return added;
 	}
 
 	private static void restore(String key, String value) {

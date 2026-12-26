@@ -22,9 +22,12 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ScalarExtensionSparqlRegressionTest {
 	private static final String PREFIXES = "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> "
+			+ "PREFIX textf:<http://rdf4j.org/function/text#> "
 			+ "PREFIX mathf:<http://rdf4j.org/function/math#> PREFIX dtf:<http://rdf4j.org/function/datetime#> "
 			+ "PREFIX strf:<http://rdf4j.org/function/string#> PREFIX jsonf:<http://rdf4j.org/function/json#> ";
 	private static SailRepository repository;
@@ -87,6 +90,54 @@ class ScalarExtensionSparqlRegressionTest {
 					.containsExactly("en", "en");
 			assertThat(rows).extracting(row -> row.getValue("part").stringValue()).containsExactly("a", "b");
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "mathf:sign(' 1 '^^xsd:integer)", "mathf:round(' 1.0 '^^xsd:decimal, 1)" })
+	void numericWhitespaceDoesNotAbortEvaluation(String expression) {
+		var rows = query("SELECT ?x WHERE { VALUES ?x { 1 2 } FILTER(" + expression + " = ?x) }");
+		assertThat(rows).extracting(row -> row.getValue("x").stringValue()).containsExactly("1");
+	}
+
+	@Test
+	void floatIsRoundedBeforeWidening() {
+		var rows = query("SELECT (mathf:acos(?x) AS ?a) WHERE { VALUES ?x { '1.00000001'^^xsd:float } }");
+		assertThat(rows).extracting(row -> ((Literal) row.getValue("a")).doubleValue()).containsExactly(0.0);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "+15:00", "+01:02:03", "+02:00" })
+	void invalidTimeZoneResultsLeaveOnlyThatExpressionUnbound(String zone) {
+		String instant = zone.equals("+02:00") ? "999999999-12-31T23:59:59Z" : "2024-01-01T00:00:00Z";
+		var rows = query("SELECT ?t WHERE { VALUES (?x ?z) { ('" + instant + "'^^xsd:dateTime '" + zone
+				+ "') ('2024-01-01T00:00:00Z'^^xsd:dateTime '+14:00') } BIND(dtf:atTimeZone(?x,?z) AS ?t) }");
+		assertThat(rows).extracting(row -> row.hasBinding("t") ? row.getValue("t").stringValue() : null)
+				.containsExactlyInAnyOrder(null, "2024-01-01T14:00:00+14:00");
+	}
+
+	@Test
+	void malformedJsonNumbersFailOnlyTheirOwnRows() {
+		var rows = query("SELECT ?doc WHERE { VALUES ?doc { '[01]' '[1.]' '[-.5]' '[1]' } "
+				+ "FILTER(BOUND(?doc) && jsonf:jsonValue(?doc,'$[0]') < 2) }");
+		assertThat(rows).extracting(row -> row.getValue("doc").stringValue()).containsExactly("[1]");
+	}
+
+	@Test
+	void quotedJsonPathMemberMayContainClosingBracket() {
+		var rows = query("""
+				SELECT (jsonf:jsonValue('{"a]b":1}', "$['a]b']") AS ?v)
+				       (jsonf:jsonExists('{}', "$['a','b']") AS ?union) WHERE {}
+				""");
+		assertThat(rows).singleElement().satisfies(row -> {
+			assertThat(row.hasBinding("union")).isFalse();
+			assertThat(row.getValue("v").stringValue()).isEqualTo("1");
+		});
+	}
+
+	@Test
+	void percentEscapeRequiresLiteralPercentAtEnd() {
+		var rows = query("SELECT ?x WHERE { VALUES ?x { 'a' 'a%' } FILTER(textf:ilike(?x,'a%%','%')) }");
+		assertThat(rows).extracting(row -> row.getValue("x").stringValue()).containsExactly("a%");
 	}
 
 	private static List<BindingSet> query(String sparql) {

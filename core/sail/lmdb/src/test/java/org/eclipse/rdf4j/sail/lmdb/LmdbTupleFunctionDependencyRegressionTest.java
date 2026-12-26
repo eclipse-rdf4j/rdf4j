@@ -55,6 +55,13 @@ class LmdbTupleFunctionDependencyRegressionTest {
 			String external = "(?start 2) arrf:generateSeries ?x . (?x 2) arrf:generateSeries ?y";
 			assertEquals(List.of("1,1", "1,2", "2,2"), rows(memory, external, true));
 			assertEquals(List.of("1,1", "1,2", "2,2"), rows(lmdb, external, true));
+			String repeated = """
+					VALUES (?x ?y) { (UNDEF "[2,2,3.0]") (2 "[2,2,3.0]") (1 "[2,2,3.0]") }
+					?y arrf:unnestWithOrdinality (?x ?x)
+					""";
+			List<String> matches = List.of("2,[2,2,3.0]", "2,[2,2,3.0]");
+			assertEquals(matches, rows(memory, repeated));
+			assertEquals(matches, rows(lmdb, repeated));
 		} finally {
 			lmdb.shutDown();
 			memory.shutDown();

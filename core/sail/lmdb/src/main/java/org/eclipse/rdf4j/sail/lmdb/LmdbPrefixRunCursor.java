@@ -18,6 +18,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 
 /**
  * Cursor that emits one representative statement for each matching prefix run.
@@ -115,6 +116,15 @@ public interface LmdbPrefixRunCursor extends AutoCloseable {
 		return quad()[field];
 	}
 
+	/**
+	 * After a successful {@link #next()}, consumes complete buffered {@code (group, distinct)} runs in the current
+	 * group. Leaves the current representative unchanged and the next uncounted run available to {@code next()}. A
+	 * return of zero leaves the cursor unchanged, including on implementations that cannot combine runs.
+	 */
+	default int countBufferedDistinctRuns(int groupField, int distinctField) {
+		return 0;
+	}
+
 	long runRowCount();
 
 	/**
@@ -181,7 +191,7 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 	private long[] stopPrefix;
 
 	LmdbPrefixRunIterator(LmdbPrefixRunPlan plan, Txn txnRef, long subj, long pred, long obj, long context,
-			boolean explicit, boolean countRunRows) throws IOException {
+			boolean explicit, boolean countRunRows, CursorCancellation cancellation) throws IOException {
 		this.plan = plan;
 		this.index = plan.index();
 		this.matchSubj = subj > 0 ? subj : -1;
@@ -190,7 +200,9 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 		this.matchContext = context >= 0 ? context : -1;
 		this.countRunRows = countRunRows;
 		boolean rangeSearch = index.getPatternScore(subj, pred, obj, context) > 0;
-		this.delegate = new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txnRef);
+		this.delegate = new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, null,
+				false,
+				null, null, cancellation);
 		LmdbPrefixRunPlan.OPENED.incrementAndGet();
 	}
 
@@ -220,6 +232,38 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 			countedRunRows += runRowCount;
 		}
 		return true;
+	}
+
+	@Override
+	public int countBufferedDistinctRuns(int groupField, int distinctField) {
+		if (exhausted || countRunRows || stopPrefix != null || batchIndex >= batchCount
+				|| !plan.matchesPrefixFields(groupField, distinctField)) {
+			return 0;
+		}
+		long group = quad[groupField];
+		int start = batchIndex * 4;
+		int end = batchCount * 4;
+		if (!delegateExhausted && batch[end - 4 + groupField] == group) {
+			// Leave the trailing run for next(): it may continue in the next batch and qualify for a skip-seek.
+			long tail = batch[end - 4 + distinctField];
+			do {
+				end -= 4;
+			} while (end > start && batch[end - 4 + groupField] == group && batch[end - 4 + distinctField] == tail);
+		}
+
+		int count = 0;
+		long previous = quad[distinctField];
+		int offset = start;
+		while (offset < end && batch[offset + groupField] == group) {
+			long distinct = batch[offset + distinctField];
+			if (distinct != previous) {
+				count++;
+				previous = distinct;
+			}
+			offset += 4;
+		}
+		batchIndex = offset / 4;
+		return count;
 	}
 
 	/** Offset of the next unconsumed row in {@link #batch}, refilling from the delegate, or -1 when exhausted. */

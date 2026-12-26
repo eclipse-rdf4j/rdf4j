@@ -13,9 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -31,41 +32,101 @@ class LmdbNativeStrategyProposalTest {
 
 	@BeforeEach
 	void isolateDefaultStartupCost() {
-		previousStartupCost = System.clearProperty(LmdbNativeStrategyProposal.PARALLEL_STARTUP_COST_PROPERTY);
+		previousStartupCost = System.clearProperty(LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY);
 	}
 
 	@AfterEach
 	void restoreStartupCost() {
 		if (previousStartupCost == null) {
-			System.clearProperty(LmdbNativeStrategyProposal.PARALLEL_STARTUP_COST_PROPERTY);
+			System.clearProperty(LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY);
 		} else {
-			System.setProperty(LmdbNativeStrategyProposal.PARALLEL_STARTUP_COST_PROPERTY, previousStartupCost);
+			System.setProperty(LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY, previousStartupCost);
 		}
 	}
 
 	@Test
 	void eightWorkerParallelProposalBeatsBatchForMillionRowOverlap() {
-		double batch = invokeDouble("batchCost", 1_000_000D, 1_000_000D);
-		double parallel = invokeDouble("parallelCost", 2_000_000D, 8);
+		double batch = LmdbNativeWork.batchCost(1_000_000D, 1_000_000D);
+		double parallel = LmdbNativeWork.parallelCost(2_000_000D, 8);
 
 		assertThat(batch).isEqualTo(2_000_000D);
 		assertThat(parallel).isEqualTo(262_500D);
-		assertThat(invokeChoice(batch, parallel)).isEqualTo("parallelPipelines");
 	}
 
 	@Test
 	void oneWorkerParallelProposalLosesToBatchForSameOverlap() {
-		double batch = invokeDouble("batchCost", 1_000_000D, 1_000_000D);
-		double parallel = invokeDouble("parallelCost", 2_000_000D, 1);
+		double batch = LmdbNativeWork.batchCost(1_000_000D, 1_000_000D);
+		double parallel = LmdbNativeWork.parallelCost(2_000_000D, 1);
 
 		assertThat(parallel).isEqualTo(2_012_500D);
-		assertThat(invokeChoice(batch, parallel)).isEqualTo("batch");
 	}
 
 	@Test
-	void aSingleProposalRetainsItsExistingStrategyTag() {
-		assertThat(invokeSingleChoice("batch", true, false)).isEqualTo("batch");
-		assertThat(invokeSingleChoice("parallelPipelines", false, true)).isEqualTo("parallelPipelines");
+	void completeCandidateRanksItsPhysicalQuote() {
+		var feature = LmdbNativeCostVector.Feature.GROUP_UPDATE;
+		var zero = LmdbNativeCostVector.zero();
+		var legacy = new LmdbNativeCostQuote(zero, LmdbNativeCostVector.point(feature, 10D), 90D, false, false);
+		var physical = NativePhysicalWorkQuote.of(zero, LmdbNativeCostVector.point(feature, 100D), 1D);
+		var proposal = new LmdbNativeStrategyProposal<>(() -> "physical", 100D, "nestedLoop", () -> {
+		}).withCostQuote(legacy).withPhysicalQuote(physical);
+
+		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+		assertThat(candidate.physical()).isEqualTo(LmdbNativeCandidate.PhysicalEvidence.COMPLETE);
+		assertThat(candidate.quote()).isEqualTo(physical.quote());
+		assertThat(LmdbNativeStrategyProposal.quote(proposal)).isEqualTo(candidate.quote());
+	}
+
+	@Test
+	void bareParallelScalarAggregatePricesItsWorkerCriticalPath() {
+		int workers = 4;
+		var rowRead = LmdbNativeCostVector.Feature.DECODED_ROW;
+		var start = LmdbNativeCostVector.Feature.WORKER_START;
+		var zero = LmdbNativeCostVector.zero();
+		var input = mock(PatternPlan.class);
+		var raw = LmdbNativeCostVector.builder()
+				.add(rowRead, 800_000D, 1_000_000D, 1_500_000D)
+				.add(start, workers)
+				.build();
+		var terminal = new LmdbNativeKernelIr.Aggregate(new int[0],
+				new LmdbNativeKernelIr.AggregateOutput[] {
+						LmdbNativeKernelIr.AggregateOutput.count(0)
+				}, null, LmdbNativeKernelIr.OutputMods.none());
+		var kernel = new LmdbNativeKernelIr.Kernel(1,
+				List.of(new LmdbNativeKernelIr.EnumerateAdjKeys(0, 0, -1)), terminal);
+		var admission = new LmdbNativeKernelLowering.Lowered(kernel, mock(LmdbNativeKernelBindings.class));
+		var storage = NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE;
+		var physical = new NativeAggregateKernelInput(input, admission, false, true, workers, storage, false, null);
+		var reservation = mock(LmdbNativeParallelPipelines.TaskReservation.class);
+		when(reservation.grantedWorkers()).thenReturn(workers);
+		var shape = new LmdbNativeStaticPrior.ParallelShape(true, 1_000_000D, true, 1D, 1D);
+		try (var proposal = new LmdbNativeStrategyProposal<>(() -> "count", 1_000_000D,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL, () -> {
+				}).withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(input, storage, physical))
+						.withPhysicalQuote(NativePhysicalWorkQuote.of(zero, raw, 1D))
+						.withParallelShape(shape)
+						.withParallelReservation(reservation)) {
+			var quote = LmdbNativeStrategyProposal.quote(proposal);
+			assertThat(quote.startup().expected(start)).isEqualTo(workers);
+			assertThat(quote.streaming().expected(rowRead)).isLessThan(raw.expected(rowRead));
+			assertThat(quote.streaming().high(rowRead)).isEqualTo(raw.high(rowRead));
+		}
+	}
+
+	@Test
+	void incompleteCandidateRanksKnownPhysicalWorkAndKeepsUncertainty() {
+		var feature = LmdbNativeCostVector.Feature.GROUP_UPDATE;
+		var zero = LmdbNativeCostVector.zero();
+		var legacy = new LmdbNativeCostQuote(zero, LmdbNativeCostVector.point(feature, 10D), 90D, false, false);
+		var physical = NativePhysicalWorkQuote.of(zero, LmdbNativeCostVector.point(feature, 100D), 1D);
+		var proposal = new LmdbNativeStrategyProposal<>(() -> "partial", 100D, "nestedLoop", () -> {
+		}).withCostQuote(legacy).withIncompletePhysicalWork(physical, "unproved reads");
+
+		var candidate = LmdbNativeStrategyProposal.candidate(proposal);
+		assertThat(candidate.physical()).isEqualTo(LmdbNativeCandidate.PhysicalEvidence.PARTIAL);
+		assertThat(candidate.quote().total().expected(feature)).isEqualTo(100D);
+		assertThat(candidate.quote().outputRows()).isEqualTo(1D);
+		assertThat(candidate.quote().total().high(LmdbNativeCostVector.Feature.SCANNED_ROW))
+				.isEqualTo(Double.POSITIVE_INFINITY);
 	}
 
 	@Test
@@ -95,47 +156,5 @@ class LmdbNativeStrategyProposalTest {
 
 		assertThat(opens).hasValue(1);
 		assertThat(unusedReleases).hasValue(0);
-	}
-
-	private static double invokeDouble(String methodName, double estimate, double other) {
-		return ((Number) invoke(methodName, new Class<?>[] { double.class, double.class }, estimate, other))
-				.doubleValue();
-	}
-
-	private static double invokeDouble(String methodName, double estimate, int workers) {
-		return ((Number) invoke(methodName, new Class<?>[] { double.class, int.class }, estimate, workers))
-				.doubleValue();
-	}
-
-	private static String invokeChoice(double batchCost, double parallelCost) {
-		return (String) invoke("chooseTag", new Class<?>[] { double.class, double.class }, batchCost, parallelCost);
-	}
-
-	private static String invokeSingleChoice(String tag, boolean batchPresent, boolean parallelPresent) {
-		return (String) invoke("onlyProposalTag",
-				new Class<?>[] { String.class, boolean.class, boolean.class }, tag, batchPresent, parallelPresent);
-	}
-
-	private static Object invoke(String methodName, Class<?>[] parameterTypes, Object... arguments) {
-		try {
-			Class<?> proposal = Class.forName(
-					"org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStrategyProposal");
-			Method method = proposal.getDeclaredMethod(methodName, parameterTypes);
-			method.setAccessible(true);
-			return method.invoke(null, arguments);
-		} catch (ClassNotFoundException | NoSuchMethodException e) {
-			throw new AssertionError("native batch/parallel strategy proposal cost model is missing", e);
-		} catch (IllegalAccessException e) {
-			throw new AssertionError("native strategy proposal cost model is inaccessible", e);
-		} catch (InvocationTargetException e) {
-			Throwable cause = e.getCause();
-			if (cause instanceof RuntimeException runtimeException) {
-				throw runtimeException;
-			}
-			if (cause instanceof Error error) {
-				throw error;
-			}
-			throw new AssertionError("native strategy proposal cost model failed", cause);
-		}
 	}
 }

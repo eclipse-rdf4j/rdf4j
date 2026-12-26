@@ -58,7 +58,6 @@ public class LmdbParallelPrefixRunGroupsTest {
 		disable(LmdbNativeKernelInterpreter.ENABLED_PROPERTY);
 		disable("rdf4j.lmdb.packedFtree.enabled");
 		disable("rdf4j.lmdb.factorizedTail.enabled");
-		disable(LmdbNativeAdaptiveCostModel.ENABLED_PROPERTY);
 	}
 
 	@AfterEach
@@ -82,6 +81,17 @@ public class LmdbParallelPrefixRunGroupsTest {
 
 	private void disable(String property) {
 		previousProperties.put(property, System.setProperty(property, "false"));
+	}
+
+	@Test
+	void disabledParallelismNeverForksPrefixGroups() {
+		disable("rdf4j.lmdb.parallel.enabled");
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		openSmallRepository();
+		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
+		assertThat(countByBinding("SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p", "p"))
+				.isEqualTo(Map.of(EX + "knows", 3L, EX + "likes", 2L, EX + "tag", 1L));
+		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isEqualTo(before);
 	}
 
 	@Test

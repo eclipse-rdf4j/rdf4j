@@ -83,6 +83,17 @@ public abstract class AbstractSailConnection implements SailConnection {
 
 	private static final Logger logger = LoggerFactory.getLogger(AbstractSailConnection.class);
 
+	/**
+	 * Failure of an operation or result pull whose workload was cancelled by Sail shutdown, including a result that
+	 * shutdown closed before its consumer finished it. Package-private: {@link SailBaseIteration} throws it too.
+	 */
+	static final String RESULT_CLOSED_BY_SHUTDOWN = "Sail is shutting down";
+	/**
+	 * Failure of an operation cancelled by its connection's close, and of a still-open result that a debug-mode
+	 * connection close force-closed.
+	 */
+	private static final String RESULT_CLOSED_BY_CONNECTION_CLOSE = "Connection closed";
+
 	/*-----------*
 	 * Variables *
 	 *-----------*/
@@ -106,7 +117,8 @@ public abstract class AbstractSailConnection implements SailConnection {
 	private final LongAdder blockClose = new LongAdder();
 	private final LongAdder unblockClose = new LongAdder();
 	private final Object operationLock = new Object();
-	private final ThreadLocal<OperationThread> operationThread = ThreadLocal.withInitial(OperationThread::new);
+	private final OperationThread ownerOperation = new OperationThread();
+	private final ThreadLocal<OperationThread> otherOperations = ThreadLocal.withInitial(OperationThread::new);
 	private OperationThread activeOperationThreads;
 	/** Guarded by operationLock: each thread that has mutated statements here, registered once; see beginMutation. */
 	private final List<OperationThread> mutationThreads = new ArrayList<>(1);
@@ -134,8 +146,6 @@ public abstract class AbstractSailConnection implements SailConnection {
 		private CancellationSignal cachedEffective;
 		/** The thread inside a statement mutation; read by the close drain and by shutdown's interrupt. */
 		private volatile Thread mutator;
-		/** Nested statement mutations; touched only by the owning thread. */
-		private int mutationDepth;
 		/** Whether this node is in the connection's mutation registry; touched only by the owning thread. */
 		private boolean mutationRegistered;
 	}
@@ -229,21 +239,29 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Captured by workload contexts; the signal contains no reference back to this connection. */
+	@InternalUseOnly
 	protected final CancellationSignal cancellationSignal() {
 		return cancellation;
 	}
 
+	@InternalUseOnly
 	protected final void checkOperationCancellation() {
 		if (cancellation.isCancelled()) {
 			throw new SailException("Connection is shutting down");
 		}
 	}
 
+	// Keep the creator's node directly accessible on the per-statement path. All admissions on a thread
+	// must share one node so a callback sees its enclosing operation even on a transferred connection.
+	private OperationThread currentOperationThread() {
+		return Thread.currentThread() == owner ? ownerOperation : otherOperations.get();
+	}
+
 	/** Registers the executing task, rather than the thread that originally created the connection. */
 	final void beginOperation() {
 		synchronized (operationLock) {
 			verifyIsOpen();
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			CancellationSignal ambient = CancellationSignal.current();
 			CancellationSignal effective = cancellation;
 			if (ambient != CancellationSignal.NONE && ambient != cancellation) {
@@ -299,33 +317,32 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * @return the node to pass to {@link #endMutation}, or null when an admitted call on this thread already covers it
 	 */
 	private OperationThread beginMutation() {
-		OperationThread registration = operationThread.get();
-		if (registration.depth != 0) {
+		OperationThread registration = currentOperationThread();
+		if (registration.depth != 0 || registration.mutator != null) {
+			// Only the outermost call owns the slot and receives a node to release.
 			return null;
 		}
-		if (registration.mutationDepth++ == 0) {
-			if (!registration.mutationRegistered) {
-				synchronized (operationLock) {
-					mutationThreads.add(registration);
-				}
-				registration.mutationRegistered = true;
+		if (!registration.mutationRegistered) {
+			synchronized (operationLock) {
+				mutationThreads.add(registration);
 			}
-			registration.mutator = Thread.currentThread();
-			try {
-				if (!((boolean) IS_OPEN.getVolatile(this))) {
-					throw new IllegalStateException("Connection has been closed");
-				}
-				checkOperationCancellation();
-			} catch (RuntimeException | Error failure) {
-				endMutation(registration);
-				throw failure;
+			registration.mutationRegistered = true;
+		}
+		registration.mutator = Thread.currentThread();
+		try {
+			if (!((boolean) IS_OPEN.getVolatile(this))) {
+				throw new IllegalStateException("Connection has been closed");
 			}
+			checkOperationCancellation();
+		} catch (RuntimeException | Error failure) {
+			endMutation(registration);
+			throw failure;
 		}
 		return registration;
 	}
 
 	private void endMutation(OperationThread registration) {
-		if (registration != null && --registration.mutationDepth == 0) {
+		if (registration != null) {
 			registration.mutator = null;
 			// Same release as a result pull: wake a waiting drain, or wait for an interrupt aimed at this mutation.
 			resultPullReleased();
@@ -378,7 +395,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 			if (closeCompleted) {
 				return false;
 			}
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			if (registration.depth == 0 && closeDrained && closingThread != Thread.currentThread()) {
 				awaitCloseCompletion();
 				return false;
@@ -399,7 +416,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 			if (!((boolean) IS_OPEN.getAcquire(this))) {
 				throw new IllegalStateException("Connection has been closed");
 			}
-			admitOperation(operationThread.get(), CancellationSignal.NONE);
+			admitOperation(currentOperationThread(), CancellationSignal.NONE);
 		}
 	}
 
@@ -409,7 +426,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 		if (ambient == CancellationSignal.NONE || ambient == cancellation) {
 			return cancellation;
 		}
-		OperationThread registration = operationThread.get();
+		OperationThread registration = currentOperationThread();
 		if (registration.depth > 0 && ambient == registration.cachedEffective) {
 			// The innermost admitted operation of this connection already composed its own cancellation.
 			return ambient;
@@ -436,7 +453,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 
 	final void endOperation() {
 		synchronized (operationLock) {
-			OperationThread registration = operationThread.get();
+			OperationThread registration = currentOperationThread();
 			int depth = --registration.depth;
 			CancellationSignal.restoreCurrent(registration.previousSignals[depth]);
 			registration.previousSignals[depth] = null;
@@ -529,6 +546,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * behalf of a result: close drains in-flight result pulls before it closes results, so a pull waiting on such a
 	 * worker would otherwise hold close up. It must not release resources; close still drains admitted calls first.
 	 */
+	@InternalUseOnly
 	protected void onShutdownRequested() {
 	}
 
@@ -599,7 +617,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	final boolean hasCurrentOperation() {
-		if (operationThread.get().mutationDepth != 0) {
+		if (currentOperationThread().mutator != null) {
 			return true;
 		}
 		synchronized (operationLock) {
@@ -633,6 +651,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Enforces the prepared transaction contract before a subclass accepts application mutations. */
+	@InternalUseOnly
 	protected final void verifyNotPrepared() {
 		if (txnPrepared) {
 			throw new IllegalStateException("A prepared transaction cannot accept further mutations");
@@ -961,6 +980,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/** Whether the active transaction has completed public preparation. */
+	@InternalUseOnly
 	protected final boolean transactionPrepared() {
 		return txnPrepared;
 	}
@@ -1555,6 +1575,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	 * @return the read result
 	 * @throws SailException if the read operation fails
 	 */
+	@InternalUseOnly
 	protected <T> T executeReadOperation(ReadOperation<T> operation) throws SailException {
 		CancellationSignal execution = CancellationSignal.current();
 		T result = operation.execute();
@@ -1564,6 +1585,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 		return result;
 	}
 
+	@InternalUseOnly
 	@FunctionalInterface
 	protected interface ReadOperation<T> {
 		T execute() throws SailException;
@@ -1667,9 +1689,12 @@ public abstract class AbstractSailConnection implements SailConnection {
 			activeIterationsDebug.clear();
 
 			if (!activeIterationsCopy.isEmpty()) {
+				String closeReason = sailLifetime.isCancelled() ? RESULT_CLOSED_BY_SHUTDOWN
+						: RESULT_CLOSED_BY_CONNECTION_CLOSE;
 				for (var entry : activeIterationsCopy.entrySet()) {
 					try {
 						logger.warn("Unclosed iteration", entry.getValue());
+						entry.getKey().markClosedByConnection(closeReason);
 						entry.getKey().close();
 					} catch (Exception e) {
 						if (e instanceof InterruptedException) {
@@ -1691,14 +1716,17 @@ public abstract class AbstractSailConnection implements SailConnection {
 	}
 
 	/**
-	 * Closes parked results before native teardown instead of waiting for them to become unreachable. Every result is
-	 * attempted; the first failure is rethrown with later ones suppressed.
+	 * Closes parked results before native teardown instead of waiting for them to become unreachable. Each result is
+	 * marked first, so its consumer's next pull fails instead of seeing a truncated result as exhausted. Every result
+	 * is attempted; the first failure is rethrown with later ones suppressed.
 	 */
 	private void closeResultsForShutdown() {
 		RuntimeException failure = null;
-		for (CleanerIteration.CleanupRegistration registration : activeIterationCleanups.values()) {
+		for (Map.Entry<SailBaseIteration<?, ?>, CleanerIteration.CleanupRegistration> entry : activeIterationCleanups
+				.entrySet()) {
 			try {
-				registration.closeForShutdown();
+				entry.getKey().markClosedByConnection(RESULT_CLOSED_BY_SHUTDOWN);
+				entry.getValue().closeForShutdown();
 			} catch (RuntimeException closeFailure) {
 				if (failure == null) {
 					failure = closeFailure;

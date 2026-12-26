@@ -107,6 +107,36 @@ final class LmdbNativeIndexedCount {
 		return prepared == null ? estimateWork(row) : prepared.work();
 	}
 
+	/** A count with residual filters can walk the whole index, even when very few statements match. */
+	boolean hasCoveringPrefix(RowState row) {
+		if (pattern.accessProfile == null) {
+			return false;
+		}
+		int mask = pattern.physicalMask(row.boundMask());
+		if (contexts != null) {
+			mask |= LmdbNativeAccessFacts.CONTEXT;
+		} else if (pattern.namedContextScope && pattern.c.lookup(row.slots) == UNKNOWN) {
+			// Counting all named graphs also requires a separate count of the default graph.
+			return false;
+		}
+		return pattern.accessProfile.prefixMask(null, mask) == mask;
+	}
+
+	/** A residual count pays for the pattern access, without handing each match to a row reducer. */
+	LmdbNativeCostQuote scanQuote(RowState row) {
+		if (pattern.accessProfile == null
+				|| contexts == null && pattern.namedContextScope && pattern.c.lookup(row.slots) == UNKNOWN) {
+			return null;
+		}
+		return new LmdbNativeCostQuote(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D),
+				LmdbNativeCostVectors.pattern(pattern, row, row.boundMask()), 1D, false, false);
+	}
+
+	/** Plain predicate scans without adjacency use the same unordered LMDB index as countBatch. */
+	boolean sharesSerialScan() {
+		return pattern.plainPredicate() && pattern.accessProfile != null && !pattern.accessProfile.adjacencyPossible();
+	}
+
 	NativeAggregatePhysicalPlan physicalPlan(PreparedCount prepared) {
 		if (prepared == null) {
 			return null;
@@ -225,21 +255,25 @@ final class LmdbNativeIndexedCount {
 		}
 		if (contexts != null) {
 			if (context != UNKNOWN) {
-				return pattern.contexts.contains(context) ? row.source.count(subject, predicate, object, context) : 0L;
+				return pattern.contexts.contains(context)
+						? row.source.count(subject, predicate, object, context, row.cursorCancellation())
+						: 0L;
 			}
 			long count = 0L;
 			row.cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
 			for (int index = 0; index < contexts.length; index++) {
-				count = Math.addExact(count, row.source.count(subject, predicate, object, contexts[index]));
+				count = Math.addExact(count,
+						row.source.count(subject, predicate, object, contexts[index], row.cursorCancellation()));
 				row.cancellation.poll(index + 1);
 				LmdbNativeProbeDeadline.poll(index + 1);
 			}
 			return count;
 		}
-		long count = row.source.count(subject, predicate, object, context);
+		long count = row.source.count(subject, predicate, object, context, row.cursorCancellation());
 		return pattern.namedContextScope && context == UNKNOWN
-				? Math.subtractExact(count, row.source.count(subject, predicate, object, NULL_CONTEXT_ID))
+				? Math.subtractExact(count,
+						row.source.count(subject, predicate, object, NULL_CONTEXT_ID, row.cursorCancellation()))
 				: count;
 	}
 

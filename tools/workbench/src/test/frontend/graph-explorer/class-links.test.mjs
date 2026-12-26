@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { RDF_TYPE } from '../../../main/frontend/graph-explorer/graph-canvas-scope.ts';
 import { withCollapsedClassLinks } from '../../../main/frontend/graph-explorer/graph-class-links.ts';
-import { routeDrawnEdges } from '../../../main/frontend/graph-explorer/graph-edge-routing.ts';
+import { routeDrawnGraph } from '../../../main/frontend/graph-explorer/graph-edge-routing.ts';
 import { computeGraphLayout } from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
 
 // Seven people of class Person in a chain of acquaintances; two cities of class City.
@@ -47,7 +47,7 @@ test('links to a class with many instances are collapsed; links to a small class
 
 test('collapsed class links are neither routed in the app nor by the layout', async () => {
   const graph = people();
-  const bends = routeDrawnEdges(graph, true, 2);
+  const { bends } = routeDrawnGraph(graph, true);
   assert.ok(![...bends.keys()].some((id) => id.startsWith('p') && id.endsWith('-type')), [...bends.keys()].join(', '));
   assert.ok(bends.has('c0-type'));
   const result = await computeGraphLayout(graph, { mode: 'network' });

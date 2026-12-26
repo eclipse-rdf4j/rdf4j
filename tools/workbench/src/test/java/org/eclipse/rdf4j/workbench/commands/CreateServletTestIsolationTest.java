@@ -13,12 +13,13 @@ package org.eclipse.rdf4j.workbench.commands;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -40,9 +41,9 @@ class CreateServletTestIsolationTest {
 		CreateServlet failingServlet = mock(CreateServlet.class);
 		AssertionError failure = new AssertionError("injected configuration failure");
 		if (fail) {
-			when(failingServlet.updateRepositoryConfig(anyString())).thenThrow(failure);
+			when(failingServlet.updateRepositoryConfig(any(Model.class))).thenThrow(failure);
 		} else {
-			when(failingServlet.updateRepositoryConfig(anyString()))
+			when(failingServlet.updateRepositoryConfig(any(Model.class)))
 					.thenReturn(new RepositoryConfig("legacy", "Legacy Test Repository"));
 		}
 		try {

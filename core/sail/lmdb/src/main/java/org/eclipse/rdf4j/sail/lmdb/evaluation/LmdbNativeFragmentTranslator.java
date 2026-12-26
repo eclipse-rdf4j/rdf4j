@@ -269,6 +269,11 @@ final class FragmentTruthFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return exact.scalarWork();
+	}
+
+	@Override
 	public boolean accept(RowState row) {
 		long a0 = argSlots.length > 0 ? row.slots[argSlots[0]] : UNKNOWN;
 		long a1 = argSlots.length > 1 ? row.slots[argSlots[1]] : UNKNOWN;

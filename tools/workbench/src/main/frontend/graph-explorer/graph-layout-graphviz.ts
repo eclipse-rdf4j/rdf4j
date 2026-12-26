@@ -16,9 +16,18 @@ import type { Graph, PointerPosition } from './graph-types.ts';
 
 let runtime: Promise<Viz> | undefined;
 
+/**
+ * The one Graphviz instance of this worker (or page), shared by every layout that uses it. A start that fails is not
+ * kept: the next layout tries again.
+ */
+export const graphvizRuntime = () => (runtime ??= instance().catch((error: unknown) => {
+  runtime = undefined;
+  throw error;
+}));
+
 /** WASM is bundled with the worker: layout works offline and sends no RDF out. */
 export async function computeGraphvizLayout(graph: Graph, engine = 'sfdp', attributes: Record<string, string | number | boolean> = {}) {
-  const viz = await (runtime ??= instance());
+  const viz = await graphvizRuntime();
   const ids = new Map(graph.nodes.map((n, i) => [n.id, `n${i}`]));
   const pairs = new Set<string>();
   const input = {

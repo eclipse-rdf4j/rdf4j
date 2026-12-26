@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
  * capture group {@code group}) as an {@code rdf:JSON} array of strings. The same IRI is available as a tuple function
  * yielding one solution per match.
  */
+@InternalUseOnly
 public class RegexpExtractAll extends StringFunction {
 
 	@Override

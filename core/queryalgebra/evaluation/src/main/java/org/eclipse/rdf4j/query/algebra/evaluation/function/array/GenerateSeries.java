@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs.
  * decimals, and date/time values with an {@code xsd:duration} step yield date/time values. A negative step counts down.
  * The same IRI is available as a tuple function: {@code (1 10) arrf:generateSeries (?n)}.
  */
+@InternalUseOnly
 public class GenerateSeries extends ArrayFunction {
 
 	private static final int MAX_ELEMENTS = 10_000_000;
@@ -67,9 +69,9 @@ public class GenerateSeries extends ArrayFunction {
 			kind = kind.promote(FunctionArgs.numericKind(step));
 		}
 		if (kind == NumericKind.INTEGER) {
-			BigInteger s = start.integerValue();
-			BigInteger e = stop.integerValue();
-			BigInteger step = args.length == 3 ? ((Literal) args[2]).integerValue() : BigInteger.ONE;
+			BigInteger s = FunctionArgs.toBigInteger(function, start);
+			BigInteger e = FunctionArgs.toBigInteger(function, stop);
+			BigInteger step = args.length == 3 ? FunctionArgs.toBigInteger(function, args[2]) : BigInteger.ONE;
 			if (step.signum() == 0) {
 				throw new ValueExprEvaluationException("step for " + function.getURI() + " must not be zero");
 			}

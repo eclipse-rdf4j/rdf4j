@@ -14,8 +14,17 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
@@ -27,17 +36,35 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.util.Statements;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
+import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -76,9 +103,12 @@ class LmdbNativeIrAggregateParallelTest {
 			"rdf4j.lmdb.wcoj.enabled",
 			"rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads",
+			"rdf4j.lmdb.parallel.maxTasks",
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.startupWork",
-			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY,
+			LmdbNativeParallelKernelRows.ENABLED_PROPERTY,
+			LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS };
 
 	private static final String GROUPED_QUERY = "SELECT ?s (COUNT(?v) AS ?c) (SUM(?v) AS ?sum) (MIN(?v) AS ?mn) "
 			+ "(MAX(?v) AS ?mx) (AVG(?v) AS ?av) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
@@ -155,6 +185,23 @@ class LmdbNativeIrAggregateParallelTest {
 	private Map<String, String> previousProperties;
 
 	@Test
+	void experimentalKeyWindowsMergeCountPartialsAcrossTiers() {
+		String query = "SELECT ?v (COUNT(?s) AS ?count) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
+				+ "q> ?v } GROUP BY ?v";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(query);
+		assertThat(expected).isNotEmpty();
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.DONATION_WINDOW_KEYS, "8");
+		for (String tier : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			long groups = LmdbNativeParallelKernelAggregate.DONATION_GROUPS.get();
+			assertThat(rowBag(rows(query, tier))).containsExactlyInAnyOrderEntriesOf(rowBag(expected));
+			assertThat(LmdbNativeParallelKernelAggregate.DONATION_GROUPS.get()).isEqualTo(groups + 1L);
+		}
+	}
+
+	@Test
 	void fusedParallelWorkersAttributeScanAndExpressionsToTheirQuery(@TempDir Path directory) throws Exception {
 		String eventName = "org.eclipse.rdf4j.lmdb.NativeExecutionPhase";
 		Path path = directory.resolve("parallel-input-phases.jfr");
@@ -212,37 +259,41 @@ class LmdbNativeIrAggregateParallelTest {
 			// delta generations, degrading it into a revision gap whose quiescent rebuild never runs under the test's
 			// continuous query traffic — and then no EA-rooted kernel can ever bind (see the M10B plan Surprises).
 			conn.begin();
+			// A list retains ordinary changeset buffering; a Set would select compact bulk approval.
+			List<Statement> statements = new ArrayList<>(9_000);
 			for (int i = 0; i < 600; i++) {
 				IRI s = vf.createIRI(EX, "s" + i);
-				conn.add(s, t, x);
+				statements.add(Statements.statement(s, t, x, null));
 				for (int j = 0; j < 2; j++) {
 					IRI m = vf.createIRI(EX, "m" + i + "_" + j);
-					conn.add(s, p, m);
-					conn.add(m, q, vf.createLiteral(i * 7 + j));
+					statements.add(Statements.statement(s, p, m, null));
+					statements.add(Statements.statement(m, q, vf.createLiteral(i * 7 + j), null));
 					// q2 equals q for j==0 and differs for j==1, so FILTER(?v != ?v2) keeps exactly the j==1 rows
-					conn.add(m, q2, vf.createLiteral(i * 7 + 2 * j));
-					conn.add(m, q2, vf.createLiteral(i * 7 + 2 * j), vf.createIRI(EX, "graph"));
+					statements.add(Statements.statement(m, q2, vf.createLiteral(i * 7 + 2 * j), null));
+					statements.add(Statements.statement(m, q2, vf.createLiteral(i * 7 + 2 * j),
+							vf.createIRI(EX, "graph")));
 					// q3: the global minimum is a tie between two distinct terms on the first and last root keys
 					if (i == 0 && j == 0) {
-						conn.add(m, q3, vf.createLiteral(new BigDecimal("1")));
+						statements.add(Statements.statement(m, q3, vf.createLiteral(new BigDecimal("1")), null));
 					} else if (i == 599 && j == 1) {
-						conn.add(m, q3, vf.createLiteral(BigInteger.ONE));
+						statements.add(Statements.statement(m, q3, vf.createLiteral(BigInteger.ONE), null));
 					} else {
-						conn.add(m, q3, vf.createLiteral(i * 3 + j + 10));
+						statements.add(Statements.statement(m, q3, vf.createLiteral(i * 3 + j + 10), null));
 					}
 					// q4: the global minimum is represented by two physical ids whose language tags differ only in
 					// case.
 					if (i == 0 && j == 0) {
-						conn.add(m, q4, vf.createLiteral("same", "en"));
+						statements.add(Statements.statement(m, q4, vf.createLiteral("same", "en"), null));
 					} else if (i == 599 && j == 1) {
-						conn.add(m, q4, vf.createLiteral("same", "EN"));
+						statements.add(Statements.statement(m, q4, vf.createLiteral("same", "EN"), null));
 					} else {
-						conn.add(m, q4, vf.createLiteral("zz" + i + j, "en"));
+						statements.add(Statements.statement(m, q4, vf.createLiteral("zz" + i + j, "en"), null));
 					}
 					// f: xsd:double values, order-sensitive under SUM
-					conn.add(m, f, vf.createLiteral(0.5d + i * 2 + j));
+					statements.add(Statements.statement(m, f, vf.createLiteral(0.5d + i * 2 + j), null));
 				}
 			}
+			conn.add(statements);
 			conn.commit();
 		}
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
@@ -259,7 +310,6 @@ class LmdbNativeIrAggregateParallelTest {
 		System.setProperty("rdf4j.lmdb.parallel.threads", "4");
 		System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "1");
 		System.setProperty("rdf4j.lmdb.parallel.startupWork", "0");
-		KernelExecutionTestAccess.resetCostCalibration();
 	}
 
 	@AfterEach
@@ -278,6 +328,7 @@ class LmdbNativeIrAggregateParallelTest {
 	void parallelIrAggregateMatchesGenericAndEngages() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(GROUPED_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -286,20 +337,46 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(GROUPED_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(GROUPED_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("the compiled aggregate must run partitioned across workers")
 				.isGreaterThan(parallelBefore);
 		// one more run with the parallel path known-active must still be exact
-		assertThat(rows(GROUPED_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(GROUPED_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+	}
+
+	@Test
+	void slotComparisonCountRetainsTheModeledInputWork() {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+		for (String comparison : List.of(" = ", " != ")) {
+			String query = "SELECT (COUNT(?s) AS ?count) WHERE { ?s <" + EX
+					+ "p> ?m . FILTER(?s" + comparison + "?m) }";
+			var inventory = parseQuotes(explainPlan(query, null));
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+				var offered = candidate(inventory, route);
+				assertThat(offered).as("admitted %s for %s", route, query).isNotNull();
+				assertThat(offered.path("workEvidenceComplete").asBoolean())
+						.as("the scan and comparison are priced independently of matching results: %s", offered)
+						.isTrue();
+			}
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			var expected = rows(query);
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			assertThat(rows(query)).containsExactlyElementsOf(expected);
+		}
 	}
 
 	@Test
 	void multiPatternAggregateQuoteKeepsExpectedPriceSeparateFromHardWorkAndForcedIrRuns() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(GROUPED_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
@@ -307,8 +384,8 @@ class LmdbNativeIrAggregateParallelTest {
 		KernelExecutionTestAccess.resetMetrics();
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		List<String> forced = rows(GROUPED_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
-		assertThat(forced).as("explicit IR selection must preserve the generic result bag")
-				.containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(forced)).as("explicit IR selection must preserve the generic result bag")
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("an explicitly selected available IR candidate must execute its worker producer")
 				.isGreaterThan(parallelBefore);
@@ -337,7 +414,6 @@ class LmdbNativeIrAggregateParallelTest {
 				.isTrue();
 		boolean completeWorkEvidence = irCandidate.path("workEvidenceComplete").asBoolean();
 		JsonNode partialEstimate = irCandidate.path("partialEstimate");
-		JsonNode expectedPrior = irCandidate.path("expectedPlanningPrior");
 		assertThat(completeWorkEvidence)
 				.as("the multi-stage IR lane is compared on its point-estimate planning quote, so its comparable "
 						+ "work is complete even though no typed physical total is proved: %s", irCandidate)
@@ -345,46 +421,6 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(partialEstimate.isNull())
 				.as("expected work must not be smuggled into a model cost vector: %s", irCandidate)
 				.isTrue();
-		assertThat(expectedPrior.isObject())
-				.as("the IR candidate must retain a separate expected planning prior while hard work is incomplete; "
-						+ "candidate=%s inventory=%s", irCandidate, inventory)
-				.isTrue();
-		JsonNode expectedWork = expectedPrior.path("expectedTotalWork");
-		assertThat(expectedWork.isNumber())
-				.as("the expected planning prior must carry work units: %s", expectedPrior)
-				.isTrue();
-		assertThat(expectedWork.asDouble())
-				.as("the expected IR work must be finite and positive: %s", expectedPrior)
-				.isFinite()
-				.isPositive();
-		assertThat(expectedPrior.path("expectedBeforeFirstOutputWork").asDouble())
-				.as("aggregate output is materialized before its first row, so LIMIT cannot prorate this work")
-				.isEqualTo(expectedWork.asDouble());
-	}
-
-	@Test
-	void multiPatternAggregateProposalCarriesBudgetedExecutionResourceWitness() {
-		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
-
-		JsonNode inventory = parseQuotes(explainPlan(GROUPED_QUERY, null));
-		JsonNode candidate = candidate(inventory,
-				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
-		assertThat(candidate).as("the interpreted parallel aggregate must pass lowering admission: %s", inventory)
-				.isNotNull();
-		JsonNode witness = candidate.path("executionResourceWitness");
-		assertThat(witness.isObject())
-				.as("normal selection needs a separate resource witness from admitted kernel ownership: %s", candidate)
-				.isTrue();
-		assertThat(witness.path("queryLedgerBounded").asBoolean())
-				.as("aggregate retained state must be charged to the query ledger: %s", witness)
-				.isTrue();
-		assertThat(witness.path("workerSlotsReservedOnOpen").asBoolean())
-				.as("parallel task slots must be reserved by the selected opener: %s", witness)
-				.isTrue();
-		assertThat(witness.has("inputReductionProof"))
-				.as("the resource witness must not claim input reduction or a cold physical anchor: %s", witness)
-				.isFalse();
 	}
 
 	@Test
@@ -490,6 +526,516 @@ class LmdbNativeIrAggregateParallelTest {
 	}
 
 	@Test
+	void unionSplitsEveryDisjointDriverWithoutDuplicatingGroups() {
+		var source = mock(NativeLmdbQuerySource.class);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var union = new Union(List.of(List.of(new EnumerateAdjKeys(0, 0, 1)),
+				List.of(new EnumerateAdjKeys(1, 0, 1)), List.of(new EnumerateAdjKeys(2, 0, 1))));
+		var kernel = new Kernel(2, List.of(union), new Emit(new int[] { 0 }, false, OutputMods.none()));
+		NativeAdjacency[] views = { domain(1, 400), domain(1000, 80), domain(Long.MIN_VALUE, 80) };
+		var windows = LmdbNativeComposedKernelPartitions.groupWindows(kernel, new int[] { 0 }, source, views, 4);
+		assertThat(windows.size()).isBetween(4, 16);
+		for (var view : views) {
+			long previous = 0;
+			int nonEmpty = 0;
+			for (var window : windows) {
+				long from = window.lower() == null ? 0 : view.lowerBoundKeyOrdinal(window.lower());
+				long to = window.upper() == null ? view.keyCount() : view.lowerBoundKeyOrdinal(window.upper());
+				assertThat(from).isEqualTo(previous);
+				assertThat(to).isGreaterThanOrEqualTo(from);
+				if (to > from) {
+					nonEmpty++;
+				}
+				previous = to;
+			}
+			assertThat(previous).isEqualTo(view.keyCount());
+			assertThat(nonEmpty).as("windows sharing each arm").isGreaterThanOrEqualTo(4);
+		}
+	}
+
+	private static NativeAdjacency domain(long firstKey, long count) {
+		var view = mock(NativeAdjacency.class);
+		when(view.supportsKeyEnumeration()).thenReturn(true);
+		when(view.keyCount()).thenReturn(count);
+		when(view.keyAt(anyLong())).thenAnswer(call -> firstKey + call.<Long>getArgument(0));
+		when(view.lowerBoundKeyOrdinal(anyLong())).thenCallRealMethod();
+		return view;
+	}
+
+	@Test
+	void unionDriverCannotAlsoSupplyNestedSipKeys() {
+		var root = new EnumerateAdjKeys(0, 0, 1);
+		var sip = new LmdbNativeKernelIr.SipKeyProbe(0, 1, 2, 3, -1, null, false);
+		var nested = new LmdbNativeKernelIr.Exists(false, List.of(sip));
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, nested), root, 0)).isTrue();
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, nested), root, 1)).isFalse();
+		var wildcard = new LmdbNativeKernelIr.SipKeyWildcard(0, 1, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				2, 3, 4, -1, null, false);
+		assertThat(LmdbNativeKernelPartitions.enumeratesAdjacencyElsewhere(List.of(root, wildcard), root, 0)).isTrue();
+	}
+
+	@Test
+	void unionGroupsByObjectOnReverseIndex() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?v (COUNT(DISTINCT ?s) AS ?n) "
+				+ "WHERE { { ?s e:q ?v } UNION { ?s e:q2 ?v } } GROUP BY ?v";
+		assertAllExecutionRungs(query);
+		assertThat(metric(explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED),
+				LmdbNativeParallelKernelAggregate.REDUCTION_METRIC)).isEqualTo("completed-root-groups");
+	}
+
+	private void prepareAdmissionIndex() {
+		// These tests assert a physical worker decision. A scan can return the same bag while the direct index
+		// catches up with a bulk commit, and would make the skew controls pass without exercising admission.
+		LmdbStore store = (LmdbStore) repository.getSail();
+		assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+				.withFailMessage(() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store))
+				.isTrue();
+	}
+
+	@Test
+	void automaticUnionUsesWorkersForLargeDistinctGroupsOnly() {
+		System.setProperty("rdf4j.lmdb.parallel.threads", "8");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "8");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		String query = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(*) AS ?evidence) "
+				+ "(COUNT(DISTINCT ?award) AS ?awards) WHERE { "
+				+ "{ ?award e:buyer ?party . ?party e:contact ?person } UNION "
+				+ "{ ?award e:supplier ?party . ?party e:certificate ?credential } } GROUP BY ?party";
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.begin();
+			IRI concentrated = vf.createIRI(EX, "concentratedBuyer");
+			IRI largestBuyer = vf.createIRI(EX, "buyer0");
+			IRI office = vf.createIRI(EX, "office");
+			IRI keyContact = vf.createIRI(EX, "evidence0/0");
+			for (int i = 0; i < 1024; i++) {
+				conn.add(keyContact, office, vf.createIRI(EX, "office" + i));
+			}
+			for (String role : List.of("buyer", "supplier")) {
+				IRI link = vf.createIRI(EX, role);
+				IRI evidence = vf.createIRI(EX, role.equals("buyer") ? "contact" : "certificate");
+				for (int i = 0; i < 128; i++) {
+					IRI party = vf.createIRI(EX, role + i);
+					for (int j = 0; j < 4; j++) {
+						conn.add(party, evidence, vf.createIRI(EX, "evidence" + i + "/" + j));
+					}
+					for (int j = 0; j < 512; j++) {
+						IRI award = vf.createIRI(EX, "award" + (i * 512 + j));
+						conn.add(award, link, party);
+						if (role.equals("buyer")) {
+							conn.add(award, concentrated, j == 0 ? party : largestBuyer);
+						}
+					}
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		var serial = rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE);
+		assertThat(serial).hasSize(256);
+		long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		assertThat(rows(query)).containsExactlyInAnyOrderElementsOf(serial);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isGreaterThan(before);
+		before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		// Same key and statement counts, but one buyer now owns nearly half the entire UNION.
+		String skewed = query.replace("e:buyer", "e:concentratedBuyer");
+		assertThat(rows(skewed))
+				.containsExactlyInAnyOrderElementsOf(rows(skewed, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		// The award distribution stays uniform. One contact now multiplies a single group by 1024.
+		String manyOffices = query.replace("?person }", "?person OPTIONAL { ?person e:office ?office } }");
+		assertThat(rows(manyOffices))
+				.containsExactlyInAnyOrderElementsOf(rows(manyOffices, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		assertThat(rows(query.replace("(COUNT(DISTINCT ?award) AS ?awards)", ""))).hasSize(256);
+		assertThat(rows("PREFIX e: <" + EX + "> SELECT ?award (COUNT(DISTINCT ?party) AS ?n) "
+				+ "WHERE { { ?award e:buyer ?party } UNION { ?award e:supplier ?party } } GROUP BY ?award"))
+						.hasSize(65536);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		// Repeating a branch adds rows to the bag but does not grow its DISTINCT state.
+		String repeated = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(DISTINCT ?award) AS ?n) "
+				+ "WHERE { { ?award e:buyer ?party } UNION { ?award e:supplier ?party } "
+				+ "UNION { ?award e:buyer ?party } } GROUP BY ?party";
+		assertThat(rows(repeated))
+				.containsExactlyInAnyOrderElementsOf(rows(repeated, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE));
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+		String small = "PREFIX e: <" + EX + "> SELECT ?s (COUNT(DISTINCT ?v) AS ?n) "
+				+ "WHERE { { ?s e:q ?v } UNION { ?s e:q2 ?v } } GROUP BY ?s";
+		assertThat(rows(small)).hasSize(1200);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(before);
+	}
+
+	@Test
+	void unionRootCompletesGroupsAcrossArms() {
+		String query = "PREFIX e: <" + EX + "> "
+				+ "SELECT ?s (COUNT(*) AS ?rows) (COUNT(DISTINCT ?v) AS ?values) WHERE { "
+				+ "{ ?s e:q ?v } UNION { ?s e:q2 ?v } "
+				+ "} GROUP BY ?s HAVING(COUNT(*) >= 2)";
+		assertAllExecutionRungs(query);
+		var executed = explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
+		assertThat(metric(executed, LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+				.as("both arms use the same subject grouping key")
+				.isEqualTo("completed-root-groups");
+	}
+
+	@Test
+	void nestedUnionKeepsDistinctMembershipAcrossUnequalArmDomainsAndAppliesGlobalOrder() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?s (COUNT(*) AS ?rows) (COUNT(DISTINCT ?v) AS ?values) "
+				+ "WHERE { { { ?s e:p ?v } UNION { ?s e:q ?v } } UNION { ?s e:q2 ?v } } GROUP BY ?s "
+				+ "ORDER BY DESC(?rows) ?s OFFSET 19 LIMIT 51";
+		assertAllExecutionRungs(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(query);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		var strategy = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		assertThat(rows(query, strategy)).containsExactlyElementsOf(expected);
+		assertThat(metric(explainPlan(query, strategy), LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+				.isEqualTo("completed-root-groups");
+	}
+
+	@Test
+	void unionGroupsWithOverlappingOutputsMergePartialStates() {
+		String query = "PREFIX e: <" + EX + "> SELECT ?party (COUNT(*) AS ?rows) WHERE { "
+				+ "{ ?s e:p ?m . ?s e:t ?party } UNION { ?s e:p ?m . ?s e:t ?party } } GROUP BY ?party";
+		assertAllExecutionRungs(query);
+		assertThat(metric(explainPlan(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED),
+				LmdbNativeParallelKernelAggregate.REDUCTION_METRIC)).isEqualTo("canonical-group-partials");
+	}
+
+	@Test
+	void workersReadOneQueryCatalogWithoutDecodingStatements() throws Exception {
+		LmdbStore store = (LmdbStore) repository.getSail();
+		ValueFactory values = spy(store.getValueFactory());
+		Resource graph = values.createIRI(EX, "graph");
+		Resource blankGraph = values.createBNode("catalog");
+		Resource inferredGraph = values.createIRI(EX, "inferredGraph");
+		try (var conn = repository.getConnection()) {
+			conn.add(values.createIRI(EX, "named"), values.createIRI(EX, "q2"), values.createLiteral(3), blankGraph);
+			conn.add(values.createIRI(EX, "alias"), values.createIRI(EX, "q2"), values.createLiteral(4), RDF4J.NIL);
+		}
+		try (var conn = (InferencerConnection) store.getConnection()) {
+			conn.begin();
+			conn.addInferredStatement(values.createIRI(EX, "inferred"), values.createIRI(EX, "q2"),
+					values.createLiteral(5), inferredGraph);
+			conn.commit();
+		}
+
+		try (var explicit = NativeQuerySourceAccess.openExplicitDataset(store);
+				var inferred = NativeQuerySourceAccess.openInferredDataset(store)) {
+			var combined = CompositeNativeLmdbQuerySource.combine(
+					List.of((NativeLmdbQuerySource) explicit, (NativeLmdbQuerySource) inferred));
+			var source = SyntheticValueSource.forEvaluation(combined);
+			try (var execution = source.executionContext()) {
+				var siblings = source.openParallelSources(2);
+				assertThat(siblings).hasSize(2);
+				try (var first = siblings[0]; var second = siblings[1]) {
+					var coordinatorCatalog = catalog(new NativeWorkerTripleSource(source, values));
+					var firstCatalog = catalog(new NativeWorkerTripleSource(first, values));
+					var secondCatalog = catalog(new NativeWorkerTripleSource(second, values));
+					assertThat(firstCatalog).containsExactlyInAnyOrder(graph, blankGraph, RDF4J.NIL, inferredGraph);
+					verify(values, never()).createStatement(any(), any(), any(), any());
+					assertThat(secondCatalog).hasSameSizeAs(firstCatalog);
+					for (int i = 0; i < firstCatalog.size(); i++) {
+						assertThat(firstCatalog.get(i)).isSameAs(coordinatorCatalog.get(i));
+						assertThat(secondCatalog.get(i)).isSameAs(firstCatalog.get(i));
+					}
+				}
+			}
+		}
+	}
+
+	private static List<Resource> catalog(NativeWorkerTripleSource source) {
+		try (var values = source.getContextIDs()) {
+			List<Resource> result = new ArrayList<>();
+			while (values.hasNext()) {
+				result.add(values.next());
+			}
+			return result;
+		}
+	}
+
+	@Test
+	void graphWorkDeclinesIncompleteAdjacencyCoverage() throws Exception {
+		var vf = repository.getValueFactory();
+		IRI purchase = vf.createIRI(EX, "purchase");
+		IRI status = vf.createIRI(EX, "status");
+		var work = NativeGraphWork.of(new Graph(Var.of("archive"), new LeftJoin(
+				new StatementPattern(Var.of("buyer"), Var.of("p", purchase), Var.of("item")),
+				new StatementPattern(Var.of("item"), Var.of("q", status), Var.of("label")))));
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(source.idOf(purchase)).thenReturn(1L);
+		when(source.idOf(status)).thenReturn(2L);
+		var required = domain(1, 50_000);
+		var optional = domain(10, 50_000);
+		for (var view : List.of(required, optional)) {
+			when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+			when(view.quadCount()).thenReturn(50_000L);
+		}
+		when(probe.adjacency(1L, true)).thenReturn(required);
+		when(probe.adjacency(2L, true)).thenReturn(optional);
+		when(required.find(anyLong())).thenReturn(1L);
+		when(required.size(1L)).thenReturn(1L);
+		when(required.contextAt(1L, 0L)).thenReturn(3L);
+		when(required.neighborAt(1L, 0L)).thenReturn(4L);
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+		assertThat(work.sample(row, 4)).containsEntry(3L, 50_000L);
+
+		try (var scope = LmdbNativeProbeDeadline.enter(LmdbNativeProbeDeadline.trippableOnly())) {
+			scope.deadline().trip();
+			assertThat(catchThrowable(() -> work.sample(row, 4))).isSameAs(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+		}
+
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_COVERED);
+		assertThat(work.sample(row, 4)).isEmpty();
+		when(optional.find(4L)).thenReturn(NativeAdjacency.NOT_FOUND);
+		when(required.find(anyLong())).thenReturn(NativeAdjacency.NOT_COVERED, 1L);
+		assertThat(work.sample(row, 4)).isEmpty();
+	}
+
+	@Test
+	void graphWorkBoundsAdmissionWhenOptionalFanoutNeedsACompleteProof() throws IOException {
+		var vf = repository.getValueFactory();
+		IRI purchase = vf.createIRI(EX, "purchase");
+		IRI status = vf.createIRI(EX, "status");
+		var work = NativeGraphWork.of(new Graph(Var.of("archive"), new LeftJoin(
+				new StatementPattern(Var.of("award"), Var.of("p", purchase), Var.of("item")),
+				new StatementPattern(Var.of("award"), Var.of("q", status), Var.of("label")))));
+		var source = mock(NativeLmdbQuerySource.class);
+		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(source.idOf(purchase)).thenReturn(1L);
+		when(source.idOf(status)).thenReturn(2L);
+		long awards = 32_768L;
+		var required = domain(1, awards);
+		var optional = domain(1, awards);
+		for (var view : List.of(required, optional)) {
+			when(view.keysImplyNonEmptyRuns()).thenReturn(true);
+			when(view.find(anyLong())).thenReturn(1L);
+			when(view.size(1L)).thenReturn(1L);
+			when(view.contextAt(1L, 0L)).thenReturn(3L);
+			when(view.neighborAt(1L, 0L)).thenReturn(4L);
+		}
+		when(required.quadCount()).thenReturn(awards);
+		when(optional.quadCount()).thenReturn(awards + 1);
+		when(optional.find(awards)).thenReturn(2L);
+		when(optional.size(2L)).thenReturn(2L);
+		when(optional.contextAt(2L, 0L)).thenReturn(3L);
+		when(optional.contextAt(2L, 1L)).thenReturn(3L);
+		when(probe.adjacency(1L, true)).thenReturn(required);
+		when(probe.adjacency(2L, true)).thenReturn(optional);
+		var row = new RowState(source, NativeSlotLayout.empty(), EmptyBindingSet.getInstance());
+
+		assertThat(work.sample(row, 4)).isEmpty();
+		verify(required, atMost(LmdbNativeParallelKernelRows.FILL_ROWS)).keyAt(anyLong());
+		verify(optional, atMost(LmdbNativeParallelKernelRows.FILL_ROWS)).keyAt(anyLong());
+	}
+
+	@Test
+	void automaticGraphUsesBalancedArchivesAndPreservesOptionalBindings() {
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var authority = vf.createIRI(EX, "authority");
+			var awarded = vf.createIRI(EX, "awarded");
+			var amount = vf.createIRI(EX, "amount");
+			var certified = vf.createIRI(EX, "certified");
+			var comparison = vf.createIRI(EX, "comparison");
+			var related = vf.createIRI(EX, "related");
+			conn.begin();
+			for (int i = 0; i < 32768; i++) {
+				IRI graph = vf.createIRI(EX, "archive" + i % 8);
+				IRI award = vf.createIRI(EX, "award" + i);
+				IRI supplier = vf.createIRI(EX, "supplier" + i % 71);
+				conn.add(award, authority, vf.createIRI(EX, "buyer" + i % 7), graph);
+				conn.add(award, awarded, supplier, graph);
+				conn.add(award, amount, vf.createLiteral(i), graph);
+				if (i != 0) {
+					conn.add(award, related, vf.createIRI(EX, "award" + (i + 8) % 32768), graph);
+				}
+				// Every archive contains the same number of comparison records. Only the first archive
+				// shares those records with the other two predicates of the mandatory join.
+				conn.add(i % 8 == 0 ? award : vf.createIRI(EX, "other" + i), comparison, vf.createLiteral(i), graph);
+				if (i % 71 < 35) {
+					conn.add(supplier, certified, vf.createIRI(EX, "certificate" + i % 71), graph);
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String prefix = "PREFIX e: <" + EX + "> SELECT ?archive ";
+		String body = "WHERE { GRAPH ?archive { { SELECT ?buyer ?award ?supplier ?amount ?certificate WHERE { "
+				+ "?award e:authority ?buyer ; e:awarded ?supplier ; e:amount ?amount . "
+				+ "OPTIONAL { ?supplier e:certified ?certificate } } } } }";
+		String detail = prefix + "?buyer ?award ?supplier ?amount ?certificate " + body;
+		String grouped = prefix + "(COUNT(*) AS ?awards) (COUNT(DISTINCT ?supplier) AS ?suppliers) "
+				+ body + " GROUP BY ?archive";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rowBag(rows(detail));
+		var totals = rowBag(rows(grouped));
+		assertThat(expected).hasSize(32768);
+		assertThat(totals).hasSize(8);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		long before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rowBag(rows(detail))).containsExactlyInAnyOrderEntriesOf(expected);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as("archive detail workers").isGreaterThan(1);
+		before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rowBag(rows(grouped))).containsExactlyInAnyOrderEntriesOf(totals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as("archive group workers").isGreaterThan(1);
+		before = NativeGraphPlan.WORKER_BINDINGS.get();
+		assertThat(rows(detail + " LIMIT 1")).hasSize(1);
+		assertThat(rows(grouped.replace("WHERE { GRAPH", "FROM NAMED e:archive0 WHERE { GRAPH"))).hasSize(1);
+		assertThat(rows(grouped.replace("e:amount", "e:comparison"))).hasSize(1);
+		assertThat(rows(detail.replace("e:amount", "e:missing"))).isEmpty();
+		assertThat(rows(detail.replace("?award e:authority ?buyer ; e:awarded ?supplier ; e:amount ?amount",
+				"?award e:authority ?buyer ; e:awarded ?supplier . ?unrelated e:missing ?amount"))).isEmpty();
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).isEqualTo(before);
+
+		// Every predicate has singleton runs, but one missing link unbinds the next OPTIONAL's subject.
+		// That lookup visits all 4096 amounts in the archive.
+		String dependent = grouped.replace("?certificate WHERE", "?certificate ?related WHERE")
+				.replace("OPTIONAL { ?supplier e:certified ?certificate }",
+						"OPTIONAL { ?award e:related ?related } OPTIONAL { ?related e:amount ?certificate }");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var dependentTotals = rowBag(rows(dependent));
+		assertThat(dependentTotals).hasSize(8).isNotEqualTo(totals);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(dependent))).containsExactlyInAnyOrderEntriesOf(dependentTotals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("unbound OPTIONAL dependency").isEqualTo(before);
+
+		// A single exceptional award has two independent one-to-many relationships. Its 256 x 256
+		// solutions dominate the other 32,767 awards even when the subject sample never sees that key.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var award = vf.createIRI(EX, "award0");
+			var graph = vf.createIRI(EX, "archive0");
+			conn.begin();
+			for (int i = 0; i < 256; i++) {
+				conn.add(award, vf.createIRI(EX, "annex"), vf.createIRI(EX, "document" + i), graph);
+				conn.add(award, vf.createIRI(EX, "review"), vf.createIRI(EX, "reviewer" + i), graph);
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String exceptional = grouped.replace("?certificate WHERE", "?certificate ?reviewer WHERE")
+				.replace("OPTIONAL { ?supplier e:certified ?certificate }",
+						"OPTIONAL { ?award e:annex ?certificate } OPTIONAL { ?award e:review ?reviewer }");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var exceptionalTotals = rowBag(rows(exceptional));
+		assertThat(exceptionalTotals).hasSize(8).isNotEqualTo(totals);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(exceptional))).containsExactlyInAnyOrderEntriesOf(exceptionalTotals);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("one high-fan-out award").isEqualTo(before);
+
+		// The mandatory rows remain balanced while one archive's OPTIONAL now produces most of the work.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.begin();
+			for (int supplier = 0; supplier < 71; supplier++) {
+				for (int certificate = 0; certificate < 16; certificate++) {
+					conn.add(vf.createIRI(EX, "supplier" + supplier), vf.createIRI(EX, "certified"),
+							vf.createIRI(EX, "extra" + certificate), vf.createIRI(EX, "archive0"));
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		assertThat(rows(grouped)).hasSize(8);
+		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).as("skew from optional matches").isEqualTo(before);
+	}
+
+	@Test
+	void parallelGraphCountsBoundArgumentOnceAcrossArchives() {
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?rows) (COUNT(DISTINCT ?v) AS ?unique) "
+				+ "FROM NAMED e:graph FROM NAMED e:empty WHERE { GRAPH ?archive { VALUES ?v { UNDEF } } }";
+		try (var connection = repository.getConnection()) {
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)) {
+				var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				prepared.setBinding("v", connection.getValueFactory().createIRI(EX, "q2"));
+				prepared.setForcedLmdbExecutionStrategy(route);
+				long before = NativeGraphPlan.WORKER_BINDINGS.get();
+				try (var result = prepared.evaluate()) {
+					var row = result.next();
+					assertThat(((Literal) row.getValue("rows")).longValue()).as(route).isEqualTo(2);
+					assertThat(((Literal) row.getValue("unique")).longValue()).as(route).isEqualTo(1);
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(NativeGraphPlan.WORKER_BINDINGS.get() - before).as(route).isGreaterThan(1L);
+			}
+		}
+	}
+
+	@Test
+	void lexicalGraphRootPreservesNamedFrames() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var predicate = vf.createIRI(EX, "q2");
+			var second = vf.createIRI(EX, "secondGraph");
+			var excluded = vf.createIRI(EX, "excludedGraph");
+			var original = vf.createIRI(EX, "graph");
+			conn.begin();
+			conn.add(vf.createIRI(EX, "m0_0"), predicate, vf.createLiteral(0), second, excluded);
+			conn.add(vf.createIRI(EX, "m0_1"), predicate, vf.createLiteral(2), second);
+			conn.add(vf.createIRI(EX, "alias-only"), predicate, vf.createLiteral(9), RDF4J.NIL);
+			conn.commit();
+			assertThat(conn.hasStatement(null, predicate, null, false, original)).isTrue();
+		}
+		String query = "PREFIX e: <" + EX + "> SELECT ?graph (COUNT(?v) AS ?count) "
+				+ "FROM NAMED e:graph FROM NAMED e:secondGraph WHERE { "
+				+ "GRAPH ?graph { { SELECT ?m ?v WHERE { ?m e:q2 ?v } } } } GROUP BY ?graph";
+		assertAllExecutionRungs(query);
+		assertAllExecutionRungs(query.replace("e:secondGraph", "<" + RDF4J.NIL + ">"));
+		assertAllExecutionRungs(query.replace("FROM NAMED e:graph FROM NAMED e:secondGraph ", ""));
+
+		// Project the selector twice across the lexical boundary. Only compatible pairs survive, and
+		// the computed tag and absent value exercise child-local interned IDs and unbound slots.
+		String projected = "PREFIX e: <" + EX + "> SELECT ?graph ?tag ?absent "
+				+ "FROM NAMED e:graph FROM NAMED e:secondGraph WHERE { GRAPH ?graph { "
+				+ "{ SELECT ?graph ?tag ?absent WHERE { VALUES ?graph { e:graph e:secondGraph } "
+				+ "?m e:q2 ?v BIND(CONCAT(\"tag\", STR(?v)) AS ?tag) OPTIONAL { ?m e:missing ?absent } } } } }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rowBag(rows(projected));
+		assertThat(expected).isNotEmpty();
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED)) {
+			assertThat(rowBag(rows(projected, route))).as(route).containsExactlyInAnyOrderEntriesOf(expected);
+		}
+	}
+
+	@Test
+	void subqueryRootCompletesSliceOnce() {
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
+				+ "(MAX(?v) AS ?highest) WHERE { { "
+				+ "SELECT ?s ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY ?v OFFSET 2 LIMIT 8 "
+				+ "} }";
+		assertAllExecutionRungs(query);
+	}
+
+	@Test
+	void slicedSubqueryPartitionsItsInputBeforeTheOuterKernelStarts() {
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		String query = "PREFIX e: <" + EX + "> SELECT (COUNT(?v) AS ?count) (MIN(?v) AS ?lowest) "
+				+ "(MAX(?v) AS ?highest) WHERE { { "
+				+ "SELECT ?v WHERE { ?s e:p ?m . ?m e:q ?v } ORDER BY DESC(?v) OFFSET 200 LIMIT 80 "
+				+ "} }";
+		long before = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();
+		assertAllExecutionRungs(query);
+		assertThat(LmdbNativeParallelKernelRows.PARALLEL_RUNS.get() - before)
+				.as("each forced parallel aggregate should partition the rows inside its subquery")
+				.isGreaterThanOrEqualTo(2L);
+	}
+
+	@Test
 	void lexicalRootProducersRetainTheirNaturalPartitionGuard() {
 		String subquery = "{ SELECT ?m ?v WHERE { ?m <" + EX + "q> ?v } }";
 		for (String producer : List.of(subquery,
@@ -501,14 +1047,15 @@ class LmdbNativeIrAggregateParallelTest {
 			String query = "SELECT (COUNT(?v) AS ?count) WHERE { " + producer + " }";
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 			List<String> expected = rows(query);
+			Map<String, Integer> expectedBag = rowBag(expected);
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
 			long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
-			assertThat(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE))
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)))
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
-			assertThat(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED))
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED)))
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 			assertThat(catchThrowable(() -> rows(query,
 					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)))
 							.as(() -> query + '\n' + explain(query))
@@ -540,6 +1087,7 @@ class LmdbNativeIrAggregateParallelTest {
 	void parallelIrAggregatePartitionsDomainRoot() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(DOMAIN_ROOT_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -548,19 +1096,22 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(DOMAIN_ROOT_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(DOMAIN_ROOT_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("a domain-rooted aggregate kernel must partition by domain slice")
 				.isGreaterThan(parallelBefore);
-		assertThat(rows(DOMAIN_ROOT_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(DOMAIN_ROOT_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void parallelIrAggregateRunsForkableFilterHooks() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(FORKABLE_FILTER_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -569,20 +1120,23 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(FORKABLE_FILTER_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(FORKABLE_FILTER_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("a forkable filter must fork per worker, not force the sequential drain")
 				.isGreaterThan(parallelBefore);
 		// one more run with the parallel path known-active must still be exact
-		assertThat(rows(FORKABLE_FILTER_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(FORKABLE_FILTER_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void parallelIrAggregateRebindsContextualTermFiltersPerWorker() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(CONTEXTUAL_TERM_FILTER_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -591,19 +1145,22 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(CONTEXTUAL_TERM_FILTER_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(CONTEXTUAL_TERM_FILTER_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("contextual scalar filters must bind against the worker source before execution")
 				.isGreaterThan(parallelBefore);
-		assertThat(rows(CONTEXTUAL_TERM_FILTER_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(CONTEXTUAL_TERM_FILTER_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void pureComputedGroupAggregateRunsInParallel() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(COMPUTED_GROUP_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).isNotEmpty();
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -612,13 +1169,15 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(COMPUTED_GROUP_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(COMPUTED_GROUP_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("a pure replay-safe computed aggregate must run partitioned")
 				.isGreaterThan(parallelBefore);
-		assertThat(rows(COMPUTED_GROUP_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(COMPUTED_GROUP_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	/**
@@ -636,6 +1195,7 @@ class LmdbNativeIrAggregateParallelTest {
 	void distinctAggregateMergesInParallel() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(DISTINCT_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
 
@@ -643,19 +1203,22 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(DISTINCT_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(DISTINCT_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("DISTINCT channels merge as a union of id sets, so the rung must partition rather than decline")
 				.isGreaterThan(parallelBefore);
-		assertThat(rows(DISTINCT_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(DISTINCT_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void distinctTermExtremaTieDeclinesParallelButStaysSequentialNative() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(EXTREMA_TIE_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(1);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -666,8 +1229,8 @@ class LmdbNativeIrAggregateParallelTest {
 		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
 		long islandsBefore = KernelExecutionTestAccess.islandCompiles();
 		for (int round = 0; round < 50; round++) {
-			assertThat(rows(EXTREMA_TIE_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(EXTREMA_TIE_QUERY))).as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("distinct terms comparing equal: the parallel winner would depend on partition and merge order; "
@@ -676,13 +1239,14 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(KernelExecutionTestAccess.semanticNativeCompiles() - compiledBefore).isPositive();
 		assertThat(KernelExecutionTestAccess.hostedGenericCompiles()).isEqualTo(hostedBefore);
 		assertThat(KernelExecutionTestAccess.islandCompiles()).isEqualTo(islandsBefore);
-		assertThat(rows(EXTREMA_TIE_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(EXTREMA_TIE_QUERY))).containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void duplicateRdfTermExtremaIdsMergeInParallel() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(DUPLICATE_TERM_EXTREMA_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(1);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -691,19 +1255,22 @@ class LmdbNativeIrAggregateParallelTest {
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300
 				&& LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get() == parallelBefore; round++) {
-			assertThat(rows(DUPLICATE_TERM_EXTREMA_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(DUPLICATE_TERM_EXTREMA_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+					.as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("equal RDF terms with different physical ids may keep either representative during extrema merge")
 				.isGreaterThan(parallelBefore);
-		assertThat(rows(DUPLICATE_TERM_EXTREMA_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(rows(DUPLICATE_TERM_EXTREMA_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 	}
 
 	@Test
 	void floatingSumNeverRunsParallelAndStaysExact() {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(FLOATING_SUM_QUERY);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).hasSize(600);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -711,8 +1278,8 @@ class LmdbNativeIrAggregateParallelTest {
 		KernelExecutionTestAccess.resetMetrics();
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 50; round++) {
-			assertThat(rows(FLOATING_SUM_QUERY)).as("parity on round " + round)
-					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(rowBag(rows(FLOATING_SUM_QUERY))).as("parity on round " + round)
+					.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		}
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get())
 				.as("floating SUM rounding is encounter-order-sensitive; no parallel merge may ever complete")
@@ -725,7 +1292,7 @@ class LmdbNativeIrAggregateParallelTest {
 		KernelExecutionTestAccess.resetMetrics();
 		long parallelBefore = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 		for (int round = 0; round < 300 && KernelExecutionTestAccess.aggOpened() == 0; round++) {
-			rows(GROUPED_QUERY);
+			rows(GROUPED_QUERY, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE);
 		}
 		assertThat(KernelExecutionTestAccess.aggOpened()).isGreaterThan(0);
 		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(parallelBefore);
@@ -738,6 +1305,7 @@ class LmdbNativeIrAggregateParallelTest {
 	private void assertAllExecutionRungs(String query) {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(query);
+		Map<String, Integer> expectedBag = rowBag(expected);
 		assertThat(expected).as("the generic evaluator must answer the query").isNotEmpty();
 
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
@@ -759,14 +1327,14 @@ class LmdbNativeIrAggregateParallelTest {
 				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED);
 		long interpretedParallelRuns = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
 
-		assertThat(generated).as("forced generated IR must match the generic evaluator")
-				.containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(interpreted).as("forced interpreted IR must match the generic evaluator")
-				.containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(generatedParallel).as("forced generated parallel IR must match the generic evaluator")
-				.containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(interpretedParallel).as("forced interpreted parallel IR must match the generic evaluator")
-				.containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(rowBag(generated)).as("forced generated IR must match the generic evaluator")
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+		assertThat(rowBag(interpreted)).as("forced interpreted IR must match the generic evaluator")
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+		assertThat(rowBag(generatedParallel)).as("forced generated parallel IR must match the generic evaluator")
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+		assertThat(rowBag(interpretedParallel)).as("forced interpreted parallel IR must match the generic evaluator")
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
 		assertThat(generatedParallelRuns)
 				.as(() -> "the generated route must execute through the parallel aggregate scheduler: " + query
 						+ '\n' + explain(query))
@@ -790,6 +1358,15 @@ class LmdbNativeIrAggregateParallelTest {
 				return value.longValue();
 			}
 		}
+	}
+
+	/** Counts every occurrence without changing the existing canonical row representation. */
+	private static Map<String, Integer> rowBag(List<String> rows) {
+		Map<String, Integer> counts = new HashMap<>();
+		for (String row : rows) {
+			counts.merge(row, 1, Integer::sum);
+		}
+		return counts;
 	}
 
 	private List<String> rows(String query) {

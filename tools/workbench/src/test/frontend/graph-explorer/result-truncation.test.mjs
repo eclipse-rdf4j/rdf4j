@@ -117,7 +117,7 @@ test("expanding a large selection with loaded links stays within the servlet's q
   const explorer = new RdfExplorer("urn:endpoint:cut-expand", ["en"], async (query, signal) => {
     if (query.length > 150000) throw new QueryFailure("The query is too long for the Workbench.", 413);
     return cut(query, signal);
-  }, "default", false, true);
+  }, "default", true);
   try {
     const rows = await explorer.expand(ids, 12, undefined, loaded);
     const perNode = new Map(ids.map((id) => [id, 0]));

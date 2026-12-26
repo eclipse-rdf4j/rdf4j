@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelScanner;
 final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 
 	private final NativeLmdbQuerySource source;
+	private final NativeLmdbQuerySource.CursorCancellation cancellation;
 	private final LmdbNativeRuntimePlan.Invocation runtimePlan;
 	private final NativeLmdbQuerySource.NativeProbe[] probes;
 	private final RecordIterator[] orderedIterators;
@@ -51,28 +52,29 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 	private LmdbRootScanPartition rootPartition;
 
 	LmdbNativeKernelScanner(NativeLmdbQuerySource source, int scanCount) {
-		this(source, null, scanSites(new StatementOrder[scanCount]));
+		this(source, null, null, scanSites(new StatementOrder[scanCount]));
 	}
 
 	LmdbNativeKernelScanner(NativeLmdbQuerySource source, StatementOrder[] scanOrders) {
-		this(source, null, scanSites(scanOrders));
+		this(source, null, null, scanSites(scanOrders));
 	}
 
 	LmdbNativeKernelScanner(NativeLmdbQuerySource source, LmdbNativeKernelBindings.ScanSite[] scanSites) {
-		this(source, null, scanSites);
+		this(source, null, null, scanSites);
 	}
 
 	LmdbNativeKernelScanner(RowState row, StatementOrder[] scanOrders) {
-		this(row.source, row.runtimePlan, scanSites(scanOrders));
+		this(row.source, row.runtimePlan, row.cursorCancellation(), scanSites(scanOrders));
 	}
 
 	LmdbNativeKernelScanner(RowState row, LmdbNativeKernelBindings.ScanSite[] scanSites) {
-		this(row.source, row.runtimePlan, scanSites);
+		this(row.source, row.runtimePlan, row.cursorCancellation(), scanSites);
 	}
 
 	private LmdbNativeKernelScanner(NativeLmdbQuerySource source, LmdbNativeRuntimePlan.Invocation runtimePlan,
-			LmdbNativeKernelBindings.ScanSite[] scanSites) {
+			NativeLmdbQuerySource.CursorCancellation cancellation, LmdbNativeKernelBindings.ScanSite[] scanSites) {
 		this.source = source;
+		this.cancellation = cancellation;
 		this.runtimePlan = runtimePlan;
 		this.scanSites = scanSites.clone();
 		this.scanOrders = new StatementOrder[scanSites.length];
@@ -82,6 +84,19 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		this.probes = new NativeLmdbQuerySource.NativeProbe[scanSites.length];
 		this.orderedIterators = new RecordIterator[scanSites.length];
 		this.cursors = new ReusableCursor[scanSites.length];
+	}
+
+	/** Choose the instrumented cursor once per worker/site, retaining the ordinary reopen contract. */
+	void observe(LmdbNativePhysicalAccessTrace.Worker worker) {
+		for (int i = 0; i < cursors.length; i++) {
+			if (cursors[i] == null) {
+				var counters = worker.counters("SCAN", i);
+				if (counters != null) {
+					cursors[i] = new ObservedCursor(counters, runtimePlan == null ? null
+							: runtimePlan.adjacencyAccessAt("JaninoScan[" + i + "]"));
+				}
+			}
+		}
 	}
 
 	private static LmdbNativeKernelBindings.ScanSite[] scanSites(StatementOrder[] scanOrders) {
@@ -118,12 +133,18 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		this.rootPartition = partition;
 	}
 
+	void clearRootScanRestriction() {
+		rootScanId = -1;
+		rootPartition = null;
+	}
+
 	@Override
 	public KernelQuadCursor open(int scanId, long subj, long pred, long obj, long context) {
 		try {
-			NativeLmdbQuerySource.AdjacencyAccessObserver observer = runtimePlan == null ? null
-					: runtimePlan.adjacencyAccessAt("JaninoScan[" + scanId + "]");
 			ReusableCursor cursor = cursors[scanId];
+			NativeLmdbQuerySource.AdjacencyAccessObserver observer = cursor instanceof ObservedCursor observed
+					? observed.observer
+					: runtimePlan == null ? null : runtimePlan.adjacencyAccessAt("JaninoScan[" + scanId + "]");
 			if (cursor == null) {
 				cursor = new ReusableCursor();
 				cursors[scanId] = cursor;
@@ -135,7 +156,8 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 				if (previous != null) {
 					previous.close();
 				}
-				RecordIterator current = source.statements(subj, pred, obj, context, rootPartition);
+				RecordIterator current = source.partitionStatements(subj, pred, obj, context, rootPartition,
+						cancellation);
 				orderedIterators[scanId] = current;
 				cursor.reset(current);
 				return cursor;
@@ -147,7 +169,7 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 				if (previous != null) {
 					previous.close();
 				}
-				RecordIterator current = source.lmdbStatements(subj, pred, obj, context, observer);
+				RecordIterator current = source.lmdbStatements(subj, pred, obj, context, observer, cancellation);
 				orderedIterators[scanId] = current;
 				cursor.reset(current);
 			} else if (range != null) {
@@ -156,13 +178,13 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 				if (previous != null) {
 					previous.close();
 				}
-				RecordIterator current = source.statements(subj, pred, obj, context, range, observer);
+				RecordIterator current = source.statements(subj, pred, obj, context, range, observer, cancellation);
 				orderedIterators[scanId] = current;
 				cursor.reset(current);
 			} else if (site.order() == null) {
 				NativeLmdbQuerySource.NativeProbe probe = probes[scanId];
 				if (probe == null) {
-					probe = source.newProbe();
+					probe = source.newProbe(cancellation);
 					probes[scanId] = probe;
 				}
 				cursor.reset(probe.open(subj, pred, obj, context, observer));
@@ -171,7 +193,8 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 				if (previous != null) {
 					previous.close();
 				}
-				RecordIterator current = source.statements(site.order(), subj, pred, obj, context, observer);
+				RecordIterator current = source.statements(site.order(), subj, pred, obj, context, observer,
+						cancellation);
 				orderedIterators[scanId] = current;
 				cursor.reset(current);
 			}
@@ -237,7 +260,7 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 	 * the iterator: the owning probe closes it on its next open or when the scanner shuts down, which is the contract
 	 * {@code NativeProbe} already documents.
 	 */
-	private static final class ReusableCursor implements KernelQuadCursor {
+	private static class ReusableCursor implements KernelQuadCursor {
 
 		private RecordIterator delegate;
 
@@ -257,6 +280,57 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		@Override
 		public void close() {
 			delegate = null;
+		}
+	}
+
+	private static final class ObservedCursor extends ReusableCursor
+			implements NativeLmdbQuerySource.AdjacencyAccessObserver {
+		private final LmdbNativePhysicalAccessTrace.Counters counters;
+		private final NativeLmdbQuerySource.AdjacencyAccessObserver observer;
+		private boolean hit;
+
+		ObservedCursor(LmdbNativePhysicalAccessTrace.Counters counters,
+				NativeLmdbQuerySource.AdjacencyAccessObserver telemetry) {
+			this.counters = counters;
+			observer = PatternPlan.combineAccessObservers(telemetry, this);
+		}
+
+		@Override
+		public void access(boolean used, String reason, StatementOrder order, long s, long p, long o, long c) {
+			// A statement may be considered and rejected. Only a completed source measurement describes actual work.
+		}
+
+		@Override
+		public void measurement(boolean adjacency, long scanned, long matched, long filtered, boolean censored,
+				boolean physicalScanCount) {
+			if (physicalScanCount) {
+				counters.measuredScans++;
+				counters.decoded += scanned;
+				counters.rejected += filtered;
+			}
+		}
+
+		@Override
+		void reset(RecordIterator delegate) {
+			super.reset(delegate);
+			if (delegate != null) {
+				counters.probes++;
+				counters.lookups++;
+				hit = false;
+			}
+		}
+
+		@Override
+		public int fill(long[] quadBuffer, int maxRows) {
+			int count = super.fill(quadBuffer, maxRows);
+			if (count > 0) {
+				if (!hit) {
+					counters.hits++;
+					hit = true;
+				}
+				counters.accepted += count;
+			}
+			return count;
 		}
 	}
 }

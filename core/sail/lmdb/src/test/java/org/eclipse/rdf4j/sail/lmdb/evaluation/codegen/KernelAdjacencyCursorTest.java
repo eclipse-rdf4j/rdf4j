@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -489,6 +490,71 @@ class KernelAdjacencyCursorTest {
 				}
 			}
 			assertEquals(expected, reached);
+		}
+	}
+
+	@Test
+	void projectionReusesPageProofAndReadsEachPlanePredicateOnce() {
+		List<Predicate<AdjacencyPageCursor>> proofs = new ArrayList<>();
+		List<Long> accepted = new ArrayList<>();
+		try (var owner = KernelProjectionCursor.Owner.open(null, 0)) {
+			for (long wanted : new long[] { 1L, 2L }) {
+				var source = new KernelProjectionCursor.Source() {
+					long plane;
+					int reads;
+
+					@Override
+					public boolean advance() {
+						return ++plane <= 2;
+					}
+
+					@Override
+					public long predicate() {
+						reads++;
+						return plane;
+					}
+
+					@Override
+					public KernelAdjacencyCursor open(Predicate<AdjacencyPageCursor> proof, boolean contexts,
+							KernelCancellation cancellation) {
+						proofs.add(proof);
+						var pages = new PageFixture(List.of(Page.common(11L, new long[] { 22L, 33L }, 44L)));
+						return KernelAdjacencyCursor.open(pages.adjacency(), proof, contexts, cancellation, null);
+					}
+				};
+				var program = new KernelProjectionCursor.Program() {
+					@Override
+					public boolean acceptsPage(long predicate, AdjacencyPageCursor page) {
+						return predicate == wanted;
+					}
+
+					@Override
+					public boolean enter(int grain, long predicate, KernelAdjacencyCursor cursor) {
+						if (grain == KernelProjectionCursor.QUAD) {
+							accepted.add(predicate);
+						}
+						return true;
+					}
+
+					@Override
+					public void restore(int grain) {
+					}
+				};
+				int quad = 1 << KernelProjectionCursor.QUAD;
+				try (var cursor = owner.activate(source, program, quad, quad, true, false, -1L, false, null)) {
+					assertTrue(cursor.advance());
+					assertTrue(cursor.advance());
+					assertFalse(cursor.advance());
+					assertEquals(2L, cursor.pagesVisited());
+					assertEquals(1L, cursor.pagesSkipped());
+				}
+				assertEquals(2, source.reads);
+			}
+		}
+		assertEquals(List.of(1L, 1L, 2L, 2L), accepted);
+		assertEquals(4, proofs.size());
+		for (var proof : proofs) {
+			assertSame(proofs.getFirst(), proof);
 		}
 	}
 
@@ -1337,8 +1403,7 @@ class KernelAdjacencyCursorTest {
 		}
 		KernelAdjacencyCursor.ReusableRunOwner owner = new KernelAdjacencyCursor.ReusableRunOwner();
 		if ("resolved".equals(path)) {
-			return new RunCursorHandle(owner.activateResolved(view, root, 1L, view.size(1L), cancellation), owner,
-					null);
+			return new RunCursorHandle(owner.activateResolved(view, root, 1L, cancellation), owner, null);
 		}
 		if ("bound".equals(path)) {
 			BoundRunCursor bound = view.openBoundRunCursor();

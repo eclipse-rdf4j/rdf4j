@@ -107,7 +107,7 @@ public final class JsonSupport {
 		}
 	}
 
-	public static Object parseCached(String json) {
+	private static Object parseCached(String json) {
 		if (json.length() > PARSE_CACHE_MAX_LABEL_LENGTH) {
 			return parse(json);
 		}
@@ -354,29 +354,41 @@ public final class JsonSupport {
 			throw error("Unterminated string");
 		}
 
-		private Object readNumber() {
+		private boolean consume(char c) {
+			if (pos < s.length() && s.charAt(pos) == c) {
+				pos++;
+				return true;
+			}
+			return false;
+		}
+
+		private void readDigits() {
 			int start = pos;
-			boolean fraction = false;
-			boolean exponent = false;
-			if (s.charAt(pos) == '-') {
+			while (pos < s.length() && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') {
 				pos++;
 			}
-			while (pos < s.length()) {
-				char c = s.charAt(pos);
-				if (c >= '0' && c <= '9') {
-					pos++;
-				} else if (c == '.' && !fraction && !exponent) {
-					fraction = true;
-					pos++;
-				} else if ((c == 'e' || c == 'E') && !exponent) {
-					exponent = true;
-					pos++;
-					if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
-						pos++;
-					}
-				} else {
-					break;
+			if (start == pos) {
+				throw error("Expected digit in number");
+			}
+		}
+
+		private Object readNumber() {
+			int start = pos;
+			consume('-');
+			// A leading zero completes the integer part. Any further digit is unexpected trailing content.
+			if (!consume('0')) {
+				readDigits();
+			}
+			boolean fraction = consume('.');
+			if (fraction) {
+				readDigits();
+			}
+			boolean exponent = consume('e') || consume('E');
+			if (exponent) {
+				if (!consume('+')) {
+					consume('-');
 				}
+				readDigits();
 			}
 			String text = s.substring(start, pos);
 			try {
@@ -400,14 +412,14 @@ public final class JsonSupport {
 
 	// ------------------------------------------------------------------ writing
 
-	public static String write(Object json) {
+	static String write(Object json) {
 		StringBuilder sb = new StringBuilder(64);
 		write(json, sb);
 		return sb.toString();
 	}
 
 	@SuppressWarnings("unchecked")
-	public static void write(Object json, StringBuilder sb) {
+	private static void write(Object json, StringBuilder sb) {
 		if (json == null || json == NULL) {
 			sb.append("null");
 		} else if (json instanceof String string) {
@@ -455,7 +467,7 @@ public final class JsonSupport {
 		}
 	}
 
-	public static void writeString(String s, StringBuilder sb) {
+	private static void writeString(String s, StringBuilder sb) {
 		sb.append('"');
 		int start = 0;
 		int length = s.length();
@@ -486,7 +498,11 @@ public final class JsonSupport {
 				break;
 			default:
 				if (c < 0x20) {
-					escape = String.format("\\u%04x", (int) c);
+					sb.append(s, start, i)
+							.append("\\u00")
+							.append(Character.forDigit(c >>> 4, 16))
+							.append(Character.forDigit(c & 0xf, 16));
+					start = i + 1;
 				}
 			}
 			if (escape != null) {
@@ -668,7 +684,7 @@ public final class JsonSupport {
 	}
 
 	@SuppressWarnings("unchecked")
-	public static Object deepCopy(Object json) {
+	static Object deepCopy(Object json) {
 		if (json instanceof Map) {
 			Map<String, Object> copy = new LinkedHashMap<>();
 			for (Map.Entry<String, Object> entry : ((Map<String, Object>) json).entrySet()) {
@@ -687,7 +703,7 @@ public final class JsonSupport {
 		return json;
 	}
 
-	public static boolean isScalar(Object json) {
+	static boolean isScalar(Object json) {
 		return !(json instanceof Map) && !(json instanceof List);
 	}
 
@@ -784,7 +800,7 @@ public final class JsonSupport {
 	}
 
 	/** The xsd datatype IRI used for a JSON number mapped back to RDF; exposed for tests. */
-	public static IRI numberDatatype(Object json) {
+	private static IRI numberDatatype(Object json) {
 		if (json instanceof BigInteger) {
 			return XSD.INTEGER;
 		}

@@ -161,8 +161,9 @@ class GraphExplorerQueryTest {
 	}
 
 	@ParameterizedTest(name = "{0} restricts every scoped pattern to its node")
-	@ValueSource(strings = { "facet-statements", "facet-statements-all", "facet-statements-named", "facet-census",
-			"facet-values", "facet-exact-values", "facet-exact-values-all", "facet-value-labels" })
+	@ValueSource(strings = { "facet-statements", "facet-statements-duplicated", "facet-statements-named",
+			"facet-census", "facet-values", "facet-exact-values", "facet-exact-values-duplicated",
+			"facet-value-labels" })
 	void repositoryFacetQueriesNeverHashJoinAnUnrestrictedScan(String name) throws IOException {
 		// A GRAPH pattern or a subquery is evaluated on its own: a VALUES block outside it would not restrict it, and
 		// the
@@ -177,13 +178,11 @@ class GraphExplorerQueryTest {
 	}
 
 	@ParameterizedTest(name = "{0} restricts every scoped pattern to its nodes")
-	@ValueSource(strings = { "labels-named", "labels-all", "schema", "neighbors-named", "neighbors-all",
-			"links-all-graphs", "relation-counts-all",
-			"seed", "seed-all", "connections-all", "predicates-all", "types-all", "expand-all" })
+	@ValueSource(strings = { "labels-named", "labels-default", "schema", "neighbors-named", "links-named",
+			"relation-counts-named", "seed", "connections-named", "predicates-named", "types-named", "expand-named" })
 	void canvasQueriesInAGraphScopeNeverHashJoinAnUnrestrictedScan(String name) throws IOException {
-		// The canvas's labels, types, relations, neighbours, expansion, links and seeds in the all-graphs and
-		// named-graph
-		// scopes: their nodes' VALUES must restrict the scoped pattern, or RDF4J reads every statement of the scope.
+		// The canvas's labels, types, relations, neighbours, expansion, links and seeds in a named graph: their
+		// nodes' VALUES must restrict the scoped pattern, or RDF4J reads every statement of the scope.
 		try (RepositoryConnection connection = repository.getConnection()) {
 			TupleQuery query = connection.prepareTupleQuery(QueryLanguage.SPARQL, fixture(name + ".rq"));
 			Explanation explanation = query.explain(Explanation.Level.Executed);
@@ -219,10 +218,10 @@ class GraphExplorerQueryTest {
 	}
 
 	@Test
-	void allGraphStatementsComeOnceAndLeaveOutTripleTerms() throws IOException {
+	void aStatementHeldByTwoGraphsComesOnceAndTripleTermsAreLeftOut() throws IOException {
 		try (RepositoryConnection connection = repository.getConnection();
 				TupleQueryResult result = connection
-						.prepareTupleQuery(QueryLanguage.SPARQL, fixture("facet-statements-all.rq"))
+						.prepareTupleQuery(QueryLanguage.SPARQL, fixture("facet-statements-duplicated.rq"))
 						.evaluate()) {
 			List<String> rows = new ArrayList<>();
 			result.forEach(row -> rows.add(row.getValue("s") + " " + row.getValue("p") + " " + row.getValue("o")));
@@ -261,17 +260,14 @@ class GraphExplorerQueryTest {
 
 	@Test
 	void generatedGraphExportPreservesBlankNodeIdentityAndDirectionalLiterals(@TempDir Path tempDir) throws Exception {
-		Path node = Path.of("target/node", System.getProperty("os.name").startsWith("Windows") ? "node.exe" : "node")
-				.toAbsolutePath();
 		Path fixture = Path.of("src/test/frontend/graph-explorer/graph-export-rio-fixture.mjs");
-		assertThat(Files.isExecutable(node)).as("the Workbench Node runtime installed by the frontend build").isTrue();
 		assertThat(Files.isRegularFile(fixture)).as("the generated export fixture").isTrue();
 
 		Path output = tempDir.resolve("graph-export.ttl");
 		Path errors = tempDir.resolve("node-stderr.log");
 		String turtle;
 		try (TestProcess child = TestProcess.start(
-				new ProcessBuilder(node.toString(), "--experimental-strip-types", fixture.toString())
+				new ProcessBuilder(TestProcess.NODE, "--experimental-strip-types", fixture.toString())
 						.redirectOutput(output.toFile())
 						.redirectError(errors.toFile()))) {
 			Process process = child.process();
@@ -324,15 +320,14 @@ class GraphExplorerQueryTest {
 		// is left is ex:claim ex:source ex:wiki and ex:stmt ex:by ex:alice.
 		assertThat(linkCounts("links-triple-terms.rq")).containsExactlyInAnyOrderEntriesOf(
 				Map.of("urn:ex:claim", 1, "urn:ex:alice", 1));
-		// The "all graphs" scope reads the default graph and every named graph; ex:named ex:relation ex:one (in
-		// urn:ex:graph) is still one link.
-		assertThat(linkCounts("links-all-graphs.rq")).containsExactlyEntriesOf(Map.of("urn:ex:one", 6));
+		// In the named graph alone, ex:one has the one link from ex:named.
+		assertThat(linkCounts("links-named.rq")).containsExactlyEntriesOf(Map.of("urn:ex:one", 1));
 		try (RepositoryConnection connection = repository.getConnection();
 				TupleQueryResult result = connection
-						.prepareTupleQuery(QueryLanguage.SPARQL, fixture("predicate-usage-all-graphs.rq"))
+						.prepareTupleQuery(QueryLanguage.SPARQL, fixture("predicate-usage-named.rq"))
 						.evaluate()) {
-			// ex:relation: one -> two, three, four, five; two -> one; named -> one.
-			assertThat(result.next().getValue("uses").stringValue()).isEqualTo("6");
+			// ex:relation in urn:ex:graph: named -> one.
+			assertThat(result.next().getValue("uses").stringValue()).isEqualTo("1");
 		}
 	}
 
@@ -360,8 +355,8 @@ class GraphExplorerQueryTest {
 		// Counting stops one past the cap: "more than 2".
 		assertThat(linkCounts("relation-counts-capped.rq")).containsExactlyInAnyOrderEntriesOf(
 				Map.of("urn:ex:one", 3, "urn:ex:two", 1));
-		// In all graphs ex:one is linked from ex:two (default graph) and from ex:named (urn:ex:graph).
-		assertThat(linkCounts("relation-counts-all.rq")).containsExactlyInAnyOrderEntriesOf(Map.of("urn:ex:one", 2));
+		// In urn:ex:graph ex:one is linked from ex:named alone.
+		assertThat(linkCounts("relation-counts-named.rq")).containsExactlyInAnyOrderEntriesOf(Map.of("urn:ex:one", 1));
 	}
 
 	private Map<String, Integer> linkCounts(String file) throws IOException {

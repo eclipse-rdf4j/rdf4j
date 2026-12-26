@@ -159,6 +159,15 @@ Score the change on these lenses. If any are **High**, prefer **Routine A or D**
     * Clear final summary: what changed, why, where, how verified, next steps.
     * **Evidence present:** failing test output (pre‑fix) and passing output (post‑fix) are shown for Routine A; for Routine B show **pre/post green** from the **same selection** plus **Hit Proof**; for Routine D NO EVIDENCE.
 
+### Java API visibility and stability
+
+Use the narrowest legal visibility for new Java types (including nested types), methods (including overloads and overrides), constructors, fields, and constants. Apply the same rule when widening an existing declaration.
+
+- Prefer `private`, then package-private. Use `protected` only for an actual subclass contract and `public` only for a concrete caller or requirement that needs public access.
+- Identify who should rely on the declaration and check whether an existing API already meets their need.
+- Justify every new or newly widened `public` or `protected` declaration in the change description, including annotated ones. Prefer RDF4J's `@InternalUseOnly` for integration within the project and `@Experimental` for intentionally external APIs that are still evolving.
+- For unannotated `public` or `protected` declarations, name the intended external users and their use case, and give a credible commitment to maintain source and behavior compatibility for at least the next few years. An override can justify its existing visibility by identifying the stable contract it implements and explaining how it preserves that contract.
+
 ### No Monkey‑Patching or Band‑Aid Fixes (Non‑Negotiable)
 
 Durable, root‑cause fixes only. No muting tests, no broad catch‑and‑ignore, no widening APIs “to make green”.

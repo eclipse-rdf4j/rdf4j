@@ -28,6 +28,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.IRI;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
@@ -46,6 +48,8 @@ import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Avg;
+import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Count;
@@ -62,6 +66,7 @@ import org.eclipse.rdf4j.query.algebra.Max;
 import org.eclipse.rdf4j.query.algebra.Min;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.Sum;
@@ -349,6 +354,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	abstract NativeBooleanFilter compileBoolean(ValueExpr expr, long assuredMask);
 
 	abstract long placeableFilterMask(ValueExpr condition);
+
+	abstract Set<String> filterConditionInputNames(Filter filter);
 
 	/**
 	 * Applies RDF4J's assignment-error contract to every copy in one Extension node. SPARQL Extend returns the input
@@ -877,23 +884,13 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return union;
 	}
 
-	/**
-	 * Whether an aggregate argument variable reads its input slot. The shared ConstantOptimizer annotates an argument
-	 * with the constant it is proven to carry ({@code Var(name, value)}) while the group input still binds that name (a
-	 * single-valued VALUES, a constant BIND); that slot then holds exactly this term on every row, so the slot form
-	 * stays the authoritative, kernel-eligible encoding. Only a constant no input binding supplies is a true constant.
-	 */
-	static boolean readsInputSlot(Var var, Group group) {
-		return !var.hasValue() || group.getArg().getBindingNames().contains(var.getName());
-	}
-
 	Set<String> aggregateRequiredNames(Group group) {
 		java.util.HashSet<String> names = new java.util.HashSet<>(group.getGroupBindingNames());
 		for (GroupElem elem : group.getGroupElements()) {
 			AggregateOperator op = elem.getOperator();
 			if (op instanceof AbstractAggregateOperator aggregate) {
 				ValueExpr arg = aggregate.getArg();
-				if (arg instanceof Var var && readsInputSlot(var, group)) {
+				if (arg instanceof Var var && !var.hasValue()) {
 					names.add(var.getName());
 				} else if (arg != null) {
 					// aggregate over an expression: every variable the expression reads is required
@@ -948,10 +945,12 @@ abstract class LmdbNativeAggregatePlannerBase {
 				// of the hashed full row — treat duplicates as mattering so every visible binding survives
 				return true;
 			}
-			if (aggregate.kind == AggKind.MIN || aggregate.kind == AggKind.MAX
-					|| aggregate.kind == AggKind.SAMPLE) {
-				// extrema and SAMPLE ignore multiplicity
+			if (aggregate.kind == AggKind.SAMPLE) {
 				continue;
+			}
+			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXTREMA_REPRESENTATIVE) {
+				// The input rewrite lacks a comparison-domain or encounter-order proof for extrema.
+				return true;
 			}
 			if (!aggregate.distinct && !(aggregate.kind == AggKind.COUNT
 					&& duplicateInsensitiveLowerBound(aggregate, havingCondition))) {
@@ -1053,41 +1052,33 @@ abstract class LmdbNativeAggregatePlannerBase {
 				}
 				continue;
 			}
-			if (!(arg instanceof Var)) {
-				// M-F3 aggregates over expressions: evaluate the argument once per input solution into a hidden
-				// computed slot (error ⇒ slot unbound, matching the generic evaluator's null-on-error skip);
-				// DISTINCT then applies to the computed slot exactly like a plain variable argument.
-				int hidden = slot("#aggExpr" + i);
-				pendingAggregateExpressions.add(new PendingAggregateExpression(hidden, arg));
-				if (kind == AggKind.GROUP_CONCAT) {
-					String separator = groupConcatSeparator((org.eclipse.rdf4j.query.algebra.GroupConcat) op);
-					if (separator == null) {
-						return null;
+			int input;
+			// A valued Var is a constant expression, even if the input has a slot with the same name.
+			// That slot may be absent (OPTIONAL or UNDEF) or hold a different term (GRAPH or a subquery).
+			if (arg instanceof Var var && !var.hasValue()) {
+				input = slot(var.getName());
+			} else {
+				// Ordinary COUNT can count rows directly. DISTINCT needs an input column for the worker-set merge.
+				if (kind == AggKind.COUNT && !op.isDistinct() && arg instanceof Var constant) {
+					long id = idOf(constant.getValue());
+					if (id != UNKNOWN) {
+						specs[i] = AggregateSpec.constant(elem.getName(), id, false);
+						continue;
 					}
-					specs[i] = AggregateSpec.groupConcat(elem.getName(), hidden, op.isDistinct(), separator);
-				} else {
-					specs[i] = AggregateSpec.slot(elem.getName(), hidden, op.isDistinct(), kind);
 				}
-				continue;
+				// Evaluate once per solution into a private slot, including for constants absent from the store.
+				// Expression errors leave the slot unbound. DISTINCT observes the computed value as usual.
+				input = slot("#aggExpr" + i);
+				pendingAggregateExpressions.add(new PendingAggregateExpression(input, arg));
 			}
-			Var var = (Var) arg;
-			if (!readsInputSlot(var, group)) {
-				if (kind != AggKind.COUNT) {
-					return null;
-				}
-				long id = idOf(var.getValue());
-				if (id == UNKNOWN) {
-					return null;
-				}
-				specs[i] = AggregateSpec.constant(elem.getName(), id, op.isDistinct());
-			} else if (kind == AggKind.GROUP_CONCAT) {
+			if (kind == AggKind.GROUP_CONCAT) {
 				String separator = groupConcatSeparator((org.eclipse.rdf4j.query.algebra.GroupConcat) op);
 				if (separator == null) {
 					return null;
 				}
-				specs[i] = AggregateSpec.groupConcat(elem.getName(), slot(var.getName()), op.isDistinct(), separator);
+				specs[i] = AggregateSpec.groupConcat(elem.getName(), input, op.isDistinct(), separator);
 			} else {
-				specs[i] = AggregateSpec.slot(elem.getName(), slot(var.getName()), op.isDistinct(), kind);
+				specs[i] = AggregateSpec.slot(elem.getName(), input, op.isDistinct(), kind);
 			}
 		}
 		Map<String, Integer> inputPositions = strategy.valuePositionMasks(group.getArg());
@@ -1102,7 +1093,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** The GROUP_CONCAT separator: default single space, or a constant literal; anything else declines (null). */
-	private static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
+	static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
 		ValueExpr separator = op.getSeparator();
 		if (separator == null) {
 			return " ";
@@ -1132,6 +1123,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 		var nAryFactory = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateNAryFunctionRegistry
 				.getInstance()
 				.get(call.getIRI());
+		Object selectedFactory = args.size() == 1 && unaryFactory.isPresent() ? unaryFactory.get()
+				: nAryFactory.orElse(null);
+		if (!BlankNodeEffects.of(selectedFactory).isEmpty() || args.stream().anyMatch(this::containsLabelledBNode)) {
+			return null;
+		}
 		NativeBindingSetValueEvaluator[] argumentEvaluators = new NativeBindingSetValueEvaluator[args.size()];
 		try {
 			for (int i = 0; i < args.size(); i++) {
@@ -1162,10 +1158,25 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return null;
 	}
 
+	// Custom processors evaluate their arguments through the generic binding-set interface. GROUP owns the
+	// member occurrence shared with sibling aggregators. Native scalar slots use a different row identity.
+	private boolean containsLabelledBNode(ValueExpr argument) {
+		class Labels extends AbstractQueryModelVisitor<RuntimeException> {
+			boolean found;
+
+			@Override
+			public void meet(BNodeGenerator generator) {
+				found |= generator.getNodeIdExpr() != null;
+			}
+		}
+		Labels labels = new Labels();
+		argument.visit(labels);
+		return labels.found;
+	}
+
 	static AggKind aggKindOf(AggregateOperator op) {
 		if (op instanceof org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) {
-			// CUSTOM only when a registry resolves the IRI; an unresolvable call stays an island, where the
-			// generic engine raises its "Unknown aggregate function" query error
+			// The generic group evaluator handles the per-group expression error for an unregistered IRI.
 			String iri = ((org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) op).getIRI();
 			boolean resolvable = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry
 					.getInstance()
@@ -1229,6 +1240,86 @@ abstract class LmdbNativeAggregatePlannerBase {
 		java.util.HashSet<String> required = new java.util.HashSet<>(base);
 		required.addAll(extra);
 		return required;
+	}
+
+	/** Compiles below an operator that reads {@code observed}, so duplicate-insensitive pruning keeps those names. */
+	<T> T requiring(Set<String> observed, Supplier<T> compilation) {
+		Set<String> previousRequired = requiredAggregateNames;
+		requiredAggregateNames = withRequired(previousRequired, observed);
+		try {
+			return compilation.get();
+		} finally {
+			requiredAggregateNames = previousRequired;
+		}
+	}
+
+	/** Whether {@code operand} can read a value that only {@code other} binds, so that it must not run first. */
+	static boolean dependsOn(TupleExpr operand, TupleExpr other) {
+		HashSet<String> reads = new HashSet<>();
+		collectOuterReads(operand, reads);
+		reads.removeAll(operand.getAssuredBindingNames());
+		reads.retainAll(other.getBindingNames());
+		return !reads.isEmpty();
+	}
+
+	/**
+	 * Collects the names that {@code node} reads and that its own patterns can leave unbound. A nested group, the right
+	 * side of an OPTIONAL and the right side of a MINUS cannot see the values of another operand. Running such a group
+	 * after the operand that binds the name could show it the value.
+	 */
+	private static void collectOuterReads(TupleExpr node, Set<String> reads) {
+		if (TupleExprs.isVariableScopeChange(node)) {
+			return;
+		}
+		if (node instanceof Join || node instanceof Union) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			collectOuterReads(((BinaryTupleOperator) node).getRightArg(), reads);
+			return;
+		}
+		if (node instanceof LeftJoin || node instanceof Difference) {
+			collectOuterReads(((BinaryTupleOperator) node).getLeftArg(), reads);
+			return;
+		}
+		HashSet<String> names = new HashSet<>();
+		if (node instanceof Filter filter) {
+			names.addAll(VarNameCollector.process(filter.getCondition()));
+			names.removeAll(filter.getArg().getAssuredBindingNames());
+			collectOuterReads(filter.getArg(), reads);
+		} else if (node instanceof Extension extension) {
+			names.addAll(extensionInputNames(extension));
+			names.removeAll(extension.getArg().getAssuredBindingNames());
+			collectOuterReads(extension.getArg(), reads);
+		} else {
+			names.addAll(VarNameCollector.process(node));
+			names.removeAll(node.getAssuredBindingNames());
+		}
+		reads.addAll(names);
+	}
+
+	/**
+	 * Joins a right operand compiled around a selective scan with the left one. The scan drives the join, unless the
+	 * right operand reads a value that only the left one binds. That operand must run second, and it must also be
+	 * compiled second, because a name has no slot before the operand that binds it was compiled.
+	 */
+	SlotPlan joinDrivenByRight(Join join, Set<String> observed, boolean duplicateInsensitive,
+			Supplier<SlotPlan> constrainedRight) {
+		Supplier<SlotPlan> compileLeft = () -> compileTuple(join.getLeftArg(), duplicateInsensitive);
+		if (dependsOn(join.getRightArg(), join.getLeftArg())) {
+			SlotPlan left = requiring(observed, compileLeft);
+			SlotPlan right = left == null ? null : requiring(observed, constrainedRight);
+			return right == null ? null : SlotPlan.join(left, right);
+		}
+		SlotPlan right = requiring(observed, constrainedRight);
+		SlotPlan left = right == null ? null : requiring(observed, compileLeft);
+		return left == null ? null : SlotPlan.join(right, left);
+	}
+
+	static Set<String> extensionInputNames(Extension extension) {
+		HashSet<String> names = new HashSet<>();
+		for (ExtensionElem elem : extension.getElements()) {
+			names.addAll(VarNameCollector.process(elem.getExpr()));
+		}
+		return names;
 	}
 
 	/**
@@ -1355,6 +1446,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return island(expr, null);
 	}
 
+	SlotPlan islandForServiceJoinOperand(Service service) {
+		return island(service, null, true);
+	}
+
 	/**
 	 * Island with a restricted visible-name set (M-A4 demotion): out slots are allocated only for binding names the
 	 * rest of the query observes; internal-only names stay inside the generic island and never claim slots. Dropping
@@ -1362,6 +1457,10 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * binding.
 	 */
 	SlotPlan island(TupleExpr expr, Set<String> restrictTo) {
+		return island(expr, restrictTo, false);
+	}
+
+	private SlotPlan island(TupleExpr expr, Set<String> restrictTo, boolean serviceJoinOperand) {
 		if (!islandsEnabled || islandsSuppressed) {
 			return null;
 		}
@@ -1393,7 +1492,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		varNames.addAll(names);
 		return new GenericEvalPlan(GenericSubplanDescriptor.create(expr, strategy), expr.getClass().getSimpleName(),
 				outSlots,
-				outNames, varNames, strategy, context);
+				outNames, varNames, strategy, context, serviceJoinOperand);
 	}
 
 	/** {@code compileTuple} with the island fallback at a decline (M-A1b). */

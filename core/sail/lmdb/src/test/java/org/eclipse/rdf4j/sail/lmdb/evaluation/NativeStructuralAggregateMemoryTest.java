@@ -129,8 +129,11 @@ class NativeStructuralAggregateMemoryTest {
 					genericContext, strategy, nativeSource);
 			assertThat(compiled.isSupported()).as("the complete structural query is admitted by the native compiler")
 					.isTrue();
-			assertThat(compiled.step()).isInstanceOf(NativeGroupStep.class);
-			NativeGroupStep step = (NativeGroupStep) compiled.step();
+			QueryEvaluationStep nativeStep = compiled.step() instanceof NativeBindingAssignmentGuardStep guard
+					? guard.compiledNativeStep()
+					: compiled.step();
+			assertThat(nativeStep).isInstanceOf(NativeGroupStep.class);
+			NativeGroupStep step = (NativeGroupStep) nativeStep;
 			NativeGroupStep.Alternative alternative = step.alternatives.stream()
 					.filter(candidate -> shape.tag.equals(candidate.tag()))
 					.findFirst()

@@ -12,12 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.BeforeEach;
@@ -167,6 +169,80 @@ public class LmdbPrefixRunIteratorTest {
 				assertThat(cursor.next()).isTrue();
 				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(1001L);
 				assertThat(cursor.next()).isFalse();
+			}
+		}
+	}
+
+	@Test
+	public void seekingAndChangingStopBoundsKeepExactCountedRunsMonotone() throws Exception {
+		tripleStore.startTransaction();
+		for (long object : new long[] { 240, 241, 248, 255, 2287, 2288, 3000 }) {
+			tripleStore.storeTriple(100, 10, object, 1, true);
+			tripleStore.storeTriple(101, 10, object, 1, true);
+		}
+		tripleStore.storeTriple(100, 11, 1, 1, true);
+		tripleStore.commit();
+
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbPrefixRunPlan plan = tripleStore.prefixRunPlan(new int[] { TripleIndex.OBJ_IDX }, -1, 10, -1, -1);
+			try (LmdbPrefixRunCursor cursor = tripleStore.getPrefixRuns(txn, plan, -1, 10, -1, -1, true, true)) {
+				assertThat(cursor).isInstanceOf(LmdbExactPrefixRunCursor.class);
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(240L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
+
+				cursor.stopBefore(new long[] { 10, 248 });
+				assertThat(cursor.seekTo(new long[] { 10, 240 })).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(241L);
+
+				cursor.stopBefore(null);
+				assertThat(cursor.seekTo(241L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(248L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
+
+				cursor.stopBefore(new long[] { 10, 3000 });
+				assertThat(cursor.seekTo(2287L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(2287L);
+
+				// The encoded object ends in 0xff, so seeking past this run must carry into an earlier byte.
+				cursor.stopBefore(new long[] { 10, 3000 });
+				assertThat(cursor.seekTo(2287L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(2288L);
+				assertThat(cursor.next()).isFalse();
+			}
+		}
+	}
+
+	@Test
+	public void exactCountedSeekUsesLastDeliveredPrefixAfterAFailedPull() throws Exception {
+		storeDefaultRows();
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			var plan = tripleStore.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, -1, -1, -1, -1);
+			try (var cursor = tripleStore.getPrefixRuns(txn, plan, -1, -1, -1, -1, true, true)) {
+				assertThat(cursor).isInstanceOf(LmdbExactPrefixRunCursor.class);
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(10L);
+				var walker = StackWalker.getInstance();
+				try (var checked = QueryExecutionContext.activateReplaySafepoint(() -> {
+					if (walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("prefixLength")
+							&& frame.getClassName()
+									.equals(
+											"org.eclipse.rdf4j.sail.lmdb.estimate.LmdbBtreeRangeCounter$ExactWalker")))) {
+						throw new IllegalStateException("Interrupted after copying the next key");
+					}
+				})) {
+					assertThatThrownBy(cursor::next)
+							.isInstanceOf(QueryExecutionContext.ReplaySafepointException.class)
+							.hasRootCauseMessage("Interrupted after copying the next key");
+				}
+				assertThat(cursor.seekTo(10L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(20L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
 			}
 		}
 	}

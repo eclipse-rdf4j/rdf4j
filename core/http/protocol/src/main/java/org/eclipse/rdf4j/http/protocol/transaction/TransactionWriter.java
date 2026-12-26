@@ -18,6 +18,7 @@ import java.util.Base64;
 
 import org.eclipse.rdf4j.common.xml.XMLUtil;
 import org.eclipse.rdf4j.common.xml.XMLWriter;
+import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.http.protocol.transaction.operations.AddStatementOperation;
 import org.eclipse.rdf4j.http.protocol.transaction.operations.ClearNamespacesOperation;
 import org.eclipse.rdf4j.http.protocol.transaction.operations.ClearOperation;
@@ -158,34 +159,7 @@ public class TransactionWriter {
 			xmlWriter.startTag(TransactionXMLConstants.BINDINGS);
 
 			for (Binding binding : op.getBindings()) {
-				if (binding.getName() != null && binding.getValue() != null
-						&& binding.getValue().stringValue() != null) {
-					if (binding.getValue() instanceof IRI) {
-						xmlWriter.setAttribute(TransactionXMLConstants.NAME_ATT, binding.getName());
-						xmlWriter.textElement(TransactionXMLConstants.BINDING_URI, binding.getValue().stringValue());
-					}
-
-					if (binding.getValue() instanceof BNode) {
-						xmlWriter.setAttribute(TransactionXMLConstants.NAME_ATT, binding.getName());
-						xmlWriter.textElement(TransactionXMLConstants.BINDING_BNODE, binding.getValue().stringValue());
-					}
-
-					if (binding.getValue() instanceof Literal) {
-						xmlWriter.setAttribute(TransactionXMLConstants.NAME_ATT, binding.getName());
-
-						Literal literal = (Literal) binding.getValue();
-						if (Literals.isLanguageLiteral(literal)) {
-							xmlWriter.setAttribute(TransactionXMLConstants.LANGUAGE_ATT, literal.getLanguage().get());
-							setBaseDirectionAttribute(literal, xmlWriter);
-						} else {
-							xmlWriter.setAttribute(TransactionXMLConstants.DATA_TYPE_ATT,
-									literal.getDatatype().stringValue());
-						}
-
-						xmlWriter.textElement(TransactionXMLConstants.BINDING_LITERAL,
-								binding.getValue().stringValue());
-					}
-				}
+				serializeBinding(binding, xmlWriter);
 			}
 
 			xmlWriter.endTag(TransactionXMLConstants.BINDINGS);
@@ -193,6 +167,43 @@ public class TransactionWriter {
 
 		xmlWriter.endTag(TransactionXMLConstants.SPARQL_UPDATE_TAG);
 
+	}
+
+	private void serializeBinding(Binding binding, XMLWriter xmlWriter) throws IOException {
+		if (binding == null || binding.getName() == null || binding.getValue() == null) {
+			throw new IllegalArgumentException("An update binding requires a name and value");
+		}
+
+		Value value = binding.getValue();
+		xmlWriter.setAttribute(TransactionXMLConstants.NAME_ATT, binding.getName());
+		if (value instanceof TripleTerm || value instanceof Literal literal && needsEncoding(literal.getLabel())) {
+			// Older transaction readers recognize binding_uri and reject its scheme-less payload.
+			// An unknown binding element would be silently dropped, broadening a bound update.
+			xmlWriter.setAttribute(TransactionXMLConstants.ENCODING_ATT, TransactionXMLConstants.RDF_TERM_ENCODING);
+			String encoded = Base64.getEncoder()
+					.encodeToString(Protocol.encodeValue(value)
+							.getBytes(StandardCharsets.UTF_8));
+			xmlWriter.textElement(TransactionXMLConstants.BINDING_URI, encoded);
+		} else if (value instanceof IRI iri) {
+			xmlWriter.textElement(TransactionXMLConstants.BINDING_URI, iri.stringValue());
+		} else if (value instanceof BNode blank) {
+			xmlWriter.textElement(TransactionXMLConstants.BINDING_BNODE, blank.getID());
+		} else if (value instanceof Literal literal) {
+			if (Literals.isLanguageLiteral(literal)) {
+				xmlWriter.setAttribute(TransactionXMLConstants.LANGUAGE_ATT, literal.getLanguage().orElseThrow());
+				setBaseDirectionAttribute(literal, xmlWriter);
+			} else {
+				xmlWriter.setAttribute(TransactionXMLConstants.DATA_TYPE_ATT, literal.getDatatype().stringValue());
+			}
+			xmlWriter.textElement(TransactionXMLConstants.BINDING_LITERAL, literal.getLabel());
+		} else {
+			throw new IllegalArgumentException("Unknown update binding value type: " + value.getClass());
+		}
+	}
+
+	private static boolean needsEncoding(String label) {
+		// XML parsers normalize carriage returns, even in valid character data.
+		return label.codePoints().anyMatch(c -> c == '\r' || !XMLUtil.isValidCharacterDataChar(c));
 	}
 
 	protected void serialize(RemoveStatementsOperation op, XMLWriter xmlWriter) throws IOException {

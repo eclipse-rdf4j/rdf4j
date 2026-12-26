@@ -170,7 +170,14 @@ class LossyConcurrentCacheTest {
 	@Test
 	void concurrentPublicationPreservesKeyAndCompletePayload() throws Exception {
 		LossyConcurrentCache<Key, Payload> cache = new LossyConcurrentCache<>(4);
+		// Promote all bindings so the first peer reads exercise hot-cell release/acquire publication.
+		for (int keyId = 0; keyId < 4; keyId++) {
+			Key key = new Key(keyId, 0);
+			assertTrue(cache.offer(key, new Payload(keyId, -1)));
+			assertTrue(cache.offer(key, new Payload(keyId, -1)));
+		}
 		CountDownLatch start = new CountDownLatch(1);
+		CountDownLatch initialPublicationsObserved = new CountDownLatch(4);
 		ExecutorService executor = Executors.newFixedThreadPool(4);
 		List<Future<?>> tasks = new ArrayList<>();
 		AtomicInteger observedPublications = new AtomicInteger();
@@ -180,10 +187,28 @@ class LossyConcurrentCacheTest {
 				tasks.add(executor.submit(() -> {
 					await(start);
 					Key key = new Key(keyId, 0);
+					int otherKey = (keyId + 1) % 4;
+					Key lookupKey = new Key(otherKey, 0);
+					assertTrue(cache.offer(key, new Payload(keyId, 1)));
+					long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+					Payload initialPayload;
+					while ((initialPayload = cache.get(lookupKey)) == null || initialPayload.sequence < 0) {
+						assertFalse(Thread.currentThread().isInterrupted(),
+								"Interrupted while awaiting peer publication");
+						assertTrue(System.nanoTime() - deadline < 0, "Timed out awaiting peer publication");
+						Thread.onSpinWait();
+					}
+					assertEquals(otherKey, initialPayload.key);
+					assertEquals(1, initialPayload.sequence);
+					assertEquals(1 ^ otherKey, initialPayload.checksum[0]);
+					observedPublications.incrementAndGet();
+					// Coordinate only after validation, keeping publication dependent on the cache itself.
+					initialPublicationsObserved.countDown();
+					await(initialPublicationsObserved);
+					// Every reader has now observed a fresh peer payload, so clears cannot prevent all observations.
 					for (int i = 0; i < 2000; i++) {
 						cache.offer(key, new Payload(keyId, i));
-						int otherKey = (keyId + 1) % 4;
-						Payload payload = cache.get(new Key(otherKey, 0));
+						Payload payload = cache.get(lookupKey);
 						if (payload != null) {
 							assertEquals(otherKey, payload.key);
 							assertEquals(payload.sequence ^ otherKey, payload.checksum[0]);
@@ -200,7 +225,7 @@ class LossyConcurrentCacheTest {
 				task.get(10, TimeUnit.SECONDS);
 			}
 			assertTrue(cache.sizeForTesting() <= 4);
-			assertTrue(observedPublications.get() > 0, "Readers must observe payloads published by other threads");
+			assertTrue(observedPublications.get() >= 4, "Readers must observe payloads published by other threads");
 		} finally {
 			start.countDown();
 			executor.shutdownNow();

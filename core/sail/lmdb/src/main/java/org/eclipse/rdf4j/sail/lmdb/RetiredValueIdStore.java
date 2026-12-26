@@ -23,6 +23,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_NOOVERWRITE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
+import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
@@ -41,6 +42,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_stat;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -64,7 +66,7 @@ import org.lwjgl.util.lmdb.MDBVal;
  * <li>{@code retired_ids_seq}: {@code Varint(bootEpoch)|Varint(retirementRevision)|Varint(id) → empty} — the ordered
  * drain index. Because {@link Varint} is order-preserving, drainable entries form a contiguous prefix. Superseded
  * entries are left in place and detected at drain time by mismatch against {@code retired_ids}.</li>
- * <li>{@code gc_meta}: a single record holding the last boot epoch.</li>
+ * <li>{@code gc_meta}: boot epoch, schema and pending lexical checkpoint ranges.</li>
  * </ul>
  * The TripleStore data revision is process-local (it restarts at 0 on every open), so durable records carry a boot
  * epoch. After a restart no pre-restart reader exists, hence every record from an older epoch is automatically past the
@@ -75,6 +77,82 @@ import org.lwjgl.util.lmdb.MDBVal;
  * internal synchronization.
  */
 final class RetiredValueIdStore {
+
+	// A lexical checkpoint can precede statement publication. Its range is a hint for maintenance only,
+	// never an ordinary retirement or evidence that an ID is unused.
+	private static final byte CHECKPOINT_RANGE = 0x04;
+	private volatile long firstPendingOrdinal = Long.MAX_VALUE;
+
+	record CheckpointRange(long first, long limit, long seek, boolean core) {
+	}
+
+	boolean hasCheckpointRanges() {
+		return firstPendingOrdinal != Long.MAX_VALUE;
+	}
+
+	void recordCheckpoint(MemoryStack stack, long txn, long first, long limit) throws IOException {
+		if (first < limit) {
+			writeRange(stack, txn, new CheckpointRange(first, limit, ValueIds.createId(ValueIds.T_PTR, first), false),
+					MDB_NOOVERWRITE);
+			// A failed commit can leave a conservative hint. Only a fresh scan under writer ownership clears it.
+			firstPendingOrdinal = Math.min(firstPendingOrdinal, first);
+		}
+	}
+
+	private static MDBVal rangeKey(MemoryStack stack, long first) {
+		ByteBuffer key = stack.malloc(9).order(ByteOrder.BIG_ENDIAN);
+		return MDBVal.calloc(stack).mv_data(key.put(CHECKPOINT_RANGE).putLong(first).flip());
+	}
+
+	private void writeRange(MemoryStack stack, long txn, CheckpointRange range, int flags) throws IOException {
+		ByteBuffer data = stack.malloc(17).order(ByteOrder.BIG_ENDIAN);
+		data.putLong(range.limit).putLong(range.seek).put((byte) (range.core ? 1 : 0));
+		E(mdb_put(txn, metaDbi, rangeKey(stack, range.first), MDBVal.calloc(stack).mv_data(data.flip()), flags));
+	}
+
+	CheckpointRange firstRange(MemoryStack stack, long txn) throws IOException {
+		PointerBuffer handle = stack.mallocPointer(1);
+		E(mdb_cursor_open(txn, metaDbi, handle));
+		long cursor = handle.get(0);
+		try {
+			MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(CHECKPOINT_RANGE));
+			MDBVal value = MDBVal.calloc(stack);
+			int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
+			if (rc == MDB_NOTFOUND || rc == MDB_SUCCESS && key.mv_data().get(0) != CHECKPOINT_RANGE) {
+				firstPendingOrdinal = Long.MAX_VALUE;
+				return null;
+			}
+			E(rc);
+			ByteBuffer encoded = key.mv_data().order(ByteOrder.BIG_ENDIAN);
+			ByteBuffer data = value.mv_data().order(ByteOrder.BIG_ENDIAN);
+			if (encoded.remaining() != 9 || data.remaining() != 17) {
+				throw new IOException("Invalid dictionary checkpoint range encoding");
+			}
+			long first = encoded.getLong(1);
+			long limit = data.getLong();
+			long seek = data.getLong();
+			byte phase = data.get();
+			if (first <= 0 || first >= limit || limit > ReferenceCountProof.MAX_NEXT_ID || seek <= 0
+					|| phase < 0 || phase > 1) {
+				throw new IOException("Invalid dictionary checkpoint range");
+			}
+			firstPendingOrdinal = first;
+			return new CheckpointRange(first, limit, seek, phase == 1);
+		} finally {
+			mdb_cursor_close(cursor);
+		}
+	}
+
+	void advanceRange(MemoryStack stack, long txn, CheckpointRange range, long seek) throws IOException {
+		if (seek > 0) {
+			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, seek, range.core), 0);
+		} else if (!range.core && range.first <= ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL) {
+			long start = ValueIds.createId(ValueIds.T_CORE_LITERAL, range.first << ValueIds.CORE_LITERAL_DATATYPE_BITS);
+			writeRange(stack, txn, new CheckpointRange(range.first, range.limit, start, true), 0);
+		} else {
+			E(mdb_del(txn, metaDbi, rangeKey(stack, range.first), null));
+		}
+	}
 
 	private static final byte BOOT_EPOCH_KEY = 0x01;
 	private static final byte SCHEMA_KEY = 0x02;
@@ -156,6 +234,7 @@ final class RetiredValueIdStore {
 			bootEpoch = lastEpoch + 1;
 
 			writeBootEpoch(stack, txn, keyVal, dataVal);
+			firstRange(stack, txn);
 
 			MDBStat stat = MDBStat.malloc(stack);
 			E(mdb_stat(txn, retiredSeqDbi, stat));
@@ -181,6 +260,7 @@ final class RetiredValueIdStore {
 			keyBb.put(BOOT_EPOCH_KEY);
 			keyVal.mv_data(keyBb.flip());
 			writeBootEpoch(stack, txn, keyVal, dataVal);
+			firstRange(stack, txn);
 			return null;
 		});
 		syncBootEpoch(env);
@@ -218,6 +298,7 @@ final class RetiredValueIdStore {
 			}
 
 			writeBootEpoch(stack, txn, keyVal, dataVal);
+			firstRange(stack, txn);
 			MDBStat stat = MDBStat.malloc(stack);
 			E(mdb_stat(txn, retiredSeqDbi, stat));
 			pendingCount = freshBulkLoad ? 0L : stat.ms_entries();
@@ -358,6 +439,10 @@ final class RetiredValueIdStore {
 
 	/** An already-unused ID cannot be recycled while replay has installed another current retirement for it. */
 	boolean hasCurrentRetirement(MemoryStack stack, long transaction, long id) throws IOException {
+		// Do not recycle numeric identities ahead of the oldest outstanding dictionary scan.
+		if (ValueIds.referenceOrdinal(id) >= firstPendingOrdinal) {
+			return true;
+		}
 		if (!hasPending()) {
 			return false;
 		}

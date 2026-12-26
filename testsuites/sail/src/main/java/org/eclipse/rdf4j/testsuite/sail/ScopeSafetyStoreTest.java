@@ -23,10 +23,13 @@ import java.util.List;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.util.Models;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.resultio.QueryResultIO;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultFormat;
@@ -35,6 +38,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.sail.Sail;
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -47,6 +51,48 @@ public abstract class ScopeSafetyStoreTest {
 	protected Path dataDirectory;
 
 	protected abstract Sail createSail(Path dataDirectory);
+
+	@Test
+	public void scopedSubselectPreservesHiddenVariablesAndTemplateOccurrences() {
+		String body = """
+				WHERE {
+				  VALUES (?s ?hidden) { (<urn:s> <urn:outside>) (<urn:s> <urn:outside>) }
+				  { SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }
+				}
+				""";
+		String template = "{ [] <urn:target> ?s ; <urn:tag> ?hidden } ";
+		var repository = new SailRepository(createSail(dataDirectory));
+		try {
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var subject = vf.createIRI("urn:s");
+				var predicate = vf.createIRI("urn:p");
+				var inside = vf.createIRI("urn:inside");
+				var original = vf.createStatement(subject, predicate, inside);
+				connection.add(original);
+				connection.add(vf.createIRI("urn:decoy"), predicate, inside);
+				assertThat(connection.prepareBooleanQuery("ASK " + body).evaluate()).isTrue();
+				var described = QueryResults.asModel(connection.prepareGraphQuery("DESCRIBE ?s " + body).evaluate());
+				assertThat(described).containsExactly(original);
+				var constructed = QueryResults.asModel(connection.prepareGraphQuery("CONSTRUCT " + template + body)
+						.evaluate());
+				assertThat(constructed).hasSize(4);
+				assertThat(constructed.subjects()).hasSize(2).allMatch(BNode.class::isInstance);
+				for (var blank : constructed.subjects()) {
+					assertThat(constructed.contains(blank, vf.createIRI("urn:target"), subject)).isTrue();
+					assertThat(constructed.contains(blank, vf.createIRI("urn:tag"), vf.createIRI("urn:outside")))
+							.isTrue();
+				}
+				connection.prepareUpdate("INSERT " + template + body).execute();
+				var inserted = QueryResults.asModel(connection.prepareGraphQuery(
+						"CONSTRUCT { ?b ?p ?v } WHERE { ?b <urn:target> <urn:s> ; ?p ?v }").evaluate());
+				assertThat(Models.isomorphic(constructed, inserted)).isTrue();
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@TestFactory
 	public Stream<DynamicTest> scopeSafetyQueriesMatchGoldenResults() {

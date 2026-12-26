@@ -15,24 +15,35 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumeratePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateWildcard;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterCompareId;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
@@ -52,6 +63,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Direct generated/interpreted contracts for projection-free wildcard-predicate IR nodes. */
 class LmdbNativeWildcardPredicateKernelTest {
@@ -183,6 +197,81 @@ class LmdbNativeWildcardPredicateKernelTest {
 	}
 
 	@Test
+	void closedProbeRetainsMultiplicityAcrossNestedPauses() throws Exception {
+		for (boolean dynamic : new boolean[] { false, true }) {
+			for (boolean seek : new boolean[] { false, true }) {
+				var close = dynamic
+						? new ProbeClose(0, true, Operand.constant(0), Operand.col(0), Operand.constant(1), true, seek)
+						: new ProbeClose(0, Operand.col(0), Operand.constant(1), true, seek);
+				var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), close, new EnumerateDomain(1, 1)),
+						emit(0, 1));
+				assertTrue(ir.resumable);
+				for (boolean compiled : new boolean[] { false, true }) {
+					var view = new FixtureWildcard(new Plane(10, new long[] { 1, 2, 3 },
+							new long[][] { { 8, 8, 8 }, { 7 }, { 8 } }, new long[][] { { 0, 1, 2 }, { 0 }, { 0 } }));
+					view.bind(0);
+					var views = new FixtureWildcard[] { view };
+					var kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+					assertRows(run(kernel, ir, new long[] { 10, 8 }, new long[][] { { 1, 2, 3 }, { 5, 6 } },
+							views, null, views, 1),
+							new long[][] {
+									{ 1, 5 }, { 1, 6 }, { 1, 5 }, { 1, 6 }, { 1, 5 }, { 1, 6 }, { 3, 5 }, { 3, 6 } });
+					assertEquals(3, view.findBatchCalls, "one lookup per input, independent of pauses");
+					assertTrue(view.neighborReads <= 5, "a pause must not rescan duplicates");
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void closedProbeUsesSeekOnlyWhenTheViewSupportsIt(boolean compiled) throws Exception {
+		var ir = new Kernel(1, List.of(new EnumerateDomain(0, 0),
+				new ProbeClose(0, Operand.col(0), Operand.constant(0), true, true)), emit(0));
+		var view = mock(NativeLmdbQuerySource.NativeAdjacency.class);
+		when(view.find(1L)).thenReturn(1L);
+		when(view.find(2L)).thenReturn(2L);
+		when(view.size(anyLong())).thenReturn(4L);
+		when(view.lowerBound(1L, 0L, 8L, 0L)).thenReturn(2L);
+		when(view.neighborAt(1L, 2L)).thenReturn(8L);
+		when(view.neighborAt(1L, 3L)).thenReturn(8L);
+		when(view.lowerBound(2L, 0L, 8L, 0L)).thenReturn(-1L);
+		when(view.neighborAt(2L, 0L)).thenReturn(8L);
+		when(view.neighborAt(2L, 2L)).thenReturn(8L);
+		var kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+		assertRows(run(kernel, ir, new long[] { 8 }, new long[][] { { 1, 2 } },
+				new NativeLmdbQuerySource.NativeAdjacency[] { view }, null, null, 1),
+				new long[][] { { 1 }, { 1 }, { 2 }, { 2 } });
+		verify(view).lowerBound(1L, 0L, 8L, 0L);
+		verify(view, times(6)).neighborAt(anyLong(), anyLong());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void closedProbePresenceStopsAtFirstWitness(boolean compiled) throws Exception {
+		for (boolean witness : new boolean[] { false, true }) {
+			var close = new ProbeClose(0, Operand.col(0), Operand.constant(0), witness, true);
+			Node guard = witness ? new Exists(false, List.of(close)) : close;
+			List<Node> pipeline = List.of(new EnumerateDomain(0, 0), guard);
+			for (boolean blocking : new boolean[] { false, true }) {
+				var ir = new Kernel(1, pipeline, blocking
+						? new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+								OutputMods.none())
+						: emit(0));
+				var view = new FixtureWildcard(new Plane(10, new long[] { 1 },
+						new long[][] { { 8, 8, 8, 9 } }, new long[][] { { 0, 1, 2, 0 } }));
+				view.bind(0);
+				var kernel = compiled ? compiledKernel(ir)
+						: blocking ? LmdbNativeKernelInterpreter.forAggregate(ir)
+								: LmdbNativeKernelInterpreter.forRows(ir);
+				assertRows(run(kernel, ir, new long[] { 8 }, new long[][] { { 1 } }, new FixtureWildcard[] { view },
+						null, null, 1), new long[][] { { 1 } });
+				assertEquals(1, view.neighborReads, "presence does not depend on later matches");
+			}
+		}
+	}
+
+	@Test
 	void runtimePredicateCloseProbeUsesExactMultiplicity() throws Exception {
 		Kernel ir = new Kernel(1,
 				List.of(new ProbeClose(0, true, Operand.constant(0), Operand.constant(1), Operand.constant(2), true,
@@ -278,6 +367,45 @@ class LmdbNativeWildcardPredicateKernelTest {
 		assertEquals(0, interpreted.pageContextReads[0] + interpreted.pageLegacyContextReads[0],
 				"interpreted rejected page decoded a context payload");
 		assertTrue(interpreted.pageHeaderReads > 0, "interpreted path did not inspect page headers");
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void predicateOnlyFallbackStopsAfterTheFirstDecisiveRun(boolean compiled, boolean accept) throws Exception {
+		var producer = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PREDICATE_ANY,
+				0, 1, 2, -1, null, false);
+		int kind = accept ? ValueIds.TERM_KIND_IRI : ValueIds.TERM_KIND_LITERAL;
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true,
+				KernelTermKindProof.forKind(0, 1 << kind));
+		Kernel ir = new Kernel(3, List.of(producer, filter), emit(1));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		var source = new FixtureWildcard(
+				new Plane(ValueIds.createId(ValueIds.T_URI, 10), new long[] { 1, 4, 5 },
+						new long[][] { { 2 }, { 3 }, { 6 } }, new long[][] { { 0 }, { 0 }, { 0 } }),
+				new Plane(ValueIds.createId(ValueIds.T_URI, 20), new long[] { 7 },
+						new long[][] { { 8 } }, new long[][] { { 0 } }));
+		var context = new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[0], new long[0],
+				new long[0][], ID_HOOKS, null, new KernelPlan[0], 16, null, null, new FixtureWildcard[] { source });
+		var manager = LmdbQueryMemoryManager.createForTesting(1_000_000L, 1_000_000L);
+		try (var ledger = manager.openQuery(); var blocker = ledger.reserve(manager.maxBytes() - 1L, null)) {
+			assertNotNull(blocker, "force the projection's ordinary cursor fallback");
+			var kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+			assertNotNull(kernel);
+			try {
+				kernel.bind(context.withMemoryLedger(ledger));
+				long[] output = new long[3];
+				assertEquals(accept ? 2 : 0, kernel.fill(output, 3));
+				if (accept) {
+					assertEquals(source.predicateAt(0), output[0]);
+					assertEquals(source.predicateAt(1), output[1]);
+				}
+				assertEquals(0, kernel.fill(output, 3));
+			} finally {
+				kernel.close();
+			}
+		}
+		assertEquals(2, source.keyAdvances, "one key cursor advance per predicate");
+		assertEquals(0, source.neighborReads);
 	}
 
 	@Test
@@ -413,6 +541,154 @@ class LmdbNativeWildcardPredicateKernelTest {
 		assertAggregateDemand(allUnbound, new long[0], 4L);
 	}
 
+	@ParameterizedTest(name = "compiled={0}, witness matches={1}")
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void sharedWildcardMultiplicityDoesNotUpdateOuterCountFromNotExists(boolean compiled, boolean witnessMatches)
+			throws Exception {
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY;
+		var tail = new EnumerateWildcard(0, true, demand, 0, 1, 2, -1, null, false);
+		var separateWitness = new EnumerateWildcard(0, true, demand, 0, 1, 2, -1, null, false);
+		var rejectWitness = new FilterCompareId(false, Operand.col(0), Operand.col(1));
+		var aggregate = new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
+				OutputMods.none());
+		long[][] expected = { { witnessMatches ? 0L : 4L } };
+		String separateShape = null;
+		for (var witness : List.of(separateWitness, tail)) {
+			List<Node> witnessPipeline = witnessMatches ? List.of(witness) : List.of(witness, rejectWitness);
+			Kernel ir = new Kernel(3, List.of(new Exists(true, witnessPipeline), tail), aggregate);
+			if (witness == separateWitness) {
+				separateShape = ir.shapeKey();
+			} else {
+				assertNotEquals(separateShape, ir.shapeKey(),
+						"different folding decisions must not share generated code");
+			}
+			// Compile each emitted source independently of the structural kernel cache key.
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir)
+					: LmdbNativeKernelInterpreter.forAggregate(ir);
+			assertNotNull(kernel);
+			assertRows(run(kernel, ir, new long[0], new FixtureWildcard[] { fixture() }, null, 1), expected);
+		}
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void repeatedWildcardOccurrencesHaveIndependentCursors(boolean compiled) throws Exception {
+		var wildcard = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY,
+				0, 1, 2, -1, null, false);
+		for (int[] groups : List.of(new int[] { 1 }, new int[0])) {
+			Kernel ir = new Kernel(3, List.of(wildcard, wildcard),
+					new Aggregate(groups, new AggregateOutput[] { AggregateOutput.countStar() }, null,
+							OutputMods.none()));
+			FixtureWildcard view = new FixtureWildcard(new Plane(30, new long[] { 10, 11 },
+					new long[][] { { 20 }, { 21 } }, new long[][] { { 0 }, { 0 } }));
+			JaninoKernel kernel = compiled ? KernelCompilationTestSupport.compile(ir)
+					: LmdbNativeKernelInterpreter.forAggregate(ir);
+			assertRows(run(kernel, ir, new long[0], new FixtureWildcard[] { view }, null, 1),
+					groups.length == 0 ? new long[][] { { 4L } } : new long[][] { { 30, 4L } });
+		}
+		var payload = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				0, 1, 2, -1, null, false);
+		Kernel rows = new Kernel(3, List.of(payload, payload), emit(0, 1, 2));
+		assertTrue(rows.resumable);
+		FixtureWildcard view = new FixtureWildcard(new Plane(30, new long[] { 10, 11 },
+				new long[][] { { 20 }, { 21 } }, new long[][] { { 0 }, { 0 } }));
+		assertRows(compiled ? runCompiled(rows, view, 1) : runInterpreted(rows, view, 1),
+				new long[][] { { 10, 30, 20 }, { 11, 30, 21 }, { 10, 30, 20 }, { 11, 30, 21 } });
+	}
+
+	@ParameterizedTest(name = "compiled={0}")
+	@ValueSource(booleans = { false, true })
+	void wildcardMultiplicityProjectionFallbackSkipsEmptyRuns(boolean compiled) throws Exception {
+		var producer = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY,
+				0, 1, 2, -1, null, false);
+		Kernel ir = new Kernel(3, List.of(producer),
+				new Aggregate(new int[] { 0 }, new AggregateOutput[] { AggregateOutput.count(1) }, null,
+						OutputMods.none()));
+		assertNotNull(ir.producerSchedules.forNode(producer));
+		var wildcard = new FixtureWildcard(new Plane(30, new long[] { 10, 11 },
+				new long[][] { {}, { 20, 21 } }, new long[][] { {}, { 0, 0 } }));
+		var context = new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[0], new long[0],
+				new long[0][], ID_HOOKS, null, new KernelPlan[0], 16, null, null, new FixtureWildcard[] { wildcard });
+		var manager = LmdbQueryMemoryManager.createForTesting(10_000_000L, 10_000_000L);
+		try (var ledger = manager.openQuery()) {
+			JaninoKernel kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forAggregate(ir);
+			assertNotNull(kernel);
+			try {
+				kernel.bind(context.withMemoryLedger(ledger));
+				try (var blocker = ledger.reserve(ledger.regularRemainingBytes() - 1L, null)) {
+					assertNotNull(blocker, "force the projection's ordinary cursor fallback");
+					long[] result = new long[ir.stride() * 2];
+					assertEquals(1, kernel.fill(result, 2), () -> Arrays.toString(result));
+					assertEquals(11L, result[0]);
+					assertEquals(2L, result[1]);
+					assertEquals(0, kernel.fill(result, 2));
+				}
+			} finally {
+				kernel.close();
+			}
+		}
+	}
+
+	@ParameterizedTest(name = "compiled={0}, demand={1}")
+	@CsvSource({ "false,PAIR_MULTIPLICITY", "true,PAIR_MULTIPLICITY", "false,PAYLOAD", "true,PAYLOAD" })
+	void boundWildcardRejectsUncoveredRuns(boolean compiled, LmdbWildcardPhysicalDemand.Demand demand)
+			throws Exception {
+		int payload = demand == LmdbWildcardPhysicalDemand.Demand.PAYLOAD ? 2 : -1;
+		var producer = new EnumeratePredicates(0, true, true, demand, Operand.constant(0), null, 1, payload,
+				-1, null, false);
+		for (boolean scheduled : List.of(false, true)) {
+			int[] groups = scheduled ? new int[0] : new int[] { 1 };
+			Kernel ir = new Kernel(3, List.of(producer),
+					new Aggregate(groups, new AggregateOutput[] { AggregateOutput.count(1) }, null, OutputMods.none()));
+			assertEquals(scheduled, ir.producerSchedules.forNode(producer) != null);
+			FixtureWildcard wildcard = new FixtureWildcard(new Plane(30, new long[] { 10 },
+					new long[][] { { 20 } }, new long[][] { { 0 } }));
+			wildcard.notCoveredPredicate = 30;
+			JaninoKernel kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forAggregate(ir);
+			assertNotNull(kernel);
+			assertThrows(IllegalStateException.class,
+					() -> run(kernel, ir, new long[] { 10 }, new FixtureWildcard[] { wildcard }, null, 1),
+					"scheduled=" + scheduled);
+		}
+	}
+
+	@ParameterizedTest(name = "compiled={0}, root bound={1}")
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void wildcardMultiplicityCountsOncePerPhysicalRun(boolean compiled, boolean rootBound) throws Exception {
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY;
+		var producer = rootBound
+				? new EnumeratePredicates(0, true, true, demand, Operand.constant(0), null, 1, -1, -1, null, false)
+				: new EnumerateWildcard(0, true, demand, 0, 1, 2, -1, null, false);
+		Kernel ir = new Kernel(3, List.of(producer),
+				new Aggregate(new int[] { 1 }, new AggregateOutput[] { AggregateOutput.count(1) },
+						null, OutputMods.none()));
+		assertEquals(Kernel.AggregateStateMode.STREAMING_GROUPS, ir.aggregateStateMode);
+		assertNull(ir.producerSchedules.forNode(producer), "exercise ordinary wildcard traversal");
+		FixtureWildcard wildcard = fixture();
+		KernelHooks hooks = mock(KernelHooks.class);
+		when(hooks.keySemantics()).thenReturn(ID_HOOKS);
+		when(hooks.isBoundValue(anyLong())).thenReturn(true);
+		JaninoKernel kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forAggregate(ir);
+		assertNotNull(kernel);
+		try {
+			kernel.bind(new KernelContext(new NativeLmdbQuerySource.NativeAdjacency[0], new long[] { 1L }, new long[0],
+					new long[0][], hooks, null, new KernelPlan[0], 16,
+					new NativeLmdbQuerySource.NodePredicates[0], new NativeLmdbQuerySource.DynamicAdjacency[0],
+					new NativeLmdbQuerySource.WildcardAdjacency[] { wildcard }));
+			long[] result = new long[ir.stride()];
+			assertEquals(1, kernel.fill(result, 1));
+			assertEquals(10L, result[0]);
+			assertEquals(rootBound ? 2L : 3L, result[1]);
+			assertEquals(1, kernel.fill(result, 1));
+			assertEquals(20L, result[0]);
+			assertEquals(1L, result[1]);
+		} finally {
+			kernel.close();
+		}
+		verify(hooks, times(rootBound ? 2 : 3)).isBoundValue(anyLong());
+		assertEquals(0, wildcard.neighborReads);
+	}
+
 	@Test
 	void groupedWildcardMultiplicityStreamsByPredicate() throws Exception {
 		Kernel ir = new Kernel(3,
@@ -463,6 +739,48 @@ class LmdbNativeWildcardPredicateKernelTest {
 		assertRows(runInterpretedWithDomains(ir, new long[][] { { 1, 4, 99 } }, interpreted, 1), expected);
 		assertEquals(2, interpreted.findBatchCalls,
 				"interpreted SIP must issue one batched lookup per predicate plane");
+	}
+
+	@Test
+	void nestedDomainProbesRetainTheirBatchOnTheSamePlane() throws Exception {
+		assertNestedDomains(false, false);
+		assertNestedDomains(true, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void nestedDomainProbesRestoreThePreviousPlane(boolean compiled) throws Exception {
+		assertNestedDomains(compiled, true);
+	}
+
+	private static void assertNestedDomains(boolean compiled, boolean multiplePlanes) throws Exception {
+		var first = new Plane(10, new long[] { 1, 4 }, new long[][] { { 2 }, { 5 } }, new long[][] { { 0 }, { 0 } });
+		var second = new Plane(20, new long[] { 1 }, new long[][] { { 6 } }, new long[][] { { 0 } });
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAYLOAD;
+		List<Node> pipeline = List.of(new SipDomainWildcard(0, 0, true, demand, 0, 1, 2, -1, null, false),
+				new SipDomainWildcard(1, 0, true, demand, 3, 4, 5, -1, null, false));
+		int[] columns = { 0, 1, 2, 3, 4, 5 };
+		long[][] domains = { { 1, 4 }, { 1, 99 } };
+		long[][] expected = multiplePlanes ? new long[][] {
+				{ 1, 10, 2, 1, 10, 2 }, { 1, 10, 2, 1, 20, 6 },
+				{ 4, 10, 5, 1, 10, 2 }, { 4, 10, 5, 1, 20, 6 },
+				{ 1, 20, 6, 1, 10, 2 }, { 1, 20, 6, 1, 20, 6 } }
+				: new long[][] { { 1, 10, 2, 1, 10, 2 }, { 4, 10, 5, 1, 10, 2 } };
+		var streaming = new Kernel(6, pipeline, emit(columns));
+		assertTrue(streaming.resumable);
+		for (int batch : new int[] { 1, expected.length + 1 }) {
+			var wildcard = multiplePlanes ? new FixtureWildcard(first, second) : new FixtureWildcard(first);
+			assertRows(compiled ? runCompiledWithDomains(streaming, domains, wildcard, batch)
+					: runInterpretedWithDomains(streaming, domains, wildcard, batch), expected);
+		}
+
+		var ordered = new OutputMods(columns, null, false, -1, 0);
+		var blocking = new Kernel(6, pipeline, new Emit(columns, false, ordered));
+		assertFalse(blocking.resumable);
+		Arrays.sort(expected, Arrays::compare);
+		var wildcard = multiplePlanes ? new FixtureWildcard(first, second) : new FixtureWildcard(first);
+		assertRows(compiled ? runCompiledWithDomains(blocking, domains, wildcard, 1)
+				: runInterpretedWithDomains(blocking, domains, wildcard, 1), expected);
 	}
 
 	@Test
@@ -524,6 +842,75 @@ class LmdbNativeWildcardPredicateKernelTest {
 		interpreted.notCoveredPredicate = 20;
 		assertThrows(IllegalStateException.class,
 				() -> runInterpreted(ir, new long[] { 1, 20 }, null, new FixtureWildcard[] { interpreted }, 1));
+	}
+
+	@Test
+	void wildcardPresenceSkipsRejectedContextSpans() throws Exception {
+		for (Node source : restrictedWildcardProducers()) {
+			Kernel ir = new Kernel(3, List.of(source), emit(1));
+			for (boolean compiled : new boolean[] { false, true }) {
+				FixtureWildcard view = new FixtureWildcard(
+						new Plane(10, new long[] { 1 }, new long[][] { { 2, 3, 4, 5 } },
+								new long[][] { { 0, 0, 0, 7 } }),
+						new Plane(20, new long[] { 1 }, new long[][] { { 2, 3, 4 } }, new long[][] { { 0, 0, 0 } }));
+				view.contextProofs = true;
+				var domain = fixture();
+				domain.bind(0);
+				var kernel = compiled ? compiledKernel(ir) : LmdbNativeKernelInterpreter.forRows(ir);
+				assertRows(run(kernel, ir, new long[] { 1, 7 }, new long[][] { { 1 } },
+						new FixtureWildcard[] { domain }, new FixtureWildcard[] { view }, null, 1),
+						new long[][] { { 10 } });
+				assertEquals(3, view.spanReads, "each rejected physical span must be inspected only once");
+				assertEquals(0, view.neighborReads);
+			}
+		}
+	}
+
+	@Test
+	void boundWildcardPresenceTestsTheTargetOnlyInsideMatchingGraphs() throws Exception {
+		for (var demand : List.of(LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE,
+				LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY)) {
+			var ir = new Kernel(2, List.of(new EnumeratePredicates(0, true, true, demand, Operand.constant(0),
+					Operand.constant(1), 1, -1, -1, null, true)), emit(1));
+			for (boolean compiled : new boolean[] { false, true }) {
+				var view = new FixtureWildcard(new Plane(10, new long[] { 1 },
+						new long[][] { { 2, 3, 4, 5 } }, new long[][] { { 0, 0, 7, 7 } }));
+				view.contextProofs = true;
+				long[] constants = { 1, 5 };
+				var views = new FixtureWildcard[] { view };
+				assertRows(compiled ? runCompiled(ir, constants, views, null, 1)
+						: runInterpreted(ir, constants, views, null, 1), new long[][] { { 10 } });
+				assertEquals(2, view.neighborReads);
+			}
+		}
+	}
+
+	@Test
+	void wildcardPresencePollsCancellationBetweenSpans() throws Exception {
+		for (Node source : restrictedWildcardProducers()) {
+			var ir = new Kernel(3, List.of(source), emit(1));
+			var view = wideFixture(8_192);
+			var cancel = new KernelCancellation(Long.MAX_VALUE);
+			view.cancelOnSpan = cancel;
+			var domain = fixture();
+			domain.bind(0);
+			var kernel = compiledKernel(ir);
+			assertThrows(KernelCancelledException.class,
+					() -> run(kernel, ir, new long[] { 1, 7 }, new long[][] { { 1 } },
+							new FixtureWildcard[] { domain }, new FixtureWildcard[] { view }, null, 1, cancel));
+			assertTrue(view.spanReads <= 1_024, "cancelled after " + view.spanReads + " spans");
+		}
+	}
+
+	private static List<Node> restrictedWildcardProducers() {
+		var demand = LmdbWildcardPhysicalDemand.Demand.PAIR_PRESENCE;
+		var graph = Operand.constant(1);
+		return List.of(new EnumerateWildcard(0, true, demand, 0, 1, 2, -1, graph, false),
+				new EnumeratePredicates(0, true, true, demand, Operand.constant(0), null, 1, -1, -1, graph, false),
+				new EnumeratePredicates(0, true, true, LmdbWildcardPhysicalDemand.Demand.PAIR_MULTIPLICITY,
+						Operand.constant(0), null, 1, -1, -1, graph, false),
+				new SipDomainWildcard(0, 0, true, demand, 0, 1, 2, -1, graph, false),
+				new SipKeyWildcard(0, 0, true, demand, 0, 1, 2, -1, graph, false));
 	}
 
 	@Test
@@ -907,6 +1294,7 @@ class LmdbNativeWildcardPredicateKernelTest {
 		private int bound = -1;
 		private long notCoveredPredicate = Long.MIN_VALUE;
 		private int corruptPlane = -1;
+		private int keyAdvances;
 		private int neighborReads;
 		private int contextReads;
 		private boolean contextProofs;
@@ -1006,6 +1394,11 @@ class LmdbNativeWildcardPredicateKernelTest {
 		public int findBatch(long[] keys, int keyOffset, int count, long[] runHandles, int runOffset) {
 			findBatchCalls++;
 			Plane plane = plane();
+			if (plane.predicate == notCoveredPredicate) {
+				Arrays.fill(runHandles, runOffset, runOffset + count,
+						NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED);
+				return 0;
+			}
 			int found = 0;
 			for (int lane = 0; lane < count; lane++) {
 				long handle = NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND;
@@ -1062,6 +1455,7 @@ class LmdbNativeWildcardPredicateKernelTest {
 
 				@Override
 				public boolean advance() {
+					keyAdvances++;
 					return ++root < plane.keys.length;
 				}
 
@@ -1118,8 +1512,8 @@ class LmdbNativeWildcardPredicateKernelTest {
 
 		@Override
 		public void contextSpan(long handle, long offset, ContextSpan span) {
+			spanReads++;
 			if (cancelOnSpan != null) {
-				spanReads++;
 				cancelOnSpan.cancel();
 				span.set(offset + 1L, 0L);
 				return;
