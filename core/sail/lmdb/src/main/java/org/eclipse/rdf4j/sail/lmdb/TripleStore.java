@@ -249,9 +249,12 @@ class TripleStore implements Closeable {
 	private volatile CompletableFuture<Void> indexRebuildCompletion = CompletableFuture.completedFuture(null);
 	private boolean indexRebuildRestartRequested;
 	private boolean indexBuildWaitingReaders;
+	/** Size of the map that a rebuild batch filled, or zero. Used only by the rebuild worker. */
+	private long indexRebuildExhaustedBytes;
 	private final Object indexRebuildMonitor = new Object();
 	private long indexRebuildSignal;
 	private volatile IndexRebuildWriter indexRebuildWriter = IndexRebuildWork::run;
+	private volatile IndexRebuildGrowth indexRebuildGrowth;
 	private static final int INDEX_REBUILD_BATCH_SIZE = 256;
 	private static final int COUNT_BATCH_ROWS = 256;
 
@@ -263,6 +266,12 @@ class TripleStore implements Closeable {
 	@FunctionalInterface
 	interface IndexRebuildWriter {
 		void execute(IndexRebuildWork work) throws IOException;
+	}
+
+	@FunctionalInterface
+	interface IndexRebuildGrowth {
+		/** Returns once the map can hold the requested use, or another resize gave the batch a reason to retry. */
+		void growMap(long projectedUsedBytes) throws IOException;
 	}
 
 	/**
@@ -2845,6 +2854,39 @@ class TripleStore implements Closeable {
 		indexRebuildWriter = Objects.requireNonNull(writer);
 	}
 
+	/** Growth runs outside {@link IndexRebuildWriter} so the owner can let running reads finish first. */
+	void setIndexRebuildGrowth(IndexRebuildGrowth growth) {
+		indexRebuildGrowth = Objects.requireNonNull(growth);
+	}
+
+	/**
+	 * Grows the map for a pending rebuild while no read holds a snapshot. A later growth has to wait for running reads.
+	 * The estimate covers half-full pages from unordered inserts and the pages of a few commits that are not reusable
+	 * yet.
+	 */
+	void reserveIndexRebuildCapacity() throws IOException {
+		StatementIndexBuild build = indexBuild;
+		if (build == null || build.phase() == StatementIndexBuild.Phase.CLEANUP) {
+			return;
+		}
+		long added = build.target().stream().filter(spec -> !build.source().contains(spec)).count();
+		if (added == 0L) {
+			return;
+		}
+		TripleIndex source = indexes.getFirst();
+		long pages = txnManager.doWith((stack, txn) -> {
+			MDBStat stat = MDBStat.malloc(stack);
+			long total = 0L;
+			for (boolean explicit : new boolean[] { true, false }) {
+				E(mdb_stat(txn, source.getDB(explicit), stat));
+				total += stat.ms_branch_pages() + stat.ms_leaf_pages() + stat.ms_overflow_pages();
+			}
+			return total;
+		});
+		long perIndex = saturatedAdd(saturatedMultiply(pages, 2L), 8L * Math.min(pages, INDEX_REBUILD_BATCH_SIZE));
+		growMapForEstimatedWrite(saturatedMultiply(saturatedMultiply(perIndex, added), pageSize), null);
+	}
+
 	/** The owner opens this readiness gate only after normal reader/writer admission has been installed. */
 	void startBackgroundIndexRebuild() {
 		synchronized (indexRebuildMonitor) {
@@ -2934,6 +2976,11 @@ class TripleStore implements Closeable {
 				int copied = count;
 				byte[] lastKey = toArray(continuation.duplicate());
 				indexRebuildWriter.execute(() -> rebuildIndexBatch(before, batch, copied, lastKey));
+				if (indexRebuildExhaustedBytes != 0L) {
+					indexRebuildGrowth.growMap(indexRebuildExhaustedBytes);
+					indexRebuildExhaustedBytes = 0L;
+					continue;
+				}
 				afterIndexRebuildBatch();
 				if (indexBuildWaitingReaders && !indexRebuildClosing) {
 					synchronized (indexRebuildMonitor) {
@@ -3063,6 +3110,11 @@ class TripleStore implements Closeable {
 								&& !originalStage.contains(entry.getValue()));
 				if (!autoGrow) {
 					throw capacity;
+				}
+				if (indexRebuildGrowth != null) {
+					// Running reads can only be awaited after this batch has given up its writer admission.
+					indexRebuildExhaustedBytes = mapSize;
+					return;
 				}
 				growMapForReindex();
 			} catch (IOException | RuntimeException | Error failure) {
@@ -3265,26 +3317,8 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/** Growth for a store without an owner, which has no reads to coordinate with. */
 	private void growMapForReindex() throws IOException {
-		if (isFrozenReplay()) {
-			throw frozenCapacity(null);
-		}
-		LmdbSailStore.MapGrowthAttempt growthAttempt;
-		try {
-			growthAttempt = beginMapGrowthAttempt();
-		} catch (LmdbTransactionRetryException unsafeContinuation) {
-			growForTransactionRetry(0L, unsafeContinuation);
-			throw unsafeContinuation;
-		}
-		try (growthAttempt) {
-			if (growthAttempt != null) {
-				growthAttempt.requestQuiescence(LmdbSailStore.MapResizeKind.TRIPLE_STORE);
-			}
-			growMapForReindexAfterQuiescence(growthAttempt);
-		}
-	}
-
-	private void growMapForReindexAfterQuiescence(LmdbSailStore.MapGrowthAttempt growthAttempt) throws IOException {
 		StampedLongAdderLockManager lockManager = txnManager.lockManager();
 		long stamp;
 		try {
@@ -3296,9 +3330,6 @@ class TripleStore implements Closeable {
 		try {
 			txnManager.deactivate();
 			mapSize = growthPolicy.grownMapSize(mapSize, pageSize, 0);
-			if (growthAttempt != null) {
-				growthAttempt.markFallbackMapResized(LmdbSailStore.MapResizeKind.TRIPLE_STORE);
-			}
 			E(setMapSize(mapSize));
 			logger.debug("resized map to {} for index rebuild", mapSize);
 		} finally {

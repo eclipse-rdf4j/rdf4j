@@ -1841,6 +1841,21 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
+		/**
+		 * Requests triple-map growth for index maintenance, which owns no connection, and waits for it. Running reads
+		 * get the configured drain time, as they do when a transaction needs the growth.
+		 */
+		private void growForIndexRebuild(long projectedUsedBytes) throws IOException {
+			Object owner = new Object();
+			lock.lock();
+			try {
+				requestGrowth(owner, MapResizeKind.TRIPLE_STORE, projectedUsedBytes, true);
+				awaitAttemptAdmission(owner);
+			} finally {
+				lock.unlock();
+			}
+		}
+
 		private MapPressure currentMapPressure() {
 			return new MapPressure(tripleStore.mapSizeBytes(), tripleStore.committedHighWaterBytes(),
 					valueStore.mapSizeBytes(), valueStore.committedHighWaterBytes());
@@ -7529,6 +7544,8 @@ class LmdbSailStore implements SailStore {
 					work.run();
 				}
 			});
+			tripleStore.setIndexRebuildGrowth(mapGrowthCoordinator::growForIndexRebuild);
+			tripleStore.reserveIndexRebuildCapacity();
 			if (properties.preparedBulkStore != null
 					&& tripleStore.trustedTransactionId() != properties.verifiedTripleTransactionId) {
 				throw new IOException("Clean native triple generation changed during startup");
