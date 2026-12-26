@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.slf4j.LoggerFactory;
 
 import com.sun.management.ThreadMXBean;
@@ -38,6 +39,89 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 class LmdbAdjacencyMemoryAccountTest {
+
+	private static final String WARN_FREE_MB = "rdf4j.query.breaker.warn.free.mb";
+
+	@Test
+	@RestoreSystemProperties
+	void sparseScratchProtectsSearchAcrossStoresUntilTheLastLaneCloses() {
+		System.setProperty(WARN_FREE_MB, "0");
+		var root = new LmdbAdjacencyMemoryAccount(4096);
+		var builder = root.childBudget(2048);
+		var other = new LmdbAdjacencyMemoryAccount(4096);
+		long lane = LmdbLexicalAccumulator.WORKER_BYTES;
+		long heap = Runtime.getRuntime().maxMemory();
+		long usable = heap - Math.ceilDiv(heap, 4L);
+		try (var tooLarge = builder.tryReserveLexicalScratch(usable + 1)) {
+			assertThat(tooLarge).isNull();
+		}
+		// The promises cover lazy heap growth. They need neither an adjacency payload nor a publication copy.
+		try (var first = builder.tryReserveLexicalScratch(lane);
+				var second = other.tryReserveLexicalScratch(lane)) {
+			assertThat(first).isNotNull();
+			assertThat(second).isNotNull();
+			for (var account : List.of(root, builder, other)) {
+				assertThat(account.totalChargedBytes()).isZero();
+				assertThat(account.lexicalPublicationBytes()).isZero();
+				assertThat(account.searchForecastHeap()).isLessThanOrEqualTo(usable - 2 * lane);
+			}
+			// A changed WARN threshold must affect even an unrelated root with no raw fragments.
+			System.setProperty(WARN_FREE_MB, " +2147483647 ");
+			first.close();
+			first.close();
+			assertThat(root.searchForecastHeap()).isZero();
+			assertThat(builder.fitsSearchGrowth(1)).isFalse();
+			try (var search = builder.tryChargeSearch(1);
+					var surplus = root.tryChargeSurplusRuns(1, 1);
+					var growth = root.tryReserveLexicalScratch(lane)) {
+				assertThat(search).isNull();
+				assertThat(surplus).isNull();
+				assertThat(growth).isNull();
+			}
+			assertThat(builder.searchHeapRefusals()).isOne();
+			assertThat(builder.searchBudgetRefusals()).isZero();
+		}
+		// Keep WARN unchanged to prove that closing the last promise restores ordinary search admission.
+		assertThat(root.searchForecastHeap()).isPositive();
+		assertThat(builder.fitsSearchGrowth(1)).isTrue();
+		try (var search = builder.tryChargeSearch(1)) {
+			assertThat(search).isNotNull();
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void fragmentAllocationDoesNotConsumeAnIndependentLanePromise() {
+		System.setProperty(WARN_FREE_MB, "1");
+		long lane = LmdbLexicalAccumulator.WORKER_BYTES;
+		var fragments = new LmdbAdjacencyMemoryAccount(4 * lane);
+		var worker = new LmdbAdjacencyMemoryAccount(4 * lane);
+		long heap = Runtime.getRuntime().maxMemory();
+		long usable = heap - Math.ceilDiv(heap, 4L);
+		try (var scratch = worker.tryReserveLexicalScratch(lane)) {
+			assertThat(scratch).isNotNull();
+			try (var fragment = fragments.tryReserveLexicalFragment(lane, lane)) {
+				assertThat(fragment).isNotNull();
+				assertThat(fragments.lexicalPublicationBytes()).isEqualTo(lane);
+				assertThat(worker.lexicalPublicationBytes()).isZero();
+				// One lane plus a pending raw array and its independent publication allowance.
+				assertThat(worker.searchForecastHeap()).isLessThanOrEqualTo(usable - 3 * lane);
+				fragment.allocated();
+				assertThat(worker.searchForecastHeap()).isLessThanOrEqualTo(usable - 2 * lane);
+				assertThat(fragments.lexicalPublicationBytes()).isEqualTo(lane);
+				System.setProperty(WARN_FREE_MB, Integer.toString(Integer.MAX_VALUE));
+			}
+			assertThat(fragments.lexicalPublicationBytes()).isZero();
+			assertThat(fragments.searchForecastHeap()).isZero();
+			try (var refused = fragments.tryReserveLexicalFragment(lane, lane)) {
+				assertThat(refused).isNull();
+			}
+		}
+		assertThat(fragments.searchForecastHeap()).isPositive();
+		assertThat(fragments.totalChargedBytes()).isZero();
+		assertThat(worker.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void slabGrowthPreservesHeapAndSharedLimitsAtEveryLevel() {

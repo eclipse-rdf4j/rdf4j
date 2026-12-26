@@ -38,6 +38,77 @@ class LmdbLexicalRunsSurplusTest {
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 	private static final int SMALL = 12288;
 	private static final long ROOM = 2L << 20;
+	private static final String WARN_FREE_MB = "rdf4j.query.breaker.warn.free.mb";
+
+	@Test
+	@SetSystemProperty(key = WARN_FREE_MB, value = "1")
+	void sparsePromiseProtectsRunWorkspaceGrowth() {
+		var account = new LmdbAdjacencyMemoryAccount(ROOM);
+		var other = new LmdbAdjacencyMemoryAccount(ROOM);
+		var budget = new LmdbLexicalRuns.Budget(account);
+		try (var arena = Arena.ofConfined(); var builder = new LmdbLexicalRuns.Builder(budget)) {
+			var label = arena.allocate(8192).fill((byte) 'a');
+			builder.reset();
+			builder.append(label.address(), 1, null, 0, 1);
+			long held = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+			assertThat(held).isPositive().isLessThan(label.byteSize());
+			try (var scratch = other.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES)) {
+				assertThat(scratch).isNotNull();
+				System.setProperty(WARN_FREE_MB, Integer.toString(Integer.MAX_VALUE));
+				builder.append(label.address(), (int) label.byteSize(), null, 0, 1);
+				// Isolate workspace growth before the separate retained-page admission.
+				assertThat(account.chargedBytes(MemoryKind.BUILD_COUNTERS)).isEqualTo(held);
+			}
+			builder.reset();
+			builder.append(label.address(), (int) label.byteSize(), null, 0, 1);
+			assertThat(account.chargedBytes(MemoryKind.BUILD_COUNTERS)).isGreaterThan(held);
+			assertFundedRun(builder, account);
+		}
+		assertRunRefunds(account, other);
+	}
+
+	@Test
+	@SetSystemProperty(key = WARN_FREE_MB, value = "1")
+	void sparsePromiseProtectsOrdinaryRunCopy() {
+		var account = new LmdbAdjacencyMemoryAccount(ROOM);
+		var other = new LmdbAdjacencyMemoryAccount(ROOM);
+		var budget = new LmdbLexicalRuns.Budget(account);
+		try (var arena = Arena.ofConfined(); var builder = new LmdbLexicalRuns.Builder(budget)) {
+			var label = arena.allocate(19).fill((byte) 'a');
+			builder.reset();
+			builder.append(label.address(), (int) label.byteSize(), null, 0, 1);
+			assertThat(account.chargedBytes(MemoryKind.BUILD_COUNTERS)).isPositive();
+			try (var scratch = other.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES)) {
+				assertThat(scratch).isNotNull();
+				System.setProperty(WARN_FREE_MB, Integer.toString(Integer.MAX_VALUE));
+				var refused = builder.finish();
+				try (var cleanup = refused == null ? null : refused.charge) {
+					assertThat(refused).isNull();
+				}
+				assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isZero();
+			}
+			// Same bytes and WARN setting. Only the independent scratch promise has gone away.
+			assertFundedRun(builder, account);
+		}
+		assertRunRefunds(account, other);
+	}
+
+	private static void assertFundedRun(LmdbLexicalRuns.Builder builder, LmdbAdjacencyMemoryAccount account) {
+		var run = builder.finish();
+		assertThat(run).isNotNull();
+		try (var charge = run.charge) {
+			assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isPositive();
+		}
+		assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isZero();
+	}
+
+	private static void assertRunRefunds(LmdbAdjacencyMemoryAccount... accounts) {
+		for (var account : accounts) {
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.searchHeapRefusals()).isZero();
+			assertThat(account.searchBudgetRefusals()).isZero();
+		}
+	}
 
 	@Test
 	void denseDeferredRunsUseSpareCapacityWithoutPostingDemand(@TempDir File directory, TestInfo test)

@@ -32,7 +32,8 @@ final class LmdbAdjacencyMemoryAccount {
 
 	// Independent repositories share a heap. Acquire this monitor only after the account hierarchy.
 	private static final Object LEXICAL_HEAP = new Object();
-	private static long pendingFragmentBytes;
+	// Fragments and runs until allocation, plus the worst-case growth of live sparse lanes.
+	private static long pendingLexicalHeapBytes;
 	private static long fragmentPublicationBytes;
 
 	enum MemoryKind {
@@ -150,9 +151,9 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	private boolean fitsSearchHeap(long bytes) {
-		// Any store can be building fragments on this heap. Keep the ordinary search policy once all are gone.
+		// Any store can be building on this heap. Keep the ordinary search policy once all promises are gone.
 		synchronized (LEXICAL_HEAP) {
-			return fragmentPublicationBytes == 0
+			return (fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0)
 					|| fitsLexicalHeapLocked(bytes, chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()]);
 		}
 	}
@@ -163,19 +164,19 @@ final class LmdbAdjacencyMemoryAccount {
 		synchronized (LEXICAL_HEAP) {
 			Runtime vm = Runtime.getRuntime();
 			long free = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
-			if (fragmentPublicationBytes == 0) {
+			if (fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0) {
 				return free;
 			}
 			long reserve = lexicalHeapReserve(vm.maxMemory(), System.getProperty("rdf4j.query.breaker.warn.free.mb"));
 			long otherPublication = fragmentPublicationBytes - lexicalFragmentBytes;
-			return Math.max(0, Math.max(0, free - reserve - pendingFragmentBytes) - otherPublication);
+			return Math.max(0, Math.max(0, free - reserve - pendingLexicalHeapBytes) - otherPublication);
 		}
 	}
 
 	private static boolean fitsLexicalHeapLocked(long bytes, long additionalPublication) {
 		Runtime vm = Runtime.getRuntime();
 		return additionalPublication <= Long.MAX_VALUE - fragmentPublicationBytes
-				&& fitsLexicalHeap(vm.maxMemory(), vm.totalMemory() - vm.freeMemory(), pendingFragmentBytes,
+				&& fitsLexicalHeap(vm.maxMemory(), vm.totalMemory() - vm.freeMemory(), pendingLexicalHeapBytes,
 						fragmentPublicationBytes + additionalPublication, bytes,
 						System.getProperty("rdf4j.query.breaker.warn.free.mb"));
 	}
@@ -184,6 +185,62 @@ final class LmdbAdjacencyMemoryAccount {
 	synchronized long lexicalPublicationBytes() {
 		long counters = chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()];
 		return counters + Math.min(lexicalFragmentBytes, Long.MAX_VALUE - counters);
+	}
+
+	// Sparse workers expand their text buffers lazily. Protect the full allowance until
+	// the lane goes away, even after some buffers have appeared in a heap sample.
+	// The accumulator is never published. Run arrays and postings have their own charges.
+	LexicalScratchCharge tryReserveLexicalScratch(long bytes) {
+		return reserveLexicalHeap(bytes, false);
+	}
+
+	// Hold the space between admitting a run and materializing its array, including
+	// across concurrent workers. Outside a lexical build the ordinary copy guard applies.
+	LexicalScratchCharge tryReserveRunCopy(long bytes) {
+		return reserveLexicalHeap(bytes, true);
+	}
+
+	private synchronized LexicalScratchCharge reserveLexicalHeap(long bytes, boolean runCopy) {
+		requireKindAndNonNegative(MemoryKind.BUILD_COUNTERS, bytes);
+		if (!runCopy && refusedKindForTest == MemoryKind.BUILD_COUNTERS) {
+			refusedBytes += bytes;
+			refusedCount++;
+			return null;
+		}
+		if (parent != null) {
+			return parent.reserveLexicalHeap(bytes, runCopy);
+		}
+		synchronized (LEXICAL_HEAP) {
+			if (runCopy && fragmentPublicationBytes == 0 && pendingLexicalHeapBytes == 0) {
+				return LexicalScratchCharge.NONE;
+			}
+			if (!fitsLexicalHeapLocked(bytes, chargedByKind[MemoryKind.BUILD_COUNTERS.ordinal()])) {
+				return null;
+			}
+			var charge = new LexicalScratchCharge(bytes);
+			pendingLexicalHeapBytes += bytes;
+			return charge;
+		}
+	}
+
+	static final class LexicalScratchCharge implements AutoCloseable {
+		private static final LexicalScratchCharge NONE = new LexicalScratchCharge(0);
+		private long bytes;
+
+		private LexicalScratchCharge(long bytes) {
+			this.bytes = bytes;
+		}
+
+		@Override
+		public void close() {
+			if (this == NONE) {
+				return;
+			}
+			synchronized (LEXICAL_HEAP) {
+				pendingLexicalHeapBytes -= bytes;
+				bytes = 0;
+			}
+		}
 	}
 
 	LexicalFragmentCharge tryReserveLexicalFragment(long bytes, long headroom) {
@@ -209,7 +266,7 @@ final class LmdbAdjacencyMemoryAccount {
 				if (!fitsLexicalHeapLocked(bytes, counters + bytes)) {
 					return false;
 				}
-				pendingFragmentBytes += bytes;
+				pendingLexicalHeapBytes += bytes;
 				fragmentPublicationBytes += bytes;
 			}
 		} else if (!parent.reserveFragment(bytes, headroom)) {
@@ -245,7 +302,7 @@ final class LmdbAdjacencyMemoryAccount {
 		synchronized void allocated() {
 			if (pending) {
 				synchronized (LEXICAL_HEAP) {
-					pendingFragmentBytes -= bytes;
+					pendingLexicalHeapBytes -= bytes;
 				}
 				pending = false;
 			}

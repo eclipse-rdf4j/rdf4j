@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalFragmentCharge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.LexicalScratchCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -434,43 +435,81 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		characterSources = new int[count];
 		int[] candidates = new int[count];
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-		for (int p = 0; p < count && !stop; p++) {
-			var domain = sealed.keyDomain(p, plane);
-			if (domain.keyCount() < 1024) {
-				continue;
+		// One temporary pair of key and weight columns per side. Refund before posting admission.
+		int entries = 4 * 256;
+		long comparisonBytes = 64L + entries * Long.BYTES;
+		try (var charge = LmdbAdjacencyMemoryAccount.fitsHeap(comparisonBytes)
+				? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, comparisonBytes, comparisonBytes)
+				: null) {
+			long[] batch = charge == null ? null : new long[entries];
+			if (charge != null) {
+				peakScratch = Math.max(peakScratch, scratch + comparisonBytes);
 			}
-			long quads = sealed.quadCount(p, plane);
-			int bucket = Math.floorMod(Long.hashCode(domain.keyCount() * 31 + quads), count);
-			int slot = candidates[bucket];
-			if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
-					&& sameLiteralPages(sealed.keyDomain(slot / 4, plane), domain)) {
-				literalSources[p] = slot;
-				plannedSharedPages += domain.pageCount();
-			} else if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
-					&& sameWeightedLiterals(sealed.keyDomain(slot / 4, plane), domain)) {
-				characterSources[p] = slot;
-			} else {
-				candidates[bucket] = p * 4 + plane;
+			for (int p = 0; p < count && !stop && !Thread.currentThread().isInterrupted(); p++) {
+				var domain = sealed.keyDomain(p, plane);
+				if (domain.keyCount() < 1024) {
+					continue;
+				}
+				long quads = sealed.quadCount(p, plane);
+				int bucket = Math.floorMod(Long.hashCode(domain.keyCount() * 31 + quads), count);
+				int slot = candidates[bucket];
+				if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
+						&& sameLiteralPages(sealed.keyDomain(slot / 4, plane), domain)) {
+					literalSources[p] = slot;
+					plannedSharedPages += domain.pageCount();
+				} else if (slot != 0 && quads == sealed.quadCount(slot / 4, plane)
+						&& sameWeightedLiterals(sealed.keyDomain(slot / 4, plane), domain, batch)) {
+					characterSources[p] = slot;
+				} else {
+					candidates[bucket] = p * 4 + plane;
+				}
 			}
 		}
 	}
 
 	private boolean sameWeightedLiterals(ImmutablePagedQuadCsfIndex.KeyDomain a,
-			ImmutablePagedQuadCsfIndex.KeyDomain b) {
-		if (a.keyCount() != b.keyCount()) {
+			ImmutablePagedQuadCsfIndex.KeyDomain b, long[] batch) {
+		long remaining = a.keyCount();
+		if (remaining != b.keyCount()) {
 			return false;
 		}
-		// Logical cursors coalesce continuation fragments before reporting edgeCount.
+		// Logical cursors coalesce continuation fragments even when the two page cuts differ.
 		var left = a.cursor();
 		var right = b.cursor();
-		while (left.advance()) {
-			if (stop || Thread.currentThread().isInterrupted() || !right.advance()
-					|| left.key() != right.key() || left.edgeCount() != right.edgeCount()
-					|| ValueIds.termKind(left.key()) != ValueIds.TERM_KIND_LITERAL) {
+		Runnable poll = () -> {
+			if (stop || Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("lexical comparison interrupted");
+			}
+		};
+		left.setCancellationPoll(poll);
+		right.setCancellationPoll(poll);
+		if (batch == null) {
+			while (remaining-- > 0) {
+				if (!left.advance() || !right.advance() || left.key() != right.key()
+						|| left.edgeCount() != right.edgeCount()
+						|| ValueIds.termKind(left.key()) != ValueIds.TERM_KIND_LITERAL) {
+					return false;
+				}
+			}
+			return true;
+		}
+		int width = batch.length / 4;
+		while (remaining > 0) {
+			int n = (int) Math.min(remaining, width);
+			if (left.fillRootCounts(batch, 0, batch, width, n) != n
+					|| right.fillRootCounts(batch, 2 * width, batch, 3 * width, n) != n
+					|| !Arrays.equals(batch, 0, n, batch, 2 * width, 2 * width + n)
+					|| !Arrays.equals(batch, width, width + n, batch, 3 * width, 3 * width + n)) {
 				return false;
 			}
+			for (int i = 0; i < n; i++) {
+				if (ValueIds.termKind(batch[i]) != ValueIds.TERM_KIND_LITERAL) {
+					return false;
+				}
+			}
+			remaining -= n;
 		}
-		return !right.advance();
+		return true;
 	}
 
 	private int characterSource(int predicate, int plane) {
@@ -673,7 +712,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		private final Lane[] lanes = new Lane[MAX_LANES];
 		private final Chunk[] chunks = new Chunk[MAX_LANES];
 		private final Lane[] heap = new Lane[MAX_LANES];
-		private final Charge[] reservations = new Charge[MAX_LANES];
+		private final LexicalScratchCharge[] reservations = new LexicalScratchCharge[MAX_LANES];
 		private int capacity;
 		private boolean full;
 		private int size;
@@ -686,10 +725,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			}
 			int added = capacity == 0 ? 2 : 1;
 			long bytes = added * LmdbLexicalAccumulator.WORKER_BYTES;
-			long total = (capacity + added) * LmdbLexicalAccumulator.WORKER_BYTES;
-			var charge = LmdbAdjacencyMemoryAccount.fitsHeap(total)
-					? account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, total)
-					: null;
+			var charge = account.tryReserveLexicalScratch(bytes);
 			if (charge == null) {
 				refusals++;
 				full = true;
@@ -823,7 +859,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			synchronized (LmdbLexicalBuildCoordinator.this) {
 				scratch -= capacity * LmdbLexicalAccumulator.WORKER_BYTES;
 			}
-			for (Charge reservation : reservations) {
+			for (LexicalScratchCharge reservation : reservations) {
 				if (reservation != null) {
 					reservation.close();
 				}

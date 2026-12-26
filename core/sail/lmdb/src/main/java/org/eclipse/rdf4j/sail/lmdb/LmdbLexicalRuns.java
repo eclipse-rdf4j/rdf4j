@@ -234,6 +234,12 @@ final class LmdbLexicalRuns {
 			if (capacity > Integer.MAX_VALUE - 8 || !LmdbAdjacencyMemoryAccount.fitsHeap(capacity * 4)) {
 				return false;
 			}
+			try (var copy = account.tryReserveRunCopy(384 + capacity)) {
+				return copy != null && grow(capacity);
+			}
+		}
+
+		private boolean grow(long capacity) {
 			var charge = account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, 384 + capacity, capacity * 8);
 			if (charge == null) {
 				return false;
@@ -264,6 +270,12 @@ final class LmdbLexicalRuns {
 				return null;
 			}
 			long bytes = PAGE_OVERHEAD + (long) used;
+			try (var copy = account.tryReserveRunCopy(bytes)) {
+				return copy == null ? null : retain(pages, page, bytes);
+			}
+		}
+
+		private LmdbLexicalRuns retain(LmdbLexicalRuns[] pages, int page, long bytes) {
 			int bucket = Long.SIZE - Long.numberOfLeadingZeros((bytes - 1) / dictionary);
 			var charge = budget.reserve(bytes, bucket, dictionary);
 			if (charge == null) {

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -71,14 +72,52 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	@ParameterizedTest
 	@CsvSource({ "1,true,false", "2,true,false", "2,false,false", "2,true,true" })
+	@RestoreSystemProperties
 	void mergesDistantPredicateRunsByDictionaryKey(int roots, boolean roomForLanes, boolean singleRootTail)
 			throws Exception {
-		var account = new LmdbAdjacencyMemoryAccount(roomForLanes ? 8L << 20 : 400L << 10);
+		sparseWindowUsage(roots, roomForLanes, singleRootTail, roomForLanes ? 8L << 20 : 400L << 10);
+	}
+
+	private record SparseWindowUsage(long counters, long publication, long scratch) {
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "8192", "400" })
+	@SetSystemProperty(key = "rdf4j.query.breaker.warn.free.mb", value = "1")
+	void sparseLanesUseHeapWithoutConsumingAdjacencyOrPublicationRoom(long kib) throws Exception {
+		var direct = sparseWindowUsage(1, true, false, kib << 10);
+		var overlap = sparseWindowUsage(2, true, false, kib << 10);
+		assertThat(overlap.scratch()).isEqualTo(direct.scratch() + 2 * LmdbLexicalAccumulator.WORKER_BYTES);
+		assertThat(overlap.counters()).as("BUILD_COUNTERS while both lanes are live").isEqualTo(direct.counters());
+		assertThat(overlap.publication()).as("publication headroom while both lanes are live")
+				.isEqualTo(direct.publication());
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void sparseLanesRespectHeapWarningEvenWithSpareAdjacencyRoom() throws Exception {
+		sparseWindowUsage(2, false, false, 8L << 20);
+	}
+
+	private static SparseWindowUsage sparseWindowUsage(int roots, boolean roomForLanes, boolean singleRootTail,
+			long budget) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(budget);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
-		when(snapshot.openWorker(any())).thenReturn(worker);
+		when(snapshot.openWorker(any())).thenAnswer(call -> {
+			// Admit the worker and fragments first. Only the subsequent lane expansion sees this warning.
+			if (!roomForLanes) {
+				System.setProperty("rdf4j.query.breaker.warn.free.mb", Integer.toString(Integer.MAX_VALUE));
+			}
+			return worker;
+		});
 		List<Long> order = new ArrayList<>();
+		long[] live = new long[2];
 		when(worker.acceptIri(anyLong())).thenAnswer(call -> {
+			if (order.isEmpty()) {
+				live[0] = account.chargedBytes(MemoryKind.BUILD_COUNTERS);
+				live[1] = account.lexicalPublicationBytes();
+			}
 			order.add(ValueIds.getValue(call.getArgument(0)));
 			return true;
 		});
@@ -86,6 +125,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		var empty = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class);
 		when(base.keyDomain(0, 1)).thenReturn(empty);
 		when(base.keyDomain(0, 3)).thenReturn(empty);
+		long scratch;
 		try (var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 1, System.nanoTime())) {
 			for (int run = 0; run < 2; run++) {
 				long first = 1 + run;
@@ -131,12 +171,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			}
 			assertThat(order).containsExactlyElementsOf(expected);
 			int windows = roomForLanes && roots == 2 ? (singleRootTail ? 2 : 3) : 0;
-			checkWindowAttribution(coordinator, base, windows);
+			scratch = checkWindowAttribution(coordinator, base, windows);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		assertThat(account.lexicalPublicationBytes()).isZero();
+		return new SparseWindowUsage(live[0], live[1], scratch);
 	}
 
-	private static void checkWindowAttribution(LmdbLexicalBuildCoordinator coordinator,
+	private static long checkWindowAttribution(LmdbLexicalBuildCoordinator coordinator,
 			LmdbInMemoryAdjacencyIndex base, int expectedWindows) {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
@@ -163,6 +205,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(counter(total, "workerNanos")).isEqualTo(direct + windows);
 			assertThat(windows > 0).isEqualTo(expectedWindows > 0);
 			assertThat(direct > 0).isEqualTo(expectedWindows < 3);
+			return counter(total, "scratchBytes");
 		} finally {
 			logger.setLevel(previous);
 			logger.detachAppender(events);
@@ -450,7 +493,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "COMPLETE", "SHIFTED_WEIGHT", "MIXED", "CANCELLED" })
+	@CsvSource({ "COMPLETE", "SHIFTED_WEIGHT", "LAST_KEY", "MIXED_IRI", "MIXED", "CANCELLED" })
 	void sharedLiteralPagesRequireAlignedContinuationWeights(ContinuationCase scenario, @TempDir File directory)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false);
@@ -461,21 +504,58 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			long[] labels = new long[1024];
 			store.startTransaction(true);
 			for (int i = 0; i < labels.length; i++) {
+				// IRI ordinals are independent of the datatype-tagged literal ordinals.
+				if (scenario == ContinuationCase.MIXED_IRI && i == 0) {
+					labels[i] = store.storeValue(store.createIRI("urn:first"));
+					continue;
+				}
 				labels[i] = store.storeValue(scenario == ContinuationCase.MIXED && i == labels.length - 1
 						? store.createLiteral(123456)
 						: store.createLiteral("v" + (1000 + i)));
 			}
+			long lastKey = scenario == ContinuationCase.LAST_KEY ? store.storeValue(store.createLiteral("v9999"))
+					: labels[labels.length - 1];
 			store.commit();
 			boolean shift = scenario == ContinuationCase.SHIFTED_WEIGHT;
-			try (var first = literalFragment(labels, false, shift);
-					var second = literalFragment(labels, true, shift);
+			try (var first = literalFragment(labels, false, shift, lastKey);
+					var second = literalFragment(labels, true, shift, lastKey);
 					var index = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(
 							new ImmutablePagedQuadCsfIndex[] { first, second },
 							LmdbAdjacencyCsfMemoryBudget.incremental(account));
 					var snapshot = store.tryLexicalBuildSnapshot();
 					var coordinator = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 2, 3, System.nanoTime())) {
 				var base = mock(LmdbInMemoryAdjacencyIndex.class);
+				// Observe only the sealed comparison. Workers still consume the real fragment pages.
+				int[] batched = new int[3];
+				int[] scalar = new int[3];
 				when(base.csfBase()).thenReturn(index);
+				if (scenario == ContinuationCase.COMPLETE || scenario == ContinuationCase.MIXED_IRI) {
+					var measured = mock(ImmutablePagedQuadCsfIndex.class, delegatesTo(index));
+					for (int p = 0; p < 3; p++) {
+						var domain = index.keyDomain(p, 1);
+						var observed = mock(ImmutablePagedQuadCsfIndex.KeyDomain.class, delegatesTo(domain));
+						int predicate = p;
+						doAnswer(call -> {
+							var cursor = domain.cursor();
+							var reader = mock(ImmutablePagedQuadCsfIndex.KeyCursor.class, delegatesTo(cursor));
+							doAnswer(step -> {
+								scalar[predicate]++;
+								return cursor.advance();
+							}).when(reader).advance();
+							doAnswer(batch -> {
+								int count = cursor.fillRootCounts(batch.getArgument(0), batch.getArgument(1),
+										batch.getArgument(2), batch.getArgument(3), batch.getArgument(4));
+								if (count > 1) {
+									batched[predicate] += count;
+								}
+								return count;
+							}).when(reader).fillRootCounts(any(), anyInt(), any(), anyInt(), anyInt());
+							return reader;
+						}).when(observed).cursor();
+						doAnswer(call -> observed).when(measured).keyDomain(p, 1);
+					}
+					when(base.csfBase()).thenReturn(measured);
+				}
 				for (int p = 0; p < 3; p++) {
 					for (int plane = 0; plane < 4; plane++) {
 						when(base.keyDomain(p, plane)).thenReturn(index.keyDomain(p, plane));
@@ -511,6 +591,15 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 					coordinator.start(base);
 					coordinator.awaitForTest();
 					checkContinuationSummaries(base, scenario);
+					if (scenario == ContinuationCase.COMPLETE) {
+						assertThat(batched).as("logical keys copied in multi-row key/degree batches")
+								.containsExactly(labels.length, 0, labels.length);
+						assertThat(scalar).as("scalar cursor advances").containsExactly(0, 0, 0);
+					} else if (scenario == ContinuationCase.MIXED_IRI) {
+						// The IRI rejects the first pair, so predicate 1 replaces 0 for the second comparison.
+						assertThat(batched[0]).isBetween(1, labels.length - 1);
+						assertThat(batched).containsExactly(batched[0], 2 * batched[0], batched[0]);
+					}
 				}
 			}
 		} finally {
@@ -522,6 +611,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	private enum ContinuationCase {
 		COMPLETE,
 		SHIFTED_WEIGHT,
+		LAST_KEY,
+		MIXED_IRI,
 		MIXED,
 		CANCELLED
 	}
@@ -530,6 +621,13 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);
 		verify(base).attachSummaries(attached.capture());
 		try (var table = attached.getValue()) {
+			if (scenario == ContinuationCase.MIXED_IRI) {
+				assertThat(table.sharedPages).isZero();
+				for (int p = 0; p < 3; p++) {
+					assertThat(table.plane(p * 4 + 1).literals).isEqualTo(2);
+				}
+				return;
+			}
 			if (scenario == ContinuationCase.MIXED) {
 				// The last page also contains a numeric literal. A partial representative cannot prove its peer.
 				assertThat(table.plane(1).literals).isEqualTo(2);
@@ -543,7 +641,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 			assertThat(table.plane(9).lexicalRuns(0)).isNotSameAs(table.plane(1).lexicalRuns(0));
 			assertThat(table.plane(1).characters).isNotNull();
 			assertThat(table.plane(9).characters).isNotNull();
-			if (scenario == ContinuationCase.SHIFTED_WEIGHT) {
+			if (scenario == ContinuationCase.SHIFTED_WEIGHT || scenario == ContinuationCase.LAST_KEY) {
 				assertThat(table.plane(9).characters).isNotSameAs(table.plane(1).characters);
 			} else {
 				assertThat(table.plane(9).characters).as("same weighted objects despite different continuation cuts")
@@ -563,20 +661,21 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 	}
 
-	private static ImmutablePagedQuadCsfIndex literalFragment(long[] labels, boolean tail, boolean shift) {
+	private static ImmutablePagedQuadCsfIndex literalFragment(long[] labels, boolean tail, boolean shift,
+			long lastKey) {
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(3)) {
-			appendLiteralFragment(builder, labels, tail, shift);
+			appendLiteralFragment(builder, labels, tail, shift, lastKey);
 			plan = builder.finishPlan();
 		}
 		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
-			appendLiteralFragment(builder, labels, tail, shift);
+			appendLiteralFragment(builder, labels, tail, shift, lastKey);
 			return builder.finishIndex();
 		}
 	}
 
 	private static void appendLiteralFragment(ImmutablePagedQuadCsfIndex.Builder builder, long[] labels, boolean tail,
-			boolean shift) {
+			boolean shift, long lastKey) {
 		// Split the same three-subject object 1+2, 1+2 and 2+1 across independently sealed fragments.
 		int boundary = labels.length / 2;
 		for (int p = 0; p < 3; p++) {
@@ -585,7 +684,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				if (tail && i == boundary) {
 					builder.beginContinuationRow(p, 1, labels[i]);
 				} else {
-					builder.beginRow(p, 1, labels[i]);
+					builder.beginRow(p, 1, p == 2 && i == labels.length - 1 ? lastKey : labels[i]);
 				}
 				int from = i == boundary && tail ? cut : 0;
 				int end = i == boundary ? (tail ? 3 : cut) : 1;
