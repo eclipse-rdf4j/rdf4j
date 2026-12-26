@@ -1,5 +1,10 @@
 # RDF4J extension
 
+The [cold checkpoint benchmark](cold-105.md) measures all 105 upstream queries
+after a verified eviction and restart, with three more full passes for comparison.
+It includes [per-query timings and digests](cold-105.tsv) and a
+[checkpoint reuse check](lexical-options/checkpoint-reuse.md).
+
 The [enabled-first comparison](lexical-options/feature-first-06e42de7.md) and the
 [control-first comparison](lexical-options/feature-first-46b2d642.md) report initial and
 repeated requests for each query. They used separate RDF4J revisions on format 10.
