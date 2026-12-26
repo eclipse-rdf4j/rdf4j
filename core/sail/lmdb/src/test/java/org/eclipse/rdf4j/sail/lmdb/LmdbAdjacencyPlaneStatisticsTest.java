@@ -31,8 +31,25 @@ class LmdbAdjacencyPlaneStatisticsTest {
 		assertThat(builder.build().isEmpty()).isTrue();
 		for (int i = 1; i <= 128; i++) {
 			assertThat(builder.changedWeightMask(uri(i))).isEqualTo(1 << (i % 4));
+			assertThat(builder.changedKeyMask(uri(i))).isZero();
 		}
 		assertThat(builder.changedWeightMask(uri(129))).isZero();
+		assertThat(builder.changedKeyMask(uri(129))).isZero();
+	}
+
+	@Test
+	void individualReplacementsSurviveZeroNetChangeAndBuilderGrowth() {
+		var builder = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+		for (int i = 1; i <= 128; i++) {
+			int plane = i % 4;
+			builder.transition(uri(i), plane, uri(200), 1, 0);
+			builder.transition(uri(i), plane, uri(201), 0, 1);
+		}
+		assertThat(builder.build().isEmpty()).isTrue();
+		for (int i = 1; i <= 128; i++) {
+			assertThat(builder.changedWeightMask(uri(i))).isEqualTo(1 << (i % 4));
+			assertThat(builder.changedKeyMask(uri(i))).isEqualTo(1 << (i % 4));
+		}
 	}
 
 	@Test

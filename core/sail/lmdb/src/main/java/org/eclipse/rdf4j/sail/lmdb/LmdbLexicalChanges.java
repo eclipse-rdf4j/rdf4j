@@ -269,8 +269,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || !index.hasTrigrams()) {
 			return null;
 		}
-		var incoming = incoming(rows, predicate);
-		int capacity = incoming == null ? -1 : capacity(source, incoming, null);
+		// A lagging fold cannot consult the current dictionary. An unchanged set of visible IDs
+		// nevertheless proves that existing postings (including any prior exceptions) still apply.
+		boolean sameKeys = rows.preservesRowKeys(Long.MAX_VALUE,
+				LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate);
+		if (sameKeys && source.changes != null) {
+			return source.changes.retain();
+		}
+		var incoming = sameKeys ? null : incoming(rows, predicate);
+		if (!sameKeys && incoming == null) {
+			return null;
+		}
+		int capacity = sameKeys ? 0 : capacity(source, incoming, null);
 		if (capacity < 0) {
 			return null;
 		}
@@ -285,7 +295,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		try {
-			long[] keys = collect(source, incoming, capacity, null);
+			long[] keys = sameKeys ? new long[0] : collect(source, incoming, capacity, null);
 			if (keys == null) {
 				charge.close();
 				return null;
@@ -444,6 +454,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					int n = single == null ? batches.applyAsInt(ids) : single.length;
 					single = null;
 					if (n <= 0) {
+						return n;
+					}
+					if (changed.length == 0) {
+						if (input != ids) {
+							System.arraycopy(input, 0, ids, 0, n);
+						}
 						return n;
 					}
 					int used = 0;

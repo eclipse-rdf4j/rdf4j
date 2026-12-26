@@ -178,6 +178,10 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return base != null;
 	}
 
+	boolean basePostingKeysVisible() {
+		return baseWeightsVisible();
+	}
+
 	// -1 addresses the complete partition. -2 declines when the requested region cannot be shared.
 	long physicalPage(long page, int length) {
 		return base == null ? -2 : page;
@@ -313,15 +317,22 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return physical >= 0 && base.filterTrigram(summaryOrdinal(), plane, physical, key, weights, rows, publish);
 	}
 
+	// These candidates carry physical IDs only. Counts, weights and page summaries need their own proofs.
+	private LmdbCharacterSummary postingIndex() {
+		return basePages() >= 0 && !LmdbAdjacencyPlane.isOutgoing(plane) && basePostingKeysVisible()
+				? base.characters(summaryOrdinal(), plane)
+				: null;
+	}
+
 	@Override
 	public long[] lexicalCandidates(String needle, boolean lower) {
-		var summary = characters();
+		var summary = postingIndex();
 		return summary == null ? null : summary.candidates(needle, lower);
 	}
 
 	@Override
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
-		var summary = characters();
+		var summary = postingIndex();
 		return summary == null ? correctedBatches(null, needle, lower, checkpoint)
 				: summary.candidateBatches(needle, lower, checkpoint, visibleRange(checkpoint));
 	}

@@ -4448,11 +4448,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (domain == null) {
 			return null;
 		}
-		// Match the reader's baseWeightsVisible check. Moving a subject without changing
-		// its object's multiplicity needs no correction to the incoming posting.
+		// Price the same physical IDs as the reader. Weights are obtained from the visible rows.
 		var overlays = view.state().overlays();
 		boolean overlay = overlays != null
-				&& !overlays.preservesRowWeights(view.snapshotRevision(), incoming, predicate);
+				&& !overlays.preservesRowKeys(view.snapshotRevision(), incoming, predicate);
 		if (!overlay && domain.changes == null) {
 			return domain.characters == null ? null : domain.characters.profile(needle, lower);
 		}

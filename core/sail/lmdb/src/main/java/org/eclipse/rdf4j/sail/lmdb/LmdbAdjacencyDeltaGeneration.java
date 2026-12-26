@@ -31,6 +31,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedInteg
 final class LmdbAdjacencyDeltaGeneration {
 
 	private static final int LOCAL_SCAN_ROWS = 8;
+
+	private static final int KEYS_MAY_CHANGE = 1;
+	private static final int KEYS_AND_WEIGHTS_PRESERVED = 0x11;
 	// Conservative aligned shell: 16-byte header, 13 references, four longs, one int and one boolean.
 	private static final long GENERATION_OBJECT_BYTES = 160;
 
@@ -201,12 +204,15 @@ final class LmdbAdjacencyDeltaGeneration {
 				}
 			}
 			touchedPlanes = planes;
-			// Low nibble identifies touched planes. High nibble certifies unchanged weight
-			// at every individual key, including changes discarded by statistics compaction.
+			// Pair corresponding bits of the two nibbles. 00 is untouched, 01 may change keys,
+			// 10 preserves keys and 11 also preserves every weight. Without transition evidence
+			// only the low bit is set for each touched plane.
 			if (transitions != null) {
 				for (int i = 0; i < touchedPredicates.length; i++) {
-					int stable = touchedPredicatePlanes[i] & ~transitions.changedWeightMask(touchedPredicates[i]);
-					touchedPredicatePlanes[i] |= (byte) (stable << 4);
+					int touched = touchedPredicatePlanes[i];
+					int sameKeys = touched & ~transitions.changedKeyMask(touchedPredicates[i]);
+					int sameWeights = touched & ~transitions.changedWeightMask(touchedPredicates[i]);
+					touchedPredicatePlanes[i] = (byte) ((sameKeys << 4) | sameWeights | (touched & ~sameKeys));
 				}
 			}
 			// The peak reservation covered sorting and trimming. Only the distinct predicate columns survive.
@@ -250,23 +256,27 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	/** Exact predicate-plane membership without scanning the row directory or decoding replacement runs. */
 	boolean hasRows(int plane, long rawPredicateId) {
-		if (!hasRows(plane)) {
-			return false;
-		}
-		int predicate = Arrays.binarySearch(touchedPredicates, rawPredicateId);
-		return predicate >= 0 && (touchedPredicatePlanes[predicate] & 1 << plane) != 0;
+		return rowChanges(plane, rawPredicateId) != 0;
+	}
+
+	boolean preservesRowKeys(int plane, long rawPredicateId) {
+		return rowChanges(plane, rawPredicateId) != KEYS_MAY_CHANGE;
 	}
 
 	boolean preservesRowWeights(int plane, long rawPredicateId) {
+		int changes = rowChanges(plane, rawPredicateId);
+		return changes == 0 || changes == KEYS_AND_WEIGHTS_PRESERVED;
+	}
+
+	private int rowChanges(int plane, long rawPredicateId) {
 		if (!hasRows(plane)) {
-			return true;
+			return 0;
 		}
 		int predicate = Arrays.binarySearch(touchedPredicates, rawPredicateId);
-		if (predicate < 0 || (touchedPredicatePlanes[predicate] & 1 << plane) == 0) {
-			return true;
-		}
-		// A coalesced endpoint can hide removal and recycling of a dictionary ID.
-		return firstRevision == revision && (touchedPredicatePlanes[predicate] & 16 << plane) != 0;
+		int state = predicate < 0 ? 0 : (touchedPredicatePlanes[predicate] >>> plane) & KEYS_AND_WEIGHTS_PRESERVED;
+		// coversFrom can widen the generation after construction. Equal endpoints across
+		// revisions can hide a removal followed by reuse of the same dictionary ID.
+		return state != 0 && firstRevision != revision ? KEYS_MAY_CHANGE : state;
 	}
 
 	long chargedBytes() {

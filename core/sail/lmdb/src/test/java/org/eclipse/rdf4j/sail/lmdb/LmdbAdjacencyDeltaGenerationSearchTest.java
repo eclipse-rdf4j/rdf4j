@@ -26,6 +26,38 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	private static final long REGION_BYTES = 1L << 12;
 
 	@Test
+	void coalescedRowsCannotProveStableKeysOrWeights() {
+		var transitions = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+		var rows = new ArrayList<Row>();
+		for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+			for (int p = 1; p <= 3; p++) {
+				transitions.transition(p, plane, 1L, 3 - p, 1);
+				rows.add(new Row(1L, plane, p, runRef(p)));
+			}
+		}
+		try (var fixture = new GenerationFixture(rows, transitions)) {
+			var generation = fixture.generation;
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				assertThat(generation.preservesRowKeys(plane, 1)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 1)).isFalse();
+				assertThat(generation.preservesRowWeights(plane, 2)).isTrue();
+				assertThat(generation.preservesRowKeys(plane, 3)).isFalse();
+			}
+			// The applier records the first covered revision after constructing the generation.
+			generation.coversFrom(generation.revision() - 1);
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				for (int p = 1; p <= 3; p++) {
+					assertThat(generation.hasRows(plane, p)).isTrue();
+					assertThat(generation.preservesRowKeys(plane, p)).isFalse();
+					assertThat(generation.preservesRowWeights(plane, p)).isFalse();
+				}
+				assertThat(generation.preservesRowKeys(plane, 4)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 4)).isTrue();
+			}
+		}
+	}
+
+	@Test
 	void integerBoundsIgnoreTombstonesAndRejectInteriorExceptions() {
 		long low = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 11);
 		long other = ValueIds.createId(ValueIds.T_URI, ValueIds.ORDERED_BIAS);
@@ -224,6 +256,10 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 		private final LmdbAdjacencyDeltaGeneration generation;
 
 		private GenerationFixture(List<Row> rows) {
+			this(rows, null);
+		}
+
+		private GenerationFixture(List<Row> rows, LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 			LmdbAdjacencyArena deltaArena = new LmdbAdjacencyArena(REGION_BYTES);
 			LmdbAdjacencyArenaCatalog baseCatalog = LmdbAdjacencyArenaCatalog.of(baseArena);
 			LmdbAdjacencyArenaCatalog generationCatalog;
@@ -269,8 +305,8 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 				deltaArena.close();
 				throw new IllegalStateException("test generation metadata charge refused");
 			}
-			generation = new LmdbAdjacencyDeltaGeneration(8, deltaArena, generationCatalog, charge, metadataCharge,
-					keys, planes, predicates, runRefs);
+			generation = new LmdbAdjacencyDeltaGeneration(8, new LmdbAdjacencyDeltaArenaOwner(deltaArena, charge),
+					generationCatalog, metadataCharge, keys, planes, predicates, runRefs, null, transitions);
 		}
 
 		@Override

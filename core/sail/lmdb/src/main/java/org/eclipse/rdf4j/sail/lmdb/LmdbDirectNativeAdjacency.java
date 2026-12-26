@@ -237,7 +237,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	@Override
 	public ToIntFunction<long[]> lexicalCandidateBatches(String needle, boolean lower, Runnable checkpoint) {
 		ensureOpen();
-		if (baseWeightsVisible()) {
+		if (basePostingKeysVisible()) {
 			return super.lexicalCandidateBatches(needle, lower, checkpoint);
 		}
 		return applicableGenerationCount == overlays.generationCount()
@@ -990,6 +990,11 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	@Override
 	boolean baseWeightsVisible() {
 		return baseOnly || baseKeys != null && overlays.preservesRowWeights(snapshotRevision, plane, predicate);
+	}
+
+	@Override
+	boolean basePostingKeysVisible() {
+		return baseOnly || baseKeys != null && overlays.preservesRowKeys(snapshotRevision, plane, predicate);
 	}
 
 	private LmdbOverlayPages overlayPages() {
