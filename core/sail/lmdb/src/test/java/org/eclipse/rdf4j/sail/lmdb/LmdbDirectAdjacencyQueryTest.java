@@ -2610,6 +2610,40 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void distinctOnlyPredicateGroupsKeepTheirRowsInsideNamedGraphs() throws IOException {
+		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		openPreferStore();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			connection.add(S2, P1, O2, G1);
+			connection.add(S1, P1, O2, G2);
+			connection.add(S1, P2, O1, G2);
+		}
+		direct.pauseApplierForTest(false);
+		// P3 exists only outside the named graphs, and P2 only in G2.
+		String p1 = P1.stringValue();
+		String p2 = P2.stringValue();
+		Map<String, List<String>> expected = new HashMap<>();
+		for (String scope : List.of("WHERE { GRAPH ?g { ?s ?p ?o } }",
+				"FROM <" + G1 + "> FROM <" + G2 + "> WHERE { ?s ?p ?o }",
+				"FROM NAMED <" + G1 + "> FROM NAMED <" + G2 + "> WHERE { GRAPH ?g { ?s ?p ?o } }")) {
+			expected.put(scope, List.of(p1 + "=2=1", p2 + "=1=1"));
+		}
+		expected.put("WHERE { GRAPH <" + G1 + "> { ?s ?p ?o } }", List.of(p1 + "=2=1"));
+		expected.put("WHERE { GRAPH <" + G2 + "> { ?s ?p ?o } }", List.of(p1 + "=1=1", p2 + "=1=1"));
+		expected.put("FROM <" + G1 + "> WHERE { ?s ?p ?o }", List.of(p1 + "=2=1"));
+		expected.forEach((scope, rows) -> {
+			String query = "SELECT ?p (COUNT(DISTINCT ?s) AS ?subjects) (COUNT(DISTINCT ?o) AS ?objects) " + scope
+					+ " GROUP BY ?p";
+			assertThat(queryRowsVia(query, "adjacencyAggregate", "p", "subjects", "objects")).as(query)
+					.isEqualTo(rows);
+			String subjects = "SELECT ?p (COUNT(DISTINCT ?s) AS ?subjects) " + scope + " GROUP BY ?p";
+			assertThat(queryRowsVia(subjects, "adjacencyAggregate", "p", "subjects")).as(subjects)
+					.isEqualTo(rows.stream().map(row -> row.substring(0, row.lastIndexOf('='))).toList());
+		});
+	}
+
+	@Test
 	void globalDistinctPredicateCountUsesOnlyPredicatePlaneMetadata() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
