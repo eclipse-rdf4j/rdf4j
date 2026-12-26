@@ -52,6 +52,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
@@ -1237,6 +1238,25 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	void samplingForecastRespectsHeapReservedByConcurrentLexicalBuild() throws Exception {
+		var sibling = new LmdbAdjacencyMemoryAccount(4096);
+		String warn = "rdf4j.query.breaker.warn.free.mb";
+		System.setProperty(warn, "1");
+		try (var fragment = sibling.tryReserveLexicalFragment(1024, 1024)) {
+			assertThat(fragment).isNotNull();
+			Runnable raiseWarn = () -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE));
+			assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
+			System.setProperty(warn, "1");
+			fragment.allocated();
+			assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
+		}
+		System.setProperty(warn, "1");
+		assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0,
+				() -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE)))).isPositive();
+	}
+
+	@Test
 	void searchForecastHonorsHeapAndAccountIndependently() {
 		long gib = 1L << 30;
 		assertThat(LmdbLexicalBuildCoordinator.searchHeadroom(12 * gib, 12 * gib, gib)).isEqualTo(7 * gib);
@@ -1335,6 +1355,12 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	private int samplingCoverage(long budget, long counters, long primaryKeys, int neighbours) throws Exception {
+		return samplingCoverage(budget, counters, primaryKeys, neighbours, () -> {
+		});
+	}
+
+	private int samplingCoverage(long budget, long counters, long primaryKeys, int neighbours,
+			Runnable beforeForecast) throws Exception {
 		var logger = (Logger) LoggerFactory.getLogger(LmdbLexicalBuildCoordinator.class);
 		var previous = logger.getLevel();
 		var events = new ListAppender<ILoggingEvent>();
@@ -1359,6 +1385,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		try (var hold = account.tryCharge(MemoryKind.BUILD_COUNTERS, counters);
 				var coordinator = new LmdbLexicalBuildCoordinator(mock(ValueStore.LexicalBuildSnapshot.class),
 						account, 1, 0, 1 + neighbours, System.nanoTime())) {
+			assertThat(coordinator.enabled()).isTrue();
+			beforeForecast.run();
 			coordinator.finish(index);
 			coordinator.install(mock(LmdbInMemoryAdjacencyIndex.class), 1);
 			String report = events.list.stream()

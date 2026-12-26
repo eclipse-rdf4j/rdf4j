@@ -938,9 +938,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
-		Runtime vm = Runtime.getRuntime();
-		long available = searchHeadroom(account.availableBytes(),
-				vm.maxMemory() - vm.totalMemory() + vm.freeMemory(), account.lexicalPublicationBytes());
+		long remaining = account.availableBytes();
+		long heap = account.searchForecastHeap();
+		long publication = account.lexicalPublicationBytes();
+		long available = searchHeadroom(remaining, heap, publication);
+		logger.info("Adjacency posting forecast: keys={} priorityKeys={} remainingBytes={} usableHeapBytes={} "
+				+ "publicationBytes={} availableBytes={}", keys, priorityKeys, remaining, heap, publication, available);
 		// Optional digits must not compete with another domain whose unsampled forecast
 		// already exceeds headroom. Sum the other physical domains before text sampling
 		// drops any of them. Testing slotKeys >= keys - capacity avoids a second pass.

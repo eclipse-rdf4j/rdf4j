@@ -156,6 +156,21 @@ final class LmdbAdjacencyMemoryAccount {
 		}
 	}
 
+	// The coordinator budgets its own publication separately. Protect reservations made by
+	// other builders on this JVM as well, without counting our allocated fragments twice.
+	synchronized long searchForecastHeap() {
+		synchronized (LEXICAL_HEAP) {
+			Runtime vm = Runtime.getRuntime();
+			long free = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
+			if (fragmentPublicationBytes == 0) {
+				return free;
+			}
+			long reserve = lexicalHeapReserve(vm.maxMemory(), System.getProperty("rdf4j.query.breaker.warn.free.mb"));
+			long otherPublication = fragmentPublicationBytes - lexicalFragmentBytes;
+			return Math.max(0, Math.max(0, free - reserve - pendingFragmentBytes) - otherPublication);
+		}
+	}
+
 	private static boolean fitsLexicalHeapLocked(long bytes, long additionalPublication) {
 		Runtime vm = Runtime.getRuntime();
 		return additionalPublication <= Long.MAX_VALUE - fragmentPublicationBytes
