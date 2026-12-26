@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Skip-scan (leapfrog step) coverage for {@link LmdbRecordIterator}: when a bound field beyond the index's range prefix
@@ -126,6 +129,51 @@ public class LmdbRecordIteratorSkipScanTest {
 			assertThat(it.getSourceRowsScannedActual())
 					.as("fill() must leapfrog exactly like next()")
 					.isLessThan(1_500L);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 8 })
+	void shortRunsAreSteppedThroughInsteadOfSeekedPast(int objectsPerRun) throws Exception {
+		var seeks = new AtomicInteger();
+		tripleStore.startTransaction();
+		long object = 1;
+		for (long subject = 1; subject <= 400; subject++) {
+			for (long predicate = 1; predicate <= 8; predicate++) {
+				for (int i = 0; i < objectsPerRun; i++) {
+					tripleStore.storeTriple(subject, predicate, object++, 1, true);
+				}
+			}
+		}
+		var index = new TripleIndex("spoc", "spoc", false, tripleStore.env, tripleStore.writeTxn) {
+			@Override
+			void toKey(ByteBuffer key, long subj, long pred, long obj, long context) {
+				seeks.incrementAndGet();
+				super.toKey(key, subj, pred, obj, context);
+			}
+		};
+		tripleStore.commit();
+
+		long keys = object - 1;
+		long wanted = keys / 2;
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			for (boolean batched : new boolean[] { false, true }) {
+				seeks.set(0);
+				try (RecordIterator records = new LmdbRecordIterator(index, true, -1, -1, wanted, -1, true, txn)) {
+					if (batched) {
+						long[] batch = new long[8];
+						assertThat(records.fill(batch, 2)).isEqualTo(1);
+						assertThat(batch[TripleIndex.OBJ_IDX]).isEqualTo(wanted);
+					} else {
+						assertThat(drain(records)).extracting(quad -> quad[TripleIndex.OBJ_IDX])
+								.containsExactly(wanted);
+					}
+					assertThat(records.getSourceRowsScannedActual()).isEqualTo(keys);
+				}
+				assertThat(seeks.get())
+						.as("seeks over %s keys, each of which could skip at most %s keys", keys, objectsPerRun)
+						.isLessThan(10);
+			}
 		}
 	}
 

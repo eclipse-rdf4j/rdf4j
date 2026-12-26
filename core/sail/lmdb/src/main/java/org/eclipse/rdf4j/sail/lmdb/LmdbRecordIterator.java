@@ -57,8 +57,8 @@ class LmdbRecordIterator implements RecordIterator {
 	private static final long[] EMPTY_STAGING_BATCH = new long[0];
 
 	/**
-	 * Skip-scan (leapfrog step): after this many consecutive KEY_FILTERED keys, seek past the non-matching run with
-	 * MDB_SET_RANGE instead of stepping key by key. Short mismatch runs keep the cheaper MDB_NEXT.
+	 * Skip-scan (leapfrog step): seek past a long run of KEY_FILTERED keys with MDB_SET_RANGE instead of stepping key
+	 * by key. Short runs keep the cheaper MDB_NEXT.
 	 */
 	private static final boolean skipScanEnabled = !"false".equals(System.getProperty("rdf4j.lmdb.skipScan.enabled"));
 
@@ -126,17 +126,20 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean exactKeyFound = false;
 
 	private static final int SKIP_MIN_RUN = 4;
-	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
-	private int consecutiveFiltered;
+	private static final int SEEK_RECHECK_INTERVAL = 64;
+	/** A seek takes about as long as stepping over this many keys. */
+	private static final int STEPS_PER_SEEK = 12;
+	private int stepsSinceRunCheck = STEPS_PER_SEEK - SKIP_MIN_RUN;
 	private boolean onlyTrailingContextCanFilter;
 	private int contextRejects;
-	private int denseContextRuns;
-	private int eagerContextSeeksRemaining;
+	private int denseRuns;
+	private int eagerSeeksRemaining;
 	private long filteredSubj;
 	private long filteredPred;
 	private long filteredObj;
 	private long[] skipKeyValues;
 	private long[] skipTargetQuad;
+	private long[] lastRunTargetQuad;
 	private ByteBuffer skipKeyBuf;
 
 	/** Non-null when this iterator's cursor handle may be parked for reuse instead of closed. */
@@ -423,7 +426,6 @@ class LmdbRecordIterator implements RecordIterator {
 							}
 							resumeExclusive = null;
 							sourceRowsMatchedActual++;
-							consecutiveFiltered = 0;
 							// fetch next value
 							fetchNext = true;
 							return quad;
@@ -638,7 +640,6 @@ class LmdbRecordIterator implements RecordIterator {
 				}
 				resumeExclusive = null;
 				sourceRowsMatchedActual++;
-				consecutiveFiltered = 0;
 				if (buffer != null) {
 					if (rows == stagedCapacity) {
 						buffer = stagingBatch(maxRows);
@@ -721,16 +722,17 @@ class LmdbRecordIterator implements RecordIterator {
 
 	/**
 	 * Advances past a KEY_FILTERED key: plain MDB_NEXT for short mismatch runs, or a computed MDB_SET_RANGE seek past
-	 * the whole non-matching run once {@link #SKIP_MIN_RUN} consecutive keys were rejected (skip-scan). Returns the
-	 * cursor-get result code, or MDB_NOTFOUND when no later key in the range can match.
+	 * the rest of a long run (skip-scan). Returns the cursor-get result code, or MDB_NOTFOUND when no later key in the
+	 * range can match.
 	 */
 	private int advancePastFiltered(long keyAddress) {
-		if (!skipScanEnabled
-				|| !(onlyTrailingContextCanFilter ? shouldSeekPastContext() : ++consecutiveFiltered >= SKIP_MIN_RUN)) {
+		if (!skipScanEnabled || !(onlyTrailingContextCanFilter ? shouldSeekPastContext()
+				: eagerSeeksRemaining > 0 || ++stepsSinceRunCheck >= STEPS_PER_SEEK)) {
 			return readCandidate(MDB_NEXT);
 		}
 		if (skipKeyBuf == null) {
 			skipTargetQuad = new long[4];
+			lastRunTargetQuad = new long[4];
 			skipKeyBuf = txnRef.takeKeyBuffer();
 		}
 		int action;
@@ -750,7 +752,7 @@ class LmdbRecordIterator implements RecordIterator {
 		if (action == TripleIndex.SKIP_EXHAUSTED) {
 			return MDB_NOTFOUND;
 		}
-		if (action == TripleIndex.SKIP_NONE) {
+		if (action == TripleIndex.SKIP_NONE || !onlyTrailingContextCanFilter && !shouldSeekPastRun()) {
 			return readCandidate(MDB_NEXT);
 		}
 		skipKeyBuf.clear();
@@ -766,16 +768,35 @@ class LmdbRecordIterator implements RecordIterator {
 		return rc;
 	}
 
+	/**
+	 * Decides whether the run that ends at the skip target is worth a seek. The target is the next key that can match,
+	 * so two checked keys with the same target lie in one run, together with every key that was stepped over in
+	 * between.
+	 */
+	private boolean shouldSeekPastRun() {
+		if (eagerSeeksRemaining > 0) {
+			eagerSeeksRemaining--;
+			return true;
+		}
+		stepsSinceRunCheck = 0;
+		if (!Arrays.equals(skipTargetQuad, lastRunTargetQuad)) {
+			System.arraycopy(skipTargetQuad, 0, lastRunTargetQuad, 0, 4);
+			return false;
+		}
+		countDenseRun();
+		return true;
+	}
+
 	private boolean shouldSeekPastContext() {
-		if (eagerContextSeeksRemaining > 0) {
-			eagerContextSeeksRemaining--;
+		if (eagerSeeksRemaining > 0) {
+			eagerSeeksRemaining--;
 			return true;
 		}
 
 		// A seek can only skip rejected contexts of the current statement. Sample runs of one statement at a time.
 		if (contextRejects == 0 || filteredSubj != quad[0] || filteredPred != quad[1] || filteredObj != quad[2]) {
 			if (contextRejects < SKIP_MIN_RUN) {
-				denseContextRuns = 0;
+				denseRuns = 0;
 			}
 			filteredSubj = quad[0];
 			filteredPred = quad[1];
@@ -789,21 +810,30 @@ class LmdbRecordIterator implements RecordIterator {
 			return false;
 		}
 
-		// Two dense runs let later statements seek immediately. Resample after a bounded number of seeks so
-		// isolated dense runs and transitions back to sparse data do not cause sustained unnecessary seeks.
-		if (++denseContextRuns == 2) {
-			eagerContextSeeksRemaining = CONTEXT_SEEK_RECHECK_INTERVAL;
+		if (countDenseRun()) {
 			contextRejects = 0;
-			denseContextRuns = 0;
 		}
 		return true;
 	}
 
+	/**
+	 * Two dense runs let later keys seek immediately. Resample after a bounded number of seeks so isolated dense runs
+	 * and transitions back to sparse data do not cause sustained unnecessary seeks.
+	 */
+	private boolean countDenseRun() {
+		if (++denseRuns < 2) {
+			return false;
+		}
+		denseRuns = 0;
+		eagerSeeksRemaining = SEEK_RECHECK_INTERVAL;
+		return true;
+	}
+
 	private void resetSkipScan() {
-		consecutiveFiltered = 0;
+		stepsSinceRunCheck = STEPS_PER_SEEK - SKIP_MIN_RUN;
 		contextRejects = 0;
-		denseContextRuns = 0;
-		eagerContextSeeksRemaining = 0;
+		denseRuns = 0;
+		eagerSeeksRemaining = 0;
 	}
 
 	private boolean isOutOfRange() {
