@@ -27,6 +27,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private static final int WIDTH = 5;
 	private static final int ADDITIVE = ASCII * WIDTH;
 	private static final int LEARNED = 8;
+	private static final int DIGIT_BANDS = 32;
 	private static final int WORDS = ADDITIVE + LEARNED * 2;
 	private static final long BYTES = 232L + WORDS * Long.BYTES;
 	private final long[] sums = new long[WORDS];
@@ -147,26 +148,43 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	// continuations. Weight and nonliteral coverage are reconciled before transferring any payload.
 	boolean collectDigits(LmdbAdjacencyMemoryAccount account, ImmutablePagedQuadCsfIndex.KeyDomain domain,
 			LmdbLexicalAccumulator reader) throws IOException {
-		enableDigits(account, domain.keyCount(), Alphabet.of(""));
+		long keys = domain.keyCount();
+		enableDigits(account, keys, Alphabet.of(""));
 		if (trigrams == null) {
 			return false;
 		}
-		var cursor = domain.cursor();
+		// Dictionary order can cluster unrelated identifiers in the prefix. Sample the starts
+		// of equally spaced rank bands, then fill just the gaps in a second ascending sweep.
+		// Both sweeps feed the same private postings, so admitted roots are decoded exactly once.
+		int bands = keys >= LmdbDigitPostings.Sample.ROWS * DIGIT_BANDS ? DIGIT_BANDS : 1;
+		long step = keys / bands;
+		long sample = bands == 1 ? keys : LmdbDigitPostings.Sample.ROWS / bands;
 		long roots = 0;
 		int unknown = 0;
-		while (cursor.advance()) {
-			roots++;
-			long id = cursor.key();
-			if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
-				if (++unknown > LmdbLexicalChanges.BATCH_SIZE) {
-					return false;
+		for (int pass = 0; pass < (bands == 1 ? 1 : 2); pass++) {
+			for (int band = 0; band < bands; band++) {
+				long start = band * step;
+				long end = band == bands - 1 ? keys : start + step;
+				var cursor = pass == 0 ? domain.cursor(start, start + sample) : domain.cursor(start + sample, end);
+				while (cursor.advance()) {
+					roots++;
+					long id = cursor.key();
+					if (ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+						if (++unknown > LmdbLexicalChanges.BATCH_SIZE) {
+							return false;
+						}
+					} else if (!reader.collectMixedLiteral(id, cursor.edgeCount(), this)
+							|| weight < 0 || !trigrams.collectingDigits()) {
+						return false;
+					}
 				}
-			} else if (!reader.collectMixedLiteral(id, cursor.edgeCount(), this)
-					|| weight < 0 || !trigrams.collectingDigits()) {
+			}
+			// Unknown roots consume positions too. Never extend a rejected sample into the gaps.
+			if (!trigrams.hasCoverage() || reader.unavailable() || reader.stopped()) {
 				return false;
 			}
 		}
-		if (roots != domain.keyCount() || reader.unavailable() || reader.stopped()) {
+		if (roots != keys) {
 			return false;
 		}
 		sealPostings();

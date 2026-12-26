@@ -144,6 +144,10 @@ final class LmdbDigitPostings implements AutoCloseable {
 			return rows == REQUIRED;
 		}
 
+		boolean halfFull() {
+			return rows >= REQUIRED / 2;
+		}
+
 		// Prefer longer, more selective windows on large domains only when at least half
 		// the sampled digit-bearing rows can supply them. This never certifies membership.
 		int width(int maximum) {

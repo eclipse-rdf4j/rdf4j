@@ -257,7 +257,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (index != null && digitsEnabled()) {
 			index.digitWidth = keys <= 2_097_152 ? 4 : 5;
 			if (keys >= LmdbDigitPostings.Sample.ROWS) {
-				index.sampleRemaining = LmdbDigitPostings.Sample.ROWS;
+				// Large digit-only streams can start in a sparse run of dictionary IDs. Give a
+				// half-full sample one more window, without retaining any more IDs or digit windows.
+				int windows = index.digitWidth == 5 && !index.hasText() ? 2 : 1;
+				index.sampleRemaining = windows * LmdbDigitPostings.Sample.ROWS;
 			}
 		}
 		return index;
@@ -567,8 +570,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (units >= 4) {
 				addDigits(id, text, units);
 			}
-			if (sampleRemaining > 0 && --sampleRemaining == 0) {
-				discardDigits();
+			if (sampleRemaining > 0) {
+				sampleRemaining--;
+				if (sampleRemaining == 0 || sampleRemaining == LmdbDigitPostings.Sample.ROWS
+						&& (digitSample == null || !digitSample.halfFull())) {
+					discardDigits();
+				}
 			}
 		}
 		if (!hasText() || units < 2 || delta == 0) {

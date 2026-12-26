@@ -608,6 +608,157 @@ class LmdbLexicalAccumulatorTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void orderedCatalogueKeepsEarlyHitsWhenDenseIdentifiersArriveLate() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			orderedCataloguePrefix(index);
+			long sampled = account.totalChargedBytes();
+			assertNull(index.candidates("08020", false));
+			addDenseTail(index);
+			assertEquals(sampled, account.totalChargedBytes());
+			assertNull(index.candidates("08020", false));
+			index.add(9102, "08020".toCharArray(), 5, 1);
+			index.add(9103, "x08020".toCharArray(), 6, 1);
+			index.sealWorker();
+			index.finishPublication();
+			assertArrayEquals(new long[] { 1, 9102, 9103 }, index.candidates("08020", false));
+			assertNull(index.candidates("0802", false));
+			assertArrayEquals(new long[0], index.candidates("08021", false));
+			assertTrue(sampled > base);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueExtensionRemainsBoundedAndOptional() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (long keys : new long[] { 262_144, 28_774_662 }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, keys, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				orderedCataloguePrefix(index);
+				if (keys > 262_144) {
+					char[] sparse = "x".toCharArray();
+					for (int id = 8193; id <= 32_768; id++) {
+						index.add(id, sparse, 1, 1);
+					}
+				}
+				assertFalse(index.collectingDigits());
+				assertEquals(base, account.totalChargedBytes());
+				assertNull(index.candidates("08020", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueRequires1024QualifyingRootsForExtension() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (int qualifying : new int[] { 1023, 1024 }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				char[] digits = "1234".toCharArray();
+				char[] sparse = "x".toCharArray();
+				for (int id = 1; id <= 8191; id++) {
+					char[] text = id <= 1023 ? digits : sparse;
+					index.add(id, text, text.length, 1);
+				}
+				long provisional = account.totalChargedBytes();
+				assertTrue(provisional > base);
+				char[] last = qualifying == 1024 ? digits : sparse;
+				index.add(8192, last, last.length, 1);
+				assertEquals(qualifying == 1024, index.collectingDigits());
+				assertEquals(qualifying == 1024 ? provisional : base, account.totalChargedBytes());
+				assertNull(index.candidates("1234", false));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void orderedCatalogueCanPromoteOnTheLastExtendedRoot() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		for (boolean promote : new boolean[] { false, true }) {
+			try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+				long base = account.totalChargedBytes();
+				char[] hit = "08020".toCharArray();
+				char[] digits = "99999".toCharArray();
+				char[] sparse = "x".toCharArray();
+				index.add(1, hit, hit.length, 3);
+				long provisional = account.totalChargedBytes();
+				assertTrue(provisional > base);
+				// 1,024 qualifying roots in the first half, then 1,023 before the final root.
+				for (int id = 2; id < 16_384; id++) {
+					char[] text = id <= 1024 || (id > 8192 && id <= 9215) ? digits : sparse;
+					index.add(id, text, text.length, 1);
+				}
+				assertTrue(index.collectingDigits());
+				assertEquals(provisional, account.totalChargedBytes());
+				assertNull(index.candidates("08020", false));
+				char[] last = promote ? hit : sparse;
+				index.add(16_384, last, last.length, 1);
+				assertEquals(promote, index.collectingDigits());
+				if (promote) {
+					index.sealWorker();
+					index.finishPublication();
+					assertArrayEquals(new long[] { 1, 16_384 }, index.candidates("08020", false));
+					assertNull(index.candidates("0802", false));
+					assertEquals(index.bytes(), account.totalChargedBytes());
+				} else {
+					assertEquals(base, account.totalChargedBytes());
+					assertNull(index.candidates("08020", false));
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void refusedLateCataloguePromotionCannotExcludeEarlyHits() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try (var index = LmdbTrigramIndex.digitsOnly(account, 28_774_662, LmdbTrigramIndex.Alphabet.of(""))) {
+			long base = account.totalChargedBytes();
+			orderedCataloguePrefix(index);
+			addDenseTail(index);
+			account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			try {
+				index.add(9102, "08020".toCharArray(), 5, 1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertEquals(1, account.searchBudgetRefusals());
+			assertEquals(base, account.totalChargedBytes());
+			index.sealWorker();
+			assertNull(index.candidates("08020", false));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	// Match the ordered P528 prefix counts. Only 1,138 of 8,192 literals have four consecutive
+	// digits and 818 have five. Multiplicity must not advance the distinct-root sample.
+	private static void orderedCataloguePrefix(LmdbTrigramIndex index) {
+		index.add(1, "08020".toCharArray(), 5, 3);
+		for (int id = 2; id <= 8192; id++) {
+			String value = id <= 818 ? "99999" : id <= 1138 ? "0802" : "x";
+			index.add(id, value.toCharArray(), value.length(), 1);
+		}
+	}
+
+	private static void addDenseTail(LmdbTrigramIndex index) {
+		// Stop one qualifying root short of promotion.
+		char[] digits = "77777".toCharArray();
+		for (int id = 8193; id < 9102; id++) {
+			index.add(id, digits, digits.length, 1);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 	void aLongDigitRunDoesNotQualifyAnEntirePredicate() {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		try (var index = LmdbTrigramIndex.create(account, 0, 1_528_985)) {
