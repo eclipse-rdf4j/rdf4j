@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +38,10 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 class LmdbSharedPostingRepairTest {
 	private static final int N = 262144;
+	private static final int WIDE_LABELS = 12 * 1024;
+	private static final int EXTRA_EDGES = 8;
+	private static final int QUADS_PER_PREDICATE = N + 3 + WIDE_LABELS * EXTRA_EDGES;
+
 	@TempDir
 	File dir;
 
@@ -49,9 +54,22 @@ class LmdbSharedPostingRepairTest {
 			var q = vf.createIRI("urn:second");
 			var second = vf.createIRI("urn:second-subject");
 			var s = vf.createIRI("urn:other");
+			var extra = new IRI[EXTRA_EDGES];
+			for (int i = 0; i < extra.length; i++) {
+				extra[i] = vf.createIRI("urn:extra:" + i);
+			}
 			for (int i = 0; i < N; i++) {
-				c.add(s, p, vf.createLiteral(LmdbPostingSectionTest.letters(i), "en"));
-				c.add(second, q, vf.createLiteral(LmdbPostingSectionTest.letters(i), "en"));
+				var label = vf.createLiteral(LmdbPostingSectionTest.letters(i), "en");
+				c.add(s, p, label);
+				c.add(second, q, label);
+				// Equal object weights, but one incoming subject in nine contexts for p and nine
+				// subjects for q. Force distinct page cuts even without any scanner range splits.
+				if (i < WIDE_LABELS) {
+					for (var iri : extra) {
+						c.add(s, p, label, iri);
+						c.add(iri, q, label);
+					}
+				}
 			}
 			for (String g : List.of("urn:g1", "urn:g2")) {
 				c.add(second, q, vf.createLiteral("東京!", "ja"), vf.createIRI(g));
@@ -68,7 +86,7 @@ class LmdbSharedPostingRepairTest {
 	@Test
 	void repairsTheSharedOwnerOnceAcrossDifferentPageBoundaries() throws Exception {
 		seed();
-		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * (N + 3), 4);
+		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
 		var root = dir.toPath();
 		var main = root.resolve("adjacency.snapshot");
 		var descriptor = root.resolve("adjacency.snapshot.meta");
@@ -88,7 +106,7 @@ class LmdbSharedPostingRepairTest {
 	@Test
 	void splitsOneLargeOwnerAtLogicalRootBoundaries() throws Exception {
 		seed();
-		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * (N + 3), 4);
+		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
 		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
 		int limit = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
 		var started = new CountDownLatch(Math.min(2, limit));
@@ -101,7 +119,7 @@ class LmdbSharedPostingRepairTest {
 				assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
 				direct = store.getBackingStore().directAdjacencyStore();
 				assertTrue(started.await(10, TimeUnit.SECONDS), "split a single shared posting owner");
-				assertEquals(2L * (N + 3), connection.size());
+				assertEquals(2L * QUADS_PER_PREDICATE, connection.size());
 			} finally {
 				release.countDown();
 			}
@@ -141,9 +159,23 @@ class LmdbSharedPostingRepairTest {
 			var secondId = base.bindPredicate(values.getId(vf.createIRI("urn:second")));
 			var left = base.eager(firstId, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 			var right = base.eager(secondId, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			var leftKeys = base.keyDomain(firstId, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			var rightKeys = base.keyDomain(secondId, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertEquals(N + 2, leftKeys.keyCount());
+			assertEquals(leftKeys.keyCount(), rightKeys.keyCount());
+			assertEquals(leftKeys.pageCount(), left.pages);
+			assertEquals(rightKeys.pageCount(), right.pages);
 			assertNotEquals(left.pages, right.pages);
+			var a = leftKeys.cursor();
+			var b = rightKeys.cursor();
+			while (a.advance()) {
+				assertTrue(b.advance());
+				assertEquals(a.key(), b.key());
+				assertEquals(a.edgeCount(), b.edgeCount());
+			}
+			assertFalse(b.advance());
 			assertSame(left.characters, right.characters);
-			assertTrue(left.characters.covers(N + 3));
+			assertTrue(left.characters.covers(QUADS_PER_PREDICATE));
 			assertTrue(left.characters.hasTrigrams(), "rebuild the shared owner even on different page cuts");
 			assertTrue(base.lexicalDiagnostics().contains(first ? "lexical=ready," : "lexical=restored,"),
 					base.lexicalDiagnostics());
