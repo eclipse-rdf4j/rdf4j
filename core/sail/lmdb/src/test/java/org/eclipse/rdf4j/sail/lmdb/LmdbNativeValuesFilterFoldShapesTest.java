@@ -230,6 +230,18 @@ class LmdbNativeValuesFilterFoldShapesTest {
 	}
 
 	@Test
+	void repeatedValuesRowsKeepTheirMultiplicityUnderAFilter() {
+		String body = " { VALUES ?v { \"DX-200\" \"DX-201\" \"DX-200\" } ?e ex:code ?v FILTER(?v = \"DX-200\") }";
+		String c1 = "{e=" + EX + "c1}";
+		String c5 = "{e=" + EX + "c5}";
+		String m1 = "{e=" + EX + "m1}";
+		assertThat(rows(lmdbRepository, PREFIXES + "SELECT ?e" + body)).containsExactly(c1, c1, c5, c5, m1, m1);
+		assertThat(rows(lmdbRepository, PREFIXES + "SELECT (COUNT(*) AS ?n)" + body))
+				.containsExactly("{n=\"6\"^^<" + XSD.INTEGER + ">}");
+		assertThat(rows(lmdbRepository, PREFIXES + "SELECT DISTINCT ?e" + body)).containsExactly(c1, c5, m1);
+	}
+
+	@Test
 	void existsRequiresEqualityOfRepeatedUnboundVariables() {
 		String query = PREFIXES + """
 				SELECT ?e WHERE {

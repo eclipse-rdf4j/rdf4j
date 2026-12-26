@@ -52,7 +52,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 	private record DomainDrivenPlan(SlotPlan plan, boolean driven) {
 	}
 
-	private record OptimizerExactDomain(ConstantFilter filter, int logicalProbeCount) {
+	private record OptimizerExactDomain(ConstantFilter filter, int logicalProbeCount, boolean repeatedRows) {
 	}
 
 	LmdbNativeAggregateValuesCompiler(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
@@ -115,8 +115,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 	 * <p>
 	 * Only optimizer-marked anchors are absorbed. User-authored VALUES retain their ordinary bag multiplicity. The
 	 * marker also guarantees that the values came from an equality form for which RDF-term equality is a safe VALUES
-	 * rewrite. The generated anchor is a set, so replacing it with one inverse run per distinct value preserves the
-	 * original filter's multiplicity.
+	 * rewrite. A generated anchor is a set, so replacing it with one inverse run per distinct value preserves the
+	 * original filter's multiplicity. An anchor merged into user-authored VALUES can repeat a row; only a
+	 * duplicate-insensitive consumer may collapse those.
 	 */
 	SlotPlan compileJoinWithOptimizerExactValues(Join join, boolean duplicateInsensitive) {
 		BindingSetAssignment exactValues = firstOptimizerExactValuesLeaf(join);
@@ -130,6 +131,10 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		if (domain.ids.length == 0) {
 			return SlotPlan.empty();
+		}
+
+		if (!duplicateInsensitive && optimizerDomain.repeatedRows()) {
+			return null;
 		}
 
 		DomainDrivenPlan compiled = compileJoinTreeWithoutExactValues(join, exactValues, domain,
@@ -172,7 +177,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			ids.add(id);
 			queryValues.add(value);
 		}
-		return new OptimizerExactDomain(uniqueConstantFilter(variable, ids, queryValues), logicalProbeCount);
+		ConstantFilter distinct = uniqueConstantFilter(variable, ids, queryValues);
+		return new OptimizerExactDomain(distinct, logicalProbeCount, distinct.ids.length < ids.size());
 	}
 
 	private DomainDrivenPlan compileJoinTreeWithoutExactValues(TupleExpr expr,
