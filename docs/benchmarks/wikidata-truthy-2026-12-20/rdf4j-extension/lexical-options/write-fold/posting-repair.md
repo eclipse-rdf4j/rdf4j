@@ -4,6 +4,8 @@ Both whole-subject Truthy samples restored the primary adjacency and node-to-pre
 
 ## Work avoided
 
+The original experiment used one repair worker. A [later comparison with twelve workers](#changing-the-number-of-repair-workers) found a coverage loss on the larger sample.
+
 The 1% sample exposed a sharing issue. Two directions had the same ordered object population but divided it into 7,192 and 7,191 pages. The reader now keeps the shared posting owner across that difference. Counting each owner once avoids visiting the same ordered population twice. Distinct roots here are counted **per owner**. An object used by two different owners can still be visited twice.
 
 | Subjects | Statements | CSF pages | Indexed directions | Owners | Roots over all directions | Roots visited for repair | Dictionary read attempts |
@@ -53,6 +55,25 @@ Candidates include the fixture objects. For every accepted stream we checked eac
 Each sample ran once alongside other development jobs. The filesystem cache state was uncontrolled. The times show the work of these particular runs, including concurrent CPU and memory demand. They do not establish a cold-start speedup.
 
 The 10% initial lexical build used 12 workers. Its forecast gave priority to 163,122,294 keys with 8,392,952,060 bytes available. This admitted 26,343 out of 65,536 possible long-anchor hash positions, about 40.2%. The repair at this revision used a single worker and requested all 65,536 positions. The different feature coverage, allocation demand, and the time to save the replacement all affect the comparison. The charged and peak columns describe the shared adjacency account. Filesystem cache, JVM heap use, and process footprint require separate measurements.
+
+## Changing the number of repair workers
+
+At `5b72eef25497fe10811d8c4fbd11a5a830cfa2a9`, **the 10% pair failed the coverage comparison**. Twelve workers finished earlier but left four of five searches without their candidate streams. Reopening preserved that difference. Crediting either time reduction as a speedup would reward doing less useful work.
+
+| Subjects | Repair workers | Structural service (s) | Repaired and saved (s) | Next open (s) | Peak charge (GiB) | Retained lexical charge (GiB) | Available probes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1% | 1 | 2.622 | 41.472 | 5.403 | 2.92 | 2.01 | 5/5 |
+| 1% | 12 | 3.342 | 43.339 | 7.379 | 3.34 | 2.01 | 5/5 |
+| 10% | 1 | 7.725 | 380.738 | 31.141 | 19.29 | 11.28 | 5/5 |
+| 10% | 12 | 8.345 | 125.603 | 11.012 | 21.33 | 4.88 | 1/5 |
+
+Both worker counts processed the same number of keys and dictionary reads within each sample. Every available stream matched the [reference candidates and result bags](posting-repair.tsv). On the 10% sample only `東京` retained its 2,415 candidates in both arms. The parallel repair declined `com`, `ion`, `ing` and `cog`. A decline means the evaluator needs another access path. It never establishes an empty result. On the 1% sample all five matched, and the twelve-worker repair took 4.5% longer in this single pair.
+
+An instrumented 10% follow-up traced all 163,122,294 keys. Each worker had its four folded streams before reduction. The worker merging the label lists lost coverage while growing or sealing destination blocks. The shared adjacency account still had room, while heap admission refused growth. Four subsequent SELECTs matched the independent statement bags. The observer missed the final query's strategy and a background lookup raced shutdown. This diagnostic run is excluded from the table.
+
+To repeat the comparison, use the setup below on the later revision with Zulu 27.0.1.1.1+1 and `javac --release 25`. Use the Apple M3 Max with 128 GiB, macOS 26.7.2, G1, 16 visible CPUs, a 16 GiB heap and a 90 GiB shared account. Enable the Vector API, native lexical postings, feature-first postings and node projection. Use 12 structural workers. Set `rdf4j.lmdb.adjacency.lexicalWorkers` to 12 for setup and reuse, changing only the repair process to 1 and then 12 on separate fixtures. Use a fresh JVM for each open. Keep the fixture's native file identities unchanged between opens. Other Java jobs ran concurrently and filesystem cache state was uncontrolled.
+
+The [machine-readable measurements](parallel-repair.tsv) include absolute nanoseconds from the start of each open, peak and retained bytes during repair, seeks, advances and receipt hashes. The repaired time includes structural service. The next open starts a new clock. Compare the full list of candidates and ordered bag digests before comparing times. A local fixture can finish successfully with a declined posting and still fail that paired check.
 
 ## Reproduce the exercise
 
