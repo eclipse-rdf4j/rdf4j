@@ -18,6 +18,7 @@ import java.io.IOException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
@@ -86,9 +87,17 @@ final class TripleTermScanPlan implements SlotPlan {
 			if (!(row.source.lazyValue(term) instanceof TripleTerm known)) {
 				return EmptyCursor.INSTANCE;
 			}
-			subj = subj == UNKNOWN ? row.source.idOf(known.getSubject()) : subj;
-			pred = pred == UNKNOWN ? row.source.idOf(known.getPredicate()) : pred;
-			obj = obj == UNKNOWN ? row.source.idOf(known.getObject()) : obj;
+			Value subject = known.getSubject();
+			Value predicate = known.getPredicate();
+			Value object = known.getObject();
+			if (subj != UNKNOWN && !subject.equals(row.source.lazyValue(subj))
+					|| pred != UNKNOWN && !predicate.equals(row.source.lazyValue(pred))
+					|| obj != UNKNOWN && !object.equals(row.source.lazyValue(obj))) {
+				return EmptyCursor.INSTANCE;
+			}
+			subj = subj == UNKNOWN ? row.source.idOf(subject) : subj;
+			pred = pred == UNKNOWN ? row.source.idOf(predicate) : pred;
+			obj = obj == UNKNOWN ? row.source.idOf(object) : obj;
 		}
 		// an entry-bound expression slot restricts by the term id; synthetic/interned ids can never match a stored
 		// term, which the synthetic guard in the source's tripleTerms handles by returning the empty iterator

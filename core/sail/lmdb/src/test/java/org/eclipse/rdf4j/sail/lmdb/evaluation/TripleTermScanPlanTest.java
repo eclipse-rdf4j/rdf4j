@@ -103,6 +103,7 @@ class TripleTermScanPlanTest {
 		row.slots[3] = 32;
 		row.slots[0] = 13;
 		assertThat(rows(plan)).isEmpty();
+		assertThat(scans).as("conflicting components cannot match").isEmpty();
 
 		scans.clear();
 		row.slots[0] = UNKNOWN;

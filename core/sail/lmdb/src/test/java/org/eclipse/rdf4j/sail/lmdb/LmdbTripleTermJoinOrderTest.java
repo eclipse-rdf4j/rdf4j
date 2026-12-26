@@ -111,6 +111,20 @@ class LmdbTripleTermJoinOrderTest {
 	}
 
 	@Test
+	void unindexedTermPredicateUsesTheStatementScanWhenPlanningCannotBoundMatches() {
+		open("spoc,posc", 256);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.add(iri("rareClaim"), iri("says"),
+					VF.createTripleTerm(iri("rareSubject"), iri("rare"), VF.createLiteral("rare")));
+		}
+
+		String query = "SELECT * { ?s ?p <<( ?a e:rare ?c )>> }";
+		assertThat(joinOrder(query)).containsExactly("?p", "terms");
+		assertThat(rows(query, "s", "a", "c")).containsExactly(
+				row(iri("rareClaim"), iri("rareSubject"), VF.createLiteral("rare")));
+	}
+
+	@Test
 	void nestedTripleTermsFollowTheStatements() {
 		open("spoc,posc", 100);
 		try (SailRepositoryConnection connection = repository.getConnection()) {

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -21,6 +22,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -45,8 +47,22 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.context = context;
 	}
 
+	QueryEvaluationStep withStatementObject(StatementPattern statement) {
+		Var object = statement.getObjectVar();
+		if (extVar == null || extVar.hasValue() || object.hasValue() || !object.getName().equals(extVar.getName())
+				|| subjVar.getName().equals(predVar.getName()) || subjVar.getName().equals(objVar.getName())
+				|| predVar.getName().equals(objVar.getName())) {
+			return null;
+		}
+		return bindings -> evaluate(bindings, true);
+	}
+
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, false);
+	}
+
+	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, boolean witnessed) {
 		final Value subjValue = StrictEvaluationStrategy.getVarValue(subjVar, bindings);
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
@@ -67,6 +83,11 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 					|| predValue != null && !predValue.equals(known.getPredicate())
 					|| objValue != null && !objValue.equals(known.getObject())) {
 				return EMPTY_ITERATION;
+			}
+			if (witnessed) {
+				// The statement scan of this source just produced the term as its object.
+				return new SingletonIteration<>(
+						bindComponents(bindings, known, subjValue, predValue, objValue, extValue));
 			}
 			sourceIter = tripleSource.getTripleTerms(known.getSubject(), known.getPredicate(), known.getObject());
 		} else {
@@ -98,23 +119,27 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		return new ConvertingIteration<>(filterIter) {
 			@Override
 			protected BindingSet convert(TripleTerm tripleTerm) throws QueryEvaluationException {
-				MutableBindingSet result = context.createBindingSet(bindings);
-				if (subjValue == null) {
-					result.addBinding(subjVar.getName(), tripleTerm.getSubject());
-				}
-				if (predValue == null) {
-					result.addBinding(predVar.getName(), tripleTerm.getPredicate());
-				}
-				if (objValue == null) {
-					result.addBinding(objVar.getName(), tripleTerm.getObject());
-				}
-				// add the extVar binding if we do not have a value bound.
-				if (extValue == null) {
-					result.addBinding(extVar.getName(), tripleTerm);
-				}
-				return result;
+				return bindComponents(bindings, tripleTerm, subjValue, predValue, objValue, extValue);
 			}
 		};
 
+	}
+
+	private BindingSet bindComponents(BindingSet bindings, TripleTerm term, Value subject, Value predicate,
+			Value object, Value expression) {
+		MutableBindingSet result = context.createBindingSet(bindings);
+		if (subject == null) {
+			result.addBinding(subjVar.getName(), term.getSubject());
+		}
+		if (predicate == null) {
+			result.addBinding(predVar.getName(), term.getPredicate());
+		}
+		if (object == null) {
+			result.addBinding(objVar.getName(), term.getObject());
+		}
+		if (expression == null) {
+			result.addBinding(extVar.getName(), term);
+		}
+		return result;
 	}
 }
