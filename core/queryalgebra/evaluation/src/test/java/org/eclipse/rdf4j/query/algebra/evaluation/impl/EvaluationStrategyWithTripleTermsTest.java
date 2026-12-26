@@ -586,6 +586,40 @@ public class EvaluationStrategyWithTripleTermsTest {
 		assertThat(lookups).as("an input binding keeps the source's term representation").containsExactly(term);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void statementObjectChecksRepeatedComponentsWithoutASecondLookup(boolean valuedSubject) {
+		IRI x = vf.createIRI("urn:x");
+		IRI p = vf.createIRI("urn:p");
+		IRI claim = vf.createIRI("urn:claim");
+		IRI says = vf.createIRI("urn:says");
+		TripleTerm match = vf.createTripleTerm(x, p, x);
+		List<Statement> statements = List.of(vf.createStatement(claim, says, match),
+				vf.createStatement(claim, says, vf.createTripleTerm(x, p, vf.createIRI("urn:y"))));
+		baseSource = new CommonBaseSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new CloseableIteratorIteration<>(statements.iterator());
+			}
+
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				throw new AssertionError("The statement already supplied the triple term");
+			}
+		};
+		TripleRef ref = new TripleRef(Var.of("x", valuedSubject ? x : null), Var.of("p"), Var.of("x"), Var.of("t"));
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says"), Var.of("t")), ref);
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(createSource(true), null).precompile(join);
+		QueryBindingSet expected = new QueryBindingSet();
+		expected.addBinding("claim", claim);
+		expected.addBinding("says", says);
+		expected.addBinding("t", match);
+		expected.addBinding("x", x);
+		expected.addBinding("p", p);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).containsExactly(expected);
+	}
+
 	@Test
 	void boundTripleTermIsLookedUpByItsComponents() {
 		List<List<Value>> lookups = new ArrayList<>();
@@ -655,6 +689,91 @@ public class EvaluationStrategyWithTripleTermsTest {
 				tripleRefNode.getExprVar().clone()), tripleRefNode);
 		assertThat(rows(strategy.precompile(join), EmptyBindingSet.getInstance())).isEmpty();
 		assertThat(lookups).containsExactly((TripleTerm) statement.getObject());
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void valueThatCannotTakeThePositionMatchesNothing(boolean nativeSupport) {
+		QueryEvaluationStep step = new StrictEvaluationStrategy(createSource(nativeSupport), null)
+				.precompile(tripleRefNode);
+
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getSubjectVar(), vf.createLiteral(1)))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getPredicateVar(), vf.createLiteral(1)))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getPredicateVar(), vf.createBNode("x")))).isEmpty();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), vf.createLiteral(1)))).isEmpty();
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void repeatedVariableNeedsEqualComponents(boolean nativeSupport) {
+		IRI x = vf.createIRI("urn:x");
+		IRI y = vf.createIRI("urn:y");
+		IRI z = vf.createIRI("urn:z");
+		triples.clear();
+		triples.put(vf.createIRI("urn:subject-is-object"), vf.createTripleTerm(x, y, x));
+		triples.put(vf.createIRI("urn:subject-is-predicate"), vf.createTripleTerm(y, y, z));
+		triples.put(vf.createIRI("urn:predicate-is-object"), vf.createTripleTerm(x, z, z));
+		triples.put(vf.createIRI("urn:all-different"), vf.createTripleTerm(x, y, z));
+
+		assertThat(valuesOfRepeated(nativeSupport, "a", "b", "a")).containsExactly(x);
+		assertThat(valuesOfRepeated(nativeSupport, "a", "a", "b")).containsExactly(y);
+		assertThat(valuesOfRepeated(nativeSupport, "b", "a", "a")).containsExactly(z);
+		assertThat(valuesOfRepeated(nativeSupport, "a", "a", "a")).isEmpty();
+		assertThat(valuesOfRepeated(nativeSupport, "a", "b", "c")).hasSize(4);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void valuedOccurrenceDoesNotSuppressTheRepeatedBinding(boolean nativeSupport) {
+		IRI x = vf.createIRI("urn:x");
+		IRI p = vf.createIRI("urn:p");
+		IRI id = vf.createIRI("urn:term");
+		TripleTerm term = vf.createTripleTerm(x, p, x);
+		triples.clear();
+		triples.put(id, term);
+		EvaluationStrategy strategy = new DefaultEvaluationStrategy(createSource(nativeSupport), null);
+		TripleRef ref = new TripleRef(Var.of("x", x), Var.of("p"), Var.of("x"), Var.of("t"));
+		QueryBindingSet expected = new QueryBindingSet();
+		expected.addBinding("x", x);
+		expected.addBinding("p", p);
+		expected.addBinding("t", nativeSupport ? term : id);
+
+		QueryEvaluationStep step = strategy.precompile(ref);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).containsExactly(expected);
+		assertThat(rows(step, createWithVarValue(ref.getObjectVar(), x))).containsExactly(expected);
+		assertThat(rows(step, createWithVarValue(ref.getObjectVar(), p))).isEmpty();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void mixedValuedOccurrencesMustAgreeInEveryPosition(boolean nativeSupport) {
+		IRI x = vf.createIRI("urn:x");
+		IRI y = vf.createIRI("urn:y");
+		triples.clear();
+		triples.put(vf.createIRI("urn:match"), vf.createTripleTerm(x, x, x));
+		triples.put(vf.createIRI("urn:otherSubject"), vf.createTripleTerm(y, x, x));
+		triples.put(vf.createIRI("urn:otherPredicate"), vf.createTripleTerm(x, y, x));
+		triples.put(vf.createIRI("urn:otherObject"), vf.createTripleTerm(x, x, y));
+		EvaluationStrategy strategy = new DefaultEvaluationStrategy(createSource(nativeSupport), null);
+
+		for (String valued : List.of("s", "p", "o", "sp", "so", "po")) {
+			TripleRef ref = new TripleRef(Var.of("x", valued.contains("s") ? x : null),
+					Var.of("x", valued.contains("p") ? x : null), Var.of("x", valued.contains("o") ? x : null),
+					Var.of("t"));
+			assertThat(rows(strategy.precompile(ref), EmptyBindingSet.getInstance()))
+					.as("valued positions %s", valued)
+					.extracting(row -> row.getValue("x"))
+					.containsExactly(x);
+		}
+
+		TripleRef conflicting = new TripleRef(Var.of("x", x), Var.of("x", y), Var.of("x"), Var.of("t"));
+		assertThat(rows(strategy.precompile(conflicting), EmptyBindingSet.getInstance())).isEmpty();
+	}
+
+	private List<Value> valuesOfRepeated(boolean nativeSupport, String subject, String predicate, String object) {
+		TripleRef node = new TripleRef(new Var(subject), new Var(predicate), new Var(object), new Var("extern"));
+		QueryEvaluationStep step = new StrictEvaluationStrategy(createSource(nativeSupport), null).precompile(node);
+		return rows(step, new QueryBindingSet()).stream().map(row -> row.getValue("a")).toList();
 	}
 
 	private static List<BindingSet> rows(QueryEvaluationStep step, BindingSet input) {

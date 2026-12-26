@@ -149,6 +149,42 @@ public abstract class TripleTermSupportTest {
 
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"<< ?x ?p ?x >> ex:source ?s",
+			"<< ?x ?p ?x ~ ?r >> ex:source ?s",
+			"?r ex:source ?s . ?r rdf:reifies <<( ?x ?p ?x )>>",
+			"<< ?x ?p ?o ~ ?r >> ex:source ?s FILTER(sameTerm(?x, ?o))" })
+	void repeatedVariableInTripleTermMatchesOnlyEqualComponents(String pattern) {
+		String ns = "http://example.org/";
+		IRI follows = vf.createIRI(ns, "follows");
+		IRI source = vf.createIRI(ns, "source");
+		IRI follower = vf.createIRI(ns, "bob");
+		testCon.add(vf.createIRI(ns, "r1"), REIFIES, vf.createTripleTerm(follower, follows, follower));
+		testCon.add(vf.createIRI(ns, "r1"), source, vf.createIRI(ns, "c1"));
+		testCon.add(vf.createIRI(ns, "r2"), REIFIES, vf.createTripleTerm(vf.createIRI(ns, "alice"), follows, follower));
+		testCon.add(vf.createIRI(ns, "r2"), source, vf.createIRI(ns, "c2"));
+
+		List<BindingSet> result = QueryResults.asList(testCon.prepareTupleQuery("PREFIX ex: <" + ns + ">\n"
+				+ "PREFIX rdf: <" + RDF.NAMESPACE + ">\n"
+				+ "SELECT ?x ?s WHERE { " + pattern + " }").evaluate());
+
+		assertThat(result).hasSize(1);
+		assertThat(result.getFirst().getValue("x")).isEqualTo(follower);
+		assertThat(result.getFirst().getValue("s")).isEqualTo(vf.createIRI(ns, "c1"));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"VALUES ?s { \"text\" } ?r rdf:reifies <<( ?s ?p ?o )>>",
+			"VALUES ?p { \"text\" } ?r rdf:reifies <<( ?s ?p ?o )>>" })
+	void literalInSubjectOrPredicateOfTripleTermMatchesNothing(String pattern) {
+		testCon.add(vf.createBNode(), REIFIES, vf.createTripleTerm(bob, FOAF.NAME, nameBob));
+
+		assertThat(QueryResults.asList(testCon.prepareTupleQuery("PREFIX rdf: <" + RDF.NAMESPACE + ">\n"
+				+ "SELECT * WHERE { " + pattern + " }").evaluate())).isEmpty();
+	}
+
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("tripleTermSetups")
 	public void testSparqlUpdateWithTripleTermVariants(String testName, Runnable setup) {

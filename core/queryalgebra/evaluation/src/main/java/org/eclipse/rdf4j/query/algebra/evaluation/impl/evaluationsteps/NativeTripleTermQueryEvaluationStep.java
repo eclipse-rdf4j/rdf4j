@@ -37,6 +37,10 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final Var subjVar;
 	private final NativeTripleTermSource tripleSource;
 	private final QueryEvaluationContext context;
+	/** A variable used for two components matches only triple terms in which these are equal. */
+	private final boolean predicateIsSubject;
+	private final boolean objectIsSubject;
+	private final boolean objectIsPredicate;
 
 	public NativeTripleTermQueryEvaluationStep(Var subjVar, Var predVar, Var objVar, Var extVar,
 			NativeTripleTermSource tripleSource, QueryEvaluationContext context) {
@@ -46,13 +50,19 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.subjVar = subjVar;
 		this.tripleSource = tripleSource;
 		this.context = context;
+		this.predicateIsSubject = isSameVariable(predVar, subjVar);
+		this.objectIsSubject = isSameVariable(objVar, subjVar);
+		this.objectIsPredicate = isSameVariable(objVar, predVar);
+	}
+
+	private static boolean isSameVariable(Var one, Var other) {
+		return one.getName() != null && one.getName().equals(other.getName());
 	}
 
 	QueryEvaluationStep withStatementObject(StatementPatternQueryEvaluationStep scan, StatementPattern statement) {
 		// A matching variable name alone cannot establish that the prepared scan read this source.
-		if (extVar == null || extVar.hasValue() || !scan.producesObject(statement, tripleSource, extVar.getName())
-				|| subjVar.getName().equals(predVar.getName()) || subjVar.getName().equals(objVar.getName())
-				|| predVar.getName().equals(objVar.getName())) {
+		if (extVar == null || extVar.hasValue() || extVar.getName() == null
+				|| !scan.producesObject(statement, tripleSource, extVar.getName())) {
 			return null;
 		}
 		return bindings -> evaluate(bindings, true);
@@ -76,13 +86,16 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 			return EMPTY_ITERATION;
 		}
 
+		// Another pattern can bind a value, such as a literal, that no triple term has as subject or predicate.
+		if (subjValue != null && !(subjValue instanceof Resource) || predValue != null && !(predValue instanceof IRI)) {
+			return EMPTY_ITERATION;
+		}
+
 		CloseableIteration<? extends TripleTerm> sourceIter;
 		if (extValue != null) {
 			// The known triple term names the one entry that can match, so the others need not be enumerated.
 			TripleTerm known = (TripleTerm) extValue;
-			if (subjValue != null && !subjValue.equals(known.getSubject())
-					|| predValue != null && !predValue.equals(known.getPredicate())
-					|| objValue != null && !objValue.equals(known.getObject())) {
+			if (!matchesComponents(known, subjValue, predValue, objValue)) {
 				return EMPTY_ITERATION;
 			}
 			if (witnessed) {
@@ -99,16 +112,8 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 				sourceIter) {
 			@Override
 			protected boolean accept(TripleTerm triple) throws QueryEvaluationException {
-				if (subjValue != null && !subjValue.equals(triple.getSubject())) {
-					return false;
-				}
-				if (predValue != null && !predValue.equals(triple.getPredicate())) {
-					return false;
-				}
-				if (objValue != null && !objValue.equals(triple.getObject())) {
-					return false;
-				}
-				return extValue == null || extValue.equals(triple);
+				return (extValue == null || extValue.equals(triple))
+						&& matchesComponents(triple, subjValue, predValue, objValue);
 			}
 
 			@Override
@@ -126,16 +131,26 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 
 	}
 
+	private boolean matchesComponents(TripleTerm term, Value subject, Value predicate, Value object) {
+		return (subject == null || subject.equals(term.getSubject()))
+				&& (predicate == null || predicate.equals(term.getPredicate()))
+				&& (object == null || object.equals(term.getObject()))
+				&& (!predicateIsSubject || term.getPredicate().equals(term.getSubject()))
+				&& (!objectIsSubject || term.getObject().equals(term.getSubject()))
+				&& (!objectIsPredicate || term.getObject().equals(term.getPredicate()));
+	}
+
 	private BindingSet bindComponents(BindingSet bindings, TripleTerm term, Value subject, Value predicate,
 			Value object, Value expression) {
 		MutableBindingSet result = context.createBindingSet(bindings);
 		if (subject == null) {
 			result.addBinding(subjVar.getName(), term.getSubject());
 		}
-		if (predicate == null) {
+		// A value on a Var constrains that occurrence without adding a binding to the row.
+		if (predicate == null && (!predicateIsSubject || subject != null)) {
 			result.addBinding(predVar.getName(), term.getPredicate());
 		}
-		if (object == null) {
+		if (object == null && (!objectIsSubject || subject != null) && (!objectIsPredicate || predicate != null)) {
 			result.addBinding(objVar.getName(), term.getObject());
 		}
 		if (expression == null) {
