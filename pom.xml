@@ -369,6 +369,18 @@
 				</pluginManagement>
 			</build>
 		</profile>
+		<!--
+			Runs the tests with JEP 500's future default, under which reflectively writing a final field throws
+			instead of warning. Requires a JDK that understands the option (26 and later). Any code that still
+			mutates a final field, ours or a dependency's, then fails the build rather than printing a warning
+			that is easy to miss.
+		-->
+		<profile>
+			<id>denyFinalFieldMutation</id>
+			<properties>
+				<argLine>--illegal-final-field-mutation=deny</argLine>
+			</properties>
+		</profile>
 		<profile>
 			<id>skipSlowTests</id>
 			<activation>
