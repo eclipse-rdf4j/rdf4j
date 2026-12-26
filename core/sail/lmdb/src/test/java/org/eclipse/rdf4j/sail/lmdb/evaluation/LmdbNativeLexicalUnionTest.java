@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -145,6 +146,60 @@ final class LmdbNativeLexicalUnionTest {
 		verify(probe).close();
 		assertThat(tested).isEmpty();
 		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void anchoredRegexAndContainsShareOneVerifiedUnion(@TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				actual.add(p, p, vf.createLiteral(i + "common", "en"));
+			}
+			// Both windows hit Widget helmet. Only the full regex can reject Another widget.
+			for (String label : List.of("Helmet", "Widget", "Widget helmet", "Another widget")) {
+				var value = vf.createLiteral(label, "en");
+				actual.add(p, p, value);
+				actual.add(p, p, value, p);
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String where = " WHERE { ?s <urn:gram> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'helmet')"
+					+ " || REGEX(LCASE(STR(?o)), '^widget')) }";
+			var select = actual.prepareTupleQuery("SELECT ?s ?o" + where);
+			var count = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+			try (var rows = select.evaluate()) {
+				assertThat(rows.stream().map(r -> r.getValue("o").stringValue()).toList())
+						.containsExactlyInAnyOrder("Helmet", "Helmet", "Widget", "Widget", "Widget helmet",
+								"Widget helmet");
+			}
+			try (var rows = count.evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("6");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(select.explain(Explanation.Level.Telemetry).toString())
+					.contains("LEXICAL_CANDIDATES[direction=object-to-subject]")
+					.containsPattern("lexicalCandidateIdsActual=4\\b");
+			assertThat(count.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=4\\b")
+					.containsPattern("predicatePostingCountsActual=1\\b");
+			// A prefix before an alternative is not required by the entire regular expression.
+			String alternatives = where.replace("^widget", "^widget|^0common");
+			try (var rows = actual.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + alternatives).evaluate()) {
+				assertThat(rows.next().getValue("n").stringValue()).isEqualTo("7");
+				assertThat(rows.hasNext()).isFalse();
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	@Test
@@ -299,6 +354,27 @@ final class LmdbNativeLexicalUnionTest {
 	private static NativeScalarPlan scalar(String text) {
 		return NativeScalarPlan.create(contains(text), name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
 				false, 0L, false, false);
+	}
+
+	@Test
+	void onlyLiteralRegexPrefixesSupplyUnionPostings() throws Exception {
+		start();
+		var right = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar("helmet"));
+		for (String pattern : List.of("^widget", "widget", "^widget|helmet", "^wid.et", "^widget$", "^widget?")) {
+			for (String flags : List.of("", "i")) {
+				var regex = new Regex(new Str(Var.of("o")), new ValueConstant(Values.literal(pattern)),
+						new ValueConstant(Values.literal(flags)));
+				var plan = NativeScalarPlan.create(regex, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN,
+						false, 0L, false, false);
+				var left = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+				var filter = new BooleanCombinationFilter(left, right, false);
+				assertThat(LmdbNativeLexicalCandidates.recipe(filter, 1)).isNull();
+				assertThat(LmdbNativeLexicalCandidates.union(filter, 1, row, 11) != null)
+						.as("pattern=%s flags=%s", pattern, flags)
+						.isEqualTo(pattern.equals("^widget") && flags.isEmpty());
+			}
+		}
+		verify(source, never()).newProbe(any());
 	}
 
 	@Test

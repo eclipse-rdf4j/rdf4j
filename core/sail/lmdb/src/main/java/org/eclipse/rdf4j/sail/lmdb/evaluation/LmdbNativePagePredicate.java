@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -76,6 +77,28 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	record Language(int code, String tag) implements Test {
+		private static int codeOf(String tag) {
+			if (tag.length() != 2) {
+				return -1;
+			}
+			int a = tag.charAt(0) - 'a';
+			int b = tag.charAt(1) - 'a';
+			return a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
+		}
+
+		// Reserve E4 between folded ASCII (E2/E3) and folded Unicode (E8..EF).
+		// A mask proves FILTER acceptance only for this exact spelling and casing policy.
+		static long membershipKey(String tag, RowState row) {
+			int code = codeOf(tag);
+			if (code < 0 || row.source == null) {
+				return 0;
+			}
+			var policy = row.source.queryExecutionPolicy();
+			return policy != null && policy.langTagCase() == LangTagCase.PRESERVE
+					? 0xe400_0000_0000_0000L | code
+					: 0;
+		}
+
 		long weight(long[] bounds) {
 			if (code < 0 || bounds == null || bounds.length < 12 || bounds[6] >= 0) {
 				return -1;
@@ -382,14 +405,8 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			}
 			String tag = languageTag(cmp, slots, slot);
 			if (tag != null) {
-				if (tag.length() != 2) {
-					return null;
-				}
-				int a = tag.charAt(0) - 'a';
-				int b = tag.charAt(1) - 'a';
-				return a >= 0 && a < 26 && b >= 0 && b < 26
-						? new LmdbNativePagePredicate(true, new Language(a * 26 + b, tag))
-						: null;
+				int code = Language.codeOf(tag);
+				return code < 0 ? null : new LmdbNativePagePredicate(true, new Language(code, tag));
 			}
 			if (literal.getCoreDatatype() == CoreDatatype.XSD.STRING && input(operand, slots, slot)) {
 				return string(cmp.getOperator(), left, literal.getLabel());

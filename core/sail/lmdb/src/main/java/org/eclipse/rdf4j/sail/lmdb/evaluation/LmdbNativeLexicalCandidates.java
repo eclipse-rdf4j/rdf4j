@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
@@ -738,6 +739,7 @@ final class LmdbNativeLexicalCandidates {
 	private final long[] handles;
 	private final ToIntFunction<long[]> batches;
 	private boolean checkedBatch;
+	private long languageKey;
 	private int size;
 	private int index = -1;
 	private long weight;
@@ -1582,20 +1584,41 @@ final class LmdbNativeLexicalCandidates {
 				|| KernelScalar.operation(call) != KernelScalar.Operation.CONTAINS) {
 			return null;
 		}
-		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+		return postingRecipe(call.getArgs().getFirst(),
+				LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot);
+	}
+
+	private static Recipe postingRecipe(ValueExpr input, String needle, NativeScalarPlan plan, int slot) {
 		if (needle == null || needle.length() < 2 || needle.length() > 64) {
 			return null;
 		}
-		var stored = LmdbNativeExpressionCompiler.storedString(call.getArgs().getFirst(), plan.frozenSlotResolver(),
-				Kind.CONTAINS, needle);
+		var stored = LmdbNativeExpressionCompiler.storedString(input, plan.frozenSlotResolver(), Kind.CONTAINS, needle);
 		var recipe = stored == null || stored.slot() != slot ? null : stored.recipe();
 		return recipe == null || recipe.mode() == CaseMode.UPPER || !recipe.supportsDefaultLocale() ? null : recipe;
 	}
 
-	private static Recipe directContains(NativeBooleanFilter filter, int slot) {
+	// A literal prefix implies containment. Only the original filter can certify the boundary.
+	// The algebra optimizer may already have rewritten an anchored regex to starts-with.
+	private static Recipe unionArm(ValueExpr expr, NativeScalarPlan plan, int slot) {
+		if (expr instanceof Regex regex && LmdbNativeStructuralFilter.boundedRegex(regex)) {
+			String pattern = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
+			return pattern.startsWith("^") && pattern.indexOf('.') < 0
+					? postingRecipe(regex.getArg(), pattern.substring(1), plan, slot)
+					: null;
+		}
+		if (expr instanceof FunctionCall call && call.getArgs().size() == 2
+				&& LmdbNativeFunctionLibrary.entry(call) != null
+				&& KernelScalar.operation(call) == KernelScalar.Operation.STARTS_WITH) {
+			return postingRecipe(call.getArgs().getFirst(),
+					LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot);
+		}
+		return containsRecipe(expr, plan, slot);
+	}
+
+	private static Recipe unionArm(NativeBooleanFilter filter, int slot) {
 		filter = LmdbNativeStructuralPlan.inspect(filter);
 		var plan = scalarPlan(filter instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : filter, slot);
-		return plan == null ? null : containsRecipe(plan.expression(), plan, slot);
+		return plan == null ? null : unionArm(plan.expression(), plan, slot);
 	}
 
 	// Neither side is a necessary condition by itself. Keep this separate from the
@@ -1608,15 +1631,15 @@ final class LmdbNativeLexicalCandidates {
 		Recipe left;
 		Recipe right;
 		if (expression instanceof BooleanCombinationFilter both && !both.conjunction) {
-			left = directContains(both.left, slot);
-			right = directContains(both.right, slot);
+			left = unionArm(both.left, slot);
+			right = unionArm(both.right, slot);
 		} else {
 			var plan = scalarPlan(expression, slot);
 			if (plan == null || !(plan.expression() instanceof Or or)) {
 				return null;
 			}
-			left = containsRecipe(or.getLeftArg(), plan, slot);
-			right = containsRecipe(or.getRightArg(), plan, slot);
+			left = unionArm(or.getLeftArg(), plan, slot);
+			right = unionArm(or.getRightArg(), plan, slot);
 		}
 		var proof = filter.capabilities();
 		if (left == null || right == null || proof.effects() != EffectClass.PURE
@@ -2413,6 +2436,18 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
+	// A necessary equality can reject a candidate even when the substring has never been seen.
+	// Only a standalone equality scan may publish its mask. The sampling hint proves no individual row.
+	void useLanguageMembership(PatternPlan pattern, NativeBooleanFilter filter, RowState row) {
+		if (LmdbNativePagePredicate.requiredLanguage(filter,
+				pattern.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
+			long key = LmdbNativePagePredicate.Language.membershipKey(equality.tag(), row);
+			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
+				languageKey = key;
+			}
+		}
+	}
+
 	boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter) {
 		return advance(view, row, slot, filter, null, 0);
 	}
@@ -2422,7 +2457,7 @@ final class LmdbNativeLexicalCandidates {
 		// A precise posting or an early LIMIT often needs just one lookup. Only amortize a reader
 		// over sustained residual work, and never leave thread-local state installed across a yield.
 		for (int misses = 0; misses < 8; misses++) {
-			if (!nextVisible(view, row, subjectCheck, requiredObject)) {
+			if (!nextVisible(view, row, subjectCheck, requiredObject, filter)) {
 				return false;
 			}
 			if (accept(row, slot, filter)) {
@@ -2430,7 +2465,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 		try (var reader = row.source.openWorkerDictionaryReader()) {
-			while (nextVisible(view, row, subjectCheck, requiredObject)) {
+			while (nextVisible(view, row, subjectCheck, requiredObject, filter)) {
 				if (accept(row, slot, filter)) {
 					return true;
 				}
@@ -2448,7 +2483,8 @@ final class LmdbNativeLexicalCandidates {
 		}
 	}
 
-	private boolean nextVisible(NativeAdjacency view, RowState row, NativeAdjacency subjectCheck, long requiredObject) {
+	private boolean nextVisible(NativeAdjacency view, RowState row, NativeAdjacency subjectCheck, long requiredObject,
+			NativeBooleanFilter filter) {
 		while (true) {
 			if (++index >= size) {
 				if (batches == null || (size = batches.applyAsInt(ids)) == 0) {
@@ -2471,6 +2507,15 @@ final class LmdbNativeLexicalCandidates {
 			weight = view.size(handles[index]);
 			if (weight == 0 || subjectCheck != null && skipLabel(view, subjectCheck, requiredObject)) {
 				continue;
+			}
+			if (languageKey != 0) {
+				long position = view.trigramPosition(ids[index]);
+				if (position >= 0 && view.trigramDecisionAt(languageKey, position) < 0) {
+					filter.recordPageOutcome(false, weight);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageMembershipRejectsActual",
+							1);
+					continue;
+				}
 			}
 			return true;
 		}

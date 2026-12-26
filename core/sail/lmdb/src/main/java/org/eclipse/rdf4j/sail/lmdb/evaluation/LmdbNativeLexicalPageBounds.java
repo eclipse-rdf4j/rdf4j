@@ -284,7 +284,11 @@ final class LmdbNativeLexicalPageBounds {
 					}
 				} else if (!LmdbNativeLexicalCandidates.absentLanguage(view, filter.filter, slot, row)) {
 					var candidates = LmdbNativeLexicalCandidates.resolve(view, recipe, row);
-					if (candidates == null || !groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
+					if (candidates == null) {
+						return null;
+					}
+					candidates.useLanguageMembership(pattern, filter.filter, row);
+					if (!groupCandidates(candidates, view, row, filter, slot, limit, emit)) {
 						return null;
 					}
 				}
@@ -473,6 +477,7 @@ final class LmdbNativeLexicalPageBounds {
 				if (candidates == null) {
 					return null;
 				}
+				candidates.useLanguageMembership(start.labels(), start.filter(), row);
 				// Each label context contributes the entire matching subject range on the other side.
 				// The check run is sorted by unsigned subject then context, so two seeks include all graphs.
 				BigInteger total = BigInteger.ZERO;
@@ -715,6 +720,7 @@ final class LmdbNativeLexicalPageBounds {
 								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0,
 										LmdbNativeLexicalCandidates.Start.countDriver(input));
 						if (candidates != null) {
+							candidates.useLanguageMembership(pattern, input.filter, row);
 							long total = 0;
 							while (candidates.advance(view, row, slot, input.filter)) {
 								total = Math.addExact(total, candidates.weight());

@@ -578,7 +578,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
-		if (program != null && tree != null) {
+		if (program != null && predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
+			long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), scratch);
+			if (key != 0) {
+				program.rowMembership(key, matchingRows());
+			}
+		} else if (program != null && tree != null) {
 			if (maskInputs == null && memory.tryReserve(64L + 160L * LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES)) {
 				maskInputs = new long[LmdbNativeStructuralFilter.MaskTree.MAX_LEAVES][16];
 			}

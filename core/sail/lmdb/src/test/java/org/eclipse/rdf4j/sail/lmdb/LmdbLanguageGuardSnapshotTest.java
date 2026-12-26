@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -38,6 +40,249 @@ class LmdbLanguageGuardSnapshotTest {
 	private static final Literal FRENCH = VF.createLiteral("Helmet rouge", "fr");
 	private static final String QUERY = "SELECT ?s ?o WHERE { ?s <urn:label> ?o "
 			+ "FILTER(CONTAINS(LCASE(STR(?o)), 'helmet') && LANG(?o) = 'fr') }";
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void standaloneLanguageMembershipRejectsUnseenPostingCandidates(@TempDir File dir) throws IOException {
+		var store = store(dir);
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection(); var before = repo.getConnection()) {
+			var first = VF.createIRI("urn:first");
+			var second = VF.createIRI("urn:second");
+			var bonnet = VF.createLiteral("Bonnet rouge", "fr");
+			writer.begin();
+			writer.add(first, LABEL, bonnet);
+			writer.add(first, LABEL, VF.createLiteral("Helmet blue", "en"));
+			writer.add(first, LABEL, VF.createLiteral("Visor green", "en"));
+			writer.add(first, LABEL, VF.createLiteral("Jacket yellow", "en"));
+			writer.commit();
+			// Reach the text posting admission threshold with distinct incoming roots.
+			writer.begin();
+			for (int i = 4; i < 262144; i++) {
+				writer.add(first, LABEL, VF.createLiteral("Other " + i, "en"));
+			}
+			writer.commit();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.buildNowForTest()).isTrue();
+
+			before.begin(IsolationLevels.SNAPSHOT);
+			var cold = (SailTupleQuery) before.prepareTupleQuery(QUERY.replace("helmet", "jacket"));
+			cold.setLmdbResultCacheRequested(false);
+			assertThat(cold.explain(Explanation.Level.Telemetry).toString())
+					.containsPattern("lexicalCandidateIdsActual=1\\b")
+					.containsPattern("lexicalLanguageRejectsActual=1\\b")
+					.doesNotContain("lexicalLanguageMembershipRejectsActual=");
+			// A rejected jacket posting cannot teach that the French bonnet on the same page is absent.
+			var positive = (SailTupleQuery) before.prepareTupleQuery(QUERY.replace("helmet", "bonnet"));
+			positive.setLmdbResultCacheRequested(false);
+			try (var rows = positive.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(bonnet);
+			}
+
+			// Only this unrestricted equality can supply the complete French membership.
+			var language = (SailTupleQuery) before.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(LANG(?o) = 'fr') }");
+			// The automatic kernel can traverse this single hub by subject. Train on incoming pages.
+			language.setForcedLmdbExecutionStrategy("nestedLoop");
+			language.setLmdbResultCacheRequested(false);
+			try (var rows = language.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(bonnet);
+			}
+			for (String needle : List.of("helmet", "visor")) {
+				var query = (SailTupleQuery) before.prepareTupleQuery(QUERY.replace("helmet", needle));
+				query.setLmdbResultCacheRequested(false);
+				var work = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).as(needle)
+						.contains("LEXICAL_CANDIDATES")
+						.containsPattern("lexicalCandidateIdsActual=1\\b")
+						.containsPattern("lexicalLanguageMembershipRejectsActual=1\\b")
+						.doesNotContain("lexicalAbsentLanguageActual=", "lexicalLanguageRejectsActual=",
+								"lexicalLanguageVerificationsActual=");
+				try (var rows = query.evaluate()) {
+					assertThat(rows.hasNext()).isFalse();
+				}
+			}
+			// Inspect standalone reuse only after the unseen probes so explain cannot train them.
+			assertThat(language.explain(Explanation.Level.Telemetry).toString())
+					.contains("PAGE_FILTER[direction=object-to-subject]")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+			try (var rows = positive.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(bonnet);
+			}
+			// A cached French rejection must never become an English rejection for the same ID.
+			try (var rows = before.prepareTupleQuery(QUERY.replace("'fr'", "'en'")).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o")))
+						.containsExactly(VF.createLiteral("Helmet blue", "en"));
+			}
+
+			// Disabling eager folds still permits tiered compaction. Stop at the overlay publication.
+			direct.pauseApplierForTest(true);
+			try {
+				writer.begin();
+				writer.add(first, LABEL, FRENCH);
+				writer.add(second, LABEL, FRENCH);
+				writer.commit();
+				long head = store.getBackingStore().getTripleStore().getDataRevision();
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				ApplierStepping.stepUntil(direct, () -> direct.applierStateForTest().appliedRevision() == head,
+						"French label applied");
+				assertThat(direct.applierStateForTest().overlays()).isNotNull();
+				assertRows(writer, first, second);
+				assertRows(before);
+				direct.requestFoldForTest();
+				ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().baseRevision() == head,
+						"French label folded into the new base");
+				assertThat(direct.applierStateForTest().overlays()).isNull();
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertRows(writer, first, second);
+			assertRows(before);
+			before.rollback();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void automaticLanguageScanReusesIncomingMembershipAcrossOwners(@TempDir File dir) {
+		var store = store(dir);
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var expected = new ArrayList<IRI>();
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				boolean french = i % 16 == 0;
+				var label = VF.createLiteral("Item " + i, french ? "fr" : "en");
+				for (int owner = 0; owner < 4; owner++) {
+					var subject = VF.createIRI("urn:item:" + i + ":" + owner);
+					connection.add(subject, LABEL, label);
+					if (french) {
+						expected.add(subject);
+					}
+				}
+			}
+			connection.commit();
+			assertThat(store.getBackingStore().directAdjacencyStore().buildNowForTest()).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(LANG(?o) = 'fr') }");
+			query.setLmdbResultCacheRequested(false);
+			for (int pass = 0; pass < 2; pass++) {
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().map(row -> (IRI) row.getValue("s")))
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+			}
+			var execution = query.explain(Explanation.Level.Telemetry);
+			assertThat(execution.toString()).contains("direction=object-to-subject");
+			var metrics = execution.toGenericPlanNode();
+			assertThat(metrics.getLongMetricActual("lexicalMembershipPagesActual")).isPositive();
+			assertThat(metrics.getLongMetricActual("lexicalMembershipAcceptedRootsActual")).isEqualTo(512L);
+			assertThat(metrics.getLongMetricActual("lexicalMembershipRejectedRootsActual")).isEqualTo(7680L);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void limitedLanguageScanCannotExcludeALaterMatchOnTheSamePage(@TempDir File dir) throws IOException {
+		var store = store(dir);
+		var repo = new SailRepository(store);
+		try (var connection = repo.getConnection()) {
+			var subject = VF.createIRI("urn:item");
+			var early = VF.createLiteral("Bonnet rouge", "fr");
+			var english = VF.createLiteral("Helmet blue", "en");
+			var canadian = VF.createLiteral("Helmet blanc", "fr-CA");
+			// A buffered write may assign dictionary IDs in a different order from add calls.
+			// Commit the early root before the mixed prefix, then the later hit before the rest.
+			connection.add(subject, LABEL, early);
+			connection.begin();
+			connection.add(subject, LABEL, english);
+			connection.add(subject, LABEL, canadian);
+			for (int i = 3; i < 900; i++) {
+				connection.add(subject, LABEL, VF.createLiteral("Other " + i, "en"));
+			}
+			connection.commit();
+			connection.add(subject, LABEL, FRENCH);
+			connection.begin();
+			for (int i = 901; i < 262144; i++) {
+				connection.add(subject, LABEL, VF.createLiteral("Other " + i, "en"));
+			}
+			connection.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isTrue();
+			var values = backing.valueStore();
+			try (var view = direct.acquire(direct.publishedStateForTest().baseRevision());
+					var incoming = direct.adjacency(view, values.getId(LABEL), false, true)) {
+				long first = incoming.trigramPosition(values.getId(early));
+				long later = incoming.trigramPosition(values.getId(FRENCH));
+				assertThat(first).isGreaterThanOrEqualTo(0L);
+				assertThat(later).isGreaterThan(first);
+				assertThat(later >>> 32).isEqualTo(first >>> 32);
+				assertThat(incoming.trigramPosition(values.getId(english)) >>> 32).isEqualTo(first >>> 32);
+				assertThat(incoming.trigramPosition(values.getId(canadian)) >>> 32).isEqualTo(first >>> 32);
+			}
+
+			String language = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(LANG(?o) = 'fr') }";
+			var limited = (SailTupleQuery) connection.prepareTupleQuery(language + " LIMIT 1");
+			limited.setForcedLmdbExecutionStrategy("nestedLoop");
+			limited.setLmdbResultCacheRequested(false);
+			try (var rows = limited.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(early);
+			}
+			assertThat(limited.explain(Explanation.Level.Telemetry).toString())
+					.contains("PAGE_FILTER[direction=object-to-subject]");
+			var completeScan = (SailTupleQuery) connection.prepareTupleQuery(language);
+			completeScan.setForcedLmdbExecutionStrategy("nestedLoop");
+			completeScan.setLmdbResultCacheRequested(false);
+			var select = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+			select.setLmdbResultCacheRequested(false);
+			var count = (SailTupleQuery) connection.prepareTupleQuery(
+					QUERY.replace("?s ?o WHERE", "(COUNT(*) AS ?n) WHERE"));
+			count.setLmdbResultCacheRequested(false);
+			for (boolean complete : new boolean[] { false, true }) {
+				if (complete) {
+					try (var rows = completeScan.evaluate()) {
+						assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(early,
+								FRENCH);
+					}
+				}
+				try (var rows = select.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(FRENCH);
+				}
+				try (var rows = count.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("n").stringValue())).containsExactly("1");
+				}
+			}
+			for (var query : List.of(select, count)) {
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalCandidateIdsActual=3\\b")
+						.containsPattern("lexicalLanguageMembershipRejectsActual=2\\b")
+						.doesNotContain("lexicalAbsentLanguageActual=", "lexicalLanguageRejectsActual=");
+			}
+			assertThat(completeScan.explain(Explanation.Level.Telemetry).toString())
+					.contains("PAGE_FILTER[direction=object-to-subject]")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+			// Neither the regional subtag nor the other arm of an OR can be rejected by exact French equality.
+			String range = QUERY.replace("LANG(?o) = 'fr'", "LANGMATCHES(LANG(?o), 'FR')");
+			try (var rows = connection.prepareTupleQuery(range).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(FRENCH, canadian);
+			}
+			String either = QUERY.replace("LANG(?o) = 'fr'", "(LANG(?o) = 'fr' || LANG(?o) = 'en')");
+			try (var rows = connection.prepareTupleQuery(either).evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(FRENCH, english);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
