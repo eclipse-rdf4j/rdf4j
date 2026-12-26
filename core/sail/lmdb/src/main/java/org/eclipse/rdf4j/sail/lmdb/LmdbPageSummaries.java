@@ -22,6 +22,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -157,6 +158,138 @@ final class LmdbPageSummaries implements AutoCloseable {
 				out.writeBoolean(plane.changes != null);
 				if (plane.changes != null) {
 					plane.changes.writeSnapshot(out);
+				}
+			}
+		}
+	}
+
+	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
+		boolean any = false;
+		for (int slot = 0; slot < planes.length; slot++) {
+			LmdbSnapshotCodec.checkCancelled();
+			var p = planes[slot];
+			if (p == null || p.characters == null || !p.characters.hasTrigrams()) {
+				continue;
+			}
+			LmdbSnapshotCodec.check(p.changes == null && (p.postingOrigin() < 0 || p.postingOrigin() == slot));
+			out.writeInt(slot);
+			p.characters.writeRecovered(out);
+			any = true;
+		}
+		LmdbSnapshotCodec.check(any);
+		out.writeInt(-1);
+	}
+
+	boolean needsPostings() {
+		for (Plane source : planes) {
+			if (source != null && source.characters != null && source.characters.needsPostings()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Repair against the exact restored geometry. Keep the published planes intact while old readers or a fold
+	// may still be borrowing them. Only the incoming object IDs of the originally indexed predicates are read.
+	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbLexicalAccumulator worker,
+			BooleanSupplier current) throws IOException {
+		var table = create(base.predicateCatalog().size(), account);
+		if (table == null) {
+			return false;
+		}
+		boolean published = false;
+		try {
+			long[] scratch = new long[IRI_WORDS];
+			boolean recovered = false;
+			for (int slot = 0; slot < planes.length; slot++) {
+				Plane source = planes[slot];
+				if (source == null) {
+					continue;
+				}
+				if (source.characters == null || !source.characters.needsPostings()) {
+					table.share(slot, source);
+					continue;
+				}
+				if (table.mustStop(worker) || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
+						|| source.postingOrigin() >= 0 || source.known != source.pages || !current.getAsBoolean()) {
+					return false;
+				}
+				var domain = base.keyDomain(slot / 4, slot % 4);
+				var target = table.allocate(slot, source.pages);
+				if (target == null) {
+					return false;
+				}
+				var characters = source.characters.rebuildPostings(account, domain, worker);
+				if (characters == null) {
+					return false;
+				}
+				target.characters = characters;
+				target.min = source.min;
+				target.max = source.max;
+				long retained = characters.bytes();
+				if (source.languages != null) {
+					target.languages = source.languages.retain();
+					retained += target.languages.bytes();
+				}
+				target.bytes += retained;
+				table.bytes += retained;
+				table.new Merger(target, domain, worker, scratch).copy(source, 0, 0, source.pages);
+				if (table.mustStop(worker) || target.known != source.known || target.runPages != source.runPages) {
+					return false;
+				}
+				recovered = true;
+			}
+			if (!recovered || table.mustStop(worker) || base.summaries() != this || !current.getAsBoolean()) {
+				return false;
+			}
+			table.replaced = this;
+			base.attachSummaries(table);
+			published = true;
+			return true;
+		} finally {
+			if (!published) {
+				table.close();
+			}
+		}
+	}
+
+	// The declined parent reader excludes aliases and signed corrections. Keep the primary proofs on any failure.
+	void readRecovered(LmdbSnapshotInput in) throws IOException {
+		long staging = 32L + 8L * planes.length;
+		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
+				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging)) {
+			var pending = new LmdbTrigramIndex[planes.length];
+			try {
+				int last = -1;
+				long total = bytes;
+				for (int slot = in.readInt(); slot != -1; slot = in.readInt()) {
+					LmdbSnapshotCodec.checkCancelled();
+					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
+					var plane = planes[slot];
+					LmdbSnapshotCodec.check(plane != null && plane.changes == null && plane.characters != null);
+					plane.characters.verifyRecovered(in);
+					int at = slot;
+					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
+					long size = pending[at].bytes();
+					LmdbSnapshotCodec.check(size > 0 && total <= Long.MAX_VALUE - size);
+					total += size;
+					last = slot;
+				}
+				LmdbSnapshotCodec.check(last >= 0 && in.read() == -1 && in.payload().position() == in.payload().size());
+				LmdbSnapshotCodec.checkCancelled();
+				for (int i = 0; i <= last; i++) {
+					if (pending[i] != null) {
+						planes[i].bytes += pending[i].bytes();
+						planes[i].characters.adoptRecovered(pending[i]);
+						pending[i] = null;
+					}
+				}
+				bytes = total;
+			} finally {
+				for (var recovered : pending) {
+					if (recovered != null) {
+						recovered.close();
+					}
 				}
 			}
 		}

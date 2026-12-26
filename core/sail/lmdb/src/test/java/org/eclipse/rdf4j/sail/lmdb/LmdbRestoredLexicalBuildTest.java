@@ -173,7 +173,12 @@ class LmdbRestoredLexicalBuildTest {
 	}
 
 	private static LmdbStore gated(File directory, CountDownLatch started, CountDownLatch release) {
-		return new LmdbStore(directory, config(true)) {
+		return gated(directory, config(true), started, release);
+	}
+
+	static LmdbStore gated(File directory, LmdbStoreConfig settings, CountDownLatch started,
+			CountDownLatch release) {
+		return new LmdbStore(directory, settings) {
 			@Override
 			LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig config,
 					boolean sketches) throws IOException {

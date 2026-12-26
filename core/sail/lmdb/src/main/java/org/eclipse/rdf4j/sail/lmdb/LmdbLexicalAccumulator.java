@@ -138,6 +138,15 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return true;
 	}
 
+	// The restored page and character statistics are still valid. Only feed the replacement posting builder.
+	int collectPostings(long id, long weight, LmdbTrigramIndex postings) throws IOException {
+		if (!prepare(id, false) || units > current.length) {
+			return -1;
+		}
+		postings.add(id, current, units, weight);
+		return points;
+	}
+
 	boolean acceptIri(long id) throws IOException {
 		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
 			return false;

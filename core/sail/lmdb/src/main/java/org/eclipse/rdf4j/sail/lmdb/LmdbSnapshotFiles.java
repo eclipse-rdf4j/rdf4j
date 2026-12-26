@@ -37,6 +37,8 @@ import java.util.Properties;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.lwjgl.system.Platform;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Disposable files owned by a repository. Never write an inode which might still be mapped by a reader. A move of one
@@ -44,6 +46,10 @@ import org.lwjgl.system.Platform;
  * do so. As for LMDB itself the repository lock must protect the files from in-place mutation.
  */
 final class LmdbSnapshotFiles {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbSnapshotFiles.class);
+	private static final long CLEAN_POSTINGS = 0x89524446344a430aL;
+	// A real journal always consists of complete 33-byte events. This length can never be a replay.
+	private static final int REFERENCE = Long.BYTES + 32;
 	private static final int FRAME = 1 << 20;
 	private static final int HASH = 32;
 	private static final int MAX_HASH_BYTES = 4 << 20;
@@ -59,6 +65,8 @@ final class LmdbSnapshotFiles {
 	private enum Role {
 		PAYLOAD("adjacency.snapshot", 0x89524446344a500aL, HEADER),
 		DESCRIPTOR("adjacency.snapshot.meta", 0x89524446344a4d0aL, Long.BYTES + Integer.BYTES + 2 * HASH),
+		POSTINGS("adjacency.snapshot.postings", 0x89524446344a580aL, HEADER),
+		POSTING_META("adjacency.snapshot.postings.meta", 0x89524446344a590aL, Long.BYTES + Integer.BYTES + 2 * HASH),
 		REDO("adjacency.snapshot.redo", 0x89524446344a520aL, Long.BYTES + LmdbSnapshotJournal.EVENT);
 
 		private final String name;
@@ -74,12 +82,21 @@ final class LmdbSnapshotFiles {
 		private boolean matches(FileChannel file, boolean partial) throws IOException {
 			long size = file.size();
 			if (size < (partial ? Long.BYTES : minimum)
-					|| !partial && this == REDO && (size - Long.BYTES) % LmdbSnapshotJournal.EVENT != 0) {
+					|| !partial && this == REDO && size != Long.BYTES + REFERENCE
+							&& (size - Long.BYTES) % LmdbSnapshotJournal.EVENT != 0) {
 				return false;
 			}
 			var buffer = ByteBuffer.allocate(Long.BYTES);
 			read(file, buffer);
-			return buffer.flip().getLong() == marker;
+			if (buffer.flip().getLong() != marker) {
+				return false;
+			}
+			if (!partial && this == REDO && size == Long.BYTES + REFERENCE) {
+				read(file, buffer.clear());
+				file.position(Long.BYTES);
+				return buffer.flip().getLong() == CLEAN_POSTINGS;
+			}
+			return true;
 		}
 	}
 
@@ -268,6 +285,7 @@ final class LmdbSnapshotFiles {
 	static final class Work {
 		String phase = "journal";
 		boolean hasReplay;
+		boolean stalePostings;
 		long descriptorBytes;
 		long payloadBytes;
 	}
@@ -277,25 +295,39 @@ final class LmdbSnapshotFiles {
 	}
 
 	byte[] save(LmdbInMemoryAdjacencyIndex base, byte[] configuration, Work work) throws IOException {
-		try (var meta = new Staged(descriptor, Role.DESCRIPTOR);
-				var body = new Staged(payload, Role.PAYLOAD)) {
+		return writeImage(base, configuration, work, Role.DESCRIPTOR, Role.PAYLOAD);
+	}
+
+	byte[] saveRecovered(LmdbInMemoryAdjacencyIndex base, byte[] parent) throws IOException {
+		return writeImage(base, parent, new Work(), Role.POSTING_META, Role.POSTINGS);
+	}
+
+	private byte[] writeImage(LmdbInMemoryAdjacencyIndex base, byte[] configuration, Work work,
+			Role metadata, Role bytes) throws IOException {
+		try (var meta = new Staged(descriptor.resolveSibling(metadata.name), metadata);
+				var body = new Staged(payload.resolveSibling(bytes.name), bytes)) {
 			var disk = new DiskHeadroom(body.temporary.getParent());
-			disk.requireAvailable(Math.max(HEADER, base.retainedBytes()));
+			disk.requireAvailable(
+					Math.max(HEADER, metadata == Role.DESCRIPTOR ? base.retainedBytes() : base.summaries().bytes));
 			byte[] digest;
 			try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, writerScratch(base));
 					var data = body.output();
 					var index = meta.output()) {
 				var buffer = new BufferedOutputStream(disk.output(data), FRAME);
-				buffer.write(ByteBuffer.allocate(HEADER).putLong(Role.PAYLOAD.marker).array());
+				buffer.write(ByteBuffer.allocate(HEADER).putLong(bytes.marker).array());
 				var frames = new FrameWriter(disk.output(index));
 				var output = new LmdbSnapshotOutput(frames, buffer);
-				output.writeLong(Role.DESCRIPTOR.marker);
+				output.writeLong(metadata.marker);
 				output.writeInt(FORMAT);
 				output.writeLong(account.maxBytes());
 				output.write(configuration);
 				try (var postings = new LmdbSnapshotSection.Writer(output, account, POSTING_VERSION)) {
 					output.postings = postings;
-					LmdbSnapshotCodec.write(base, output);
+					if (metadata == Role.DESCRIPTOR) {
+						LmdbSnapshotCodec.write(base, output);
+					} else {
+						base.summaries().writeRecovered(output);
+					}
 				}
 				digest = frames.finish();
 				buffer.flush();
@@ -362,6 +394,7 @@ final class LmdbSnapshotFiles {
 						? new LmdbSnapshotSection.Reader(input, account, POSTING_VERSION)
 						: null) {
 					input.postings = postings;
+					work.stalePostings = input.declinePostings();
 					LmdbSnapshotCodec.check(!input.declinePostings() || !work.hasReplay);
 					result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
 				}
@@ -396,15 +429,59 @@ final class LmdbSnapshotFiles {
 		return hash.digest();
 	}
 
-	void loadJournal(byte[] stamp, LmdbSnapshotJournal journal) throws IOException {
+	byte[] saveReference(byte[] postings) throws IOException {
+		// Only called for a verified parent with no replay or subsequent edits. A zero stamp preserves
+		// that parent even if the optional reference cannot be published. Real journals must still fail closed.
+		LmdbSnapshotCodec.check(postings.length == HASH);
+		if (!Thread.currentThread().isInterrupted()) {
+			try {
+				return saveJournal(ByteBuffer.allocate(REFERENCE).putLong(CLEAN_POSTINGS).put(postings).flip());
+			} catch (IOException | UnsupportedOperationException unavailable) {
+				logger.info("Keeping the clean adjacency checkpoint without recovered postings at {}: {}",
+						changes, unavailable.toString());
+			}
+		}
+		return new byte[HASH];
+	}
+
+	byte[] loadJournal(byte[] stamp, LmdbSnapshotJournal journal) throws IOException {
 		if (!Arrays.equals(stamp, new byte[HASH])) {
 			try (var file = open(changes)) {
 				LmdbSnapshotCodec.check(Role.REDO.matches(file, false));
-				var data = journal.allocate(file.size() - Long.BYTES);
+				long size = file.size() - Long.BYTES;
+				var data = size == REFERENCE ? ByteBuffer.allocate(REFERENCE) : journal.allocate(size);
 				read(file, data);
 				var hash = LmdbSnapshotCodec.sha256();
 				hash.update(data.duplicate().flip());
 				LmdbSnapshotCodec.check(MessageDigest.isEqual(stamp, hash.digest()));
+				if (size == REFERENCE) {
+					LmdbSnapshotCodec.check(data.flip().getLong() == CLEAN_POSTINGS);
+					byte[] reference = new byte[HASH];
+					data.get(reference);
+					return reference;
+				}
+			}
+		}
+		return null;
+	}
+
+	void loadRecovered(byte[] parent, byte[] reference, LmdbPageSummaries summaries) throws IOException {
+		try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, MAX_HASH_BYTES + 2L * FRAME);
+				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
+				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
+			var input = new LmdbSnapshotInput(new FrameReader(meta, reference), data);
+			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
+					&& input.readLong() == account.maxBytes() && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
+			LmdbSnapshotCodec.check(Role.POSTINGS.matches(data, false));
+			var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
+			read(data, padding);
+			for (byte value : padding.array()) {
+				LmdbSnapshotCodec.check(value == 0);
+			}
+			try (var reader = new LmdbSnapshotSection.Reader(input, account, POSTING_VERSION)) {
+				LmdbSnapshotCodec.check(reader.supported());
+				input.postings = reader;
+				summaries.readRecovered(input);
 			}
 		}
 	}
@@ -485,7 +562,8 @@ final class LmdbSnapshotFiles {
 			try {
 				Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
 			} catch (AccessDeniedException denied) {
-				if (role != Role.PAYLOAD || previous == null || Platform.get() != Platform.WINDOWS) {
+				if ((role != Role.PAYLOAD && role != Role.POSTINGS) || previous == null
+						|| Platform.get() != Platform.WINDOWS) {
 					throw denied;
 				}
 				// MoveFileEx cannot replace a mapped destination. POSIX rename keeps pinned readers

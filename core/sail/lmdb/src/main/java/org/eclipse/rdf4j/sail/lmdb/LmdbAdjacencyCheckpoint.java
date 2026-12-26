@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -56,6 +57,8 @@ final class LmdbAdjacencyCheckpoint {
 	private Thread writer;
 	private LmdbSnapshotJournal journal;
 	private byte[] descriptorDigest;
+	private byte[] recovered;
+	private WeakReference<LmdbInMemoryAdjacencyIndex> recoverable;
 
 	static boolean enabled() {
 		return Boolean.parseBoolean(System.getProperty(PREFIX + "enabled", "true"));
@@ -111,11 +114,22 @@ final class LmdbAdjacencyCheckpoint {
 		boolean installed = false;
 		try {
 			var digest = Arrays.copyOf(seal, 32);
-			files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
+			var reference = files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
 			int replayBytes = suffix.size();
 			work.hasReplay = replayBytes > 0;
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
+			if (work.stalePostings && reference != null && index.summaries() != null) {
+				try {
+					files.loadRecovered(digest, reference, index.summaries());
+				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
+						| UnsupportedOperationException unavailable) {
+					LmdbSnapshotCodec.checkCancelled();
+					logger.info("Declining optional recovered postings for {}: {}", account.repositoryId(),
+							unavailable.toString());
+					reference = null;
+				}
+			}
 			long imageNanos = System.nanoTime() - imageStart;
 			// Capture the image before replay can replace it or the live journal can advance.
 			String restoredProjection = index.nodePredicateIndexOrNull() == null ? "absent" : "restored";
@@ -190,6 +204,10 @@ final class LmdbAdjacencyCheckpoint {
 				lastStart = System.nanoTime();
 				journal = suffix;
 				descriptorDigest = digest;
+				if (work.stalePostings && replayBytes == 0) {
+					recovered = reference;
+					recoverable = reference == null ? new WeakReference<>(index) : null;
+				}
 				installed = true;
 			}
 			logger.info("Restored LMDB adjacency checkpoint for {} with {} replay bytes in {} ms: "
@@ -257,10 +275,24 @@ final class LmdbAdjacencyCheckpoint {
 		lastStart = now;
 		var pending = new LmdbSnapshotJournal(account, confirmed, maxBytes);
 		journal = pending;
-		return () -> schedule(base, pending);
+		return () -> schedule(base, pending, null);
 	}
 
-	private synchronized void schedule(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending) {
+	// Revision zero is local to this open. The native pair may already contain earlier commits.
+	synchronized boolean needsPostings(LmdbInMemoryAdjacencyIndex base) {
+		return !stopping && writer == null && recoverable != null && recoverable.refersTo(base)
+				&& journal != null && journal.current(0) && journal.size() == 0 && base.baseRevision() == 0
+				&& base.summaries() != null && startupSeal == StartupSeal.ATTEMPTED
+				&& values.allowsAdjacencyCheckpoint();
+	}
+
+	synchronized void recoveredPostings(LmdbInMemoryAdjacencyIndex base) {
+		if (needsPostings(base)) {
+			schedule(base, journal, descriptorDigest);
+		}
+	}
+
+	private synchronized void schedule(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
 		if (stopping || pending != journal || writer != null || Thread.currentThread().isInterrupted()
 				|| !base.tryRetain()) {
 			return;
@@ -269,7 +301,7 @@ final class LmdbAdjacencyCheckpoint {
 			writer = Thread.ofPlatform()
 					.daemon()
 					.name("lmdb-adjacency-checkpoint")
-					.start(() -> save(base, pending));
+					.start(() -> save(base, pending, parent));
 		} catch (RuntimeException | Error failure) {
 			base.close();
 			discard();
@@ -277,10 +309,14 @@ final class LmdbAdjacencyCheckpoint {
 		}
 	}
 
-	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending) {
+	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
 		long start = System.nanoTime();
 		byte[] written = null;
 		try (base) {
+			if (parent != null) {
+				written = files.saveRecovered(base, parent);
+				return;
+			}
 			var work = new LmdbSnapshotFiles.Work();
 			written = files.save(base, configuration.scoped(), work);
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
@@ -294,7 +330,13 @@ final class LmdbAdjacencyCheckpoint {
 		} finally {
 			synchronized (this) {
 				if (pending == journal) {
-					if (written != null) {
+					if (parent != null) {
+						if (written != null && parent == descriptorDigest && pending.current(0)
+								&& pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED) {
+							recovered = written;
+							recoverable = null;
+						}
+					} else if (written != null) {
 						descriptorDigest = written;
 					} else {
 						discard();
@@ -313,6 +355,8 @@ final class LmdbAdjacencyCheckpoint {
 		IOException failure;
 		synchronized (this) {
 			startupSeal = StartupSeal.SUPERSEDED;
+			recovered = null;
+			recoverable = null;
 			if (journal == null) {
 				return;
 			}
@@ -338,6 +382,8 @@ final class LmdbAdjacencyCheckpoint {
 			journal.close();
 			journal = null;
 			descriptorDigest = null;
+			recovered = null;
+			recoverable = null;
 		}
 	}
 
@@ -388,7 +434,9 @@ final class LmdbAdjacencyCheckpoint {
 							LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection)).legacy())) {
 				return null;
 			}
-			var suffixDigest = files.saveJournal(journal.contents());
+			var suffixDigest = finalRevision == 0 && recovered != null && journal.size() == 0
+					&& startupSeal == StartupSeal.ATTEMPTED ? files.saveReference(recovered)
+							: files.saveJournal(journal.contents());
 			return ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
 		} catch (IOException | UnsupportedOperationException failure) {
 			logger.warn("Cannot seal optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);

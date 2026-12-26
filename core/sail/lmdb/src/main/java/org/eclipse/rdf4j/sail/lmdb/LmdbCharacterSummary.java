@@ -36,6 +36,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private int mixedRoots;
 	private final LmdbAdjacencySharedCharge charge;
 	private LmdbTrigramIndex trigrams;
+	private boolean declinedPostings;
 	private long weight;
 	private long length;
 
@@ -97,6 +98,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 					result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
 				} else if (in.declinePostings()) {
 					in.postings.skip();
+					result.declinedPostings = true;
 				} else {
 					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
 				}
@@ -105,6 +107,75 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		} catch (IOException | RuntimeException | Error failure) {
 			result.close();
 			throw failure;
+		}
+	}
+
+	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
+		out.writeLong(weight);
+		out.writeLong(length);
+		out.postings.write(trigrams::writeSnapshot);
+	}
+
+	void verifyRecovered(LmdbSnapshotInput in) throws IOException {
+		LmdbSnapshotCodec.check(declinedPostings && trigrams == null && weight > 0 && weight == in.readLong()
+				&& length == in.readLong());
+	}
+
+	// Called only before the restored table is published, after every extent and both EOFs are verified.
+	void adoptRecovered(LmdbTrigramIndex owned) {
+		trigrams = owned;
+		declinedPostings = false;
+	}
+
+	boolean needsPostings() {
+		return declinedPostings;
+	}
+
+	// A physical continuation belongs to one logical root. Verify both weighted invariants before publication.
+	LmdbCharacterSummary rebuildPostings(LmdbAdjacencyMemoryAccount account,
+			ImmutablePagedQuadCsfIndex.KeyDomain domain, LmdbLexicalAccumulator worker) throws IOException {
+		if (!declinedPostings || trigrams != null || mixedRoots != 0 || weight <= 0) {
+			return null;
+		}
+		long keys = domain.keyCount();
+		var replacement = copyForFold(account);
+		if (replacement == null) {
+			return null;
+		}
+		boolean success = false;
+		try {
+			var postings = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, keys);
+			if (postings == null) {
+				return null;
+			}
+			replacement.trigrams = postings;
+			var rows = domain.cursor(0, keys);
+			long remaining = weight;
+			long characters = length;
+			while (rows.advance()) {
+				long id = rows.key();
+				long count = rows.edgeCount();
+				if (count <= 0 || count > remaining || ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+					return null;
+				}
+				int points = worker.collectPostings(id, count, postings);
+				if (points < 0 || characters / count < points) {
+					return null;
+				}
+				remaining -= count;
+				characters -= count * points;
+			}
+			if (remaining != 0 || characters != 0 || worker.stopped() || worker.unavailable()) {
+				return null;
+			}
+			replacement.sealPostings();
+			replacement.finishPublication();
+			success = replacement.hasTrigrams();
+			return success ? replacement : null;
+		} finally {
+			if (!success) {
+				replacement.close();
+			}
 		}
 	}
 

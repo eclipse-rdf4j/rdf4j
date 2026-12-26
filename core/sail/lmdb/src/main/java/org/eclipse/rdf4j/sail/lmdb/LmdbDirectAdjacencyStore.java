@@ -2025,13 +2025,26 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			if (base != null && base != previous.base()) {
 				if (next.status() == AdjacencyState.Status.SERVING) {
-					if (next.overlays() == null && !base.lexicalPending() && base.lacksSummaries()
+					var original = base.summaries();
+					boolean repairPostings = next.overlays() == null && checkpoint != null && original != null
+							&& !base.lexicalPending() && !base.lacksSummaries() && supportsLexicalJobs()
+							&& checkpoint.needsPostings(base) && original.needsPostings();
+					if (next.overlays() == null && !base.lexicalPending() && (base.lacksSummaries() || repairPostings)
 							&& supportsLexicalJobs()) {
 						base.deferLexical(LmdbLexicalBuildCoordinator.completing(account,
-								() -> completeSummaries(base)));
+								() -> completeSummaries(base, repairPostings)));
 					}
-					Runnable save = checkpoint == null || next.overlays() != null ? null
-							: checkpoint.published(base, log.headRevision());
+					Runnable save;
+					if (repairPostings) {
+						save = () -> {
+							if (base.summaries() != original) {
+								checkpoint.recoveredPostings(base);
+							}
+						};
+					} else {
+						save = checkpoint == null || next.overlays() != null ? null
+								: checkpoint.published(base, log.headRevision());
+					}
 					if (save == null) {
 						base.startLexical(applier::requestCompaction);
 					} else if (base.lexicalPending()) {
@@ -2062,7 +2075,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		 * and a base whose own job was cancelled has no facts at all. Its ids may name other values once a newer commit
 		 * is confirmed, so this gives up then: the fold of that commit starts the next job.
 		 */
-		private String completeSummaries(LmdbInMemoryAdjacencyIndex base) throws IOException {
+		private String completeSummaries(LmdbInMemoryAdjacencyIndex base, boolean repairPostings) throws IOException {
 			var thread = Thread.currentThread();
 			long revision = base.baseRevision();
 			// Try again after 10, 20, 40, 80 ... ms, up to ten seconds.
@@ -2088,6 +2101,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 							LmdbLexicalAccumulator.WORKER_BYTES + 1024);
 							var worker = scratch == null ? null : snapshot.openWorker(thread::isInterrupted)) {
 						if (worker != null) {
+							if (repairPostings) {
+								return base.summaries()
+										.recoverPostings(base, worker,
+												() -> log.headRevision() == revision && checkpoint.needsPostings(base))
+														? "ready"
+														: "partial";
+							}
 							base.completeSummaries(worker, account);
 							if (!worker.unavailable()) {
 								return base.lacksSummaries() ? "partial" : "ready";

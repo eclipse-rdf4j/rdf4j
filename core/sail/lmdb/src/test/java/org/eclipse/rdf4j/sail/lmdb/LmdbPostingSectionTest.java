@@ -16,10 +16,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -28,6 +34,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -37,8 +44,10 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+@Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
@@ -185,8 +194,11 @@ class LmdbPostingSectionTest {
 	}
 
 	void corruptNativeTail() throws Exception {
-		Path image = dir.toPath().resolve("adjacency.snapshot");
 		// The single posting owner's aligned native extents follow the CSF and projection.
+		corruptTail(dir.toPath().resolve("adjacency.snapshot"));
+	}
+
+	private static void corruptTail(Path image) throws IOException {
 		try (var file = FileChannel.open(image, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
 			long last = file.size() - 1;
 			var flip = ByteBuffer.allocate(1);
@@ -195,6 +207,267 @@ class LmdbPostingSectionTest {
 			flip.rewind();
 			assertEquals(1, file.write(flip, last));
 		}
+	}
 
+	/**
+	 * Build an alternative posting version on an unpublished fixture. The descriptor framing and the native transaction
+	 * are both verified on ordinary open. No already sealed store is modified.
+	 */
+	private void writeEarlierPostings() throws Exception {
+		seed();
+		var store = new LmdbStore(dir, config(false));
+		var repo = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var root = dir.toPath();
+		try (var connection = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var files = new LmdbSnapshotFiles(root, account);
+			var lineage = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			assertEquals(N + 3, connection.size());
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
+					var dictionary = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds)) {
+				assertNotNull(dictionary);
+				assertTrue(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account).startsWith("ready"));
+				long predicate = values.getId(connection.getValueFactory().createIRI("urn:label"));
+				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertTrue(plane.characters.hasTrigrams());
+				byte[] descriptor = files.save(base, lineage.scoped());
+				byte[] revised = otherVersion(root.resolve("adjacency.snapshot.meta"), descriptor);
+				values.prepareAdjacencyCheckpoint(Arrays.copyOf(revised, 64));
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static byte[] otherVersion(Path file, byte[] digest) throws IOException {
+		final int frame = 1 << 20;
+		final int hash = 32;
+		byte[] bytes = Files.readAllBytes(file);
+		var data = ByteBuffer.wrap(bytes);
+		assertEquals(4, data.getInt(Long.BYTES));
+		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
+		int length = bytes.length - trailer;
+		var sha = LmdbSnapshotCodec.sha256();
+		sha.update(bytes, length, trailer);
+		assertArrayEquals(digest, sha.digest());
+		int offset = 2 * Long.BYTES + Integer.BYTES + hash;
+		assertTrue(data.getInt(offset) > 0 && data.getInt(offset) < Integer.MAX_VALUE);
+		data.putInt(offset, Integer.MAX_VALUE);
+		sha.update(bytes, 0, Math.min(frame, length));
+		data.position(length).put(sha.digest());
+		sha.update(bytes, length, trailer);
+		Files.write(file, bytes);
+		return sha.digest();
+	}
+
+	@Test
+	void postingUpgradeRetainsFactsAndSurvivesASecondOpen(@TempDir Path scratch) throws Exception {
+		writeEarlierPostings();
+		Path root = dir.toPath();
+		var payload = root.resolve("adjacency.snapshot");
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var primaryKey = LmdbSnapshotFileKey.read(payload);
+		var metadataKey = LmdbSnapshotFileKey.read(descriptor);
+		repairDeclinedPostings();
+		var sideKey = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
+		reopenInChild(scratch);
+		open(false, true);
+		assertEquals(primaryKey, LmdbSnapshotFileKey.read(payload));
+		assertEquals(metadataKey, LmdbSnapshotFileKey.read(descriptor));
+		assertEquals(sideKey, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+	}
+
+	@Test
+	void damagedOrMissingAuxiliaryFilesOnlyRepairPostings(@TempDir Path scratch) throws Exception {
+		writeEarlierPostings();
+		Path root = dir.toPath();
+		var payload = root.resolve("adjacency.snapshot");
+		var metadata = root.resolve("adjacency.snapshot.meta");
+		var primaryKey = LmdbSnapshotFileKey.read(payload);
+		var metadataKey = LmdbSnapshotFileKey.read(metadata);
+		repairDeclinedPostings();
+		corruptTail(root.resolve("adjacency.snapshot.postings"));
+		repairDeclinedPostings();
+		open(false, true);
+		Files.move(root.resolve("adjacency.snapshot.postings.meta"), scratch.resolve("detached.meta"));
+		repairDeclinedPostings();
+		open(false, true);
+		assertEquals(primaryKey, LmdbSnapshotFileKey.read(payload));
+		assertEquals(metadataKey, LmdbSnapshotFileKey.read(metadata));
+	}
+
+	private void repairDeclinedPostings() throws Exception {
+		var side = dir.toPath().resolve("adjacency.snapshot.postings");
+		var prior = Files.exists(side) ? LmdbSnapshotFileKey.read(side) : null;
+		var started = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var store = LmdbRestoredLexicalBuildTest.gated(dir, config(true), started, release);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct = null;
+		try (var connection = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS));
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			var base = direct.publishedStateForTest().base();
+			var label = connection.getValueFactory().createIRI("urn:label");
+			long ordinal = base.bindPredicate(backing.valueStore().getId(label));
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			assertNotNull(base.nodePredicateIndexOrNull());
+			var before = base.eager(ordinal, plane);
+			assertNotNull(before);
+			assertFalse(before.characters.hasTrigrams());
+			assertTrue(before.languages.covers(N + 3));
+			assertTrue(base.lexicalPending(), "only the declined postings should need repair");
+			assertTrue(started.await(30, TimeUnit.SECONDS));
+			String count = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?l FILTER(CONTAINS(STR(?l), '東京')) }";
+			try (var result = connection.prepareTupleQuery(count).evaluate()) {
+				assertEquals("2", result.next().getValue("n").stringValue());
+				assertFalse(result.hasNext());
+			}
+			release.countDown();
+			base.awaitLexicalForTest();
+			var after = base.eager(ordinal, plane);
+			assertSame(before.languages, after.languages);
+			assertFalse(before.characters.hasTrigrams(), "a reader can still own the old plane");
+			assertTrue(after.characters.hasTrigrams(), base.lexicalDiagnostics());
+			assertNotNull(after.characters.candidateBatches("東京", false, null));
+			assertTrue(ApplierStepping.awaitCondition(() -> {
+				try {
+					return Files.isRegularFile(side) && !LmdbSnapshotFileKey.read(side).equals(prior);
+				} catch (IOException failure) {
+					throw new UncheckedIOException(failure);
+				}
+			}, 30, TimeUnit.SECONDS));
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+		} finally {
+			release.countDown();
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	private void reopenInChild(Path scratch) throws Exception {
+		var log = scratch.resolve("reopen.log");
+		var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+				"-ea", "-Xmx" + Runtime.getRuntime().maxMemory(), "--enable-native-access=ALL-UNNAMED",
+				"-XX:ActiveProcessorCount=" + Runtime.getRuntime().availableProcessors(),
+				"-Djava.io.tmpdir=" + scratch.toAbsolutePath()));
+		for (String key : System.getProperties().stringPropertyNames()) {
+			if (key.startsWith("rdf4j.lmdb.adjacency.") || key.startsWith("rdf4j.lmdb.directAdjacency.")
+					|| key.equals("rdf4j.query.breaker.warn.free.mb")) {
+				command.add("-D" + key + "=" + System.getProperty(key));
+			}
+		}
+		command.addAll(
+				List.of("-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+						LmdbPostingSectionTest.class.getName(), dir.getAbsolutePath()));
+		var child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+		try {
+			assertTrue(child.waitFor(120, TimeUnit.SECONDS), () -> "Child did not reopen " + dir);
+		} finally {
+			if (child.isAlive()) {
+				child.destroyForcibly();
+				assertTrue(child.waitFor(20, TimeUnit.SECONDS));
+			}
+		}
+		String output = Files.readString(log);
+		assertEquals(0, child.exitValue(), output);
+		assertTrue(output.contains("RESTORED_POSTINGS_OK"), output);
+	}
+
+	static void main(String[] args) throws Exception {
+		var fixture = new LmdbPostingSectionTest();
+		fixture.dir = new File(args[0]);
+		fixture.open(false, true);
+		System.out.println("RESTORED_POSTINGS_OK");
+	}
+
+	@Test
+	void cancelledCleanReferenceLeavesTheVerifiedParentUsable(@TempDir Path scratch) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(scratch, account);
+		var redo = scratch.resolve("adjacency.snapshot.redo");
+		var part = scratch.resolve(".adjacency.snapshot.redo.part");
+		var prior = files.saveReference(new byte[32]);
+		byte[] before = Files.readAllBytes(redo);
+		var changed = new byte[32];
+		changed[0] = 1;
+		try {
+			Thread.currentThread().interrupt();
+			assertArrayEquals(new byte[32], files.saveReference(changed));
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
+		assertArrayEquals(before, Files.readAllBytes(redo));
+		assertFalse(Files.exists(part));
+		try (var suffix = new LmdbSnapshotJournal(account, 0, 0)) {
+			assertArrayEquals(new byte[32], files.loadJournal(prior, suffix));
+			assertEquals(0, suffix.size());
+		}
+		Files.writeString(part, "foreign");
+		assertArrayEquals(new byte[32], files.saveReference(changed));
+		assertEquals("foreign", Files.readString(part));
+		assertArrayEquals(before, Files.readAllBytes(redo));
+		assertThrows(IOException.class, () -> files.saveJournal(ByteBuffer.allocate(LmdbSnapshotJournal.EVENT)));
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void mappedAndBlockedAuxiliaryFilesKeepThePrimaryUntouched(@TempDir Path scratch) throws Exception {
+		seed();
+		open(true, true);
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(scratch, account);
+		var payload = scratch.resolve("adjacency.snapshot.postings");
+		var metadata = scratch.resolve("adjacency.snapshot.postings.meta");
+		var store = new LmdbStore(dir, config(true));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var base = direct.applierStateForTest().base();
+			var digest = files.save(base, new byte[32]);
+			var primary = Files.readAllBytes(scratch.resolve("adjacency.snapshot.meta"));
+			var image = LmdbSnapshotFileKey.read(scratch.resolve("adjacency.snapshot"));
+			var reference = files.saveRecovered(base, digest);
+			var prior = files.saveReference(reference);
+			assertTrue(Files.size(payload) > 16384);
+			var key = LmdbSnapshotFileKey.read(payload);
+			try (var arena = Arena.ofConfined(); var body = FileChannel.open(payload, StandardOpenOption.READ)) {
+				var mapped = body.map(FileChannel.MapMode.READ_ONLY, 0, body.size(), arena);
+				var old = mapped.get(ValueLayout.JAVA_BYTE, 16384);
+				assertArrayEquals(reference, files.saveRecovered(base, digest));
+				assertFalse(key.equals(LmdbSnapshotFileKey.read(payload)));
+				assertEquals(old, mapped.get(ValueLayout.JAVA_BYTE, 16384));
+			}
+			for (Path target : List.of(payload, metadata)) {
+				var part = scratch.resolve("." + target.getFileName() + ".part");
+				Files.writeString(part, "unrelated");
+				assertThrows(IOException.class, () -> files.saveRecovered(base, digest));
+				assertEquals("unrelated", Files.readString(part));
+				Files.delete(part);
+			}
+			var tight = new LmdbAdjacencyMemoryAccount(4096);
+			var denied = new LmdbSnapshotFiles(scratch, tight);
+			assertThrows(IOException.class, () -> denied.saveRecovered(base, digest));
+			assertEquals(0, tight.totalChargedBytes());
+			assertEquals(image, LmdbSnapshotFileKey.read(scratch.resolve("adjacency.snapshot")));
+			assertArrayEquals(primary, Files.readAllBytes(scratch.resolve("adjacency.snapshot.meta")));
+			try (var suffix = new LmdbSnapshotJournal(account, 0, 0)) {
+				assertArrayEquals(reference, files.loadJournal(prior, suffix));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		} finally {
+			repo.shutDown();
+		}
 	}
 }
