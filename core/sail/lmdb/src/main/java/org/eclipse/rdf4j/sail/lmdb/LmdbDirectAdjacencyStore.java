@@ -2102,11 +2102,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 							var worker = scratch == null ? null : snapshot.openWorker(thread::isInterrupted)) {
 						if (worker != null) {
 							if (repairPostings) {
-								return base.summaries()
+								boolean ready = base.summaries()
 										.recoverPostings(base, worker,
-												() -> log.headRevision() == revision && checkpoint.needsPostings(base))
-														? "ready"
-														: "partial";
+												() -> log.headRevision() == revision && checkpoint.needsPostings(base));
+								long keys = worker.dictionaryReads() + worker.inlineReads() + worker.repeats();
+								return (ready ? "ready" : "partial") + ", postingRepairKeys=" + keys
+										+ ", postingRepairReads=" + worker.dictionaryReads()
+										+ ", postingRepairSeeks=" + worker.seeks()
+										+ ", postingRepairAdvances=" + worker.advances();
 							}
 							base.completeSummaries(worker, account);
 							if (!worker.unavailable()) {

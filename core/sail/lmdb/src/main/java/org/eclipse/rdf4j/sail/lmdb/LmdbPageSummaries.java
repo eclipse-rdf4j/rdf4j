@@ -163,11 +163,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// A posting owner can also lend its proof to another plane or a signed correction. The reader
-	// records both ends before publication, so independent repair never modifies a shared index.
-	private boolean independentPostingSlot(int slot) {
+	// Store one replacement per physical index, including when the borrowers have different page cuts.
+	private boolean postingOwner(int slot) {
 		var plane = planes[slot];
-		return plane != null && plane.characters != null && plane.changes == null && plane.postingOrigin() < 0;
+		return plane != null && plane.characters != null && plane.changes == null
+				&& (plane.postingOrigin() < 0 || plane.postingOrigin() == slot);
 	}
 
 	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
@@ -175,7 +175,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
-			if (!independentPostingSlot(slot) || !p.characters.hasTrigrams()) {
+			if (!postingOwner(slot) || !p.characters.hasTrigrams()) {
 				continue;
 			}
 			out.writeInt(slot);
@@ -188,7 +188,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	boolean needsPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (independentPostingSlot(slot) && planes[slot].characters.needsPostings()) {
+			if (postingOwner(slot) && planes[slot].characters.needsPostings()) {
 				return true;
 			}
 		}
@@ -212,12 +212,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (source == null) {
 					continue;
 				}
-				if (!independentPostingSlot(slot) || !source.characters.needsPostings()) {
+				if (source.characters == null || !source.characters.needsPostings()) {
 					table.share(slot, source);
 					continue;
 				}
+				if (source.firstSlot >= 0 && source.firstSlot < slot && planes[source.firstSlot] == source) {
+					table.shareEquivalent(slot, source.firstSlot);
+					continue;
+				}
 				if (table.mustStop(worker) || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
-						|| source.postingOrigin() >= 0 || source.known != source.pages || !current.getAsBoolean()) {
+						|| source.known != source.pages || !current.getAsBoolean()) {
 					return false;
 				}
 				var domain = base.keyDomain(slot / 4, slot % 4);
@@ -225,14 +229,25 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (target == null) {
 					return false;
 				}
-				var characters = source.characters.rebuildPostings(account, domain, worker);
-				if (characters == null) {
-					return false;
+				long retained = 0;
+				if (source.sharesCharacters()) {
+					int owner = source.characterSource;
+					if (owner >= slot || planes[owner].characters != source.characters
+							|| table.planes[owner].characters == null
+							|| !table.planes[owner].characters.hasTrigrams()) {
+						return false;
+					}
+					target.retainCharacters(table.planes[owner], owner);
+				} else {
+					target.characters = source.characters.rebuildPostings(account, domain, worker);
+					if (target.characters == null) {
+						return false;
+					}
+					retained = target.characters.bytes();
 				}
-				target.characters = characters;
+				target.firstSlot = source.firstSlot;
 				target.min = source.min;
 				target.max = source.max;
-				long retained = characters.bytes();
 				if (source.languages != null) {
 					target.languages = source.languages.retain();
 					retained += target.languages.bytes();
@@ -259,7 +274,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// Stage independent owners only. Keep the primary proofs on any failure.
+	// Stage each owner once. Keep the primary proofs on any failure.
 	void readRecovered(LmdbSnapshotInput in) throws IOException {
 		long staging = 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
@@ -272,7 +287,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.checkCancelled();
 					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
 					var plane = planes[slot];
-					LmdbSnapshotCodec.check(independentPostingSlot(slot));
+					LmdbSnapshotCodec.check(postingOwner(slot));
 					plane.characters.verifyRecovered(in);
 					int at = slot;
 					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
@@ -283,7 +298,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				LmdbSnapshotCodec.check(last >= 0 && in.read() == -1 && in.payload().position() == in.payload().size());
 				LmdbSnapshotCodec.checkCancelled();
-				for (int i = 0; i <= last; i++) {
+				// Borrowers follow their owner in the descriptor. Visit them before transferring
+				// ownership so each distinct plane includes the index in its local size exactly once.
+				for (int i = planes.length - 1; i >= 0; i--) {
+					var plane = planes[i];
+					if (plane != null && plane.sharesCharacters() && (plane.firstSlot < 0 || plane.firstSlot == i)
+							&& pending[plane.characterSource] != null) {
+						plane.bytes += pending[plane.characterSource].bytes();
+					}
 					if (pending[i] != null) {
 						planes[i].bytes += pending[i].bytes();
 						planes[i].characters.adoptRecovered(pending[i]);
@@ -411,6 +433,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long size;
 			if (in.readBoolean()) {
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
+				index.excludeCorrectedPostings();
 				size = p.changes.bytes();
 			} else {
 				LmdbSnapshotCodec.check(index.covers(quads));
@@ -419,7 +442,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			p.bytes += size;
 			if (source != slot) {
-				p.characterSource = source;
+				p.characterSource = original.sharesCharacters() ? original.characterSource : source;
 				// Different page cuts can share the same weighted index. Mark the lender even
 				// if the borrower is a correction, whose own weight is deliberately unknown.
 				if (original.firstSlot < 0) {

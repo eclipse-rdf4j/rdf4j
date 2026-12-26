@@ -65,7 +65,7 @@ class LmdbPostingSectionTest {
 				.setDirectAdjacencyMaxBytes(512L << 20);
 	}
 
-	private static String letters(int i) {
+	static String letters(int i) {
 		long n = Integer.toUnsignedLong(i * 0x9e3779b9);
 		char[] ch = new char[8];
 		for (int j = 0; j < ch.length; j++) {
@@ -215,6 +215,10 @@ class LmdbPostingSectionTest {
 	 */
 	void writeImage(boolean stale) throws Exception {
 		seed();
+		writeImageForStore(dir, stale, N + 3, 1);
+	}
+
+	static void writeImageForStore(File dir, boolean stale, int expected, int workers) throws Exception {
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
@@ -225,11 +229,11 @@ class LmdbPostingSectionTest {
 			var projection = LmdbNodePredicateOptions.ALL_PLANES;
 			var files = new LmdbSnapshotFiles(root, account);
 			var lineage = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
-			assertEquals(N + 3, connection.size());
-			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore());
+			assertEquals(expected, connection.size());
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), workers);
 					var dictionary = values.tryLexicalBuildSnapshot();
 					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
-							1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds)) {
+							1L << 20, 1L << 16, workers, null, projection, values::literalDatatypeIds)) {
 				assertNotNull(dictionary);
 				assertTrue(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account).startsWith("ready"));
 				long predicate = values.getId(connection.getValueFactory().createIRI("urn:label"));

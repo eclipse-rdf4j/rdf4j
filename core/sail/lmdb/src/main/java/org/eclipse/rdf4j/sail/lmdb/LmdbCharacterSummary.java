@@ -36,7 +36,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	private int mixedRoots;
 	private final LmdbAdjacencySharedCharge charge;
 	private LmdbTrigramIndex trigrams;
-	private boolean declinedPostings;
+	private boolean pendingPostingRepair;
 	private long weight;
 	private long length;
 
@@ -98,7 +98,7 @@ final class LmdbCharacterSummary implements AutoCloseable {
 					result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
 				} else if (in.declinePostings()) {
 					in.postings.skip();
-					result.declinedPostings = true;
+					result.pendingPostingRepair = true;
 				} else {
 					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
 				}
@@ -117,24 +117,30 @@ final class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void verifyRecovered(LmdbSnapshotInput in) throws IOException {
-		LmdbSnapshotCodec.check(declinedPostings && trigrams == null && weight > 0 && weight == in.readLong()
+		LmdbSnapshotCodec.check(pendingPostingRepair && trigrams == null && weight > 0 && weight == in.readLong()
 				&& length == in.readLong());
 	}
 
 	// Called only before the restored table is published, after every extent and both EOFs are verified.
 	void adoptRecovered(LmdbTrigramIndex owned) {
 		trigrams = owned;
-		declinedPostings = false;
+		pendingPostingRepair = false;
+	}
+
+	// A signed correction can refer to a dictionary generation older than the visible roots.
+	// Disable reconstruction for the whole shared owner while the table is still private.
+	void excludeCorrectedPostings() {
+		pendingPostingRepair = false;
 	}
 
 	boolean needsPostings() {
-		return declinedPostings;
+		return pendingPostingRepair;
 	}
 
 	// A physical continuation belongs to one logical root. Verify both weighted invariants before publication.
 	LmdbCharacterSummary rebuildPostings(LmdbAdjacencyMemoryAccount account,
 			ImmutablePagedQuadCsfIndex.KeyDomain domain, LmdbLexicalAccumulator worker) throws IOException {
-		if (!declinedPostings || trigrams != null || mixedRoots != 0 || weight <= 0) {
+		if (!pendingPostingRepair || trigrams != null || mixedRoots != 0 || weight <= 0) {
 			return null;
 		}
 		long keys = domain.keyCount();
