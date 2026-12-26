@@ -468,7 +468,7 @@ final class NativeScalarPlan {
 		}
 		int first = Long.numberOfTrailingZeros(mask);
 		int second = Long.numberOfTrailingZeros(mask & (mask - 1));
-		// Keep the calendar extraction first even when the ordered integer is written on the left.
+		// Keep the calendar extraction first even when the numeric variable is written on the left.
 		boolean reverse = compare.getLeftArg() instanceof Var;
 		var component = reverse ? compare.getRightArg() : compare.getLeftArg();
 		var peer = reverse ? compare.getLeftArg() : compare.getRightArg();
@@ -478,19 +478,19 @@ final class NativeScalarPlan {
 			field = calendarField(component, second);
 		}
 		int peerSlot = forward ? second : first;
-		boolean integerPeer = readsSlot(peer, peerSlot);
-		if (field == null || !integerPeer && field != calendarField(peer, peerSlot)) {
+		boolean variablePeer = readsSlot(peer, peerSlot);
+		if (field == null || !variablePeer && field != calendarField(peer, peerSlot)) {
 			return null;
 		}
 		// Seconds use millisecond keys, comparable directly only to another seconds extraction.
-		if (integerPeer && field == CalendarField.SECONDS) {
+		if (variablePeer && field == CalendarField.SECONDS) {
 			return null;
 		}
 		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(compare.getOperator())
 				: compare.getOperator();
 		return switch (field) {
 		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> new KernelScalar.CivilPair(field, op,
-				forward ? firstArg : secondArg, forward ? secondArg : firstArg, integerPeer);
+				forward ? firstArg : secondArg, forward ? secondArg : firstArg, variablePeer);
 		default -> null;
 		};
 	}
@@ -518,10 +518,10 @@ final class NativeScalarPlan {
 						firstArg, secondArg);
 			}
 			if (stringLength(compare.getLeftArg(), first) && stringLength(compare.getRightArg(), second)) {
-				return new KernelScalar.LengthPair(compare.getOperator(), firstArg, secondArg);
+				return new KernelScalar.BoundedIntegerPair(compare.getOperator(), firstArg, secondArg);
 			}
 			return stringLength(compare.getLeftArg(), second) && stringLength(compare.getRightArg(), first)
-					? new KernelScalar.LengthPair(compare.getOperator(), secondArg, firstArg)
+					? new KernelScalar.BoundedIntegerPair(compare.getOperator(), secondArg, firstArg)
 					: null;
 		}
 		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 2

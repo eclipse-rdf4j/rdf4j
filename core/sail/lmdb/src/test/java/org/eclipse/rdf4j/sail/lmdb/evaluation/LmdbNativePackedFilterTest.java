@@ -897,6 +897,85 @@ class LmdbNativePackedFilterTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesCivilFieldsToPromotedNumbers(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var timestamp = VF.createIRI("urn:timestamp");
+		var decimal = VF.createIRI("urn:decimal");
+		var fixed = VF.createIRI("urn:fixed");
+		var mixed = VF.createIRI("urn:mixed");
+		var single = VF.createIRI("urn:float");
+		var binary = VF.createIRI("urn:double");
+		var utc = VF.createLiteral("1999-12-31T23:30:30.999Z", CoreDatatype.XSD.DATETIME);
+		var east = VF.createLiteral("2000-01-01T05:00:30.999+05:30", CoreDatatype.XSD.DATETIME);
+		var bounds = List.of("1999.0001", "2000.0000", "-1.0", "1999.99")
+				.stream()
+				.map(x -> VF.createLiteral(new BigDecimal(x)))
+				.toList();
+		double[] numbers = { 1999.5, 2000.0, Double.NaN, Double.NEGATIVE_INFINITY };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 256; i++) {
+					var subject = VF.createIRI("urn:s" + i);
+					con.add(subject, timestamp, i % 2 == 0 ? utc : east);
+					con.add(subject, decimal, bounds.get(i % 4));
+					con.add(subject, mixed, bounds.get(i % 4));
+					con.add(subject, fixed, VF.createLiteral(new BigDecimal("1999.000")));
+					con.add(subject, single, VF.createLiteral((float) numbers[i % 4]));
+					con.add(subject, binary, VF.createLiteral(numbers[i % 4]));
+				}
+				var first = VF.createIRI("urn:s0");
+				con.add(first, timestamp, utc, VF.createIRI("urn:g"));
+				con.add(first, fixed, VF.createLiteral(new BigDecimal("30.000")));
+				con.add(first, fixed, VF.createLiteral(new BigDecimal("12.000")));
+				con.add(first, fixed, VF.createLiteral(new BigDecimal("23.000")));
+				con.add(first, fixed, VF.createLiteral(new BigDecimal("31.000")));
+				// The clean decimal producer eliminates this binding, but either can supply ?y first.
+				con.add(first, mixed, VF.createLiteral(2001L));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irAggregateInterpreted", "irAggregate")) {
+				String select = route.startsWith("irKernel") ? "SELECT ?s ?x ?y" : "SELECT (COUNT(*) AS ?n)";
+				String input = select + " WHERE { ?s <urn:timestamp> ?x . ?s <urn:decimal> ?y FILTER (";
+				String backend = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				for (var p : List.of(decimal, single, binary)) {
+					String body = input.replace("urn:decimal", p.stringValue());
+					String plan = checkPair(actual, generic, body + "YEAR(?x) < ?y) }", route, true);
+					assertThat(plan).as(body).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]");
+					checkPair(actual, generic, body + "?y != YEAR(?x)) }", route, true);
+				}
+				// Reuse the same slots across two scale masks, then revisit the original compiled comparison.
+				for (var p : List.of(decimal, fixed, decimal)) {
+					checkPair(actual, generic, input.replace("urn:decimal", p.stringValue()) + "YEAR(?x) = ?y) }",
+							route, true);
+				}
+				checkPair(actual, generic, select + " WHERE { ?s <urn:decimal> ?y . ?s <urn:timestamp> ?x "
+						+ "FILTER (?y > YEAR(?x)) }", route, true);
+				for (String field : List.of("MONTH", "DAY", "HOURS", "MINUTES")) {
+					checkPair(actual, generic, input.replace("urn:decimal", "urn:fixed") + field + "(?x) = ?y) }",
+							route, true);
+				}
+				// 30.999 is below 1999.0001, but its unscaled millisecond key 30999 is above it.
+				checkPair(actual, generic, input + "SECONDS(?x) < ?y) }", route, false);
+				checkPair(actual, generic, input.replace("FILTER", ". ?s <urn:mixed> ?y FILTER")
+						+ "YEAR(?x) < ?y) }", route, false);
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 	void comparesCivilYearToOrderedInteger(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)

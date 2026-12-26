@@ -1134,10 +1134,11 @@ final class LmdbNativePredicateProof {
 			int number = forward ? second : first;
 			if (domains == null) {
 				// Shape check only. The actual encoding comes from the certified numeric producer.
-				return new KernelScalar.LengthPair(op, text, number);
+				return new KernelScalar.BoundedIntegerPair(op, text, number);
 			}
 			return domains[text].type == ValueIds.T_SHORTSTRING && domains[number].numeric()
-					? new KernelScalar.LengthPair(op, text, number, domains[number].type, domains[number].scales)
+					? new KernelScalar.BoundedIntegerPair(null, op, text, number, domains[number].type,
+							domains[number].scales)
 					: null;
 		}
 		if (domains == null) {
@@ -1155,18 +1156,26 @@ final class LmdbNativePredicateProof {
 		}
 		var calendar = domains[civil.firstArg()];
 		var peer = domains[civil.secondArg()];
-		boolean validPeer = civil.integerPeer() ? peer.type == ValueIds.T_ORD_INTEGER
+		boolean validPeer = civil.integerPeer() ? peer.numeric()
 				: LmdbNativePackedCalendar.supportsType(peer.type);
 		if (!validPeer || !LmdbNativePackedCalendar.supportsType(calendar.type)) {
 			return null;
 		}
 		// Dates lack time fields. Require a time on every operand from which one is extracted.
-		return switch (civil.field()) {
-		case YEAR, MONTH, DAY -> civil;
-		case HOURS, MINUTES, SECONDS ->
-			calendar.dateTime() && (civil.integerPeer() || peer.dateTime()) ? civil : null;
-		default -> null;
+		boolean supported = switch (civil.field()) {
+		case YEAR, MONTH, DAY -> true;
+		case HOURS, MINUTES -> calendar.dateTime() && (civil.integerPeer() || peer.dateTime());
+		case SECONDS -> !civil.integerPeer() && calendar.dateTime() && peer.dateTime();
+		default -> false;
 		};
+		if (!supported) {
+			return null;
+		}
+		if (civil.integerPeer() && peer.type != ValueIds.T_ORD_INTEGER) {
+			return new KernelScalar.BoundedIntegerPair(civil.field(), civil.op(), civil.firstArg(), civil.secondArg(),
+					peer.type, peer.scales);
+		}
+		return civil;
 	}
 
 	private static int argumentIndex(long mask, int slot) {

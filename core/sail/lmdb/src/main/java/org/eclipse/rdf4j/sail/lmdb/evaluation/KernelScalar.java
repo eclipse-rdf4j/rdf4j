@@ -645,10 +645,14 @@ final class KernelScalar {
 		}
 	}
 
-	record LengthPair(CompareOp op, int firstArg, int secondArg, int secondType, int scales)
+	// A null field denotes STRLEN of a certified short string. Integer calendar
+	// components (up to year 8191) and these lengths (0..6) are exact at every
+	// packed decimal scale and in either floating precision.
+	record BoundedIntegerPair(CalendarField field, CompareOp op, int firstArg, int secondArg, int secondType,
+			int scales)
 			implements PackedInstruction {
-		LengthPair(CompareOp op, int firstArg, int secondArg) {
-			this(op, firstArg, secondArg, ValueIds.T_SHORTSTRING, 0);
+		BoundedIntegerPair(CompareOp op, int firstArg, int secondArg) {
+			this(null, op, firstArg, secondArg, ValueIds.T_SHORTSTRING, 0);
 		}
 
 		private int decimalFactor() {
@@ -657,9 +661,9 @@ final class KernelScalar {
 
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
-			int left = PackedLength.length(argument(firstArg, first, second, third));
+			long input = argument(firstArg, first, second, third);
+			long left = field == null ? PackedLength.length(input) : field.extract(input);
 			long id = argument(secondArg, first, second, third);
-			// Every possible length (0..6) is exact in either floating precision and at every packed scale.
 			if (floating(secondType)) {
 				return LmdbNativeExpressionOps.compareDoubleValues(left, floatingValue(secondType, id), op);
 			}
@@ -670,7 +674,7 @@ final class KernelScalar {
 				left *= decimalFactor();
 				yield PackedDecimal.orderKey(scales, id);
 			}
-			default -> throw new IllegalStateException("Invalid length operand " + secondType);
+			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
 			};
 			return LmdbNativeExpressionOps.compareOrdering(Long.compare(left, right), op);
 		}
@@ -678,7 +682,8 @@ final class KernelScalar {
 		@Override
 		public String javaExpression() {
 			String symbol = op == CompareOp.EQ ? "==" : op.getSymbol();
-			String left = PackedLength.lengthExpression("a" + firstArg);
+			String input = "a" + firstArg;
+			String left = field == null ? PackedLength.lengthExpression(input) : field.expression(input);
 			String id = "a" + secondArg;
 			String right = switch (secondType) {
 			case ValueIds.T_SHORTSTRING -> PackedLength.lengthExpression(id);
@@ -688,15 +693,19 @@ final class KernelScalar {
 				yield PackedDecimal.coefficient(scales, id);
 			}
 			case ValueIds.T_FLOAT, ValueIds.T_DOUBLE -> javaOperand(secondType, op, id);
-			default -> throw new IllegalStateException("Invalid length operand " + secondType);
+			default -> throw new IllegalStateException("Invalid comparison operand " + secondType);
 			};
 			return "(" + left + " " + symbol + " " + right + ")";
 		}
 
 		@Override
 		public void key(StringBuilder key) {
-			key.append("lengthPair(")
-					.append(op.name())
+			if (field == null) {
+				key.append("lengthPair(");
+			} else {
+				key.append("civilNumericPair(").append(field.name()).append(',');
+			}
+			key.append(op.name())
 					.append(',')
 					.append(firstArg)
 					.append(',')

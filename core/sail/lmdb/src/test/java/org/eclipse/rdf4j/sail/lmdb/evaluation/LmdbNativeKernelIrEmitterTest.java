@@ -728,7 +728,7 @@ class LmdbNativeKernelIrEmitterTest {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var keys = new LinkedHashSet<String>();
 		for (var op : CompareOp.values()) {
-			var comparison = new KernelScalar.LengthPair(op, 0, 1);
+			var comparison = new KernelScalar.BoundedIntegerPair(op, 0, 1);
 			var filter = new FilterValue(0, new Operand[] { Operand.col(0), Operand.col(1) }, true, null, binding,
 					comparison);
 			var ir = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1), filter), emit(0, 1));
@@ -1065,8 +1065,23 @@ class LmdbNativeKernelIrEmitterTest {
 		var binding = new KernelScalar.Binding(KernelScalar.Operation.PACKED, row -> false, null, null);
 		var keys = new LinkedHashSet<String>();
 		for (var pair : List.of(new KernelScalar.OrderedPair(CompareOp.LE),
-				new KernelScalar.LengthPair(CompareOp.LE, 0, 1),
-				new KernelScalar.LengthPair(CompareOp.LE, 1, 0),
+				new KernelScalar.BoundedIntegerPair(CompareOp.LE, 0, 1),
+				new KernelScalar.BoundedIntegerPair(CompareOp.LE, 1, 0),
+				new KernelScalar.BoundedIntegerPair(null, CompareOp.LE, 0, 1, ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.MONTH, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DECIMAL, 8),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 1, 0,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.GE, 0, 1,
+						ValueIds.T_DECIMAL, 31),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_FLOAT, 0),
+				new KernelScalar.BoundedIntegerPair(KernelScalar.CalendarField.YEAR, CompareOp.LE, 0, 1,
+						ValueIds.T_DOUBLE, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_BOOLEAN, ValueIds.T_BOOLEAN, 0),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_ORD_INTEGER, ValueIds.T_DECIMAL, 31),
 				new KernelScalar.OrderedPair(CompareOp.LE, ValueIds.T_DECIMAL, ValueIds.T_ORD_INTEGER, 31),
