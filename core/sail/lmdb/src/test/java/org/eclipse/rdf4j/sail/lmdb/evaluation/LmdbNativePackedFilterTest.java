@@ -1109,7 +1109,7 @@ class LmdbNativePackedFilterTest {
 				// The rows with y minute zero keep this comparison selective.
 				checkPair(actual, generic, select + inputs + "FILTER(SECONDS(?x) < MINUTES(?y)) }", route, true);
 				checkPair(actual, generic, select + inputs + "FILTER(MINUTES(?y) > SECONDS(?x)) }", route, true);
-				checkPair(actual, generic, select + inputs + "FILTER(TZ(?x) < TZ(?y)) }", route, false);
+				checkPair(actual, generic, select + inputs + "FILTER(TZ(?x) < TZ(?y)) }", route, true);
 				checkPair(actual, generic, select + inputs + "FILTER(YEAR(?x) > MONTH(?y)) }", route, true);
 				String datePeer = select + " WHERE { ?s <urn:x> ?x . ?s <urn:date> ?y FILTER(";
 				checkPair(actual, generic, datePeer + "HOURS(?x) >= DAY(?y)) }", route, true);
@@ -1539,6 +1539,199 @@ class LmdbNativePackedFilterTest {
 				for (String other : List.of("urn:mixed", "urn:float", "urn:i0")) {
 					checkPair(actual, generic, select + decimal.replace("urn:d0", other) + "?x + ?y < ?z) }",
 							route, false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void comparesPackedTimezoneLabelsAcrossSlots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var first = VF.createIRI("urn:first");
+		var second = VF.createIRI("urn:second");
+		var other = VF.createIRI("urn:other");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int step = -56; step <= 57; step++) {
+					var s = VF.createIRI("urn:s" + step);
+					String zone = step == 57 ? "" : ZoneOffset.ofTotalSeconds(900 * step).getId();
+					con.add(s, first, VF.createLiteral("2020-02-29" + zone, CoreDatatype.XSD.DATE));
+					for (String suffix : List.of(zone, "", "Z", "+14:00", "-00:15", "-14:00")) {
+						var value = VF.createLiteral("2021-01-01T00:30:00" + suffix, CoreDatatype.XSD.DATETIME);
+						con.add(s, second, value);
+						con.add(s, other, value);
+					}
+				}
+				var edge = VF.createIRI("urn:s-56");
+				for (String suffix : List.of("-00:00", "+00:00", "+01:01")) {
+					con.add(edge, other, VF.createLiteral("2021-01-01T00:30:00" + suffix, CoreDatatype.XSD.DATETIME));
+				}
+				con.add(VF.createIRI("urn:absent"), first, VF.createLiteral("2020-02-29Z", CoreDatatype.XSD.DATE));
+				con.add(edge, second, VF.createLiteral("2021-01-01T00:30:00Z", CoreDatatype.XSD.DATETIME),
+						VF.createIRI("urn:g"));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:first> ?x . ?s <urn:second> ?y FILTER (";
+			String optional = "SELECT ?s WHERE { ?s <urn:first> ?x OPTIONAL { ?s <urn:second> ?y } "
+					+ "FILTER (!(TZ(?x) = TZ(?y))) }";
+			try (var a = actual.prepareTupleQuery(optional).evaluate();
+					var b = generic.prepareTupleQuery(optional).evaluate()) {
+				assertThat(QueryResults.asList(a)).isNotEmpty()
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+			}
+			for (String select : List.of("SELECT ?s ?x ?y", "SELECT (COUNT(*) AS ?n)", "SELECT ?s (COUNT(*) AS ?n)")) {
+				String group = select.contains("?s (COUNT") ? " GROUP BY ?s" : "";
+				var text = select + body + "TZ(?x) < TZ(?y)) }" + group;
+				var query = actual.prepareTupleQuery(text);
+				try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+					assertThat(QueryResults.asList(a)).isNotEmpty()
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+				assertThat(query.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("packedFusedValuesActual=[1-9]")
+						.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				for (String backend : List.of("Generated", "Interpreted")) {
+					String route = (select.contains("COUNT") ? "irAggregate" : "irKernel")
+							+ (backend.equals("Generated") ? "" : backend);
+					for (String condition : List.of("TZ(?x) < TZ(?y)", "TZ(?y) < TZ(?x)", "TZ(?x) = TZ(?y)")) {
+						String plan = checkPair(actual, generic, select + body + condition + ") }" + group, route,
+								true);
+						assertThat(plan).containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+								.containsPattern("packedDirectComparisonsActual=[1-9]");
+					}
+					checkPair(actual, generic, select + body.replace("urn:second", "urn:other")
+							+ "TZ(?y) < TZ(?x)) }" + group, route, false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void exactArithmeticRetainsScaleAndSlotIdentity(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		long[] values = { -(1L << 55), (1L << 55) - 1, 0, -1, 1, 1L << 53, -(1L << 53) + 1 };
+		double[] floats = { -0.0, 0.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1.5 };
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int i = 0; i < 245; i++) {
+					var s = VF.createIRI("urn:s" + i);
+					con.add(s, VF.createIRI("urn:a"), VF.createLiteral(values[i % 7]));
+					con.add(s, VF.createIRI("urn:b"), VF.createLiteral(values[i / 7 % 7]));
+					for (int scale : List.of(1, 2, 3)) {
+						con.add(s, VF.createIRI("urn:d" + scale),
+								VF.createLiteral(BigDecimal.valueOf(i / 49 - 2, scale)));
+					}
+					con.add(s, VF.createIRI("urn:f"), VF.createLiteral(floats[i % floats.length]));
+				}
+				con.add(VF.createIRI("urn:s0"), VF.createIRI("urn:bad"), VF.createLiteral("oops"));
+				con.add(VF.createIRI("urn:s1"), VF.createIRI("urn:bad"), VF.createLiteral(0));
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
+				boolean group = route.startsWith("irAggregate");
+				String prefix = group ? "SELECT ?x (COUNT(*) AS ?n)" : "SELECT ?s ?x ?y ?z";
+				for (String predicate : List.of("d2", "d1", "d3", "f", "d2")) {
+					String base = prefix + " WHERE { ?s <urn:a> ?x . ?s <urn:b> ?y . ?s <urn:" + predicate + "> ?z ";
+					boolean packed = predicate.equals("d1") || predicate.equals("d2");
+					for (String operation : List.of("?x + ?y < ?z", "?y - ?x >= ?z", "?x <= ?z - ?y", "?y > ?x + ?z")) {
+						String text = base + "FILTER (" + operation + ") }" + (group ? " GROUP BY ?x" : "");
+						checkPair(actual, generic, text, route, packed);
+					}
+				}
+			}
+			for (String select : List.of("SELECT ?s", "SELECT (COUNT(*) AS ?n)")) {
+				String query = select + " WHERE { ?s <urn:a> ?x . ?s <urn:b> ?y OPTIONAL { ?s <urn:bad> ?z } "
+						+ "FILTER (!(?x + ?y < ?z)) }";
+				try (var a = actual.prepareTupleQuery(query).evaluate();
+						var b = generic.prepareTupleQuery(query).evaluate()) {
+					assertThat(QueryResults.asList(a)).containsExactlyInAnyOrderElementsOf(QueryResults.asList(b));
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void timezoneLabelsCompareAcrossEveryCanonicalOffset(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var s = VF.createIRI("urn:root");
+		var x = VF.createIRI("urn:x");
+		var y = VF.createIRI("urn:y");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				for (int step = -56; step <= 57; step++) {
+					String suffix = step == 57 ? "" : ZoneOffset.ofTotalSeconds(900 * step).getId();
+					con.add(s, x, VF.createLiteral("2020-02-29T23:59:59.001" + suffix, CoreDatatype.XSD.DATETIME));
+					con.add(s, y, VF.createLiteral("2000-01-01T00:00:00.999" + suffix, CoreDatatype.XSD.DATETIME));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String base = " WHERE { ?s <urn:x> ?x . ?s <urn:y> ?y FILTER (";
+			for (String route : List.of("irAggregate", "irAggregateInterpreted")) {
+				for (String condition : List.of("TZ(?x) < TZ(?y)", "TZ(?y) < TZ(?x)", "TZ(?x) = TZ(?y)",
+						"SECONDS(?x) > SECONDS(?y)", "TZ(?x) < TZ(?y)")) {
+					checkPair(actual, generic,
+							"SELECT ?x (COUNT(*) AS ?n)" + base + condition + ") } GROUP BY ?x", route, true);
+				}
+			}
+			String text = "SELECT (COUNT(*) AS ?n)" + base + "TZ(?x) < TZ(?y)) }";
+			var prepared = actual.prepareTupleQuery(text);
+			for (String suffix : List.of("-00:00", "+00:00", "-03:17", "+05:43")) {
+				var extra = VF.createLiteral("2000-01-01T00:00:00.999" + suffix, CoreDatatype.XSD.DATETIME);
+				for (boolean add : List.of(true, false)) {
+					for (var con : List.of(actual, generic)) {
+						if (add) {
+							con.add(s, y, extra);
+						} else {
+							con.remove(s, y, extra);
+						}
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					try (var a = prepared.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
+						assertThat(QueryResults.asList(a)).containsExactlyElementsOf(QueryResults.asList(b));
+					}
+					if (add) {
+						assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
+								.doesNotContain("packedFusedValuesActual=");
+					}
 				}
 			}
 		} finally {

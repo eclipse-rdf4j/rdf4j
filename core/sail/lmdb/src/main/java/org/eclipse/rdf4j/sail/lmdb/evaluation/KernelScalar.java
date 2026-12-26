@@ -714,12 +714,26 @@ final class KernelScalar {
 			return part != null && part != CalendarField.SECONDS && other == CalendarField.SECONDS;
 		}
 
+		// Canonical TZ strings sort as empty, +hh:mm, -hh:mm, Z. Reverse the negative
+		// quarter-hour codes (8..63) and map UTC (64) above them by clearing its high bit.
+		private static long zoneOrder(long code) {
+			return code == LmdbNativePackedCalendar.NO_TIMEZONE_BITS ? 0 : code > 64 ? code : 256 - (code & 63);
+		}
+
+		private static String zoneOrder(String code) {
+			return "(" + code + " == " + LmdbNativePackedCalendar.NO_TIMEZONE_BITS + "L ? 0L : "
+					+ code + " > 64L ? " + code + " : 256L - (" + code + " & 63L))";
+		}
+
 		@Override
 		public boolean test(long first, long second, long third, long[] constants) {
 			long left = field.extract(argument(firstArg, first, second, third));
 			long id = argument(secondArg, first, second, third);
 			long right = numericPeer() ? ValueIds.orderedIntegerValue(id) : peerField.extract(id);
-			if (scaleToMillis(field, peerField)) {
+			if (field == CalendarField.TZ) {
+				left = zoneOrder(left);
+				right = zoneOrder(right);
+			} else if (scaleToMillis(field, peerField)) {
 				left *= 1000L;
 			} else if (scaleToMillis(peerField, field)) {
 				right *= 1000L;
@@ -734,7 +748,10 @@ final class KernelScalar {
 			String left = field.expression("a" + firstArg);
 			String right = numericPeer() ? "((" + id + " >> 7) - " + ValueIds.ORDERED_BIAS + "L)"
 					: peerField.expression(id);
-			if (scaleToMillis(field, peerField)) {
+			if (field == CalendarField.TZ) {
+				left = zoneOrder(left);
+				right = zoneOrder(right);
+			} else if (scaleToMillis(field, peerField)) {
 				left = "(" + left + " * 1000L)";
 			} else if (scaleToMillis(peerField, field)) {
 				right = "(" + right + " * 1000L)";

@@ -479,6 +479,10 @@ final class NativeScalarPlan {
 		}
 		int peerSlot = forward ? second : first;
 		var peerField = civilField(peer, peerSlot);
+		// TZ returns a string even for an absent offset. Only compare its key with another TZ key.
+		if ((field == CalendarField.TZ) != (peerField == CalendarField.TZ)) {
+			return null;
+		}
 		if (field == null || peerField == null && !readsSlot(peer, peerSlot)) {
 			return null;
 		}
@@ -491,7 +495,7 @@ final class NativeScalarPlan {
 	private CalendarField civilField(ValueExpr expression, int slot) {
 		var field = calendarField(expression, slot);
 		return switch (field) {
-		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS -> field;
+		case YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ -> field;
 		case null, default -> null;
 		};
 	}
