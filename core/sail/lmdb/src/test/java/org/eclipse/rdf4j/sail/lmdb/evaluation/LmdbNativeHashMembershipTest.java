@@ -42,7 +42,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 final class LmdbNativeHashMembershipTest {
 	@ParameterizedTest
-	@ValueSource(strings = { "covered", "missingPosition", "unknownDecision", "cancelLast", "ordered", "limited",
+	@ValueSource(strings = { "covered", "missingPosition", "unknownDecision", "cancelLast", "cancelUnknown", "ordered",
+			"limited",
 			"unlearned", "sweep", "noncanonical", "unavailable", "openFailure" })
 	void screensOnlyCompleteSelections(String path) throws Exception {
 		var source = mock(NativeLmdbQuerySource.class);
@@ -92,13 +93,14 @@ final class LmdbNativeHashMembershipTest {
 			long id = call.getArgument(0);
 			return id == 1279 && path.equals("missingPosition") ? -1L : id - 1024;
 		});
+		boolean cancelLast = path.equals("cancelLast") || path.equals("cancelUnknown");
 		when(view.trigramDecisionAt(eq(key), anyLong())).thenAnswer(call -> {
 			long position = call.getArgument(1);
 			if (position == 255) {
-				if (path.equals("cancelLast")) {
+				if (cancelLast) {
 					row.cancellation.requestCancellation();
 				}
-				if (path.equals("unknownDecision")) {
+				if (path.equals("unknownDecision") || path.equals("cancelUnknown")) {
 					return 0;
 				}
 			}
@@ -124,7 +126,7 @@ final class LmdbNativeHashMembershipTest {
 			} else {
 				assertThat(mask).isNotNull();
 				assertThat(ledger.usedBytes()).isPositive();
-				if (path.equals("cancelLast")) {
+				if (cancelLast) {
 					assertThatThrownBy(() -> mask.screen(batch, 1, row, filter))
 							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 									signal -> assertThat(row.cancellation.owns(signal)).isTrue());

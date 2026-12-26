@@ -144,7 +144,7 @@ final class LmdbNativeLexicalCandidates {
 
 		boolean screen(NativeBatch batch, int slot, RowState row, NativeBooleanFilter filter) {
 			if (batch.selectedCount > accepted.length) {
-				return false;
+				return decline(row);
 			}
 			int kept = 0;
 			int probes = 0;
@@ -156,7 +156,7 @@ final class LmdbNativeLexicalCandidates {
 				int physical = batch.selection[i];
 				long id = batch.get(slot, physical);
 				if (id <= 0) {
-					return false;
+					return decline(row);
 				}
 				int index = PostingFilter.find(memo, id);
 				if (memo[index] == 0) {
@@ -166,7 +166,7 @@ final class LmdbNativeLexicalCandidates {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual",
 								probes);
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipMissesActual", 1);
-						return false;
+						return decline(row);
 					}
 					memo[index] = decision > 0 ? id : -id;
 				}
@@ -186,6 +186,12 @@ final class LmdbNativeLexicalCandidates {
 				batch.selectedCount = kept;
 			}
 			return true;
+		}
+
+		private static boolean decline(RowState row) {
+			// A probe can observe cancellation and miss coverage at the same time. Check before opening a fallback.
+			row.cursorCancellation().checkpointNow();
+			return false;
 		}
 
 		private static Throwable release(NativeAdjacency view, NativeProbe probe, Reservation memory,
