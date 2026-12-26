@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.benchmark;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -161,9 +163,20 @@ public class ParallelismBenchmark {
 				configure(selected, workersPerQuery, inputRows);
 
 				dataDir = Files.newTemporaryFolder();
-				repository = new SailRepository(new LmdbStore(dataDir,
-						new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+				LmdbStore store = new LmdbStore(dataDir,
+						new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
+				repository = new SailRepository(store);
 				loadData();
+				// The start-up worker still commits metadata; a sibling reader opened across such a commit sees another
+				// native snapshot and the parallel selectors decline.
+				try {
+					LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new IllegalStateException(e);
+				}
 				if (selected.queryCount > 1) {
 					queryExecutor = Executors.newFixedThreadPool(selected.queryCount);
 				}
@@ -242,17 +255,24 @@ public class ParallelismBenchmark {
 
 		@TearDown(Level.Trial)
 		public void tearDown() throws IOException {
+			// A failed setUp already tears down; a second call must not hide that failure behind a missing directory.
+			ExecutorService executor = queryExecutor;
+			SailRepository closing = repository;
+			File directory = dataDir;
+			queryExecutor = null;
+			repository = null;
+			dataDir = null;
 			try {
-				if (queryExecutor != null) {
-					queryExecutor.shutdownNow();
+				if (executor != null) {
+					executor.shutdownNow();
 				}
-				if (repository != null) {
-					repository.shutDown();
+				if (closing != null) {
+					closing.shutDown();
 				}
 			} finally {
 				try {
-					if (dataDir != null) {
-						FileUtil.deleteDir(dataDir);
+					if (directory != null) {
+						FileUtil.deleteDir(directory);
 					}
 				} finally {
 					restoreProperties();

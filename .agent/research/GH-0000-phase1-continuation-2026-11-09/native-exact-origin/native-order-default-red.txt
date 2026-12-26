@@ -1,0 +1,9 @@
+Command: runtest.sh R NativeSealedOrderInRowStepTest (before default flip)
+[ERROR] Tests run: 4, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 3.939 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOrderInRowStepTest
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOrderInRowStepTest.aSliceOverTiedRowsKeepsRowsOfTheOrdinaryBagInTheOrdinaryKeyOrder(NativeSealedOrderInRowStepTest.java:95)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOrderInRowStepTest.theSealedRowStepRunsTheOrderAndTheSliceByDefault(NativeSealedOrderInRowStepTest.java:71)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOrderInRowStepTest.tiedRowsKeepTheOrdinaryKeyOrderBagAndFacts(NativeSealedOrderInRowStepTest.java:86)
+[ERROR]   NativeSealedOrderInRowStepTest.aSliceOverTiedRowsKeepsRowsOfTheOrdinaryBagInTheOrdinaryKeyOrder:95 the row step slices ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedOrderInRowStepTest.theSealedRowStepRunsTheOrderAndTheSliceByDefault:71 SealedProjection(NativeRows(arg=Extension(copies=1, arg=Pattern(s=?s#0, p=const(7938), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?s#0, ?x#2], distinct=
+[ERROR]   NativeSealedOrderInRowStepTest.tiedRowsKeepTheOrdinaryKeyOrderBagAndFacts:86 the row step sorts ==> expected: <true> but was: <false>
+[ERROR] Tests run: 4, Failures: 3, Errors: 0, Skipped: 0

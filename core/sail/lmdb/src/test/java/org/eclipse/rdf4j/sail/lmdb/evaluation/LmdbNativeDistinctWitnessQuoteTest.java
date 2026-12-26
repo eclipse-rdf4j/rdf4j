@@ -45,6 +45,27 @@ class LmdbNativeDistinctWitnessQuoteTest {
 	private static final long WITNESS = 2L;
 
 	@Test
+	void anExternalDistinctOwnerReceivesEveryWitnessedSpineRow() throws Exception {
+		try (Fixture fixture = new Fixture(100, true, 1)) {
+			int[] retained = { 1 };
+			var pricing = new LmdbNativeDistinctRowCostQuote.SharedInput(fixture.join, fixture.row, retained, true);
+			try (var offer = LmdbNativeKernelExecution.proposeDistinctRows(fixture.join, fixture.row, null, retained,
+					true, pricing);
+					var rows = offer.open()) {
+				assertThat(rows).isNotNull();
+				var delivered = new ArrayList<Long>();
+				while (rows.next()) {
+					delivered.add(fixture.row.slots[1]);
+				}
+				assertThat(delivered).hasSize(ROOTS);
+				assertThat(new java.util.HashSet<>(delivered)).hasSize(1);
+				assertThat(offer.costQuote().total().expected(Feature.DISTINCT_UPDATE)).isZero();
+				assertThat(offer.costQuote().total().expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(ROOTS);
+			}
+		}
+	}
+
+	@Test
 	void theAdmittedDistinctProducerPhysicallySkipsProjectedAwayFanout() throws Exception {
 		Measured one = execute(1, true, false);
 		Measured hundred = execute(100, true, false);

@@ -306,9 +306,9 @@ class LmdbLegacyReferenceCountRepairTest {
 		return new LmdbStore(directory.toFile(), new LmdbStoreConfig().setLegacyReferenceCountRepairEnabled(repair)
 				.setAsyncValueCleanup(false)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, config, sketches) {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, config) {
 					@Override
 					void startBackgroundMaintenanceAfterInitialization() {
 						// This phase asserts the durable state before the separately-tested post-ready reclamation

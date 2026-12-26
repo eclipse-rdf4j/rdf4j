@@ -131,19 +131,21 @@ class LmdbNativeIrKernelParallelTest {
 	private static final String HASH_JOIN_QUERY = "SELECT ?s ?m ?v WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
 			+ "q> ?v }";
 
+	/**
+	 * 64 lexical forms, each in the two tag spellings {@code @en} and {@code @EN}: 128 root terms, 64 semantic keys.
+	 * All variables are projected, so the DISTINCT stays a row-kernel sink (a narrower projection becomes a sealed
+	 * projection that owns DISTINCT itself). The 100 person names are the larger side, so the VALUES (64 semantic keys,
+	 * above twice the workers) is the partitioned root.
+	 */
 	private static String languageDistinctValuesQuery() {
-		StringBuilder values = new StringBuilder("SELECT DISTINCT ?value WHERE { VALUES ?value { ");
+		StringBuilder values = new StringBuilder("SELECT DISTINCT ?value ?person ?name WHERE { VALUES ?value { ");
 		for (int i = 0; i < 128; i++) {
 			if (i > 0) {
 				values.append(' ');
 			}
-			switch (i % 3) {
-			case 0 -> values.append("\"x\"@EN");
-			case 1 -> values.append("\"y\"@en");
-			default -> values.append("\"x\"@en");
-			}
+			values.append("\"w").append(i / 2).append("\"@").append(i % 2 == 0 ? "en" : "EN");
 		}
-		return values.append(" } ?s <").append(EX).append("p> ?m }").toString();
+		return values.append(" } ?person <").append(EX).append("name> ?name }").toString();
 	}
 
 	@TempDir
@@ -593,7 +595,9 @@ class LmdbNativeIrKernelParallelTest {
 		String query = languageDistinctValuesQuery();
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(query);
-		assertThat(expected).containsExactlyInAnyOrder("value=\"x\"@EN", "value=\"y\"@en");
+		assertThat(normalizeLanguageTags(expected)).as("one row per semantic key and person")
+				.hasSize(64 * 100)
+				.doesNotHaveDuplicates();
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 
 		long parallelBefore = LmdbNativeParallelKernelRows.PARALLEL_RUNS.get();

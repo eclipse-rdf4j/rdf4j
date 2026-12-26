@@ -745,6 +745,7 @@ class LmdbNativeFilterFusionTest {
 		when(source.nativeValueCodec()).thenReturn(mock(LmdbNativeValueCodec.class));
 		var strategy = mock(LmdbNativeEvaluationStrategy.class);
 		when(strategy.getQueryEvaluationMode()).thenReturn(QueryEvaluationMode.STRICT);
+		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
 		when(strategy.precompile(any(ValueExpr.class), any(QueryEvaluationContext.class)))
 				.thenReturn(bindings -> VF.createLiteral(false));
 		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
@@ -851,7 +852,9 @@ class LmdbNativeFilterFusionTest {
 
 			@Override
 			public Value evaluate(ValueFactory valueFactory, Value... args) {
-				replacementCalls.incrementAndGet();
+				if (!sampledByThePlanner()) {
+					replacementCalls.incrementAndGet();
+				}
 				return valueFactory.createLiteral("normalized");
 			}
 		});
@@ -870,6 +873,12 @@ class LmdbNativeFilterFusionTest {
 			registry.add(original);
 			repository.shutDown();
 		}
+	}
+
+	/** The planner may evaluate a filter on a few stored rows to estimate its selectivity, within a time limit. */
+	private static boolean sampledByThePlanner() {
+		return StackWalker.getInstance()
+				.walk(frames -> frames.anyMatch(frame -> frame.getClassName().endsWith(".LmdbFilterSelectivityStats")));
 	}
 
 	private static FunctionCall normalized(String variable) {

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -52,9 +53,16 @@ public final class RemoteBNode extends SimpleBNode {
 	private static final long serialVersionUID = 1L;
 	private final transient Provenance provenance;
 	private final transient Object localOwner;
+	private final transient CacheSnapshot cacheSnapshot;
 
 	private RemoteBNode(String alias, Object localOwner, Provenance provenance) {
+		this(alias, localOwner, provenance, null);
+	}
+
+	private RemoteBNode(String alias, Object localOwner, Provenance provenance,
+			CacheSnapshot cacheSnapshot) {
 		super(alias);
+		this.cacheSnapshot = cacheSnapshot;
 		this.provenance = Objects.requireNonNull(provenance);
 		this.localOwner = Objects.requireNonNull(localOwner);
 	}
@@ -199,6 +207,91 @@ public final class RemoteBNode extends SimpleBNode {
 			}
 			return origins.get(handle - 1);
 		}
+	}
+
+	/**
+	 * Captures bounded trusted authority for an optional private cache. Only an actual wrapper can mint this snapshot.
+	 * A label, a serialized provenance record, or a null canonical namespace grants no authority.
+	 */
+	@InternalUseOnly
+	public CacheSnapshot snapshotForCache() {
+		Provenance provenance = getProvenance();
+		if (provenance == null || !terminalToken(localOwner) || !terminalToken(provenance.identityScope())) {
+			return null;
+		}
+		return new CacheSnapshot(getID(), localOwner, provenance);
+	}
+
+	private static boolean terminalToken(Object token) {
+		// Exact Object has no outgoing fields. An arbitrary owner's retained graph is not auditable here.
+		return token == null || token.getClass() == Object.class;
+	}
+
+	/** Immutable, privately minted cache identity; deliberately neither a serializer nor a transport scope. */
+	@InternalUseOnly
+	public static final class CacheSnapshot {
+		private final String alias;
+		private final Object localOwner;
+		private final Provenance provenance;
+
+		private CacheSnapshot(String alias, Object localOwner, Provenance provenance) {
+			this.alias = alias;
+			this.localOwner = localOwner;
+			this.provenance = provenance;
+		}
+
+		/** Materializes a cache-owned value with immutable response provenance. */
+		public RemoteBNode materialize() {
+			return new RemoteBNode(alias, localOwner, provenance, this);
+		}
+
+		public void visitRetainedObjects(BiConsumer<Object, Long> account) {
+			account.accept(this, 40L);
+			account.accept(localOwner, 16L);
+			if (provenance.identityScope() != null) {
+				account.accept(provenance.identityScope(), 16L);
+			}
+			account.accept(provenance, 32L);
+			account.accept(alias, 40L + 2L * alias.length());
+			account.accept(provenance.remoteID(), 40L + 2L * provenance.remoteID().length());
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) {
+				return true;
+			}
+			if (!(other instanceof CacheSnapshot that) || !alias.equals(that.alias)) {
+				return false;
+			}
+			return localOwner == that.localOwner && sameProvenance(provenance, that.provenance)
+					|| provenance.canonicalResultID() && that.provenance.canonicalResultID()
+							&& provenance.identityScope() != null
+							&& provenance.identityScope() == that.provenance.identityScope()
+							&& provenance.remoteID().equals(that.provenance.remoteID());
+		}
+
+		@Override
+		public int hashCode() {
+			if (provenance.canonicalResultID() && provenance.identityScope() != null) {
+				// Preserve the existing canonical routing hash; exact snapshot equality still authenticates the alias.
+				return 31 * System.identityHashCode(provenance.identityScope()) + provenance.remoteID().hashCode();
+			}
+			return Objects.hash(System.identityHashCode(localOwner), alias,
+					System.identityHashCode(provenance.identityScope()), provenance.remoteID(),
+					provenance.canonicalResultID());
+		}
+	}
+
+	/** Accounts for the immutable authority retained by a cache-owned value. */
+	@InternalUseOnly
+	public boolean visitCacheRetainedObjects(BiConsumer<Object, Long> account) {
+		if (cacheSnapshot == null) {
+			return false;
+		}
+		cacheSnapshot.visitRetainedObjects(account);
+		account.accept(this, 64L);
+		return true;
 	}
 
 	/**

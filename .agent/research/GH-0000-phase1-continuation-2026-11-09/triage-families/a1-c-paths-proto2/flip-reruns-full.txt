@@ -1,0 +1,58 @@
+reruns available: ['RR1', 'RR2']
+G2R LmdbNativeRootScanPartitionBoundTest#bothRealLmdbSourceImplementationsBoundTheirActualRangePlans [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbNativeLeftJoinSweepTest#selectiveOuterDeclinesTheSweep [('RED', 'green'), ('green', 'green')] not stable
+R2G LmdbNativePropertyPathTest#unavailableBackwardAdjacencyExplainsAtomicForwardFallback [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[4] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#repeatedDrivingStartUnderOptionalRunsOneTraversal [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[2] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#pathMemoRefusalFallsBackWithoutChangingSequence [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[7] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#boundDirectExistenceAvoidsBackwardSearchSetup [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#aClosedPairKeepsBagAndRowProvenance(String, String, int)[1] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#repeatedDrivingStartRunsOneTraversal [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativeKernelRowsPrimaryContractTest#actualLiveProbeDeadlineKeepsItsControlIdentityWhenCleanupSucceeds [('RED', 'RED'), ('green', 'green')] not stable
+R2G LmdbNativePackedMorselsTest#nativeSourceSpecializationsAttributeTheirActualScan(String, Path)[3] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#nativePathActuallyEngages [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#boundExistenceUsesBidirectionalAdjacencySearch [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#earlyCloseReleasesIdleParallelPathWorkers [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[6] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#boundExistenceBidirectionalSearchRejectsUnreachableTarget [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#uncorrelatedPathMaterializesOnceForAllDrivingRows [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[3] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[5] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#aClosedPairKeepsBagAndRowProvenance(String, String, int)[2] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#parallelPathWorkersReportAndUseTheirOwnAdjacencyViews [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativeWorkerLifecycleTest#workerLifecycleCompletesWithoutStrandingItsOwner(Lifecycle)[3] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbParallelPrefixRunGroupsTest#skewedPredicateCountsSurviveRawBoundarySplits [('green', 'RED'), ('RED', 'green')] not stable
+R2G LmdbNativePropertyPathTest#disabledBidirectionalSearchExplainsForwardFallback [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[1] [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativePropertyPathTest#allPairsInversePathSeedsFromTheNormalizedPhysicalDirection [('RED', 'green'), ('RED', 'green')] STABLE R2G
+G2R LmdbEstimatorPublicationAdmissionTest#borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path) [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbEstimatorPublicationAdmissionTest#delegateCloseFailureIsIdempotentAndReleasesGuard(Path) [('green', 'green'), ('green', 'RED')] not stable
+G2R LmdbBlankNodePreCacheReservationTest#originalFixedIdentityIsReservedBeforeColdOrHotNativeOptimization(boolean, [('green', 'green'), ('green', 'RED')] not stable
+G2R LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel [('green', 'green'), ('RED', 'green')] not stable
+R2G LmdbExplicitRetirementFailureTest#failedRollbackStillSettlesTheExactNativeOwner(String, String, Path)[3] [('green', 'green'), ('green', 'RED')] not stable
+R2G LmdbExplicitRetirementFailureTest#incompleteBatchPreservesItsDurableCandidateAndExactOwner(FailurePoint, Path) [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbExplicitRetirementFailureTest#nativeAbortDuringCommitKeepsTheRetirementQueueAndOverlay(Path) [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbPackedAutoDeterminismTest#autoModeWinnersAndCountersIgnoreConfiguredTimeout(File, File, File) [('RED', 'RED'), ('RED', 'RED')] not stable
+G2R LmdbMapGrowthReplayLifecycleTest#activePreResultParallelSortStopsOldAttemptAndReplaysAfterGrowth(Path) [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbPinnedFilterProbeSnapshotTest#sameInvocationNestingRestoresAfterCallbackFailure(File) [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbLazyNamespaceTest#lossOfAPublishedNativeEmptyNamespaceSnapshotStillFencesPublication [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbGenericActualSourceFilterAdmissionTest#authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalE [('green', 'green'), ('green', 'RED')] not stable
+G2R LmdbGenericPreboundLearnedFilterCompositionTest#exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbInitialRunImportTest#namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport [('green', 'green'), ('RED', 'green')] not stable
+G2R LmdbOwningTestStoreMetadataTest#initializedPairReopensWithTheSamePersistedCapabilitiesAndIds [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path) [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path) [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbNativeQueryExplanationTest#telemetryExplanationReportsPathSeedAndFrontierAdjacencyThatActuallyRan [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#validCompiledKeysStillRequireEveryFilterOpenToExhaust(Incomple [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[2] [('RED', 'RED'), ('green', 'green')] not stable
+R2G LmdbNativeQueryExplanationTest#telemetryExplanationReportsWhyPathAdjacencySeedsWereNotUsed [('RED', 'green'), ('RED', 'green')] STABLE R2G
+R2G LmdbMapGrowthReplayLifecycleTest#sortKeyPreparationDoesNotCountReplacementCallbacksAsOldWork(Path) [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbGenericActualSourceFilterAdmissionTest#actualInferredPlaneDoesNotBorrowTheExplicitPlane [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#validCompiledKeysStillRequireEveryFilterOpenToExhaust(Incomple [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path) [('RED', 'green'), ('RED', 'green')] STABLE R2G
+MSG LmdbEstimatorPublicationAdmissionTest#delegateCloseFailureIsIdempotentAndRelease | Delegate close failure must not retain a native reader reservation ==> expected: <127> but was: <126>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: Delegate
+MSG LmdbBlankNodePreCacheReservationTest#originalFixedIdentityIsReservedBeforeColdOr | the hot control must execute a genuine native pipeline-cache hit ==> expected: <true> but was: <false>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: the hot
+MSG LmdbPackedAutoDeterminismTest#autoModeWinnersAndCountersIgnoreConfiguredTimeout( | AUTO planning must report identical search counters run over run ==> expected: <LogicalExpressions=18 WorkUnits=72 PhysicalExpressions=20 Winners=36 Groups=16 > but was: <LogicalExpressions=18 WorkUni
+MSG LmdbGenericActualSourceFilterAdmissionTest#authoritativeFacadeRetainsItsPriority |  Expecting value to be true but was false" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError:   Expecting value to be true but was false 	at org.eclipse.rdf4j.sai

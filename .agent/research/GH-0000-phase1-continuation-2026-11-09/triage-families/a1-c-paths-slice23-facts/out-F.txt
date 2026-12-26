@@ -1,0 +1,108 @@
+21:28:33,816 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+21:28:33,816 |-INFO in ch.qos.logback.classic.util.ContextInitializer@1556f2dd - No custom configurators were discovered as a service.
+21:28:33,816 |-INFO in ch.qos.logback.classic.util.ContextInitializer@1556f2dd - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+21:28:33,816 |-INFO in ch.qos.logback.classic.util.ContextInitializer@1556f2dd - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+21:28:33,817 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a1/.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+21:28:33,832 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+21:28:33,832 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+21:28:33,843 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+21:28:33,846 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@35e52059 - No contradictions in caller extraction instruction were detected
+21:28:33,846 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+21:28:33,846 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+21:28:33,848 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+21:28:33,860 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+21:28:33,860 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+21:28:33,860 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+21:28:33,861 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+21:28:33,861 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+21:28:33,861 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@62577d6 - End of configuration.
+21:28:33,861 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@49bd54f7 - Registering current configuration as safe fallback point
+21:28:33,862 |-INFO in ch.qos.logback.classic.util.ContextInitializer@1556f2dd - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 45 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+A1F ==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=258 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=258 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=770 objSlot=1 objConst=258 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=770 objSlot=1 objConst=258 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+A1F ==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+A1F ==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=1 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=1 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+A1F COMPILED NativeRowsStep tree=LeftJoin(PatternPlan,PathPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=2 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=101 assured=0
+A1F COMPILED NativeRowsStep tree=LeftJoin(PatternPlan,PathPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=0 subjConst=-1 objSlot=2 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=101 assured=0
+A1F ==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+A1F COMPILED NativeRowsStep tree=LeftJoin(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=LeftJoin(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=1[pred=1538,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+A1F ==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=true subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+A1F ==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F COMPILED NativeRowsStep tree=GeneralPathPlan proofBody=true
+A1F ==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=Join(PathPlan,PatternPlan) proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=1 subjConst=258 objSlot=0 objConst=-1 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F ==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=0 subjConst=258 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0
+A1F COMPILED NativeRowsStep tree=PathPlan proofBody=true
+A1F PATHPLAN steps=2[pred=1538,subjPos=0,objPos=2][pred=1666,subjPos=0,objPos=2] zeroLength=false subjSlot=0 subjConst=258 objSlot=1 objConst=770 contexts=UNRESTRICTED namedScope=false ctxSlot=-1 produced=11 assured=0

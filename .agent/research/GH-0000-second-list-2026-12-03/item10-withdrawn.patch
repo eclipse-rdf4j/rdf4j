@@ -1,0 +1,153 @@
+diff --git a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedAutoSearchPolicy.java b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedAutoSearchPolicy.java
+index 362bc0a9a4..29ad4151ac 100644
+--- a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedAutoSearchPolicy.java
++++ b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedAutoSearchPolicy.java
+@@ -16,23 +16,36 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
+ /** Foreground AUTO effort for a provider that can calibrate the execution time of a complete root plan. */
+ @Experimental
+ public record PackedAutoSearchPolicy(long minimumPlanningNanos, long maximumPlanningNanos, long cheapExecutionNanos,
+-		double planningFraction, long opportunityNanos) {
++		double planningFraction, long opportunityNanos, long minimumWorkUnits) {
+ 
+ 	/**
+ 	 * Allow 10% of execution, bounded between 2 ms and 2 seconds. A root expected to finish within 1 ms receives the
+ 	 * minimum. Above that floor, pending access or scope alternatives can use up to 5 ms more, limited by the remaining
+ 	 * execution time above the floor and the maximum planning time.
++	 * <p>
++	 * The time floor says nothing about how far the search got: the first plan of a process spends it on class loading
++	 * and interpreted code and can stop before a single alternative to the written order is priced. The search
++	 * therefore also does a minimum of work before the allowance may stop it: a quarter of the work limit of an AUTO
++	 * search, which finishes a join of three patterns for the hosted and for the native engine (256 units do not for
++	 * the native one, whose candidates each cost more units). Only the maximum planning time overrides that.
+ 	 */
+ 	public static final PackedAutoSearchPolicy DEFAULT = new PackedAutoSearchPolicy(2_000_000L, 2_000_000_000L,
+-			1_000_000L, 0.1d, 5_000_000L);
++			1_000_000L, 0.1d, 5_000_000L, 1_024L);
+ 
+ 	public PackedAutoSearchPolicy {
+ 		if (minimumPlanningNanos < 0 || maximumPlanningNanos < minimumPlanningNanos || cheapExecutionNanos < 0
+-				|| !Double.isFinite(planningFraction) || planningFraction <= 0 || opportunityNanos < 0) {
++				|| !Double.isFinite(planningFraction) || planningFraction <= 0 || opportunityNanos < 0
++				|| minimumWorkUnits < 0) {
+ 			throw new IllegalArgumentException("invalid foreground AUTO planning policy");
+ 		}
+ 	}
+ 
++	/** A policy that is bounded by time alone. */
++	public PackedAutoSearchPolicy(long minimumPlanningNanos, long maximumPlanningNanos, long cheapExecutionNanos,
++			double planningFraction, long opportunityNanos) {
++		this(minimumPlanningNanos, maximumPlanningNanos, cheapExecutionNanos, planningFraction, opportunityNanos, 0L);
++	}
++
+ 	long allowance(long executionNanos) {
+ 		if (executionNanos < 0) {
+ 			return maximumPlanningNanos;
+diff --git a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedCascadesPlanner.java b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedCascadesPlanner.java
+index 57fd0f18b7..874c47c8e8 100644
+--- a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedCascadesPlanner.java
++++ b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedCascadesPlanner.java
+@@ -128,7 +128,7 @@ public final class PackedCascadesPlanner {
+ 				// receives the same absolute cap even if no comparable root has yet been recovered.
+ 				PackedAutoSearchPolicy refinement = new PackedAutoSearchPolicy(foreground.minimumPlanningNanos(),
+ 						foreground.maximumPlanningNanos(), 0L, Math.max(1d, foreground.planningFraction()),
+-						foreground.opportunityNanos());
++						foreground.opportunityNanos(), foreground.minimumWorkUnits());
+ 				limits = new PackedPlannerLimits(limits.workLimit(), limits.deadlineNanos(), limits.maxRetainedBytes(),
+ 						limits.providerWorkLimit(), refinement, PackedPlannerLimits.SearchTier.DETACHED_AUTO);
+ 			}
+diff --git a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudget.java b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudget.java
+index c2f7813aa6..fcc92ad111 100644
+--- a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudget.java
++++ b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudget.java
+@@ -257,7 +257,8 @@ final class PackedSearchBudget {
+ 			return false;
+ 		}
+ 		long elapsed = now() - autoStartNanos;
+-		if (elapsed < autoPolicy.minimumPlanningNanos()) {
++		if (elapsed < autoPolicy.minimumPlanningNanos()
++				|| workUnits < autoPolicy.minimumWorkUnits() && elapsed < autoPolicy.maximumPlanningNanos()) {
+ 			return false;
+ 		}
+ 		estimatedExecutionNanos = executionEstimate == null ? -1L : executionEstimate.getAsLong();
+diff --git a/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudgetTest.java b/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudgetTest.java
+index 709fe8bddb..3a0e0164de 100644
+--- a/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudgetTest.java
++++ b/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedSearchBudgetTest.java
+@@ -57,6 +57,38 @@ class PackedSearchBudgetTest {
+ 		assertEquals(100L, policy.allowance(-1L));
+ 	}
+ 
++	/**
++	 * A cheap query gets the minimum planning time. Wall time alone can pass before the search has priced anything, so
++	 * the allowance may only stop a search that has done its minimum of work; the maximum planning time still stops any
++	 * search.
++	 */
++	@Test
++	void theAllowanceDoesNotStopASearchBelowItsMinimumWork() {
++		AtomicLong time = new AtomicLong();
++		PackedSearchBudget.CLOCK_FOR_TESTS.set(ignored -> time.get());
++		try {
++			PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(2L, 100L, 4L, 0.5d, 0L, 5L);
++			PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(1000, Long.MAX_VALUE,
++					Long.MAX_VALUE, 1000, policy));
++			budget.watchExecutionEstimate(() -> 1L);
++			time.set(50L);
++			for (int unit = 0; unit < 5; unit++) {
++				assertTrue(budget.tryConsume(), "work unit " + unit + " is below the minimum");
++			}
++			assertFalse(budget.tryConsume());
++			assertEquals(5L, budget.workUnits());
++			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, budget.completionStatus());
++
++			PackedSearchBudget late = new PackedSearchBudget(new PackedPlannerLimits(1000, Long.MAX_VALUE,
++					Long.MAX_VALUE, 1000, policy));
++			late.watchExecutionEstimate(() -> 1L);
++			time.addAndGet(100L);
++			assertFalse(late.tryConsume(), "the maximum planning time stops a search that has done no work");
++		} finally {
++			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
++		}
++	}
++
+ 	@Test
+ 	void pendingOpportunityGetsOneWindowAcrossFurtherMovesAndBetterEstimates() {
+ 		AtomicLong time = new AtomicLong(1000L);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbCascadesOptimizer.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbCascadesOptimizer.java
+index 9e82657f59..18fc18e92d 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbCascadesOptimizer.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbCascadesOptimizer.java
+@@ -1173,7 +1173,8 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
+ 				autoDuration("maxPlanningMillis", defaults.maximumPlanningNanos()),
+ 				autoDuration("cheapExecutionMillis", defaults.cheapExecutionNanos()),
+ 				fraction == null ? defaults.planningFraction() : Double.parseDouble(fraction),
+-				autoDuration("opportunityMillis", defaults.opportunityNanos()));
++				autoDuration("opportunityMillis", defaults.opportunityNanos()),
++				Long.getLong(AUTO_PROPERTY + "minWorkUnits", defaults.minimumWorkUnits()));
+ 	}
+ 
+ 	private static long autoDuration(String property, long defaultNanos) {
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundedProductPlanningTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundedProductPlanningTest.java
+index 88027dc8f8..61a53f3abe 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundedProductPlanningTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundedProductPlanningTest.java
+@@ -60,6 +60,20 @@ class LmdbBoundedProductPlanningTest {
+ 		rareEndsFirst(root, true);
+ 	}
+ 
++	/**
++	 * The default search mode stops a search by planning time. The first plan of a store must still be a searched
++	 * one: the allowance cannot stop the search before it has done its minimum of work.
++	 */
++	@Test
++	void theDefaultSearchModeFindsThePlanForTheHostedEngineOnItsFirstRun(@TempDir Path root) {
++		rareEndsFirst(root, false);
++	}
++
++	@Test
++	void theDefaultSearchModeFindsThePlanForTheNativeEngineOnItsFirstRun(@TempDir Path root) {
++		rareEndsFirst(root, true);
++	}
++
+ 	private static void rareEndsFirst(Path root, boolean nativeEngine) {
+ 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEngine)
+ 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);

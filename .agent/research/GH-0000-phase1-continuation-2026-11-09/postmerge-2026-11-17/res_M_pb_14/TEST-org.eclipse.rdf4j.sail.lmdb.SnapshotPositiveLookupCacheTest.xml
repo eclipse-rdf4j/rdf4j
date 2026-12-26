@@ -1,0 +1,682 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="10.753" tests="147" errors="0" skipped="0" failures="0" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118061721625_5.jar /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T06-17-20_827-jvmRun1 surefire-20261118061721625_1tmp surefire_1-20261118061721625_4tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="NativeStructuralAggregateMemoryTest,NativeSubSelectScopePresentNullAuthorityTest,NativeSubqueryNullWritebackTest,NativeSubquerySummaryNullCompatibilityTest,NativeSubqueryWorkerScopeTest,NativeSummaryRowStateTest,NativeTermDomainExecutionTest,NativeTerminalFilterAttemptOwnershipTest,NativeValuePositionAnalysisTest,NativeValueResolutionContractTest,NativeValuesFoldPlanTest,OptionalNullRejectionContractTest,OrderByBenchmarkTest,PackedBindingFactsOwnershipTest,PackedCanonicalLearningNamesTest,PackedLongVectorTest,PackedOwnedEvidenceReplacementTest,PackedPhysicalSourceIdentityTest,PackedPlanCacheOwnershipSnapshotTest,PageEstimatorPredicateCardinalityRegressionTest,ParallelStagerTest,ParallelismBenchmarkTest,PartitionConcurrencyControllerTest,PartitionValueDictionaryBuilderTest,PersistentSetClearTest,PersistentSetFactoryTest,PersistentSetFactoryTransactionOwnershipTest,PersistentSetTest,PlanLifecycleStorePeekTest,PlanLifecycleStoreTest,PlanTemplateCacheTest,Pr5951ReviewProbeTest,PreparedStatementBatchTest,ProductionLearningKeyTest,QuadSynopsisPersistenceBatchingTest,QuadSynopsisPersistenceTest,QuadSynopsisTest,QueryBenchmarkFixtureCleanupTest,QueryBenchmarkTest,QueryExecutionPolicyIntegrationTest,RangeFilterBenchmarkTest,RdfTermDomainClassificationTest,RdfTermDomainQualificationTest,RdfTermDomainTest,ReadAttemptFixtureCleanupTest,RemoveAddTest,RepositoryValueIterationTest,ResolvedIdQuadSpoolTest,ReverseIdCacheTest,RuntimeBuildAdmissionTest,SailSourceModelCapacityRetryTest,SailSourceModelFreshSessionBoundTest,SailSourceModelLifecycleTest,SailSourceModelTest,ScanBenchmarkTest,ScopedUnionFilterStoreTest,SelectedFactorContractTest,SelectedTupleContractTest,SketchBasedJoinEstimatorDanglingMarkerTest,SketchBasedJoinEstimatorEarlyPersistenceTest,SketchBasedJoinEstimatorEvictionTest,SketchBasedJoinEstimatorInaccessibleMarkerTest,SketchBasedJoinEstimatorLifecycleTest,SketchBasedJoinEstimatorMalformedMarkerTest,SketchBasedJoinEstimatorMarkerSafetyTest,SlotCacheVariantsTest,SmallTransactionsTest,SnapshotPositiveLookupCacheTest,SnapshotPositiveLookupLifecycleTest,StagedComponentBucketsTest,StatementIndexBuildTest,StatementIndexBulkRecordsTest,StorePropertiesAtomicSaveContractTest,StorePropertiesConcurrentPublicationTest,StorePropertiesSaveOrderingTest,StorePropertiesTest,StreamingSpillPrototypeTest,StringsTest,TelemetryActivationSpikeTest,TermIndexBuildTest,TestLmdbStoreMemoryOverflow,ThemeQueryAdaptiveSwitchTraceTest,ThemeQueryBenchmarkEngineContractTest,ThemeQueryBenchmarkExplanationTest,ThemeQueryBenchmarkProfileContractTest,ThemeQueryBenchmarkStoreReuseTest,ThemeQueryFullLifecycleProbeTest,ThemeQueryFullPostAliasReceiptTest,ThemeQueryPlanRunBenchmarkTest,ThemeQueryQ11MemoryOracleTest,ThreadApplierSchedulerTest,ThreeTierEngagementCensusTest,TripleEmergencySizingTest,TripleIndexPrecomputationTest,TripleIndexToKeyCacheTest,TripleIndexTupleOrderTest,TripleStoreAlignedSortResetTest,TripleStoreAutoGrowTest,TripleStoreBackgroundReindexTest,TripleStoreFanOutStatsTest"/>
+    <property name="surefire.test.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_14/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="skipITs" value="true"/>
+    <property name="rdf4j.test.tmpRoot" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_14"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118061721625_5.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_14/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_14/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="1"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_14/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="user.dir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+  </properties>
+  <testcase name="preparedCompositeColdOwnershipSurvivesPublicInitAndLateExport(boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.117">
+    <system-out><![CDATA[06:21:20.640 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedCompositeColdOwnershipSurvivesPublicInitAndLateExport(boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.118">
+    <system-out><![CDATA[06:21:20.778 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="mutatedHashCollisionDoesNotReuseWriterLookupId(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.075">
+    <system-out><![CDATA[06:21:20.855 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="nestedFactoryLiteralChangePreservesTermPointLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.074">
+    <system-out><![CDATA[06:21:20.936 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.075">
+    <system-out><![CDATA[06:21:21.012 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.096">
+    <system-out><![CDATA[06:21:21.099 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.093">
+    <system-out><![CDATA[06:21:21.186 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.073">
+    <system-out><![CDATA[06:21:21.287 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.095">
+    <system-out><![CDATA[06:21:21.353 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.103">
+    <system-out><![CDATA[06:21:21.451 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.103">
+    <system-out><![CDATA[06:21:21.562 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryLiteralPayloadChangePreservesNativeLookup(LiteralChange, boolean, Path)[8]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.092">
+    <system-out><![CDATA[06:21:21.653 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="directSnapshotRepeatedIriLookupReusesCapture(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.185">
+    <system-out><![CDATA[06:21:21.755 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="pairedStatementPreparationDoesNotEnterNativeBarrier(boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.164">
+    <system-out><![CDATA[06:21:21.937 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="pairedStatementPreparationDoesNotEnterNativeBarrier(boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.1">
+    <system-out><![CDATA[06:21:22.095 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeDatatypeChildMutationInvalidatesLiteralLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.063">
+    <system-out><![CDATA[06:21:22.204 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.086">
+    <system-out><![CDATA[06:21:22.256 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.087">
+    <system-out><![CDATA[06:21:22.360 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.134">
+    <system-out><![CDATA[06:21:22.443 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.065">
+    <system-out><![CDATA[06:21:22.561 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.066">
+    <system-out><![CDATA[06:21:22.636 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.069">
+    <system-out><![CDATA[06:21:22.698 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.122">
+    <system-out><![CDATA[06:21:22.802 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[8]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.093">
+    <system-out><![CDATA[06:21:22.913 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[9]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.104">
+    <system-out><![CDATA[06:21:23.003 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[10]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.075">
+    <system-out><![CDATA[06:21:23.100 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[11]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.114">
+    <system-out><![CDATA[06:21:23.175 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[12]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.081">
+    <system-out><![CDATA[06:21:23.291 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[13]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.07">
+    <system-out><![CDATA[06:21:23.360 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="disabledCachePreservesUncachedCapture(Shape, boolean, Path)[14]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.106">
+    <system-out><![CDATA[06:21:23.449 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.111">
+    <system-out><![CDATA[06:21:23.558 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.081">
+    <system-out><![CDATA[06:21:23.651 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.073">
+    <system-out><![CDATA[06:21:23.736 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.077">
+    <system-out><![CDATA[06:21:23.797 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.099">
+    <system-out><![CDATA[06:21:23.894 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.135">
+    <system-out><![CDATA[06:21:24.013 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedSerializationPreservesSemanticEquality(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.057">
+    <system-out><![CDATA[06:21:24.120 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="closedViewCannotReturnPreviouslyMemoizedResult(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.093">
+    <system-out><![CDATA[06:21:24.182 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="statementProofDoesNotGrantStrictDictionaryMembership(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.075">
+    <system-out><![CDATA[06:21:24.268 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.116">
+    <system-out><![CDATA[06:21:24.355 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.088">
+    <system-out><![CDATA[06:21:24.472 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.097">
+    <system-out><![CDATA[06:21:24.561 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.102">
+    <system-out><![CDATA[06:21:24.660 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.103">
+    <system-out><![CDATA[06:21:24.772 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.09">
+    <system-out><![CDATA[06:21:24.878 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedNativeEqualityPreservesDeferredPayloads(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.048">
+    <system-out><![CDATA[06:21:24.940 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeScalarMutationInvalidatesKnownId(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.058">
+    <system-out><![CDATA[06:21:24.993 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeScalarMutationInvalidatesKnownId(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.084">
+    <system-out><![CDATA[06:21:25.055 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="oneEntryCacheDoesNotConfuseCollidingOrEqualInputs(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.081">
+    <system-out><![CDATA[06:21:25.151 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.135">
+    <system-out><![CDATA[06:21:25.231 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.098">
+    <system-out><![CDATA[06:21:25.378 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.129">
+    <system-out><![CDATA[06:21:25.471 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.069">
+    <system-out><![CDATA[06:21:25.593 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.097">
+    <system-out><![CDATA[06:21:25.671 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.083">
+    <system-out><![CDATA[06:21:25.756 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownScopedNativeIdentityDoesNotCapturePayload(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.078">
+    <system-out><![CDATA[06:21:25.839 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="equalForeignIdentityCannotSupplyItsOwnStoreId(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.123">
+    <system-out><![CDATA[06:21:25.914 [main] DEBUG No triple indexes specified, using default: spoc,posc
+06:21:25.962 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="callerHashAndEqualsAreNotRequiredForPointLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.079">
+    <system-out><![CDATA[06:21:26.041 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="mutatedCanonicalPayloadIsNotReturnedForOriginalId(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.087">
+    <system-out><![CDATA[06:21:26.116 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.102">
+    <system-out><![CDATA[06:21:26.221 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.081">
+    <system-out><![CDATA[06:21:26.312 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.064">
+    <system-out><![CDATA[06:21:26.398 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.059">
+    <system-out><![CDATA[06:21:26.450 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.092">
+    <system-out><![CDATA[06:21:26.531 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.096">
+    <system-out><![CDATA[06:21:26.603 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedPreparedInputsSupportRawPointLookup(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.077">
+    <system-out><![CDATA[06:21:26.709 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="pendingWriterIdentityAndAbortDoNotPopulateReaderMemo(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.104">
+    <system-out><![CDATA[06:21:26.803 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedReadyParentPromotesOlderDeferredDescendant(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.097">
+    <system-out><![CDATA[06:21:26.901 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeNestedChildMutationInvalidatesTermLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.098">
+    <system-out><![CDATA[06:21:26.977 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.101">
+    <system-out><![CDATA[06:21:27.085 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.07">
+    <system-out><![CDATA[06:21:27.187 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.076">
+    <system-out><![CDATA[06:21:27.245 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.058">
+    <system-out><![CDATA[06:21:27.316 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.036">
+    <system-out><![CDATA[06:21:27.373 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.044">
+    <system-out><![CDATA[06:21:27.412 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.048">
+    <system-out><![CDATA[06:21:27.457 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[8]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:27.503 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[9]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.049">
+    <system-out><![CDATA[06:21:27.543 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[10]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.037">
+    <system-out><![CDATA[06:21:27.595 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[11]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.044">
+    <system-out><![CDATA[06:21:27.631 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[12]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.055">
+    <system-out><![CDATA[06:21:27.690 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[13]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.043">
+    <system-out><![CDATA[06:21:27.734 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[14]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.065">
+    <system-out><![CDATA[06:21:27.795 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[15]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.044">
+    <system-out><![CDATA[06:21:27.844 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[16]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.05">
+    <system-out><![CDATA[06:21:27.899 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[17]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:27.938 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[18]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.05">
+    <system-out><![CDATA[06:21:27.978 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[19]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.038">
+    <system-out><![CDATA[06:21:28.031 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[20]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.073">
+    <system-out><![CDATA[06:21:28.076 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[21]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:28.141 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[22]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.033">
+    <system-out><![CDATA[06:21:28.181 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[23]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.042">
+    <system-out><![CDATA[06:21:28.218 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[24]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.065">
+    <system-out><![CDATA[06:21:28.271 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[25]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.035">
+    <system-out><![CDATA[06:21:28.324 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[26]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.037">
+    <system-out><![CDATA[06:21:28.361 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[27]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.048">
+    <system-out><![CDATA[06:21:28.398 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="successfulRepeatedLookupReusesNativeResultAndIriCapture(Shape, boolean, int, Path)[28]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:28.448 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="unknownResultsRemainUncachedAndDoNotCrossViews(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:28.489 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="capturedMissingPreparedLiteralSupportsRawPointLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:28.529 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="oldViewPositiveResultSurvivesNormalReadyValueRebinding(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.047">
+    <system-out><![CDATA[06:21:28.586 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.06">
+    <system-out><![CDATA[06:21:28.624 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.054">
+    <system-out><![CDATA[06:21:28.686 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.045">
+    <system-out><![CDATA[06:21:28.737 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.085">
+    <system-out><![CDATA[06:21:28.787 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.09">
+    <system-out><![CDATA[06:21:28.880 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.043">
+    <system-out><![CDATA[06:21:28.965 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownCompletedNativeIdentityDoesNotCapturePayload(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.048">
+    <system-out><![CDATA[06:21:29.001 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedValueRebindsAfterDictionaryRetirementAndReinsert(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.064">
+    <system-out><![CDATA[06:21:29.062 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedUnknownRebindRetainsDeferredColdCapability(boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.083">
+    <system-out><![CDATA[06:21:29.127 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedUnknownRebindRetainsDeferredColdCapability(boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.071">
+    <system-out><![CDATA[06:21:29.220 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="concurrentRepeatedHitsPreservePublishedResult(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.071">
+    <system-out><![CDATA[06:21:29.271 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedEqualityUsesLexicalFallbackAcrossStoresAndRevisions(boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.04">
+    <system-out><![CDATA[06:21:29.344 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="preparedEqualityUsesLexicalFallbackAcrossStoresAndRevisions(boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.124">
+    <system-out><![CDATA[06:21:29.397 [main] DEBUG No triple indexes specified, using default: spoc,posc
+06:21:29.453 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativeTermRetainsPublishedIdWithImmutableForeignChild(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.109">
+    <system-out><![CDATA[06:21:29.534 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativeTermRetainsPublishedIdWithImmutableForeignChild(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.036">
+    <system-out><![CDATA[06:21:29.618 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativeTermRetainsPublishedIdWithImmutableForeignChild(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.074">
+    <system-out><![CDATA[06:21:29.660 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativeTermRetainsPublishedIdWithImmutableForeignChild(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.064">
+    <system-out><![CDATA[06:21:29.730 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativeTermRetainsPublishedIdWithImmutableForeignChild(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.126">
+    <system-out><![CDATA[06:21:29.815 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.052">
+    <system-out><![CDATA[06:21:29.926 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.056">
+    <system-out><![CDATA[06:21:29.979 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.082">
+    <system-out><![CDATA[06:21:30.044 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.056">
+    <system-out><![CDATA[06:21:30.113 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.074">
+    <system-out><![CDATA[06:21:30.191 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.049">
+    <system-out><![CDATA[06:21:30.246 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="readyNativePreparationPreservesIdWithoutPayloadCapture(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.037">
+    <system-out><![CDATA[06:21:30.295 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.067">
+    <system-out><![CDATA[06:21:30.338 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.066">
+    <system-out><![CDATA[06:21:30.411 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.082">
+    <system-out><![CDATA[06:21:30.483 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.038">
+    <system-out><![CDATA[06:21:30.552 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.084">
+    <system-out><![CDATA[06:21:30.597 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.055">
+    <system-out><![CDATA[06:21:30.682 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="knownNativeIdentityDoesNotCaptureLazyPayload(Shape, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.045">
+    <system-out><![CDATA[06:21:30.731 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="mutableForeignChildUsesLexicalLookupWithoutErasingPublishedAssociation(Path)" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.036">
+    <system-out><![CDATA[06:21:30.779 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.039">
+    <system-out><![CDATA[06:21:30.815 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.042">
+    <system-out><![CDATA[06:21:30.853 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.042">
+    <system-out><![CDATA[06:21:30.897 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.048">
+    <system-out><![CDATA[06:21:30.949 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[5]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.032">
+    <system-out><![CDATA[06:21:30.986 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[6]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.046">
+    <system-out><![CDATA[06:21:31.022 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[7]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.036">
+    <system-out><![CDATA[06:21:31.068 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="initializedNativeLiteralMutationInvalidatesKnownId(LiteralChange, boolean, Path)[8]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.033">
+    <system-out><![CDATA[06:21:31.103 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryScalarPayloadChangePreservesNativeLookup(Shape, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.031">
+    <system-out><![CDATA[06:21:31.135 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="factoryScalarPayloadChangePreservesNativeLookup(Shape, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.043">
+    <system-out><![CDATA[06:21:31.168 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="closeDuringCallerCaptureOrMemoValidationRejectsLateResult(boolean, int, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.041">
+    <system-out><![CDATA[06:21:31.220 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="closeDuringCallerCaptureOrMemoValidationRejectsLateResult(boolean, int, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.033">
+    <system-out><![CDATA[06:21:31.255 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="closeDuringCallerCaptureOrMemoValidationRejectsLateResult(boolean, int, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.042">
+    <system-out><![CDATA[06:21:31.298 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+  <testcase name="closeDuringCallerCaptureOrMemoValidationRejectsLateResult(boolean, int, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest" time="0.032">
+    <system-out><![CDATA[06:21:31.332 [main] DEBUG No triple indexes specified, using default: spoc,posc
+]]></system-out>
+  </testcase>
+</testsuite>

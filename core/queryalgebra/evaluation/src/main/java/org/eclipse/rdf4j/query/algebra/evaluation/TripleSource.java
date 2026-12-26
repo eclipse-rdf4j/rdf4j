@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 
 /**
@@ -75,7 +76,9 @@ public interface TripleSource extends AvailableStatementOrder {
 	@InternalUseOnly
 	default CloseableIteration<? extends Statement> getStatementsForEvaluation(StatementFieldSelection.Demand demand,
 			Resource subj, IRI pred, Value obj, Resource... contexts) {
-		return getStatements(subj, pred, obj, contexts);
+		return demand != null && demand.statementPattern() != null
+				? getStatements(demand.statementPattern(), subj, pred, obj, contexts)
+				: getStatements(subj, pred, obj, contexts);
 	}
 
 	/**
@@ -136,6 +139,23 @@ public interface TripleSource extends AvailableStatementOrder {
 	}
 
 	/**
+	 * Gets statements for a physical statement pattern. Stores that can use optimizer metadata attached to the
+	 * statement pattern can override this method; other stores delegate to the value-only API.
+	 *
+	 * @param statementPattern The logical statement pattern being evaluated.
+	 * @param subj             A Resource specifying the subject, or <var>null</var> for a wildcard.
+	 * @param pred             A IRI specifying the predicate, or <var>null</var> for a wildcard.
+	 * @param obj              A Value specifying the object, or <var>null</var> for a wildcard.
+	 * @param contexts         The context(s) to get the statements from.
+	 * @return An iterator over the relevant statements.
+	 * @throws QueryEvaluationException If the triple source failed to get the statements.
+	 */
+	default CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern, Resource subj,
+			IRI pred, Value obj, Resource... contexts) throws QueryEvaluationException {
+		return getStatements(subj, pred, obj, contexts);
+	}
+
+	/**
 	 * Counts statements matching the supplied pattern without requiring callers to materialize converted bindings.
 	 *
 	 * @param subj     A Resource specifying the subject, or <var>null</var> for a wildcard.
@@ -156,6 +176,23 @@ public interface TripleSource extends AvailableStatementOrder {
 			}
 		}
 		return count;
+	}
+
+	/**
+	 * Counts statements for a physical statement pattern. Stores that can use optimizer metadata attached to the
+	 * statement pattern can override this method; other stores delegate to the value-only API.
+	 *
+	 * @param statementPattern The logical statement pattern being evaluated.
+	 * @param subj             A Resource specifying the subject, or <var>null</var> for a wildcard.
+	 * @param pred             A IRI specifying the predicate, or <var>null</var> for a wildcard.
+	 * @param obj              A Value specifying the object, or <var>null</var> for a wildcard.
+	 * @param contexts         The context(s) to count statements from.
+	 * @return The number of relevant statements.
+	 * @throws QueryEvaluationException If the triple source failed to count the statements.
+	 */
+	default long getStatementCount(StatementPattern statementPattern, Resource subj, IRI pred, Value obj,
+			Resource... contexts) throws QueryEvaluationException {
+		return getStatementCount(subj, pred, obj, contexts);
 	}
 
 	/**
@@ -195,6 +232,26 @@ public interface TripleSource extends AvailableStatementOrder {
 			Value obj, Resource... contexts) throws QueryEvaluationException {
 		throw new UnsupportedOperationException(
 				"StatementOrder is not supported by this TripleSource: " + this.getClass().getName());
+	}
+
+	/**
+	 * Gets ordered statements for a physical statement pattern. Stores that can use optimizer metadata attached to the
+	 * statement pattern can override this method; other stores delegate to the value-only ordered API.
+	 *
+	 * @param statementPattern The logical statement pattern being evaluated.
+	 * @param order            The order in which the statements should be returned.
+	 * @param subj             A Resource specifying the subject, or <var>null</var> for a wildcard.
+	 * @param pred             A IRI specifying the predicate, or <var>null</var> for a wildcard.
+	 * @param obj              A Value specifying the object, or <var>null</var> for a wildcard.
+	 * @param contexts         The context(s) to get the statements from.
+	 * @return An ordered iterator over the relevant statements.
+	 * @throws QueryEvaluationException If the triple source failed to get the statements.
+	 */
+	@Experimental
+	default CloseableIteration<? extends Statement> getStatements(StatementPattern statementPattern,
+			StatementOrder order, Resource subj, IRI pred, Value obj, Resource... contexts)
+			throws QueryEvaluationException {
+		return getStatements(order, subj, pred, obj, contexts);
 	}
 
 	/**

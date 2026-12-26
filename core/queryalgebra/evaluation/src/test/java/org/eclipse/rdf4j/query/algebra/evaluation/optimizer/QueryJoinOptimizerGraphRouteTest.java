@@ -234,15 +234,21 @@ class QueryJoinOptimizerGraphRouteTest {
 		var root = new QueryRoot(join);
 		var invocation = new MapBindingSet();
 		invocation.addBinding("z", iri("outside"));
+		var matchingInvocation = new MapBindingSet();
+		matchingInvocation.addBinding("z", iri("inside"));
 		var expected = new ListBindingSet(List.of("s", "z"), iri("a"), iri("inside"));
-		assertThat(QueryResults.asList(strategy.precompile(root.clone()).evaluate(invocation)))
+		// The invocation binds z for the whole query, so a different z leaves no solution for ?s :q ?z. The sub-select
+		// does not project z, which hides it inside the sub-select only.
+		assertThat(QueryResults.asList(strategy.precompile(root.clone()).evaluate(invocation))).isEmpty();
+		assertThat(QueryResults.asList(strategy.precompile(root.clone()).evaluate(matchingInvocation)))
 				.containsExactly(expected);
 
 		var emptyInputRoot = root.clone();
 		var optimized = strategy.optimize(root, statistics, EMPTY);
 		var prepared = strategy.precompile(optimized);
 		assertThat(QueryResults.asList(prepared.evaluate(EMPTY))).containsExactly(expected);
-		assertThat(QueryResults.asList(prepared.evaluate(invocation))).containsExactly(expected);
+		assertThat(QueryResults.asList(prepared.evaluate(invocation))).isEmpty();
+		assertThat(QueryResults.asList(prepared.evaluate(matchingInvocation))).containsExactly(expected);
 
 		var emptyInputStatistics = directEntryStatistics();
 		var emptyInputStrategy = new DefaultEvaluationStrategy(source, null, null, 0, emptyInputStatistics);

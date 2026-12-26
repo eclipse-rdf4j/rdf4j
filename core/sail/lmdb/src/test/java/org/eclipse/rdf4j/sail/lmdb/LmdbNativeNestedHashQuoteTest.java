@@ -97,18 +97,19 @@ class LmdbNativeNestedHashQuoteTest {
 	@ValueSource(strings = { "irKernel", "irKernelInterpreted" })
 	void quotePricesTheHashJoinTheLoweringBuilds(String strategy) throws Exception {
 		SailRepository repository = open(false);
-		var root = verifyHash(observe(repository, ROOT, strategy), strategy, "root");
-		var nested = verifyHash(observe(repository, NESTED, strategy), strategy, "nested");
+		var root = verifyHash(repository, ROOT, strategy, "root");
+		var nested = verifyHash(repository, NESTED, strategy, "nested");
 		// The physical source counts are sampled. Both kernels use the very same inputs on this snapshot.
 		assertThat(nested).containsEntry("HASH_BUILD_ROW", root.get("HASH_BUILD_ROW"))
 				.containsEntry("HASH_PROBE", root.get("HASH_PROBE"));
 	}
 
-	private Map<String, Double> verifyHash(Observation observation, String strategy, String name) {
+	private Map<String, Double> verifyHash(SailRepository repository, String query, String strategy, String name) {
+		Observation observation = observe(repository, query, strategy);
 		assertThat(observation.hashJoinLowerings())
 				.as("fixture precondition: the hash join is legitimately admitted and lowered (%s)", name)
 				.isPositive();
-		String executedPath = metric(observation.telemetry(), "nativeExecutionPath");
+		String executedPath = rowQueryPath(observation, query);
 		assertThat(executedPath).isEqualTo(strategy);
 		Map<String, Map<String, Double>> quotes = quotedFeatures(observation.telemetry());
 		assertThat(quotes).as("quoted features by strategy\n%s", observation.telemetry()).containsKey(executedPath);
@@ -135,7 +136,7 @@ class LmdbNativeNestedHashQuoteTest {
 				+ "OPTIONAL { ?a ex:p3 ?l } }";
 		for (String query : List.of(ROOT, nested)) {
 			var observation = observe(repository, query, strategy);
-			assertThat(metric(observation.telemetry(), "nativeExecutionPath")).isEqualTo(strategy);
+			assertThat(rowQueryPath(observation, query)).isEqualTo(strategy);
 			assertThat(observation.hashJoinLowerings()).isZero();
 			assertThat(observation.rows()).hasSize(ROWS);
 			var quote = quotedFeatures(observation.telemetry()).get(strategy);
@@ -235,9 +236,22 @@ class LmdbNativeNestedHashQuoteTest {
 		return total;
 	}
 
-	private static String metric(String telemetry, String name) {
-		Matcher matcher = Pattern.compile(name + "=([^,\\s]+)").matcher(telemetry);
-		return matcher.find() ? matcher.group(1) : null;
+	/**
+	 * The strategy of the row query. An OPTIONAL makes projected names nullable, so the projection of the nested query
+	 * runs as an ordinary operator over the native rows and reports a path of its own first.
+	 */
+	private static String rowQueryPath(Observation observation, String query) {
+		Matcher matcher = Pattern.compile("nativeExecutionPath=([^,\\s]+)").matcher(observation.telemetry());
+		List<String> paths = new ArrayList<>();
+		while (matcher.find()) {
+			paths.add(matcher.group(1));
+		}
+		boolean optional = query.contains("OPTIONAL");
+		assertThat(paths).as("execution paths of %s", query).hasSize(optional ? 2 : 1);
+		if (optional) {
+			assertThat(paths.getFirst()).isEqualTo("nativeProjectionBoundary");
+		}
+		return paths.getLast();
 	}
 
 	/** Quoted feature counts of every strategy the selector priced for this dispatch. */

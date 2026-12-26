@@ -1,0 +1,516 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyExecutorLifecycleTest" time="27.922" tests="2" errors="0" skipped="0" failures="0" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118053303117_6.jar /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T05-33-02_363-jvmRun2 surefire-20261118053303117_1tmp surefire_1-20261118053303117_4tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbDeferredFilterBoundaryControlTest,LmdbDeferredFilterPlacerSoundnessTest,LmdbDeferredFrontierFeedbackTest,LmdbDeferredFrontierProviderViewTest,LmdbDeferredLearnedFeedbackRegressionTest,LmdbDeferredLegacyFeedbackTest,LmdbDeferredProviderFeedbackLifecycleTest,LmdbDeferredProviderRealQueryRegressionTest,LmdbDeferredSemiAntiFeedbackTest,LmdbDeferredStartupBoundaryRegressionTest,LmdbDeferredValueLookupsTest,LmdbDeleteInsertTest,LmdbDetachedPlanRefreshAssumptionTest,LmdbDetachedPlanningOwnershipTest,LmdbDevelopBaselineCompatibilityTest,LmdbDifferentialRegressionTest,LmdbDirectAdjacencyBootstrapTest,LmdbDirectAdjacencyBuildInterleavingTest,LmdbDirectAdjacencyCommitDeltaCaptureTest,LmdbDirectAdjacencyCommitDeltaSortTest,LmdbDirectAdjacencyCommitTest,LmdbDirectAdjacencyConcurrencyStressTest,LmdbDirectAdjacencyConsolidationTest,LmdbDirectAdjacencyEphemeralTest,LmdbDirectAdjacencyExecutorLifecycleTest,LmdbDirectAdjacencyIteratorTest,LmdbDirectAdjacencyMilestone5BootstrapTest,LmdbDirectAdjacencyMilestone6BootstrapTest,LmdbDirectAdjacencyOptionsTest,LmdbDirectAdjacencyPredicatePrefixRunCursorTest,LmdbDirectAdjacencyPrefixRunSeekTest,LmdbDirectAdjacencyQueryTest,LmdbDirectAdjacencyRecoveryTest,LmdbDirectAdjacencySnapshotTest,LmdbDirectAdjacencySpillSortIteratorTest,LmdbDirectAdjacencySupernodeKernelTest,LmdbDirectAdjacencyWindowedReadTest,LmdbDirectContinuationOwnershipTest,LmdbDirectDomainForeignWriterTest,LmdbDirectDomainStatisticsAdmissionTest,LmdbDisabledSketchCommitPersistenceTest,LmdbDiscoveryWitnessReplacementTest,LmdbDiscoveryWriterAdmissionRaceTest,LmdbDistinctCursorSkipContextTest,LmdbDistinctCursorSkipOverlayTest,LmdbDistinctCursorSkipSafeScopeTest,LmdbDistinctCursorSkipSuccessorTest,LmdbDistinctCursorSkipTest,LmdbDistinctStableOrderTest,LmdbDomainQualificationPublicationTest,LmdbDomainQualificationSyncReadinessTest,LmdbEarlyLegacyFileTest,LmdbEffectiveKindEntryTest,LmdbElectricalGridQueryTest,LmdbEmergencyProjectedDemandTest,LmdbEmptyCacheClearTest,LmdbEstimateAuditHarnessTest,LmdbEstimateAuditQueryCorpusTest,LmdbEstimationEngineTest,LmdbEstimatorArchitectureTest,LmdbEstimatorCommitModeFenceTest,LmdbEstimatorCommittedFailureFenceTest,LmdbEstimatorDirectorySymlinkTest,LmdbEstimatorPostCommitFenceTest,LmdbEstimatorPrecommitFenceTest,LmdbEstimatorPublicationAdmissionTest,LmdbEstimatorReadResourceContextTest,LmdbEstimatorRepeatedMarkerCommitTest,LmdbEstimatorReplayCommitFenceTest,LmdbEstimatorShutdownTest,LmdbEstimatorStatementSourceLockTest,LmdbEstimatorStorageAccessV2Test,LmdbEvaluationStatisticsMemoizationTest,LmdbEvaluationStrategyTest,LmdbExactFactExecutionContextTest,LmdbExactFilterProbeCacheTest,LmdbExactFiniteSurfaceCacheTest,LmdbExactIndexNativeTest,LmdbExactPopulationQualificationTest,LmdbExactPrefixRunCursorConcurrencyTest,LmdbExactProbeCacheDataRevisionTest,LmdbExecutorCleanupTest,LmdbExistsIntersectionQueryTest,LmdbExistsReferencedBindingsTest,LmdbExplicitRetirementAdmissionTest,LmdbExplicitRetirementFailureTest,LmdbExtensionFunctionCensusTest,LmdbExtensionFunctionParitySparqlTest,LmdbExtensionFunctionSparqlTest,LmdbExternalValueBoundaryTest,LmdbFactorizedBatchTest,LmdbFallbackAdjacencyBenchmarkTest,LmdbFallbackQuantityTransportTest,LmdbFanOutStatsTest,LmdbFeatureFlagsTest,LmdbFeedbackPublicationScopeTest,LmdbFeedbackSourceIdentityRegressionTest,LmdbFilterPlanningRevisionTruthTest,LmdbFilterProbeScanCapTest,LmdbFilterReadContextIdentityTest"/>
+    <property name="surefire.test.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/tmp/ff-M-pb_03/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/tmp/ff-M-pb_03"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118053303117_6.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/tmp/ff-M-pb_03/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/tmp/ff-M-pb_03/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="2"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/tmp/ff-M-pb_03/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+  </properties>
+  <testcase name="closedStoresWithBackgroundWorkDoNotAccumulate(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyExecutorLifecycleTest" time="15.921">
+    <system-out><![CDATA[PROBE_HEAP configuredMaxHeapBytes=134217728 effectiveMaxHeapBytes=134217728 assertionsEnabled=true
+05:34:10,768 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+05:34:10,769 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - No custom configurators were discovered as a service.
+05:34:10,769 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+05:34:10,769 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+05:34:10,770 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+05:34:10,795 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+05:34:10,795 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+05:34:10,821 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+05:34:10,824 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@9353778 - No contradictions in caller extraction instruction were detected
+05:34:10,825 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+05:34:10,825 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+05:34:10,828 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+05:34:10,846 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+05:34:10,846 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+05:34:10,846 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+05:34:10,847 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+05:34:10,847 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+05:34:10,847 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@6a28ffa4 - End of configuration.
+05:34:10,847 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@48ae9b55 - Registering current configuration as safe fallback point
+05:34:10,848 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 78 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x000001000125e000 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+05:34:11.497 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:11.860 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:12.323 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:12.795 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:13.148 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:13.598 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:13.998 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:14.461 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:14.981 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:15.566 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:16.203 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:16.813 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:17.213 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:17.709 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:18.069 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:18.418 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:18.852 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:19.117 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:19.482 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:19.855 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:20.211 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:20.576 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:20.980 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:21.359 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:21.767 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:22.163 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:22.550 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:22.934 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:23.435 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:23.846 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:24.217 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:24.642 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:25.140 [LmdbStore-PostReady] WARN  Frontier Statistics V2 cannot open; conventional estimates remain available
+java.lang.IllegalArgumentException: Frontier heap budget cannot admit the minimum bounded build profile
+	at org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildConfig.forBudgets(FrontierStatisticsBuildConfig.java:153)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8482)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+LIFECYCLE_PROBE_COMPLETE iterations=33 backgroundWork=true
+]]></system-out>
+  </testcase>
+  <testcase name="closedStoresWithNeverStartedExecutorsDoNotAccumulate(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyExecutorLifecycleTest" time="12.001">
+    <system-out><![CDATA[PROBE_HEAP configuredMaxHeapBytes=134217728 effectiveMaxHeapBytes=134217728 assertionsEnabled=true
+05:34:26,692 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+05:34:26,693 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - No custom configurators were discovered as a service.
+05:34:26,693 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+05:34:26,693 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+05:34:26,695 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b0/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+05:34:26,719 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+05:34:26,719 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+05:34:26,746 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+05:34:26,749 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@9353778 - No contradictions in caller extraction instruction were detected
+05:34:26,750 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+05:34:26,750 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+05:34:26,753 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+05:34:26,771 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+05:34:26,771 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+05:34:26,771 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+05:34:26,771 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+05:34:26,771 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+05:34:26,772 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@6a28ffa4 - End of configuration.
+05:34:26,772 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@48ae9b55 - Registering current configuration as safe fallback point
+05:34:26,773 |-INFO in ch.qos.logback.classic.util.ContextInitializer@63355449 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 79 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x00000f800125e000 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+05:34:28.810 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+org.eclipse.rdf4j.sail.InterruptedSailException: Interrupted while waiting for LMDB publication
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.checkPublicationAdmission(LmdbSailStore.java:6895)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.checkPublicationAdmission(LmdbSailStore.java:6885)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryOpenDomainReadView(LmdbSailStore.java:7156)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryOpenDomainMaintenanceReadView(LmdbSailStore.java:7080)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.openDomainMaintenanceReadView(LmdbSailStore.java:7035)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7828)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:32.186 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+org.eclipse.rdf4j.sail.InterruptedSailException: Interrupted while waiting for LMDB publication
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.checkPublicationAdmission(LmdbSailStore.java:6895)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.checkPublicationAdmission(LmdbSailStore.java:6885)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryOpenDomainReadView(LmdbSailStore.java:7156)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryOpenDomainMaintenanceReadView(LmdbSailStore.java:7080)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.openDomainMaintenanceReadView(LmdbSailStore.java:7035)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7828)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+05:34:32.475 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5352)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5343)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5334)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.scanDeferredRdfTermDomains(TripleStore.java:1700)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7830)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5573)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5350)
+	... 8 common frames omitted
+Caused by: java.lang.InterruptedException
+	at java.base/java.util.concurrent.locks.ReentrantLock$Sync.lockInterruptibly(ReentrantLock.java:160)
+	at java.base/java.util.concurrent.locks.ReentrantLock.lockInterruptibly(ReentrantLock.java:373)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5570)
+	... 9 common frames omitted
+05:34:38.022 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+org.eclipse.rdf4j.sail.InterruptedSailException: Interrupted while waiting for LMDB map growth
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.checkAdmission(LmdbSailStore.java:958)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.checkAdmission(LmdbSailStore.java:944)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.awaitViewAdmission(LmdbSailStore.java:874)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.registerView(LmdbSailStore.java:775)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryOpenDomainMaintenanceReadView(LmdbSailStore.java:7079)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.openDomainMaintenanceReadView(LmdbSailStore.java:7035)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7828)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+LIFECYCLE_PROBE_COMPLETE iterations=33 backgroundWork=false
+]]></system-out>
+  </testcase>
+</testsuite>

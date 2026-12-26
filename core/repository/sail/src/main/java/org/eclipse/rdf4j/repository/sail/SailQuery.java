@@ -19,11 +19,15 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
 import org.eclipse.rdf4j.http.client.QueryLoggingContext;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryOperationContext;
+import org.eclipse.rdf4j.query.QueryOperationDeadline;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -186,25 +190,48 @@ public abstract class SailQuery extends AbstractParserQuery {
 			timeout = getMaxExecutionTime();
 		}
 
-		TupleExpr tupleExpr = getParsedQuery().getTupleExpr().clone();
+		try (QueryOperationContext.Scope ignored = openQueryOperation(timeout);
+				InterruptingTimeLimit timeLimit = startEvaluationTimeLimit(timeout);
+				BlankNodeAllocationScope.Activation allocation = createBlankNodeAllocationScope().activate()) {
+			QueryOperationContext.throwIfDeadlineExpired();
+			TupleExpr tupleExpr = getParsedQuery().getTupleExpr().clone();
 
-		if (!(tupleExpr instanceof QueryRoot)) {
-			// Add a dummy root node to the tuple expressions to allow optimizers to modify the actual root node
-			tupleExpr = new QueryRoot(tupleExpr);
-		}
+			if (!(tupleExpr instanceof QueryRoot)) {
+				// Add a dummy root node to the tuple expressions to allow optimizers to modify the actual root node
+				tupleExpr = new QueryRoot(tupleExpr);
+			}
 
-		SailConnection sailCon = getConnection().getSailConnection();
-		try (BlankNodeAllocationScope.Activation ignored = createBlankNodeAllocationScope().activate()) {
+			QueryOperationDeadline deadline = QueryOperationContext.getDeadline().orElse(null);
+			QueryOperationContext.throwIfDeadlineExpired();
+			int remainingSeconds = deadline == null ? timeout : deadline.remainingSeconds();
+			SailConnection sailCon = getConnection().getSailConnection();
 			SlowQueryContextHolder.SlowQueryContext previous = beginSlowQueryContext(level, timeout);
 			try {
 				Explanation explanation = sailCon.explain(level, tupleExpr, getActiveDataset(), getBindings(),
-						getIncludeInferred(), timeout);
+						getIncludeInferred(), remainingSeconds);
+				if (level == Explanation.Level.Optimized) {
+					QueryOperationContext.throwIfDeadlineExpired();
+				}
 				return con.exposeValue(explanation, SailResultValueExtractor.EXPLANATIONS);
 			} finally {
 				SlowQueryContextHolder.restore(previous);
 			}
 		}
 
+	}
+
+	protected QueryOperationContext.Scope openQueryOperation() {
+		return openQueryOperation(getMaxExecutionTime());
+	}
+
+	private QueryOperationContext.Scope openQueryOperation(int timeoutSeconds) {
+		QueryOperationDeadline deadline;
+		if (timeoutSeconds > 0) {
+			deadline = QueryOperationDeadline.after(timeoutSeconds, TimeUnit.SECONDS);
+		} else {
+			deadline = QueryOperationContext.getDeadline().orElse(null);
+		}
+		return deadline == null ? null : QueryOperationContext.open(deadline);
 	}
 
 	private Query.QueryType getQueryType() {

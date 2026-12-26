@@ -1,0 +1,8 @@
+core/queryalgebra/evaluation whole module, before (wt-e) vs after (working tree), 2026-11-19
+[ERROR] Tests run: 7703, Failures: 123, Errors: 54, Skipped: 0
+[ERROR] Tests run: 7709, Failures: 123, Errors: 53, Skipped: 0
+classes 423 cases 7709 red now 176 red base(same cases) 177
+green->red 0
+red->green 1
+  R2G OptimizerRuleCatalogTest 1
+new red (not in base) 0

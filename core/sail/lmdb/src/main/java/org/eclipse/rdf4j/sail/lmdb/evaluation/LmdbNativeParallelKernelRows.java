@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.Queue;
@@ -414,7 +415,8 @@ final class LmdbNativeParallelKernelRows {
 					LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), bindings, row);
 			try {
 				scanPartitions = row.source.planRootScanPartitions(quad[0], quad[1], quad[2], quad[3],
-						LmdbNativeParallelPipelines.rangePartitionTarget(desiredWorkers, totalWork));
+						LmdbNativeParallelPipelines.rangePartitionTarget(desiredWorkers, totalWork),
+						bindings.scanSites[rootScan].selectedAccess());
 			} catch (IOException e) {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);
@@ -616,8 +618,13 @@ final class LmdbNativeParallelKernelRows {
 		AtomicBoolean cancelled = new AtomicBoolean();
 		// Stopping this group must not cancel the enclosing query or a later fallback.
 		NativeCancellationToken workerCancellation = new NativeCancellationToken(row.cancellation);
+		WorkerFailures failures = new WorkerFailures(failure, cancelled, workerCancellation);
 		CountDownLatch startup = new CountDownLatch(threads);
 		NativeExecutionContext.WorkerTasks tasks = new NativeExecutionContext.WorkerTasks(threads, reservation::close);
+		SyntheticValueSource filterScope = row.evaluationScope();
+		if (filterScope != null) {
+			filterScope.executionContext().registerFilterWorkers(tasks);
+		}
 		LmdbFusedSipFactorizedRuntime.Session fusedParent = LmdbFusedSipFactorizedRuntime.currentOrNull();
 		LmdbNativeProbeDeadline probeParent = LmdbNativeProbeDeadline.currentOrNull();
 		boolean dictionaryInput = rank != null || lowered.bindings.mayReadDictionary();
@@ -642,18 +649,7 @@ final class LmdbNativeParallelKernelRows {
 						} finally {
 							sources[workerIndex] = null;
 						}
-					}, problem -> {
-						Throwable primary = failure.get();
-						if (primary == null && failure.compareAndSet(null, problem)) {
-							primary = problem;
-						} else {
-							primary = failure.get();
-						}
-						if (primary != problem) {
-							primary.addSuppressed(problem);
-						}
-						stopWorkers(cancelled, workerCancellation);
-					})) {
+					}, failures::cleanup)) {
 						try {
 							activateWorkerContext(worker, replayContext, activationFailure);
 							try (var dictionaryReader = dictionaryInput ? source.openWorkerDictionaryReader() : null;
@@ -668,12 +664,10 @@ final class LmdbNativeParallelKernelRows {
 								NativeExecutionPhaseEvent.kernelInput(lowered.kernel, lowered.bindings,
 										row.cancellation);
 								runWorker(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, source,
-										row, workerCancellation,
-										workerRanges, scanQueue, output, kernelFactory, failure, ownerCancellation,
-										cancelled,
-										composedQueue, firstArm, morselFactory,
-										startup,
-										startupReported, replayContext, ranking, workerIndex, donation);
+										row, workerCancellation, workerRanges, scanQueue, output, kernelFactory,
+										failure, failures, ownerCancellation, cancelled, composedQueue, firstArm,
+										morselFactory, startup, startupReported, replayContext, ranking, workerIndex,
+										donation);
 								if (failure.get() == null && !cancelled.get()) {
 									inputPhases.complete();
 								}
@@ -684,7 +678,7 @@ final class LmdbNativeParallelKernelRows {
 								if (problem == KernelQueryCancelledException.INSTANCE) {
 									problem = new QueryEvaluationException("parallel kernel worker failed", problem);
 								}
-								failure.compareAndSet(null, problem);
+								failures.escaping(problem);
 							}
 							stopWorkers(cancelled, workerCancellation);
 						} finally {
@@ -695,19 +689,16 @@ final class LmdbNativeParallelKernelRows {
 					}
 				}));
 			} catch (RuntimeException | Error problem) {
-				failure.compareAndSet(null, problem);
-				stopWorkers(cancelled, workerCancellation);
+				failures.execution(problem);
 				for (int remaining = w; remaining < threads; remaining++) {
 					try {
 						sources[remaining].close();
 					} catch (RuntimeException | Error cleanup) {
-						if (cleanup != problem) {
-							problem.addSuppressed(cleanup);
-						}
+						failures.cleanup(cleanup);
 					} finally {
 						sources[remaining] = null;
 						startup.countDown();
-						tasks.countDown();
+						tasks.countDown(problem);
 					}
 				}
 				break;
@@ -715,7 +706,7 @@ final class LmdbNativeParallelKernelRows {
 		}
 		if (emit.mods.orderKeys != null) {
 			return startOrdered(lowered, sources, threads, row, reservation, emit, distinctAuthority, output, failure,
-					ownerCancellation, cancelled, workerCancellation, tasks, workerMemory);
+					failures, ownerCancellation, cancelled, workerCancellation, tasks, workerMemory);
 		}
 		Page first = null;
 		int endedWorkers = 0;
@@ -734,20 +725,22 @@ final class LmdbNativeParallelKernelRows {
 			}
 		}
 		if (row.cancellation.isCancellationRequested() || ownerCancellation.get() != null) {
-			abandon(sources, reservation, tasks, cancelled, workerCancellation, coordinatorInterruption != null);
+			abandon(sources, reservation, tasks, failures, cancelled, workerCancellation,
+					coordinatorInterruption != null);
 			if (workerMemory != null) {
 				workerMemory.close();
 			}
-			rethrowWorkerFailureBeforeCancellation(failure.get(), coordinatorInterruption);
+			rethrowWorkerFailureBeforeCancellation(failures.selected(), coordinatorInterruption);
 			row.cancellation.check();
 			throw ownerCancellation.get();
 		}
 		if (first == null && (failure.get() != null || coordinatorInterruption != null)) {
-			abandon(sources, reservation, tasks, cancelled, workerCancellation, coordinatorInterruption != null);
+			abandon(sources, reservation, tasks, failures, cancelled, workerCancellation,
+					coordinatorInterruption != null);
 			if (workerMemory != null) {
 				workerMemory.close();
 			}
-			Throwable problem = retainCoordinatorInterruption(failure.get(), coordinatorInterruption);
+			Throwable problem = retainCoordinatorInterruption(failures.selected(), coordinatorInterruption);
 			LmdbNativeJaninoCodegen.rethrowValidationFailure(problem);
 			if (problem instanceof Error) {
 				throw (Error) problem;
@@ -764,8 +757,8 @@ final class LmdbNativeParallelKernelRows {
 		}
 		PARALLEL_RUNS.incrementAndGet();
 		return new ParallelKernelRowCursor(row, lowered.bindings.columnEngineSlots, sources, reservation, output,
-				failure, ownerCancellation, cancelled, workerCancellation, tasks, threads, first, endedWorkers, emit,
-				distinctAuthority, workerMemory);
+				failure, failures, ownerCancellation, cancelled, workerCancellation, tasks, threads, first,
+				endedWorkers, emit, distinctAuthority, workerMemory);
 	}
 
 	private static void activateWorkerContext(NativeExecutionContext.WorkerTasks.Task worker,
@@ -827,20 +820,18 @@ final class LmdbNativeParallelKernelRows {
 		cancelled.set(true);
 	}
 
-	/** Cancels the worker group pre-handoff and releases every resource; close failures surface as errors only. */
+	/** Cancels and joins pre-handoff workers; the caller selects the settled body and cleanup failures together. */
 	private static void abandon(NativeLmdbQuerySource.ParallelSource[] sources,
 			LmdbNativeParallelPipelines.TaskReservation reservation, NativeExecutionContext.WorkerTasks tasks,
-			AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
+			WorkerFailures failures, AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 			boolean interrupted) {
 		stopWorkers(cancelled, workerCancellation);
 		awaitTasks(tasks);
 		Throwable cleanupFailure = LmdbNativeParallelPipelines.closeSources(sources, tasks.cleanupFailure());
+		failures.cleanup(cleanupFailure);
 		reservation.close();
 		if (interrupted) {
 			Thread.currentThread().interrupt();
-		}
-		if (cleanupFailure instanceof Error) {
-			throw (Error) cleanupFailure;
 		}
 	}
 
@@ -854,7 +845,8 @@ final class LmdbNativeParallelKernelRows {
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			LmdbNativeParallelPipelines.TaskReservation reservation, Emit emit, NativeTermAuthority distinctAuthority,
 			ArrayBlockingQueue<Page> output,
-			AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
+			AtomicReference<Throwable> failure, WorkerFailures failures,
+			AtomicReference<RuntimeException> ownerCancellation,
 			AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 			NativeExecutionContext.WorkerTasks tasks,
 			Reservation workerMemory) {
@@ -880,25 +872,26 @@ final class LmdbNativeParallelKernelRows {
 			}
 		}
 		if (row.cancellation.isCancellationRequested() || ownerCancellation.get() != null) {
-			abandon(sources, reservation, tasks, cancelled, workerCancellation, coordinatorInterruption != null);
+			abandon(sources, reservation, tasks, failures, cancelled, workerCancellation,
+					coordinatorInterruption != null);
 			if (workerMemory != null) {
 				workerMemory.close();
 			}
-			rethrowWorkerFailureBeforeCancellation(failure.get(), coordinatorInterruption);
+			rethrowWorkerFailureBeforeCancellation(failures.selected(), coordinatorInterruption);
 			row.cancellation.check();
 			throw ownerCancellation.get();
 		}
 		if (failure.get() != null || coordinatorInterruption != null
 				|| totalRows > Integer.MAX_VALUE / Math.max(stride, 1)) {
 			if (failure.get() == null && coordinatorInterruption == null) {
-				failure.compareAndSet(null,
-						new LmdbNativeKernelPartitions.ParallelKernelDecline("ordered-result-too-large"));
+				failures.execution(new LmdbNativeKernelPartitions.ParallelKernelDecline("ordered-result-too-large"));
 			}
-			abandon(sources, reservation, tasks, cancelled, workerCancellation, coordinatorInterruption != null);
+			abandon(sources, reservation, tasks, failures, cancelled, workerCancellation,
+					coordinatorInterruption != null);
 			if (workerMemory != null) {
 				workerMemory.close();
 			}
-			Throwable problem = retainCoordinatorInterruption(failure.get(), coordinatorInterruption);
+			Throwable problem = retainCoordinatorInterruption(failures.selected(), coordinatorInterruption);
 			LmdbNativeJaninoCodegen.rethrowValidationFailure(problem);
 			if (problem instanceof Error) {
 				throw (Error) problem;
@@ -908,6 +901,8 @@ final class LmdbNativeParallelKernelRows {
 		}
 		awaitTasks(tasks);
 		Throwable cleanupFailure = LmdbNativeParallelPipelines.closeSources(sources, tasks.cleanupFailure());
+		failures.cleanup(cleanupFailure);
+		cleanupFailure = failures.ownedCleanup();
 		reservation.close();
 		if (workerMemory != null) {
 			// per-worker tables are gone with their kernel instances; the replicas' charge releases here
@@ -960,7 +955,7 @@ final class LmdbNativeParallelKernelRows {
 			Queue<long[]> ranges,
 			Queue<LmdbRootScanPartition> scanQueue,
 			ArrayBlockingQueue<Page> output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
-			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
+			WorkerFailures failures, AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
 			Queue<Morsel> composedQueue, Morsel firstArm,
 			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> morselFactory,
 			CountDownLatch startup, AtomicBoolean startupReported,
@@ -985,9 +980,12 @@ final class LmdbNativeParallelKernelRows {
 		LmdbNativeKernelScanner scanner = null;
 		JaninoKernel prefetchedKernel = null;
 		LmdbNativeKernelHooks hooks = null;
+		boolean allRangesExhausted = true;
+		boolean assignedInputDrained = false;
 		RowState residualRow = null;
 		var keyWindows = donation == null ? null : new KeyWindowCursor(donation, source);
 		Throwable primaryFailure = null;
+		Throwable kernelCloseFailure = null;
 		try {
 			if (!NativeRowSeeder.seed(workerRow.slots, consumerRow.layout, consumerRow.base, source)) {
 				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("worker-seed-unavailable");
@@ -1037,6 +1035,9 @@ final class LmdbNativeParallelKernelRows {
 					throw new LmdbNativeKernelPartitions.ParallelKernelDecline("worker-seed-unavailable");
 				}
 				residualRow.recomputeBoundMask();
+				for (int i = 0; i < forkedResiduals.length; i++) {
+					forkedResiduals[i] = forkedResiduals[i].open(residualRow);
+				}
 			}
 			// A streamed cursor cannot fall back once any worker has published a page. Complete every fallible worker
 			// acquisition, including the first kernel construction, before allowing any worker to execute. A decline in
@@ -1073,6 +1074,7 @@ final class LmdbNativeParallelKernelRows {
 				} else if (rootScan >= 0) {
 					scanPartition = scanQueue.poll();
 					if (scanPartition == null) {
+						assignedInputDrained = true;
 						break;
 					}
 				} else if (keyWindows != null) {
@@ -1083,6 +1085,7 @@ final class LmdbNativeParallelKernelRows {
 				} else {
 					range = ranges.poll();
 					if (range == null) {
+						assignedInputDrained = true;
 						break;
 					}
 				}
@@ -1144,7 +1147,18 @@ final class LmdbNativeParallelKernelRows {
 						}
 					}
 				} finally {
-					kernel.close();
+					try {
+						allRangesExhausted &= kernel.filterInputExhausted();
+					} finally {
+						try {
+							kernel.close();
+						} catch (RuntimeException | Error cleanup) {
+							// Publish cleanup independently before a body/control resumes unwinding. In
+							// particular a suppression-disabled control cannot carry this occurrence.
+							kernelCloseFailure = addCloseFailure(kernelCloseFailure, cleanup);
+							failures.cleanup(cleanup);
+						}
+					}
 				}
 				if (keyWindows != null) {
 					// The whole key window has completed, including its continuation and output handoff.
@@ -1161,6 +1175,7 @@ final class LmdbNativeParallelKernelRows {
 				offer(output, Page.END, failure, cancelled, workerRow.cancellation);
 			}
 		} catch (KernelQueryCancelledException cancelledByQuery) {
+			primaryFailure = cancelledByQuery;
 			boolean scopeOwned = replayContext.ownsCancellation(cancelledByQuery.origin());
 			if (cancelledByQuery.getSuppressed().length != 0
 					|| !(workerRow.cancellation.owns(cancelledByQuery) || scopeOwned)) {
@@ -1168,7 +1183,7 @@ final class LmdbNativeParallelKernelRows {
 						? new QueryEvaluationException("parallel kernel worker failed", cancelledByQuery)
 						: cancelledByQuery;
 				primaryFailure = retained;
-				failure.compareAndSet(null, retained);
+				failures.execution(retained);
 				stopWorkers(cancelled, workerCancellation);
 				throw retained;
 			}
@@ -1178,14 +1193,14 @@ final class LmdbNativeParallelKernelRows {
 			stopWorkers(cancelled, workerCancellation);
 		} catch (IOException | InterruptedException | RuntimeException | Error problem) {
 			primaryFailure = problem;
-			failure.compareAndSet(null, problem);
+			failures.execution(problem);
 			stopWorkers(cancelled, workerCancellation);
 			throw problem;
 		} finally {
 			if (startupReported.compareAndSet(false, true)) {
 				startup.countDown();
 			}
-			Throwable closeFailure = null;
+			Throwable closeFailure = kernelCloseFailure;
 			try {
 				if (keyWindows != null) {
 					if (cancelled.get()) {
@@ -1194,11 +1209,28 @@ final class LmdbNativeParallelKernelRows {
 					keyWindows.close();
 				}
 			} catch (RuntimeException | Error problem) {
-				closeFailure = problem;
+				closeFailure = addCloseFailure(closeFailure, problem);
 			}
 			try {
 				if (prefetchedKernel != null) {
 					prefetchedKernel.close();
+				}
+			} catch (RuntimeException | Error problem) {
+				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			boolean complete = primaryFailure == null && assignedInputDrained && allRangesExhausted;
+			try {
+				if (hooks != null) {
+					hooks.closeFilters(complete);
+				}
+			} catch (RuntimeException | Error problem) {
+				closeFailure = addCloseFailure(closeFailure, problem);
+			}
+			try {
+				if (complete && forkedResiduals != null) {
+					for (NativeBooleanFilter filter : forkedResiduals) {
+						filter.inputExhausted();
+					}
 				}
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
@@ -1210,7 +1242,7 @@ final class LmdbNativeParallelKernelRows {
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
 			}
-			closeFailure = LmdbNativeKernelBindings.closeAdjacencies(views, closeFailure);
+			closeFailure = addCloseFailure(closeFailure, LmdbNativeKernelBindings.closeAdjacencies(views, null));
 			try {
 				if (probe != null) {
 					probe.close();
@@ -1228,13 +1260,6 @@ final class LmdbNativeParallelKernelRows {
 			try {
 				if (forkedHooks != null) {
 					LmdbNativeKernelPartitions.closeForkedHooks(forkedHooks, null);
-				}
-			} catch (RuntimeException | Error problem) {
-				closeFailure = addCloseFailure(closeFailure, problem);
-			}
-			try {
-				if (hooks != null) {
-					hooks.closeState();
 				}
 			} catch (RuntimeException | Error problem) {
 				closeFailure = addCloseFailure(closeFailure, problem);
@@ -1259,27 +1284,109 @@ final class LmdbNativeParallelKernelRows {
 			if (physical != null) {
 				physical.done();
 			}
-			Throwable retainedFailure = closeFailure == null ? primaryFailure
-					: addCloseFailure(primaryFailure, closeFailure);
-			if (primaryFailure == null || retainedFailure != primaryFailure) {
-				rethrowCloseFailure(retainedFailure);
+			// Provisional cancellation leaves invocations incomplete, while an owned cleanup failure
+			// must still veto feedback from a subsequently selected fallback.
+			if (closeFailure != null && workerRow.evaluationScope() != null) {
+				workerRow.evaluationScope().executionContext().filterFailure();
+			}
+			failures.cleanup(closeFailure);
+			if (primaryFailure == null) {
+				rethrowCloseFailure(closeFailure);
 			}
 		}
 	}
 
 	private static Throwable addCloseFailure(Throwable failure, Throwable problem) {
-		if (failure == null) {
-			return problem;
+		return LmdbNativeParallelKernelAggregate.addCloseFailure(failure, problem);
+	}
+
+	/**
+	 * Failure provenance for this worker group. The existing atomic signal remains the row-loop stop check; only
+	 * exceptional recording and terminal selection take this monitor. Cleanup can publish first while a different
+	 * worker is still in a source call, so it must not occupy the initiating body-error slot.
+	 */
+	private static final class WorkerFailures {
+		private final AtomicReference<Throwable> signal;
+		private final AtomicBoolean cancelled;
+		private final NativeCancellationToken workerCancellation;
+		private Throwable executionFailure;
+		private Throwable control;
+		private Throwable cleanupFailure;
+		private IdentityHashMap<Throwable, Boolean> recorded;
+
+		WorkerFailures(AtomicReference<Throwable> signal, AtomicBoolean cancelled,
+				NativeCancellationToken workerCancellation) {
+			this.signal = signal;
+			this.cancelled = cancelled;
+			this.workerCancellation = workerCancellation;
 		}
-		if (failure != problem) {
-			for (Throwable existing : failure.getSuppressed()) {
-				if (existing == problem) {
-					return failure;
-				}
+
+		synchronized void execution(Throwable problem) {
+			if (problem == null) {
+				return;
 			}
-			failure.addSuppressed(problem);
+			if (LmdbNativeParallelKernelAggregate.isWorkerControl(problem)) {
+				if (control == null) {
+					control = problem;
+				}
+				// A generated kernel can already have attached real cleanup while a control unwinds.
+				// Preserve that provenance rather than allowing it to beat a later real body failure.
+				cleanupFailure = addCloseFailure(cleanupFailure,
+						LmdbNativeParallelKernelAggregate.realFailureInControlGraph(problem));
+			} else {
+				executionFailure = addCloseFailure(executionFailure, problem);
+			}
+			record(problem);
+			stop(problem);
 		}
-		return failure;
+
+		synchronized void cleanup(Throwable problem) {
+			if (problem == null) {
+				return;
+			}
+			cleanupFailure = addCloseFailure(cleanupFailure, problem);
+			record(problem);
+			stop(problem);
+		}
+
+		synchronized void escaping(Throwable problem) {
+			// The enclosing scope sees propagated bodies and local cleanup too. Their originating sites
+			// already chose the provenance; do not turn a rethrown cleanup into a new execution failure.
+			if (!contains(problem)) {
+				execution(problem);
+			}
+		}
+
+		synchronized Throwable selected() {
+			return addCloseFailure(executionFailure != null ? executionFailure : control, cleanupFailure);
+		}
+
+		synchronized Throwable ownedCleanup() {
+			// Ordered startup checks cleanup separately before handing off its materialized result.
+			// A control cannot hide an actual owned cleanup failure.
+			return cleanupFailure == null ? null : addCloseFailure(control, cleanupFailure);
+		}
+
+		synchronized Throwable cleanupFailure() {
+			return cleanupFailure;
+		}
+
+		private void stop(Throwable problem) {
+			// Publish the reason before a peer can observe the stop flag and unwind with a control singleton.
+			signal.compareAndSet(null, problem);
+			stopWorkers(cancelled, workerCancellation);
+		}
+
+		private void record(Throwable problem) {
+			if (recorded == null) {
+				recorded = new IdentityHashMap<>();
+			}
+			recorded.put(problem, Boolean.TRUE);
+		}
+
+		private boolean contains(Throwable problem) {
+			return recorded != null && recorded.containsKey(problem);
+		}
 	}
 
 	private static void rethrowCloseFailure(Throwable failure) {
@@ -1472,6 +1579,7 @@ final class LmdbNativeParallelKernelRows {
 		private final LmdbNativeParallelPipelines.TaskReservation reservation;
 		private final ArrayBlockingQueue<Page> output;
 		private final AtomicReference<Throwable> failure;
+		private final WorkerFailures failures;
 		private final AtomicReference<RuntimeException> ownerCancellation;
 		private final AtomicBoolean cancelled;
 		private final NativeCancellationToken workerCancellation;
@@ -1490,7 +1598,8 @@ final class LmdbNativeParallelKernelRows {
 
 		ParallelKernelRowCursor(RowState row, int[] columnSlots, NativeLmdbQuerySource.ParallelSource[] sources,
 				LmdbNativeParallelPipelines.TaskReservation reservation, ArrayBlockingQueue<Page> output,
-				AtomicReference<Throwable> failure, AtomicReference<RuntimeException> ownerCancellation,
+				AtomicReference<Throwable> failure, WorkerFailures failures,
+				AtomicReference<RuntimeException> ownerCancellation,
 				AtomicBoolean cancelled, NativeCancellationToken workerCancellation,
 				NativeExecutionContext.WorkerTasks tasks,
 				int threads,
@@ -1504,6 +1613,7 @@ final class LmdbNativeParallelKernelRows {
 			this.reservation = reservation;
 			this.output = output;
 			this.failure = failure;
+			this.failures = failures;
 			this.ownerCancellation = ownerCancellation;
 			this.cancelled = cancelled;
 			this.workerCancellation = workerCancellation;
@@ -1573,23 +1683,24 @@ final class LmdbNativeParallelKernelRows {
 				activeIndex = 0;
 				Throwable problem = failure.get();
 				if (problem != null) {
-					Throwable retained = KernelRuntime.closeResource((AutoCloseable) () -> close(false),
-							workerFailure(problem));
-					throwFailure(retained);
+					close(false);
+					throwSettledFailure();
 				}
 				Page page = output.poll();
 				if (page == null) {
 					if (endedWorkers == threads) {
-						// every worker signalled END after its last page, so the queue cannot refill
-						close();
+						// END precedes finally: settlement and its failure must be observed before EOF.
+						close(false);
+						throwSettledFailure();
 						return false;
 					}
 					try {
 						page = output.poll(50, TimeUnit.MILLISECONDS);
 					} catch (InterruptedException e) {
 						Thread.currentThread().interrupt();
-						close();
-						throw new IOException(e);
+						failures.execution(new IOException(e));
+						close(false);
+						throwSettledFailure();
 					}
 					if (page == null) {
 						continue;
@@ -1615,7 +1726,7 @@ final class LmdbNativeParallelKernelRows {
 				LmdbNativeProbeDeadline.poll(0);
 			} catch (RuntimeException | Error problem) {
 				Throwable cancellation = KernelRuntime.closeResource((AutoCloseable) () -> close(false), problem);
-				Throwable workerProblem = failure.get();
+				Throwable workerProblem = failures.selected();
 				if (workerProblem != null) {
 					Throwable workerFailure = workerFailure(workerProblem);
 					// Closing drains the workers, so a failure can be published after cancellation was observed.
@@ -1627,6 +1738,7 @@ final class LmdbNativeParallelKernelRows {
 							addCloseFailure(workerFailure, cleanup);
 						}
 					}
+					markFailureReported();
 					throwFailure(workerFailure);
 				}
 				throwFailure(cancellation);
@@ -1654,14 +1766,46 @@ final class LmdbNativeParallelKernelRows {
 			throw new IOException("parallel kernel pipeline failed", problem);
 		}
 
+		private volatile boolean failureReported;
+
+		private void markFailureReported() {
+			if (!tasks.isCleanupOwnerThread()) {
+				failureReported = true;
+			}
+		}
+
+		private void throwSettledFailure() throws IOException {
+			Throwable problem = failures.selected();
+			if (problem == null) {
+				return;
+			}
+			markFailureReported();
+			throwFailure(problem);
+		}
+
+		private void throwUnreportedSettledFailure() {
+			Throwable problem = failures.selected();
+			if (failureReported || problem == null) {
+				return;
+			}
+			// Workers have already filtered this cursor's local stop. Closing without another next() must
+			// still deliver an independent body/control failure, together with its owned cleanup failures.
+			markFailureReported();
+			NativeContextClosingIteration.throwFailure(problem);
+		}
+
 		@Override
 		public void close() {
 			close(true);
 		}
 
-		private void close(boolean reportWorkerFailure) {
+		private void close(boolean reportFailure) {
 			if (closed) {
 				awaitTasks(tasks);
+				failures.cleanup(tasks.cleanupFailure());
+				if (reportFailure) {
+					throwUnreportedSettledFailure();
+				}
 				return;
 			}
 			closed = true;
@@ -1675,26 +1819,13 @@ final class LmdbNativeParallelKernelRows {
 			output.clear();
 			active = null;
 			Throwable cleanupFailure = LmdbNativeParallelPipelines.closeSources(sources, tasks.cleanupFailure());
+			failures.cleanup(cleanupFailure);
 			reservation.close();
 			if (workerMemory != null) {
 				workerMemory.close();
 			}
-			Throwable workerProblem = failure.get();
-			if (reportWorkerFailure && workerProblem != null) {
-				Throwable reported = workerFailure(workerProblem);
-				if (cleanupFailure != null && cleanupFailure != workerProblem) {
-					addCloseFailure(reported, cleanupFailure);
-				}
-				if (!(reported instanceof RuntimeException) && !(reported instanceof Error)) {
-					reported = new QueryEvaluationException("parallel kernel worker failed", reported);
-				}
-				rethrowCloseFailure(reported);
-			}
-			if (cleanupFailure instanceof RuntimeException) {
-				throw (RuntimeException) cleanupFailure;
-			}
-			if (cleanupFailure instanceof Error) {
-				throw (Error) cleanupFailure;
+			if (reportFailure) {
+				throwUnreportedSettledFailure();
 			}
 		}
 	}

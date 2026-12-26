@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.model.util.Values.iri;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -89,6 +91,31 @@ public class BindingSetAssignmentInlinerTest extends QueryOptimizerTest {
 		ArbitraryLengthPath path = (ArbitraryLengthPath) join.getRightArg();
 		assertThat(path.getObjectVar().getName()).isEqualTo("z");
 		assertThat(path.getObjectVar().getValue()).isEqualTo(iri("urn:z1"));
+	}
+
+	/**
+	 * A result position of a tuple function joins the function's cell with the row's own binding, and a cell the
+	 * function leaves unbound keeps that binding. With the value folded in, the position would be one the function has
+	 * to produce, and a single VALUES row would answer differently from the same row among several.
+	 */
+	@Test
+	public void aTupleFunctionResultPositionKeepsItsVariable() {
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("argument", iri("urn:argument"));
+		row.addBinding("result", iri("urn:result"));
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("argument", "result"));
+		values.setBindingSets(List.of(row));
+		TupleFunctionCall call = new TupleFunctionCall();
+		call.setURI("urn:function");
+		call.addArg(Var.of("argument"));
+		call.addResultVar(Var.of("result"));
+		QueryRoot root = new QueryRoot(new Join(values, call));
+
+		getOptimizer().optimize(root, new SimpleDataset(), EmptyBindingSet.getInstance());
+
+		assertThat(((Var) call.getArgs().get(0)).getValue()).isEqualTo(iri("urn:argument"));
+		assertThat(call.getResultVars().get(0).hasValue()).isFalse();
 	}
 
 	@Test

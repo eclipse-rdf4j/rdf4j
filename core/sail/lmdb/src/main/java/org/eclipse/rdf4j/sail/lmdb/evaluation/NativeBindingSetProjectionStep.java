@@ -16,23 +16,24 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.IntSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.algebra.MultiProjection;
+import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
-import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Semantic native projection over an already-native BindingSet producer. */
@@ -43,9 +44,17 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	private final String[] sourceNames;
 	private final String[] targetNames;
 	private final boolean includeAllParentBindings;
+	private final Projection projection;
+	private final QueryEvaluationContext context;
 
 	NativeBindingSetProjectionStep(QueryEvaluationStep arg, Projection projection) {
+		this(arg, projection, new QueryEvaluationContext.Minimal((org.eclipse.rdf4j.query.Dataset) null));
+	}
+
+	NativeBindingSetProjectionStep(QueryEvaluationStep arg, Projection projection, QueryEvaluationContext context) {
 		this.arg = arg;
+		this.projection = projection;
+		this.context = context;
 		var elements = projection.getProjectionElemList().getElements();
 		this.sourceNames = new String[elements.size()];
 		this.targetNames = new String[elements.size()];
@@ -54,7 +63,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 			sourceNames[i] = element.getName();
 			targetNames[i] = element.getProjectionAlias().orElse(element.getName());
 		}
-		this.includeAllParentBindings = !isOuterProjection(projection);
+		this.includeAllParentBindings = ProjectionIterator.hasEnclosingProjection(projection, context);
 	}
 
 	private NativeBindingSetProjectionStep(QueryEvaluationStep arg, NativeBindingSetProjectionStep original) {
@@ -62,6 +71,8 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		this.sourceNames = original.sourceNames;
 		this.targetNames = original.targetNames;
 		this.includeAllParentBindings = original.includeAllParentBindings;
+		this.projection = original.projection;
+		this.context = original.context;
 	}
 
 	/** A total, one-to-one projection can preserve order and cardinality while these sort bindings stay unchanged. */
@@ -82,6 +93,11 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 			}
 		}
 		return rewriteInput(rewrite);
+	}
+
+	/** The row this projection hands to an ORDER BY above it, for one row of an invocation without input. */
+	BindingSet orderInputRow(BindingSet source) {
+		return project(source, EmptyBindingSet.getInstance(), sourceNames, targetNames, includeAllParentBindings);
 	}
 
 	/** Projection emits one row per input and can wrap an already ordered and sliced child. */
@@ -130,8 +146,9 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 					evidence = null;
 					break;
 				}
-				NativePhysicalOutputEvidence.Column previous = assignments.putIfAbsent(targetNames[index], column);
-				if (previous != null && !previous.equals(column)) {
+				NativePhysicalOutputEvidence.Column value = column.expressionValue();
+				NativePhysicalOutputEvidence.Column previous = assignments.putIfAbsent(targetNames[index], value);
+				if (previous != null && !previous.equals(value)) {
 					evidence = null;
 					break;
 				}
@@ -169,9 +186,13 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		if (requiresPhysicalResults()) {
 			return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 		}
-		CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
-		return new ProjectionIteration(delegate, bindings, sourceNames, targetNames, includeAllParentBindings,
-				NativeExecutionContextCarrier.contextOf(delegate));
+		BindingSet input = ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, bindings, context);
+		MapBindingSet.CompactLayout targets = compactTargets(bindings, targetNames, includeAllParentBindings);
+		return NativeResultSteps.mapBindings(NativeResultSteps.evaluate(arg, input, demand),
+				source -> targets == null
+						? project(source, bindings, sourceNames, targetNames, includeAllParentBindings)
+						: projectCompact(source, bindings, sourceNames, targetNames, includeAllParentBindings,
+								targets));
 	}
 
 	@Override
@@ -197,6 +218,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	@Override
 	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns,
 			NativeRowDemand demand) {
+		BindingSet input = ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, bindings, context);
 		NativeResultCursor delegate;
 		if (arg instanceof NativeResultStep nativeStep) {
 			Set<String> inputs = new HashSet<>();
@@ -205,9 +227,9 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 					inputs.add(sourceNames[index]);
 				}
 			}
-			delegate = nativeStep.evaluateProjectedNative(bindings, inputs, demand);
+			delegate = nativeStep.evaluateProjectedNative(input, inputs, demand);
 		} else {
-			delegate = NativeResultSteps.open(arg, bindings);
+			delegate = NativeResultSteps.open(arg, input);
 		}
 		Map<String, Integer> indices = new LinkedHashMap<>();
 		if (includeAllParentBindings) {
@@ -220,22 +242,48 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		return NativeResultSteps.map(delegate, source -> {
 			NativeResultCell[] cells = new NativeResultCell[schema.size()];
 			for (int index = 0; index < cells.length; index++) {
-				Value value = includeAllParentBindings ? bindings.getValue(schema.name(index)) : null;
-				cells[index] = value == null ? NativeResultCell.unbound() : NativeResultCell.term(value);
+				cells[index] = includeAllParentBindings ? NativeResultCell.fromBinding(bindings, schema.name(index))
+						: NativeResultCell.unbound();
 			}
 			for (int index = 0; index < sourceNames.length; index++) {
 				NativeResultCell cell = source.cell(sourceNames[index]);
-				if (!includeAllParentBindings && cell.state() != NativeResultCell.State.BOUND) {
-					Value parent = bindings.getValue(sourceNames[index]);
-					if (parent != null) {
-						cell = NativeResultCell.term(parent);
-					}
+				if (cell.state() != NativeResultCell.State.BOUND
+						&& !source.provenance().origin.isLocal(sourceNames[index])) {
+					Value value = !includeAllParentBindings ? bindings.getValue(sourceNames[index]) : null;
+					cell = value == null ? NativeResultCell.unbound() : NativeResultCell.term(value);
 				}
-				if (cell.state() == NativeResultCell.State.BOUND) {
-					cells[indices.get(targetNames[index])] = cell;
+				// Every occurrence writes or removes its target, including later missing duplicate aliases.
+				cells[indices.get(targetNames[index])] = cell.state() == NativeResultCell.State.BOUND
+						? cell
+						: NativeResultCell.unbound();
+			}
+			BindingSetOrigin origin = source.provenance().origin;
+			java.util.HashSet<String> fallback = new java.util.HashSet<>();
+			for (String name : sourceNames) {
+				if (source.cell(name).state() != NativeResultCell.State.BOUND && !origin.isLocal(name)
+						&& bindings.hasBinding(name)) {
+					fallback.add(name);
 				}
 			}
-			return new NativeResultRow(schema, cells);
+			if (!fallback.isEmpty()) {
+				origin = BindingSetOrigin.overlay(origin, BindingSetOrigin.of(bindings), fallback);
+			}
+			origin = BindingSetOrigin.projected(origin, sourceNames, targetNames,
+					BindingSetOrigin.of(includeAllParentBindings ? bindings
+							: org.eclipse.rdf4j.query.impl.EmptyBindingSet.getInstance()));
+			java.util.HashSet<String> absent = new java.util.HashSet<>();
+			for (String target : targetNames) {
+				if (cells[indices.get(target)].state() != NativeResultCell.State.BOUND
+						&& origin.parameterValue(target) != null) {
+					absent.add(target);
+				}
+			}
+			GraphFrameBindings graphs = includeAllParentBindings ? GraphFrameBindings.from(bindings)
+					: GraphFrameBindings.EMPTY;
+			for (String target : targetNames) {
+				graphs = graphs.without(target);
+			}
+			return new NativeResultRow(schema, cells, new NativeRowProvenance(origin.producing(absent), graphs));
 		});
 	}
 
@@ -249,17 +297,6 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		LmdbNativeStrategyPreview.inspect(arg, demand);
 	}
 
-	private static boolean isOuterProjection(QueryModelNode node) {
-		QueryModelNode ancestor = node;
-		while (ancestor.getParentNode() != null) {
-			ancestor = ancestor.getParentNode();
-			if (ancestor instanceof Projection || ancestor instanceof MultiProjection) {
-				return false;
-			}
-		}
-		return true;
-	}
-
 	@Override
 	public String nativePhysicalPlan() {
 		String inner = arg instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
@@ -267,121 +304,11 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		return "NativeProjection(arg=" + inner + ")";
 	}
 
-	private static final class ProjectionIteration
-			implements CloseableIteration<BindingSet>, CooperativeCancellation, NativeExecutionContextCarrier,
-			BufferedIteration {
-
-		private final CloseableIteration<BindingSet> delegate;
-		private final BindingSet parentBindings;
-		private final String[] sourceNames;
-		private final String[] targetNames;
-		private final boolean includeAllParentBindings;
-		private final NativeExecutionContext executionContext;
-		private final NativeExecutionContext.Lease lease;
-		/** See {@link NativeBindingSetProjectionStep#compactTargets}; null when rows are projected one by one. */
-		private final MapBindingSet.CompactLayout compactTargets;
-		private final Value[] parentValues;
-		private boolean closed;
-
-		private ProjectionIteration(CloseableIteration<BindingSet> delegate, BindingSet parentBindings,
-				String[] sourceNames, String[] targetNames, boolean includeAllParentBindings,
-				NativeExecutionContext executionContext) {
-			this.delegate = delegate;
-			this.parentBindings = parentBindings;
-			this.sourceNames = sourceNames;
-			this.targetNames = targetNames;
-			this.includeAllParentBindings = includeAllParentBindings;
-			this.executionContext = executionContext;
-			this.lease = NativeExecutionContextCarrier.retain(delegate);
-			compactTargets = compactTargets(parentBindings, targetNames, includeAllParentBindings);
-			parentValues = compactTargets == null ? null
-					: parentValues(parentBindings, sourceNames, includeAllParentBindings);
-		}
-
-		/** A projected row is computed from its source row alone, so the source's count holds here too. */
-		@Override
-		public IntSupplier bufferedRowsSource() {
-			return BufferedIteration.bufferedRowsSource(delegate);
-		}
-
-		@Override
-		public boolean hasNext() {
-			if (closed) {
-				return false;
-			}
-			try {
-				boolean result = delegate.hasNext();
-				if (!result) {
-					close();
-				}
-				return result;
-			} catch (RuntimeException | Error e) {
-				try {
-					close();
-				} catch (RuntimeException | Error cleanup) {
-					if (cleanup != e) {
-						e.addSuppressed(cleanup);
-					}
-				}
-				throw e;
-			}
-		}
-
-		@Override
-		public BindingSet next() {
-			if (closed) {
-				throw new NoSuchElementException();
-			}
-			try {
-				BindingSet source = delegate.next();
-				return compactTargets != null ? projectCompact(source, sourceNames, parentValues, compactTargets)
-						: project(source, parentBindings, sourceNames, targetNames, includeAllParentBindings);
-			} catch (RuntimeException | Error e) {
-				try {
-					close();
-				} catch (RuntimeException | Error cleanup) {
-					if (cleanup != e) {
-						e.addSuppressed(cleanup);
-					}
-				}
-				throw e;
-			}
-		}
-
-		@Override
-		public void remove() {
-			throw new UnsupportedOperationException();
-		}
-
-		@Override
-		public void close() {
-			if (!closed) {
-				closed = true;
-				NativeExecutionContextCarrier.closeWithLease(delegate, lease);
-			}
-		}
-
-		@Override
-		public boolean requestCancellation() {
-			if (closed || !(delegate instanceof CooperativeCancellation cancellation)) {
-				return false;
-			}
-			return cancellation.requestCancellation();
-		}
-
-		@Override
-		public NativeExecutionContext executionContext() {
-			return executionContext;
-		}
-	}
-
-	/**
-	 * The targets as one projection shared by every row, or null when {@link #project} decides a row's binding order
-	 * row by row: with parent bindings in front of the targets, or with a target that is named twice.
-	 */
+	/** A shared layout applies when only distinct projection targets contribute to the output mapping. */
 	static MapBindingSet.CompactLayout compactTargets(BindingSet parentBindings, String[] targetNames,
 			boolean includeAllParentBindings) {
-		if (includeAllParentBindings && !parentBindings.isEmpty()) {
+		if (includeAllParentBindings
+				&& (!parentBindings.isEmpty() || GraphFrameBindings.from(parentBindings) != GraphFrameBindings.EMPTY)) {
 			return null;
 		}
 		for (int i = 1; i < targetNames.length; i++) {
@@ -394,54 +321,47 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		return new MapBindingSet.CompactLayout(targetNames);
 	}
 
-	/** The parent's value for each source name, which {@link #project} uses where a row binds none. */
-	static Value[] parentValues(BindingSet parentBindings, String[] sourceNames, boolean includeAllParentBindings) {
-		Value[] values = new Value[sourceNames.length];
-		if (!includeAllParentBindings) {
-			for (int i = 0; i < sourceNames.length; i++) {
-				values[i] = parentBindings.getValue(sourceNames[i]);
-			}
-		}
-		return values;
-	}
-
-	/** {@link #project} for {@link #compactTargets}: the bound targets in their order, in one shared projection. */
-	static BindingSet projectCompact(BindingSet source, String[] sourceNames, Value[] parentValues,
-			MapBindingSet.CompactLayout targets) {
+	static BindingSet projectCompact(BindingSet source, BindingSet parentBindings, String[] sourceNames,
+			String[] targetNames, boolean includeAllParentBindings, MapBindingSet.CompactLayout targets) {
+		BindingSetOrigin origin = BindingSetOrigin.of(source);
 		Value[] values = new Value[sourceNames.length];
 		int bound = 0;
 		for (int i = 0; i < values.length; i++) {
-			Value value = source.getValue(sourceNames[i]);
-			if (value == null) {
-				value = parentValues[i];
-			}
+			Value value = projectedValue(source, parentBindings, sourceNames[i], includeAllParentBindings,
+					origin);
 			if (value != null) {
 				values[i] = value;
 				bound++;
 			}
 		}
-		return targets.snapshot(values, bound);
+		MutableBindingSet result = BindingSetOrigin.mutable(targets.snapshot(values, bound));
+		BindingSetOrigin.set(result, BindingSetOrigin.projected(source, sourceNames, targetNames, parentBindings,
+				includeAllParentBindings, result));
+		return result;
 	}
 
 	static BindingSet project(BindingSet source, BindingSet parentBindings, String[] sourceNames, String[] targetNames,
 			boolean includeAllParentBindings) {
-		MapBindingSet result = new MapBindingSet(parentBindings.size() + targetNames.length);
-		if (includeAllParentBindings) {
-			for (Binding binding : parentBindings) {
-				result.setBinding(binding);
-			}
-		}
+		QueryBindingSet result = includeAllParentBindings ? new QueryBindingSet(parentBindings) : new QueryBindingSet();
+		BindingSetOrigin origin = BindingSetOrigin.of(source);
 		for (int i = 0; i < sourceNames.length; i++) {
-			Value value = source.getValue(sourceNames[i]);
-			if (!includeAllParentBindings && value == null) {
-				value = parentBindings.getValue(sourceNames[i]);
-			}
+			Value value = projectedValue(source, parentBindings, sourceNames[i], includeAllParentBindings,
+					origin);
 			if (value != null) {
-				// A later bound duplicate target replaces its value without changing insertion order. An unbound
-				// occurrence contributes nothing and therefore cannot erase the earlier value.
 				result.setBinding(targetNames[i], value);
+			} else {
+				result.removeBinding(targetNames[i]);
 			}
 		}
+		BindingSetOrigin.set(result, BindingSetOrigin.projected(source, sourceNames, targetNames, parentBindings,
+				includeAllParentBindings, result));
 		return result;
+	}
+
+	private static Value projectedValue(BindingSet source, BindingSet parentBindings, String name,
+			boolean includeAllParentBindings, BindingSetOrigin origin) {
+		Value value = source.getValue(name);
+		return value == null && !includeAllParentBindings && !origin.isLocal(name) ? parentBindings.getValue(name)
+				: value;
 	}
 }

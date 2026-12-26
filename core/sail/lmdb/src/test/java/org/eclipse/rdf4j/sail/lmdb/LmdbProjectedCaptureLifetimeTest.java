@@ -20,6 +20,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -47,17 +49,48 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** The live connection wrapper owns source handles through capture, even when its public result is closed. */
 @Timeout(30)
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbProjectedCaptureLifetimeTest {
+	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
 
+	/**
+	 * The default search stops on the clock after a few milliseconds for so short a query. How many alternatives it
+	 * prices by then depends on how warm the JVM is, so on the tests that ran before in the same fork. At a fixed price
+	 * of one nanosecond per unit of work it does not stop early, and like the complete search it always prices the
+	 * pattern joined with a relation of stored values.
+	 */
 	@ParameterizedTest
-	@ValueSource(ints = { 0, 1024 })
-	void compactOutputReusesCommittedBytesWithinTheValueCacheEpoch(int cacheSize, @TempDir Path directory)
-			throws IOException {
+	@CsvSource({ "0, auto", "1024, auto", "0, exact", "1024, exact" })
+	void compactOutputReusesCommittedBytesWithinTheValueCacheEpoch(int cacheSize, String plannerMode,
+			@TempDir Path directory) throws Exception {
+		String previousMode = System.setProperty(PLANNER_MODE, plannerMode);
+		String previousPrice = System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, "1");
+		try {
+			assertCompactOutputReusesCommittedBytes(cacheSize, directory);
+		} finally {
+			restoreProperty(PLANNER_MODE, previousMode);
+			restoreProperty(PLANNING_NANOS_PER_WORK_UNIT, previousPrice);
+		}
+	}
+
+	private static void restoreProperty(String name, String previous) {
+		if (previous == null) {
+			System.clearProperty(name);
+		} else {
+			System.setProperty(name, previous);
+		}
+	}
+
+	private static void assertCompactOutputReusesCommittedBytes(int cacheSize, Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setValueCacheSize(cacheSize);
@@ -70,6 +103,9 @@ class LmdbProjectedCaptureLifetimeTest {
 		try (var connection = repository.getConnection()) {
 			connection.add(subject, predicate, object);
 			var query = connection.prepareTupleQuery("SELECT ?o WHERE { ?s <urn:capture:property> ?o }");
+			// Both evaluations run in the same state of the store: no start-up maintenance is left.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 20, TimeUnit.SECONDS);
+			store.values.recordReader = Thread.currentThread();
 			store.values.watchedId = store.values.getId(object);
 			for (int attempt = 0; attempt < 2; attempt++) {
 				try (var rows = query.evaluate()) {
@@ -77,7 +113,11 @@ class LmdbProjectedCaptureLifetimeTest {
 					var row = assertInstanceOf(Utf8BindingSet.class, rows.next());
 					assertEquals(object, row.getValue("o"));
 					assertFalse(rows.hasNext());
-					assertEquals(attempt == 0 || cacheSize == 0 ? attempt + 1 : 1, store.values.recordReads);
+					assertEquals(attempt == 0 || cacheSize == 0 ? attempt + 1 : 1, store.values.recordReads(false),
+							store.values::describeRecordReads);
+					// Without a mapped statistics view the planner can price the pattern joined with all stored values
+					// of ?s or of ?o. It counts the rows of that join by ID and must not read the values.
+					assertEquals(0, store.values.recordReads(true), store.values::describeRecordReads);
 				}
 			}
 			connection.clear();
@@ -228,8 +268,11 @@ class LmdbProjectedCaptureLifetimeTest {
 				var row = reading.get(10, TimeUnit.SECONDS);
 				assertInstanceOf(NativeProjectedBindingSet.class, row);
 				assertEquals(2, store.values.captures.get(), "closing cannot pull another row speculatively");
-				assertEquals(batchCapture ? 1 : 0, store.values.batchLookupAttempts.get(),
-						"a paused batch must hand off to scalar capture once its value scope closes");
+				// Closing the result only defers the retirement of its source: the value scope stays open until the
+				// admitted capture has finished, so the paused batch completes both projected handles (the subject
+				// and the payload) itself instead of handing the second one to the scalar capture.
+				assertEquals(batchCapture ? 2 : 0, store.values.batchLookupAttempts.get(),
+						"the admitted batch finishes its row under the still-open value scope");
 				for (var binding : row) {
 					assertInstanceOf(ValueStoreRevision.Lazy.class,
 							((LmdbValue) binding.getValue()).getValueStoreRevision());
@@ -286,9 +329,9 @@ class LmdbProjectedCaptureLifetimeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> values = new CapturingValueStore(valueDirectory,
 							valueProperties, valueConfig),
 					TripleStore::new);
@@ -306,14 +349,38 @@ class LmdbProjectedCaptureLifetimeTest {
 		private volatile boolean pauseFirstCapture;
 		private boolean batchCapture = true;
 		private long watchedId;
-		private int recordReads;
+		private Thread recordReader;
+		/** The stack of each counted read, in order: a count alone does not tell which code read the record. */
+		private final List<StackTraceElement[]> recordReads = new ArrayList<>();
 
 		@Override
 		protected ByteBuffer id2data(ByteBuffer buffer, long id) {
-			if (watchedId != 0 && watchedId == id) {
-				recordReads++;
+			// Background maintenance may read the same record; only the evaluating thread's reads are the contract.
+			if (watchedId != 0 && watchedId == id && Thread.currentThread() == recordReader) {
+				recordReads.add(recordReader.getStackTrace());
 			}
 			return super.id2data(buffer, id);
+		}
+
+		/** The reads made while the query was planned, or the reads made by its evaluation. */
+		private long recordReads(boolean planning) {
+			return recordReads.stream()
+					.filter(stack -> planning == Arrays.stream(stack)
+							.anyMatch(frame -> LmdbQueryOptimizerPipeline.class.getName()
+									.equals(frame.getClassName())))
+					.count();
+		}
+
+		private String describeRecordReads() {
+			var description = new StringBuilder("Reads of the projected record by the evaluating thread:");
+			for (int read = 0; read < recordReads.size(); read++) {
+				description.append("\nread ")
+						.append(read + 1)
+						.append(Arrays.stream(recordReads.get(read))
+								.map(frame -> "\n\tat " + frame)
+								.collect(Collectors.joining()));
+			}
+			return description.toString();
 		}
 
 		private CapturingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)

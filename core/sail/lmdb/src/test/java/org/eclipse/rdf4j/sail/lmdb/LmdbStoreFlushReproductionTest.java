@@ -539,6 +539,8 @@ class LmdbStoreFlushReproductionTest {
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
+			// The start-up worker publishes native commits of its own after init(); the test counts commits.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.addSailChangedListener(event -> notifications.incrementAndGet());
 			try (RepositoryConnection seedWriter = repository.getConnection()) {
 				seedWriter.begin(IsolationLevels.SNAPSHOT);
@@ -2304,9 +2306,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);
@@ -2329,9 +2331,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);

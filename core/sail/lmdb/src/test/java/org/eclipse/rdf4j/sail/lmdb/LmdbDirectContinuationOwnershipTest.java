@@ -458,9 +458,9 @@ class LmdbDirectContinuationOwnershipTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg),
 					(dir, props, cfg, values) -> triples = new FaultyTripleStore(dir, props, cfg, values));
 		}

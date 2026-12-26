@@ -1,0 +1,603 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="226.712" tests="28" errors="1" skipped="0" failures="7" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118064132651_5.jar /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T06-41-26_997-jvmRun2 surefire-20261118064132651_1tmp surefire_0-20261118064132651_3tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbEstimatorPublicationAdmissionTest,LmdbGenericActualSourceFilterAdmissionTest,LmdbGenericPreboundLearnedFilterCompositionTest,LmdbLazyNamespaceTest,LmdbNativeDistinctDemandQuoteTest,LmdbNativeIndexedCountParityTest,LmdbNativeKernelDeclineCensusTest,LmdbNativeOffersLifecycleTest,LmdbPhysicalReadCompositionTest,LmdbPredicateObjectDomainIndexTest,LmdbStoreMultiRepoTest,LmdbTypeMatrixTest"/>
+    <property name="surefire.test.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118064132651_5.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="2"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository"/>
+  </properties>
+  <testcase name="delegateCloseFailureIsIdempotentAndReleasesGuard(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.417">
+    <failure message="Delegate close failure must not retain a native reader reservation ==&gt; expected: &lt;127&gt; but was: &lt;126&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: Delegate close failure must not retain a native reader reservation ==> expected: <127> but was: <126>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:601)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.delegateCloseFailureIsIdempotentAndReleasesGuard(LmdbEstimatorPublicationAdmissionTest.java:578)
+]]></failure>
+    <system-out><![CDATA[06:42:49.355 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-16793603534447604234/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-16793603534447604234/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.776">
+    <failure message="A fresh explicit rebuild must scan both statements after the captured scope closes ==&gt; expected: &lt;2&gt; but was: &lt;0&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: A fresh explicit rebuild must scan both statements after the captured scope closes ==> expected: <2> but was: <0>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(LmdbEstimatorPublicationAdmissionTest.java:845)
+]]></failure>
+    <system-out><![CDATA[06:42:50.015 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-4051232998028210451/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7905)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 9 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="ordinaryConnectionReadScopeBorrowsItsUnboundViewForEstimatorLookup(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="3.876">
+    <system-out><![CDATA[06:42:50.801 [main] WARN  tried to remove unknown connection object from store.
+06:42:50.857 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-5314792080929302728/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-5314792080929302728/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorDefersBeforeAdmissionForUnborrowableOwnerContexts(UnborrowableOwnerContext, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="2.807">
+    <system-out><![CDATA[06:42:56.726 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.io.IOException: Interrupted while awaiting dictionary publication
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14050)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7984)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.lang.InterruptedException
+	at java.base/java.lang.Object.wait0(Native Method)
+	at java.base/java.lang.Object.wait(Object.java:391)
+	at java.base/java.lang.Object.wait(Object.java:353)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14047)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorDefersBeforeAdmissionForUnborrowableOwnerContexts(UnborrowableOwnerContext, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.717">
+    <system-out><![CDATA[06:42:58.186 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.io.IOException: Interrupted while awaiting dictionary publication
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14050)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7984)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.lang.InterruptedException
+	at java.base/java.lang.Object.wait0(Native Method)
+	at java.base/java.lang.Object.wait(Object.java:391)
+	at java.base/java.lang.Object.wait(Object.java:353)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14047)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorDefersBeforeAdmissionForUnborrowableOwnerContexts(UnborrowableOwnerContext, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.819"/>
+  <testcase name="estimatorDefersBeforeAdmissionForUnborrowableOwnerContexts(UnborrowableOwnerContext, Path)[4]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.905">
+    <system-out><![CDATA[06:43:00.323 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.io.IOException: Interrupted while awaiting dictionary publication
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14050)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7984)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.lang.InterruptedException
+	at java.base/java.lang.Object.wait0(Native Method)
+	at java.base/java.lang.Object.wait(Object.java:391)
+	at java.base/java.lang.Object.wait(Object.java:353)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14047)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.36">
+    <error message="org.eclipse.rdf4j.sail.SailException: LMDB store transaction active" type="org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSourceException"><![CDATA[org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSourceException: org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.deferredEstimatorStatementSource(LmdbSailStore.java:8934)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$GuardedEstimatorStatementSource.getStatements(LmdbSailStore.java:8804)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.borrowedParentAdmissionDefersOnContentionAndRemainsUsable(LmdbEstimatorPublicationAdmissionTest.java:436)
+Caused by: org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+	... 3 more
+]]></error>
+    <system-out><![CDATA[06:43:00.663 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-11688828191232395552/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-11688828191232395552/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="synchronousFreshSourceProgressesAfterGuardContention(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.417">
+    <system-out><![CDATA[06:43:01.025 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.io.IOException: LMDB store is closing
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.registerFrontierAdmissionWait(LmdbSailStore.java:8250)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.reserveFrontierReaders(LmdbSailStore.java:8322)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.admitFrontierReaders(LmdbSailStore.java:8372)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeFrontierStatisticsAfterReady(LmdbSailStore.java:8496)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeOptionalPlanningStatistics(LmdbSailStore.java:8226)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7662)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+]]></system-out>
+  </testcase>
+  <testcase name="delegateConstructionFailuresReleaseAdmissionAndGuard(DelegatedFailure, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.365"/>
+  <testcase name="delegateConstructionFailuresReleaseAdmissionAndGuard(DelegatedFailure, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.866"/>
+  <testcase name="emptyCapturedContextDefersWithoutCreatingAnotherReadView(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="2.006"/>
+  <testcase name="owningPublicationSourceCallDefersAndPublicationCompletes(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="2.081">
+    <system-out><![CDATA[06:43:05.884 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12382514657685475672/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12382514657685475672/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="singletonCapturedContextBorrowsParentViewAcrossNestedScope(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.177">
+    <failure message="Borrowing a captured TripleStore view must not reserve another reader slot ==&gt; expected: &lt;125&gt; but was: &lt;126&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: Borrowing a captured TripleStore view must not reserve another reader slot ==> expected: <125> but was: <126>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:601)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.lambda$singletonCapturedContextBorrowsParentViewAcrossNestedScope$1(LmdbEstimatorPublicationAdmissionTest.java:944)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest$1.getStatements(LmdbEstimatorPublicationAdmissionTest.java:1455)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$GuardedEstimatorStatementSource.getStatements(LmdbSailStore.java:8815)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.singletonCapturedContextBorrowsParentViewAcrossNestedScope(LmdbEstimatorPublicationAdmissionTest.java:962)
+]]></failure>
+    <system-out><![CDATA[06:43:07.626 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.io.IOException: Interrupted while awaiting dictionary publication
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14050)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7984)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.lang.InterruptedException
+	at java.base/java.lang.Object.wait0(Native Method)
+	at java.base/java.lang.Object.wait(Object.java:391)
+	at java.base/java.lang.Object.wait(Object.java:353)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.awaitDomainIdentityReady(ValueStore.java:14047)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="realConnectionCallbackFailureRestoresReadResourcesAndAllowsLaterLookup(CallbackFailure, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.465">
+    <system-out><![CDATA[06:43:08.515 [main] WARN  tried to remove unknown connection object from store.
+]]></system-out>
+  </testcase>
+  <testcase name="realConnectionCallbackFailureRestoresReadResourcesAndAllowsLaterLookup(CallbackFailure, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.333">
+    <system-out><![CDATA[06:43:09.799 [main] WARN  tried to remove unknown connection object from store.
+]]></system-out>
+  </testcase>
+  <testcase name="synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="20.095">
+    <failure message="The holder&apos;s borrowed source read must acquire the native guard ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: The holder's borrowed source read must acquire the native guard ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(LmdbEstimatorPublicationAdmissionTest.java:379)
+]]></failure>
+    <system-out><![CDATA[06:43:17.074 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:18.080 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:19.085 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:20.091 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:21.096 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:22.101 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:23.106 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:24.110 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:25.116 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:26.120 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:27.124 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:28.128 [main] WARN  Waiting for join estimator persist executor to terminate
+06:43:29.134 [main] WARN  Waiting for join estimator persist executor to terminate
+]]></system-out>
+  </testcase>
+  <testcase name="observedIterationFailureRestoresItsReadResourceContext(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.662">
+    <system-out><![CDATA[06:43:30.906 [main] WARN  tried to remove unknown connection object from store.
+]]></system-out>
+  </testcase>
+  <testcase name="capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="0.356">
+    <system-out><![CDATA[06:43:31.557 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-25188921136605214/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-25188921136605214/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:317)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="capturedParentSurvivesEstimatorDelegateFailureAndSupportsLaterLookup(CallbackFailure, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.253"/>
+  <testcase name="capturedParentSurvivesEstimatorDelegateFailureAndSupportsLaterLookup(CallbackFailure, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="4.302"/>
+  <testcase name="callbackAdmissionDefersEstimatorAndStillAllowsDescendantReadView(Path)" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="1.173">
+    <system-out><![CDATA[06:43:38.221 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-2660819113329680656/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-2660819113329680656/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="9.386">
+    <failure message="the estimator must identify the thread opening its native snapshot ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+]]></failure>
+    <system-out><![CDATA[06:43:46.440 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-6829448633326754769/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7905)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 9 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="11.283">
+    <failure message="the estimator must identify the thread opening its native snapshot ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+]]></failure>
+    <system-out><![CDATA[06:43:58.726 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+org.eclipse.rdf4j.sail.InterruptedSailException: Interrupted while waiting for LMDB map growth
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.checkAdmission(LmdbSailStore.java:958)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.acquireWriter(LmdbSailStore.java:1122)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.tryAcquireWriterLease(LmdbSailStore.java:6774)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7842)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[3]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="6.637">
+    <failure message="the estimator must identify the thread opening its native snapshot ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+]]></failure>
+    <system-out><![CDATA[06:44:04.877 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b2/tmp/ff-G-r3/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-9332213540463247654/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7905)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 9 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path, TestReporter)[1]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="27.332"/>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path, TestReporter)[2]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="53.581"/>
+  <testcase name="estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path, TestReporter)[3]" classname="org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest" time="69.215">
+    <system-out><![CDATA[06:45:33.661 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:34.664 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:35.667 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:36.670 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:37.675 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:38.680 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:39.683 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:40.688 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:41.693 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:42.698 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:43.699 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:44.705 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:45.707 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:46.711 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:47.714 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:48.719 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:49.723 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:50.728 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:51.730 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:52.732 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:53.735 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:54.739 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:55.743 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:56.746 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:57.750 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:58.755 [main] WARN  Waiting for join estimator persist executor to terminate
+06:45:59.761 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:00.766 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:01.771 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:02.773 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:03.775 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:04.776 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:05.783 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:06.787 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:07.787 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:08.794 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:09.801 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:10.809 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:11.812 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:12.818 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:13.825 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:14.829 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:15.839 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:16.842 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:17.851 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:18.854 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:19.860 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:20.862 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:21.866 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:22.872 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:23.877 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:24.880 [main] WARN  Waiting for join estimator persist executor to terminate
+06:46:25.885 [main] WARN  Waiting for join estimator persist executor to terminate
+]]></system-out>
+  </testcase>
+</testsuite>

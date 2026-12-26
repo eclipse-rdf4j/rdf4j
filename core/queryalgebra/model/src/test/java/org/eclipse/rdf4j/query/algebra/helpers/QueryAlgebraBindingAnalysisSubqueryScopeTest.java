@@ -55,21 +55,52 @@ class QueryAlgebraBindingAnalysisSubqueryScopeTest {
 	}
 
 	@Test
-	void existsProjectionSubqueryRetainsGuaranteedCorrelatedBindings() {
+	void existsProjectionSubqueryRetainsGuaranteedCorrelatedBindingsOfProjectedNames() {
 		StatementPattern outerPattern = pattern("s", "p", "x");
 		Filter correlatedFilter = filter(pattern("z", "q", "v"), "x");
-		Projection subquery = projection(correlatedFilter, "z");
+		Projection subquery = projectionOf(correlatedFilter, "z", "x");
 		Filter root = new Filter(outerPattern, new Exists(subquery));
 
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(root, Set.of());
 		QueryAlgebraBindingAnalysis.ReadOnlyContext filterInput = analysis.contextAt(correlatedFilter);
 
 		assertThat(analysis.bindingState(Var.of("x"), filterInput))
-				.as("EXISTS forwards the current row through its projected subquery")
+				.as("EXISTS forwards the current row to the names that its subquery projects")
 				.isEqualTo(QueryAlgebraBindingAnalysis.BindingState.BOUND);
 		assertThat(filterInput.guaranteedNames()).contains("x");
 		assertThat(filterInput.externalValues()).doesNotContainKey("x");
 		assertThat(filterInput.externalGuaranteedNames()).doesNotContain("x");
+	}
+
+	@Test
+	void existsProjectionSubqueryDoesNotGuaranteeNamesItHides() {
+		Filter correlatedFilter = filter(pattern("z", "q", "v"), "x");
+		Projection subquery = projection(correlatedFilter, "z");
+		Filter root = new Filter(pattern("s", "p", "x"), new Exists(subquery));
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(root, Set.of());
+
+		QueryAlgebraBindingAnalysis.ReadOnlyContext projectionInput = analysis.contextAt(subquery);
+		QueryAlgebraBindingAnalysis.ReadOnlyContext filterInput = analysis.contextAt(correlatedFilter);
+		assertThat(projectionInput.guaranteedNames()).contains("x", "s");
+		assertThat(filterInput.guaranteedNames())
+				.as("the current row supplies neither ?x nor ?s inside a subquery that projects only ?z")
+				.doesNotContain("x", "s");
+		assertThat(analysis.bindingState(Var.of("x"), filterInput))
+				.isEqualTo(QueryAlgebraBindingAnalysis.BindingState.POSSIBLY_BOUND);
+	}
+
+	@Test
+	void requestValueIsVisibleInAnExistsSubqueryThatDoesNotProjectItsName() {
+		Value fixed = SimpleValueFactory.getInstance().createLiteral(1);
+		Filter correlatedFilter = filter(pattern("z", "q", "v"), "x");
+		Filter root = new Filter(pattern("s", "p", "o"), new Exists(projection(correlatedFilter, "z")));
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(root,
+				bindings("x", fixed));
+
+		QueryAlgebraBindingAnalysis.ReadOnlyContext filterInput = analysis.contextAt(correlatedFilter);
+		assertThat(analysis.bindingState(Var.of("x"), filterInput))
+				.isEqualTo(QueryAlgebraBindingAnalysis.BindingState.BOUND);
+		assertThat(filterInput.fixedValues()).containsEntry("x", fixed);
 	}
 
 	@Test
@@ -257,7 +288,7 @@ class QueryAlgebraBindingAnalysisSubqueryScopeTest {
 	@Test
 	void optionalSubqueryInsideExistsRetainsOuterRowButExcludesOptionalLeftRow() {
 		Filter correlatedFilter = filter(new SingletonSet(), "entry");
-		Projection optionalSubquery = projection(correlatedFilter, "z");
+		Projection optionalSubquery = projectionOf(correlatedFilter, "z", "entry");
 		LeftJoin optional = new LeftJoin(pattern("a", "b", "left"), optionalSubquery);
 		Filter root = new Filter(pattern("s", "p", "entry"), new Exists(optional));
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(root, Set.of());
@@ -418,6 +449,14 @@ class QueryAlgebraBindingAnalysisSubqueryScopeTest {
 
 	private static Projection projection(TupleExpr argument, String projectedName) {
 		return new Projection(argument, new ProjectionElemList(new ProjectionElem(projectedName)), true);
+	}
+
+	private static Projection projectionOf(TupleExpr argument, String... projectedNames) {
+		ProjectionElemList elements = new ProjectionElemList();
+		for (String name : projectedNames) {
+			elements.addElement(new ProjectionElem(name));
+		}
+		return new Projection(argument, elements, true);
 	}
 
 	private static Projection projection(TupleExpr argument, String sourceName, String projectedName) {

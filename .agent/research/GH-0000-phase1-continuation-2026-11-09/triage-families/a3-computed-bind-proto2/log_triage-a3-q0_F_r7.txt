@@ -1,0 +1,433 @@
+Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)
+Maven home: /opt/homebrew/Cellar/maven/3.10.0/libexec
+Java version: 27.0.1, vendor: Azul Systems, Inc., runtime: /Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu
+Default locale: en_US, platform encoding: UTF-8, time zone: Europe/Oslo
+OS name: "mac os x", version: "26.7.2", arch: "aarch64", family: "mac"
+[INFO] Scanning for projects...
+[INFO] Loaded 24514 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[INFO] Loaded 64 auto-discovered prefixes for remote repository apache.snapshots (prefixes-apache.snapshots.txt)
+[INFO] 
+[INFO] -----------------< org.eclipse.rdf4j:rdf4j-sail-lmdb >------------------
+[INFO] Building RDF4J: LmdbStore 6.2.0-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-maven-3) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-logging-dependencies) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-javaee-provided) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-ban-duplicate-classes) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.codehaus.mojo.extraenforcer.dependencies.BanDuplicateClasses passed
+[INFO] 
+[INFO] --- properties:1.3.1:write-project-properties (default) @ rdf4j-sail-lmdb ---
+[INFO] 
+[INFO] --- resources:3.5.0:resources (default-resources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 1 resource from src/main/resources to ../../../.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[INFO] 
+[INFO] --- spotless:3.10.4:apply (spotless-apply) @ rdf4j-sail-lmdb ---
+[INFO] Spotless apply skipped
+[INFO] 
+[INFO] --- compiler:3.16.0:compile (default-compile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 877 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[53,38] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[68,32] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[79,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[91,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[493,54] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[18,16] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[28,22] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[70,47] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[72,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[96,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[101,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[106,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[117,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[133,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[149,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[154,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[163,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[497,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[501,65] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,78] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[34,39] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[36,35] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use or override a deprecated API.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:deprecation for details.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Recompile with -Xlint:removal for details.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use unchecked or unsafe operations.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- bundle:6.2.0:manifest (generate-osgi-manifest) @ rdf4j-sail-lmdb ---
+[INFO] Writing manifest: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes/META-INF/MANIFEST.MF
+[INFO] 
+[INFO] --- properties:1.3.1:set-system-properties (capture-test-reactor-concurrency) @ rdf4j-sail-lmdb ---
+[INFO] Set 1 system property
+[INFO] 
+[INFO] --- resources:3.5.0:testResources (default-testResources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 208 resources from src/test/resources to ../../../.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] 
+[INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed dependency.
+[INFO] Compiling 1807 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Some input files use or override a deprecated API.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Recompile with -Xlint:deprecation for details.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Recompile with -Xlint:removal for details.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Some input files use unchecked or unsafe operations.
+[INFO] /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- antrun:3.2.0:run (prepare-test-fork-directories) @ rdf4j-sail-lmdb ---
+[INFO] Executing tasks
+[INFO] Executed tasks
+[INFO] 
+[INFO] --- dependency:3.11.0:copy (stage-workspace-mockito-javaagent) @ rdf4j-sail-lmdb ---
+[INFO] org.mockito:mockito-core:5.24.0:jar already exists in /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-agents
+[INFO] 
+[INFO] --- surefire:3.6.1:test (default-test) @ rdf4j-sail-lmdb ---
+[INFO] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[WARNING] The system property java.io.tmpdir is configured twice! The property appears in <argLine/> and any of <systemPropertyVariables/>, <systemProperties/> or user property.
+[INFO] 
+[INFO] -------------------------------------------------------
+[INFO]  T E S T S
+[INFO] -------------------------------------------------------
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbPackedAutoDeterminismTest
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x00000400013de000 in an unnamed module (file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x00007800013b3000 in an unnamed module (file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.865 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 6.849 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbPackedAutoDeterminismTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbPackedAutoDeterminismTest.autoModeWinnersAndCountersIgnoreConfiguredTimeout(File, File, File) -- Time elapsed: 6.717 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+timeoutMillis=1 must not change AUTO search counters ==> expected: <LogicalExpressions=18
+WorkUnits=72
+PhysicalExpressions=20
+Winners=36
+Groups=16
+> but was: <LogicalExpressions=18
+WorkUnits=70
+PhysicalExpressions=20
+Winners=31
+Groups=16
+>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPackedAutoDeterminismTest.autoModeWinnersAndCountersIgnoreConfiguredTimeout(LmdbPackedAutoDeterminismTest.java:70)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleStoreRetirementNativeFailureTest
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+[ERROR] Tests run: 24, Failures: 2, Errors: 1, Skipped: 0, Time elapsed: 40.38 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.actualApiBoundInputDoesNotTeachTheUnboundSurface -- Time elapsed: 1.194 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.actualApiBoundInputDoesNotTeachTheUnboundSurface(LmdbGenericActualSourceFilterAdmissionTest.java:468)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[3] -- Time elapsed: 1.290 s <<< ERROR!
+java.lang.NullPointerException: Cannot invoke "org.eclipse.rdf4j.sail.lmdb.LmdbOperatorFeedbackStats.reset()" because the return value of "org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.feedback()" is null
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(LmdbGenericActualSourceFilterAdmissionTest.java:169)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence -- Time elapsed: 1.319 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence(LmdbGenericActualSourceFilterAdmissionTest.java:602)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbInitialRunImportTest
+[INFO] Tests run: 35, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 67.05 s -- in org.eclipse.rdf4j.sail.lmdb.TripleStoreRetirementNativeFailureTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest
+[ERROR] Tests run: 24, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 45.59 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbInitialRunImportTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbInitialRunImportTest.namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport -- Time elapsed: 1.653 s <<< ERROR!
+java.io.UncheckedIOException: java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/tmp/ff-F_r7/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7142335707684185134/store.properties.tmp
+	at java.base/java.nio.file.FileTreeIterator.fetchNextIfNeeded(FileTreeIterator.java:85)
+	at java.base/java.nio.file.FileTreeIterator.hasNext(FileTreeIterator.java:101)
+	at java.base/java.util.Spliterators$IteratorSpliterator.tryAdvance(Spliterators.java:1949)
+	at java.base/java.util.stream.StreamSpliterators$WrappingSpliterator.lambda$initPartialTraversalState$0(StreamSpliterators.java:297)
+	at java.base/java.util.stream.StreamSpliterators$AbstractWrappingSpliterator.fillBuffer(StreamSpliterators.java:206)
+	at java.base/java.util.stream.StreamSpliterators$AbstractWrappingSpliterator.doAdvance(StreamSpliterators.java:169)
+	at java.base/java.util.stream.StreamSpliterators$WrappingSpliterator.tryAdvance(StreamSpliterators.java:303)
+	at java.base/java.util.Spliterators$1Adapter.hasNext(Spliterators.java:669)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbInitialRunImportTest.copyDirectory(LmdbInitialRunImportTest.java:586)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbInitialRunImportTest.namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport(LmdbInitialRunImportTest.java:567)
+Caused by: java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/tmp/ff-F_r7/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7142335707684185134/store.properties.tmp
+	at java.base/sun.nio.fs.UnixException.translateToIOException(UnixException.java:92)
+	at java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:108)
+	at java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:113)
+	at java.base/sun.nio.fs.UnixFileAttributeViews$Basic.readAttributes(UnixFileAttributeViews.java:57)
+	at java.base/sun.nio.fs.UnixFileSystemProvider.readAttributes(UnixFileSystemProvider.java:162)
+	at java.base/java.nio.file.Files.readAttributes(Files.java:1706)
+	at java.base/java.nio.file.FileTreeWalker.getAttributes(FileTreeWalker.java:216)
+	at java.base/java.nio.file.FileTreeWalker.visit(FileTreeWalker.java:268)
+	at java.base/java.nio.file.FileTreeWalker.next(FileTreeWalker.java:354)
+	at java.base/java.nio.file.FileTreeIterator.fetchNextIfNeeded(FileTreeIterator.java:92)
+	... 9 more
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbRdfTermDomainStartupCapacityTest
+[INFO] Tests run: 31, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 96.63 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbRdfTermDomainStartupCapacityTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.AsyncValueRetirementQueuePressureTest
+[ERROR] Tests run: 28, Failures: 4, Errors: 0, Skipped: 0, Time elapsed: 139.7 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(Path) -- Time elapsed: 1.123 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: A fresh explicit rebuild must scan both statements after the captured scope closes ==> expected: <2> but was: <0>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(LmdbEstimatorPublicationAdmissionTest.java:845)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[1] -- Time elapsed: 6.382 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[2] -- Time elapsed: 9.029 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[3] -- Time elapsed: 6.288 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest
+[ERROR] Tests run: 23, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 23.88 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.AsyncValueRetirementQueuePressureTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.AsyncValueRetirementQueuePressureTest.pressureTargetRemainsFixedWhileNewStreamsArrive -- Time elapsed: 4.684 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <100> but was: <0>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:569)
+	at org.eclipse.rdf4j.sail.lmdb.AsyncValueRetirementQueuePressureTest.pressureTargetRemainsFixedWhileNewStreamsArrive(AsyncValueRetirementQueuePressureTest.java:443)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDelegateCloseTest
+[ERROR] Tests run: 6, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 5.564 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest.nativeBarrierWaitReleasesBothReaders(String, Path)[1] -- Time elapsed: 0.841 s <<< FAILURE!
+org.opentest4j.MultipleFailuresError: 
+Multiple Failures (1 failure)
+	org.opentest4j.AssertionFailedError: a native-barrier wait must return the statement reader ==> expected: <126> but was: <127>
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:80)
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:44)
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:38)
+	at org.junit.jupiter.api.Assertions.assertAll(Assertions.java:3048)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest.checkNativeBarrierWait(LmdbRetirementPairedReaderAdmissionTest.java:174)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest.nativeBarrierWaitReleasesBothReaders(LmdbRetirementPairedReaderAdmissionTest.java:51)
+	Suppressed: org.opentest4j.AssertionFailedError: a native-barrier wait must return the statement reader ==> expected: <126> but was: <127>
+		... 3 more
+	Suppressed: org.opentest4j.AssertionFailedError: retain fixture while native owners remain active ==> expected: <true> but was: <false>
+		at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbRetirementPairedReaderAdmissionTest.checkNativeBarrierWait(LmdbRetirementPairedReaderAdmissionTest.java:227)
+		... 1 more
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilterAttemptCompletionTest
+[INFO] Tests run: 14, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 28.10 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDelegateCloseTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest
+[INFO] Tests run: 183, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 242.9 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest
+[ERROR] Tests run: 6, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 9.962 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest.outDegreeCountsMatchOnLargerRandomDataset -- Time elapsed: 0.923 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting actual:
+  2L
+to be greater than:
+  2L
+
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest.outDegreeCountsMatchOnLargerRandomDataset(LmdbParallelPrefixRunGroupsTest.java:132)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest.countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset -- Time elapsed: 0.893 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting actual:
+  2L
+to be greater than:
+  2L
+
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbParallelPrefixRunGroupsTest.countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset(LmdbParallelPrefixRunGroupsTest.java:164)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRootScanPartitionBoundTest
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.166 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRootScanPartitionBoundTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkerLifecycleTest
+[INFO] Tests run: 196, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 283.8 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilterAttemptCompletionTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 29.74 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkerLifecycleTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbRolledBackFeedbackTest
+[ERROR] Tests run: 24, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 33.42 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(int, File)[1] -- Time elapsed: 0.735 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: composing an authenticated tree must inspect each leaf at most once: leaves=16, inspections=32 ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(LmdbPhysicalReadCompositionTest.java:87)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(int, File)[2] -- Time elapsed: 0.798 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: composing an authenticated tree must inspect each leaf at most once: leaves=64, inspections=128 ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(LmdbPhysicalReadCompositionTest.java:87)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest
+[ERROR] Tests run: 11, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 13.30 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest.subsequentActualPipelinePlanAndCacheHitRetainLearnedCostSource -- Time elapsed: 0.883 s <<< FAILURE!
+org.opentest4j.MultipleFailuresError: 
+Multiple Failures (2 failures)
+	org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+	org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:80)
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:44)
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:38)
+	at org.junit.jupiter.api.Assertions.assertAll(Assertions.java:3048)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest.subsequentActualPipelinePlanAndCacheHitRetainLearnedCostSource(LmdbGenericFilterFactorReadContextTest.java:143)
+	Suppressed: org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+		... 2 more
+	Suppressed: org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+		... 2 more
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest.actualPipelineDetachedRefreshConsumesMatchingExplicitEvidence -- Time elapsed: 1.052 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+actual selected costing must consume qualified learned evidence, not only a source annotation
+costSources=[cascades, projection, uniform-filter, cascades], learnedCostEvents=[]
+QueryRoot (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=cascades, plannedCardinalityShape=vector, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, plannedCostRowQErrorMax=1.00, plannedWorkRows=20.6K, plannedCostHashProbeRows=0, plannedObjectiveScore=20.6K, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedCardinalityConfidence=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=64, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, plannedCostHashBuildRows=0, plannedCostWorkRows=20.6K, plannedCostFinalRows=64, plannedCostSequentialRows=20.6K)
+   Projection (plannedCostScope=inclusive, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=projection, plannedCardinalityShape=vector, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=128, plannedUncertaintyRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, plannedCostRowQErrorMax=1.00, plannedWorkRows=20.6K, plannedCostHashProbeRows=0, plannedObjectiveScore=20.6K, plannedAccessWorkRows=128, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedCardinalityConfidence=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=64, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, plannedCostHashBuildRows=0, plannedCostWorkRows=20.6K, plannedCostFinalRows=64, plannedCostSequentialRows=20.6K)
+      ProjectionElemList
+         ProjectionElem "s"
+         ProjectionElem "v"
+      Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=128, plannedFilterPassRatio=0.50, plannedCostResultRows=64, plannedRepeatedInvocations=1.00, plannedWorkRows=10.1K, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=128, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=10.0K, plannedCardinalityRows=64, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=10.1K, plannedCostFinalRows=64, plannedCostSequentialRows=0)
+         FunctionCall (http://www.w3.org/2005/xpath-functions#starts-with)
+            Str
+               Var (name=v)
+            ValueConstant (value="hit:")
+         StatementPattern (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostWorkRows=10.0K, plannedCostFinalRows=10.0K, plannedCardinalityRows=10.0K, plannedWorkRows=10.0K)
+            Var (name=s)
+            Var (name=_const_0, value=urn:generic-factor:p, anonymous)
+            Var (name=v)
+ ==> expected: <false> but was: <true>
+	at org.junit.jupiter.api.Assertions.assertFalse(Assertions.java:266)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest.assertLearnedPlan(LmdbGenericFilterFactorReadContextTest.java:367)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericFilterFactorReadContextTest.actualPipelineDetachedRefreshConsumesMatchingExplicitEvidence(LmdbGenericFilterFactorReadContextTest.java:234)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest
+[ERROR] Tests run: 7, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 115.2 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbRolledBackFeedbackTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbRolledBackFeedbackTest.writeFreeTransactionStillPublishesFeedback(Path) -- Time elapsed: 29.78 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: a write-free transaction must publish feedback exactly like auto-committed queries ==> expected: <[Filter rows=200.0 source=frontier-v2-exact-fact leo=exact-fact guarantee=database_exact, StatementPattern rows=200.0 source=frontier-v2-exact-fact leo=exact-fact guarantee=database_exact]> but was: <[Filter rows=100.0 source=uniform-filter leo=null guarantee=scalar_fallback, StatementPattern rows=200.0 source=frontier-v2-exact leo=null guarantee=scalar_fallback]>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbRolledBackFeedbackTest.writeFreeTransactionStillPublishesFeedback(LmdbRolledBackFeedbackTest.java:267)
+
+[ERROR] Tests run: 88, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 132.3 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[1] -- Time elapsed: 0.097 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: admitting the peer row must not publish a native prefix yet ==> expected: <2> but was: <3>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(LmdbNoneStreamingIngestionTest.java:3292)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[2] -- Time elapsed: 0.096 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <2>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(LmdbNoneStreamingIngestionTest.java:3292)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3] -- Time elapsed: 0.095 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <2>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(LmdbNoneStreamingIngestionTest.java:3292)
+
+[INFO] 
+[INFO] Results:
+[INFO] 
+[ERROR] Failures: 
+[ERROR]   AsyncValueRetirementQueuePressureTest.pressureTargetRemainsFixedWhileNewStreamsArrive:443 expected: <100> but was: <0>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication:845 A fresh explicit rebuild must scan both statements after the captured scope closes ==> expected: <2> but was: <0>
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.actualApiBoundInputDoesNotTeachTheUnboundSurface:468->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence:602->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericFilterFactorReadContextTest.actualPipelineDetachedRefreshConsumesMatchingExplicitEvidence:234->assertLearnedPlan:367 actual selected costing must consume qualified learned evidence, not only a source annotation
+costSources=[cascades, projection, uniform-filter, cascades], learnedCostEvents=[]
+QueryRoot (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=cascades, plannedCardinalityShape=vector, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, plannedCostRowQErrorMax=1.00, plannedWorkRows=20.6K, plannedCostHashProbeRows=0, plannedObjectiveScore=20.6K, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedCardinalityConfidence=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=64, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, plannedCostHashBuildRows=0, plannedCostWorkRows=20.6K, plannedCostFinalRows=64, plannedCostSequentialRows=20.6K)
+   Projection (plannedCostScope=inclusive, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=projection, plannedCardinalityShape=vector, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=128, plannedUncertaintyRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, plannedCostRowQErrorMax=1.00, plannedWorkRows=20.6K, plannedCostHashProbeRows=0, plannedObjectiveScore=20.6K, plannedAccessWorkRows=128, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedCardinalityConfidence=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=64, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, plannedCostHashBuildRows=0, plannedCostWorkRows=20.6K, plannedCostFinalRows=64, plannedCostSequentialRows=20.6K)
+      ProjectionElemList
+         ProjectionElem "s"
+         ProjectionElem "v"
+      Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=128, plannedFilterPassRatio=0.50, plannedCostResultRows=64, plannedRepeatedInvocations=1.00, plannedWorkRows=10.1K, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=128, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=10.0K, plannedCardinalityRows=64, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=10.1K, plannedCostFinalRows=64, plannedCostSequentialRows=0)
+         FunctionCall (http://www.w3.org/2005/xpath-functions#starts-with)
+            Str
+               Var (name=v)
+            ValueConstant (value="hit:")
+         StatementPattern (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostWorkRows=10.0K, plannedCostFinalRows=10.0K, plannedCardinalityRows=10.0K, plannedWorkRows=10.0K)
+            Var (name=s)
+            Var (name=_const_0, value=urn:generic-factor:p, anonymous)
+            Var (name=v)
+ ==> expected: <false> but was: <true>
+[ERROR]   LmdbGenericFilterFactorReadContextTest.subsequentActualPipelinePlanAndCacheHitRetainLearnedCostSource:143 Multiple Failures (2 failures)
+	org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+	org.opentest4j.AssertionFailedError: the originating single-filter cost event scales its own input by32/128: LearnedCostEvent[source=learned_filter, fusion=delegated_factor_cost, passSource=null, ordinal=3.0, digest=e56bba28ae1ef4024fa5fac4cc3ed1a8, rows=32.0, expressionEvaluations=10000.0, rawPassRatio=0.25] ==> expected: <0.25> but was: <0.0032>
+[ERROR]   LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows:3292 admitting the peer row must not publish a native prefix yet ==> expected: <2> but was: <3>
+[ERROR]   LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows:3292 admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <2>
+[ERROR]   LmdbNoneStreamingIngestionTest.admittedPeerPublishesWhileNoOpNamespaceOwnerGrows:3292 admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <2>
+[ERROR]   LmdbPackedAutoDeterminismTest.autoModeWinnersAndCountersIgnoreConfiguredTimeout:70 timeoutMillis=1 must not change AUTO search counters ==> expected: <LogicalExpressions=18
+WorkUnits=72
+PhysicalExpressions=20
+Winners=36
+Groups=16
+> but was: <LogicalExpressions=18
+WorkUnits=70
+PhysicalExpressions=20
+Winners=31
+Groups=16
+>
+[ERROR]   LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly:87 composing an authenticated tree must inspect each leaf at most once: leaves=16, inspections=32 ==> expected: <true> but was: <false>
+[ERROR]   LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly:87 composing an authenticated tree must inspect each leaf at most once: leaves=64, inspections=128 ==> expected: <true> but was: <false>
+[ERROR]   LmdbRetirementPairedReaderAdmissionTest.nativeBarrierWaitReleasesBothReaders:51->checkNativeBarrierWait:174 Multiple Failures (1 failure)
+	org.opentest4j.AssertionFailedError: a native-barrier wait must return the statement reader ==> expected: <126> but was: <127>
+[ERROR]   LmdbRolledBackFeedbackTest.writeFreeTransactionStillPublishesFeedback:267 a write-free transaction must publish feedback exactly like auto-committed queries ==> expected: <[Filter rows=200.0 source=frontier-v2-exact-fact leo=exact-fact guarantee=database_exact, StatementPattern rows=200.0 source=frontier-v2-exact-fact leo=exact-fact guarantee=database_exact]> but was: <[Filter rows=100.0 source=uniform-filter leo=null guarantee=scalar_fallback, StatementPattern rows=200.0 source=frontier-v2-exact leo=null guarantee=scalar_fallback]>
+[ERROR]   LmdbParallelPrefixRunGroupsTest.countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset:164 
+Expecting actual:
+  2L
+to be greater than:
+  2L
+
+[ERROR]   LmdbParallelPrefixRunGroupsTest.outDegreeCountsMatchOnLargerRandomDataset:132 
+Expecting actual:
+  2L
+to be greater than:
+  2L
+
+[ERROR] Errors: 
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain:169 NullPointer Cannot invoke "org.eclipse.rdf4j.sail.lmdb.LmdbOperatorFeedbackStats.reset()" because the return value of "org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.feedback()" is null
+[ERROR]   LmdbInitialRunImportTest.namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport:567->copyDirectory:586 » UncheckedIO java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/tmp/ff-F_r7/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7142335707684185134/store.properties.tmp
+[INFO] 
+[ERROR] Tests run: 723, Failures: 19, Errors: 2, Skipped: 0
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[ERROR] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  12:50 min
+[INFO] Finished at: 2026-11-17T06:18:15+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test (default-test) on project rdf4j-sail-lmdb: There are test failures.
+[ERROR] 
+[ERROR] See /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr3/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports for the individual test results.
+[ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException

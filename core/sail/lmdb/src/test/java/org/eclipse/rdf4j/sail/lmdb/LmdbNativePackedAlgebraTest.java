@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -20,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -28,17 +30,22 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -139,7 +146,6 @@ class LmdbNativePackedAlgebraTest {
 				"SELECT * WHERE { ?s ex:tag ?t BIND(IRI(CONCAT('urn:packed:algebra:', ?t)) AS ?copy) ?copy ex:p ?p }",
 				"SELECT * WHERE { ?s ex:label ?l BIND(LCASE(?l) AS ?tag) ?other ex:tag ?tag }",
 				"SELECT DISTINCT ?bad WHERE { { ?s a ex:Root BIND(1 / 0 AS ?bad) } UNION { ?s ex:tag ?tag } }",
-				"SELECT * WHERE { { GRAPH ?g { ?s ex:named ?n } } UNION { GRAPH ex:g1 { ?s ex:named ?n } } }",
 				// Non-well-designed OPTIONAL: ?x occurs outside the OPTIONAL but not in its left operand.
 				"SELECT * WHERE { ?s a ex:Root OPTIONAL { ?s ex:r ?x } OPTIONAL { ?s ex:p ?p FILTER(?x = ?p) } }",
 				"SELECT * WHERE { ?s a ex:Root OPTIONAL { ?s ex:r ?r } FILTER(!BOUND(?r)) }"
@@ -174,6 +180,17 @@ class LmdbNativePackedAlgebraTest {
 		assertSameBag(query, "packedFtree", null);
 	}
 
+	/**
+	 * A union of two GRAPH groups is one native plan under the sealed projection, and the packed algebra has no form
+	 * for a GRAPH boundary inside it, so the packed strategy cannot be forced on the whole plan; the unforced plan must
+	 * still equal the generic bag.
+	 */
+	@Test
+	void unforcedUnionOfGraphGroupsMatchesGeneric() {
+		assertSameBag("SELECT * WHERE { { GRAPH ?g { ?s ex:named ?n } } UNION { GRAPH ex:g1 { ?s ex:named ?n } } }",
+				null, null);
+	}
+
 	@Test
 	void unforcedNativeDropsEmptyUnionArmAndAppliesRangeFilter() {
 		String query = "SELECT * WHERE { { ?s ex:missing ?x } UNION { ?s ex:r ?x } FILTER(?x > 2) }";
@@ -200,6 +217,21 @@ class LmdbNativePackedAlgebraTest {
 				+ "?s a ex:Root . ?s ex:p ?p } } } }";
 		assertSameBag(query, "packedFtree", null);
 		assertEquals(10, evaluate(query, "packedFtree", null).size());
+	}
+
+	@Test
+	void groupedFilteredUnionRetainsBothBranchBagsUnderPackedAggregate() {
+		String query = "SELECT ?s (COUNT(?p) AS ?n) (SUM(?p) AS ?sum) WHERE { "
+				+ "{ ?s ex:p ?p FILTER(?p >= 1) } UNION { ?s ex:p ?p FILTER(?p >= 1) } } GROUP BY ?s";
+		assertSameBag(query, "packedFtreeAggregate", null);
+		List<String> actual = new ArrayList<>();
+		for (BindingSet row : evaluate(query, "packedFtreeAggregate", null)) {
+			assertEquals(Set.of("s", "n", "sum"), row.getBindingNames());
+			actual.add(row.getValue("s").stringValue() + "|" + ((Literal) row.getValue("n")).longValue()
+					+ "|" + ((Literal) row.getValue("sum")).longValue());
+		}
+		actual.sort(String::compareTo);
+		assertEquals(List.of(EX + "s1|2|2", EX + "s2|4|6", EX + "s3|6|12", EX + "s4|8|20"), actual);
 	}
 
 	@ParameterizedTest(name = "packed aggregate: {0}")
@@ -275,11 +307,42 @@ class LmdbNativePackedAlgebraTest {
 		// compared the whole forced value against "packedFtree", so a preference list led by it fell through to
 		// the ordinary ladder and nestedLoop ran instead (source-validated review finding, 2026-11-03)
 		String query = "SELECT ?u WHERE { { ?s ex:p ?p } UNION { ?s ex:p ?p } BIND(UUID() AS ?u) }";
-		assertEquals("packedFtree(serial)", executionPath(query, "packedFtree"));
-		assertEquals("packedFtree(serial)", executionPath(query, "packedFtree,nestedLoop"));
+		// UUID() is evaluation-scoped state: the sealed proof refuses it (EVALUATION_SCOPED) and the projection
+		// boundary runs the ordinary evaluator, so no packed strategy can be forced at the root any more.
+		assertEquals("nativeProjectionBoundary", executionPath(query, "packedFtree"));
+		assertEquals("nativeProjectionBoundary", executionPath(query, "packedFtree,nestedLoop"));
+		assertEquals("EVALUATION_SCOPED", sealedRefusal(query, "packedFtree"));
 		List<BindingSet> rows = evaluate(query, "packedFtree,nestedLoop", null);
 		assertEquals(20, rows.size());
 		assertEquals(20, rows.stream().map(r -> r.getValue("u")).collect(Collectors.toSet()).size());
+	}
+
+	/** The first planned sealed-projection refusal of the explained plan ({@code LmdbNativeExplain.SEALED_REFUSAL}). */
+	private String sealedRefusal(String query, String forced) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+			prepared.setForcedLmdbExecutionStrategy(forced);
+			return plannedRefusal(prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode());
+		}
+	}
+
+	private static String plannedRefusal(GenericPlanNode node) {
+		if (node == null) {
+			return null;
+		}
+		String reason = node.getStringMetricPlanned("nativeSealedProjectionRefusal");
+		if (reason != null) {
+			return reason;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				String found = plannedRefusal(child);
+				if (found != null) {
+					return found;
+				}
+			}
+		}
+		return null;
 	}
 
 	private String executionPath(String query, String forced) {
@@ -357,6 +420,109 @@ class LmdbNativePackedAlgebraTest {
 		if (path != null && java.util.Arrays.asList(path.split("\\|")).contains(expected))
 			return true;
 		return node.getPlans() != null && node.getPlans().stream().anyMatch(child -> hasPath(child, expected));
+	}
+
+	@Test
+	void originalOptionalUnionBagHasIndependentMemoryAndPackedSingletonOracles() {
+		String query = "SELECT * WHERE { ?s a ex:Root OPTIONAL { { ?s ex:r ?x } UNION { ?s ex:p ?x FILTER(?x = 1) } } }";
+		SailRepository memory = new SailRepository(new MemoryStore());
+		try {
+			try (SailRepositoryConnection memoryConnection = memory.getConnection();
+					SailRepositoryConnection nativeConnection = repository.getConnection()) {
+				ValueFactory values = SimpleValueFactory.getInstance();
+				for (int i = 1; i <= 4; i++) {
+					IRI subject = values.createIRI(EX, "s" + i);
+					memoryConnection.add(subject, RDF.TYPE, values.createIRI(EX, "Root"));
+					for (int value = 1; value <= i; value++) {
+						memoryConnection.add(subject, values.createIRI(EX, "p"), values.createLiteral(value));
+					}
+					if (i % 2 == 0) {
+						memoryConnection.add(subject, values.createIRI(EX, "r"), values.createLiteral(i));
+					}
+				}
+				List<BindingSet> handBag = new ArrayList<>();
+				for (int i = 1; i <= 4; i++) {
+					handBag.add(new ListBindingSet(List.of("s", "x"), values.createIRI(EX, "s" + i),
+							values.createLiteral(1)));
+					if (i % 2 == 0) {
+						handBag.add(new ListBindingSet(List.of("s", "x"), values.createIRI(EX, "s" + i),
+								values.createLiteral(i)));
+					}
+				}
+				SailTupleQuery nativeQuery = (SailTupleQuery) nativeConnection.prepareTupleQuery(PREFIX + query);
+				nativeQuery.setForcedLmdbExecutionStrategy("packedFtree");
+				var unforcedQuery = nativeConnection.prepareTupleQuery(PREFIX + query);
+				var memoryQuery = memoryConnection.prepareTupleQuery(PREFIX + query);
+				for (int round = 0; round < 3; round++) {
+					List<BindingSet> independent = QueryResults.asList(memoryQuery.evaluate());
+					assertEquals(canonical(handBag), canonical(independent), "independent six-row whole bag");
+					assertEquals(canonical(independent), canonical(QueryResults.asList(unforcedQuery.evaluate())),
+							"original unforced OPTIONAL/UNION bag, round=" + round);
+					assertEquals(canonical(independent), canonical(QueryResults.asList(nativeQuery.evaluate())),
+							"original mandatory packed OPTIONAL/UNION bag, round=" + round);
+				}
+			}
+		} finally {
+			memory.shutDown();
+		}
+		// The OPTIONAL branch has no witness the sealed proof can use (NO_BRANCH_WITNESS), so the projection
+		// boundary runs the ordinary evaluator; the rows above are the same bag on every route.
+		assertPath(query, "packedFtree", "nativeProjectionBoundary");
+		assertEquals("NO_BRANCH_WITNESS", sealedRefusal(query, "packedFtree"));
+	}
+
+	@Test
+	void variablePredicateHasAPrecisePackedCapabilityRejection() {
+		String query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+		QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+				() -> evaluate(query, "packedFtree", null));
+		assertTrue(failure.getMessage().contains("could not be forced at row/join dispatch"));
+		assertTrue(failure.getMessage().contains("unsupported-shape"));
+	}
+
+	@Test
+	void emptyPhysicalDemandDistinctUsesTheLogicalNativeRowsKey() {
+		String body = " WHERE { ?s ex:label ?ignored }";
+		String ordinary = "SELECT ?future" + body;
+		String distinct = "SELECT DISTINCT ?future" + body;
+		SailRepository memory = new SailRepository(new MemoryStore());
+		try {
+			try (SailRepositoryConnection memoryConnection = memory.getConnection();
+					SailRepositoryConnection nativeConnection = repository.getConnection()) {
+				ValueFactory values = SimpleValueFactory.getInstance();
+				memoryConnection.add(values.createIRI(EX, "s2"), values.createIRI(EX, "label"),
+						values.createLiteral("S2"));
+				memoryConnection.add(values.createIRI(EX, "s4"), values.createIRI(EX, "label"),
+						values.createLiteral("S4"));
+				List<BindingSet> twoEmptyMappings = List.of(EmptyBindingSet.getInstance(),
+						EmptyBindingSet.getInstance());
+				List<BindingSet> oneEmptyMapping = List.of(EmptyBindingSet.getInstance());
+				SailTupleQuery nativeOrdinary = (SailTupleQuery) nativeConnection.prepareTupleQuery(PREFIX + ordinary);
+				SailTupleQuery nativeDistinct = (SailTupleQuery) nativeConnection.prepareTupleQuery(PREFIX + distinct);
+				nativeOrdinary.setForcedLmdbExecutionStrategy("packedFtree");
+				nativeDistinct.setForcedLmdbExecutionStrategy("packedFtree");
+				var memoryOrdinary = memoryConnection.prepareTupleQuery(PREFIX + ordinary);
+				var memoryDistinct = memoryConnection.prepareTupleQuery(PREFIX + distinct);
+				for (int round = 0; round < 3; round++) {
+					List<BindingSet> ordinaryRows = QueryResults.asList(nativeOrdinary.evaluate());
+					List<BindingSet> distinctRows = QueryResults.asList(nativeDistinct.evaluate());
+					assertEquals(twoEmptyMappings, QueryResults.asList(memoryOrdinary.evaluate()));
+					assertEquals(oneEmptyMapping, QueryResults.asList(memoryDistinct.evaluate()));
+					assertEquals(twoEmptyMappings, ordinaryRows, "logical ordinary bag, round=" + round);
+					assertEquals(oneEmptyMapping, distinctRows, "logical DISTINCT bag, round=" + round);
+					assertEquals(2, ordinaryRows.size());
+					assertEquals(1, distinctRows.size());
+					for (BindingSet mapping : ordinaryRows) {
+						assertTrue(mapping.getBindingNames().isEmpty());
+					}
+					assertTrue(distinctRows.getFirst().getBindingNames().isEmpty());
+				}
+			}
+		} finally {
+			memory.shutDown();
+		}
+		assertPath(ordinary, "packedFtree", "packedFtree(serial)");
+		assertPath(distinct, "packedFtree", "packedFtree(serial)");
 	}
 
 	private void assertSameBag(String query, String forced, Value subject) {

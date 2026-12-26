@@ -270,8 +270,16 @@ class LmdbNativeParallelDistinctScanMergeQuoteTest {
 			assertThat(LmdbNativeKernelPartitions.partitionableRootAdjacency(scan.kernel.pipeline)).isNegative();
 			assertThat(LmdbNativeKernelPartitions.partitionableRootScan(scan.kernel.pipeline)).isNotNegative();
 			assertThat(scan.distinctRowInput).isNotNull();
-			assertThat(scan.distinctRowInput.spine()).hasSize(2);
-			assertThat(scan.distinctRowInput.witnesses()).isEmpty();
+			boolean bothOnSpine = retainAllKeys || directScanRoot;
+			// A pattern whose fresh variables are all projected away is a witness (an Exists after the spine) since
+			// 437fd596ea; when every key is retained (or the second pattern produces a retained one) both patterns stay
+			// on the spine.
+			assertThat(scan.distinctRowInput.spine()).hasSize(bothOnSpine ? 2 : 1);
+			assertThat(scan.distinctRowInput.witnesses()).hasSize(bothOnSpine ? 0 : 1);
+			assertThat(scan.kernel.pipeline).hasSize(directScanRoot ? 3 : 2);
+			assertThat(scan.kernel.pipeline.getFirst()).isInstanceOf(LmdbNativeKernelIr.ScanQuad.class);
+			assertThat(scan.kernel.pipeline.getLast())
+					.isInstanceOf(bothOnSpine ? LmdbNativeKernelIr.ScanQuad.class : LmdbNativeKernelIr.Exists.class);
 			assertThat(fixture.source.adjacencyKeyDomainCardinality(ScanSource.P1, true)).isEmpty();
 			LmdbNativeCostQuote serial = LmdbNativeDistinctRowCostQuote.quote(fixture.join, fixture.row,
 					retained, true, 1);

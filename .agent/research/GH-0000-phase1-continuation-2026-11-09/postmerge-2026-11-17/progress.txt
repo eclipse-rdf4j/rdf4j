@@ -1,0 +1,83 @@
+05:25:35 START M classes=1569 batches=16 chains=3 head=83d302ae77
+05:30:30 done M pb_00 chain=0 classes=100 xmls=100 exit=1 secs=294 free-before=>=3200
+05:32:11 done M pb_01 chain=1 classes=100 xmls=100 exit=1 secs=396 free-before=>=3200
+05:41:08 done M pb_03 chain=0 classes=100 xmls=100 exit=1 secs=637 free-before=>=3200
+05:43:18 done M pb_02 chain=2 classes=100 xmls=100 exit=1 secs=1063 free-before=>=3200
+05:45:09 done M pb_04 chain=1 classes=100 xmls=100 exit=1 secs=776 free-before=>=3200
+05:48:39 done M pb_06 chain=0 classes=100 xmls=100 exit=1 secs=450 free-before=>=3200
+05:53:41 done M pb_05 chain=2 classes=100 xmls=100 exit=1 secs=621 free-before=>=3200
+05:55:02 done M pb_09 chain=0 classes=100 xmls=100 exit=1 secs=382 free-before=>=3200
+05:55:31 done M pb_07 chain=1 classes=100 xmls=99 exit=1 secs=622 free-before=>=3200
+05:57:40 done M pb_08 chain=2 classes=100 xmls=100 exit=1 secs=238 free-before=>=3200
+06:07:21 done M pb_10 chain=1 classes=100 xmls=100 exit=1 secs=709 free-before=>=3200
+06:12:23 done M pb_12 chain=0 classes=100 xmls=100 exit=1 secs=1041 free-before=>=3200
+06:13:21 done M pb_13 chain=1 classes=100 xmls=100 exit=1 secs=359 free-before=>=3200
+06:13:21 CHAIN-DONE M 1
+06:15:54 done M pb_11 chain=2 classes=100 xmls=100 exit=1 secs=1094 free-before=>=3200
+06:16:57 done M pb_15 chain=0 classes=69 xmls=69 exit=1 secs=273 free-before=>=3200
+06:16:57 CHAIN-DONE M 0
+06:21:46 done M pb_14 chain=2 classes=100 xmls=100 exit=1 secs=351 free-before=>=3200
+06:21:46 CHAIN-DONE M 2
+06:21:46 ALL-DONE M
+06:22:27 START F classes=12 batches=8 chains=3 head=83d302ae77
+06:36:31 done F r3 chain=2 classes=12 xmls=12 exit=1 secs=843 free-before=>=3200
+06:37:28 START G classes=12 batches=8 chains=3 head=314bba3beb(copy)
+06:39:50 done F r2 chain=1 classes=12 xmls=12 exit=1 secs=1042 free-before=>=3200
+06:41:59 done F r1 chain=0 classes=12 xmls=12 exit=1 secs=1171 free-before=>=3200
+06:52:07 done F r6 chain=2 classes=12 xmls=12 exit=1 secs=936 free-before=>=3200
+06:52:07 CHAIN-DONE F 2
+06:54:14 done G r1 chain=0 classes=12 xmls=12 exit=1 secs=1006 free-before=>=3200
+06:57:53 done G r3 chain=2 classes=12 xmls=12 exit=1 secs=1224 free-before=>=3200
+07:01:39 done F r4 chain=0 classes=12 xmls=12 exit=1 secs=1179 free-before=>=3200
+07:09:14 done G r4 chain=0 classes=12 xmls=12 exit=1 secs=899 free-before=>=3200
+07:11:44 done G r6 chain=2 classes=12 xmls=12 exit=1 secs=831 free-before=>=3200
+07:11:44 CHAIN-DONE G 2
+07:17:59 START D0 classes=25 batches=1 chains=1 head=314bba3beb(copy)
+07:23:57 done D0 pb_00 chain=0 classes=25 xmls=25 exit=1 secs=357 free-before=>=3200
+07:23:57 CHAIN-DONE D0 0
+07:23:57 ALL-DONE D0
+07:23:57 START D1 classes=25 batches=1 chains=1 head=314bba3beb(copy)
+07:28:37 done D1 pb_00 chain=0 classes=25 xmls=25 exit=1 secs=279 free-before=>=3200
+07:28:37 CHAIN-DONE D1 0
+07:28:37 ALL-DONE D1
+07:30:39 START D2 classes=15 batches=1 chains=1 head=314bba3beb(copy)
+07:33:21 done D2 pb_00 chain=0 classes=15 xmls=15 exit=1 secs=162 free-before=>=3200
+07:33:21 CHAIN-DONE D2 0
+07:33:21 ALL-DONE D2
+07:34:34 START D3 classes=2 batches=1 chains=1 head=314bba3beb(copy)
+07:35:41 done D3 pb_00 chain=0 classes=2 xmls=2 exit=1 secs=66 free-before=>=3200
+07:35:41 CHAIN-DONE D3 0
+07:35:41 ALL-DONE D3
+20:47:06 START D4 classes=25 batches=1 chains=1 head=314bba3beb(copy)
+20:51:02 done D4 pb_00 chain=0 classes=25 xmls=25 exit=1 secs=235 free-before=>=3200
+20:51:02 CHAIN-DONE D4 0
+20:51:02 ALL-DONE D4
+20:51:32 START D5 classes=25 batches=1 chains=1 head=314bba3beb(copy)
+20:55:08 done D5 pb_00 chain=0 classes=25 xmls=25 exit=1 secs=216 free-before=>=3200
+20:55:08 CHAIN-DONE D5 0
+20:55:08 ALL-DONE D5
+20:56:44 START C1 classes=10 batches=1 chains=1 head=314bba3beb(copy)
+20:58:38 done C1 pb_00 chain=0 classes=10 xmls=10 exit=1 secs=113 free-before=>=3200
+20:58:38 CHAIN-DONE C1 0
+20:58:38 ALL-DONE C1
+21:03:33 START K1 classes=10 batches=1 chains=1 head=83d302ae77
+21:05:43 done K1 pb_00 chain=0 classes=10 xmls=10 exit=1 secs=130 free-before=>=3200
+21:05:43 CHAIN-DONE K1 0
+21:05:43 ALL-DONE K1
+21:06:17 START MUT classes=1 batches=1 chains=1 head=314bba3beb(copy)
+21:06:55 START K2 classes=41 batches=1 chains=1 head=83d302ae77
+21:07:34 done MUT pb_00 chain=0 classes=1 xmls=1 exit=1 secs=76 free-before=>=3200
+21:07:34 CHAIN-DONE MUT 0
+21:07:34 ALL-DONE MUT
+21:10:01 done K2 pb_00 chain=0 classes=41 xmls=41 exit=1 secs=185 free-before=>=3200
+21:10:01 CHAIN-DONE K2 0
+21:10:01 ALL-DONE K2
+22:34:47 START BOFF classes=128 batches=4 chains=2 head=314bba3beb(copy)
+22:43:13 done BOFF pb_00 chain=0 classes=32 xmls=32 exit=1 secs=505 free-before=>=3200
+22:48:24 done BOFF pb_01 chain=1 classes=32 xmls=32 exit=1 secs=817 free-before=>=3200
+22:49:58 done BOFF pb_02 chain=0 classes=32 xmls=32 exit=1 secs=404 free-before=>=3200
+22:49:58 CHAIN-DONE BOFF 0
+23:16:03 done BOFF pb_03 chain=1 classes=32 xmls=32 exit=1 secs=1658 free-before=>=3200
+23:16:03 CHAIN-DONE BOFF 1
+23:16:03 ALL-DONE BOFF
+07:17:13 START F1 classes=55 batches=4 chains=2 head=83d302ae77

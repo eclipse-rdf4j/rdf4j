@@ -42,6 +42,9 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 	private long runOffset;
 	private long runSize;
 	private int cancellationTick;
+	/** Edges read so far. An edge that a bound component rejects counts as filtered. */
+	private long rowsMatched;
+	private long rowsFiltered;
 	private final long[] quad = new long[4];
 	private long[] neighbors;
 	private long[] contexts;
@@ -76,6 +79,21 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return bySubject ? INDEX_NAME : INCOMING_INDEX_NAME;
+	}
+
+	@Override
+	public long getSourceRowsScannedActual() {
+		return rowsMatched + rowsFiltered;
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return rowsMatched;
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return rowsFiltered;
 	}
 
 	private boolean advanceRun() {
@@ -140,6 +158,7 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 			while (advanceRun()) {
 				long context = cursor.contextAt(runOffset);
 				if (boundContext >= 0L && context != boundContext) {
+					rowsFiltered++;
 					runOffset++;
 					continue;
 				}
@@ -148,6 +167,7 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 				quad[bySubject ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX] = cursor.neighborAt(runOffset);
 				quad[TripleIndex.CONTEXT_IDX] = context;
 				runOffset++;
+				rowsMatched++;
 				checkpointCancellation();
 				return quad;
 			}
@@ -173,12 +193,14 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 				int copied = (int) Math.min(Math.min((long) COPY_EDGES, maxRows - rows),
 						cursor.contextCandidateEnd() - runOffset);
 				ensureScratch(copied);
+				int before = rows;
 				int pairCount = cursor.copyPairs(runOffset, copied, neighbors, contexts);
 				if (pairCount != copied) {
 					throw new IllegalStateException("adjacency run ended during root-scan decode");
 				}
 				for (int index = 0; index < copied; index++) {
 					if (boundContext >= 0L && contexts[index] != boundContext) {
+						rowsFiltered++;
 						continue;
 					}
 					int base = rows * 4;
@@ -189,6 +211,7 @@ final class LmdbDirectAdjacencyRootIterator implements RecordIterator {
 					rows++;
 				}
 				runOffset += copied;
+				rowsMatched += rows - before;
 				checkpointCancellation();
 			}
 			checkpointCancellation();

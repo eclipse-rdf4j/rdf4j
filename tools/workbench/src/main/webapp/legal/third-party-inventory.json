@@ -239,6 +239,34 @@
       "reviewEvidenceSha256": "a81053b57e9490c14731a715f5abddc8ca70b38cc75b5cc4497f809f24c9cec9"
     },
     {
+      "id": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "name": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "version": "UNKNOWN",
+      "ecosystem": "javascript",
+      "sources": [
+        "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js"
+      ],
+      "declaredLicenses": [],
+      "attribution": [],
+      "documents": [],
+      "artifactSha256": "b3be3fe771503f5a06f4dc8d359cb899298663d91e4404cae7329cd82cff5acc",
+      "reviewEvidenceSha256": "ecd6238bcb72b3fd52241c5f4b7bf63e66e6aff386f4547387afc0ff46141e15"
+    },
+    {
+      "id": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "name": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "version": "UNKNOWN",
+      "ecosystem": "javascript",
+      "sources": [
+        "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js"
+      ],
+      "declaredLicenses": [],
+      "attribution": [],
+      "documents": [],
+      "artifactSha256": "11fa1d9b736557e32e75106dd3e5f5bb050f6e17d95eeac24262f04e0fe058c9",
+      "reviewEvidenceSha256": "d8bef740f951b9d2b3b744dea20b843bab310a429327784ca7167af29a41fb14"
+    },
+    {
       "id": "maven:at.yawk.lz4:lz4-java:1.11.4",
       "name": "at.yawk.lz4:lz4-java",
       "version": "1.11.4",
@@ -2958,6 +2986,33 @@
         }
       ],
       "reviewEvidenceSha256": "aba2d0d1e51eb086359fdea6aca590663eb129cfbcab0c568dd960b74fb67660"
+    },
+    {
+      "id": "maven:it.unimi.dsi:fastutil:8.5.18",
+      "name": "it.unimi.dsi:fastutil",
+      "version": "8.5.18",
+      "ecosystem": "maven",
+      "sources": [
+        "fastutil-8.5.18.jar"
+      ],
+      "declaredLicenses": [
+        "Apache License, Version 2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "licenseMetadata": [
+        {
+          "name": "Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.html"
+        }
+      ],
+      "artifacts": [
+        {
+          "source": "fastutil-8.5.18.jar",
+          "sha256": "9094ae67d01d0ad246f886f11ad557fc2e79c72cbf3feed83e1512a8ae90a74a"
+        }
+      ],
+      "reviewEvidenceSha256": "51660d283c4feabacc48f011b191d7b59719e9ff605bd0910008bc9372d494e6"
     },
     {
       "id": "maven:jakarta.json:jakarta.json-api:2.0.2",
@@ -7547,6 +7602,30 @@
       "message": "Exact source-archive and backend provenance hashes match; primary full licenses, authors and source notice blocks are collected. Verify final linked-source notice coverage and release source-availability arrangements; source evidence is a superset, not a per-object link map."
     },
     {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "message": "Missing or unknown license declaration"
+    },
+    {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "message": "Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory"
+    },
+    {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "message": "Missing or unknown license declaration"
+    },
+    {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "message": "Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory"
+    },
+    {
       "component": "maven:at.yawk.lz4:lz4-java:1.11.4",
       "message": "Compound license/exception declaration retained verbatim; verify all required texts and choices"
     },
@@ -7716,6 +7795,10 @@
     },
     {
       "component": "maven:eu.neverblink.jelly:jelly-rdf4j:4.0.2",
+      "message": "No complete license text found in local evidence"
+    },
+    {
+      "component": "maven:it.unimi.dsi:fastutil:8.5.18",
       "message": "No complete license text found in local evidence"
     },
     {

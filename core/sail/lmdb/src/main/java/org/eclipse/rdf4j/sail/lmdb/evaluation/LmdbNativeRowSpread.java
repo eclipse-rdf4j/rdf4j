@@ -20,7 +20,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
  * on a log scale rather than multiplying. Measured on the 3000-person regret harness, 2026-11-05: multiplied spreads
  * reached 1000 times the expected cost while the measured cost stayed within about 4 times it at every depth.
  */
-record LmdbNativeRowSpread(double down, double up) {
+record LmdbNativeRowSpread(double down, double up) implements java.io.Serializable {
 
 	/** An estimate that is the real count. */
 	static final LmdbNativeRowSpread EXACT = new LmdbNativeRowSpread(1D, 1D);

@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 
@@ -33,8 +34,29 @@ final class Term {
 	final int slot;
 	final long constant;
 	final boolean bindConstant;
+	/** Fixed-valued model variables preserve an already-present output; equality certificates do not. */
+	final boolean preserveExisting;
+	final boolean readOnly;
+	/** Earlier physical fields that must equal this one, independent of its output role. */
+	final int equalFields;
 
 	Term(int slot, long constant, boolean bindConstant) {
+		this(slot, constant, bindConstant, false);
+	}
+
+	private Term(int slot, long constant, boolean bindConstant, boolean preserveExisting) {
+		this(slot, constant, bindConstant, preserveExisting, false);
+	}
+
+	private Term(int slot, long constant, boolean bindConstant, boolean preserveExisting, boolean readOnly) {
+		this(slot, constant, bindConstant, preserveExisting, readOnly, 0);
+	}
+
+	private Term(int slot, long constant, boolean bindConstant, boolean preserveExisting, boolean readOnly,
+			int equalFields) {
+		this.equalFields = equalFields;
+		this.readOnly = readOnly;
+		this.preserveExisting = preserveExisting;
 		this.slot = slot;
 		this.constant = constant;
 		this.bindConstant = bindConstant;
@@ -56,6 +78,39 @@ final class Term {
 		return new Term(slot, constant, true);
 	}
 
+	/** A valued nonconstant Var probes its fixed field and only supplies a previously absent named binding. */
+	static Term fixedValueSlot(int slot, long constant) {
+		return new Term(slot, constant, true, true);
+	}
+
+	static Term inputSlot(int slot) {
+		return new Term(slot, UNKNOWN, false, false, true);
+	}
+
+	/** Tests an original entry constraint without confusing a preserved output with its fixed scan field. */
+	boolean matchesEntryField(long current, long actual) {
+		if (isConstant() && constant != actual) {
+			return false;
+		}
+		if (!hasSlot() || isConstant() && !bindConstant || current == UNKNOWN) {
+			return true;
+		}
+		if (readOnly && current == 0L) {
+			return true;
+		}
+		return preserveExisting ? current != 0L : current == actual;
+	}
+
+	Term withConstant(long value) {
+		return value == constant ? this
+				: new Term(slot, value, bindConstant, preserveExisting, readOnly, equalFields);
+	}
+
+	Term withEqualFields(int fields) {
+		return fields == equalFields ? this
+				: new Term(slot, constant, bindConstant, preserveExisting, readOnly, fields);
+	}
+
 	boolean hasSlot() {
 		return slot >= 0;
 	}
@@ -68,7 +123,8 @@ final class Term {
 		if (isConstant()) {
 			return constant;
 		}
-		return slot >= 0 ? slots[slot] : UNKNOWN;
+		long value = slot >= 0 ? slots[slot] : UNKNOWN;
+		return readOnly && value == 0L ? UNKNOWN : value;
 	}
 
 	/**
@@ -82,7 +138,7 @@ final class Term {
 		if (!bindConstant || slot < 0 || row.slots[slot] == UNKNOWN) {
 			return true;
 		}
-		return row.bindOrCheckTerm(slot, constant);
+		return preserveExisting ? row.slots[slot] != 0L : row.bindOrCheckTerm(slot, constant);
 	}
 
 	/** Whether every bound-entry constant of {@code pattern} agrees with the slot the row already holds for it. */
@@ -139,6 +195,7 @@ final class PatternCursor implements AutoCloseable {
 	NativeCancellationToken cancellation;
 	private NativeLmdbQuerySource.CursorCancellation cursorCancellation;
 	boolean encounterOrderRequired;
+	StatementPattern selectedAccess;
 	boolean directLmdbSweep;
 	int contextIndex;
 	RecordIterator current;
@@ -268,6 +325,7 @@ final class PatternCursor implements AutoCloseable {
 		this.accessObserver = accessObserver;
 		this.cancellation = null;
 		this.encounterOrderRequired = encounterOrderRequired;
+		this.selectedAccess = null;
 		this.directLmdbSweep = false;
 		this.contextIndex = 0;
 		this.closed = false;
@@ -309,6 +367,10 @@ final class PatternCursor implements AutoCloseable {
 	}
 
 	RecordIterator openIterator(long context) throws IOException {
+		if (selectedAccess != null) {
+			return source.statementsUsingIndex(selectedAccess, null, range, encounterOrderRequired, subj, pred, obj,
+					context, accessObserver, probe, cursorCancellation);
+		}
 		if (directLmdbSweep) {
 			return source.lmdbStatements(subj, pred, obj, context, accessObserver, cursorCancellation);
 		}

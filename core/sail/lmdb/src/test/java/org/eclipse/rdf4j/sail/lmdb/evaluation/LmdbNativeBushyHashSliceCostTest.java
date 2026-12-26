@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSelectedBatchTestAccess.selectedCursor;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 
@@ -64,8 +65,9 @@ class LmdbNativeBushyHashSliceCostTest {
 	@ValueSource(ints = { 1, 32 })
 	void theSelectedBatchProposalRetainsItsOwnProbePageBeforeTheFirstOutput(int capacity) throws Exception {
 		PatternPlan probe = spy(LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 10_000D));
-		FilterPlan build = spy(new FilterPlan(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 100D),
-				ignored -> true, 0L));
+		// The selected attempt rebinds the FilterPlan, so the counted rows come from the scan below it.
+		PatternPlan scan = spy(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 100D));
+		FilterPlan build = new FilterPlan(scan, ignored -> true, 0L);
 		AtomicInteger buildRows = new AtomicInteger();
 		AtomicInteger probeRows = new AtomicInteger();
 		int mark = row.mark();
@@ -86,7 +88,7 @@ class LmdbNativeBushyHashSliceCostTest {
 			public void close() {
 				row.rollback(mark);
 			}
-		}).when(build).open(row);
+		}).when(scan).open(row);
 		doReturn(new BatchCursor() {
 			@Override
 			public int fill(NativeBatch batch) {
@@ -108,11 +110,12 @@ class LmdbNativeBushyHashSliceCostTest {
 		JoinPlan plan = new JoinPlan(probe, build);
 		LmdbNativeCostQuote quote = quote(plan, capacity);
 		try (BatchCursor cursor = plan.openBatch(row, capacity)) {
-			assertThat(cursor).isInstanceOf(HashJoinBatchCursor.class);
+			BatchCursor hash = selectedCursor(cursor, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+			assertThat(hash).isInstanceOf(HashJoinBatchCursor.class);
 			assertThat(cursor.fill(new NativeBatch(row.slots.length, 1))).isEqualTo(1);
 			assertThat(buildRows.get()).isEqualTo(100);
 			assertThat(probeRows.get()).isEqualTo(capacity);
-			assertThat(((HashJoinBatchCursor) cursor).probeCount).isEqualTo(capacity);
+			assertThat(((HashJoinBatchCursor) hash).probeCount).isEqualTo(capacity);
 		}
 		LmdbNativeCostVector first = quote.forSlice(1D);
 		assertThat(first.expected(Feature.HASH_BUILD_ROW)).isEqualTo(buildRows.get());

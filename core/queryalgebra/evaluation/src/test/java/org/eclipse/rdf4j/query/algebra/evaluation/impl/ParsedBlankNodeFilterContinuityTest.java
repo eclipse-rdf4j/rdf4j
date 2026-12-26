@@ -91,20 +91,19 @@ class ParsedBlankNodeFilterContinuityTest {
 				"COUNT(DISTINCT *) inside EXISTS must scope the outer label like COUNT(?x)");
 	}
 
-	/**
-	 * Pins the established result. The empty VALUES rows hand the outer row object to the inner group twice, the
-	 * group's second visit starts a fresh occurrence for it, and the following FILTER therefore allocates a new node.
-	 * This follows from row reuse rather than a designed rule, so change it only together with the EXISTS label scope.
-	 */
 	@Test
-	void wildcardCountOverReusedOuterRowInExistsStartsFreshFilterLabelScope() throws Exception {
-		assertEquals(0, evaluate(bindThenFilter(count("COUNT(*)"))).size());
+	void wildcardCountInsideAnIndependentSubSelectPreservesOuterLabelScope() throws Exception {
+		assertTwoFreshRows(evaluate(twoOuterLabels(count("COUNT(*)"))), "label");
 	}
 
 	@Test
-	void aggregateFreeGroupOverReusedOuterRowInExistsStartsFreshFilterLabelScope() throws Exception {
-		assertEquals(0,
-				evaluate(bindThenFilter("SELECT ?x WHERE { VALUES () { () () } } GROUP BY ?x")).size());
+	void groupingInsideAnIndependentSubSelectPreservesOuterLabelScope() throws Exception {
+		assertTwoFreshRows(evaluate(twoOuterLabels("SELECT ?x WHERE { VALUES () { () () } } GROUP BY ?x")), "label");
+	}
+
+	private static String twoOuterLabels(String innerSelect) {
+		return "SELECT ?label WHERE { VALUES ?x { 1 2 } BIND(IF(EXISTS { " + innerSelect
+				+ " }, BNODE(\"k\"), 0) AS ?label) FILTER(sameTerm(?label, BNODE(\"k\"))) }";
 	}
 
 	@Test

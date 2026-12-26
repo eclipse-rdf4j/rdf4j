@@ -33,6 +33,8 @@ import org.junit.jupiter.api.Test;
 class LmdbNativeJoinCursorBatchTest {
 
 	private static final long PREDICATE = 7L;
+	private static final int LONG_RUN = 5_000;
+	private static final int SHORT_DEMAND = 3;
 
 	@AfterEach
 	void resetQueryMemoryOverride() {
@@ -227,6 +229,77 @@ class LmdbNativeJoinCursorBatchTest {
 		assertThat(join.patternBatchMemory).isNull();
 	}
 
+	@Test
+	void aShortDemandReadsAPageOfItsOwnSize() throws Exception {
+		BatchTrackingSource source = new BatchTrackingSource(LONG_RUN);
+		RowState row = row(source);
+		row.demand = new NativeRowDemand(SHORT_DEMAND);
+
+		assertReadsLittleAhead(join(row, new long[] { 10 }), source);
+	}
+
+	@Test
+	void aShortDemandReadsAPageOfItsOwnSizeInAnOptionalJoin() throws Exception {
+		BatchTrackingSource source = new BatchTrackingSource(LONG_RUN);
+		RowState row = row(source);
+		row.demand = new NativeRowDemand(SHORT_DEMAND);
+
+		assertReadsLittleAhead(new LeftJoinCursor(new LeftKeys(row, new long[] { 10 }), rightPattern(), row, 1L,
+				Double.NaN, Double.NaN, Double.NaN), source);
+	}
+
+	@Test
+	void aShortDemandReadsAPageOfItsOwnSizeInAnAdaptiveJoin() throws Exception {
+		BatchTrackingSource source = new BatchTrackingSource(LONG_RUN);
+		RowState row = row(source);
+		row.demand = new NativeRowDemand(SHORT_DEMAND);
+		AdaptiveFilterSession session = new AdaptiveFilterSession(r -> true,
+				AdaptiveFilterMetadata.eligible(1, AdaptiveFilterMetadata.CHEAP),
+				new FilterPlacementEnvelope(1, new int[] { 0, 1 }));
+
+		try {
+			assertReadsLittleAhead(new AdaptiveJoinCursor(new LeftKeys(row, new long[] { 10 }), rightPattern(), row,
+					1L, session, 1), source);
+		} finally {
+			session.close();
+		}
+	}
+
+	@Test
+	void aConsumerThatKeepsReadingPastAShortDemandGetsFullPages() throws Exception {
+		BatchTrackingSource source = new BatchTrackingSource(LONG_RUN);
+		RowState row = row(source);
+		row.demand = new NativeRowDemand(SHORT_DEMAND);
+		List<Long> results = new ArrayList<>();
+
+		try (JoinCursor join = join(row, new long[] { 10, 20 })) {
+			while (join.next()) {
+				results.add(row.slots[0] * 10_000 + row.slots[1]);
+			}
+		}
+
+		List<Long> expected = new ArrayList<>();
+		for (long left : new long[] { 10, 20 }) {
+			for (long right = 0; right < LONG_RUN; right++) {
+				expected.add(left * 10_000 + right);
+			}
+		}
+		assertThat(results).isEqualTo(expected);
+		int fullPages = 2 * (LONG_RUN / JoinCursor.PATTERN_BATCH_ROWS + 1);
+		assertThat(source.fillCalls).as("a few growing pages before the full ones").isLessThanOrEqualTo(fullPages + 10);
+	}
+
+	/** A condition above the join rejects one row, so the consumer pulls one row more than it wants. */
+	private static void assertReadsLittleAhead(RowCursor join, BatchTrackingSource source) throws Exception {
+		int pulled = SHORT_DEMAND + 1;
+		try (join) {
+			for (int i = 0; i < pulled; i++) {
+				assertThat(join.next()).isTrue();
+			}
+		}
+		assertThat(source.rowsRead).isBetween(pulled, pulled + SHORT_DEMAND);
+	}
+
 	private static JoinCursor join(RowState row, long[] leftKeys) {
 		return new JoinCursor(new LeftKeys(row, leftKeys), rightPattern(), row, 1L);
 	}
@@ -280,6 +353,7 @@ class LmdbNativeJoinCursorBatchTest {
 		private int opens;
 		private int nextCalls;
 		private int fillCalls;
+		private int rowsRead;
 
 		private BatchTrackingSource(int rowsPerProbe) {
 			this(subject -> rowsPerProbe);
@@ -339,6 +413,7 @@ class LmdbNativeJoinCursorBatchTest {
 					if (closed || index == probeRows) {
 						return null;
 					}
+					rowsRead++;
 					quad[0] = subj;
 					quad[1] = pred;
 					quad[2] = index++;
@@ -357,6 +432,7 @@ class LmdbNativeJoinCursorBatchTest {
 						buffer[at + 2] = index++;
 						buffer[at + 3] = context;
 					}
+					rowsRead += rows;
 					return rows;
 				}
 

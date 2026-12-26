@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -98,7 +99,7 @@ class LmdbZeroFractionDateTimeTest {
 				.setTripleTermIndexes("spoc,cspo");
 		legacyProperties.save();
 		long[] oldIds = new long[3];
-		LmdbSailStore legacy = new LmdbSailStore(directory, legacyProperties, config(), false);
+		LmdbSailStore legacy = new LmdbSailStore(directory, legacyProperties, config());
 		try {
 			try (SailSink sink = legacy.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				List<Literal> literals = zeroFractions();
@@ -139,9 +140,13 @@ class LmdbZeroFractionDateTimeTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void preparedAssignmentHonorsDateCapabilityAndNestedIdentity(boolean extended) throws Exception {
+		// A standalone dictionary needs a coherent format: the current one carries every capability, including the
+		// zero-fraction date-time ids; format 2 has none of them and takes no fresh assignment session (GH-6260).
 		StoreProperties properties = new StoreProperties();
 		if (extended) {
-			properties.setDateTimeIdEncoding(StoreProperties.DATE_TIME_ID_ENCODING_ZERO_FRACTION_V1);
+			LmdbStoreFormat.forNewStore(config()).initializeProperties(properties);
+		} else {
+			properties.setVersion(Integer.toString(LmdbStoreFormat.LEGACY_VERSION));
 		}
 		PreparedStatementBatch.Builder builder = PreparedStatementBatch.builder(8);
 		for (int i = 0; i < zeroFractions().size(); i++) {
@@ -153,22 +158,35 @@ class LmdbZeroFractionDateTimeTest {
 		ValueStore store = new ValueStore(directory, properties, config());
 		try {
 			ValueStore.FreshValueSession session = store.startFreshValueSessionIfEmpty();
-			store.reservePreparedValueCapacity(session, batch);
-			store.startTransaction(true);
-			ValueStore.FreshValueAssignment assignment = store.assignFreshValues(session, values);
-			ValueStore.FreshValueEncoder encoder = store.freshValueEncoder(session, assignment);
-			ValueStore.PreparedValueBatch prepared;
-			while ((prepared = encoder.next(8)) != null) {
-				store.persistPreparedValues(prepared);
-				prepared.releasePersistenceData();
+			if (extended) {
+				store.reservePreparedValueCapacity(session, batch);
+				store.startTransaction(true);
+				ValueStore.FreshValueAssignment assignment = store.assignFreshValues(session, values);
+				ValueStore.FreshValueEncoder encoder = store.freshValueEncoder(session, assignment);
+				ValueStore.PreparedValueBatch prepared;
+				while ((prepared = encoder.next(8)) != null) {
+					store.persistPreparedValues(prepared);
+					prepared.releasePersistenceData();
+				}
+				store.commit();
+				store.commitFreshValueTransaction(session);
+				store.publishPreparedValues(assignment.publication());
+				ids = Arrays.copyOf(assignment.ids(), values.length);
+			} else {
+				assertNull(session, "a format-2 dictionary never starts a fresh assignment session");
+				ids = new long[values.length];
+				store.startTransaction(true);
+				for (int i = 0; i < values.length; i++) {
+					ids[i] = store.storeValue(values[i]);
+				}
+				store.commit();
 			}
-			store.commit();
-			store.commitFreshValueTransaction(session);
-			store.publishPreparedValues(assignment.publication());
-			ids = Arrays.copyOf(assignment.ids(), values.length);
 			for (Literal literal : zeroFractions()) {
-				assertThat(ValueIds.isInlined(store.getId(literal)))
-						.isEqualTo(extended || literal.getLabel().contains(".000"));
+				// The legacy calendar encoder uses the minute as its millisecond field, so none of these lexicals
+				// (minute 30) round-trips and a format-2 dictionary keeps ordinary IDs for all of them, as asserted by
+				// legacyDictionaryIdsRemainReachableAcrossFormatPreservingReopen; only the zero-fraction capability
+				// inlines them.
+				assertThat(ValueIds.isInlined(store.getId(literal))).isEqualTo(extended);
 			}
 		} finally {
 			store.close();

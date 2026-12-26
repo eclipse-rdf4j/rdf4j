@@ -165,6 +165,22 @@ public class GeneratedValueKeysIntegrationTest {
 		}
 	}
 
+	private String route(String query) {
+		try (var connection = repository.getConnection()) {
+			String text = connection.prepareTupleQuery(PREFIX + query)
+					.explain(org.eclipse.rdf4j.query.explanation.Explanation.Level.Telemetry)
+					.toString();
+			java.util.regex.Matcher matcher = java.util.regex.Pattern
+					.compile("(nativeExecutionPath|nativeSealedProjectionRefusal|strategy)[=:] ?[^\\s,)]*")
+					.matcher(text);
+			StringBuilder route = new StringBuilder("route:");
+			while (matcher.find()) {
+				route.append(' ').append(matcher.group());
+			}
+			return route.toString();
+		}
+	}
+
 	private static Map<BindingSet, Long> bag(List<BindingSet> rows) {
 		Map<BindingSet, Long> result = new LinkedHashMap<>();
 		for (BindingSet row : rows) {
@@ -193,7 +209,8 @@ public class GeneratedValueKeysIntegrationTest {
 		long before = NativeGeneratedKeyPlan.ACTIVATIONS.get();
 		assertEquals(expected, bag(rows(query, Mode.LOCAL_NATIVE)));
 		assertTrue(NativeGeneratedKeyPlan.ACTIVATIONS.get() > before,
-				"This eligible query must activate the terminal-key path, not silently use a generic fallback");
+				"This eligible query must activate the terminal-key path, not silently use a generic fallback. "
+						+ route(query));
 	}
 
 	@Test
@@ -559,7 +576,7 @@ public class GeneratedValueKeysIntegrationTest {
 					"concurrent generated-key workers remained alive during repository cleanup");
 		}
 		assertTrue(NativeGeneratedKeyPlan.ACTIVATIONS.get() > before,
-				"concurrent local-native evaluations did not activate generated-key execution");
+				"concurrent local-native evaluations did not activate generated-key execution. " + route(query));
 	}
 
 	@Test

@@ -13,6 +13,8 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -56,6 +58,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -72,11 +75,14 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
+import com.google.common.base.Suppliers;
+
 /**
  * Evaluate the StatementPattern - taking care of graph/datasets - avoiding redoing work every call of evaluate if
  * possible.
  */
-public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep, RestrictionPlanProvider {
+public class StatementPatternQueryEvaluationStep
+		implements QueryEvaluationStep, BindingSetOrigin.InputAware, RestrictionPlanProvider {
 
 	public static final EmptyIteration<? extends Statement> EMPTY_ITERATION = new EmptyIteration<>();
 
@@ -102,6 +108,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private StatementFieldSelection.Demand privateScanDemand;
 	private final QueryEvaluationContext context;
 	private final StatementOrder order;
+	private final long[] deferredIndexLookups;
 	private final Function<Value, Value> valuePreparer;
 	private final PreparedBindingAccess[] preparedBindingAccess;
 
@@ -116,6 +123,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final Var normalizedPredicateVar;
 	private final Var normalizedObjectVar;
 	private final Var normalizedContextVar;
+	private final List<Var> parameterVariables;
 
 	private final boolean directBindingReads;
 
@@ -127,6 +135,15 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final Function<BindingSet, Value> getContextBinding;
 
 	private final PreparedRestrictionPlan restrictionPlan;
+	private final Set<String> producedNames;
+	private final Set<String> producedNamesWithInheritedContext;
+	private final String inheritedContextName;
+	private Boolean requestEntry;
+
+	@Override
+	public void configureInputOrigin(boolean requestEntry) {
+		this.requestEntry = requestEntry;
+	}
 
 	// We try to do as much work as possible in the constructor.
 	// With the aim of making the evaluate method as cheap as possible.
@@ -156,6 +173,17 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			Supplier<CollectionFactory> collections, NamedQuadContext namedQuad) {
 		super();
 		this.statementPatternForMetrics = namedQuad == null ? statementPattern : namedQuad.original();
+		this.producedNames = Set.copyOf(statementPattern.getBindingNames());
+		this.inheritedContextName = statementPattern.isContextBindingOriginInherited()
+				? statementPattern.getContextVar().getName()
+				: null;
+		if (inheritedContextName == null) {
+			this.producedNamesWithInheritedContext = producedNames;
+		} else {
+			Set<String> localNames = new HashSet<>(producedNames);
+			localNames.remove(inheritedContextName);
+			this.producedNamesWithInheritedContext = Set.copyOf(localNames);
+		}
 		this.order = statementPattern.getStatementOrder();
 		this.context = context;
 		this.tripleSource = tripleSource;
@@ -225,6 +253,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 		this.statementPattern = new StatementPattern(statementPattern.getScope(), subjVar, predVar, objVar, conVar);
 		this.statementPattern.setVariableScopeChange(statementPattern.isVariableScopeChange());
+		this.statementPattern.setIndependentInputScope(statementPattern.isIndependentInputScope());
+		this.statementPattern.setContextBindingOriginInherited(statementPattern.isContextBindingOriginInherited());
 
 		// First create the getters before removing duplicate vars since we need the getters when creating
 		// JoinStatementWithBindingSetIterator. If there are duplicate vars, for instance ?v1 as both subject and
@@ -268,6 +298,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		normalizedPredicateVar = predVar;
 		normalizedObjectVar = objVar;
 		normalizedContextVar = conVar;
+		List<Var> parameters = new ArrayList<>(4);
+		for (Var variable : new Var[] { subjVar, predVar, objVar, conVar }) {
+			if (variable != null && variable.hasValue() && !variable.isConstant()) {
+				parameters.add(variable);
+			}
+		}
+		this.parameterVariables = List.copyOf(parameters);
 
 		directBindingReads = context.allowsDirectVariableReads();
 		getSubjectBinding = directBindingReads ? makeGetValuedVarBinding(subjVar, context) : null;
@@ -289,6 +326,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			}
 			preparedBindingAccess = accesses.toArray(PreparedBindingAccess[]::new);
 		}
+
+		long[] indexLookups = new long[1];
+		deferredIndexLookups = statementPatternForMetrics.isRuntimeTelemetryEnabled()
+				&& RootCloseTelemetryRegistrar.register(statementPatternForMetrics,
+						() -> publishIndexLookupCount(indexLookups))
+								? indexLookups
+								: null;
 
 		this.restrictionPlan = prepareRestrictionPlan(restrictionProvider, collections);
 	}
@@ -356,7 +400,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	}
 
 	/** Returns an owned copy only when a statement input requires a store-native replacement. */
-	private BindingSet prepareBindings(BindingSet bindings) {
+	BindingSet prepareBindings(BindingSet bindings) {
+		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
 		if (preparedBindingAccess == null || bindings.isEmpty() || unboundTest.test(bindings)) {
 			return bindings;
 		}
@@ -374,6 +419,46 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			}
 		}
 		return prepared == null ? bindings : prepared;
+	}
+
+	/**
+	 * A variable that stands for a caller's API binding (see BindingAssignerOptimizer) is a participant of the join
+	 * with the row this pattern receives: a producer that ran before this pattern, for example a VALUES block the join
+	 * order put first, may have bound the same name to another RDF term, and the two solutions are then incompatible.
+	 * Other value-carrying variables (finite anchors, same-term aliases, canonical lookup spellings) are lookup
+	 * restrictions only and keep the row's value, as ValuedProducerFixedOutputFactsTest pins.
+	 */
+	private boolean conflictsWithApiInput(BindingSet bindings) {
+		for (Var variable : parameterVariables) {
+			if (variable.hasApiInputOrigin()) {
+				Value bound = bindings.getValue(variable.getName());
+				if (bound != null && !bound.equals(variable.getValue())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	BindingSet producedBindings(BindingSet bindings) {
+		return BindingSetOrigin.produced(bindings, producedNames(bindings));
+	}
+
+	private Set<String> producedNames(BindingSet input) {
+		// Physical lookup selection is unchanged. Only an explicitly certified, already supplied GRAPH selector is
+		// inherited; an unbound selector and every original body output are still newly LOCAL.
+		return inheritedContextName != null && input.getValue(inheritedContextName) != null
+				? producedNamesWithInheritedContext
+				: producedNames;
+	}
+
+	private boolean hasCompatibleInheritedContext(BindingSet input) {
+		if (inheritedContextName == null) {
+			return true;
+		}
+		Value supplied = input.getValue(inheritedContextName);
+		Value selected = statementPattern.getContextVar().getValue();
+		return supplied == null || selected == null || supplied.equals(selected);
 	}
 
 	// test if the variable must remain unbound for this solution see
@@ -510,7 +595,14 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		if (frame.isUnrestricted()) {
 			return evaluate(bindings);
 		}
-		if (emptyGraph || unboundTest.test(bindings)
+		// Keyed probes enter with the same input-origin contract as an ordinary evaluation of this pattern.
+		BindingSet input = bindings;
+		if (requestEntry != null) {
+			bindings = requestEntry ? BindingSetOrigin.requestInput(bindings)
+					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
+		}
+		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
+		if (emptyGraph || conflictsWithApiInput(bindings) || unboundTest.test(bindings)
 				|| subjectSlot >= 0 && frame.unboundOnly(subjectSlot)
 				|| predicateSlot >= 0 && frame.unboundOnly(predicateSlot)
 				|| objectSlot >= 0 && frame.unboundOnly(objectSlot)) {
@@ -534,7 +626,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			return QueryEvaluationStep.EMPTY_ITERATION;
 		}
 		if (subject == originalSubject && predicate == originalPredicate && object == originalObject) {
-			return RestrictionCompiler.residual(evaluate(bindings), frame);
+			return RestrictionCompiler.residual(evaluate(input), frame);
 		}
 		Resource[] contexts = contextSup.apply(null);
 		if (contexts == null) {
@@ -550,7 +642,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			CloseableIteration<BindingSet> rows = prepared.isEmpty()
 					? new ConvertStatementToBindingSetIterator(iteration, getConvertStatementConverter(), context)
 					: new JoinStatementWithBindingSetIterator(iteration, getConverter(), prepared, context);
-			return RestrictionCompiler.residual(rows, frame);
+			return RestrictionCompiler.residual(BindingSetOrigin.produced(rows, producedNames(bindings), bindings),
+					frame);
 		} catch (RuntimeException | Error failure) {
 			ExternalValuePreparation.closeWithSuppressed(iteration, failure);
 			throw failure;
@@ -584,11 +677,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		incrementIndexLookupCount();
 		CloseableIteration<? extends Statement> statements;
 		if (order != null) {
-			statements = tripleSource.getStatements(order, subject, predicate, object, contexts);
+			statements = tripleSource.getStatements(statementPatternForMetrics, order, subject, predicate, object,
+					contexts);
 		} else if (demand != null) {
 			statements = tripleSource.getStatementsForEvaluation(demand, subject, predicate, object, contexts);
 		} else {
-			statements = tripleSource.getStatements(subject, predicate, object, contexts);
+			statements = tripleSource.getStatements(statementPatternForMetrics, subject, predicate, object, contexts);
 		}
 		try {
 			recordIndexName(statements);
@@ -612,14 +706,19 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-		if (emptyGraph) {
+		if (requestEntry != null) {
+			bindings = requestEntry ? BindingSetOrigin.requestInput(bindings)
+					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
+		}
+		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
+		if (emptyGraph || conflictsWithApiInput(bindings) || !hasCompatibleInheritedContext(bindings)) {
 			return QueryEvaluationStep.EMPTY_ITERATION;
 		} else if (bindings.isEmpty()) {
 			ConvertStatementToBindingSetIterator iteration = getIteration();
 			if (iteration == null) {
 				return QueryEvaluationStep.EMPTY_ITERATION;
 			}
-			return iteration;
+			return BindingSetOrigin.produced(iteration, producedNames(bindings), bindings);
 
 		} else if (unboundTest.test(bindings)) {
 			// the variable must remain unbound for this solution see
@@ -630,7 +729,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			if (iteration == null) {
 				return QueryEvaluationStep.EMPTY_ITERATION;
 			}
-			return iteration;
+			return BindingSetOrigin.produced(iteration, producedNames(bindings), bindings);
 		}
 	}
 
@@ -669,10 +768,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			return this;
 		}
 
-		var projectedConverter = preservePreboundValues(makeConvertStatementConverter(context,
+		// Restoring imported blank-node identities can inspect a caller's nested triple. Build the converter
+		// on demand, at the same point as an ordinary scan.
+		var projectedConverter = Suppliers.memoize(() -> preservePreboundValues(makeConvertStatementConverter(context,
 				omitSubject ? null : normalizedSubjectVar, omitPredicate ? null : normalizedPredicateVar,
-				omitObject ? null : normalizedObjectVar, normalizedContextVar));
-		var demand = new StatementFieldSelection.Demand(omitted);
+				omitObject ? null : normalizedObjectVar, normalizedContextVar)));
+		var demand = new StatementFieldSelection.Demand(statementPatternForMetrics, omitted, 0);
 		return bindings -> {
 			if (bindings != EmptyBindingSet.getInstance() || ScopedUnionInput.tracksClearedSiblingInputs()) {
 				return evaluate(bindings);
@@ -819,7 +920,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 	@Experimental
 	public boolean hasStatement(BindingSet bindings) {
-		if (emptyGraph) {
+		if (requestEntry != null) {
+			bindings = requestEntry ? BindingSetOrigin.requestInput(bindings)
+					: BindingSetOrigin.with(bindings, BindingSetOrigin.of(bindings));
+		}
+		bindings = BindingSetOrigin.materializeParameters(bindings, parameterVariables, context);
+		if (emptyGraph || conflictsWithApiInput(bindings) || !hasCompatibleInheritedContext(bindings)) {
 			return false;
 		}
 		if (unboundTest.test(bindings)) {
@@ -921,7 +1027,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	}
 
 	private ConvertStatementToBindingSetIterator getIteration(StatementFieldSelection.Demand demand,
-			BiConsumer<MutableBindingSet, Statement> projectedConverter) {
+			Supplier<BiConsumer<MutableBindingSet, Statement>> projectedConverter) {
 		Var contextVar = statementPattern.getContextVar();
 		Resource[] contexts = contextSup.apply(contextVar != null ? contextVar.getValue() : null);
 
@@ -949,7 +1055,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			int sameTermFields = order == null ? sameTermFields(subject, predicate, object) : 0;
 			if (sameTermFields != 0) {
 				// A repeated variable: the source may skip statements that cannot pass the filter added below.
-				scanDemand = new StatementFieldSelection.Demand(scanDemand == null ? 0 : scanDemand.deferredFields(),
+				scanDemand = new StatementFieldSelection.Demand(statementPatternForMetrics,
+						scanDemand == null ? 0 : scanDemand.deferredFields(),
 						sameTermFields, scanDemand != null && scanDemand.defersContext());
 			}
 			iteration = openStatements((Resource) subject, (IRI) predicate, object, contexts, scanDemand);
@@ -961,7 +1068,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 			// Return an iterator that converts the statements to var bindings
 			return new ConvertStatementToBindingSetIterator(iteration,
-					projectedConverter == null ? getConvertStatementConverter() : projectedConverter, context);
+					projectedConverter == null ? getConvertStatementConverter() : projectedConverter.get(), context);
 		} catch (Throwable t) {
 			ExternalValuePreparation.closeWithSuppressed(iteration, t);
 			if (t instanceof InterruptedException) {
@@ -982,10 +1089,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			demand = NO_FIELDS_ON_DEMAND;
 			if (getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
 					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null) {
-				demand = statementPattern.getScope() == Scope.DEFAULT_CONTEXTS
+				StatementFieldSelection.Demand all = statementPattern.getScope() == Scope.DEFAULT_CONTEXTS
 						&& statementPattern.getContextVar() == null
 								? ALL_QUAD_FIELDS_ON_DEMAND
 								: ALL_FIELDS_ON_DEMAND;
+				demand = new StatementFieldSelection.Demand(statementPatternForMetrics, all.deferredFields(), 0,
+						all.defersContext());
 			}
 			privateScanDemand = demand;
 		}
@@ -1028,7 +1137,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		List<Consumer<MutableBindingSet>> originalValues = new ArrayList<>(4);
 		for (Var variable : new Var[] { normalizedSubjectVar, normalizedPredicateVar,
 				normalizedObjectVar, normalizedContextVar }) {
-			if (variable != null && variable.hasValue() && !variable.isConstant()) {
+			if (variable != null && variable.hasValue() && !variable.isConstant()
+					&& RemoteBNode.containsRemoteIdentity(variable.getValue())) {
 				BiConsumer<Value, MutableBindingSet> setter = context.setBinding(variable.getName());
 				Value original = variable.getValue();
 				originalValues.add(row -> setter.accept(original, row));
@@ -1039,7 +1149,9 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		}
 		return (row, statement) -> {
 			converter.accept(row, statement);
-			// Optimizer-inlined bindings retain their captured values and authority, even with an empty input row.
+			// Only imported identities require restoration after the backend's statement conversion. Ordinary
+			// RDF terms keep the actual producer's representative; supplied runtime bindings are retained by
+			// the converter itself.
 			for (int i = 0; i < originalValues.size(); i++) {
 				originalValues.get(i).accept(row);
 			}
@@ -1241,12 +1353,24 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		if (!reportsLookupTelemetry()) {
 			return;
 		}
-		long next = statementPatternForMetrics
-				.incrementLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL);
-		if (next < 0) {
-			next = Math.max(0L, statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
-					+ 1L;
+		if (deferredIndexLookups != null) {
+			deferredIndexLookups[0] = deferredIndexLookups[0] == Long.MAX_VALUE
+					? Long.MAX_VALUE
+					: deferredIndexLookups[0] + 1L;
+			return;
 		}
+		long next = Math.max(0L,
+				statementPatternForMetrics.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL)) + 1L;
+		statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+	}
+
+	private void publishIndexLookupCount(long[] indexLookups) {
+		long current = Math.max(0L,
+				statementPatternForMetrics.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL));
+		long increment = indexLookups[0];
+		long next = current > Long.MAX_VALUE - increment ? Long.MAX_VALUE : current + increment;
+		statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
 		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
 	}
 
@@ -1356,6 +1480,18 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			return metrics == null ? -1 : metrics.getSourceRowsFilteredActual();
 		}
 
+		@Override
+		public long getDistinctCursorSkipCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipCountActual();
+		}
+
+		@Override
+		public long getDistinctCursorSkipSeekCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipSeekCountActual();
+		}
+
 		private IndexReportingIterator indexReporter() {
 			return iteration instanceof IndexReportingIterator ? (IndexReportingIterator) iteration : null;
 		}
@@ -1459,6 +1595,18 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		public long getSourceRowsFilteredActual() {
 			IndexReportingIterator metrics = indexReporter();
 			return metrics == null ? -1 : metrics.getSourceRowsFilteredActual();
+		}
+
+		@Override
+		public long getDistinctCursorSkipCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipCountActual();
+		}
+
+		@Override
+		public long getDistinctCursorSkipSeekCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipSeekCountActual();
 		}
 
 		private IndexReportingIterator indexReporter() {
@@ -1644,6 +1792,18 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			}
 			long locallySeenRows = locallyMatchedRows + locallyFilteredRows;
 			return locallySeenRows > 0 ? locallyFilteredRows : -1;
+		}
+
+		@Override
+		public long getDistinctCursorSkipCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipCountActual();
+		}
+
+		@Override
+		public long getDistinctCursorSkipSeekCountActual() {
+			IndexReportingIterator metrics = indexReporter();
+			return metrics == null ? -1 : metrics.getDistinctCursorSkipSeekCountActual();
 		}
 
 		private IndexReportingIterator indexReporter() {

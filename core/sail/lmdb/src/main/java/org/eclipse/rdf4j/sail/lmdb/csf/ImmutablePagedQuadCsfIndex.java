@@ -2224,6 +2224,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private static final int MIN_EXACT_PROBES = 8192;
 		/** Minimum cross-query work before retaining a decoded neighbor CSR for a hot immutable partition. */
 		private static final int MIN_DECODE_PROBES = 4096;
+		/** The exact table has at least two slots per row and at most 2^30 slots. */
+		private static final long MAX_EXACT_ROWS = 1L << 29;
 		private static final int DENSE_RANGE_FACTOR = 4;
 		private static final long PRESSURE_SAMPLE_MASK = 4095L;
 
@@ -2231,7 +2233,6 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final int partition;
 		private final long rowCount;
 		private final long analysisAt;
-		private final long exactAt;
 		private final long decodeAt;
 		private final boolean directOrdinalLayout;
 		private final int firstDirectoryPage;
@@ -2249,6 +2250,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private volatile DecodedNeighbors decodedNeighbors;
 		private volatile boolean analyzedSparse;
 		private volatile boolean promotionRefused;
+		/** Work that earns the exact key table; moved on after a transient memory refusal. */
+		private volatile long exactRetryAt;
 		/** Retry boundary after a transient decoded-CSR memory refusal. */
 		private volatile long decodedRetryAt;
 		private volatile boolean decodedPermanentlyRefused;
@@ -2259,8 +2262,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.partition = partition;
 			this.rowCount = owner.partitionRowCounts[partition];
 			this.analysisAt = analysisThreshold(rowCount);
-			this.exactAt = exactThreshold(rowCount);
 			this.decodeAt = decodeThreshold(rowCount);
+			this.exactRetryAt = exactThreshold(rowCount);
 			this.decodedRetryAt = decodeAt;
 			DirectOrdinalLayout layout = directOrdinalLayout(owner, partition, rowCount);
 			this.directOrdinalLayout = layout.direct;
@@ -2677,14 +2680,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		private boolean promotionNeeded(long total) {
 			SharedAccelerator current = accelerator;
-			return (current == null && !promotionRefused && total >= analysisAt)
+			return (current == null && mapperDue(total))
 					|| (current != null && decodedNeighbors == null && !decodedPermanentlyRefused
 							&& total >= decodedRetryAt);
 		}
 
 		private void promoteEligible(long total) {
 			SharedAccelerator current = accelerator;
-			if (current == null && !promotionRefused && total >= analysisAt) {
+			if (current == null && mapperDue(total)) {
 				promote(total);
 				current = accelerator;
 			}
@@ -2692,6 +2695,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					&& total >= decodedRetryAt) {
 				promoteDecoded(total);
 			}
+		}
+
+		private boolean mapperDue(long total) {
+			return !promotionRefused && total >= (analyzedSparse ? exactRetryAt : analysisAt);
 		}
 
 		public boolean accelerated() {
@@ -2730,8 +2737,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 				analyzedSparse = true;
 			}
-			if (observed >= exactAt && !tryExact()) {
+			if (observed < exactRetryAt) {
+				return;
+			}
+			if (rowCount > MAX_EXACT_ROWS) {
 				promotionRefused = true;
+			} else if (!tryExact()) {
+				exactRetryAt = retryThreshold(observed, rowCount);
 			}
 		}
 
@@ -2865,6 +2877,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 		}
 
+		/** Returns false only when the optional memory is refused, which a later call may find available. */
 		private boolean tryExact() {
 			/*
 			 * Even a one-page partition may own a very large neighbor row (rdf:type is the important example). The
@@ -2872,14 +2885,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			 * required before that hot row can be retained as a zero-copy decoded CSR. Keeping the old one-page skip
 			 * therefore prevented the root-domain allocation hotspot from ever reaching the decoded path.
 			 */
-			if (rowCount > Integer.MAX_VALUE) {
-				return false;
-			}
 			int count = (int) rowCount;
 			long requiredSlots = Math.max(2L, (long) count << 1);
-			if (requiredSlots > 1L << 30) {
-				return false;
-			}
 			int tableLength = 1;
 			while (tableLength < requiredSlots) {
 				tableLength <<= 1;
@@ -4795,11 +4802,49 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long pageCount() {
 			int start = owner.partitionShardStarts[partition];
 			int end = start + owner.partitionShardCounts[partition];
-			long pages = 0L;
-			for (int shard = start; shard < end; shard++) {
-				pages = Math.addExact(pages, owner.shards[shard].pageCount());
+			if (start == end) {
+				return 0L;
 			}
-			return pages;
+			int nextPage = end == owner.shards.length ? owner.pageCount : owner.shardFirstPageIds[end];
+			return nextPage - (long) owner.shardFirstPageIds[start];
+		}
+
+		/** Directory probes for a point lookup, including crossing shards that begin inside the same row. */
+		public long rowLookupWorkUpperBound() {
+			return 1L + owner.partitionShardCounts[partition] + Long.SIZE - Long.numberOfLeadingZeros(pageCount());
+		}
+
+		/** Physical pages of the row at this partition's head reference; the sorted continuation span is contiguous. */
+		public int rowPageCount(long reference) {
+			int page = unpackPageId(reference);
+			int firstShard = owner.partitionShardStarts[partition];
+			int shardEnd = firstShard + owner.partitionShardCounts[partition];
+			int end = shardEnd == owner.shards.length ? owner.pageCount : owner.shardFirstPageIds[shardEnd];
+			if (firstShard == shardEnd || page < owner.shardFirstPageIds[firstShard] || page >= end) {
+				throw new IllegalArgumentException("row reference outside the key domain");
+			}
+			long address = owner.pageAddress(page);
+			int row = unpackLocalRow(reference);
+			int rows = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
+			if (row >= rows || (UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT)
+					& CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
+				throw new IllegalArgumentException("row reference must identify the head page");
+			}
+			long key = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT);
+			if (row < rows - 1 || page + 1 == end || !owner.isExtentContinuation(page + 1, key)) {
+				return 1;
+			}
+			int low = page + 2;
+			int high = end;
+			while (low < high) {
+				int middle = (low + high) >>> 1;
+				if (owner.isExtentContinuation(middle, key)) {
+					low = middle + 1;
+				} else {
+					high = middle;
+				}
+			}
+			return low - page;
 		}
 
 		/** Opens a cursor over an exact physical-page ordinal range in this partition. */

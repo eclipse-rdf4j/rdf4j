@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -477,7 +478,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		@Override
 		public void meet(StatementPattern node) throws RuntimeException {
-			node.setResultSizeEstimate(Math.max(statistics.getCardinality(node), node.getResultSizeEstimate()));
+			double cardinality = statistics.getCardinality(node);
+			node.setResultSizeEstimate(Math.max(cardinality, node.getResultSizeEstimate()));
+			if (!estimateOnly && node.getParentNode() instanceof Join && node.getCostEstimate() < 0) {
+				// A retained join order still has an access cost in the actual operand's binding scope.
+				node.setCostEstimate(normalizeCost(getTupleExprCost(node, Map.of(node, cardinality),
+						Map.of(node, node.getVarList()), Map.of())));
+			}
 		}
 
 		private void optimizePriorityJoin(Set<String> origBoundVars, TupleExpr join) {
@@ -501,6 +508,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				return;
 			}
 			initializeFilterDiscounts(node);
+			if (!bindingAnalysis.requiredInputBindingNames(node.getRightArg()).isEmpty()) {
+				// This edge supplies a genuine parameter frame. Optimize its children in that frame, retaining the
+				// producer-before-consumer dependency instead of flattening it into commutative join arguments.
+				visitAt(node.getLeftArg());
+				visitAt(node.getRightArg());
+				return;
+			}
 			if (containsLateral(node) || !isRepeatable(node) && !canReorderNonRepeatableJoin(node)) {
 				// This join keeps its order, but its operands are still optimized; the right operand is evaluated
 				// with the left operand's bindings, so they count as bound while it is ordered.
@@ -526,6 +540,16 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				List<TupleExpr> joinArgs = getJoinArgs(node, new ArrayList<>());
 				ordinaryGraphs = graphPriority == null ? Set.of()
 						: graphPriority.ordinaryGraphs(node, joinArgs, bindingAnalysis);
+				if (hasUnsafeExtensionReorder(joinArgs)) {
+					// An Extension may read a sibling's output or overwrite a name the sibling produces. Moving such a
+					// BIND into the priority prefix turns an ordered row transformation into an independent relation.
+					// Keep
+					// the original operands and their existing scope metadata: no BIND is extracted here, so applying
+					// the
+					// OPTIONAL fallback's new-scope mark would itself change the retained evaluation contract.
+					visitOperandsOfRetainedJoin(node);
+					return;
+				}
 				if (hasUnsafeOptionalReorder(node, joinArgs)) {
 					// Without reordering, a group-level BIND is not moved ahead of its siblings, so it must be
 					// evaluated in its own scope to keep sibling bindings out of its expressions.
@@ -535,8 +559,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						}
 					}
 					bindingAnalysis.invalidate();
-					visitAt(node.getLeftArg());
-					visitAt(node.getRightArg());
+					visitOperandsOfRetainedJoin(node);
 					return;
 				}
 
@@ -558,13 +581,14 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 				// get all extensions (BIND clause)
 				List<TupleExpr> orderedExtensions = getExtensionTupleExprs(joinArgs);
-				optimizeInNewScope(orderedExtensions);
-				joinArgs.removeAll(orderedExtensions);
+				removePriorityOperands(joinArgs, orderedExtensions);
+				orderedExtensions = optimizeInNewScope(orderedExtensions);
 
 				// get all subselects and order them
-				List<TupleExpr> subSelects = optimizePriorityOperands(getSubSelects(joinArgs), joinArgs);
+				List<TupleExpr> subSelects = getSubSelects(joinArgs);
+				removePriorityOperands(joinArgs, subSelects);
+				subSelects = optimizeInNewScope(subSelects);
 				List<TupleExpr> orderedSubselects = reorderSubselects(subSelects);
-				joinArgs.removeAll(orderedSubselects);
 
 				// Reorder the subselects and extensions to a more optimal sequence
 				List<TupleExpr> priorityArgs;
@@ -597,6 +621,10 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 				// Reorder the (recursive) join arguments to a more optimal sequence
 				Deque<TupleExpr> orderedJoinArgs = new ArrayDeque<>(joinArgs.size());
+				Map<TupleExpr, Integer> sourcePositions = new IdentityHashMap<>();
+				for (TupleExpr joinArg : joinArgs) {
+					sourcePositions.put(joinArg, sourcePositions.size());
+				}
 
 				// We order all remaining join arguments based on cardinality and
 				// variable frequency statistics
@@ -639,6 +667,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						// Recursively optimize join arguments
 						Join parent = (Join) tupleExpr.getParentNode();
 						boolean leftArgument = parent.getLeftArg() == tupleExpr;
+						TupleExpr sourceExpr = tupleExpr;
 						if (tupleExpr instanceof Graph graph && ordinaryGraphs.contains(graph)) {
 							Set<String> probeKeys = new HashSet<>(boundVars.snapshot());
 							probeKeys.retainAll(RestrictionCompiler.potentialSeeks(graph.getArg()));
@@ -648,6 +677,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						}
 						// Optimizing a nested join can replace its root. Retain the actual optimized operand.
 						tupleExpr = leftArgument ? parent.getLeftArg() : parent.getRightArg();
+						sourcePositions.putIfAbsent(tupleExpr, sourcePositions.get(sourceExpr));
 						orderedJoinArgs.addLast(tupleExpr);
 
 						boundVars.addAll(getBindingInfo(tupleExpr).guaranteedOutput);
@@ -662,6 +692,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				// into, IterativeEvaluationOptimizer would hoist it away from that filter. Hoisting single-row tables
 				// to the front stays an experimental reordering. See QueryJoinOptimizerValuesPlacementTest.
 				orderedJoinArgs = placeBindingSetAssignments(orderedJoinArgs, ordinaryEntryBoundVars, experimental);
+				orderedJoinArgs = keepRepresentativeSensitiveOrder(orderedJoinArgs, sourcePositions);
 
 				// Build new join hierarchy
 				TupleExpr priorityJoins = null;
@@ -689,6 +720,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 						supportedOrders = new HashSet<>(supportedOrders);
 						supportedOrders.retainAll(right.getSupportedOrders(tripleSource));
+						retainBoundMergeKeys(supportedOrders, left, right);
 
 						// A merge join is only worthwhile when both arguments are streamed in full and joined once,
 						// and only statement patterns (or nested merge joins) provide the sorted access it needs. If a
@@ -736,6 +768,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 						Set<Var> supportedOrders = new HashSet<>(left.getSupportedOrders(tripleSource));
 						supportedOrders.retainAll(right.getSupportedOrders(tripleSource));
+						retainBoundMergeKeys(supportedOrders, left, right);
 
 						Join join = new Join(left, right);
 
@@ -907,6 +940,8 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			if (node.isVariableScopeChange() && replacement instanceof VariableScopeChange scopeChange) {
 				scopeChange.setVariableScopeChange(true);
 			}
+			replacement
+					.setIndependentInputScope(node.isIndependentInputScope() || replacement.isIndependentInputScope());
 			node.replaceWith(replacement);
 		}
 
@@ -980,6 +1015,91 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				}
 			}
 			return false;
+		}
+
+		/**
+		 * Priority extraction is valid only when a BIND neither reads a sibling's possible output nor writes a name
+		 * that the sibling may produce. Unknown sibling domains cannot certify that the transformation is independent.
+		 */
+		private boolean hasUnsafeExtensionReorder(List<TupleExpr> joinArgs) {
+			List<TupleExpr> extensions = getExtensionTupleExprs(joinArgs);
+			if (extensions.isEmpty()) {
+				return false;
+			}
+			for (TupleExpr extension : extensions) {
+				TupleExprs.ConditionBindingDomain extensionObservations = TupleExprs
+						.tupleBindingObservationDomain(extension);
+				if (!extensionObservations.known()) {
+					// A priority extraction changes which bindings exist while an Extension is evaluated. Unknown
+					// expression inputs cannot prove that its row transformation is independent of its siblings.
+					return true;
+				}
+				Set<String> reads = extensionObservations.names();
+				Set<String> writes = extensionWriteNames(extension);
+				boolean afterExtension = false;
+				for (TupleExpr sibling : joinArgs) {
+					if (sibling == extension) {
+						afterExtension = true;
+						continue;
+					}
+					// A sibling that follows the BIND already sees the BIND's output injected from the left, and
+					// priority extraction keeps the BIND first, so sharing a written name only joins on it. Only a
+					// sibling that precedes the BIND would see its own value for that name replaced.
+					boolean joinsOnWrittenName = afterExtension && !extensions.contains(sibling);
+					TupleExprs.ConditionBindingDomain siblingObservations = TupleExprs
+							.tupleBindingObservationDomain(sibling);
+					if (!siblingObservations.known()) {
+						// Do not move a BIND through an operator whose complete input-observation domain is not proved.
+						return true;
+					}
+					QueryAlgebraBindingAnalysis.ReadOnlyContext siblingInput = bindingAnalysis.contextAt(sibling);
+					QueryAlgebraBindingAnalysis.OutputFacts siblingFacts = bindingAnalysis.outputFacts(sibling,
+							siblingInput);
+					if (!siblingFacts.possibleOutputsKnown()) {
+						return true;
+					}
+					Set<String> siblingNames = new HashSet<>(siblingFacts.possibleOutputs());
+					Set<String> retainedNames = new HashSet<>(siblingFacts.retainedInputNames());
+					if (joinsOnWrittenName) {
+						// Inputs that a later sibling retains include what this BIND itself supplies to it.
+						QueryAlgebraBindingAnalysis.OutputFacts extensionFacts = bindingAnalysis
+								.outputFacts(extension, bindingAnalysis.contextAt(extension));
+						if (!extensionFacts.possibleOutputsKnown()) {
+							return true;
+						}
+						retainedNames.removeAll(extensionFacts.possibleOutputs());
+					}
+					siblingNames.addAll(retainedNames);
+					// The observation domain lists the written names too; a later sibling only joins on those.
+					Set<String> readsFromSiblings = reads;
+					if (joinsOnWrittenName) {
+						readsFromSiblings = new HashSet<>(reads);
+						readsFromSiblings.removeAll(writes);
+					}
+					if (!Collections.disjoint(readsFromSiblings, siblingNames)
+							|| !joinsOnWrittenName && (!Collections.disjoint(writes, siblingNames)
+									|| !Collections.disjoint(writes, siblingObservations.names()))) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		private Set<String> extensionWriteNames(TupleExpr expression) {
+			Set<String> names = new HashSet<>();
+			expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Extension extension) {
+					for (ExtensionElem element : extension.getElements()) {
+						if (TupleExprs.isEvaluatedExtensionElement(element) && element.getName() != null) {
+							names.add(element.getName());
+						}
+					}
+					super.meet(extension);
+				}
+			});
+			return names;
 		}
 
 		private boolean siblingChangesNames(TupleExpr candidate, List<TupleExpr> joinArgs,
@@ -1135,8 +1255,14 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				if (cached != null) {
 					return cached;
 				}
-				double c = statistics.getCardinality(new Join(a, b))
-						* filterCostMultiplier(a) * filterCostMultiplier(b);
+				// Path expressions can declare private variables through getBindingNames(). Only their
+				// endpoints and context are join keys. Price a disjoint path as a Cartesian product.
+				boolean disjointPath = (a instanceof ArbitraryLengthPath || b instanceof ArbitraryLengthPath)
+						&& !connectedByRealBinding(a, b);
+				double cardinality = disjointPath
+						? statistics.getCardinality(a) * statistics.getCardinality(b)
+						: statistics.getCardinality(new Join(a, b));
+				double c = cardinality * filterCostMultiplier(a) * filterCostMultiplier(b);
 				inner.put(b, c);
 				cardCache.computeIfAbsent(b, k -> new HashMap<>()).put(a, c);
 				return c;
@@ -1144,7 +1270,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 			while (!tupleExprs.isEmpty()) {
 				List<TupleExpr> statementRun = new ArrayList<>();
-				while (!tupleExprs.isEmpty() && tupleExprs.getFirst() instanceof StatementPattern) {
+				while (!tupleExprs.isEmpty() && estimatorReorderableFactor(tupleExprs.getFirst())) {
 					statementRun.add(tupleExprs.removeFirst());
 				}
 
@@ -1195,6 +1321,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				TupleExpr bestCandidate = null;
 				double bestCost = Double.POSITIVE_INFINITY;
 				boolean bestCandidateConnected = false;
+				JoinComponentAnalysis components = new JoinComponentAnalysis(tupleExprs, prefixBindingNames);
 				boolean startingRun = ret.isEmpty();
 				boolean anyConnected = !startingRun && anyConnectedByRealBinding(prefixBindingNames, tupleExprs);
 				for (TupleExpr cand : tupleExprs) {
@@ -1208,34 +1335,25 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						// candidate remains.
 						continue;
 					}
+					if (!components.legalNext(cand)) {
+						continue;
+					}
 
 					double candidateCost = Double.POSITIVE_INFINITY;
-					boolean candidateConnected = connectedToPrefix;
-					if (connectedToPrefix) {
+					if (connectedToPrefix || !startingRun) {
 						for (TupleExpr prev : ret) {
 							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
 						}
 						if (Double.isInfinite(candidateCost)) {
-							candidateCost = normalizeCost(
-									statistics.getCardinality(cand) * filterCostMultiplier(cand));
-						}
-					} else if (!startingRun) {
-						// Nothing left is connected to the prefix, so a cross product is unavoidable here. The cheapest
-						// candidate starts the next group of connected arguments.
-						for (TupleExpr prev : ret) {
-							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
-						}
-						if (Double.isInfinite(candidateCost)) {
-							candidateCost = normalizeCost(
-									statistics.getCardinality(cand) * filterCostMultiplier(cand));
+							candidateCost = normalizeCost(statistics.getCardinality(cand) * filterCostMultiplier(cand));
 						}
 					}
 
-					if (bestCandidate == null || isBetterCandidate(candidateCost, candidateConnected, bestCost,
+					if (bestCandidate == null || isBetterCandidate(candidateCost, connectedToPrefix, bestCost,
 							bestCandidateConnected)) {
 						bestCost = candidateCost;
 						bestCandidate = cand;
-						bestCandidateConnected = candidateConnected;
+						bestCandidateConnected = connectedToPrefix;
 					}
 				}
 
@@ -1251,6 +1369,71 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			}
 
 			return ret;
+		}
+
+		/**
+		 * A join row keeps the value of the operand that comes first when two operands bind a variable to RDF-equal but
+		 * distinct terms, such as "x"@EN and "x"@en. Reordering two operands that can both supply such terms would
+		 * change which term, and so what a later LANG or STR would see. Only rows supplied by the query itself can
+		 * differ this way: two VALUES tables with a shared variable, or a rows-only source whose columns cannot be
+		 * inspected. Such operands keep their source order; every other operand stays free to move.
+		 */
+		private Deque<TupleExpr> keepRepresentativeSensitiveOrder(Deque<TupleExpr> orderedJoinArgs,
+				Map<TupleExpr, Integer> sourcePositions) {
+			if (orderedJoinArgs.size() < 2) {
+				return orderedJoinArgs;
+			}
+			boolean sensitive = false;
+			for (TupleExpr arg : orderedJoinArgs) {
+				if (arg instanceof BindingSetAssignment) {
+					sensitive = true;
+					break;
+				}
+			}
+			if (!sensitive) {
+				return orderedJoinArgs;
+			}
+			List<TupleExpr> remaining = new ArrayList<>(orderedJoinArgs);
+			Deque<TupleExpr> result = new ArrayDeque<>(remaining.size());
+			while (!remaining.isEmpty()) {
+				TupleExpr chosen = null;
+				for (TupleExpr candidate : remaining) {
+					boolean blocked = false;
+					for (TupleExpr other : remaining) {
+						if (other != candidate && precedesInSource(other, candidate, sourcePositions)
+								&& representativesMayDiffer(other, candidate)) {
+							blocked = true;
+							break;
+						}
+					}
+					if (!blocked) {
+						chosen = candidate;
+						break;
+					}
+				}
+				if (chosen == null) {
+					return orderedJoinArgs;
+				}
+				remaining.remove(chosen);
+				result.addLast(chosen);
+			}
+			return result;
+		}
+
+		private boolean precedesInSource(TupleExpr first, TupleExpr second, Map<TupleExpr, Integer> sourcePositions) {
+			Integer firstPosition = sourcePositions.get(first);
+			Integer secondPosition = sourcePositions.get(second);
+			return firstPosition != null && secondPosition != null && firstPosition < secondPosition;
+		}
+
+		private boolean representativesMayDiffer(TupleExpr first, TupleExpr second) {
+			boolean firstOpaque = first instanceof BindingSetAssignment a && !a.hasRepeatableBindingSets();
+			boolean secondOpaque = second instanceof BindingSetAssignment b && !b.hasRepeatableBindingSets();
+			if (firstOpaque || secondOpaque) {
+				return true;
+			}
+			return first instanceof BindingSetAssignment && second instanceof BindingSetAssignment
+					&& !Collections.disjoint(first.getBindingNames(), second.getBindingNames());
 		}
 
 		private Deque<TupleExpr> placeBindingSetAssignments(Deque<TupleExpr> orderedJoinArgs,
@@ -1385,6 +1568,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				fillVarFreqMap(vars, varFreqMap);
 			}
 
+			JoinComponentAnalysis components = new JoinComponentAnalysis(tupleExprs, prefixBindingNames);
 			PhysicalCostPrefix previousBoundVars = boundVars;
 			double previousHighestCost = currentHighestCost;
 			boundVars = new PhysicalCostPrefix(currentContext.scopeIdentity(), prefixBindingNames);
@@ -1397,6 +1581,9 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				for (TupleExpr tupleExpr : tupleExprs) {
 					boolean connected = connectedOrOutputsNothing(prefixBindingNames, tupleExpr);
 					if (anyConnected ? !connected : !statementPatternWithMinimumOneConstant(tupleExpr)) {
+						continue;
+					}
+					if (!components.legalNext(tupleExpr)) {
 						continue;
 					}
 					double cost = normalizeCost(getTupleExprCost(tupleExpr, cardinalityMap, varsMap, varFreqMap));
@@ -1455,10 +1642,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			double bestCost = Double.POSITIVE_INFINITY;
 			boolean bestPairConnected = false;
 			boolean connectedPairExamined = false;
+			// Components are computed over the whole run: two constant-bearing patterns bridged only by a
+			// non-candidate factor still belong to one component and must not start with a Cartesian pair.
+			JoinComponentAnalysis components = new JoinComponentAnalysis(tupleExprs, Set.of());
 
 			for (TupleExpr a : primary) {
 				for (TupleExpr b : candidates) {
-					if (a == b) {
+					if (a == b || !components.legalPair(a, b)) {
 						continue;
 					}
 
@@ -1544,38 +1734,47 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			return Double.isNaN(cost) ? Double.POSITIVE_INFINITY : cost;
 		}
 
-		private void optimizeInNewScope(List<TupleExpr> subSelects) {
-			for (TupleExpr subSelect : subSelects) {
-				optimizeInNewScope(subSelect, Set.of());
+		/**
+		 * A join that keeps its order selects no operand, so the highest selection cost of an enclosing join says
+		 * nothing about its operands. Each operand prices its own joins from the neutral start, as an operand optimized
+		 * in its own scope does.
+		 */
+		private void visitOperandsOfRetainedJoin(Join node) {
+			double enclosingHighestCost = currentHighestCost;
+			try {
+				currentHighestCost = 1;
+				visitAt(node.getLeftArg());
+				currentHighestCost = 1;
+				visitAt(node.getRightArg());
+			} finally {
+				currentHighestCost = enclosingHighestCost;
 			}
 		}
 
-		private List<TupleExpr> optimizePriorityOperands(List<TupleExpr> priority, List<TupleExpr> joinArgs) {
-			List<TupleExpr> optimized = priority;
-			for (int i = 0; i < priority.size(); i++) {
-				TupleExpr operand = priority.get(i);
-				QueryModelNode parent = operand.getParentNode();
-				boolean left = parent instanceof Join join && join.getLeftArg() == operand;
-				optimizeInNewScope(operand, Set.of());
-				if (parent instanceof Join join) {
-					TupleExpr replacement = left ? join.getLeftArg() : join.getRightArg();
-					if (replacement != operand) {
-						// A scoped join can be rebuilt in its own frame. Both lists must refer to the retained
-						// replacement, since the detached original's children already belong to the new tree.
-						if (optimized == priority) {
-							optimized = new ArrayList<>(priority);
-						}
-						optimized.set(i, replacement);
-						for (int j = 0; j < joinArgs.size(); j++) {
-							if (joinArgs.get(j) == operand) {
-								joinArgs.set(j, replacement);
-								break;
-							}
-						}
-					}
-				}
+		private List<TupleExpr> optimizeInNewScope(List<TupleExpr> subSelects) {
+			if (subSelects.isEmpty()) {
+				return subSelects;
+			}
+			List<TupleExpr> optimized = new ArrayList<>(subSelects.size());
+			for (TupleExpr subSelect : subSelects) {
+				Join parent = (Join) subSelect.getParentNode();
+				boolean leftArgument = parent.getLeftArg() == subSelect;
+				optimizeInNewScope(subSelect, Set.of());
+				// A boundary operand can itself be a join whose optimizer replaces its root. Reusing the old
+				// root would reinstall children already owned by the replacement hierarchy.
+				optimized.add(leftArgument ? parent.getLeftArg() : parent.getRightArg());
 			}
 			return optimized;
+		}
+
+		private void removePriorityOperands(List<TupleExpr> joinArgs, List<TupleExpr> priorityArgs) {
+			if (!priorityArgs.isEmpty()) {
+				Set<TupleExpr> occurrences = Collections.newSetFromMap(new IdentityHashMap<>());
+				occurrences.addAll(priorityArgs);
+				// Public algebra equality deliberately excludes independent-input authority. Remove precisely the
+				// selected occurrences, retaining equal ordinary operands and their bag multiplicity.
+				joinArgs.removeIf(occurrences::contains);
+			}
 		}
 
 		private void optimizeInNewScope(TupleExpr operand, Set<String> probeKeys) {
@@ -1659,7 +1858,8 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		private <L extends List<TupleExpr>> L getJoinArgs(TupleExpr tupleExpr, L joinArgs, boolean rootJoin) {
 			if (tupleExpr instanceof Join join && !pathJoins.contains(join)
-					&& (rootJoin || !join.isVariableScopeChange())) {
+					&& (rootJoin || !join.isVariableScopeChange())
+					&& bindingAnalysis.requiredInputBindingNames(join.getRightArg()).isEmpty()) {
 				// Optimize this join's children together, while retaining a nested operand's independent input frame.
 				getJoinArgs(join.getLeftArg(), joinArgs, false);
 				getJoinArgs(join.getRightArg(), joinArgs, false);
@@ -1906,9 +2106,6 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				return tupleExpr;
 			}
 
-			TupleExpr result = null;
-			double lowestCost = Double.POSITIVE_INFINITY;
-			boolean resultConnected = false;
 			List<TupleExpr> readyExpressions = expressions.stream()
 					.filter(this::serviceDependenciesAreReady)
 					.toList();
@@ -1917,12 +2114,46 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			}
 			readyExpressions = connectedCandidatesOrAll(readyExpressions);
 
-			for (TupleExpr tupleExpr : readyExpressions) {
+			/*
+			 * Components are computed over the ranked (ready) candidates, so whenever some ready candidate shares a
+			 * component with the prefix, a ready bridge into that component exists and the legal set is non-empty. The
+			 * fallback only guards the case where the bridge itself is not ready (an unbound SERVICE endpoint).
+			 */
+			JoinComponentAnalysis components = new JoinComponentAnalysis(readyExpressions, boundVars.snapshot());
+			TupleExpr result = selectCheapestCandidate(readyExpressions, components, cardinalityMap, varsMap,
+					varFreqMap);
+			if (result == null) {
+				result = selectCheapestCandidate(readyExpressions, null, cardinalityMap, varsMap, varFreqMap);
+			}
+
+			assert result != null;
+			if (result instanceof BindingSetAssignment && !isConnectedForOrdering(result)) {
+				pendingValuesConsumers = consumersOf(result, connectedOnly(readyExpressions));
+			}
+			return result;
+		}
+
+		/**
+		 * Ranks the candidates cost-first with connectivity as the tie-break, skipping candidates that
+		 * {@code components} declares illegal (a Cartesian product inside the prefix's own component). Records the
+		 * winner's cost estimate. A zero-cost candidate (a VALUES clause that binds a variable other candidates use) is
+		 * returned immediately: it is a constant-size, access-enabling input, never a harmful cross product.
+		 */
+		private TupleExpr selectCheapestCandidate(List<TupleExpr> candidates, JoinComponentAnalysis components,
+				Map<TupleExpr, Double> cardinalityMap, Map<TupleExpr, List<Var>> varsMap,
+				Map<Var, Integer> varFreqMap) {
+			TupleExpr result = null;
+			double lowestCost = Double.POSITIVE_INFINITY;
+			boolean resultConnected = false;
+			for (TupleExpr tupleExpr : candidates) {
 				// Calculate a score for this tuple expression
 				double cost = normalizeCost(getTupleExprCost(tupleExpr, cardinalityMap, varsMap, varFreqMap));
 				if (cost == 0) {
 					tupleExpr.setCostEstimate(cost);
 					return tupleExpr;
+				}
+				if (components != null && !components.legalNext(tupleExpr)) {
+					continue;
 				}
 
 				boolean connected = isConnectedToBoundVars(tupleExpr);
@@ -1934,14 +2165,9 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					resultConnected = connected;
 				}
 			}
-
-			assert result != null;
-			result.setCostEstimate(lowestCost);
-
-			if (result instanceof BindingSetAssignment && !isConnectedForOrdering(result)) {
-				pendingValuesConsumers = consumersOf(result, connectedOnly(expressions));
+			if (result != null) {
+				result.setCostEstimate(lowestCost);
 			}
-
 			return result;
 		}
 
@@ -2402,15 +2628,114 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		 * Subclasses can use this to steer {@link #selectNextTupleExpr}.
 		 */
 		protected boolean isConnectedToBoundVars(TupleExpr tupleExpr) {
-			if (boundVars.isEmpty()) {
-				return false;
+			return connectedByRealBinding(boundVars.snapshot(), tupleExpr);
+		}
+
+		/**
+		 * The real binding names through which a join factor can connect to other factors. A property path connects
+		 * through its subject, object and context only: variables private to the path expression bind nothing outside
+		 * the path, so they must not create join edges (or, in {@link JoinComponentAnalysis}, false bridges).
+		 */
+		private Set<String> connectivityNames(TupleExpr tupleExpr) {
+			if (tupleExpr instanceof ArbitraryLengthPath path) {
+				return realVariableNames(path.getSubjectVar(), path.getObjectVar(), path.getContextVar());
 			}
-			for (String bindingName : getBindingInfo(tupleExpr).mayOutput) {
-				if (boundVars.contains(bindingName)) {
-					return true;
+			return getBindingInfo(tupleExpr).mayOutput;
+		}
+
+		private Set<String> realVariableNames(Var... vars) {
+			Set<String> names = new HashSet<>();
+			for (Var var : vars) {
+				if (var != null && !var.isConstant() && var.getName() != null) {
+					names.add(var.getName());
 				}
 			}
-			return false;
+			return names;
+		}
+
+		/**
+		 * Connected components of a set of join candidates over their {@link #connectivityNames(TupleExpr)}, with the
+		 * already-bound prefix as one virtual member. This is the standard pipeline's counterpart of the packed
+		 * planner's factor hypergraph, which unions factors on shared variables and adds Cartesian edges only between
+		 * different components. A candidate may follow a non-empty prefix only when it joins that prefix directly or
+		 * when no member of its component does, so a cross product is chosen only where it is unavoidable; cost-first
+		 * ranking is preserved among the legal candidates.
+		 */
+		private final class JoinComponentAnalysis {
+
+			private final Map<TupleExpr, Integer> componentByCandidate = new IdentityHashMap<>();
+			private final Set<String> prefixBindingNames;
+			private final int prefixComponent;
+
+			private JoinComponentAnalysis(Collection<? extends TupleExpr> candidates, Set<String> prefixBindingNames) {
+				this.prefixBindingNames = prefixBindingNames;
+				List<TupleExpr> members = new ArrayList<>(candidates);
+				int prefixOrdinal = members.size();
+				int[] parent = new int[prefixOrdinal + 1];
+				for (int ordinal = 0; ordinal < parent.length; ordinal++) {
+					parent[ordinal] = ordinal;
+				}
+				Map<String, Integer> ownerByName = new HashMap<>();
+				for (int ordinal = 0; ordinal < members.size(); ordinal++) {
+					for (String name : connectivityNames(members.get(ordinal))) {
+						Integer owner = ownerByName.putIfAbsent(name, ordinal);
+						if (owner != null) {
+							union(parent, owner, ordinal);
+						}
+					}
+				}
+				boolean prefixTouchesCandidate = false;
+				for (String name : prefixBindingNames) {
+					Integer owner = ownerByName.get(name);
+					if (owner != null) {
+						union(parent, owner, prefixOrdinal);
+						prefixTouchesCandidate = true;
+					}
+				}
+				for (int ordinal = 0; ordinal < members.size(); ordinal++) {
+					componentByCandidate.put(members.get(ordinal), find(parent, ordinal));
+				}
+				prefixComponent = prefixTouchesCandidate ? find(parent, prefixOrdinal) : -1;
+			}
+
+			/**
+			 * Whether {@code candidate} may be evaluated next: it either joins the prefix directly, or it belongs to a
+			 * component no member of which joins the prefix (a Cartesian product with that component is unavoidable).
+			 * Unknown candidates and an empty prefix impose no constraint.
+			 */
+			private boolean legalNext(TupleExpr candidate) {
+				Integer component = componentByCandidate.get(candidate);
+				if (component == null || component != prefixComponent) {
+					return true;
+				}
+				return connectedByRealBinding(prefixBindingNames, candidate);
+			}
+
+			/** Whether two candidates may start a run together: same component implies they must share a variable. */
+			private boolean legalPair(TupleExpr first, TupleExpr second) {
+				Integer firstComponent = componentByCandidate.get(first);
+				Integer secondComponent = componentByCandidate.get(second);
+				if (firstComponent == null || secondComponent == null || !firstComponent.equals(secondComponent)) {
+					return true;
+				}
+				return connectedByRealBinding(first, second);
+			}
+
+			private int find(int[] parent, int ordinal) {
+				while (parent[ordinal] != ordinal) {
+					parent[ordinal] = parent[parent[ordinal]];
+					ordinal = parent[ordinal];
+				}
+				return ordinal;
+			}
+
+			private void union(int[] parent, int left, int right) {
+				int leftRoot = find(parent, left);
+				int rightRoot = find(parent, right);
+				if (leftRoot != rightRoot) {
+					parent[Math.max(leftRoot, rightRoot)] = Math.min(leftRoot, rightRoot);
+				}
+			}
 		}
 
 		protected double getTupleExprCost(TupleExpr tupleExpr, Map<TupleExpr, Double> cardinalityMap,
@@ -2470,7 +2795,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				if (nonConstantVarCount > 0) {
 					cost /= nonConstantVarCount;
 				}
-			} else {
+			} else if (!varFreqMap.isEmpty()) {
 				// Prefer patterns that bind variables from other tuple expressions
 				int foreignVarFreq = getForeignVarFreq(unboundVars, varFreqMap);
 				if (foreignVarFreq > 0) {
@@ -2640,6 +2965,21 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		}
 
 		/**
+		 * A merge join compares the key of every row on both sides, so each row must carry a value for it. A variable
+		 * that is only possibly bound, such as the graph variable of a pattern that can also match default-graph
+		 * statements, is not a complete key: a row without it is compatible with every row on the other side, which the
+		 * sorted merge cannot reproduce.
+		 */
+		private void retainBoundMergeKeys(Set<Var> supportedOrders, TupleExpr left, TupleExpr right) {
+			if (supportedOrders.isEmpty()) {
+				return;
+			}
+			Set<String> leftBound = getBindingInfo(left).guaranteedOutput;
+			Set<String> rightBound = getBindingInfo(right).guaranteedOutput;
+			supportedOrders.removeIf(key -> !leftBound.contains(key.getName()) || !rightBound.contains(key.getName()));
+		}
+
+		/**
 		 * Selects the physical order for an otherwise eligible merge join. Returning {@code null} rejects merge join
 		 * for this pair and leaves the normal join hierarchy in place. Subclasses can use this hook to preserve a
 		 * required physical order while still allowing merge join everywhere it is compatible with that order.
@@ -2746,7 +3086,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		}
 
 		private boolean connectedByRealBinding(TupleExpr first, TupleExpr second) {
-			return connectedByRealBinding(getBindingInfo(first).mayOutput, second);
+			return connectedByRealBinding(connectivityNames(first), second);
 		}
 
 		private boolean connectedByRealBinding(Set<String> firstBindingNames, TupleExpr second) {
@@ -2754,7 +3094,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				return false;
 			}
 
-			for (String bindingName : getBindingInfo(second).mayOutput) {
+			for (String bindingName : connectivityNames(second)) {
 				if (firstBindingNames.contains(bindingName)) {
 					return true;
 				}
@@ -2822,6 +3162,16 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			}
 		}
 
+	}
+
+	/**
+	 * Factors that take part in a pairwise-estimated statement run. Property paths participate because they can be the
+	 * only binding bridge between otherwise disconnected statement patterns; {@link JoinComponentAnalysis} keeps a
+	 * pattern behind such a bridge from being scheduled before it. Every other factor stays a fence in the outer list.
+	 */
+	private static boolean estimatorReorderableFactor(TupleExpr candidate) {
+		return candidate instanceof StatementPattern || candidate instanceof ArbitraryLengthPath
+				|| candidate instanceof ZeroLengthPath;
 	}
 
 	private static boolean statementPatternWithMinimumOneConstant(TupleExpr cand) {

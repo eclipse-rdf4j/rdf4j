@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -46,7 +47,9 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -64,9 +67,12 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** A parallel hash window positions both its complete build cursor and its separately opened probe cursor. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+// Plan choice must not depend on the 2 ms wall clock of the default search on a loaded machine.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbNativeParallelHashProbeOpenQuoteTest {
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
@@ -126,6 +132,9 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 			}
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		// The join order and the build side follow the statistics, so they must be settled before planning.
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		assertThat(LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS)).isTrue();
 	}
 
 	@AfterEach

@@ -1,0 +1,296 @@
+name: Branch all tests
+
+# Temporary. Pull request 5826 conflicts with its base branch, so "PR verify" does not run for this branch. This workflow
+# runs the unit, integration and slow tests of the branch on every push. Neither a failed test nor a failed module stops
+# a job or the modules that depend on it: each job lists its failed tests and build problems at its end, and the last job
+# lists those of all jobs and fails if there are any. Remove this file and .github/scripts/branch_tests.py before the branch is merged.
+
+on:
+  push:
+    branches:
+      - GH-0000-lmdb-predicate-guarantees
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A run in progress is completed: a newer push waits for it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MAVEN_TEST_FLAGS: >-
+    -B --fail-never -Dmaven.test.failure.ignore=true -Dsurefire.failIfNoSpecifiedTests=false
+    -Dmaven.javadoc.skip -Djapicmp.skip -Denforcer.skip -Danimal.sniffer.skip
+
+jobs:
+
+  lmdb-unit-tests:
+    name: LMDB unit tests (part ${{ matrix.part }} of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ 1, 2, 3, 4 ]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Register JVM thread dump on cancel
+        uses: ./.github/actions/thread-dump-post
+      - name: Set up JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: 25
+          distribution: 'temurin'
+          cache: maven
+      - name: Enable JVM crash diagnostics
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: setup
+      - name: Install Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: Build
+        run: mvn -B --quiet -T 2C install --fail-at-end -Pquick
+      - name: Test
+        shell: bash
+        run: |
+          tests="$(python3 .github/scripts/branch_tests.py split core/sail/lmdb/src/test/java ${{ matrix.part }} 4)"
+          set +e
+          mvn $MAVEN_TEST_FLAGS -pl core/sail/lmdb test -DskipITs -PskipSlowTests,-formatting "-Dtest=$tests" 2>&1 | tee "$RUNNER_TEMP/maven-test.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/maven-exit"
+      - name: List failed tests
+        if: ${{ always() }}
+        run: python3 .github/scripts/branch_tests.py report "lmdb-unit-${{ matrix.part }}" "$RUNNER_TEMP/maven-exit" "$RUNNER_TEMP/maven-test.log" "$RUNNER_TEMP/failed-tests"
+      - name: Upload failed tests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-tests-lmdb-unit-${{ matrix.part }}
+          path: ${{ runner.temp }}/failed-tests/**
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload JVM crash diagnostics
+        if: ${{ always() }}
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: upload
+          artifact-name: jvm-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
+
+  unit-tests:
+    name: Other unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Register JVM thread dump on cancel
+        uses: ./.github/actions/thread-dump-post
+      - name: Set up JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: 25
+          distribution: 'temurin'
+          cache: maven
+      - name: Enable JVM crash diagnostics
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: setup
+      - name: Install Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: Build
+        run: mvn -B --quiet -T 2C install --fail-at-end -Pquick
+      - name: Test
+        shell: bash
+        run: |
+          set +e
+          mvn $MAVEN_TEST_FLAGS -pl '!core/sail/lmdb' test -DskipITs -PskipSlowTests,-formatting 2>&1 | tee "$RUNNER_TEMP/maven-test.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/maven-exit"
+      - name: List failed tests
+        if: ${{ always() }}
+        run: python3 .github/scripts/branch_tests.py report "other-unit" "$RUNNER_TEMP/maven-exit" "$RUNNER_TEMP/maven-test.log" "$RUNNER_TEMP/failed-tests"
+      - name: Upload failed tests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-tests-other-unit
+          path: ${{ runner.temp }}/failed-tests/**
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload JVM crash diagnostics
+        if: ${{ always() }}
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: upload
+          artifact-name: jvm-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
+
+  integration-tests:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Register JVM thread dump on cancel
+        uses: ./.github/actions/thread-dump-post
+      - name: Set up JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: 25
+          distribution: 'temurin'
+          cache: maven
+      - name: Enable JVM crash diagnostics
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: setup
+      - name: Install Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: Build
+        run: mvn -B --quiet -T 2C install --fail-at-end -Pquick
+      - name: Test
+        shell: bash
+        run: |
+          set +e
+          mvn $MAVEN_TEST_FLAGS verify -PskipUnitTests,skipSlowTests,-formatting 2>&1 | tee "$RUNNER_TEMP/maven-test.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/maven-exit"
+      - name: List failed tests
+        if: ${{ always() }}
+        run: python3 .github/scripts/branch_tests.py report "integration" "$RUNNER_TEMP/maven-exit" "$RUNNER_TEMP/maven-test.log" "$RUNNER_TEMP/failed-tests"
+      - name: Upload failed tests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-tests-integration
+          path: ${{ runner.temp }}/failed-tests/**
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload JVM crash diagnostics
+        if: ${{ always() }}
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: upload
+          artifact-name: jvm-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
+
+  slow-tests:
+    name: Slow tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Register JVM thread dump on cancel
+        uses: ./.github/actions/thread-dump-post
+      - name: Set up JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: 25
+          distribution: 'temurin'
+          cache: maven
+      - name: Enable JVM crash diagnostics
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: setup
+      - name: Install Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: Build
+        run: mvn -B --quiet -T 2C install --fail-at-end -Pquick
+      - name: Test
+        shell: bash
+        run: |
+          set +e
+          mvn $MAVEN_TEST_FLAGS verify -PslowTestsOnly,-skipSlowTests,-formatting 2>&1 | tee "$RUNNER_TEMP/maven-test.log"
+          echo "${PIPESTATUS[0]}" > "$RUNNER_TEMP/maven-exit"
+      - name: List failed tests
+        if: ${{ always() }}
+        run: python3 .github/scripts/branch_tests.py report "slow" "$RUNNER_TEMP/maven-exit" "$RUNNER_TEMP/maven-test.log" "$RUNNER_TEMP/failed-tests"
+      - name: Upload failed tests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-tests-slow
+          path: ${{ runner.temp }}/failed-tests/**
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload JVM crash diagnostics
+        if: ${{ always() }}
+        uses: ./.github/actions/jvm-diagnostics
+        with:
+          mode: upload
+          artifact-name: jvm-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}
+
+  checks:
+    name: Formatting and copyright headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: 25
+          distribution: 'temurin'
+          cache: maven
+      - name: Install Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: Check formatting
+        run: mvn -B -Pformatting spotless:check --fail-at-end
+      - name: Check copyright headers
+        if: ${{ always() }}
+        run: scripts/checkCopyrightPresent.sh
+
+  workbench-notices:
+    name: Regenerate the Workbench third-party notices
+    # Same steps as workbench-notices.yml, which only compares. This job publishes the regenerated reports, so that the
+    # checked-in snapshot can be refreshed from them when the shipped dependencies of the branch change.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/workbench/package-lock.json
+      - name: Build supplemental license evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-third-party-licenses.py
+      - name: Regenerate into a temporary directory
+        run: |
+          mvn -B -ntp -Dmaven.repo.local=.m2_repo -pl tools/workbench -am \
+            -Pquick,generate-third-party-notices "-Dnotices.outputDirectory=$RUNNER_TEMP/workbench-notices" package
+      - name: Upload the regenerated reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-notices
+          path: ${{ runner.temp }}/workbench-notices
+          if-no-files-found: warn
+
+  failed-tests:
+    name: All failed tests
+    needs: [ lmdb-unit-tests, unit-tests, integration-tests, slow-tests, checks ]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Download the lists of failed tests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed-tests-*
+          path: ${{ runner.temp }}/all-failed-tests
+      - name: List the failed tests of all jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/branch_tests.py summary "$RUNNER_TEMP/all-failed-tests" "$NEEDS"

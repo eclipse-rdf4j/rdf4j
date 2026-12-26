@@ -77,6 +77,24 @@ final class LmdbGcTestMaintenance {
 		});
 	}
 
+	/**
+	 * Drains like {@link #drainRetirements} and returns only when no other drain is still about to commit. The queue
+	 * counter includes the open transaction of its writer, so {@link LmdbSailStore#hasRetiredValueIds()} is already
+	 * false while the drain that the release of a reader started has removed the last record but not committed. Every
+	 * drain holds the publication until its commit has returned, so an empty queue seen by the publication owner is
+	 * durable, and nothing is left for a later drain to commit.
+	 */
+	static void drainRetirementsUntilCommitted(LmdbSailStore store) {
+		while (true) {
+			drainRetirements(store);
+			try (SailClosable publication = store.getExplicitSailSource().beginPublication()) {
+				if (!store.hasRetiredValueIds()) {
+					return;
+				}
+			}
+		}
+	}
+
 	/** Runs one explicit bounded physical-reclamation batch for fixtures that require reusable IDs. */
 	static int reclaimUnusedValues(LmdbStore store, int maxVisitedRecords) throws IOException {
 		// An empty async hint queue does not exclude an idle maintenance writer. Use the owning Sail's

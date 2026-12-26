@@ -42,7 +42,7 @@ class SailSourceModelCapacityRetryTest {
 				.setForceSync(false);
 		AtomicReference<TxnReplayPolicy.Decision> decision = new AtomicReference<>();
 		AtomicBoolean checkpointWriter = new AtomicBoolean();
-		LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(), config, false,
+		LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(), config,
 				null,
 				(dir, props, cfg, values) -> new TripleStore(dir, props, cfg, values) {
 					@Override
@@ -85,7 +85,7 @@ class SailSourceModelCapacityRetryTest {
 	void genericSourceModelDoesNotGainNativeCheckpointAuthority(@TempDir File directory) throws Exception {
 		AtomicReference<TxnReplayPolicy.Decision> decision = new AtomicReference<>();
 		LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(),
-				new LmdbStoreConfig("spoc,posc"), false, null,
+				new LmdbStoreConfig("spoc,posc"), null,
 				(dir, props, cfg, values) -> new TripleStore(dir, props, cfg, values) {
 					@Override
 					void startTransaction(TxnReplayPolicy.Decision actual) throws IOException {
@@ -113,7 +113,7 @@ class SailSourceModelCapacityRetryTest {
 		AtomicBoolean failNextStart = new AtomicBoolean();
 		AtomicReference<Object> actualOwner = new AtomicReference<>();
 		LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(),
-				new LmdbStoreConfig("spoc,posc"), false, null,
+				new LmdbStoreConfig("spoc,posc"), null,
 				(dir, props, cfg, values) -> new TripleStore(dir, props, cfg, values) {
 					@Override
 					void startTransaction(TxnReplayPolicy.Decision actual) throws IOException {
@@ -172,7 +172,7 @@ class SailSourceModelCapacityRetryTest {
 				@Override
 				protected LmdbSailStore createSailStore(File dataDir) throws IOException {
 					ownedDirectory = dataDir;
-					return ownerStore.createOverflowStore(dataDir, false);
+					return ownerStore.createOverflowStore(dataDir);
 				}
 
 				void migrate(Model input) {
@@ -213,7 +213,7 @@ class SailSourceModelCapacityRetryTest {
 	void privateModelCloseRetiresItsActualCleanupProducer(@TempDir File directory) throws Exception {
 		AtomicReference<Object> actualOwner = new AtomicReference<>();
 		LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(),
-				new LmdbStoreConfig("spoc,posc"), false) {
+				new LmdbStoreConfig("spoc,posc")) {
 			@Override
 			org.eclipse.rdf4j.sail.base.SailSource getExplicitSailSource(Object owner) {
 				actualOwner.set(owner);

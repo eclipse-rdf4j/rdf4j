@@ -1,0 +1,237 @@
+Repo root: /Users/havardottestad/Documents/Programming/rdf4j-small-things
+Module: core/sail/lmdb
+Workspace: revertverify (/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify)
+Test selector: NativeSealedComputedBindProjectionTest (surefire)
+
+$ mvn --version
+[mvnf] Log: .mvnf/workspaces/revertverify/logs/20261118T200025.857805Z-18877-36e6c219/maven-version.log
+
+[mvnf] Deleted stale module test artifacts.
+
+$ mvn -B -ntp -Dmaven.compiler.showWarnings=false -Dmaven.repo.local=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo -Dmaven.repo.local.head=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository -Drdf4j.build.root=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/build -Drdf4j.test.tmpRoot=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/tmp/20261118T200025.857805Z-18877-36e6c219 -Dformatter.skip=true -T 1 -o -Pquick install
+[mvnf] Log: .mvnf/workspaces/revertverify/logs/20261118T200025.857805Z-18877-36e6c219/install.log
+
+[mvnf] Root install passed: BUILD SUCCESS 01:22 min (.mvnf/workspaces/revertverify/logs/20261118T200025.857805Z-18877-36e6c219/install.log)
+
+$ mvn -o -Dmaven.repo.local=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo -Dmaven.repo.local.head=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository -Drdf4j.build.root=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/build -Drdf4j.test.tmpRoot=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/tmp/20261118T200025.857805Z-18877-36e6c219 -Dformatter.skip=true -T 1 -pl core/sail/lmdb -DskipITs -Dtest=NativeSealedComputedBindProjectionTest verify
+[mvnf] Log: .mvnf/workspaces/revertverify/logs/20261118T200025.857805Z-18877-36e6c219/verify.log
+[mvnf] Output tail:
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService.submit(SameThreadHierarchicalTestExecutorService.java:36)
+	at org.junit.platform.engine.support.hierarchical.HierarchicalTestExecutor.execute(HierarchicalTestExecutor.java:52)
+	at org.junit.platform.engine.support.hierarchical.HierarchicalTestEngine.execute(HierarchicalTestEngine.java:58)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.executeEngine(EngineExecutionOrchestrator.java:256)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.failOrExecuteEngine(EngineExecutionOrchestrator.java:228)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:189)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:109)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.lambda$execute$0(EngineExecutionOrchestrator.java:66)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.withInterceptedStreams(EngineExecutionOrchestrator.java:168)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:65)
+	at org.junit.platform.launcher.core.DefaultLauncher.execute(DefaultLauncher.java:137)
+	at org.junit.platform.launcher.core.DefaultLauncher.execute(DefaultLauncher.java:126)
+	at org.junit.platform.launcher.core.DelegatingLauncher.execute(DelegatingLauncher.java:71)
+	at org.junit.platform.launcher.core.InterceptingLauncher.lambda$execute$2(InterceptingLauncher.java:66)
+	at org.junit.platform.launcher.core.ClasspathAlignmentCheckingLauncherInterceptor.intercept(ClasspathAlignmentCheckingLauncherInterceptor.java:25)
+	at org.junit.platform.launcher.core.InterceptingLauncher.execute(InterceptingLauncher.java:65)
+	at org.junit.platform.launcher.core.DelegatingLauncher.execute(DelegatingLauncher.java:71)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:583)
+	at org.apache.maven.surefire.api.util.ReflectionUtils.invokeMethodWithArray(ReflectionUtils.java:125)
+	at org.apache.maven.surefire.junitplatform.LauncherAdapter.executeWithCancellationToken(LauncherAdapter.java:68)
+	at org.apache.maven.surefire.junitplatform.LauncherAdapter.execute(LauncherAdapter.java:54)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.lambda$execute$1(JUnitPlatformProvider.java:338)
+	at java.base/java.util.Iterator.forEachRemaining(Iterator.java:133)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.execute(JUnitPlatformProvider.java:336)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.invokeAllTests(JUnitPlatformProvider.java:304)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.invoke(JUnitPlatformProvider.java:245)
+	at org.apache.maven.surefire.booter.ForkedBooter.runSuitesInProcess(ForkedBooter.java:409)
+	at org.apache.maven.surefire.booter.ForkedBooter.execute(ForkedBooter.java:190)
+	at org.apache.maven.surefire.booter.ForkedBooter.run(ForkedBooter.java:547)
+	at org.apache.maven.surefire.booter.ForkedBooter.main(ForkedBooter.java:535)
+[ERROR] Tests run: 235, Failures: 24, Errors: 0, Skipped: 0, Time elapsed: 31.34 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[73] -- Time elapsed: 0.118 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / no ORDER BY ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[74] -- Time elapsed: 0.122 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[75] -- Time elapsed: 0.104 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[76] -- Time elapsed: 0.105 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[77] -- Time elapsed: 0.114 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / DISTINCT ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[78] -- Time elapsed: 0.108 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE with a constant fallback / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[79] -- Time elapsed: 0.155 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / no ORDER BY ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[80] -- Time elapsed: 0.131 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[81] -- Time elapsed: 0.116 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[82] -- Time elapsed: 0.111 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[83] -- Time elapsed: 0.117 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / DISTINCT ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[84] -- Time elapsed: 0.110 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[85] -- Time elapsed: 0.101 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / no ORDER BY ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[86] -- Time elapsed: 0.098 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[87] -- Time elapsed: 0.106 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[88] -- Time elapsed: 0.104 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[89] -- Time elapsed: 0.097 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / DISTINCT ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[90] -- Time elapsed: 0.111 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE reading a computed target that can fail / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[91] -- Time elapsed: 0.107 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / no ORDER BY ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[92] -- Time elapsed: 0.103 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[93] -- Time elapsed: 0.101 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[94] -- Time elapsed: 0.105 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[95] -- Time elapsed: 0.109 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / DISTINCT ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[96] -- Time elapsed: 0.117 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: COALESCE whose every argument can fail / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(NativeSealedComputedBindProjectionTest.java:308)
+
+[INFO] 
+[INFO] Results:
+[INFO] 
+[ERROR] Failures: 
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / no ORDER BY ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / DISTINCT ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE with a constant fallback / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / no ORDER BY ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / DISTINCT ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE of an OPTIONAL variable / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / no ORDER BY ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / DISTINCT ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE reading a computed target that can fail / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / no ORDER BY ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY ?x ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / ORDER BY ?x ?s ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / DISTINCT ==> expected: <true> but was: <false>
+[ERROR]   NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody:308 executed plan is a sealed projection: COALESCE whose every argument can fail / projection keeps ?v and ?x ==> expected: <true> but was: <false>
+[INFO] 
+[ERROR] Tests run: 235, Failures: 24, Errors: 0, Skipped: 0
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[ERROR] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  01:11 min
+[INFO] Finished at: 2026-11-18T21:03:04+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test (default-test) on project rdf4j-sail-lmdb: There are test failures.
+[ERROR] 
+[ERROR] See /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports for the individual test results.
+[ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
+
+[mvnf] Tests failed.
+
+[mvnf] Reports:
+[mvnf] Summary: tests=235, failures=24, errors=0, skipped=0, time=31.337s
+- .mvnf/workspaces/revertverify/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports/TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml
+- .mvnf/workspaces/revertverify/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports/org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.txt
+
+[mvnf] Top failures/errors:
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[73]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / no ORDER BY ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[74]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[75]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[76]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / ORDER BY ?x ?s ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[77]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / DISTINCT ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[78]: failure: executed plan is a sealed projection: COALESCE with a constant fallback / projection keeps ?v and ?x ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[79]: failure: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / no ORDER BY ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[80]: failure: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[81]: failure: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]
+- org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.admittedShapesExecuteSealedAroundANativeBody(String, String, String)[82]: failure: executed plan is a sealed projection: COALESCE of an OPTIONAL variable / ORDER BY ?x ?s ==> expected: <true> but was: <false> [TEST-org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest.xml]

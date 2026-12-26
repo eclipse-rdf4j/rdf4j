@@ -19,8 +19,12 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
-/** Evaluation-scoped cancellation state. Cancellation is an outcome signal; the outer timeout owns its exception. */
-final class NativeCancellationToken implements KernelCancellation.QueryCancellation {
+/**
+ * Evaluation-scoped cancellation state. Cancellation is an outcome signal; the outer timeout owns its exception. Not
+ * final, so that a test can observe the polls with a subclass: a Mockito spy would instrument this class, which is
+ * polled for each row, for the rest of the JVM.
+ */
+class NativeCancellationToken implements KernelCancellation.QueryCancellation {
 	static final int POLL_INTERVAL = 1_024;
 	private static final AtomicLong NEXT_EVALUATION_ID = new AtomicLong();
 	private static final ThreadLocal<NativeCancellationToken> CURRENT = new ThreadLocal<>();
@@ -212,7 +216,25 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 		return isCancellationRequested(true);
 	}
 
+	/**
+	 * The answer of almost every poll, without recursion: no token up to the root is cancelled and neither thread is
+	 * interrupted. Every token of one chain shares the evaluation thread, so it is read once. Nothing is published
+	 * here; any pending signal goes to the attributing path below.
+	 */
+	private boolean nothingPending(boolean includeCurrentThreadInterrupt) {
+		for (NativeCancellationToken token = parent; token != null; token = token.parent) {
+			if (token.cancellationRequested) {
+				return false;
+			}
+		}
+		return !evaluationThread.isInterrupted()
+				&& !(includeCurrentThreadInterrupt && Thread.currentThread().isInterrupted());
+	}
+
 	private boolean isCancellationRequested(boolean includeCurrentThreadInterrupt) {
+		if (!cancellationRequested && nothingPending(includeCurrentThreadInterrupt)) {
+			return false;
+		}
 		if (!cancellationRequested) {
 			// A worker checking its parent must not publish that worker's unrelated interrupt as cancellation of
 			// the enclosing evaluation or of sibling operators.

@@ -1,0 +1,49 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest
+-------------------------------------------------------------------------------
+Tests run: 41, Failures: 9, Errors: 0, Skipped: 0, Time elapsed: 43.17 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.aClosedPairKeepsBagAndRowProvenance(String, String, int)[1] -- Time elapsed: 4.309 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed: reachable <c> :p+ <d> ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.aClosedPairKeepsBagAndRowProvenance(NativeSealedPathProjectionTest.java:202)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.aClosedPairKeepsBagAndRowProvenance(String, String, int)[2] -- Time elapsed: 0.697 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed: unreachable <c> :p+ <d> ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.aClosedPairKeepsBagAndRowProvenance(NativeSealedPathProjectionTest.java:202)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[1] -- Time elapsed: 0.642 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: <c> :p+ ?o ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[2] -- Time elapsed: 0.594 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: <c> :p+ ?o (cycle) ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[3] -- Time elapsed: 0.746 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?s :p+ <c> ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[4] -- Time elapsed: 0.595 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?s :p+ ?o ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[5] -- Time elapsed: 0.343 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: <c> :p+ ?o . ?o :q ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[6] -- Time elapsed: 0.425 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?s :q ?v . ?s :p+ ?o ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[7] -- Time elapsed: 0.542 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: <c> :p+ <d> ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedPathProjectionTest.admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(NativeSealedPathProjectionTest.java:165)
+

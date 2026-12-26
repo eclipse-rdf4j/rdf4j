@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -765,7 +766,9 @@ class LmdbNativeValueOverlayTest {
 		assertEquals(expected, actual);
 		if (expected instanceof Literal literal) {
 			assertEquals(literal.getLabel(), decoded.label());
-			assertEquals(literal.getLanguage(), decoded.language());
+			// the dictionary canonicalizes language tags to lower case (StoreProperties.LANGUAGE_TAG_KEY_CANONICAL)
+			assertEquals(literal.getLanguage().map(language -> language.toLowerCase(Locale.ROOT)),
+					decoded.language());
 			assertEquals(literal.getBaseDirection(), decoded.baseDirection());
 			assertEquals(literal.getDatatype().stringValue(), decoded.datatypeIri());
 		}

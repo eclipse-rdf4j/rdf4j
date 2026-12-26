@@ -1,0 +1,9 @@
+b01: 107 via-rule, 226185 plain
+b02: 21 via-rule, 7287 plain
+b03: 4 via-rule, 567 plain
+b04: 160 via-rule, 2458 plain
+b05: 3 via-rule, 54946 plain
+b06: 14 via-rule, 4807 plain
+b07: 76 via-rule, 1248 plain
+b08: 192 via-rule, 2289 plain
+b09: 0 via-rule, 5563 plain

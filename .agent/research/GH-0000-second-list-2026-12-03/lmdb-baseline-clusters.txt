@@ -1,0 +1,685 @@
+41 5 AssertionError |  Expecting actual:   ProjectionBoundary[arg=org.eclipse.rdfNj.sail.lmdb.evaluation.NativeBindingSetProjectionS 
+      LmdbNativeTrailingRegionDependencyTest:17, LmdbNativeBoundaryFirstAssociationTest:14, LmdbNativeFinalTupleResultOrderContractTest:6, LmdbNativeUnknownInteriorOrderTest:2, LmdbNativeGenericCoreReadDependencyTest:2
+34 2 AssertionFailedError | actual nonfallback sealed OPTIONAL owner, after exact results and source closure ==> expected: <true> but was: 
+      NativePureUnionVisibilityBoundaryTest:28, NativeProjectionOrderTieBoundaryTest:6
+31 1 AssertionFailedError | pre-filter lineage is withheld ==> expected: <true> but was: <false> 
+      LmdbPhysicalFallbackFrameAuthorityTest:31
+19 7 AssertionFailedError | expected: ~ but was: ~ 
+      NativeSealedProjectionFallbackTest:6, LmdbDistinctStableOrderStrategyTest:4, LmdbEvaluationStrategyTest:4, LmdbTemporalFiniteFilterCostingTest:2, LmdbFiniteValuesJoinSurfacePlanningTest:1, LmdbNativePackedAlgebraTest:1
+13 1 AssertionFailedError | the real projected operand must select the independent native lexical OPTIONAL PREFIX : ~ PREFIX xsd: ~ SELECT 
+      LmdbNativeLexicalOptionalConditionTest:13
+12 1 AssertionFailedError | the actual component or its modifier owner must execute a physical OPTIONAL plan after exact bags~ pass ==> ex 
+      NativeCompositeOriginBoundaryTest:12
+12 2 AssertionFailedError |  expected: "batch"  but was: ~ 
+      LmdbNativeFusedDistinctQuoteTest:8, LmdbNativeBatchDistinctSampledBoundTest:4
+9 5 AssertionFailedError | expected: <true> but was: <false> 
+      LmdbNestedRetirementLivenessTest:2, RepositoryValueIterationTest:2, LmdbParentExplicitNestedDrainTest:2, LmdbRetirementSingleCallDrainTest:2, LmdbPlanningGraphEvidenceTest:1
+8 1 AssertionFailedError | independent complete RDF bag validates the generic oracle ==> expected: ~ but was: ~ 
+      LmdbNativeEncounterOrderSourceTest:8
+8 1 AssertionFailedError | a stale domain witness must not weaken strict native CLEAN validity ==> expected: not <null> 
+      LmdbPairedDomainWitnessFixtureCompatibilityTest:8
+8 1 AssertionFailedError | the ordinary volatile comparator exposes the original failure ==> expected: ~ but was: <null> 
+      NativeOrderComparatorExceptionBoundaryTest:8
+8 1 AssertionError |  Expected size: N but was: N in: [Selected[target=QueryRoot (plannedCostScope=local, plannedEstimateUsage=alte 
+      LmdbNativeOrderedPatternAdmissionTest:8
+7 5 AssertionFailedError | Unexpected type, expected: ~ but was: ~ 
+      LmdbFilterSimplifierOptimizerTest:3, LmdbMappedPlanningPublicationRaceTest:1, LmdbOptimizerPipelineTest:1, LmdbTemporalFiniteFilterCostingTest:1, NativeExternalFactorSourceOwnerTest:1
+7 5 AssertionFailedError |  expected: NL  but was: NL 
+      LmdbGenericStatementDispatchTest:2, LmdbNativeHashJoinBatchTest:2, LmdbNativePackedSortTest:1, LmdbNativeWideQueryTest:1, LmdbNativeKernelInterpreterRowParityTest:1
+7 2 AssertionError |  Expecting SetN:   [] to contain:   ["c~c"]  
+      LmdbNativeTrailingRegionDependencyTest:5, LmdbNativeGenericCoreReadDependencyTest:2
+6 3 AssertionFailedError | expected: <N> but was: <N> 
+      NativeQueryRootFeedbackLifecycleTest:4, LmdbDeferredProviderFeedbackLifecycleTest:1, LmdbDatasetStatementCursorReuseTest:1
+6 1 NoSuchElementException | No value present 
+      LmdbLegacyPredicateDomainFreshnessTest:6
+6 1 AssertionFailedError | the actual completed root must settle its selected native FILTER memo before publication ==> expected: <true>  
+      NativeQueryRootFeedbackLifecycleTest:6
+6 1 AssertionFailedError | Unexpected null value, expected: ~ but was: <null> 
+      NativeLexicalOptionalNullDomainTest:6
+6 1 AssertionFailedError | expected: <OBSERVED> but was: <UNOBSERVED> 
+      LmdbBenchmarkNativePreparationTest:6
+5 1 AssertionFailedError | expected: <[s, o]> but was: <[]> 
+      NativeGenericSpillReceiptAdmissionTest:5
+4 2 AssertionFailedError |  expected: ~  but was: ~ 
+      LmdbDistinctStableOrderPlanningTest:2, LmdbNativeKernelGroupedDistinctTest:2
+4 3 AssertionFailedError | expected: <N.N> but was: <N.N> 
+      LmdbFiniteValuesJoinSurfacePlanningTest:2, LmdbPackedCostModelV2SessionTest:1, LmdbProviderRecoveryRegressionTest:1
+4 4 AssertionFailedError | expected: not <null> 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1, LmdbLegacyPersistedOperatorFreshnessTest:1, LmdbRetirementPinnedExplicitRecoveryTest:1, NativeSubquerySummaryNullCompatibilityTest:1
+4 1 AssertionFailedError |  expected: [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, 
+      LmdbBackupMetadataTest:4
+4 3 AssertionFailedError | expected: ~ but was: <null> 
+      NativeQueryRootFeedbackLifecycleTest:2, LmdbAdjacencyPlannerEvidenceTest:1, NativeOrderComparatorExceptionBoundaryTest:1
+4 1 AssertionError | [direct object lookup executed its forced native route]  Expecting actual:   ~right~predicate~ to contain:   [ 
+      LmdbNativeAliasJoinWorkTest:4
+4 3 AssertionFailedError | N:N:N,N |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version N.N.N N:N:N,N |-I 
+      LmdbSharedAttemptCancellationTest:2, LmdbTransactionReplayCancellationTest:1, LmdbNativeFeatureFlagForkTest:1
+4 1 AssertionFailedError | the normal compiler must admit the exact composition before any native result claim ==> expected: not <null> 
+      NativeSubqueryNullWritebackTest:4
+4 1 AssertionFailedError | the real nested aggregate admits a native component without forcing a strategy ==> expected: not <null> 
+      NativeNestedAggregateProjectionAuthorityTest:4
+4 1 AssertionFailedError | SETUP_PREMISE: actual key~ cursor exports must be observed ==> expected: <true> but was: <false> 
+      NativeExternalFactorSourceOwnerTest:4
+4 3 AssertionError |  Expecting actual:   NL to be greater than:   NL  
+      LmdbParallelPrefixRunGroupsTest:2, LmdbNativeZeroLengthNodeIdsTest:1, LmdbNativeChunkPipelineTest:1
+3 1 AssertionFailedError | a valid typed contract is trackable for this snapshot ==> expected: <true> but was: <false> 
+      LmdbDeferredProviderFeedbackLifecycleTest:3
+3 3 AssertionFailedError | Expected java.lang.IllegalStateException to be thrown, but nothing was thrown. 
+      LmdbDatasetStatementCursorReuseTest:1, LmdbLegacySemiAntiReentrantCommitTest:1, LmdbPlanCacheRevalidationStoreTest:1
+3 1 AssertionFailedError | expected: <N.N> but was: <-N.N> 
+      LmdbFilterSamplingSafetyTest:3
+3 1 AssertionFailedError | [child transcript: N:N:N,N |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core versio 
+      LmdbDeferredDelegateCloseTest:3
+3 1 AssertionFailedError | metrics={plannedCostScope=local, optimizer.costEventContextFingerprint=NfNdNdaddcNdN, plannedEstimateSource=lm 
+      LmdbFiniteProbeExactnessLabelTest:3
+3 1 AssertionFailedError | the removed owner must be durable while pinned ==> expected: <true> but was: <false> 
+      LmdbForegroundFilterSamplingEpochTest:3
+3 1 AssertionFailedError | admitting the peer row must not publish a native prefix yet ==> expected: <N> but was: <N> 
+      LmdbNoneStreamingIngestionTest:3
+3 1 AssertionFailedError | joined~ native full ROW ==> expected: <N.N> but was: <N.N> 
+      LmdbNativeAndUnknownBindingContractTest:3
+3 3 QueryEvaluationException | LMDB execution strategy 'irAggregateParallel' could not be forced at GROUP BY dispatch: it was offered and dec 
+      LmdbKernelExistsIntersectTest:1, LmdbNativeGroupedOptionalStabilityTest:1, LmdbNativeIrAggregateParallelTest:1
+3 1 TimeoutException | java.util.concurrent.TimeoutException 
+      LmdbRetirementForeignWriterWindowTest:3
+3 1 AssertionFailedError | the old snapshot must keep the first retirement durable ==> expected: <true> but was: <false> 
+      LmdbPostCommitRetirementPressureTest:3
+3 1 AssertionFailedError | RootPipeline(stages=[TopK(offset=N, limit=N, keys=N) -> Distinct], plan=NativeTopK(offset=N, limit=N, keys=N)) 
+      NativeDuplicateProjectionParameterTest:3
+3 1 AssertionFailedError | with factorization disabled the direct semantic materializer owns sorting ==> expected: <false> but was: <true 
+      LmdbNativeKernelAggregateTest:3
+3 2 AssertionError |  Expecting code to raise a throwable. 
+      LmdbNativePackedFtreeWitnessTest:2, LmdbNativeGenericBridgeScopeTest:1
+3 1 AssertionError | [SPARQL graph-node Join oracle: compound-exists~  Expecting actual:   [] to contain exactly in any order:   [~ 
+      LmdbNativeZeroLengthValuesOracleTest:3
+3 1 AssertionFailedError | the existing Group compiler must admit the actual nested group ==> Unexpected type, expected: ~ but was: ~ 
+      LmdbNativeQualifiedFilterFeedbackTest:3
+3 2 QueryEvaluationException | LMDB execution strategy 'batch' could not be forced at row~ dispatch: it was offered and declined ('Declined f 
+      LmdbNativeInnerJoinSweepTest:2, LmdbNativeExpressionSemanticsDivergenceTest:1
+3 1 AssertionFailedError | missing system property: rdfNj.qN.postAliasRoot ==> expected: <true> but was: <false> 
+      ThemeQueryFullPostAliasReceiptTest:3
+2 2 AssertionError |  Expecting actual not to be null 
+      LmdbDistinctStableOrderPlanningTest:1, LmdbNativeParallelDistinctScanMergeQuoteTest:1
+2 1 AssertionFailedError | a completed current-snapshot legacy observation reaches the published provider ==> expected: not <null> 
+      LmdbDeferredLegacyFeedbackTest:2
+2 1 AssertionFailedError | Constrained-heap spill probe failed: CHILD_JVM_MAX_MEMORY_BYTES=N N:N:N,N |-INFO in ch.qos.logback.classic.Log 
+      LmdbFrozenSpillReplayTest:2
+2 1 AssertionFailedError | src~ has N lines; limit is N ==> expected: <true> but was: <false> 
+      LmdbEstimatorArchitectureTest:2
+2 1 AssertionFailedError | the second fresh parsed query must hit the pipeline cache ==> expected: <true> but was: <false> 
+      LmdbBuiltinValueCacheAdmissionTest:2
+2 1 AssertionFailedError | Distinct (costEstimate=N, resultSizeEstimate=N, resultSizeActual=N, totalTimeActual=N.Nms, selfTimeActual=N.Nm 
+      LmdbDistinctCursorSkipTest:2
+2 1 AssertionFailedError | Successive completed path hops must share one allocated record cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:2
+2 1 AssertionFailedError | Invalidation must find a retained cursor idle in its dataset ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:2
+2 1 AssertionFailedError | COVERAGE_PREREQUISITE: actual selected anchor must be standalone ==> expected: <leaf> but was: ~ 
+      LmdbAASQuery3MappedInputIdentityTest:2
+2 1 AssertionFailedError | a completed current-snapshot semi~ observation reaches its provider ==> expected: not <null> 
+      LmdbDeferredSemiAntiFeedbackTest:2
+2 1 AssertionFailedError | a body reading the left-only ?n must not carry the hint Projection (costEstimate=N, resultSizeEstimate=N.N, pl 
+      LmdbMinusReferencedVariablesTest:2
+2 1 AssertionFailedError |  expected: N.N  but was: N.N 
+      LmdbNativeCorrelatedBodyQuoteTest:2
+2 1 AssertionError | [the selected plan contains its finite subject-independent value anchor]  Expected size: N but was: N in: [] 
+      LmdbLearnedFilterResidualWiringTest:2
+2 1 AssertionFailedError | Missing packedFtree in LMDB native physical plan (executed)   invocation[N]:     status: COMPLETED     opens:  
+      LmdbNativePackedAlgebraTest:2
+2 2 AssertionFailedError | the same completed current-snapshot observation remains learnable ==> expected: not <null> 
+      LmdbLegacyFeedbackReentrantCommitTest:1, LmdbLegacyFeedbackCommitRaceTest:1
+2 1 AssertionFailedError | scheduled~ native full ROW ==> expected: <N.N> but was: <N.N> 
+      LmdbNativeAndUnknownBindingContractTest:2
+2 1 AssertionError |  Expecting actual:   ~s~ to contain:   ~  
+      LmdbNativeQueryExplanationTest:2
+2 1 AssertionError |  Expecting actual:   [(~ ~ ~ [~     (~ ~ ~ [null]] to contain exactly in any order:   [(~ ~ ~ [~     (~ ~ ~ [n 
+      LmdbGenericStatementDispatchTest:2
+2 1 AssertionFailedError | [canonical metadata keeps every protocol and capability property]  expected: {~=~, ~="false", ~=~, "store-id"= 
+      LmdbLegacyPreparedBulkCompatibilityTest:2
+2 1 AssertionFailedError | [canonical metadata keeps every protocol and capability property]  expected: {~=~, ~="true", ~=~, "store-id"=~ 
+      LmdbLegacyPreparedBulkCompatibilityTest:2
+2 1 IllegalStateException | Unknown value type 
+      LmdbStoreConnectionValueMaterializationTest:2
+2 2 AssertionFailedError | expected: <false> but was: <true> 
+      RepositoryValueIterationTest:1, ThreeTierEngagementCensusTest:1
+2 1 AssertionFailedError | The literal and its uncached datatype must both perform genuine native payload reads ==> expected: <true> but  
+      LmdbSharedEpochVisibilityTest:2
+2 1 NullPointerException | Cannot read field "valueIds" because "session" is null 
+      LmdbZeroFractionDateTimeTest:2
+2 1 AssertionError |  Expecting actual:   ~key~ not to contain:   ~  
+      LmdbStoredTermOrderJoinCompatibilityTest:2
+2 1 AssertionError | [independent Memory result: VERSION "N.N~N~N~N~N"^^~]]  
+      ScopedUnionFilterStoreTest:2
+2 1 AssertionFailedError | startup must reach the pending bounded batch ==> expected: <true> but was: <false> 
+      LmdbPostReadyUnusedReaderPressureTest:2
+2 2 AssertionFailedError | the filter evidence was published before the commit ==> expected: ~ but was: <HEURISTIC> 
+      LmdbProviderClosePersistenceRegressionTest:1, LmdbProviderCommittedFailureRegressionTest:1
+2 1 AssertionFailedError | The next row was already buffered ==> expected: <N> but was: <N> 
+      LmdbRepositoryObservedReadTest:2
+2 1 AssertionFailedError | precondition: learned services are enabled for this store ==> expected: not <null> 
+      LmdbPostCommitLearnedStateFailureTest:2
+2 1 AssertionFailedError | the deletion must leave a durable retirement ==> expected: <true> but was: <false> 
+      LmdbRetirementLivenessRegressionTest:2
+2 1 AssertionFailedError | composing an authenticated tree must inspect each leaf at most once: leaves=N, inspections=N ==> expected: <tr 
+      LmdbPhysicalReadCompositionTest:2
+2 1 AssertionFailedError | this invocation actually produced a native typed lexical-summary aggregate cell ==> expected: <true> but was:  
+      NativeQueryRootFeedbackLifecycleTest:2
+2 1 AssertionFailedError | actual VALUES equality, regardless of declared header, is a full RDF observer ==> expected: <FULL_VALUE> but w 
+      NativeExtraValuesSummaryCollisionTest:2
+2 1 AssertionFailedError | RootPipeline(stages=[Distinct], plan=NativeDistinct) ==> expected: <true> but was: <false> 
+      NativeDuplicateProjectionParameterTest:2
+2 1 AssertionFailedError | the actual aggregate stack is admitted without requesting a strategy ==> expected: not <null> 
+      NativeNestedSelectInvocationScopeTest:2
+2 1 AssertionFailedError | the Group on this same executed plan owns its actual aggregate path ==> expected: not <null> 
+      NativeNestedSelectInvocationScopeTest:2
+2 1 AssertionFailedError | mapped RDF values are unchanged ==> expected: ~ but was: ~ 
+      NativeResultRowProvenanceTest:2
+2 1 AssertionFailedError | SETUP_PREMISE: actual Edge factory returned the delegating retained physical source ==> Unexpected type, expec 
+      NativeExternalFactorSourceOwnerTest:2
+2 1 AssertionError | [actual statistics admit the constant-bearing hash build: SELECT ?probe ?build WHERE { ?probe ~ ?build . ?buil 
+      LmdbNativeScanBackedHashBuildParityTest:2
+2 1 AssertionError | [the guarded query remains a row-kernel candidate: SELECT ?probe ?build ?key ?context WHERE { ?probe ~ ?key .  
+      LmdbNativeScanBackedHashBuildParityTest:2
+2 1 AssertionError | [real statistics retain the hash plan despite its empty range]  Expecting actual not to be null 
+      LmdbNativeScanBackedHashBuildParityTest:2
+2 1 AssertionError |  Expecting actual:   -N to be greater than or equal to:   N  
+      LmdbNativeParallelDistinctScanMergeQuoteTest:2
+2 1 AssertionError | [each completed build and its probe window open separate one-source adjacency cursors]  Expecting actual:   N. 
+      LmdbNativeParallelHashProbeOpenQuoteTest:2
+2 1 AssertionError | [isolated uncorrelated OPTIONAL fallback should materialize once for replay: PREFIX ex: ~ SELECT ?s ?tag WHERE 
+      LmdbNativeLeftJoinCursorTest:2
+2 2 AssertionFailedError |  Expecting value to be true but was false 
+      LmdbNativePackedFtreeWitnessTest:1, LmdbNativeInteriorIslandTest:1
+2 1 AssertionError | variable already bound: value 
+      LmdbNativeRootPipelineTest:2
+2 1 AssertionFailedError | [pruning records the right operand's cardinality]  Expecting value to be true but was false 
+      LmdbNativeInteriorIslandTest:2
+2 1 AssertionError |  Expecting actual:   ProjectionBoundary[arg=Choice[nativeStep=org.eclipse.rdfNj.sail.lmdb.evaluation.NativeRow 
+      LmdbNativeHashScanFallbackBoundTest:2
+2 1 AssertionError | [the general path must execute: SELECT ?o WHERE { <~ ((<~ ?o } ORDER BY ?o]  Expecting actual:   NL to be grea 
+      LmdbNativeGeneralPathTest:2
+2 1 AssertionError | [count-distinct-star-undef must bind irAggregateInterpreted]  Expecting actual:   NL to be greater than:   NL  
+      LmdbNativeIrAggregateCompletenessTest:2
+2 1 AssertionError | [count-distinct-star-undef must bind irAggregate]  Expecting actual:   NL to be greater than:   NL  
+      LmdbNativeIrAggregateCompletenessTest:2
+2 1 AssertionError |  Expecting actual:   -NL to be greater than:   NL  
+      LmdbNativeFinalTupleResultOrderContractTest:2
+1 1 AssertionFailedError | LMDB pipeline vs SPARQL spec query=PREFIX : ~ PREFIX xsd: ~ SELECT ?s WHERE { ?s :p ?x FILTER EXISTS { SELECT  
+      LmdbCorrelatedScopeRewriteTest:1
+1 1 AssertionFailedError | [first committed spoc row in plane N]  expected: N  but was: -N 
+      LmdbAdjacencyStartupConcurrencyTest:1
+1 1 AssertionError | [leading pattern should be planned on an index order]  Expecting actual:   ~a~c~ to contain:   ~  
+      LmdbDistinctStableOrderPlanningTest:1
+1 1 AssertionError | [the DISTINCT should have been evaluated by the partitioned iteration]  Expecting actual:   N to be greater th 
+      LmdbDistinctStableOrderPlanningTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: an unbound single open still teaches the u 
+      LmdbExactFactExecutionContextTest:1
+1 1 AssertionFailedError | READ_LINEAGE_CHILD_STARTED pid=N store=~ N:N:N,N |-INFO in ch.qos.logback.classic.LoggerContext[default] - Fou 
+      LmdbCancellationReadLineageTest:1
+1 1 AssertionFailedError | VN must remain the leaf source when the deprecated query budget is N KiB ==> expected: <true> but was: <false> 
+      LmdbFrontierPlanningIntegrationTest:1
+1 1 AssertionFailedError | the pre-publication direct observation is not lost ==> expected: ~ but was: <HEURISTIC> 
+      LmdbDeferredProviderFeedbackLifecycleTest:1
+1 1 AssertionFailedError | second fresh qN preparation should hit for includeInferred=false ==> expected: <true> but was: <false> 
+      LmdbDetachedPlanningOwnershipTest:1
+1 1 AssertionFailedError | completed current-snapshot Frontier feedback reaches its provider ==> expected: <true> but was: <false> 
+      LmdbDeferredFrontierFeedbackTest:1
+1 1 AssertionFailedError | LeftJoin    StatementPattern       Var (name=s)       Var (name=p, value=~       Var (name=x)    EmptySet  ==> 
+      LmdbBoundSimplifierOptimizerTest:1
+1 1 AssertionFailedError | BindingSetAssignment ([])  ==> Unexpected type, expected: ~ but was: ~ 
+      LmdbBoundSimplifierOptimizerTest:1
+1 1 AssertionFailedError | the real prebound target must belong to the query's committed snapshot ==> expected: <N> but was: <N> 
+      LmdbDeferredProviderRealQueryRegressionTest:1
+1 1 AssertionFailedError | exhausted actual query must teach its store after providers are published ==> expected: <true> but was: <false 
+      LmdbDeferredProviderRealQueryRegressionTest:1
+1 1 AssertionFailedError | Distinct (costEstimate=N.NK, resultSizeEstimate=N, resultSizeActual=N, totalTimeActual=N.Nms, selfTimeActual=N 
+      LmdbDistinctCursorSkipTest:1
+1 1 AssertionFailedError | UNION branch DISTINCT should scan near predicate count: Distinct (costEstimate=N, resultSizeEstimate=N.N, resu 
+      LmdbDistinctCursorSkipTest:1
+1 1 AssertionFailedError | Exact plan-quality search must retain a parameterized property-path alternative: rootCandidates=N, retained=N  
+      LmdbAASQuery2CascadesHypergraphPlanningTest:1
+1 1 AssertionFailedError | The property path must be parameterized from the selective ?pN endpoint; workUnits=N.N, searchNanos=N.NEN, com 
+      LmdbAASQuery2CascadesHypergraphPlanningTest:1
+1 1 AssertionFailedError | The first lookup must leave a reusable cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | All three non-overlapping scans should reuse one cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 NoSuchElementException | java.util.NoSuchElementException 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | Two overlapping scans need two cursors, and sequential inner scans must reuse theirs ==> expected: <N> but was 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | The first statement scan must allocate one retained cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | The first lookup must allocate one retained cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | A completed scan should leave one dataset-owned cursor ==> expected: <N> but was: <N> 
+      LmdbDatasetStatementCursorReuseTest:1
+1 1 AssertionFailedError | a genuinely represented bounded exact provider stays available ==> expected: <true> but was: <false> 
+      LmdbFrontierReadOwnershipContractTest:1
+1 1 AssertionFailedError | the replacement plan must be publishable after the hard-dependency replan ==> expected: <true> but was: <false 
+      LmdbDataRevisionRestartTest:1
+1 1 AssertionFailedError | A statement evaluated over concrete VALUES rows must retain finite-domain provenance: lmdb-finite-derived-surf 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1
+1 1 AssertionFailedError | AUTO must admit the finite-prefix winner before exhausting rule work. status=OptimizationSearchStatus[complete 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1
+1 1 AssertionFailedError | The joined finite FILTER must use one mapped Omni component ratio, not leaf independence. rows=[], plan=QueryR 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1
+1 1 AssertionFailedError | Duplicate query-owned bindings must retain finite-domain provenance: lmdb-finite-derived-surface ==> expected: 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1
+1 1 AssertionFailedError | The finite branch prefix must cross the EXISTS scope without becoming a broad scan. status=OptimizationSearchS 
+      LmdbFiniteValuesJoinSurfacePlanningTest:1
+1 1 AssertionFailedError | the hot control must execute a genuine native pipeline-cache hit ==> expected: <true> but was: <false> 
+      LmdbBlankNodePreCacheReservationTest:1
+1 1 AssertionFailedError | N,N bulk rows exceed N% of the N MiB delta envelope, so a base rebuild must be published within N s while comm 
+      LmdbFrontierRebuildSchedulingTest:1
+1 1 AssertionFailedError | the VALUES-driven pattern must be priced through the finite binding probe. metrics={optimizer.costEventContext 
+      LmdbFiniteProbeExactnessLabelTest:1
+1 1 AssertionFailedError | The record policy is the pre-guard behavior ==> expected: ~ but was: <HEURISTIC> 
+      LmdbFilterReinvocableLearningTest:1
+1 1 AssertionFailedError | Left-arg filters run once over their own input — their counts stay trustworthy ==> expected: ~ but was: <HEURI 
+      LmdbFilterReinvocableLearningTest:1
+1 1 NoSuchMethodException | org.eclipse.rdfNj.sail.lmdb.LmdbSailStore$LmdbSailSink.recoverEstimatorAfterFailure(java.lang.String,java.lang 
+      LmdbCommitMutationExtentTest:1
+1 1 AssertionFailedError | after the old sample closes, a later write must drain the deleted subject's retirement ==> expected: <-N> but  
+      LmdbForegroundFilterSamplingEpochTest:1
+1 1 AssertionFailedError | the observation and filter must be eligible ==> expected: ~ but was: <HEURISTIC> 
+      LmdbDeferredLearnedFeedbackRegressionTest:1
+1 1 AssertionFailedError | a query-owned statistics instance must see its committed observation after publication ==> expected: ~ but was 
+      LmdbDeferredLearnedFeedbackRegressionTest:1
+1 1 AssertionFailedError | [a growing commit must publish one authoritative physical commit]  expected: N  but was: N 
+      LmdbCommitAtomicityTest:1
+1 1 AssertionFailedError | the regression must exercise sampled Frontier evidence ==> expected: <true> but was: <false> 
+      LmdbBenchmarkQueryPlanTest:1
+1 1 AssertionFailedError | PackedPlanQualityAuditResult[selectedPlanningResult=PackedPlanningResult[selectedPlan=QueryRoot (costEstimate= 
+      LmdbBenchmarkQueryPlanTest:1
+1 1 AssertionError | [DISTINCT]  Expecting actual:   N to be greater than:   N  
+      LmdbDistinctStableOrderAdjacencyTest:1
+1 1 AssertionError | [adversarial queries still declining (report at target~ === Adversarial kernel decline report === queries=N de 
+      LmdbNativeKernelAdversarialDeclineTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failures)  org.opentestNj.AssertionFailedError: actual selected costing must consume qual 
+      LmdbGenericFilterFactorReadContextTest:1
+1 1 AssertionFailedError | actual factor semantic estimate must consume qualified learned evidence, source=uniform-filter, metrics={plann 
+      LmdbGenericFilterFactorReadContextTest:1
+1 1 AssertionFailedError | actual full family must enter detached refresh costSources=[cascades, projection, learned_filter, lmdb-packed- 
+      LmdbGenericFilterFactorReadContextTest:1
+1 1 AssertionFailedError | actual optional evidence revision must request store-owned detached work costSources=[cascades, projection, le 
+      LmdbGenericFilterFactorReadContextTest:1
+1 1 AssertionFailedError | a body BIND reading the shared ?x before it is bound must not carry the hint Projection (costEstimate=N.NK, re 
+      LmdbMinusReferencedVariablesTest:1
+1 1 AssertionFailedError | a nested MINUS right side reading the left-only ?n must not carry the hint Projection (costEstimate=N.NK, resu 
+      LmdbMinusReferencedVariablesTest:1
+1 1 AssertionFailedError | a body reading the outer-scope ?y must not carry the hint Projection (costEstimate=N, resultSizeEstimate=N.N,  
+      LmdbMinusReferencedVariablesTest:1
+1 1 AssertionFailedError | The physical range retains the complete three-component SPO prefix ==> expected: <N.N> but was: <N.N> 
+      LmdbIndependentFiniteAnchorJoinPlanningTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [doubling UNION inputs must keep completed LMDB scans near-lin 
+      LmdbNativeAliasJoinWorkTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- Expecting code not to raise a throwable but caught   ~ at Lmdb 
+      LmdbNativeAliasJoinWorkTest:1
+1 1 SailException | java.io.IOException: Transaction manager is closed 
+      LmdbHashJoinInputFrameTest:1
+1 1 AssertionFailedError | the original post-commit IOException must be preserved ==> expected: ~ but was: ~ 
+      LmdbMaintenanceCleanupFailureIsolationTest:1
+1 1 RepositoryException | java.lang.IllegalStateException: Unable to store properties to ~ 
+      LmdbLazyNamespaceTest:1
+1 1 AssertionFailedError | the real commit occurs reentrantly inside the provider monitor ==> expected: <true> but was: <false> 
+      LmdbLegacyFeedbackReentrantCommitTest:1
+1 1 AssertionFailedError | a real observation reaches the provider ==> expected: ~ but was: <HEURISTIC> 
+      LmdbLegacyFileLifecycleTest:1
+1 1 AssertionFailedError | the enabled feedback provider must receive the real observation ==> expected: ~ but was: <HEURISTIC> 
+      LmdbLegacyFileLifecycleTest:1
+1 1 AssertionFailedError | the real commit occurs while the operator provider monitor is held ==> expected: <true> but was: <false> 
+      LmdbLegacySemiAntiReentrantCommitTest:1
+1 1 AssertionFailedError | a current completed semi~ observation remains learnable ==> expected: not <null> 
+      LmdbLegacySemiAntiReentrantCommitTest:1
+1 1 AssertionError | [theme queries that failed to execute]  Expecting empty but was: [~,     ~] 
+      LmdbNativeKernelDeclineCensusTest:1
+1 1 AssertionError | [HIGHLY_CONNECTED qN must remain native while its blocking DISTINCT observes the query timeout]  Expecting emp 
+      LmdbNativeKernelDeclineCensusTest:1
+1 1 MultipleFailuresError | format-N literal join key provenance and semantics (N failures)  org.opentestNj.AssertionFailedError: [default 
+      LmdbLiteralJoinKeyRouteDifferentialTest:1
+1 1 AssertionError | [PREFIX ex: ~ SELECT DISTINCT ?s WHERE { ?s a ex:Item MINUS { SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } G 
+      LmdbNativeQueryExplanationTest:1
+1 1 AssertionError | [a null-rejected OPTIONAL join must become an inner path driven by the exact domain]  Expecting actual:   ~s~I 
+      LmdbNativeQueryExplanationTest:1
+1 1 AssertionError |  Expecting actual:   ~s~price~ to contain:   "MultiJoin("  
+      LmdbNativeQueryExplanationTest:1
+1 1 AssertionError | [QueryRoot    Projection       ProjectionElemList          ProjectionElem "q~eid~x~N~N"^^~)    StatementPatter 
+      LmdbOptionalJoinOrderTest:1
+1 1 AssertionFailedError | Frontier did not become READY: FrontierStatisticsStatus[availability=NO_GENERATION, fallbackReason=GENERATION_ 
+      LmdbLegacyFrontierOldWriterTest:1
+1 1 ExecutionException | java.lang.AssertionError: the family must reach exhausted ordinary reader admission 
+      LmdbNativeParallelAdmissionTest:1
+1 1 AssertionFailedError | [only selected payload rows should be decoded; parallel=false query=PREFIX ex: ~ SELECT DISTINCT ?p WHERE { GR 
+      LmdbNativeWildcardPredicateBatchTest:1
+1 1 AssertionFailedError | [only selected payload rows should be decoded; parallel=true query=PREFIX ex: ~ SELECT DISTINCT ?p WHERE { GRA 
+      LmdbNativeWildcardPredicateBatchTest:1
+1 1 AssertionError | [the MINUS query actually executed a wildcard batch LMDB native physical plan (planned)   kind: row   plan:    
+      LmdbNativeWildcardPredicateBatchTest:1
+1 1 AssertionError | no hashed expression-domain candidate in {factorizedRows=N.N, wildcardPredicateBatch=N.N, nestedLoop=N.N} 
+      LmdbNativeWildcardPredicateBatchTest:1
+1 1 AssertionFailedError | the real commit occurs after the publication admission check ==> expected: <true> but was: <false> 
+      LmdbLegacyFeedbackCommitRaceTest:1
+1 1 AssertionFailedError | [generic index=spoc,posc explicit=true mask=N contexts=[~ null, ~ ~ ~  Expecting actual:   [(~ ~ ~ [~     (~ ~ 
+      LmdbGenericStatementDispatchTest:1
+1 1 AssertionFailedError | [generic index=ospc,psoc,spoc explicit=true mask=N contexts=[~ null, ~ ~ ~  Expecting actual:   [(~ ~ ~ [~     
+      LmdbGenericStatementDispatchTest:1
+1 1 AssertionFailedError | [generic index=psoc,spoc,ospc explicit=true mask=N contexts=[~ null, ~ ~ ~  Expecting actual:   [(~ ~ ~ [~     
+      LmdbGenericStatementDispatchTest:1
+1 1 AssertionFailedError | [generic index=cosp,ocsp,sopc explicit=true mask=N contexts=[~ null, ~ ~ ~  Expecting actual:   [(~ ~ ~ [~     
+      LmdbGenericStatementDispatchTest:1
+1 1 AssertionFailedError |  Expecting actual:   [(~ ~ ~ [null]] to contain exactly (and in same order):   [(~ ~ ~ [null],     (~ ~ ~ [nul 
+      LmdbGenericStatementDispatchTest:1
+1 1 AssertionFailedError | QueryRoot (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=v 
+      LmdbOptimizerPipelineTest:1
+1 1 AssertionFailedError | EXISTS probe lookups=N, plannedAlgorithm=null, actualAlgorithm=null, disposition=null, strategyChange=null, ha 
+      LmdbOptimizerPipelineTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: [experimental pipeline's stable DISTINCT c 
+      LmdbOptimizerPipelineTest:1
+1 1 AssertionFailedError | Safe exact values should replace the filter for N distinct constants ==> expected: <false> but was: <true> 
+      LmdbOptimizerPipelineTest:1
+1 1 AssertionFailedError | new current-owner complete observations must still teach the ordinary service ==> expected: not <null> 
+      LmdbLegacyPersistedFilterFreshnessTest:1
+1 1 AssertionError |  Expecting actual:   ~group~count~ to contain:   ~  
+      LmdbNativeOrderedDistinctTest:1
+1 1 AssertionError | [VALUES consumed only by an equality FILTER must become exact-domain probes: PREFIX ex: ~ PREFIX xsd: ~ SELECT 
+      LmdbNativeValuesFilterFoldShapesTest:1
+1 1 AssertionError |  Expecting actual:   ~root~value~root~key~ to contain:   ~  
+      LmdbGenericOptionalMemoTest:1
+1 1 AssertionError | [unpriced physical alternatives allow exact-revision replay]  Expecting actual:   NL to be greater than:   NL  
+      LmdbNativeProjectedWitnessPlanningTest:1
+1 1 AssertionError | [projection-free wildcard IR must remain compilable when projection lowering is disabled]  Expecting actual:   
+      LmdbNativeVariablePredicateKernelTest:1
+1 1 AssertionFailedError |  expected: ~  but was: null 
+      LmdbVariableGraphPointTest:1
+1 1 AssertionFailedError | LmdbStore persists the migrated policy ==> expected: <canonical> but was: <null> 
+      ValueStoreLanguageTagKeyMigrationTest:1
+1 1 AssertionFailedError | empty reopen active TripleStore map must retain the strict configured free-space reserve (mapBytes=N, occupied 
+      LmdbStartupNamespaceGrowthTest:1
+1 1 AssertionFailedError | [joinRows=N.NEN, leftRows=N.N, rightRows=N.N, join={source=cascades, accessMode=null, index=null, lookup=null, 
+      LmdbSubSelectDirectLookupEstimateTest:1
+1 1 AssertionFailedError | Bounded canonical typed probes should recover generator-produced aliases from mapped Omni evidence ==> expecte 
+      LmdbTemporalFiniteFilterCostingTest:1
+1 1 AssertionFailedError | Observed exact typed terms should provide the incomplete point estimate without claiming that all SPARQL value 
+      LmdbTemporalFiniteFilterCostingTest:1
+1 1 AssertionFailedError | array contents differ at index [N], expected: <N> but was: <-N> 
+      ValueStoreCompressedOverlayTest:1
+1 1 AssertionFailedError | unaffected physical dimensions from the old sidecar remain addressable ==> expected: not <null> 
+      LmdbScalarWorkInputCompatibilityTest:1
+1 1 AssertionFailedError | logical population identity stays unchanged ==> expected: ~ but was: ~ 
+      LmdbScalarWorkInputCompatibilityTest:1
+1 1 AssertionError | expected null, but was:~ 
+      ValueStoreCacheTest:1
+1 1 AssertionError | expected same:~ was not:<null> 
+      ValueStoreCacheTest:1
+1 1 AssertionFailedError |  expected: null  but was: [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N] 
+      LmdbStatsLoggingTest:1
+1 1 AssertionFailedError | The LMDB fixture path must remain below the native maximum path length ==> expected: <true> but was: <false> 
+      Pr5951ReviewProbeTest:1
+1 1 AssertionFailedError | failed prepare must not start or publish another native commit ==> expected: <N> but was: <N> 
+      LmdbStoreFlushReproductionTest:1
+1 1 UnsupportedOperationException | java.lang.UnsupportedOperationException 
+      TripleIndexToKeyCacheTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [Memory STRICT / VERSION "N.N~N~N~N~N~N.N~N~N~N~N~N~N~N.N~N~N~ 
+      ScopedUnionFilterStoreTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [Memory STANDARD / VERSION "N.N~N~N~N~N~N.N~N~N~N~N~N~N~N.N~N~ 
+      ScopedUnionFilterStoreTest:1
+1 1 AssertionError | [STRICT / VERSION "N.N~x~z~N~N~N~N~N"^^~]]  
+      ScopedUnionFilterStoreTest:1
+1 1 AssertionError | [STANDARD / VERSION "N.N~x~z~N~N~N~N~N"^^~]]  
+      ScopedUnionFilterStoreTest:1
+1 1 AssertionError | LMDB native physical plan (executed)   invocation[N]:     status: COMPLETED     opens: N     strategy: batch   
+      LmdbSailStoreTest:1
+1 1 Argument(s) are different! Wanted |  Argument(s) are different! Wanted: tripleStore.getTriples(     <any>,     <any long>,     <any long>,     <an 
+      LmdbSailStoreTest:1
+1 1 AssertionFailedError | the transaction must retain its foreground dictionary reader after a cold getter ==> expected: <N> but was: <N 
+      LmdbValueResolutionScopeTest:1
+1 1 AssertionFailedError | a stored bound statement must execute the actual native lookup ==> expected: <true> but was: <false> 
+      LmdbRemoteValueCaptureTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: a native-barrier wait must return the dict 
+      LmdbRetirementPairedReaderAdmissionTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: a native-barrier wait must return the stat 
+      LmdbRetirementPairedReaderAdmissionTest:1
+1 1 AssertionFailedError | retain fixture while native owners remain active ==> expected: <true> but was: <false> 
+      LmdbRetirementPairedReaderAdmissionTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: expected: <null> but was: ~ 
+      LmdbRetirementPairedReaderAdmissionTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failures)  org.opentestNj.AssertionFailedError: dictionary admission must release the ent 
+      LmdbRetirementPairedReaderAdmissionTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failures)  org.opentestNj.AssertionFailedError: both actual receipts settle filter mainte 
+      LmdbPostCommitLearnedStateRecoveryTest:1
+1 1 AssertionFailedError | each distinct committed receipt reaches operator maintenance once ==> expected: <[N, N]> but was: <[N]> 
+      LmdbPostCommitLearnedStateRecoveryTest:1
+1 1 AssertionFailedError | only an operator service with uncertain maintenance is reset ==> expected: <N> but was: <N> 
+      LmdbPostCommitLearnedStateRecoveryTest:1
+1 1 AssertionFailedError | Expected org.eclipse.rdfNj.repository.RepositoryException to be thrown, but nothing was thrown. 
+      LmdbRetirementForeignWriterWindowTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failures)  org.opentestNj.AssertionFailedError: expected: <N.N> but was: <N.N>  org.opent 
+      LmdbPackedRepeatedVariableAccessCostTest:1
+1 1 AssertionFailedError | a paused batch must hand off to scalar capture once its value scope closes ==> expected: <N> but was: <N> 
+      LmdbProjectedCaptureLifetimeTest:1
+1 1 AssertionFailedError | the current observation is visible before commit ==> expected: not <null> 
+      LmdbProviderPublicationCacheTest:1
+1 1 AssertionFailedError | the replacement plan published after the hard-dependency replan must be served from the cache ==> expected: <t 
+      LmdbPlanCacheCommitInvalidationTest:1
+1 1 AssertionFailedError | precondition: warm cache ==> expected: <true> but was: <false> 
+      LmdbPlanCacheCommitInvalidationTest:1
+1 1 AssertionFailedError | COVERAGE_PREREQUISITE: the two parses generated different collection names ==> expected: not equal but was: <[ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | persisted logical identities of group ==> expected: ~ but was: ~ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | persisted logical identities of join ==> expected: ~ but was: ~ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | persisted logical identities of optional ==> expected: ~ but was: ~ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | persisted logical identities of exists ==> expected: ~ but was: ~ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | persisted logical identities are byte-identical ==> expected: ~ but was: ~ 
+      LmdbPhysicalLearningKeyStabilityTest:1
+1 1 AssertionFailedError | Expected UNRESTRICTED to contain NUMBER ==> expected: <true> but was: <false> 
+      LmdbPredicateObjectDomainIndexTest:1
+1 1 AssertionFailedError | Expected UNRESTRICTED to contain IRI ==> expected: <true> but was: <false> 
+      LmdbPredicateObjectDomainIndexTest:1
+1 1 MultipleFailuresError | native selected Dataset aliases; includeInferred=false (N failure)  org.opentestNj.AssertionFailedError: the s 
+      LmdbRepeatedContextRequestSemanticsTest:1
+1 1 AssertionFailedError | Expected a bounded number of observed reads for N rows, actual N ==> expected: <true> but was: <false> 
+      LmdbRepositoryObservedReadTest:1
+1 1 AssertionFailedError | Projection forwards the proved buffered scan ==> expected: <true> but was: <false> 
+      LmdbRepositoryObservedReadTest:1
+1 1 AssertionFailedError | The fault was already encountered while filling copied rows ==> expected: <N> but was: <N> 
+      LmdbRepositoryObservedReadTest:1
+1 1 AssertionFailedError | committed rows must be reflected in the plan once the transaction has committed ==> expected: not equal but wa 
+      LmdbRolledBackFeedbackTest:1
+1 1 MultipleFailuresError | Multiple Failures (N failure)  org.opentestNj.AssertionFailedError: COVERAGE_PREREQUISITE: the first refresh s 
+      LmdbPlanningReadLogStoreTest:1
+1 1 AssertionFailedError | COVERAGE_PREREQUISITE: no selected dependent native memberOf continuation immediately after a typed fresh-alia 
+      LmdbPreparedSparseBindingContinuationTest:1
+1 1 AssertionFailedError | actual fresh pure aliases must be assured by their own algebra ==> expected: <true> but was: <false> 
+      LmdbPreparedSparseBindingContinuationTest:1
+1 1 AssertionFailedError | expected: <[]> but was: ~ 
+      LmdbReflexivePathTest:1
+1 1 AssertionFailedError | standard-generic | PREFIX : <~ SELECT ?s WHERE { ?s a :Type . ?s :p* ?s } Projection (costEstimate=N, resultSi 
+      LmdbReflexivePathTest:1
+1 1 AssertionFailedError | native=false Optimized Distinct (costEstimate=N, resultSizeEstimate=N, plannedCostPathExpansions=N, plannedCos 
+      LmdbReflexivePathTest:1
+1 1 MultipleFailuresError | recovery restores new feedback without exposing old evidence (N failures)  org.opentestNj.AssertionFailedError 
+      LmdbProviderRecoveryBehaviorTest:1
+1 1 AssertionFailedError | the removed owners must remain in the durable queue ==> expected: <true> but was: <false> 
+      LmdbRetirementLivenessRegressionTest:1
+1 1 AssertionFailedError | prepared map growth must reserve capacity before the single atomic LMDB commit ==> expected: <N> but was: <N> 
+      LmdbQueryReadyBulkLoadTest:1
+1 1 AssertionFailedError | expected: org.eclipse.rdfNj.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache$Context@NaNeNcd 
+      LmdbResourceDatasetCompositionTest:1
+1 1 AssertionFailedError | expected: org.eclipse.rdfNj.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache$Context@NcNbNfN 
+      LmdbResourceDatasetCompositionTest:1
+1 1 AssertionFailedError | expected: not equal but was: <null> 
+      LmdbResourceDatasetCompositionTest:1
+1 1 AssertionFailedError | native typed Group execution is witnessed without enabling any telemetry ==> expected: <true> but was: <false> 
+      NativeQueryRootFeedbackLifecycleTest:1
+1 1 AssertionFailedError | expected: <-N> but was: <-N> 
+      NativeSortedNamesCompatibilityTest:1
+1 1 AssertionFailedError | The ordinary compiler supplied an actual executable physical quote ==> expected: not <null> 
+      NativeGenericSpillReceiptAdmissionTest:1
+1 1 AssertionFailedError | This eligible query must activate the terminal-key path, not silently use a generic fallback ==> expected: <tr 
+      GeneratedValueKeysIntegrationTest:1
+1 1 AssertionFailedError | concurrent local-native evaluations did not activate generated-key execution ==> expected: <true> but was: <fa 
+      GeneratedValueKeysIntegrationTest:1
+1 1 AssertionFailedError | a header is not proof that future rows cannot bind the aggregate name ==> expected: <FULL_VALUE> but was: ~ 
+      NativeExtraValuesSummaryCollisionTest:1
+1 1 AssertionFailedError | RootPipeline(stages=[Order(keys=N) -> Distinct], plan=NativeOrder(keys=N)) ==> expected: <true> but was: <fals 
+      NativeDuplicateProjectionParameterTest:1
+1 1 NullPointerException | java.lang.NullPointerException 
+      NativeProjectedBindingSetSerializationCaptureTest:1
+1 1 AssertionFailedError | Memory vs real ordinary LMDB bag: explicitly projected hidden request ==> expected: ~ but was: ~ 
+      NativePathProjectionProvenanceContractTest:1
+1 1 AssertionError | [actual adjacency node-domain service: SELECT ?s ?o WHERE { ?s ~? ?o FILTER(?s != ?o) }]  Expecting actual:    
+      LmdbNativeZeroLengthNodeIdsTest:1
+1 1 AssertionError | [actual adjacency node-domain service: SELECT ?s ?o WHERE { ?s ~? ?o FILTER(isLiteral(?s)) }]  Expecting actua 
+      LmdbNativeZeroLengthNodeIdsTest:1
+1 1 AssertionError | [actual adjacency node-domain service: SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?s ~? ?o }]  Expecting actual: 
+      LmdbNativeZeroLengthNodeIdsTest:1
+1 1 AssertionError | [actual adjacency node-domain service: SELECT (?o AS ?renamed) WHERE { ?s ~? ?o }]  Expecting actual:   NL to  
+      LmdbNativeZeroLengthNodeIdsTest:1
+1 1 AssertionError |  Expecting actual:   ~s~score~bucket~ not to contain:   ~  
+      LmdbNativePackedSortTest:1
+1 1 AssertionError | [the ordinary compiler must retain the complete parsed row query]  Expecting actual:   ProjectionBoundary[arg= 
+      LmdbNativeZeroEstimateHashQuoteTest:1
+1 1 AssertionFailedError | [default arbitration should use exact index cardinality instead of materializing rows]  expected: ~  but was:  
+      LmdbNativeParallelAggregationTest:1
+1 1 QueryEvaluationException | LMDB execution strategy 'irKernelParallelInterpreted' could not be forced at row~ dispatch: it was offered and 
+      LmdbNativeParallelHashProbeOpenQuoteTest:1
+1 1 AssertionError |  Expecting actual:   ~s~left~r~r~ to contain:   [~, "NativeRows", ~] but could not find:   [~]   
+      LmdbNativeLateralDifferentialTest:1
+1 1 AssertionError |  Expecting actual:   ~term~quoted object~term~ to contain:   [~, "NativeRows", ~] but could not find:   [~]   
+      LmdbNativeLateralDifferentialTest:1
+1 1 AssertionFailedError | the free object relation must be exported as a nonempty borrowed root factor ==> expected: <true> but was: <fa 
+      LmdbNativePackedRootFactorTest:1
+1 1 KernelQueryCancelledException | kernel execution cancelled by query evaluation 
+      LmdbNativeKernelRowsPrimaryContractTest:1
+1 1 AssertionError | [public close reports the distinct cleanup failure]  Expecting actual:   java.lang.AssertionError: synthetic p 
+      LmdbNativeKernelRowsPrimaryContractTest:1
+1 1 AssertionError | [public close reports the distinct cleanup failure]  Expecting actual:   org.eclipse.rdfNj.query.QueryEvaluati 
+      LmdbNativeKernelRowsPrimaryContractTest:1
+1 1 AssertionError | [public close reports the distinct cleanup failure]  Expecting actual:   java.lang.IllegalStateException: synt 
+      LmdbNativeKernelRowsPrimaryContractTest:1
+1 1 AssertionError |  Expecting actual:   org.eclipse.rdfNj.sail.lmdb.evaluation.LmdbNativeProbeDeadlineExceeded: probe execution e 
+      LmdbNativeKernelRowsPrimaryContractTest:1
+1 1 AssertionError | [bidirectional telemetry for: PREFIX ex: ~ SELECT * WHERE { GRAPH ex:gN { ex:e ex:p+ ex:inGraph . } }]  Expect 
+      LmdbNativePropertyPathTest:1
+1 1 AssertionFailedError | [the slot-starved root must be rescued by internal-variable island demotion]  expected: NL  but was: NL 
+      LmdbNativeWideQueryTest:1
+1 1 AssertionError |  Expecting actual:   ~s~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN~wN 
+      LmdbNativeWideQueryTest:1
+1 1 AssertionError | [the census must distinguish genuinely wide outputs from internal-relief cases]  Expecting actual:   NL to be  
+      LmdbNativeWideQueryTest:1
+1 1 AssertionError | [triangle's optional-name IN filter folded into exact pattern probes]  Expecting actual:   NL to be greater th 
+      LmdbNativeLeftJoinFilterRewriteTest:1
+1 1 QueryEvaluationException | LMDB execution strategy 'orderedDistinctGroups' could not be forced at GROUP BY dispatch: it was never a candi 
+      LmdbNativeMedicalQ0SemanticTest:1
+1 1 AssertionError |  Expecting actual:   ~c~kind":"ESTIMATED","strategy":~,~:false,"total":null,~:true,~:null,~:null},{"kind":"EST 
+      LmdbNativePackedFtreeWitnessTest:1
+1 1 AssertionError | [generic: entry ?v conflicts with VALUES ?v]  Expecting empty but was: [~] 
+      LmdbNativeScopeAndValuesRegressionTest:1
+1 1 AssertionError | [the join with a joined value outside the order keys keeps that value beside each held row]  Expecting actual: 
+      LmdbNativeLazyTopKQueryTest:1
+1 1 IllegalStateException | Aggregate replay is closed 
+      LmdbNativePackedFtreeTest:1
+1 1 AssertionFailedError | expected: <packedFtree> but was: ~ 
+      LmdbNativePackedFtreeTest:1
+1 1 AssertionFailedError | [nested OPTIONAL should run once for each mapping that has a medication witness]  expected: NL  but was: NL 
+      LmdbNativeKernelInterpreterRowParityTest:1
+1 1 NullPointerException | Cannot invoke ~ because "this.probe" is null 
+      LmdbPackedFactorCoverageCleanupTest:1
+1 1 AssertionError | [actual scalar work for variant N]  Expecting actual:   NL to be greater than:   NL  
+      LmdbNativeTermDomainTest:1
+1 1 AssertionFailedError | [forced direct native execution must evaluate each scalar once: []]  expected: NL  but was: NL 
+      LmdbNativeLegacyScalarExpressionTest:1
+1 1 AssertionError | [AUTO execution must have captured native scalar owners]  Expecting actual not to be empty 
+      LmdbNativeLegacyScalarExpressionTest:1
+1 1 AssertionFailedError | [the constant root remains a partitionable pattern: disabled]  expected: NL  but was: NL 
+      LmdbNativeParallelPipelinesTest:1
+1 1 AssertionError | [the actual opened concrete ID must be an explicitly allowed route]  Expecting actual:   ~ to be in:   ["packe 
+      LmdbNativeRangeSpecializationMatrixTest:1
+1 1 QueryEvaluationException | LMDB execution strategy 'adjacencyAggregate' could not be forced at GROUP BY dispatch: it was never a candidat 
+      LmdbNativeRangeSpecializationMatrixTest:1
+1 1 AssertionFailedError | SETUP: repeated actual-source fanout must overflow the point channel ==> expected: <true> but was: <false> 
+      LmdbNativeNeutralRangeOrderTest:1
+1 1 AssertionFailedError | [real selected stream opens, not planned shape or compile count: LMDB native physical plan (executed)   invoca 
+      LmdbNativeInteriorIslandTest:1
+1 1 AssertionError | [the native lexical boundary must reach the facts-gated local movement rule]  Expecting actual:   NL to be gre 
+      LmdbNativeInteriorIslandTest:1
+1 1 AssertionFailedError | [actual Sail final-result input must open the optimized alternative: LMDB native physical plan (executed)   in 
+      LmdbNativeInteriorIslandTest:1
+1 1 AssertionError |  Expecting actual:   ~s~o~n~c~u~c~u~N~N~ab") ~MultiJoin(", ~] but could not find:   [~]   
+      LmdbNativeInteriorIslandTest:1
+1 1 AssertionError |  Expecting actual:   ~s~o~n~c~u~c~u~c~u~N~N~ab") ~MultiJoin(", ~] but could not find:   [~]   
+      LmdbNativeInteriorIslandTest:1
+1 1 AssertionFailedError | [the native path must open the direct right GenericEvalPlan]  expected: NL  but was: NL 
+      LmdbNativeIslandPostureTest:1
+1 1 AssertionError |  Expecting actual:   ~value~sourceClass~instanceCount~ to contain:   ~  
+      LmdbKeyedSubqueryJoinTest:1
+1 1 MultipleFailuresError | optimized public parameter arms (N failure)  org.opentestNj.MultipleFailuresError: native bag and independent  
+      LmdbNativeApiParameterParityTest:1
+1 1 QueryEvaluationException | LMDB execution strategy 'irKernelDistinctParallelInterpreted' could not be forced at row~ dispatch: it was off 
+      LmdbNativeIrKernelParallelTest:1
+1 1 AssertionFailedError | expected: <-N> but was: <N> 
+      LmdbNativeExistsSerialReplayContractTest:1
+1 1 AssertionError | [the general path must execute: SELECT ?o WHERE { GRAPH <~ { <~ ((<~ ?o } }]  Expecting actual:   NL to be gre 
+      LmdbNativeGeneralPathTest:1
+1 1 AssertionError | [the general path must execute: SELECT ?s ?o WHERE { { ?s ((<~ ?o } UNION { ?o (^<~ ?s } }]  Expecting actual: 
+      LmdbNativeGeneralPathTest:1
+1 1 AssertionError | [the general path must execute: SELECT ?s ?o WHERE { { SELECT ?s ?o WHERE { ?s ((<~ ?o } } }]  Expecting actua 
+      LmdbNativeGeneralPathTest:1
+1 1 AssertionError | [the selected generic fallback retains its unqualified filter receipt]  Expecting all elements of:   [FilterOu 
+      LmdbNativeFilterAttemptCompletionTest:1
+1 1 AssertionError | [the chunk pipeline should have driven the star's flat prefix]  Expecting actual:   NL to be greater than:   N 
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertionError | [adjacent equal probe keys should be served from the replay buffer]  Expecting actual:   NL to be greater than 
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertionError | [a distinct-key flood over a small pattern range should flip to a hash build]  Expecting actual:   NL to be gr 
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertionError | [non-adjacent probe-key repeats should be served from the per-key memo]  Expecting actual:   NL to be greater  
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertionError | [the order-aligned depth-N stage should run as a merge walk]  Expecting actual:   NL to be greater than:   NL  
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertionError | [the completed hash build should publish its key set to the root scan]  Expecting actual:   NL to be greater t 
+      LmdbNativeChunkPipelineTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [the volatile BIND must execute in the native nested-loop rout 
+      LmdbNativeAliasJoinEncounterOrderTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [five duplicate left rows per wanted value require two complet 
+      LmdbNativeAliasJoinEncounterOrderTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [the exact original native join route is selected, adjacency=f 
+      LmdbNativeAliasJoinEncounterOrderTest:1
+1 1 AssertJMultipleFailuresError |  Multiple Failures (N failures) -- failure N -- [the volatile query must execute the forced batch route]  Expe 
+      LmdbNativeAliasJoinEncounterOrderTest:1
+1 1 AssertionError |  Expecting actual:   ~length~cat~s~cat~ to contain:   "FULL_VALUE"  
+      LmdbNativeAggregateDemandTest:1
+1 1 AssertionFailedError | [a pure CONCAT BIND must open a specialization or explicitly remain semantic native; reasons=[irKernelParallel 
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionFailedError | [the forced nestedLoop evaluation completes]  expected: null  but was: ~org.eclipse.rdfNj.common.iteration.Clo 
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionError |  Expecting actual:   ~s~o~ to contain:   ~  
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionFailedError | [generated query N must open a specialized kernel or decline explicitly; reasons=[irKernel:no-fusion-opportuni 
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionFailedError | [semantic native admission; reasons=[irKernel:no-fusion-opportunity, irKernelInterpreted:The, irKernelParallel 
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionError | [N-query generated-kernel capability corpus]  Expecting empty but was: [~,     ~,     ~,     ~,     ~,     ~,  
+      LmdbNativeGeneratedQueryCoverageTest:1
+1 1 AssertionError |  Expecting actual:   ~s~ to contain pattern:   ~ 
+      LmdbNativeExpressionSemanticsDivergenceTest:1
+1 1 QueryEvaluationException | LMDB execution strategy 'irAggregateParallelInterpreted' could not be forced at GROUP BY dispatch: it was offe 
+      LmdbNativeGroupedOptionalStabilityTest:1
+1 1 AssertionFailedError | [the independent evaluator must preserve the witness inputs]  expected: NL  but was: NL 
+      LmdbNativeIrAggregateParallelTest:1
+1 1 AssertionError | Strategy decisions differ from lmdb-native~ Re-run with -DrdfNj.lmdb.goldenDecisions.update=true to rewrite th 
+      LmdbNativeGoldenDecisionsTest:1
+1 1 IOException | Not a directory ~ 
+      ParallelismBenchmarkTest:1
+1 1 AssertionFailedError | missing system property: rdfNj.qN.mode ==> expected: not <null> 
+      ThemeQueryFullLifecycleProbeTest:1
+1 1 IllegalStateException | candidatePipeline with N constants produced an unexpected optimized shape: Projection (costEstimate=N.NK, resu 
+      ExactFilterPipelineBenchmarkTest:1
+1 1 AssertionFailedError | the mapping lease ends when its service and accepted query references are released ==> expected: <N> but was:  
+      LmdbStatisticsGenerationRetirementTest:1
+TOTAL 702 clusters 342

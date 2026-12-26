@@ -81,7 +81,7 @@ class LmdbConnectedJoinPlanTest {
 		List<QueryOptimizer> optimizers = new ArrayList<>();
 		new LmdbQueryOptimizerPipeline(strategy, tripleSource, new CrossProductIsCheapStatistics()).getOptimizers()
 				.forEach(optimizers::add);
-		assertThat(optimizers).anyMatch(LmdbSketchJoinOptimizer.class::isInstance);
+		assertThat(optimizers).anyMatch(LmdbCascadesOptimizer.class::isInstance);
 		for (QueryOptimizer optimizer : optimizers) {
 			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 		}

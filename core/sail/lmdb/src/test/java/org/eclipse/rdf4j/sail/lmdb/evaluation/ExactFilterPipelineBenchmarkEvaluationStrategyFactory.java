@@ -15,21 +15,28 @@ import java.util.List;
 import java.util.stream.StreamSupport;
 
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategyFactory;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
+import org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline;
 
 /**
- * Benchmark-only factory that changes exactly one optimizer stage while retaining LMDB native evaluation.
+ * Benchmark-only factory for the baseline: the LMDB native pipeline without {@code LmdbFilterSimplifierOptimizer}, the
+ * stage that turns small finite filters into VALUES anchors. (The shared {@code FilterInValuesOptimizer} only
+ * intersects a filter with an existing VALUES relation and never creates one, so removing it changes nothing.) The
+ * candidate is the store's own default factory. {@code LmdbStore} hands any factory other than its built-in ones an
+ * externally wrapped triple source, which has no execution snapshot, so this baseline is priced with default estimates:
+ * it is the plain filter plan, not a re-priced one.
  */
 @SuppressWarnings("deprecation")
 public final class ExactFilterPipelineBenchmarkEvaluationStrategyFactory extends StrictEvaluationStrategyFactory {
+
+	private static final String FILTER_SIMPLIFIER = "LmdbFilterSimplifierOptimizer";
 
 	private final boolean exactFilterOptimizerEnabled;
 
@@ -40,17 +47,26 @@ public final class ExactFilterPipelineBenchmarkEvaluationStrategyFactory extends
 	@Override
 	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
 			EvaluationStatistics evaluationStatistics) {
+		return createEvaluationStrategy(dataset, tripleSource, evaluationStatistics, QueryExecutionPolicy.DEFAULT);
+	}
+
+	/** The store passes its configured policy here; EXPERIMENTAL is what enables the packed planner's pricing. */
+	@Override
+	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
+			EvaluationStatistics evaluationStatistics, QueryExecutionPolicy policy) {
 		EvaluationStatistics effectiveStatistics = evaluationStatistics == null ? new EvaluationStatistics()
 				: evaluationStatistics;
-		StrictEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(tripleSource, dataset,
+		LmdbEvaluationStrategy.bindExecutionSnapshot(effectiveStatistics, tripleSource, dataset);
+		LmdbEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(tripleSource, dataset,
 				getFederatedServiceResolver(), getQuerySolutionCacheThreshold(), effectiveStatistics,
 				isTrackResultSize());
-		QueryOptimizerPipeline pipeline = new LmdbQueryOptimizerPipeline(strategy, tripleSource, effectiveStatistics);
+		strategy.setQueryExecutionPolicy(policy);
+		QueryOptimizerPipeline pipeline = new LmdbQueryOptimizerPipeline(strategy, tripleSource, effectiveStatistics,
+				false, true);
 		if (!exactFilterOptimizerEnabled) {
-			QueryOptimizer exactFilterOptimizer = StandardQueryOptimizerPipeline.getFilterInValuesOptimizer();
 			List<QueryOptimizer> retainedFilterPipeline = StreamSupport
 					.stream(pipeline.getOptimizers().spliterator(), false)
-					.filter(optimizer -> optimizer != exactFilterOptimizer)
+					.filter(optimizer -> !FILTER_SIMPLIFIER.equals(optimizer.getClass().getSimpleName()))
 					.toList();
 			pipeline = () -> retainedFilterPipeline;
 		}

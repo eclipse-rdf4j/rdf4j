@@ -45,9 +45,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Checks correlated BIND aliases for exact results and bounded physical source work. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbNativeAliasJoinWorkTest {
 	private static final String FACTOR_TRANSPORT_PROPERTY = "rdf4j.lmdb.factor.transport.enabled";
 
@@ -65,6 +67,9 @@ class LmdbNativeAliasJoinWorkTest {
 			"nativeScalarFilterInvocationsActual=([0-9]+(?:\\.[0-9]+)?)([KMG]?)");
 	private static final Pattern IR_FILTER_EVALUATIONS = Pattern.compile(
 			"nativeIrValueFilterEvaluationsActual=([0-9]+(?:\\.[0-9]+)?)([KMG]?)");
+	/** STR/STRSTARTS conditions over decoded terms run in the term-domain evaluator, with their own counter. */
+	private static final Pattern TERM_DOMAIN_FILTER_EVALUATIONS = Pattern.compile(
+			"nativeRowTermDomainEvaluationsActual=([0-9]+(?:\\.[0-9]+)?)([KMG]?)");
 	private static final IRI SHARED = iri("urn:subject:shared");
 	private static final IRI UNRELATED = iri("urn:subject:unrelated");
 	private static final IRI GRAPH = iri("urn:graph:named");
@@ -1789,7 +1794,9 @@ class LmdbNativeAliasJoinWorkTest {
 		long domainDrivenRows = domainDrivenRows(telemetry);
 		long scalarFilterInvocations = metricCount(telemetry, SCALAR_FILTER_INVOCATIONS);
 		long irFilterEvaluations = metricCount(telemetry, IR_FILTER_EVALUATIONS);
-		long filterEvaluations = Math.addExact(scalarFilterInvocations, irFilterEvaluations);
+		long termDomainFilterEvaluations = metricCount(telemetry, TERM_DOMAIN_FILTER_EVALUATIONS);
+		long filterEvaluations = Math.addExact(Math.addExact(scalarFilterInvocations, irFilterEvaluations),
+				termDomainFilterEvaluations);
 		long primaryWork = Math.max(Math.max(scanned, candidates),
 				Math.max(Math.max(selectedOpens, domainDrivenRows), filterEvaluations));
 		return new WorkMetrics(scanned, candidates, selectedOpens, domainDrivenRows, scalarFilterInvocations,

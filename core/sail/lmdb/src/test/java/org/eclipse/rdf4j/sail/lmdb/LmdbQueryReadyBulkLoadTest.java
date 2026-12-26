@@ -333,6 +333,8 @@ class LmdbQueryReadyBulkLoadTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
+			// The start-up worker commits to the triple environment after init(); take the baseline after it.
+			awaitStartupWriters(store);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				long transactionIdBeforeLoad = store.getBackingStore().tripleStoreTransactionId();
 				Model statements = statements();
@@ -422,8 +424,8 @@ class LmdbQueryReadyBulkLoadTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
 			LmdbSailStore.ValueStoreFactory values = (path, stored, options) -> new ValueStore(path, stored,
 					options, false, null, LmdbStoreFormat.fromProperties(stored, options), true) {
 				@Override
@@ -447,7 +449,7 @@ class LmdbQueryReadyBulkLoadTest {
 					return super.commitWriteTransaction(transaction);
 				}
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, values, TripleStore::new);
+			return new LmdbSailStore(directory, properties, config, values, TripleStore::new);
 		}
 	}
 

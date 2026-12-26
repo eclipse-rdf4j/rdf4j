@@ -1,0 +1,926 @@
+[
+ {
+  "cls": "LmdbNativeAliasJoinEncounterOrderTest",
+  "case": "volatileBindForcedBatchPreservesSequenceAndClosesAfterFirstRow",
+  "s": "batch",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeChunkPipelineTest",
+  "case": "sipMasksPublishPerRootKeySlotOnAMultiKeyStage",
+  "s": "factorizedRows",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B2 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Or}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B2 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeGeneratedQueryCoverageTest",
+  "case": "generatedIndex4380KeepsOptionalUnionMultiplicityAcrossSelectedRoutes",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeGeneratedQueryCoverageTest",
+  "case": "generatedValuesAndGeneralBindIsNativeAndMatchesGeneric",
+  "s": "irKernelInterpreted",
+  "why": "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeGeneratedQueryCoverageTest",
+  "case": "optionalPreservesMultiplicityFromIndependentUnionBranch",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B21 argRoot=Difference wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:LeftJoin#B2 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeInnerJoinSweepTest",
+  "case": "forcedOrdinaryInnerFragmentIsServedByOneSweep",
+  "s": "batch",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Not}#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeInnerJoinSweepTest",
+  "case": "ordinaryBatchInnerJoinPassesSweepEstimatesToJoinCursor",
+  "s": "batch",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Not}#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeIrKernelParallelTest",
+  "case": "composedExistsPredicatesUseIndependentParallelWorkers",
+  "s": "irKernelParallel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeIrKernelParallelTest",
+  "case": "correlatedLexicalPredicatesBindWorkerLocalRowState",
+  "s": "irKernelParallel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=3]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeIrKernelParallelTest",
+  "case": "existentialWitnessKernelRunsParallelWithoutLosingParity",
+  "s": "irKernelParallel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join]",
+  "all": [
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeIrKernelParallelTest",
+  "case": "optionalForkableFilterKernelRunsParallelWithoutLosingParity",
+  "s": "irKernelParallel",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=3]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeIrKernelParallelTest",
+  "case": "witnessExistsKernelRunsParallelWithExactResults",
+  "s": "irKernelParallel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeKernelExecutionTest",
+  "case": "boundFilterOverOptionalMatchesGeneric",
+  "s": "irKernel",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Or}#B21 argRoot=Filter]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Or}#B21 argRoot=Filter wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeKernelExecutionTest",
+  "case": "optionalArmDeclinesToSemanticNativeWithNullExtension",
+  "s": "irKernel",
+  "why": "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:BindingSetAssignment#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeNullableWitnessParityTest",
+  "case": "anAssuredSimpleWitnessStillOpensItsKernel",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Union#B2 argRoot=Union wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeNullableWitnessParityTest",
+  "case": "anUncorrelatedUnionWitnessStillOpensItsKernel",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Filter wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeOrderedFactorizedTest",
+  "case": "lexicalGraphTailPreservesNamedVisibilityAndOuterSelectors",
+  "s": "orderedFactorizedTopK",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=2]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=2]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "forcedPackedNestedEligibleSubqueryOptionalMatchesGenericWithTenRows",
+  "s": "packedFtree",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=ADMITTED argRoot=StatementPattern wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=StatementPattern wrappers=1]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=StatementPattern wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "generatedKeysAndIndependentMarginalsWithEitherLeafCodegenSetting(boolean)[1]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=targetNotInOriginGuaranteed(authority) sealed=plainBody:Filter{Bound}#B21 argRoot=Filter wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "generatedKeysAndIndependentMarginalsWithEitherLeafCodegenSetting(boolean)[2]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "originalOptionalUnionBagHasIndependentMemoryAndPackedSingletonOracles",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "rowsMatchGeneric(String)[19]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#B9 argRoot=Union wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#B9 argRoot=Union wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Union#B2 argRoot=Union wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "rowsMatchGeneric(String)[2]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "rowsMatchGeneric(String)[3]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "rowsMatchGeneric(String)[5]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedAlgebraTest",
+  "case": "rowsMatchGeneric(String)[9]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Join/after#B24 argRoot=Join]",
+  "all": [
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Join/after#B24 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "earlyCloseAndEntryBindingsDoNotLeak",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=ADMITTED argRoot=ArbitraryLengthPath wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "generatedValueKeysAndIndependentMarginalsWithBothCodegenSettings(boolean)[1]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Union wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "generatedValueKeysAndIndependentMarginalsWithBothCodegenSettings(boolean)[2]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "globalOrderOffsetAndLimitRemainOutsideWorkers",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=3]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "masterKillSwitchRetainsSequentialResult",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "packedDistinctRetainsOptionalExtensionDependencies(boolean)[1]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=ADMITTED argRoot=ArbitraryLengthPath wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "packedDistinctRetainsOptionalExtensionDependencies(boolean)[2]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=ADMITTED argRoot=ArbitraryLengthPath wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "rowBagsMatchGeneric(String)[3]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "rowBagsMatchGeneric(String)[4]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "rowBagsMatchGeneric(String)[6]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Union]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Extension wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Union wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "rowBagsMatchGeneric(String)[7]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=1]",
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Union wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativePackedMorselsTest",
+  "case": "rowBagsMatchGeneric(String)[8]",
+  "s": "packedFtree",
+  "why": "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension]",
+  "all": [
+   "[sem=nullableTarget sealed=ADMITTED argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:SingletonSet#B21 argRoot=Union wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Filter{Compare}#B21 argRoot=LeftJoin wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeParallelPipelinesTest",
+  "case": "pureWitnessRebindsInsideRepeatedVariableParallelWorkers",
+  "s": "parallelPipelines",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeScanBackedHashBuildParityTest",
+  "case": "guardedContextAndRepeatedVariablePatternsKeepTheirExactScanBags(boolean)[1]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join]",
+  "all": [
+   "[sem=nullableTarget sealed=plainBody:Extension/after#C2#B10 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeScanBackedHashBuildParityTest",
+  "case": "guardedContextAndRepeatedVariablePatternsKeepTheirExactScanBags(boolean)[2]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Or}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Graph#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeScopeAndValuesRegressionTest",
+  "case": "arbitraryLengthPathPreservesBoundObjectAcrossQueryReuseAndFilter",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P7#B8 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Projection#B2 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=ADMITTED argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P7#B8 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeScopeAndValuesRegressionTest",
+  "case": "nestedUnionOptionalFiltersUseTheCorrelatedLeftBinding",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:Union#B2 argRoot=Union]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=ADMITTED argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P7#B8 argRoot=Join wrappers=0]",
+   "[sem=nullableTarget sealed=plainBody:Extension/after#B16 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Union#B2 argRoot=Union wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[100]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[101]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[102]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[103]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[104]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[61]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[62]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Difference#B2 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[63]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:Filter{Exists}#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[64]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[65]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[66]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=LeftJoin wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[69]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[70]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[71]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Extension wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=2]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[72]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=2]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=2]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[75]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=2]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[76]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[77]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[78]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[79]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[80]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[87]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[88]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[89]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[90]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[91]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[92]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[93]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:ArbitraryLengthPath#P5#B8 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[94]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[95]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[96]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[97]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[98]",
+  "s": "irKernel",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ },
+ {
+  "cls": "LmdbNativeServiceQueryCompletenessTest",
+  "case": "queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[99]",
+  "s": "irKernelInterpreted",
+  "why": "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join]",
+  "all": [
+   "[sem=noProducerNoAuthority sealed=plainBody:BindingSetAssignment#B21 argRoot=Join wrappers=1]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]",
+   "[sem=noProducerNoAuthority sealed=plainBody:StatementPattern#B5 argRoot=Join wrappers=0]"
+  ]
+ }
+]

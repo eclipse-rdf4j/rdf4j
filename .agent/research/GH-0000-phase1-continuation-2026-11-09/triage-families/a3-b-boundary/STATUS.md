@@ -1,0 +1,11 @@
+15:06:34 start; re-read COMMON.md; refreshing copy triage-a3 with rsync --itemize-changes
+15:08:21 rsync done:      276 files transferred (6 java), all java touched; lmdb src identical to real (diff -rq empty if no lines above)
+15:11:45 compile proof: install.log lines 4658 'Compiling 877 source files ... rdf4j-sail-lmdb/.../classes', 4700 'Compiling 1803 source files ... test-classes' (Building RDF4J: LmdbStore [84/125]); run1: 328 tests, 54 failures (PureUnion 28? NestedSelect 14, Composite 12)
+15:12:28 instrumenting NativeRootPipeline.needsSemanticProjection (exit labels) + SealedBoundaryTestSupport.composedOwner print (temporary, touched); run2
+15:15:54 run2: exits for PureUnion pureParsed...: 28 failing = E2b(LeftJoin 20, Union 8) with root path=nativeProjectionBoundary plan=NativeProjection(arg=LeftJoin/UnionQueryEvaluationStep); NestedSelect Group-rooted cases show no needsSemanticProjection call (hasGroupOnModifierSpine bypass) -> independent; adding per-case prints to NestedSelect+Composite tests, run3
+15:19:21 run3 results: Composite failing 12 = full-catalog-q11(E3b arg=Order)4 + optional-inside-union(E2b Union)4 + union-inside-optional(E2b LeftJoin)4; NestedSelect: realLateral 2 = E2b Lateral; projectedSummary 10 + aSupplied 2 = NO boundary exit (Group spine bypass) -> independent; diagnosing
+15:19:45 run4: prints in LmdbNativeExplain.recordExecutionPath + compilePhysical (touched)
+15:28:07 projectedSummary mechanism candidate: NativeSubSelectScopeBoundaryStep.evaluate:65-67 needsFullComparison (input binds an output name 'cat') -> fullValueFallback (ordinary SubSelectScopeBoundaryQueryEvaluationStep over detached NativeSemanticOriginStep clone) -> Group metric never recorded on test's Group (no TRIAGE-REC at all); proving with print; aSupplied: tryCompile NULL
+15:33:47 run7 proofs: FALLBACK print 16x (NativeSubSelectScopeBoundaryStep.evaluateNative: input binds output 'cat' -> fullValueFallback); DECLINE print 4x NativeContextSelection.supports=false for aSupplied; instrumentation removed (copies in instrumentation/), restored files touched; verifying compile
+15:42:28 final: restored files compiled (install.log Compiling 877/1803 lines), uninstrumented NestedSelect rerun shows same 14 red; DONE
+15:42:30 run8 (uninstrumented, restored files) finished

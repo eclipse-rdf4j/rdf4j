@@ -1,0 +1,35 @@
+run	round	state	query	rows	min_ms	median_ms	max_ms	route	-	root_path
+runfinal	1	NOW	01-bind-computed	120000	248	268	327	sealed	-	nativeProjectionBoundary|irKernel | irKernelParallelInterpreted
+runfinal	1	NOW	02-bind-coalesce	120000	224	227	257	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	03-bind-string	100000	189	193	216	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	04-optional-cond	120000	304	313	350	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	1	NOW	05-optional-plain	120000	290	302	356	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	1	NOW	06-nested-count	120000	568	611	637	sealed	-	nativeProjectionBoundary|irKernelInterpreted | keyedSubqueryJoin(generic)|irAggregateInterpreted
+runfinal	1	NOW	07-nested-plain	120000	475	481	509	sealed	-	nativeProjectionBoundary|irKernelInterpreted|batch
+runfinal	1	NOW	08-minus	79999	198	200	211	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	09-not-exists	79999	199	208	213	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	10-values-join	0	1	1	1	sealed	-	nativeProjectionBoundary|nestedLoop
+runfinal	1	NOW	11-union-bind	220000	436	447	457	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	1	NOW	12-distinct-subq	100000	214	219	234	sealed	-	nativeProjectionBoundary|irKernelInterpreted|prefixRun
+runfinal	1	NOW	13a-graph-const	20000	42	45	47	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	13b-graph-var	20000	36	37	38	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	14-order-limit-bind	100	77	84	125	sealed	-	nativeProjectionBoundary|batch
+runfinal	1	NOW	15-agg-bind	1	20	21	24	native	-	irAggregateParallelInterpreted
+runfinal	1	NOW	16-two-pattern	120000	283	294	306	native	-	irKernelInterpreted
+runfinal	2	NOW	01-bind-computed	120000	241	250	273	sealed	-	nativeProjectionBoundary|irKernel | irKernelParallelInterpreted
+runfinal	2	NOW	02-bind-coalesce	120000	216	234	251	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	03-bind-string	100000	217	221	233	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	04-optional-cond	120000	360	377	397	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	2	NOW	05-optional-plain	120000	365	377	407	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	2	NOW	06-nested-count	120000	681	716	731	sealed	-	nativeProjectionBoundary|irKernel | keyedSubqueryJoin(generic)|irAggregateInterpreted
+runfinal	2	NOW	07-nested-plain	120000	560	585	611	sealed	-	nativeProjectionBoundary|irKernel|batch
+runfinal	2	NOW	08-minus	79999	229	234	246	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	09-not-exists	79999	235	240	245	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	10-values-join	0	0	1	1	sealed	-	nativeProjectionBoundary|nestedLoop
+runfinal	2	NOW	11-union-bind	220000	506	526	531	sealed	-	nativeProjectionBoundary|irKernelInterpreted
+runfinal	2	NOW	12-distinct-subq	100000	236	253	259	sealed	-	nativeProjectionBoundary|irKernel|prefixRun
+runfinal	2	NOW	13a-graph-const	20000	45	49	53	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	13b-graph-var	20000	42	44	46	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	14-order-limit-bind	100	89	122	178	sealed	-	nativeProjectionBoundary|batch
+runfinal	2	NOW	15-agg-bind	1	19	22	35	native	-	irAggregateParallelInterpreted
+runfinal	2	NOW	16-two-pattern	120000	317	327	404	native	-	irKernelInterpreted

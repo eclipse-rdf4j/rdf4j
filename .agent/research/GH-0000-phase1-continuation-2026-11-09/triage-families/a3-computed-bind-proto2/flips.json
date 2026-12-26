@@ -1,0 +1,708 @@
+{
+ "g2r": [
+  [
+   [
+    "LmdbDeferredDelegateCloseTest",
+    "everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[11]"
+   ],
+   "[child transcript: 04:31:56,171 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6"
+  ],
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path)"
+   ],
+   "org.eclipse.rdf4j.sail.SailException: LMDB store transaction active"
+  ],
+  [
+   [
+    "LmdbGenericFilterFactorReadContextTest",
+    "actualDetachedSnapshotRetainsItsOwnExplicitConsumerIdentity"
+   ],
+   "actual factor semantic estimate must consume qualified learned evidence, source=uniform-filter, metrics={plannedEstimateSource=uniform-filter, plannedCompositeAccessPaths=posc:prefixScan, plannedLookupComponents=[P], plannedIndexName=posc, "
+  ],
+  [
+   [
+    "LmdbNativeFilterAttemptCompletionTest",
+    "directParallelRowWorkerCanInitiateCloseDuringActivePull"
+   ],
+   "java.lang.AssertionError: "
+  ],
+  [
+   [
+    "LmdbNativeWorkerLifecycleTest",
+    "workerLifecycleCompletesWithoutStrandingItsOwner(Lifecycle)[2]"
+   ],
+   "[native lifecycle must terminate; child output:"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[1]"
+   ],
+   "admitting the peer row must not publish a native prefix yet ==> expected: <2> but was: <3>"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path)"
+   ],
+   "a public NONE capacity retry that terminates cannot be committed by a later call (1 failure)"
+  ],
+  [
+   [
+    "LmdbPackedAutoDeterminismTest",
+    "autoModeWinnersAndCountersIgnoreConfiguredTimeout(File, File, File)"
+   ],
+   "AUTO planning must select a byte-identical winner run over run ==> expected: <SELECT ?person ?friend ?name WHERE {"
+  ],
+  [
+   [
+    "LmdbParallelPrefixRunGroupsTest",
+    "skewedPredicateCountsSurviveRawBoundarySplits"
+   ],
+   "Expecting actual:"
+  ],
+  [
+   [
+    "LmdbRdfTermDomainStartupCapacityTest",
+    "noGrowFailureCannotRetainWitnessAfterAnOwnedDictionaryCommit(Path)"
+   ],
+   "ValueStore already has an active write transaction"
+  ],
+  [
+   [
+    "LmdbRetirementPairedReaderAdmissionTest",
+    "dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[2]"
+   ],
+   "Multiple Failures (1 failure)"
+  ]
+ ],
+ "r2g": [
+  [
+   [
+    "AsyncValueRetirementQueuePressureTest",
+    "pressureTargetRemainsFixedWhileNewStreamsArrive"
+   ],
+   "expected: <100> but was: <0>"
+  ],
+  [
+   [
+    "LmdbDeferredDomainStartupWriterOverlapTest",
+    "startupDomainPublicationWaitsForAnAdmittedWriterAndRetriesAfterCapacityFailure(Path)"
+   ],
+   "post-ready thread neither ended nor waited for the admitted writer"
+  ],
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "delegateCloseFailureIsIdempotentAndReleasesGuard(Path)"
+   ],
+   "A later close must leave all native reader slots available ==> expected: <127> but was: <126>"
+  ],
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path)"
+   ],
+   "The fresh source caller did not wait for paired reader admission: fresh-estimator-source-post-admission-retry state=TERMINATED"
+  ],
+  [
+   [
+    "LmdbGenericActualSourceFilterAdmissionTest",
+    "actualInferredPlaneDoesNotBorrowTheExplicitPlane"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericActualSourceFilterAdmissionTest",
+    "validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[4]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericFilterFactorReadContextTest",
+    "sameReadFactorCacheRetainsQualifiedEvidenceWithinOneOptimizationScope"
+   ],
+   "Multiple Failures (1 failure)"
+  ],
+  [
+   [
+    "LmdbInitialRunImportTest",
+    "namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport"
+   ],
+   "java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3/.mvnf/workspaces/triage-a3-b1/tmp/ff-pb_04/org.eclipse.rdf4j/rdf4j-"
+  ],
+  [
+   [
+    "LmdbNativeRootScanPartitionBoundTest",
+    "bothRealLmdbSourceImplementationsBoundTheirActualRangePlans"
+   ],
+   "Expecting actual not to be null"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]"
+   ],
+   "admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <3>"
+  ],
+  [
+   [
+    "LmdbParallelPrefixRunGroupsTest",
+    "countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset"
+   ],
+   "Expecting actual:"
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, File)[2]"
+   ],
+   "closing an unchanged publication restores qualification ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbRetirementPairedReaderAdmissionTest",
+    "dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[1]"
+   ],
+   "retain fixture while native owners remain active ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbRolledBackFeedbackTest",
+    "writeFreeTransactionStillPublishesFeedback(Path)"
+   ],
+   "a write-free transaction must publish feedback exactly like auto-committed queries ==> expected: <[Filter rows=200.0 source=frontier-v2-exact-fact leo=exact-fact guarantee=database_exact, StatementPattern rows=200.0 source=frontier-v2-exact"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "aCallerBoundTargetOrReadNameKeepsBagOriginFactsAndIsNotSealed"
+   ],
+   "the sealed branch produces the rows without an input binding ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[10]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[11]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[12]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[13]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[14]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[15]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[16]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[17]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[18]"
+   ],
+   "executed plan is a sealed projection: ?v / 3 / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[19]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[1]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[20]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[21]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[22]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[23]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[24]"
+   ],
+   "executed plan is a sealed projection: ?v - ?u over two patterns / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[25]"
+   ],
+   "executed plan is a sealed projection: str(?v) / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[26]"
+   ],
+   "executed plan is a sealed projection: str(?v) / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[27]"
+   ],
+   "executed plan is a sealed projection: str(?v) / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[28]"
+   ],
+   "executed plan is a sealed projection: str(?v) / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[29]"
+   ],
+   "executed plan is a sealed projection: str(?v) / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[2]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[30]"
+   ],
+   "executed plan is a sealed projection: str(?v) / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[31]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[32]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[33]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[34]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[35]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[36]"
+   ],
+   "executed plan is a sealed projection: lang(?v) / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[37]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[38]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[39]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[3]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[40]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[41]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[42]"
+   ],
+   "executed plan is a sealed projection: datatype(?v) / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[43]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[44]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[45]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[46]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[47]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[48]"
+   ],
+   "executed plan is a sealed projection: ?v > 5 / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[49]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[4]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[50]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[51]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[52]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[53]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[54]"
+   ],
+   "executed plan is a sealed projection: isNumeric(?v) / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[55]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[56]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / ORDER BY ?y ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[57]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[58]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / ORDER BY ?y ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[59]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[5]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[60]"
+   ],
+   "executed plan is a sealed projection: two BINDs, the second reads the first / projection keeps ?v and ?y ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[61]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[62]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[63]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[64]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[65]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[66]"
+   ],
+   "executed plan is a sealed projection: BIND then another pattern on the spine / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[67]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[68]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[69]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[6]"
+   ],
+   "executed plan is a sealed projection: ?v * 2 / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[70]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / ORDER BY ?x ?s ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[71]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / DISTINCT ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[72]"
+   ],
+   "executed plan is a sealed projection: BIND on the left of an OPTIONAL / projection keeps ?v and ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[7]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / no ORDER BY ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[8]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / ORDER BY ?x ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedComputedBindProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeBody(String, String, String)[9]"
+   ],
+   "executed plan is a sealed projection: ?v + 1 / ORDER BY DESC LIMIT OFFSET ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "TripleStoreRetirementNativeFailureTest",
+    "failedLivenessReadCannotCommitRetirement(FailurePoint, int, Path)[26]"
+   ],
+   "ValueStore already has an active write transaction"
+  ],
+  [
+   [
+    "TripleStoreRetirementNativeFailureTest",
+    "failedLivenessReadCannotCommitRetirement(FailurePoint, int, Path)[32]"
+   ],
+   "ValueStore already has an active write transaction"
+  ]
+ ],
+ "onlyq0": [],
+ "onlyq1": []
+}

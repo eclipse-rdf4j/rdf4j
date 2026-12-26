@@ -25,19 +25,21 @@ final class LmdbAdjacencyPlaneStatistics {
 	private static final int PLANE_COUNT = LmdbAdjacencyPlane.PLANE_COUNT;
 	private static final Update[] NO_UPDATES = {};
 	private static final LmdbAdjacencyPlaneStatistics EMPTY = new LmdbAdjacencyPlaneStatistics(new long[0],
-			new long[0], new long[0], NO_UPDATES);
+			new long[0], new long[0], new long[PLANE_COUNT], NO_UPDATES);
 
 	private final long[] basePredicates;
 	private final long[] baseQuadCounts;
 	private final long[] baseKeyCounts;
+	private final long[] baseKeysByPlane;
 	private final Update[] summaryLevels;
 	private volatile PredicateDomain predicateDomain;
 
 	private LmdbAdjacencyPlaneStatistics(long[] basePredicates, long[] baseQuadCounts, long[] baseKeyCounts,
-			Update[] summaryLevels) {
+			long[] baseKeysByPlane, Update[] summaryLevels) {
 		this.basePredicates = basePredicates;
 		this.baseQuadCounts = baseQuadCounts;
 		this.baseKeyCounts = baseKeyCounts;
+		this.baseKeysByPlane = baseKeysByPlane;
 		this.summaryLevels = summaryLevels;
 	}
 
@@ -51,16 +53,19 @@ final class LmdbAdjacencyPlaneStatistics {
 			throw new IllegalArgumentException("plane-statistics columns have different lengths");
 		}
 		validateStrictUnsigned(sortedRawPredicates);
+		long[] keysByPlane = new long[PLANE_COUNT];
 		for (int i = 0; i < countLength; i++) {
 			if (quadCounts[i] < 0 || keyCounts[i] < 0) {
 				throw new IllegalArgumentException("negative base plane count at " + i);
 			}
+			int plane = i % PLANE_COUNT;
+			keysByPlane[plane] += Math.min(keyCounts[i], Long.MAX_VALUE - keysByPlane[plane]);
 		}
 		if (sortedRawPredicates.length == 0) {
 			return EMPTY;
 		}
 		return new LmdbAdjacencyPlaneStatistics(sortedRawPredicates.clone(), quadCounts.clone(), keyCounts.clone(),
-				NO_UPDATES);
+				keysByPlane, NO_UPDATES);
 	}
 
 	static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf) {
@@ -102,7 +107,8 @@ final class LmdbAdjacencyPlaneStatistics {
 			carry = Update.merge(existing, carry);
 			level++;
 		}
-		return new LmdbAdjacencyPlaneStatistics(basePredicates, baseQuadCounts, baseKeyCounts, trimLevels(levels));
+		return new LmdbAdjacencyPlaneStatistics(basePredicates, baseQuadCounts, baseKeyCounts, baseKeysByPlane,
+				trimLevels(levels));
 	}
 
 	LmdbAdjacencyPlaneStatistics flattened() {
@@ -222,6 +228,22 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	int summaryLevelCount() {
 		return summaryLevels.length;
+	}
+
+	/** The flat directory scan bounds each plane's active groups. Delta compaction has separate physical work. */
+	int flatPredicateDirectorySize() {
+		return summaryLevels.length == 0 ? basePredicates.length : -1;
+	}
+
+	/** A root shared by several predicates occurs once in each such plane's physical root headers. */
+	long flatRootHeaders(boolean outgoing, boolean explicit) {
+		return summaryLevels.length == 0 ? baseKeysByPlane[LmdbAdjacencyPlane.of(outgoing, explicit)] : -1L;
+	}
+
+	/** A weighted row reducer can visit one key per predicate in either direction. */
+	long flatReducerVisitsFloor(boolean explicit) {
+		return summaryLevels.length == 0 ? Math.min(baseKeysByPlane[LmdbAdjacencyPlane.of(true, explicit)],
+				baseKeysByPlane[LmdbAdjacencyPlane.of(false, explicit)]) : -1;
 	}
 
 	private static Update[] trimLevels(Update[] levels) {

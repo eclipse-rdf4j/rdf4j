@@ -86,7 +86,8 @@ public class Service extends UnaryTupleOperator {
 		return bnodeReferenceVarNames;
 	}
 
-	void setBNodeReferenceVarNames(Set<String> names) {
+	@InternalUseOnly
+	public void setBNodeReferenceVarNames(Set<String> names) {
 		bnodeReferenceVarNames = Set.copyOf(names);
 	}
 
@@ -96,7 +97,8 @@ public class Service extends UnaryTupleOperator {
 		return reservedBNodeIDs;
 	}
 
-	void setReservedBNodeIDs(Set<String> ids) {
+	@InternalUseOnly
+	public void setReservedBNodeIDs(Set<String> ids) {
 		reservedBNodeIDs = Set.copyOf(ids);
 	}
 
@@ -106,7 +108,8 @@ public class Service extends UnaryTupleOperator {
 		return containedBNodeReferenceSyntax || hasBNodeReferences();
 	}
 
-	void setContainsBNodeReferenceSyntax(boolean contained) {
+	@InternalUseOnly
+	public void setContainsBNodeReferenceSyntax(boolean contained) {
 		containedBNodeReferenceSyntax = contained;
 	}
 

@@ -17,7 +17,9 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 /**
  * Internal stackless signal that unwinds a generated or interpreted kernel after evaluation cancellation. Unlike
  * {@link KernelCancelledException}, this signal is never a probe decline and must pass through strategy arbitration
- * unchanged. The native root converts it to exhaustion so the outer timeout remains the owner of the public error.
+ * unchanged. A native result usually ends at this signal, so the outer timeout remains the owner of the public error. A
+ * sort or a DISTINCT above the native rows passes it on instead, because an end of its input would look like a complete
+ * result. The store connection reports such a signal as a {@code QueryInterruptedException}; it never leaves the store.
  */
 @Experimental
 @InternalUseOnly

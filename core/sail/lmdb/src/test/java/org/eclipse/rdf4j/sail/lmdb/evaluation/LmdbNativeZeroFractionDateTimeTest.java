@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreTestSeams;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.junit.jupiter.api.Test;
@@ -244,7 +245,9 @@ class LmdbNativeZeroFractionDateTimeTest {
 
 	@Test
 	void computedDateValuesHonorTheLegacyStoreCapability(@TempDir File directory) throws Exception {
-		ValueStore store = new ValueStore(directory, new LmdbStoreConfig());
+		// The public standalone dictionary now writes the modern capabilities; a store without the zero-fraction
+		// capability is only reachable through the transient dictionary seam.
+		ValueStore store = ValueStoreTestSeams.openWithoutWriterCapabilities(directory, new LmdbStoreConfig());
 		try {
 			LmdbNativeValueCodec codec = new LmdbNativeValueCodec(store);
 			for (String fraction : List.of(".0", ".00", ".000", ".001")) {

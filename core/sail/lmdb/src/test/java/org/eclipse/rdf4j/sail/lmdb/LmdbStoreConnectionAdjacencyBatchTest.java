@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbUtil.E;
 import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
+import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
@@ -49,6 +50,8 @@ class LmdbStoreConnectionAdjacencyBatchTest {
 						.setDirectAdjacencyBuildOnStart(false));
 		try {
 			sail.init();
+			// Publishing the initial RDF term domains commits its own native transaction.
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 			LmdbDirectAdjacencyStore adjacency = sail.getBackingStore().directAdjacencyStore();
 			assertThat(adjacency).isNotNull();
 			assertThat(adjacency.buildNowForTest()).isTrue();
@@ -125,7 +128,9 @@ class LmdbStoreConnectionAdjacencyBatchTest {
 				long cursor = handle.get(0);
 				try {
 					MDBVal key = MDBVal.calloc(stack), value = MDBVal.calloc(stack);
-					E(mdb_cursor_get(cursor, key, value, MDB_FIRST));
+					assertThat(mdb_cursor_get(cursor, key, value, MDB_FIRST))
+							.as("first committed spoc row in plane %s", plane)
+							.isEqualTo(MDB_SUCCESS);
 					var encoded = key.mv_data().duplicate();
 					assertThat(Varint.readUnsigned(encoded)).isEqualTo(subjects[plane]);
 					assertThat(Varint.readUnsigned(encoded)).isEqualTo(predicateId);

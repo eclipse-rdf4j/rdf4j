@@ -459,7 +459,7 @@ class LmdbAsyncValueCleanupIntegrationTest {
 				@Override
 				protected LmdbSailStore createSailStore(File temporaryDirectory) throws IOException {
 					overflowDirectory.set(temporaryDirectory);
-					LmdbSailStore overflow = store.createOverflowStore(temporaryDirectory, false);
+					LmdbSailStore overflow = store.createOverflowStore(temporaryDirectory);
 					overflowStore.set(overflow);
 					return overflow;
 				}
@@ -724,6 +724,61 @@ class LmdbAsyncValueCleanupIntegrationTest {
 			assertTrue(coordinator.awaitEmpty(10, TimeUnit.SECONDS));
 			assertReclaimedOrDurablyRetired(store, values, originalId);
 		} finally {
+			store.shutDown();
+		}
+	}
+
+	/**
+	 * A pinned reader defers all cleanup, so an idle pass that finds one has nothing to publish. It must find that out
+	 * without registering a publication: an open publication makes every pinned reader transiently not current for
+	 * shared statistics, and a query that pins its planning reads at that moment plans without its Frontier read planes
+	 * and without plan-cache reuse.
+	 */
+	@Test
+	void idlePassLeavesAPinnedReaderCurrentForSharedStatistics(@TempDir File directory) throws Exception {
+		ObservedStore store = new ObservedStore(directory, configuration(true));
+		store.init();
+		AsyncValueRetirementCoordinator coordinator = null;
+		try {
+			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			add(store);
+			coordinator = store.getBackingStore().asyncValueCleanupCoordinator();
+			assertTrue(coordinator.awaitEmpty(10, TimeUnit.SECONDS), "fixture: no queued cleanup, only idle passes");
+			try (SailDataset pinned = pin(store)) {
+				LmdbPinnedReadTxnSource reader = pinned.unwrap(LmdbPinnedReadTxnSource.class).orElseThrow();
+				assertTrue(reader.isCurrentForPhysicalCost(), "fixture: the pinned reader starts current");
+				AtomicBoolean staleWhilePinned = new AtomicBoolean();
+				CountDownLatch checked = new CountDownLatch(1);
+				CountDownLatch passFinished = new CountDownLatch(1);
+				store.cleanupTransactionAccess = () -> {
+					if (!reader.isCurrentForPhysicalCost()) {
+						staleWhilePinned.set(true);
+					}
+					checked.countDown();
+				};
+				try {
+					coordinator.retryWaitStartedForTest(() -> {
+						if (checked.getCount() == 0L) {
+							passFinished.countDown();
+						}
+					});
+					coordinator.signal();
+					assertTrue(checked.await(10, TimeUnit.SECONDS), "an idle pass must look for pinned readers");
+					assertTrue(passFinished.await(10, TimeUnit.SECONDS), "the idle pass must finish");
+				} finally {
+					// The reader closes next; the worker must not observe it afterwards.
+					store.cleanupTransactionAccess = () -> {
+					};
+				}
+				assertFalse(staleWhilePinned.get(),
+						"an idle pass that defers to a pinned reader must not make it stale for shared statistics");
+				assertTrue(reader.isCurrentForPhysicalCost());
+			}
+		} finally {
+			if (coordinator != null) {
+				coordinator.retryWaitStartedForTest(() -> {
+				});
+			}
 			store.shutDown();
 		}
 	}
@@ -1055,7 +1110,7 @@ class LmdbAsyncValueCleanupIntegrationTest {
 				.setTripleTermIndexes("spoc,cspo");
 		properties.save();
 		long originalId;
-		LmdbSailStore legacy = new LmdbSailStore(directory, properties, configuration(false), false);
+		LmdbSailStore legacy = new LmdbSailStore(directory, properties, configuration(false));
 		try {
 			try (SailSink sink = legacy.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.approve(SUBJECT, PREDICATE, OBJECT, null);
@@ -1098,8 +1153,13 @@ class LmdbAsyncValueCleanupIntegrationTest {
 			try (SailDataset ignored = pin(durable)) {
 				remove(durable);
 				assertTrue(values.hasRetiredIds());
+				// Shut down while the reader still pins. Releasing the last pinning reader of an open store wakes
+				// the durable retirement drain, which races the shutdown and may leave no backlog for the next
+				// opener.
+				durable.shutDown();
 			}
 		} finally {
+			// idempotent; reached with the store still open only when a step above failed
 			durable.shutDown();
 		}
 		ObservedStore asynchronous = new ObservedStore(directory, configuration(true));
@@ -1369,6 +1429,9 @@ class LmdbAsyncValueCleanupIntegrationTest {
 		};
 		volatile Consumer<Object> afterCleanupAdmission = owner -> {
 		};
+		/** Runs whenever the cleanup worker reads the triple store's transactions, e.g. to look for pinned readers. */
+		volatile Runnable cleanupTransactionAccess = () -> {
+		};
 
 		ObservedStore(File directory, LmdbStoreConfig config) {
 			super(directory, config);
@@ -1379,9 +1442,9 @@ class LmdbAsyncValueCleanupIntegrationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						private boolean workerGcPending;
@@ -1418,7 +1481,16 @@ class LmdbAsyncValueCleanupIntegrationTest {
 							valuesClosed.set(true);
 							super.close();
 						}
-					}, TripleStore::new) {
+					}, (tripleDirectory, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDirectory,
+							tripleProperties, tripleConfig, values) {
+						@Override
+						TxnManager getTxnManager() {
+							if (Thread.currentThread().getName().equals("LmdbValueCleanup")) {
+								cleanupTransactionAccess.run();
+							}
+							return super.getTxnManager();
+						}
+					}) {
 				@Override
 				void rollbackInitialRunImport(Object owner) {
 					noneCleanupCalls.incrementAndGet();

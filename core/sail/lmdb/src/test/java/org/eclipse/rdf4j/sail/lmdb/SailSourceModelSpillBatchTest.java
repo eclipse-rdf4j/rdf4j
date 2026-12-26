@@ -166,7 +166,7 @@ class SailSourceModelSpillBatchTest {
 	@Test
 	void failedPublicationCannotExposePartialResults() throws Exception {
 		AtomicBoolean fail = new AtomicBoolean();
-		try (var store = new LmdbSailStore(directory.toFile(), new StoreProperties(), new LmdbStoreConfig(), false,
+		try (var store = new LmdbSailStore(directory.toFile(), new StoreProperties(), new LmdbStoreConfig(),
 				null, (dir, props, cfg, values) -> new TripleStore(dir, props, cfg, values) {
 					@Override
 					void startTransaction(TxnReplayPolicy.Decision decision) throws IOException {
@@ -338,7 +338,7 @@ class SailSourceModelSpillBatchTest {
 		LmdbStore owner = new LmdbStore(root.resolve("main").toFile(), config);
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown)) {
 			owner.init();
-			try (var store = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false);
+			try (var store = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile());
 					var model = new SailSourceModel(store, seed)) {
 				test.run(store, model);
 			}

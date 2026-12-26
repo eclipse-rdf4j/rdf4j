@@ -171,6 +171,7 @@ final class LmdbNativeKernelPartitions {
 		case ADJACENCY -> node instanceof EnumerateAdjKeys enumerate && !enumerate.wildcard;
 		case DOMAIN -> node instanceof EnumerateDomain
 				|| node instanceof SipDomainProbe
+				|| node instanceof SipDomainWildcard
 				|| node instanceof LmdbNativeKernelIr.FilterInConstants;
 		case WILDCARD_VIEW -> node instanceof EnumerateAdjKeys enumerate && enumerate.wildcard
 				|| node instanceof EnumerateWildcard
@@ -486,8 +487,17 @@ final class LmdbNativeKernelPartitions {
 		}
 		// Composite nodes hide producers inside their arms; anything that can carry a nested scan is treated as a
 		// possible second reader rather than walked, because a missed arm would corrupt results silently.
-		if (node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.Exists
-				|| node instanceof LmdbNativeKernelIr.Intersect) {
+		if (node instanceof LmdbNativeKernelIr.Exists exists) {
+			// A witness runs its own sub-pipeline over its own scan sites: only a read of the root's site would
+			// inherit the worker's partition bound.
+			for (Node inner : exists.pipeline) {
+				if (scanSiteUsed(inner, rootScan)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if (node instanceof LmdbNativeKernelIr.Union || node instanceof LmdbNativeKernelIr.Intersect) {
 			return true;
 		}
 		return false;
@@ -525,7 +535,9 @@ final class LmdbNativeKernelPartitions {
 			if (fork == null) {
 				closeForkedHooks(forked, new ParallelKernelDecline("filter-fork-unavailable"));
 			}
-			forked[i] = new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth),
+			forked[i] = new FilterHook(
+					new MaskedFilter(new CloseOnceNativeBooleanFilter(fork), source.mask, source.adaptive,
+							source.plannedDepth),
 					hooks[i].argSlots);
 		}
 		return forked;
@@ -539,6 +551,9 @@ final class LmdbNativeKernelPartitions {
 			if (forked[i] == null) {
 				closeForkedHooks(forked, new ParallelKernelDecline("filter-worker-bind-unavailable"));
 			}
+			FilterHook rebound = forked[i];
+			forked[i] = new FilterHook(new MaskedFilter(new CloseOnceNativeBooleanFilter(rebound.source.filter),
+					rebound.source.mask, rebound.source.adaptive, rebound.source.plannedDepth), rebound.argSlots);
 		}
 		return forked;
 	}
@@ -574,7 +589,7 @@ final class LmdbNativeKernelPartitions {
 			if (fork == null) {
 				closeForked(forked, new ParallelKernelDecline("filter-fork-unavailable"));
 			}
-			forked[i] = fork;
+			forked[i] = new CloseOnceNativeBooleanFilter(fork);
 		}
 		return forked;
 	}
@@ -588,7 +603,7 @@ final class LmdbNativeKernelPartitions {
 			if (fork == null) {
 				closeForked(forked, new ParallelKernelDecline("filter-worker-bind-unavailable"));
 			}
-			forked[i] = fork;
+			forked[i] = new CloseOnceNativeBooleanFilter(fork);
 		}
 		return forked;
 	}
@@ -599,37 +614,45 @@ final class LmdbNativeKernelPartitions {
 	 * wedges the dataset close exactly like the sequential route's {@code LmdbNativeKernelHooks.closeFilters}.
 	 */
 	static void closeForkedHooks(FilterHook[] forked, RuntimeException primary) {
-		RuntimeException failure = primary;
+		Throwable failure = primary;
 		for (FilterHook hook : forked) {
 			if (hook == null) {
 				continue;
 			}
 			try {
 				hook.source.filter.close();
-			} catch (RuntimeException problem) {
-				failure = suppress(failure, problem);
+			} catch (RuntimeException | Error problem) {
+				if (failure == null) {
+					failure = problem;
+				} else if (failure != problem) {
+					failure.addSuppressed(problem);
+				}
 			}
 		}
 		if (failure != null) {
-			throw failure;
+			NativeContextClosingIteration.throwFailure(failure);
 		}
 	}
 
 	/** Residual twin of {@link #closeForkedHooks}. */
 	static void closeForked(NativeBooleanFilter[] forked, RuntimeException primary) {
-		RuntimeException failure = primary;
+		Throwable failure = primary;
 		for (NativeBooleanFilter filter : forked) {
 			if (filter == null) {
 				continue;
 			}
 			try {
 				filter.close();
-			} catch (RuntimeException problem) {
-				failure = suppress(failure, problem);
+			} catch (RuntimeException | Error problem) {
+				if (failure == null) {
+					failure = problem;
+				} else if (failure != problem) {
+					failure.addSuppressed(problem);
+				}
 			}
 		}
 		if (failure != null) {
-			throw failure;
+			NativeContextClosingIteration.throwFailure(failure);
 		}
 	}
 

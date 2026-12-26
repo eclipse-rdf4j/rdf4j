@@ -1,0 +1,582 @@
+Parsed algebra:
+QueryRoot
+   Projection
+      ProjectionElemList
+         ProjectionElem "s"
+         ProjectionElem "left"
+         ProjectionElem "r"
+      Lateral (new scope)
+         BindingSetAssignment ([[s=http://example.com/s1]])
+         Lateral (new scope)
+            StatementPattern
+               Var (name=s)
+               Var (name=_const_0, value=http://example.com/q, anonymous)
+               Var (name=left)
+            Projection
+               ProjectionElemList
+                  ProjectionElem "r"
+               Filter
+                  Compare (=)
+                     Var (name=s)
+                     ValueConstant (value=http://example.com/s2)
+                  Join
+                     StatementPattern
+                        Var (name=s)
+                        Var (name=_const_0, value=http://example.com/q, anonymous)
+                        Var (name=left)
+                     StatementPattern
+                        Var (name=left)
+                        Var (name=_const_1, value=http://example.com/r, anonymous)
+                        Var (name=r)
+
+Lateral rightInputBindingNames=[s]
+Lateral rightInputBindingNames=[]
+Var name=s value=null hasValue=false isConstant=false
+Var name=_const_0 value=http://example.com/q hasValue=true isConstant=true
+Var name=left value=null hasValue=false isConstant=false
+Filter conditionBindingScope auto=true all=false retained=[]
+Var name=s value=null hasValue=false isConstant=false
+Var name=s value=null hasValue=false isConstant=false
+Var name=_const_0 value=http://example.com/q hasValue=true isConstant=true
+Var name=left value=null hasValue=false isConstant=false
+Var name=left value=null hasValue=false isConstant=false
+Var name=_const_1 value=http://example.com/r hasValue=true isConstant=true
+Var name=r value=null hasValue=false isConstant=false
+Optimized LMDB plan:
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=LateralQueryEvaluationStep)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=1), sourceSlots=[?s#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Pattern(s=?s#0, p=const(2946), o=?left#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?left#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=MultiJoin(order=[Pattern(s=?s#0=const(3714), p=const(2946), o=?left#1, c=*, contexts=any, indexName=spoc) -> Pattern(s=?left#1, p=const(3074), o=?r#2, c=*, contexts=any, indexName=posc)], filterDepths=[0]), sourceSlots=[?s#0, ?_const_0#3, ?left#1, ?_const_1#4, ?r#2], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=22, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=881.8K, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=22, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=35, optimizer.cascadesLogicalExpressions=13, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=48, plannedCostRowQErrorMax=1.00, plannedWorkRows=22, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=541.0K, optimizer.cascadesPhysicalExpressions=16, optimizer.cascadesFrontierHighWaterMark=16, optimizer.costEventSequentialRows=22, optimizer.cascadesWinners=27, plannedObjectiveScore=23, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=265.6K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=48, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=12, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=5.0M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=27, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=1.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=23, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=22, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=27, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=22, plannedCostFinalRows=1.00, plannedCostSequentialRows=22, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=LateralQueryEvaluationStep), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=c64ba0f2d2920a8cb2b10a1412ba85ad)
+Strategies — Decision 1: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (400 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eliminated | Priced above batch (400 ns ceiling below 5110 ns floor)
+3 | irKernelInterpreted | Yes | Eliminated | Priced above batch (400 ns ceiling below 5120 ns floor)
+4 | nestedLoop | Yes | Eligible | Priced 14..1344 ns (expected 448)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 2: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (1006 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | nestedLoop | Yes | Eligible | Priced 23..4959 ns (expected 1102)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | The compiled input has no operator fusion opportunity
+— | irKernel | No | Declined | no-fusion-opportunity
+— | irKernelParallelInterpreted | No | Declined | The compiled input has no operator fusion opportunity
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | offer#9 | No | Declined | Not applicable for this plan shape
+— | irKernelInterpreted | No | Declined | The compiled input has no operator fusion opportunity
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 3: row/join dispatch
+Would select now: factorizedRows (normal)
+Lowest expected price (580 ns) among 5 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | factorizedRows | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eligible | Priced 57..39678 ns (expected 5925)
+3 | irKernelInterpreted | Yes | Eligible | Priced 58..39843 ns (expected 5950)
+4 | adaptiveFilterPlacement | Yes | Eligible | Priced 12..8175 ns (expected 1221)
+5 | nestedLoop | Yes | Eligible | Priced 12..8175 ns (expected 1221)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | packedFtree(serial) | No | Declined | unsupported-shape
+— | packedFtree(parallel) | No | Declined | unsupported-shape
+— | mergeJoin | No | Declined | below-min-rows
+— | hashJoin | No | Declined | below-min-rows
+— | batch | No | Declined | cursor-unavailable
+— | parallelPipelines | No | Declined | below-threshold
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+╠══ ProjectionElemList
+║     ProjectionElem "s"
+║     ProjectionElem "left"
+║     ProjectionElem "r"
+╚══ Lateral (new scope) (costEstimate=21, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=21, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=34, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=21, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=21, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=21, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=21, plannedCostFinalRows=1.00, plannedCostSequentialRows=21, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=9790638c0c34807, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=cc30de297e36f3fac01ccf5e8e594899)
+   ├── BindingSetAssignment ([[s=http://example.com/s1]]) (costEstimate=3.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=1.00, plannedCostExpressionEvaluations=1.00, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=3.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedAccessPathCandidates=2.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=1), sourceSlots=[?s#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=da17dc254c33af83011358018d84a10f)
+   └── Lateral (new scope) (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=33, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=17, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=a705b335c9a67f07, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=91960a2cc2911c268eb2aa2d123d2a70)
+      ╠══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(2946), o=?left#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?left#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=http://example.com/q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083)
+      ║     s: Var (name=s) (bindingState=unknown)
+      ║     p: Var (name=_const_0, value=http://example.com/q, anonymous)
+      ║     o: Var (name=left) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, bindingState=unknown)
+      ╚══ Projection (costEstimate=9.00, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=9.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=32, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=9.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=9.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=9.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=9.00, plannedCostFinalRows=0.50, plannedCostSequentialRows=9.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=986258f0f8d26fa0, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=1590b45c1dd713fa638d2f668acd8b4c)
+         ├── ProjectionElemList
+         │     ProjectionElem "r"
+         └── Join (costEstimate=0.50, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=8.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0.50, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0.50, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=31, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0.50, plannedWorkRows=0.50, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0.50, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0.50, plannedCostFinalRows=0.50, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=0.50, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, optimizer.contextualEvidenceCandidateRows=0.50, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=MultiJoin(order=[Pattern(s=?s#0=const(3714), p=const(2946), o=?left#1, c=*, contexts=any, indexName=spoc) -> Pattern(s=?left#1, p=const(3074), o=?r#2, c=*, contexts=any, indexName=posc)], filterDepths=[0]), sourceSlots=[?s#0, ?_const_0#3, ?left#1, ?_const_1#4, ?r#2], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=86e4bdae216390dd, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=42cc360d8c8ba921ec67feece54ae7e0)
+            ╠══ Filter (costEstimate=1.50, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=0.50, optimizer.costEventWorkRows=1.50, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=27, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedFilterPassRatioUpper=1.00, optimizer.costEventExpressionEvaluations=1.00, plannedCostExpressionEvaluations=1.00, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=1.00, plannedWorkRows=1.50, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=1.50, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=1.50, plannedCostFinalRows=0.50, plannedFilterConfidence=0.25, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-pattern-local-filter, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, plannedFilterPassApplicability=provider-component, plannedFilterPassSource=heuristic, optimizer.costEventContextFingerprint=46def10474b729c9, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=pattern_local_filter_pass, optimizer.costEventDigest=3535b59b3e66ef76900d26a8de1aa0fd) [left]
+            ║  ├── SameTerm
+            ║  │     Var (name=s) (bindingState=bound)
+            ║  │     ValueConstant (value=http://example.com/s2)
+            ║  └── StatementPattern (costEstimate=4.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=2.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=386d59a4c088d6a5e313889a951b9982)
+            ║        s: Var (name=s, value=http://example.com/s2) (bindingState=bound)
+            ║        p: Var (name=_const_0, value=http://example.com/q, anonymous)
+            ║        o: Var (name=left) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, bindingState=unbound)
+            ╚══ StatementPattern (costEstimate=2.00, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=0.50, optimizer.costEventResultRows=0.50, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=28, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=0.50, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=0.50, optimizer.costEventIteratorOpens=0.50, optimizer.costEventSequentialRows=0.50, plannedAccessWorkRows=0.50, plannedContextGlobalRows=3.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedContextPrefixRows=0.50, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0.50, plannedContextConditionedRows=0.50, plannedSeeks=0.50, plannedAccessPathCandidates=2.00, plannedCostSequentialRows=0.50, optimizer.costEventPrefixRows=0.50, optimizer.costEventRandomSeeks=0.50, plannedCostRandomSeeks=0.50, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=context-conditioned-leaf, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/r, optimizer.costEventContextFingerprint=7c4f3c2ba884631a, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=contextual_factor_cost, optimizer.costEventDigest=84ab2814ad6154bfd9dd1f860ab26543) [right]
+                  s: Var (name=left) (bindingState=bound)
+                  p: Var (name=_const_1, value=http://example.com/r, anonymous)
+                  o: Var (name=r) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/r, bindingState=unbound)
+
+LMDB telemetry plan:
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00003f00019b1c00)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=1), sourceSlots=[?s#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Pattern(s=?s#0, p=const(2946), o=?left#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?left#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=MultiJoin(order=[Pattern(s=?s#0=const(3714), p=const(2946), o=?left#1, c=*, contexts=any, indexName=spoc) -> Pattern(s=?left#1, p=const(3074), o=?r#2, c=*, contexts=any, indexName=posc)], filterDepths=[0]), sourceSlots=[?s#0, ?_const_0#3, ?left#1, ?_const_1#4, ?r#2], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=22, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=656.8K, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=22, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=35, optimizer.cascadesLogicalExpressions=13, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=48, plannedCostRowQErrorMax=1.00, plannedWorkRows=22, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=298.5K, optimizer.cascadesPhysicalExpressions=16, optimizer.cascadesFrontierHighWaterMark=16, optimizer.costEventSequentialRows=22, optimizer.cascadesWinners=27, plannedObjectiveScore=23, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=180.2K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=48, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=12, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=4.1M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=27, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=1.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=23, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=22, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=27, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=22, plannedCostFinalRows=1.00, plannedCostSequentialRows=22, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00003f00019b1c00), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=c64ba0f2d2920a8cb2b10a1412ba85ad, nativeInvocationsActual=1, varsDroppedActual=1, outputRowsActual=1, timingSampleCountActual=3, firstRowTimeNanosActual=2.8M, openCountActual=1, lastRowTimeNanosActual=3.1M, timingInvocationCountActual=3, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=1, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=exact, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "left" (hasNextFalseCountActual=0)
+║     ProjectionElem "r" (hasNextFalseCountActual=0)
+╚══ Lateral (new scope) (costEstimate=21, resultSizeEstimate=1.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=21, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=34, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=21, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=21, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=21, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=21, plannedCostFinalRows=1.00, plannedCostSequentialRows=21, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=9790638c0c34807, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=cc30de297e36f3fac01ccf5e8e594899, expansionFactorActual=0, hasNextFalseCountActual=0)
+   ├── BindingSetAssignment ([[s=http://example.com/s1]]) (costEstimate=3.00, resultSizeEstimate=1.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=1.00, plannedCostExpressionEvaluations=1.00, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=3.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedAccessPathCandidates=2.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=1), sourceSlots=[?s#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=da17dc254c33af83011358018d84a10f, varsAddedActual=1, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+   └── Lateral (new scope) (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=33, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=17, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=a705b335c9a67f07, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=91960a2cc2911c268eb2aa2d123d2a70, hasNextFalseCountActual=0)
+      ╠══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(2946), o=?left#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?left#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=http://example.com/q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083, varsAddedActual=3, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+      ║     s: Var (name=s) (bindingState=unknown, hasNextFalseCountActual=0)
+      ║     p: Var (name=_const_0, value=http://example.com/q, anonymous) (hasNextFalseCountActual=0)
+      ║     o: Var (name=left) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, bindingState=unknown, hasNextFalseCountActual=0)
+      ╚══ Projection (costEstimate=9.00, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=9.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=32, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=9.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=9.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=9.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=9.00, plannedCostFinalRows=0.50, plannedCostSequentialRows=9.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=986258f0f8d26fa0, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=1590b45c1dd713fa638d2f668acd8b4c, varsDroppedActual=4, metricOrigin.varsDroppedActual=derived, hasNextFalseCountActual=0)
+         ├── ProjectionElemList (hasNextFalseCountActual=0)
+         │     ProjectionElem "r" (hasNextFalseCountActual=0)
+         └── Join (costEstimate=0.50, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=8.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0.50, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0.50, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=31, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0.50, plannedWorkRows=0.50, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0.50, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0.50, plannedCostFinalRows=0.50, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=0.50, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, optimizer.contextualEvidenceCandidateRows=0.50, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=MultiJoin(order=[Pattern(s=?s#0=const(3714), p=const(2946), o=?left#1, c=*, contexts=any, indexName=spoc) -> Pattern(s=?left#1, p=const(3074), o=?r#2, c=*, contexts=any, indexName=posc)], filterDepths=[0]), sourceSlots=[?s#0, ?_const_0#3, ?left#1, ?_const_1#4, ?r#2], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=86e4bdae216390dd, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=42cc360d8c8ba921ec67feece54ae7e0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0)
+            ╠══ Filter (costEstimate=1.50, resultSizeEstimate=0.50, sourceRowsFilteredActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=0.50, optimizer.costEventWorkRows=1.50, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=27, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedFilterPassRatioUpper=1.00, optimizer.costEventExpressionEvaluations=1.00, plannedCostExpressionEvaluations=1.00, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=1.00, plannedWorkRows=1.50, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=1.50, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=1.50, plannedCostFinalRows=0.50, plannedFilterConfidence=0.25, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-pattern-local-filter, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, plannedFilterPassApplicability=provider-component, plannedFilterPassSource=heuristic, optimizer.costEventContextFingerprint=46def10474b729c9, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=pattern_local_filter_pass, optimizer.costEventDigest=3535b59b3e66ef76900d26a8de1aa0fd, hasNextFalseCountActual=0) [left]
+            ║  ├── SameTerm (hasNextFalseCountActual=0)
+            ║  │     Var (name=s) (bindingState=bound, hasNextFalseCountActual=0)
+            ║  │     ValueConstant (value=http://example.com/s2) (hasNextFalseCountActual=0)
+            ║  └── StatementPattern (costEstimate=4.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=2.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=386d59a4c088d6a5e313889a951b9982, varsAddedActual=3, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+            ║        s: Var (name=s, value=http://example.com/s2) (bindingState=bound, hasNextFalseCountActual=0)
+            ║        p: Var (name=_const_0, value=http://example.com/q, anonymous) (hasNextFalseCountActual=0)
+            ║        o: Var (name=left) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/q, bindingState=unbound, hasNextFalseCountActual=0)
+            ╚══ StatementPattern (costEstimate=2.00, resultSizeEstimate=0.50, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=0.50, optimizer.costEventResultRows=0.50, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=28, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0.50, plannedCostResultRows=0.50, plannedRepeatedInvocations=0.50, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0.50, optimizer.costEventInvocations=0.50, optimizer.costEventIteratorOpens=0.50, optimizer.costEventSequentialRows=0.50, plannedAccessWorkRows=0.50, plannedContextGlobalRows=3.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedContextPrefixRows=0.50, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0.50, plannedContextConditionedRows=0.50, plannedSeeks=0.50, plannedAccessPathCandidates=2.00, plannedCostSequentialRows=0.50, optimizer.costEventPrefixRows=0.50, optimizer.costEventRandomSeeks=0.50, plannedCostRandomSeeks=0.50, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=context-conditioned-leaf, optimizer.cascadesProofs=rule=packed-filter-commutation, kind=TRANSFORMATION, semanticScope=logical-bag, facts=assuredFilterDependencies, reason=deterministic filters with assured dependencies commute over their common input, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/r, optimizer.costEventContextFingerprint=7c4f3c2ba884631a, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=contextual_factor_cost, optimizer.costEventDigest=84ab2814ad6154bfd9dd1f860ab26543, varsAddedActual=3, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [right]
+                  s: Var (name=left) (bindingState=bound, hasNextFalseCountActual=0)
+                  p: Var (name=_const_1, value=http://example.com/r, anonymous) (hasNextFalseCountActual=0)
+                  o: Var (name=r) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=http://example.com/r, bindingState=unbound, hasNextFalseCountActual=0)
+
+04:10:04.352 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17777799054250233501/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7905)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:310)
+	... 9 common frames omitted
+04:10:05.195 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7657983690715244011/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7657983690715244011/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:310)
+	... 5 common frames omitted
+04:10:06.759 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-13755746215587785733/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-13755746215587785733/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:07.131 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-469775216603194969/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-469775216603194969/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:310)
+	... 5 common frames omitted
+04:10:07.926 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8424178377169587957/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8424178377169587957/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:08.760 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12630712820597213917/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12630712820597213917/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:310)
+	... 5 common frames omitted
+04:10:13.965 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-6849539548178589797/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-6849539548178589797/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:14.646 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8507623521652162615/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8507623521652162615/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:15.356 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7170693513138098422/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7170693513138098422/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:310)
+	... 5 common frames omitted
+04:10:15.972 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15386081588167269904/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15386081588167269904/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:16.513 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18304822378362574535/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18304822378362574535/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted
+04:10:17.791 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17774080322482333608/lmdb-production/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/tmp/ff-A_C13/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17774080322482333608/lmdb-production/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:318)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8124)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:308)
+	... 5 common frames omitted

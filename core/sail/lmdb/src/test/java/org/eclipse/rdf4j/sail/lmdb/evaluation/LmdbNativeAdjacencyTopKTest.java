@@ -17,8 +17,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -155,12 +157,21 @@ class LmdbNativeAdjacencyTopKTest {
 
 	@Test
 	void physicalGroupResultsFeedTheSameRankingWithoutAdjacency() throws IOException {
-		verifyPhysicalTopK(false);
+		verifyPhysicalTopK(false, false);
 	}
 
 	@Test
 	void computedGroupOrderUsesHiddenKeyAndDoesNotSpill() throws IOException {
-		verifyPhysicalTopK(true);
+		verifyPhysicalTopK(true, false);
+	}
+
+	/**
+	 * The store commits in the background after a load. When two of these commits land between the start of a query and
+	 * its first estimate, both meta pages of LMDB are newer than the snapshot of the query.
+	 */
+	@Test
+	void computedGroupOrderKeepsItsPriceWhenLaterCommitsReplaceTheMetaPagesOfItsSnapshot() throws IOException {
+		verifyPhysicalTopK(true, true);
 	}
 
 	@Test
@@ -267,7 +278,7 @@ class LmdbNativeAdjacencyTopKTest {
 		}
 	}
 
-	private void verifyPhysicalTopK(boolean computed) throws IOException {
+	private void verifyPhysicalTopK(boolean computed, boolean laterCommits) throws IOException {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false));
@@ -287,10 +298,22 @@ class LmdbNativeAdjacencyTopKTest {
 			String query = "SELECT (?s AS ?resource) (COUNT(DISTINCT ?v) AS ?count) (SAMPLE(?v) AS ?sample) "
 					+ "WHERE { ?s <urn:top-k:value> ?v } GROUP BY ?s ORDER BY DESC(?sample)"
 					+ (computed ? " ASC(STR(?s))" : " ASC(?resource)");
+			if (laterCommits) {
+				connection.begin(IsolationLevels.SNAPSHOT);
+				assertThat(connection.hasStatement(null, predicate, null, false)).isTrue();
+				for (int commit = 0; commit < 2; commit++) {
+					try (var other = repository.getConnection()) {
+						other.setNamespace("later" + commit, "urn:top-k:later:" + commit);
+					}
+				}
+			}
 			List<BindingSet> complete = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
 			assertThat(complete).hasSize(1024);
 			System.setProperty(property, "16384");
 			Path trace = directory.resolve("physical-group-top-k.jfr");
+			// The strategies the bounded query selected and their prices, for the message of a failed assertion.
+			List<String> decisions = new CopyOnWriteArrayList<>();
+			LmdbNativeDispatchLoop.observeDecisions((record, label) -> decisions.add(record.describe(label)));
 			try (Recording recording = new Recording()) {
 				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
 				recording.enable(MEMORY_USAGE).withThreshold(Duration.ZERO);
@@ -302,8 +325,10 @@ class LmdbNativeAdjacencyTopKTest {
 				assertThat(bounded).containsExactlyElementsOf(complete.subList(3, 13));
 				assertThat(bounded).allSatisfy(row -> assertThat(row.getBindingNames())
 						.containsExactlyInAnyOrder("resource", "count", "sample"));
+			} finally {
+				LmdbNativeDispatchLoop.observeDecisions(null);
 			}
-			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK");
+			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK", decisions);
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);
@@ -378,11 +403,17 @@ class LmdbNativeAdjacencyTopKTest {
 	}
 
 	private static void assertBoundedExecution(Path trace, String phase, String owner) throws IOException {
+		assertBoundedExecution(trace, phase, owner, List.of());
+	}
+
+	private static void assertBoundedExecution(Path trace, String phase, String owner, List<String> decisions)
+			throws IOException {
 		List<RecordedEvent> events = RecordingFile.readAllEvents(trace);
 		assertThat(events.stream()
 				.filter(event -> event.hasField("phase"))
 				.map(event -> event.getString("phase"))
 				.toList())
+						.as("native decisions: %s", decisions)
 						.doesNotContain("spill")
 						.contains(phase);
 		assertThat(events.stream()

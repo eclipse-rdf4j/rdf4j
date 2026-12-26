@@ -2088,9 +2088,11 @@ class LmdbNativeChunkHashBuildTest {
 		}
 		SlotPlan[] children = new SlotPlan[slotCount];
 		children[0] = new ValuesPlan(prefixRows);
+		// every key has a row in every branch, so each relation is as large as the prefix
 		for (int branch = 0; branch < ORDERED_ENUM_BRANCHES; branch++) {
 			children[branch + 1] = new PatternPlan(Term.slot(0), Term.constant(ENUM_PREDICATE + branch),
-					Term.slot(branch + 1), Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1D);
+					Term.slot(branch + 1), Term.unbound(), ContextConstraint.UNRESTRICTED, false,
+					ORDERED_ENUM_PREFIX_ROWS);
 		}
 		MultiJoinPlan plan = new MultiJoinPlan(children, new MaskedFilter[0]);
 		return new NativeRowsStep(source, plan, layout, sourceSlots, targetNames, false, new int[] { 0 },

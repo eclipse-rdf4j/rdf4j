@@ -478,6 +478,57 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		assertThat(result.get()).isNull();
 	}
 
+	@ParameterizedTest(name = "ambientDeadline={0}")
+	@CsvSource({ "true", "false" })
+	void workerKernelProbeCancellationRetainsItsCoordinatorOwner(boolean ambientDeadline) throws Exception {
+		ProbeSource source = new ProbeSource(null, false);
+		Scenario scenario = scenario(source);
+		LmdbNativeProbeDeadline deadline = ambientDeadline ? LmdbNativeProbeDeadline.trippableOnly() : null;
+		AtomicInteger kernelCancellations = new AtomicInteger();
+		AtomicReference<List<BindingSet>> result = new AtomicReference<>();
+		ExecutorService workers = Executors.newFixedThreadPool(2);
+		try {
+			Throwable failure;
+			try (LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(deadline)) {
+				// Trip only after binding a worker's real cancellation token. Every worker polls through the kernel,
+				// so the first published probe failure is the kernel signal. The coordinator then observes the
+				// ambient deadline after joining the workers, independent of which worker reaches the poll first.
+				failure = catchThrowable(
+						() -> result.set(LmdbNativeParallelKernelAggregate.tryEvaluate(typeMatrixLowered(),
+								new NativeLmdbQuerySource.NativeAdjacency[0], null, null,
+								new TypeMatrixContext[] { typeMatrix() }, emptyDomains(), SlotPlan.singleton(),
+								scenario.row,
+								scenario.emitter, null,
+								ignoredKernel -> new KernelProbeCancellation(deadline, kernelCancellations), workers)));
+			}
+
+			assertThat(kernelCancellations.get())
+					.as("at least one bound worker must observe the real kernel probe signal")
+					.isPositive();
+			assertThat(failure)
+					.as("the ambient coordinator deadline owns a kernel probe signal only when that deadline exists")
+					.isSameAs(ambientDeadline ? LmdbNativeProbeDeadlineExceeded.INSTANCE
+							: KernelCancelledException.INSTANCE);
+			assertThat(result.get()).isNull();
+			assertThat(scenario.emitter.cancellation.isCancellationRequested())
+					.as("probe cancellation must not cancel the query")
+					.isFalse();
+			assertThat(source.children).hasSize(2);
+			for (ProbeSource child : source.children) {
+				assertThat(child.workerFinished).isTrue();
+				assertThat(child.closeCalls).hasValue(1);
+				assertThat(child.closedWhileWorkerActive).isFalse();
+			}
+		} finally {
+			workers.shutdownNow();
+			try {
+				assertThat(workers.awaitTermination(10L, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				scenario.emitter.close();
+			}
+		}
+	}
+
 	@Test
 	void realWorkerFailureRetainsCleanupFailureIdentityThroughOuterAggregate() {
 		IllegalStateException workerFailure = new IllegalStateException("worker probe failure");
@@ -653,6 +704,77 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		for (ProbeSource child : source.children) {
 			assertThat(child.closeCalls).hasValue(1);
 		}
+	}
+
+	@Test
+	void preHandoffRowWorkerBodyFailureRemainsPrimaryWhenOwnedKernelCloseThrowsError() throws Exception {
+		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		IllegalStateException bodyFailure = new IllegalStateException("initiating row worker body failure");
+		AssertionError cleanupFailure = new AssertionError("later owned kernel cleanup failure");
+		AtomicBoolean failingWorkerClaimed = new AtomicBoolean();
+		AtomicInteger bodiesFailed = new AtomicInteger();
+		AtomicInteger cleanupsFailed = new AtomicInteger();
+		ProbeSource source = new ProbeSource(null, false);
+		Scenario scenario = scenario(source);
+		SlotPlan plan = SlotPlan.join(scenario.plan, scenario.plan);
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
+		assertThat(lowered).isNotNull();
+		Throwable observed;
+		try {
+			observed = catchThrowable(() -> {
+				try (RowCursor cursor = openParallelRowsWithKernel(lowered, plan, scenario,
+						ignored -> new JaninoKernel() {
+							private boolean failing;
+							private boolean closed;
+
+							@Override
+							public void bind(KernelContext context) {
+								failing = failingWorkerClaimed.compareAndSet(false, true);
+							}
+
+							@Override
+							public int fill(long[] rowBuffer, int maxRows) {
+								if (failing) {
+									bodiesFailed.incrementAndGet();
+									throw bodyFailure;
+								}
+								return 0;
+							}
+
+							@Override
+							public void close() {
+								if (!closed) {
+									closed = true;
+									if (failing) {
+										cleanupsFailed.incrementAndGet();
+										throw cleanupFailure;
+									}
+								}
+							}
+						})) {
+					assertThat(cursor).as("no row can escape before the initiating failure").isNull();
+				}
+			});
+		} finally {
+			scenario.emitter.close();
+		}
+		assertThat(bodiesFailed).as("an actual admitted worker must throw its body failure").hasValue(1);
+		assertThat(cleanupsFailed).as("that worker's owned kernel close must fail after its body").hasValue(1);
+		assertThat(source.parallelSourceCalls).hasValue(1);
+		assertThat(source.children).hasSize(2);
+		for (ProbeSource child : source.children) {
+			assertThat(child.closeCalls).as("pre-handoff failure must retire every worker snapshot").hasValue(1);
+			assertThat(child.probeCloseCalls).as("each accepted worker probe must be closed").hasValue(1);
+			assertThat(child.closedWhileWorkerActive).isFalse();
+		}
+		try (LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
+				.tryReserveTasks(false, 2)) {
+			assertThat(reservation).as("failure selection must follow complete worker settlement").isNotNull();
+			assertThat(reservation.grantedWorkers()).isEqualTo(2);
+		}
+		assertThat(observed).as("a later owned cleanup Error must not replace the initiating worker body failure")
+				.isSameAs(bodyFailure);
+		assertThat(bodyFailure.getSuppressed()).contains(cleanupFailure);
 	}
 
 	@Test
@@ -834,7 +956,8 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 	private enum CloseControl {
 		OWNED_STOP,
 		EXPIRED_PROBE,
-		FOREIGN_PROBE
+		FOREIGN_PROBE,
+		FOREIGN_QUERY
 	}
 
 	@Test
@@ -884,6 +1007,8 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, scenario.row, null);
 		assertThat(lowered).isNotNull();
 		LmdbNativeProbeDeadline deadline = LmdbNativeProbeDeadline.trippableOnly();
+		KernelQueryCancelledException foreignQueryCancellation = new KernelQueryCancelledException(new Object(),
+				new Object());
 		AtomicBoolean firstKernel = new AtomicBoolean();
 		AtomicReference<Throwable> closeFailure = new AtomicReference<>();
 		Thread closer = null;
@@ -920,6 +1045,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 						if (control == CloseControl.FOREIGN_PROBE) {
 							throw KernelCancelledException.INSTANCE;
 						}
+						if (control == CloseControl.FOREIGN_QUERY) {
+							throw foreignQueryCancellation;
+						}
 						KernelRuntime.checkCancelled(context.cancellation);
 						throw new AssertionError("the worker's bound cancellation must be observed");
 					}
@@ -943,6 +1071,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 			closer.join(TimeUnit.SECONDS.toMillis(10L));
 			assertThat(closer.isAlive()).isFalse();
 			assertThat(snapshotsClosed.await(10L, TimeUnit.SECONDS)).isTrue();
+			assertThat(catchThrowable(cursor::close))
+					.as("a settled worker outcome must be delivered only once by close")
+					.isNull();
 			enclosingQueryCancelled = scenario.row.cancellation.cancellationPublished();
 		} finally {
 			releaseWorker.countDown();
@@ -963,6 +1094,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 				.isFalse();
 		if (control == CloseControl.OWNED_STOP) {
 			assertThat(closeFailure.get()).as("the cursor's own worker stop is not a failed probe").isNull();
+		} else if (control == CloseControl.FOREIGN_QUERY) {
+			assertThat(closeFailure.get()).as("an unrelated query cancellation remains an independent worker failure")
+					.isSameAs(foreignQueryCancellation);
 		} else {
 			assertThat(closeFailure.get()).as("an independent probe failure remains visible")
 					.isSameAs(KernelCancelledException.INSTANCE);
@@ -1087,8 +1221,9 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 		assertThat(((KernelQueryCancelledException) observed.get()).origin()).isSameAs(scopeOwner);
 	}
 
-	@Test
-	void realRowWorkerFailureAfterHandedOffPageWinsOverQueryCancellation() throws Exception {
+	@ParameterizedTest
+	@CsvSource({ "false", "true" })
+	void realRowWorkerFailureAfterHandedOffPageWinsOverQueryCancellation(boolean cancelQuery) throws Exception {
 		setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		IllegalStateException injected = new IllegalStateException("row worker failed after page handoff");
 		CountDownLatch secondFillEntered = new CountDownLatch(1);
@@ -1137,12 +1272,17 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 			assertThat(secondFillEntered.await(10L, TimeUnit.SECONDS))
 					.as("the emitting worker must be blocked in its next fill after the page is handed off")
 					.isTrue();
-			assertThat(scenario.emitter.requestCancellation()).isTrue();
+			if (cancelQuery) {
+				assertThat(scenario.emitter.requestCancellation()).isTrue();
+			}
 			releaseFailure.countDown();
 			assertThat(workerSnapshotsClosed.await(10L, TimeUnit.SECONDS))
 					.as("both worker snapshots must close after the independent failure is recorded")
 					.isTrue();
 			failure = catchThrowable(cursor::next);
+			assertThat(catchThrowable(cursor::close))
+					.as("close must not report again the worker failure already delivered by next")
+					.isNull();
 		} finally {
 			releaseFailure.countDown();
 			scenario.emitter.close();
@@ -1532,6 +1672,43 @@ class LmdbNativeKernelExecutionParallelFailureTest {
 					delegate.close();
 				}
 			};
+		}
+	}
+
+	private static final class KernelProbeCancellation implements JaninoKernel {
+		private final LmdbNativeProbeDeadline deadline;
+		private final AtomicInteger observed;
+		private KernelContext context;
+
+		private KernelProbeCancellation(LmdbNativeProbeDeadline deadline, AtomicInteger observed) {
+			this.deadline = deadline;
+			this.observed = observed;
+		}
+
+		@Override
+		public void bind(KernelContext context) {
+			this.context = context;
+		}
+
+		@Override
+		public int fill(long[] rowBuffer, int maxRows) {
+			throw new AssertionError("cancelled worker must not publish aggregate rows");
+		}
+
+		@Override
+		public void runBound() {
+			if (deadline == null) {
+				context.cancellation.cancel();
+			} else {
+				deadline.trip();
+			}
+			try {
+				KernelRuntime.checkCancelled(context.cancellation);
+			} catch (KernelCancelledException cancellation) {
+				observed.incrementAndGet();
+				throw cancellation;
+			}
+			throw new AssertionError("kernel probe cancellation check returned without throwing");
 		}
 	}
 

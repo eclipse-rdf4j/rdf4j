@@ -39,7 +39,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Plan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.RootMorsels;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Runtime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
-import org.eclipse.rdf4j.sail.lmdb.factor.FactorProjectionLayout;
 
 /**
  * Morsel execution for the parallel packed f-tree variants. Workers retain their packed runtimes, scalar evaluators and
@@ -59,6 +58,7 @@ final class LmdbNativePackedMorsels {
 	static final AtomicLong ROW_RUNS = new AtomicLong();
 	static final AtomicLong AGGREGATE_RUNS = new AtomicLong();
 	static final AtomicLong MORSELS = new AtomicLong();
+	static final int MAX_JOBS = 256;
 
 	private LmdbNativePackedMorsels() {
 	}
@@ -112,37 +112,43 @@ final class LmdbNativePackedMorsels {
 
 	/** Capacity is quoted without opening probes, snapshots, worker tasks or filter leases. */
 	static Capacity quoteCapacity(SlotPlan plan, RowState row) {
-		return quoteCapacity(plan, row, null, 0L, -1L);
+		return quoteCapacity(plan, row, false, null, 0L, -1L);
+	}
+
+	static Capacity quoteCapacity(SlotPlan plan, RowState row, boolean retainRootPopulations) {
+		return quoteCapacity(plan, row, retainRootPopulations, null, 0L, -1L);
 	}
 
 	static Capacity quoteCapacity(SlotPlan plan, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		return quoteCapacity(plan, row, false, groups, aggregates);
+	}
+
+	static Capacity quoteCapacity(SlotPlan plan, RowState row, boolean retainRootPopulations, int[] groups,
+			AggregateSpec[] aggregates) {
 		AggregateSpec[] effective = LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
 		long sharedBytes = usesOrderedAggregateStore(groups, effective)
 				? NativeTypedGroupStore.startupBytes(groups, effective, row)
 				: 0L;
-		return quoteCapacity(plan, row, AggregateFootprint.forPlan(row, groups, effective), sharedBytes,
-				LmdbNativeFactorAlgebra.weightedAggregateReads(groups, effective));
+		return quoteCapacity(plan, row, retainRootPopulations, AggregateFootprint.forPlan(row, groups, effective),
+				sharedBytes, LmdbNativeFactorAlgebra.weightedAggregateReads(groups, effective));
 	}
 
-	private static Capacity quoteCapacity(SlotPlan plan, RowState row, AggregateFootprint footprint,
-			long sharedBytes, long reads) {
+	private static Capacity quoteCapacity(SlotPlan plan, RowState row, boolean retainRootPopulations,
+			AggregateFootprint footprint, long sharedBytes, long reads) {
 		String strategy = footprint == null ? LmdbNativePackedFtree.ROWS_PARALLEL
 				: LmdbNativePackedFtree.AGGREGATE_PARALLEL;
 		if (!eligible(plan, row) || row.source == null) {
 			LmdbNativeAttemptMetrics.captureDecline(strategy, "input cannot fork into packed workers");
 			return null;
 		}
-		PartitionWork work = partitionWork(plan, row, reads);
-		// Compact key ranges have already been sized for the available workers.
-		if (work.units < 2D
-				|| !work.weighted && work.roots / 2D < LmdbNativePackedFtree.parallelMinRootsPerPartition()) {
+		List<RootPopulation> populations = retainRootPopulations ? new ArrayList<>() : null;
+		PartitionWork work = partitionWork(plan, row, reads, populations);
+		int desired = work.desiredWorkers();
+		if (desired == 0) {
 			LmdbNativeAttemptMetrics.captureDecline(strategy, "insufficient packed root work (estimated roots="
 					+ work.roots + ", estimated partitions=" + work.units + ")");
 			return null;
 		}
-		int desired = LmdbNativeParallelPipelines.configuredThreads();
-		if (Double.isFinite(work.units))
-			desired = (int) Math.min(desired, work.units);
 		if (footprint != null) {
 			LmdbQueryMemoryManager manager = LmdbNativeHashJoin.queryMemory();
 			LmdbQueryMemoryManager.QueryLedger ledger = row.memoryScope.ledger(manager);
@@ -161,11 +167,11 @@ final class LmdbNativePackedMorsels {
 			return null;
 		}
 		Plan rootPlan = plan instanceof MultiJoinPlan join && patternsOnly(join) ? work.packed : null;
-		return new Capacity(reservation, work.roots, rootPlan, work.speedupLimit());
+		return new Capacity(reservation, work.roots, populations, rootPlan, work.speedupLimit());
 	}
 
-	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots, Plan rootPlan,
-			double speedupLimit)
+	record Capacity(LmdbNativeParallelPipelines.TaskReservation reservation, double roots,
+			List<RootPopulation> populations, Plan rootPlan, double speedupLimit)
 			implements AutoCloseable {
 		int workers() {
 			return reservation.grantedWorkers();
@@ -211,16 +217,37 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
+	record RootPopulation(int field, double roots) implements java.io.Serializable {
+		static RootPopulation of(Plan packed, double roots) {
+			return new RootPopulation(packed == null || packed.root.seed == null || !packed.root.seed.variableIsKey
+					? -1
+					: packed.root.seed.bySubjectForVariableKey ? 0 : 2, roots);
+		}
+	}
+
 	/**
 	 * A whole-job fallback occupies one ordinal, but can represent many rows. Keep the ordinal count used for admission
 	 * separate from the work share used to bound throughput credit across UNION arms.
 	 */
-	private record PartitionWork(double roots, double units, boolean weighted, Plan packed, double work,
-			double largestClaim) {
+	record PartitionWork(double roots, double units, boolean weighted, Plan packed, double work, double largestClaim) {
+		/** Root ranges: each claim is one contiguous share of the roots. */
+		PartitionWork(double roots, double units, boolean weighted, Plan packed) {
+			this(roots, units, weighted, packed, roots, units > 0D ? Math.ceil(roots / units) : 0D);
+		}
+
 		static PartitionWork whole(SlotPlan plan, RowState row) {
 			double rows = LmdbNativeWork.rowsOut(plan, row, row.boundMask());
 			double work = Double.isFinite(rows) ? Math.max(1D, rows) : 1D;
 			return new PartitionWork(1D, 1D, false, null, work, work);
+		}
+
+		int desiredWorkers() {
+			// Compact key ranges have already been sized for the available workers.
+			if (units < 2D || !weighted && roots / 2D < LmdbNativePackedFtree.parallelMinRootsPerPartition()) {
+				return 0;
+			}
+			int desired = LmdbNativeParallelPipelines.configuredThreads();
+			return Double.isFinite(units) ? (int) Math.min(desired, units) : desired;
 		}
 
 		PartitionWork plus(PartitionWork other) {
@@ -235,22 +262,38 @@ final class LmdbNativePackedMorsels {
 	}
 
 	/** The same additive left spine as {@link #split}, using metadata rather than opening root producers. */
-	private static PartitionWork partitionWork(SlotPlan plan, RowState row, long reads) {
+	private static PartitionWork partitionWork(SlotPlan plan, RowState row, long reads,
+			List<RootPopulation> populations) {
 		if (plan instanceof UnionPlan union)
-			return partitionWork(union.left, row, reads).plus(partitionWork(union.right, row, reads));
+			return partitionWork(union.left, row, reads, populations)
+					.plus(partitionWork(union.right, row, reads, populations));
+		if (plan instanceof MultiValuePatternPlan values) {
+			PatternPlan[] alternatives = values.enumeratedAlternatives(row);
+			if (alternatives != null) {
+				PartitionWork sum = partitionWork(alternatives[0], row, reads, populations);
+				for (int i = 1; i < alternatives.length; i++)
+					sum = sum.plus(partitionWork(alternatives[i], row, reads, populations));
+				return sum;
+			}
+			if (MultiValuePatternPlan.asMembershipRestriction(values) instanceof FilterPlan membership) {
+				return partitionWork(membership, row, reads, populations);
+			}
+		}
 		if (plan instanceof FilterPlan filter)
-			return partitionWork(filter.arg, row, reads | filter.groupedReadMask());
+			return partitionWork(filter.arg, row, reads | filter.groupedReadMask(), populations);
 		if (plan instanceof EntryBindingCompatibilityPlan entry)
-			return partitionWork(entry.arg, row, -1L);
+			return partitionWork(entry.arg, row, -1L, populations);
 		if (plan instanceof ExtensionPlan extension)
-			return partitionWork(extension.arg, row, LmdbNativeFactorAlgebra.weightedExtensionReads(extension, reads));
+			return partitionWork(extension.arg, row, LmdbNativeFactorAlgebra.weightedExtensionReads(extension, reads),
+					populations);
 		if (plan instanceof JoinPlan join)
-			return partitionWork(join.left, row, -1L);
+			return partitionWork(join.left, row, -1L, populations);
 		if (plan instanceof LeftJoinPlan optional)
-			return partitionWork(optional.left, row, -1L);
+			return partitionWork(optional.left, row, -1L, populations);
 		if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			SlotPlan[] order = multi.derivedPlan(row).order;
-			return order.length == 0 ? PartitionWork.whole(plan, row) : partitionWork(order[0], row, -1L);
+			return order.length == 0 ? PartitionWork.whole(plan, row)
+					: partitionWork(order[0], row, -1L, populations);
 		}
 		MultiJoinPlan anchor = plan instanceof MultiJoinPlan multi ? multi
 				: plan instanceof PatternPlan pattern
@@ -259,13 +302,18 @@ final class LmdbNativePackedMorsels {
 		MultiJoinPlan specialized = anchor == null ? null : specialize(anchor, row);
 		MorselPlan partition = planForMorsels(specialized, row, reads);
 		Plan packed = partition.packed;
-		if (packed == null || packed.root.seed == null)
+		if (packed == null || packed.root.seed == null) {
+			if (populations != null) {
+				populations.add(RootPopulation.of(null, 1d));
+			}
 			return PartitionWork.whole(plan, row);
+		}
 		double roots = partition.weighted() ? partition.weightedKeys
 				: LmdbNativePackedFtreeQuote.rootCount(packed, row);
-		double units = Math.ceil(roots / partition.rowsPerMorsel());
-		double largest = units > 0D ? Math.ceil(roots / units) : 0D;
-		return new PartitionWork(roots, units, partition.weighted(), packed, roots, largest);
+		if (populations != null) {
+			populations.add(RootPopulation.of(packed, roots));
+		}
+		return new PartitionWork(roots, Math.ceil(roots / partition.rowsPerMorsel()), partition.weighted(), packed);
 	}
 
 	private record MorselPlan(Plan packed, long weightedKeys) {
@@ -301,18 +349,19 @@ final class LmdbNativePackedMorsels {
 
 	static FactorizedRowCursor tryRows(SlotPlan plan, RowState row, int[] outputs, boolean distinct,
 			TupleExpr explainTarget) throws IOException {
-		return tryRows(plan, row, outputs, distinct, explainTarget, null);
+		return tryRows(plan, row, outputs, distinct, explainTarget, null, null);
 	}
 
 	static FactorizedRowCursor tryRows(SlotPlan plan, RowState row, int[] outputs, boolean distinct,
-			TupleExpr explainTarget, LmdbNativeParallelPipelines.TaskReservation reservation) throws IOException {
+			TupleExpr explainTarget, LmdbNativeParallelPipelines.TaskReservation reservation,
+			LmdbPackedMorselPrice retainedPrice) throws IOException {
 		if (!eligible(plan, row)) {
 			if (reservation != null)
 				reservation.close();
 			return null;
 		}
 		Session session = Session.open(plan, row, new int[][] { outputs.clone() }, new boolean[] { !distinct },
-				null, explainTarget, reservation);
+				null, explainTarget, reservation, retainedPrice);
 		if (session == null)
 			return null;
 		try {
@@ -328,12 +377,13 @@ final class LmdbNativePackedMorsels {
 	/** The caller supplies a filter lease if it may replay after EncounterOrderFallback. */
 	static List<BindingSet> tryAggregate(SlotPlan plan, RowState row, int[] groups, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget) throws IOException {
-		return tryAggregate(plan, row, groups, aggregates, owner, explainTarget, null);
+		return tryAggregate(plan, row, groups, aggregates, owner, explainTarget, null, null);
 	}
 
 	static List<BindingSet> tryAggregate(SlotPlan plan, RowState row, int[] groups, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget,
-			LmdbNativeParallelPipelines.TaskReservation reservation) throws IOException {
+			LmdbNativeParallelPipelines.TaskReservation reservation, LmdbPackedMorselPrice retainedPrice)
+			throws IOException {
 		if (!eligible(plan, row)) {
 			if (reservation != null)
 				reservation.close();
@@ -352,7 +402,7 @@ final class LmdbNativePackedMorsels {
 			Session session;
 			try {
 				session = Session.open(plan, row, program.columns, program.exact, program, explainTarget, reservation,
-						workerLimit);
+						retainedPrice, workerLimit);
 			} catch (KernelRuntime.AllocationDeniedException denied) {
 				checkRecoverableDecline(row, denied);
 				return recordMemoryDecline(explainTarget);
@@ -535,11 +585,19 @@ final class LmdbNativePackedMorsels {
 	/** Only the left spine is distributed; an OPTIONAL RHS UNION must not independently null-extend its left row. */
 	private static void split(SlotPlan plan, RowState row, long reads, UnaryOperator<SlotPlan> continuation,
 			List<Job> jobs) throws IOException {
-		if (jobs.size() >= 256)
+		if (jobs.size() >= MAX_JOBS)
 			throw new AdmissionDecline();
 		if (plan instanceof UnionPlan union) {
 			split(union.left, row, reads, continuation, jobs);
 			split(union.right, row, reads, continuation, jobs);
+		} else if (plan instanceof MultiValuePatternPlan values && values.enumeratedAlternatives(row) != null) {
+			// An exact-values anchor enumerates one pattern per value, which is a UNION of those patterns.
+			for (PatternPlan alternative : values.enumeratedAlternatives(row))
+				split(alternative, row, reads, continuation, jobs);
+		} else if (plan instanceof MultiValuePatternPlan values
+				&& MultiValuePatternPlan.asMembershipRestriction(values) instanceof FilterPlan membership) {
+			// Without enumeration the anchor is one scan of the original pattern with a test of the exact values.
+			split(membership, row, reads, continuation, jobs);
 		} else if (plan instanceof FilterPlan filter) {
 			split(filter.arg, row, reads | filter.groupedReadMask(), child -> continuation.apply(
 					new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter)), jobs);
@@ -552,8 +610,8 @@ final class LmdbNativePackedMorsels {
 		} else if (plan instanceof JoinPlan join) {
 			split(join.left, row, -1L, child -> continuation.apply(new JoinPlan(child, join.right)), jobs);
 		} else if (plan instanceof LeftJoinPlan optional) {
-			split(optional.left, row, -1L, child -> continuation.apply(new LeftJoinPlan(child, optional.right,
-					optional.lexicalSharedSlots, optional.lexicalHashKeys, optional.lexicalProblemSlots)), jobs);
+			split(optional.left, row, -1L, child -> continuation.apply(optional.withChildren(child, optional.right)),
+					jobs);
 		} else if (plan instanceof MultiJoinPlan multi && !patternsOnly(multi)) {
 			// This is precisely the algebra leaf fallback's order/filter-depth construction. Never flatten a
 			// nullable branch into a BGP merely to find a root that happens to partition.
@@ -659,7 +717,8 @@ final class LmdbNativePackedMorsels {
 		public LmdbNativeFactorCursor openFactors(RowState target) {
 			if (target != row)
 				throw new IllegalStateException("a morsel leaf cannot move to a different binding frame");
-			return orderedReplay ? null : new LmdbNativePackedFtree.GroupedRowCursor(packed, row, runtime, false);
+			return orderedReplay ? null
+					: LmdbNativePackedFtree.GroupedRowCursor.forExternalRuntime(packed, row, runtime);
 		}
 
 		@Override
@@ -819,45 +878,14 @@ final class LmdbNativePackedMorsels {
 							&& !spec.distinct);
 			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
-			marginal = !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
-					&& Arrays.stream(specs).allMatch(spec -> spec.reducer.supportsMarginal());
-			needsWeight = new boolean[specs.length];
-			if (marginal) {
-				int[] arguments = new int[specs.length];
-				for (int i = 0; i < specs.length; i++) {
-					arguments[i] = specs[i].slot;
-					needsWeight[i] = specs[i].reducer.weightSensitive;
-				}
-				FactorProjectionLayout layout = new FactorProjectionLayout(groups, arguments, needsWeight);
-				columns = layout.columns();
-				exact = layout.exactWeights();
-				updates = new int[layout.size()][];
-				memberships = new int[layout.size()][];
-				for (int p = 0; p < updates.length; p++) {
-					updates[p] = layout.channels(p);
-					memberships[p] = Arrays.stream(updates[p])
-							.map(i -> membership.specChannels[i])
-							.filter(i -> i >= 0)
-							.distinct()
-							.toArray();
-				}
-			} else {
-				// Full ordered projections retain the complete logical mapping; dropping an independent dimension
-				// would turn its separated occurrences into an unjustified contiguous weight.
-				long demand = ordered ? input.producedMask() : 0L;
-				for (int group : groups)
-					demand |= 1L << group;
-				for (AggregateSpec spec : specs) {
-					if (spec.slot >= 0)
-						demand |= 1L << spec.slot;
-					if (spec.rowSlots != null)
-						for (int slot : spec.rowSlots)
-							demand |= 1L << slot;
-				}
-				columns = new int[][] { slotsOf(demand) };
-				exact = new boolean[] { true };
-				updates = memberships = null;
-			}
+			marginal = LmdbPackedAggregateDemand.supportsMarginals(specs);
+			// Ordered projections retain the complete logical mapping for replay.
+			var demand = new LmdbPackedAggregateDemand(groups, specs, marginal, ordered ? input.producedMask() : 0L);
+			needsWeight = demand.needsWeight;
+			columns = demand.columns;
+			exact = demand.exact;
+			updates = demand.updates;
+			memberships = demand.membershipChannels(membership);
 		}
 
 		void add(NativeFactorProjections input, int projection, RowState target, NativeGroupTable table, int mark) {
@@ -1055,7 +1083,8 @@ final class LmdbNativePackedMorsels {
 			outputMemory = memory;
 			this.aggregateFootprint = aggregateFootprint;
 			this.aggregateLedger = aggregateLedger;
-			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation);
+			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation,
+					parent.evaluationScope() == null ? null : parent.evaluationScope().executionContext());
 			contexts = new AggContext[sources.length];
 			tables = new NativeGroupTable[sources.length];
 			workerMemory = new WorkerAggregateMemory[sources.length];
@@ -1079,14 +1108,15 @@ final class LmdbNativePackedMorsels {
 		}
 
 		static Session open(SlotPlan input, RowState row, int[][] columns, boolean[] exact, AggregateProgram aggregate,
-				TupleExpr target, LmdbNativeParallelPipelines.TaskReservation quotedReservation) throws IOException {
-			return open(input, row, columns, exact, aggregate, target, quotedReservation,
+				TupleExpr target, LmdbNativeParallelPipelines.TaskReservation quotedReservation,
+				LmdbPackedMorselPrice retainedPrice) throws IOException {
+			return open(input, row, columns, exact, aggregate, target, quotedReservation, retainedPrice,
 					LmdbNativeParallelPipelines.configuredThreads());
 		}
 
 		static Session open(SlotPlan input, RowState row, int[][] columns, boolean[] exact, AggregateProgram aggregate,
-				TupleExpr target, LmdbNativeParallelPipelines.TaskReservation quotedReservation, int workerLimit)
-				throws IOException {
+				TupleExpr target, LmdbNativeParallelPipelines.TaskReservation quotedReservation,
+				LmdbPackedMorselPrice retainedPrice, int workerLimit) throws IOException {
 			NativeFilterLease owners = new NativeFilterLease(true);
 			LmdbNativeParallelPipelines.TaskReservation reservation = quotedReservation;
 			NativeLmdbQuerySource.ParallelSource[] sources = null;
@@ -1098,9 +1128,27 @@ final class LmdbNativePackedMorsels {
 			try {
 				if (aggregate == null && reservation != null && !reservation.admit())
 					return null;
+				String tag = aggregate == null ? LmdbNativePackedFtree.ROWS_PARALLEL
+						: LmdbNativePackedFtree.AGGREGATE_PARALLEL;
+				if (retainedPrice != null) {
+					boolean layoutMatches = aggregate == null ? retainedPrice.groups() < 0d
+							: aggregate.specs.length == retainedPrice.channels()
+									&& aggregate.marginal == retainedPrice.marginal()
+									&& aggregate.owner.storedUnion(input, row) != null;
+					if (!retainedPrice.settingsCurrent() || !layoutMatches) {
+						LmdbNativeAttemptMetrics.recordDecline(target, tag, "packed-worker-demand-changed");
+						return null;
+					}
+				}
 				SlotPlan template = owners.borrow(input);
 				List<Job> jobs = new ArrayList<>();
 				split(template, row, aggregate == null ? -1L : aggregate.rootReads, UnaryOperator.identity(), jobs);
+				// A stored-UNION price covers the scan root of every branch. An independently splittable sibling
+				// cannot make that price valid when another branch opens an ordinary or adjacency producer.
+				if (retainedPrice != null && !matchesStoredRoots(jobs, retainedPrice)) {
+					LmdbNativeAttemptMetrics.recordDecline(target, tag, "packed-branch-split-changed");
+					return null;
+				}
 				long units = 0L, roots = 0L;
 				boolean weighted = false;
 				for (Job job : jobs) {
@@ -1236,6 +1284,21 @@ final class LmdbNativePackedMorsels {
 						unchecked(closing);
 				}
 			}
+		}
+
+		private static boolean matchesStoredRoots(List<Job> jobs, LmdbPackedMorselPrice price) {
+			var expected = price.populations();
+			if (jobs.size() != expected.size()) {
+				return false;
+			}
+			for (int i = 0; i < jobs.size(); i++) {
+				var roots = jobs.get(i).morsels;
+				if (roots == null || roots.ranges.rows != price.morselRows()
+						|| !roots.domain.scansVariableKey(expected.get(i).field())) {
+					return false;
+				}
+			}
+			return true;
 		}
 
 		void start() throws IOException {

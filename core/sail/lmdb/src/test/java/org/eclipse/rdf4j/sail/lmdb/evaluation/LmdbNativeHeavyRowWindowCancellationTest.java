@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -61,7 +62,9 @@ class LmdbNativeHeavyRowWindowCancellationTest {
 	private static final int TYPES = 80;
 	private static final int GIANT = 10;
 	private static final int GIANT_ROWS = 50_000;
-	private static final int TIMEOUT_SECONDS = 1;
+	/** Doubled while the limit expires before a worker starts: planning in a cold JVM can take over a second. */
+	private static final int FIRST_TIMEOUT_SECONDS = 1;
+	private static final int LAST_TIMEOUT_SECONDS = 8;
 	private static final String QUERY = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
 			+ "SELECT ?t ?label (COUNT(?s) AS ?n) WHERE { "
 			+ "{ SELECT DISTINCT ?t WHERE { ?s0 a ?t . FILTER(STRSTARTS(STR(?t), \"" + ONT + "\")) } LIMIT 60 } "
@@ -93,41 +96,34 @@ class LmdbNativeHeavyRowWindowCancellationTest {
 			load(repository);
 			assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(120, TimeUnit.SECONDS)).isTrue();
 
-			Future<Void> query = executor.submit(() -> {
-				try (SailRepositoryConnection connection = repository.getConnection();
-						var scope = QueryExecutionContext.activateReplaySafepoint(() -> {
-						}, () -> () -> {
-							entered.incrementAndGet();
-							// Hold every worker at its start until the query deadline has certainly passed.
-							try {
-								if (!deadlinePassed.await(20, TimeUnit.SECONDS)) {
-									throw new IllegalStateException("deadline latch was never released");
-								}
-							} catch (InterruptedException e) {
-								Thread.currentThread().interrupt();
-								throw new IllegalStateException(e);
-							}
-							return closed::incrementAndGet;
-						})) {
-					SailTupleQuery tupleQuery = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
-					tupleQuery.setForcedLmdbExecutionStrategy("irAggregateParallelInterpreted");
-					tupleQuery.setMaxExecutionTime(TIMEOUT_SECONDS);
-					QueryResults.asList(tupleQuery.evaluate());
-					return null;
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS);
+
+			int timeoutSeconds = FIRST_TIMEOUT_SECONDS;
+			Future<Void> query = submit(executor, repository, timeoutSeconds, deadlinePassed, entered, closed);
+			while (entered.get() < 2) {
+				if (!query.isDone()) {
+					Thread.onSpinWait();
+					continue;
 				}
-			});
-			long startedAt = System.nanoTime();
-			while (entered.get() < 2 && System.nanoTime() - startedAt < TimeUnit.SECONDS.toNanos(20)) {
-				Thread.onSpinWait();
+				// Only a limit that expired before any worker started may be tried again.
+				assertThatThrownBy(query::get).as("the query ended without two workers")
+						.isInstanceOf(ExecutionException.class)
+						.hasRootCauseInstanceOf(QueryInterruptedException.class);
+				assertThat(entered.get()).as("workers must be dispatched for the windowed heavy row").isZero();
+				assertThat(timeoutSeconds).as("no worker was dispatched within the longest time limit")
+						.isLessThan(LAST_TIMEOUT_SECONDS);
+				timeoutSeconds *= 2;
+				query = submit(executor, repository, timeoutSeconds, deadlinePassed, entered, closed);
 			}
-			assertThat(entered.get()).as("workers must be dispatched for the windowed heavy row").isGreaterThan(1);
-			long waitUntil = startedAt + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)
+			// The limit started before the workers did, so it has expired by the end of this wait.
+			long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
 					+ TimeUnit.MILLISECONDS.toNanos(1500);
 			new CountDownLatch(1).await(Math.max(1L, waitUntil - System.nanoTime()), TimeUnit.NANOSECONDS);
 			long releasedAt = System.nanoTime();
 			deadlinePassed.countDown();
 
-			assertThatThrownBy(() -> query.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+			Future<Void> stopped = query;
+			assertThatThrownBy(() -> stopped.get(10, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
 					.hasRootCauseInstanceOf(QueryInterruptedException.class);
 			assertThat(System.nanoTime() - releasedAt).as("stops promptly after workers start")
 					.isLessThan(TimeUnit.SECONDS.toNanos(5));
@@ -159,6 +155,33 @@ class LmdbNativeHeavyRowWindowCancellationTest {
 				}
 			}
 		}
+	}
+
+	/** Runs the query on the executor; every worker is held at its start until the query deadline has passed. */
+	private static Future<Void> submit(ExecutorService executor, SailRepository repository, int timeoutSeconds,
+			CountDownLatch deadlinePassed, AtomicInteger entered, AtomicInteger closed) {
+		return executor.submit(() -> {
+			try (SailRepositoryConnection connection = repository.getConnection();
+					var scope = QueryExecutionContext.activateReplaySafepoint(() -> {
+					}, () -> () -> {
+						entered.incrementAndGet();
+						try {
+							if (!deadlinePassed.await(20, TimeUnit.SECONDS)) {
+								throw new IllegalStateException("deadline latch was never released");
+							}
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new IllegalStateException(e);
+						}
+						return closed::incrementAndGet;
+					})) {
+				SailTupleQuery tupleQuery = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+				tupleQuery.setForcedLmdbExecutionStrategy("irAggregateParallelInterpreted");
+				tupleQuery.setMaxExecutionTime(timeoutSeconds);
+				QueryResults.asList(tupleQuery.evaluate());
+				return null;
+			}
+		});
 	}
 
 	private static void setProperty(Map<String, String> previous, String name, String value) {

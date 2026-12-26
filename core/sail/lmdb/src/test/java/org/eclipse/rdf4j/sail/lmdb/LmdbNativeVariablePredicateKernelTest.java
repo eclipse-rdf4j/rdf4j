@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -726,12 +727,31 @@ class LmdbNativeVariablePredicateKernelTest {
 		assertThat(JaninoPipelineTestAccess.awaitCompilations(30, TimeUnit.SECONDS))
 				.as("the requested kernel must finish compiling before compiled dispatch is asserted")
 				.isTrue();
-		try (RepositoryConnection conn = repo.getConnection()) {
-			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Executed).toString())
-					.as("lowered requirements, not the projection switch, must classify the generated kernel")
-					.contains("nativeExecutionPath=irKernel")
-					.doesNotContain("nativeExecutionPath=irKernelWildcardInterpreted");
+		// The measured selector may still prefer the interpreted tier on this small store; force the compiled one.
+		for (int attempt = 0; attempt < 20 && JaninoPipelineTestAccess.openedAny() == compiledBefore; attempt++) {
+			try {
+				assertThat(run(query, "irKernel")).containsExactlyElementsOf(expected);
+			} catch (QueryEvaluationException pending) {
+				// the forced compiled tier declines while its kernel is still being published
+				assertThat(pending).hasMessageContaining("COMPILE_PENDING");
+				assertThat(JaninoPipelineTestAccess.awaitCompilations(30, TimeUnit.SECONDS)).isTrue();
+			}
+			Thread.onSpinWait();
 		}
+		String rendered = null;
+		for (int attempt = 0; attempt < 20 && rendered == null; attempt++) {
+			try (RepositoryConnection conn = repo.getConnection()) {
+				rendered = explain(conn, query, "irKernel", Explanation.Level.Executed);
+			} catch (QueryEvaluationException pending) {
+				assertThat(pending).hasMessageContaining("COMPILE_PENDING");
+				assertThat(JaninoPipelineTestAccess.awaitCompilations(30, TimeUnit.SECONDS)).isTrue();
+			}
+		}
+		assertThat(rendered)
+				.as("lowered requirements, not the projection switch, must classify the generated kernel")
+				.contains("nativeExecutionPath=irKernel")
+				.doesNotContain("nativeExecutionPath=irKernelWildcardInterpreted")
+				.doesNotContain("nativeExecutionPath=irKernelInterpreted");
 		assertThat(JaninoPipelineTestAccess.openedAny())
 				.as("projection-free wildcard IR must remain compilable when projection lowering is disabled")
 				.isGreaterThan(compiledBefore);

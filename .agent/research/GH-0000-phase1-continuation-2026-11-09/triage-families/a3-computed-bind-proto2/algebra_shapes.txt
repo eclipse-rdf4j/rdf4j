@@ -1,0 +1,124 @@
+[a1 computed IRI as subject]
+   (no sealed attempt logged)
+   TRIAGE-JK [a1 computed IRI as subject] shape=0Projection  | rows=739 sealedRows=739 bag=equal originFacts=equal
+[a2 computed IRI, OPTIONAL]
+   plainBody=admitted
+   LeftJoin
+      Extension
+         StatementPattern
+         ExtensionElem
+            Datatype
+      StatementPattern
+   TRIAGE-JK [a2 computed IRI, OPTIONAL] shape=0Projection  | rows=752 sealedRows=739 bag=equal originFacts=equal
+[a3a v+1 as object]
+   (no sealed attempt logged)
+   TRIAGE-JK [a3a v+1 as object] shape=0Projection  | rows=1376 sealedRows=1376 bag=equal originFacts=equal
+[a3b str(v) as object]
+   (no sealed attempt logged)
+   TRIAGE-JK [a3b str(v) as object] shape=0Projection  | rows=391 sealedRows=391 bag=equal originFacts=equal
+[a1b computed IRI subject, boundary forced by a later computed BIND]
+   plainBody=admitted
+   Extension
+      Join
+         Extension
+            StatementPattern
+            ExtensionElem
+               Datatype
+         StatementPattern
+      ExtensionElem
+         MathExpr
+            ValueConstant
+   TRIAGE-JK [a1b computed IRI subject, boundary forced by a later computed BIND] shape=0Projection 3MathExpr 4ValueConstant  | rows=739 sealedRows=739 bag=equal originFacts=equal
+[a3ab v+1 object, boundary forced]
+   plainBody=REFUSED
+   Extension
+      Join
+         Extension
+            StatementPattern
+            ExtensionElem
+               MathExpr
+                  ValueConstant
+         StatementPattern
+      ExtensionElem
+         MathExpr
+            ValueConstant
+   TRIAGE-JK [a3ab v+1 object, boundary forced] shape=0Projection 3MathExpr 4ValueConstant  | rows=1376 sealedRows=0 bag=equal originFacts=equal
+[a3bb str(v) object, boundary forced]
+   plainBody=REFUSED
+   Extension
+      Join
+         Extension
+            StatementPattern
+            ExtensionElem
+               Str
+         StatementPattern
+      ExtensionElem
+         MathExpr
+            ValueConstant
+   TRIAGE-JK [a3bb str(v) object, boundary forced] shape=0Projection 3MathExpr 4ValueConstant  | rows=391 sealedRows=0 bag=equal originFacts=equal
+[a3cb v+1 object, x projected, boundary forced]
+   plainBody=REFUSED
+   Extension
+      Join
+         Extension
+            StatementPattern
+            ExtensionElem
+               MathExpr
+                  ValueConstant
+         StatementPattern
+      ExtensionElem
+         MathExpr
+            ValueConstant
+   TRIAGE-JK [a3cb v+1 object, x projected, boundary forced] shape=0Projection 3MathExpr 4ValueConstant  | rows=1376 sealedRows=0 bag=equal originFacts=equal
+[a4a LeftJoin condition >]
+   plainBody=REFUSED
+   LeftJoin
+      Extension
+         StatementPattern
+         ExtensionElem
+            MathExpr
+               ValueConstant
+      Filter
+         Compare
+         StatementPattern
+   TRIAGE-JK [a4a LeftJoin condition >] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+[a4b LeftJoin condition =]
+   plainBody=REFUSED
+   LeftJoin
+      Extension
+         StatementPattern
+         ExtensionElem
+            MathExpr
+               ValueConstant
+      Filter
+         Compare
+         StatementPattern
+   TRIAGE-JK [a4b LeftJoin condition =] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+[a5a UNION off spine]
+   plainBody=REFUSED
+   Union
+      Extension
+         StatementPattern
+         ExtensionElem
+            MathExpr
+               ValueConstant
+      StatementPattern
+   TRIAGE-JK [a5a UNION off spine] shape=0Projection  | rows=105 sealedRows=0 bag=equal originFacts=equal
+[a5b BIND on spine, UNION beside]
+   plainBody=REFUSED
+   Union
+      Join
+         StatementPattern
+         Extension
+            StatementPattern
+            ExtensionElem
+               MathExpr
+                  ValueConstant
+      Join
+         StatementPattern
+         Extension
+            StatementPattern
+            ExtensionElem
+               MathExpr
+                  ValueConstant
+   TRIAGE-JK [a5b BIND on spine, UNION beside] shape=0Projection 5MathExpr 6ValueConstant  | rows=41 sealedRows=0 bag=equal originFacts=equal

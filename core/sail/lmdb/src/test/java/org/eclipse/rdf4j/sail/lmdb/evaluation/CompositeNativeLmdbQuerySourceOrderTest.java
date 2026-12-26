@@ -42,6 +42,9 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -60,6 +63,24 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class CompositeNativeLmdbQuerySourceOrderTest {
+
+	@Test
+	void selectedIndexFallbackPreservesOrderAndResidualRange() throws Exception {
+		var source = new OrderedSource(new Object(), "spoc", new long[][] {
+				{ 10, 7, 10, 0 }, { 11, 7, 30, 0 }, { 12, 7, 5, 0 } });
+		var range = new LmdbKeyRange(null, TripleIndex.encodeKey("posc", 0, 7, 20, 0), "posc",
+				TripleIndex.OBJ_IDX);
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		pattern.setSelectedStatementIndex("posc", 2);
+		pattern.setRuntimeTelemetryEnabled(true);
+		try (var rows = source.statementsUsingIndex(pattern, StatementOrder.S, range, false, -1, 7, -1, -1, null)) {
+			assertThat(rows.next()).containsExactly(10, 7, 10, 0);
+			assertThat(rows.next()).containsExactly(12, 7, 5, 0);
+			assertThat(rows.next()).isNull();
+			assertThat(rows.getIndexName()).isEqualTo("spoc");
+			assertThat(pattern.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)).isEqualTo("spoc");
+		}
+	}
 
 	@Test
 	void mergedPrefixRepresentativesStayLazyAndValidThroughSeekAndStop(@TempDir Path directory) throws Exception {
@@ -335,6 +356,93 @@ class CompositeNativeLmdbQuerySourceOrderTest {
 				new DomainCountSource(idSpace, OptionalLong.empty()),
 				new DomainCountSource(idSpace, OptionalLong.of(3))))
 				.adjacencyKeyDomainCardinality(7, true)).isEmpty();
+	}
+
+	@Test
+	void compositeDictionaryRetentionRequiresItsLookupAndCapturedActiveSources() {
+		Object idSpace = new Object();
+		DictionaryRetentionSource lookup = new DictionaryRetentionSource(idSpace, false, true);
+		DictionaryRetentionSource active = new DictionaryRetentionSource(idSpace, true, false);
+		DictionaryRetentionSource inactive = new DictionaryRetentionSource(idSpace, false, false);
+		NativeLmdbQuerySource source = CompositeNativeLmdbQuerySource.combine(List.of(lookup, active, inactive));
+
+		assertThat(source.tryRetainDictionaryTermMembership())
+				.as("an active statement plane without retained dictionary membership declines")
+				.isFalse();
+		assertThat(lookup.retentionAttempts).hasValue(1);
+		assertThat(active.retentionAttempts).hasValue(1);
+		assertThat(inactive.retentionAttempts).hasValue(0);
+
+		active.canRetain = true;
+		active.active = false;
+		assertThat(source.tryRetainDictionaryTermMembership())
+				.as("the composite requires the active source set captured for this execution")
+				.isTrue();
+		assertThat(lookup.retentionAttempts).hasValue(2);
+		assertThat(active.retentionAttempts).hasValue(2);
+		assertThat(inactive.retentionAttempts).hasValue(0);
+	}
+
+	@Test
+	void compositeDictionaryRetentionRequiresOneStableLookupSnapshotAcrossEveryMember() {
+		Object idSpace = new Object();
+		Value value = SimpleValueFactory.getInstance().createIRI("urn:dictionary-snapshot-value");
+		Object lookupScope = new Object();
+		Object laterMemberScope = new Object();
+		SnapshotRetentionSource lookup = new SnapshotRetentionSource(idSpace, value, 101L, lookupScope);
+		SnapshotRetentionSource active = new SnapshotRetentionSource(idSpace, value, 202L, laterMemberScope);
+		NativeLmdbQuerySource composite = CompositeNativeLmdbQuerySource.combine(List.of(lookup, active));
+
+		assertThat(lookup.idOf(value)).isNotEqualTo(active.idOf(value));
+		assertThat(composite.idOf(value)).isEqualTo(lookup.idOf(value));
+		assertThat(composite.tryRetainDictionaryTermMembership())
+				.as("shared ID space does not make a later dictionary mapping part of the lookup snapshot")
+				.isFalse();
+		assertThat(lookup.retentionAttempts).hasValue(0);
+		assertThat(active.retentionAttempts).hasValue(0);
+
+		Object sharedScope = new Object();
+		SnapshotRetentionSource sameSnapshotLookup = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		SnapshotRetentionSource sameSnapshotActive = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		NativeLmdbQuerySource sameSnapshot = CompositeNativeLmdbQuerySource.combine(
+				List.of(sameSnapshotLookup, sameSnapshotActive));
+		assertThat(sameSnapshot.tryRetainDictionaryTermMembership())
+				.as("every contributing dictionary can retain the same authenticated lookup mapping")
+				.isTrue();
+		assertThat(sameSnapshotLookup.retentionAttempts).hasValue(1);
+		assertThat(sameSnapshotActive.retentionAttempts).hasValue(1);
+
+		SnapshotRetentionSource changingLookup = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		SnapshotRetentionSource stableActive = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		changingLookup.scopeAfterRetention = new Object();
+		NativeLmdbQuerySource changingLookupSnapshot = CompositeNativeLmdbQuerySource.combine(
+				List.of(changingLookup, stableActive));
+		assertThat(changingLookupSnapshot.tryRetainDictionaryTermMembership())
+				.as("a lookup token change while the source retains its snapshot invalidates the composite proof")
+				.isFalse();
+
+		SnapshotRetentionSource stableLookup = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		SnapshotRetentionSource changingActive = new SnapshotRetentionSource(idSpace, value, 101L, sharedScope);
+		changingActive.scopeAfterRetention = new Object();
+		NativeLmdbQuerySource changingActiveSnapshot = CompositeNativeLmdbQuerySource.combine(
+				List.of(stableLookup, changingActive));
+		assertThat(changingActiveSnapshot.tryRetainDictionaryTermMembership())
+				.as("an active statement member must retain the lookup snapshot token across retention")
+				.isFalse();
+	}
+
+	@Test
+	void syntheticValueSourceDelegatesDictionaryRetentionToItsDelegate() {
+		Object idSpace = new Object();
+		DictionaryRetentionSource delegate = new DictionaryRetentionSource(idSpace, true, false);
+		SyntheticValueSource source = new SyntheticValueSource(delegate, new PlanValueCatalog.Builder().build());
+
+		assertThat(source.tryRetainDictionaryTermMembership()).isFalse();
+		assertThat(delegate.retentionAttempts).hasValue(1);
+
+		delegate.canRetain = true;
+		assertThat(source.tryRetainDictionaryTermMembership()).isTrue();
+		assertThat(delegate.retentionAttempts).hasValue(2);
 	}
 
 	@Test
@@ -2203,6 +2311,73 @@ class CompositeNativeLmdbQuerySourceOrderTest {
 		@Override
 		public boolean hasStatementsInSource() {
 			return active;
+		}
+	}
+
+	private static final class DictionaryRetentionSource extends StubSource {
+		private boolean active;
+		private boolean canRetain;
+		private final AtomicInteger retentionAttempts = new AtomicInteger();
+
+		private DictionaryRetentionSource(Object idSpace, boolean active, boolean canRetain) {
+			super(idSpace);
+			this.active = active;
+			this.canRetain = canRetain;
+		}
+
+		@Override
+		public boolean hasStatementsInSource() {
+			return active;
+		}
+
+		@Override
+		public Object valueLookupScope() {
+			return idSpace;
+		}
+
+		@Override
+		public boolean tryRetainDictionaryTermMembership() {
+			retentionAttempts.incrementAndGet();
+			return canRetain;
+		}
+	}
+
+	private static final class SnapshotRetentionSource extends StubSource {
+		private final Value term;
+		private final long id;
+		private Object lookupScope;
+		private Object scopeAfterRetention;
+		private final AtomicInteger retentionAttempts = new AtomicInteger();
+
+		private SnapshotRetentionSource(Object idSpace, Value term, long id, Object lookupScope) {
+			super(idSpace);
+			this.term = term;
+			this.id = id;
+			this.lookupScope = lookupScope;
+		}
+
+		@Override
+		public long idOf(Value value) {
+			return term.equals(value) ? id : NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+
+		@Override
+		public Value lazyValue(long valueId) {
+			return valueId == id ? term : null;
+		}
+
+		@Override
+		public Object valueLookupScope() {
+			return lookupScope;
+		}
+
+		@Override
+		public boolean tryRetainDictionaryTermMembership() {
+			retentionAttempts.incrementAndGet();
+			if (scopeAfterRetention != null) {
+				lookupScope = scopeAfterRetention;
+			}
+			return true;
 		}
 	}
 

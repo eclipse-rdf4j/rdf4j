@@ -1,0 +1,10 @@
+2026-11-20 evening. Ordered shapes, branch (native sealed order default on) vs main, back to back, 9 repeats, load 9-18.
+query                   base_ms   now_ms  ratio     rows  route(now)                   paths(now) || paths(base)
+b01-bind-computed         205.0    230.8   1.13   120000  sealed                       nativeProjectionBoundary|irKernelInterpreted || irKernel
+m01-order-limit            11.4     12.0   1.05      100  native                       batch | orderedTopK || batch | orderedTopK
+m02-order-limit-bind       30.6     27.4   0.90      100  sealed                       nativeProjectionBoundary|batch | orderedTopK || batch | orderedTopK
+m03-order-all             483.0    496.0   1.03   100000  native                       batch | orderedFullSort || batch | orderedFullSort
+m07-order-join-limit       40.7    146.1   3.59       50  native                       orderedFactorizedTopK || orderedFactorizedTopK <<
+
+m07 in that run used the LMDB root scan (arbiter); with the adjacency scan it is 42-51 ms (8 later runs: 7 fast, 1 slow at load > 60).
+m02 with the adjacency root scan measured 37-43 ms at load 20-60 (main 30.6 at load ~10); not comparable, re-measure on a quiet machine.

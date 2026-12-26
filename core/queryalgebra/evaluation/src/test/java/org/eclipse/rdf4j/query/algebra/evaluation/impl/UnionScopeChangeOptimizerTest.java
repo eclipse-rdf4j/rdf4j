@@ -254,6 +254,98 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 	}
 
 	@Test
+	public void optionalLeftRowIsNotVisibleToABranchFilter() throws Exception {
+		String query = "SELECT ?root ?v WHERE { VALUES ?root { <urn:r1> <urn:r2> } OPTIONAL { "
+				+ "{ VALUES (?root ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } } "
+				+ "UNION { VALUES (?owner ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } "
+				+ "FILTER(?owner = ?root) } } }";
+		List<Map<String, String>> expected = List.of(
+				Map.of("root", "urn:r1", "v", "urn:v1"),
+				Map.of("root", "urn:r2", "v", "urn:v2"));
+
+		assertParsedUnionCase(query, expected, true);
+	}
+
+	@Test
+	public void optionalLeftRowIsNotVisibleToExistsInABranchFilter() throws Exception {
+		String query = "SELECT ?root ?v WHERE { VALUES ?root { <urn:r1> <urn:r2> } OPTIONAL { "
+				+ "{ VALUES (?root ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } } "
+				+ "UNION { VALUES (?owner ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } "
+				+ "FILTER EXISTS { VALUES ?root { <urn:r1> } } } } }";
+		List<Map<String, String>> expected = List.of(
+				Map.of("root", "urn:r1", "v", "urn:v1"),
+				Map.of("root", "urn:r1", "v", "urn:v1"),
+				Map.of("root", "urn:r1", "v", "urn:v2"),
+				Map.of("root", "urn:r2", "v", "urn:v2"),
+				Map.of("root", "urn:r2", "v", "urn:v1"),
+				Map.of("root", "urn:r2", "v", "urn:v2"));
+
+		assertParsedUnionCase(query, expected, true);
+	}
+
+	@Test
+	public void optionalLeftRowIsNotVisibleToNotExistsInABranchFilter() throws Exception {
+		String query = "SELECT ?root ?v WHERE { VALUES ?root { <urn:r1> <urn:r2> } OPTIONAL { "
+				+ "{ VALUES (?root ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } } "
+				+ "UNION { VALUES (?owner ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } "
+				+ "FILTER NOT EXISTS { VALUES ?root { <urn:r1> } } } } }";
+		List<Map<String, String>> expected = List.of(
+				Map.of("root", "urn:r1", "v", "urn:v1"),
+				Map.of("root", "urn:r2", "v", "urn:v2"));
+
+		assertParsedUnionCase(query, expected, true);
+	}
+
+	@Test
+	public void optionalLeftRowIsNotVisibleToABranchFilterBeforeANestedOptional() throws Exception {
+		String query = "SELECT ?root ?v ?label WHERE { VALUES ?root { <urn:r1> <urn:r2> } OPTIONAL { "
+				+ "{ VALUES (?root ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } } "
+				+ "UNION { VALUES (?owner ?v) { (<urn:r1> <urn:v1>) (<urn:r2> <urn:v2>) } "
+				+ "FILTER(?owner = ?root) } OPTIONAL { VALUES (?v ?label) { (<urn:v1> <urn:l1>) } } } }";
+		List<Map<String, String>> expected = List.of(
+				Map.of("root", "urn:r1", "v", "urn:v1", "label", "urn:l1"),
+				Map.of("root", "urn:r2", "v", "urn:v2"));
+
+		assertParsedUnionCase(query, expected, true);
+	}
+
+	@Test
+	public void clearsScopeInOptionalWhenBranchFiltersReadOnlyTheirOwnBindings() throws Exception {
+		String query = "SELECT ?root ?v WHERE { VALUES ?root { <urn:r1> <urn:r2> } OPTIONAL { "
+				+ "{ VALUES (?root ?v) { (<urn:r1> 1) (<urn:r2> 2) } FILTER(?v = 1) } "
+				+ "UNION { VALUES (?root ?v) { (<urn:r1> 3) (<urn:r2> 4) } FILTER(?root = <urn:r2>) } } }";
+		List<Map<String, String>> expected = List.of(
+				Map.of("root", "urn:r1", "v", "1"),
+				Map.of("root", "urn:r2", "v", "4"));
+
+		assertParsedUnionCase(query, expected, false, true);
+	}
+
+	@Test
+	public void optionalLeftRowRemainsVisibleToABranchBind() throws Exception {
+		TupleExpr optimized = parse("SELECT ?x ?seen WHERE { VALUES ?x { 1 } OPTIONAL { "
+				+ "{ BIND(BOUND(?x) AS ?seen) } UNION { BIND(99 AS ?seen) } } }");
+		Union union = findOnlyUnion(optimized);
+
+		new UnionScopeChangeOptimizer().optimize(optimized, null, EmptyBindingSet.getInstance());
+
+		assertThat(union.isVariableScopeChange()).isFalse();
+		assertThat(evaluate(optimized)).containsExactlyInAnyOrder(
+				Map.of("x", "1", "seen", "true"),
+				Map.of("x", "1", "seen", "99"));
+	}
+
+	@Test
+	public void branchFilterThatReadsTheOptionalLeftRowKeepsTheScopeOfTheWholeUnion() throws Exception {
+		String query = "SELECT ?x ?seen WHERE { VALUES ?x { 1 } OPTIONAL { "
+				+ "{ BIND(BOUND(?x) AS ?seen) } "
+				+ "UNION { VALUES (?own ?seen) { (1 99) } FILTER(?own = ?x) } } }";
+		List<Map<String, String>> expected = List.of(Map.of("x", "1", "seen", "false"));
+
+		assertParsedUnionCase(query, expected, true);
+	}
+
+	@Test
 	public void aLaterValuesSiblingIsNotVisibleToAnEarlierUnionBind() throws Exception {
 		String query = "SELECT ?x ?out WHERE { "
 				+ "{ BIND(BOUND(?x) AS ?out) } UNION { BIND(false AS ?out) } "

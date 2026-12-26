@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -50,7 +51,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Condition C2 (error preservation): the native planner may only fold a join to an empty relation when the discarded
@@ -67,6 +67,15 @@ class LmdbNativeFatalErrorPreservationTest {
 			+ "FILTER(?endpoint IN (<" + EX + "missing1>, <" + EX + "missing2>)) }";
 	private static final String OPTIONAL_FUNCTION = "urn:rdf4j:test:fatal-optional";
 	private static final String OPTIONAL_LEFT_PATTERN = "?s <urn:rdf4j:test:optional-p> ?o";
+
+	/**
+	 * The same scoped filter over terms the store holds (as an object and as a context) that are not the subject of any
+	 * <p>
+	 * statement: empty at run time, not at compile time. With terms the store lacks, the planner's finite anchor is
+	 * empty at compile time and the plan has no columns for a forced kernel to run on.
+	 */
+	private static final String SCOPED_FILTER_ON_STORED_TERMS = "{ ?endpoint <" + EX + "p> ?value "
+			+ "FILTER(?endpoint IN (<" + EX + "o>, <" + EX + "g1>)) }";
 
 	static Stream<Arguments> cases() {
 		Stream.Builder<Arguments> cases = Stream.builder();
@@ -117,9 +126,23 @@ class LmdbNativeFatalErrorPreservationTest {
 		return Stream.of(
 				Arguments.of("{ ?s :optional-q ?match } UNION { ?s :optional-never ?match }", true),
 				Arguments.of("?s :optional-q ?match OPTIONAL { ?match :optional-inner ?more }", true),
-				Arguments.of("?s :optional-q ?match MINUS { ?s :optional-excluded ?match }", true),
 				Arguments.of("?s :optional-q ?match FILTER EXISTS { ?s :optional-q ?other }", false),
 				Arguments.of("?s :optional-q ?match FILTER NOT EXISTS { ?s :optional-never ?other }", false));
+	}
+
+	static Stream<Arguments> unusedOptionalCases() {
+		return Stream.of("SELECT DISTINCT ?s { %s }",
+				"SELECT (COUNT(DISTINCT ?s) AS ?n) { %s }",
+				"SELECT (MIN(?s) AS ?n) { %s }",
+				"SELECT (MAX(?s) AS ?n) { %s }",
+				"SELECT ?s { %s } GROUP BY ?s HAVING(COUNT(?s) > 0)",
+				"SELECT DISTINCT ?s { { %s } UNION { ?s :optional-driver ?other } }",
+				"SELECT DISTINCT ?s { %s ?s :optional-driver ?other }",
+				"SELECT ?other { ?s :optional-driver ?other FILTER EXISTS { %s } }")
+				.flatMap(query -> Stream.of("?s :optional-q ?match FILTER(SUBSTR('x', ?match) = 'x')",
+						"?s :optional-q ?match FILTER(<" + OPTIONAL_FUNCTION + ">(?match))",
+						"?s :optional-q ?match BIND(SUBSTR('x', ?match) AS ?part)")
+						.map(optionalBody -> Arguments.of(query, optionalBody)));
 	}
 
 	@TempDir
@@ -271,9 +294,6 @@ class LmdbNativeFatalErrorPreservationTest {
 			connection.add(subject, left, factory.createLiteral(1));
 			connection.add(subject, right, factory.createLiteral(1));
 			connection.add(subject, right, factory.createLiteral(2));
-			IRI excluded = factory.createIRI("urn:rdf4j:test:optional-excluded");
-			connection.add(subject, excluded, factory.createLiteral(1));
-			connection.add(subject, excluded, factory.createLiteral(2));
 			var query = connection.prepareTupleQuery("""
 					PREFIX : <urn:rdf4j:test:>
 					SELECT (COUNT(DISTINCT ?s) AS ?count) WHERE {
@@ -291,6 +311,125 @@ class LmdbNativeFatalErrorPreservationTest {
 			}
 			connection.add(subject, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
 			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	/**
+	 * The condition of an OPTIONAL is tested on the solutions that a MINUS in it leaves (SPARQL 1.1 section 18.5), so
+	 * it cannot fail the query while the MINUS excludes every match, and must fail it as soon as one match is left.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "DISTINCT ?s", "(COUNT(DISTINCT ?s) AS ?count)", "?s ?match" })
+	void minusDecidesWhetherTheOptionalConditionIsReached(String projection) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI left = factory.createIRI("urn:rdf4j:test:optional-p");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			IRI excluded = factory.createIRI("urn:rdf4j:test:optional-excluded");
+			IRI subject = factory.createIRI("urn:rdf4j:test:optional-s");
+			connection.add(subject, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
+			for (int match = 1; match <= 2; match++) {
+				connection.add(subject, right, factory.createLiteral(match));
+				connection.add(subject, excluded, factory.createLiteral(match));
+			}
+			var query = connection.prepareTupleQuery("""
+					PREFIX : <urn:rdf4j:test:>
+					SELECT %s WHERE {
+					  ?s :optional-p ?o
+					  OPTIONAL {
+					    ?s :optional-q ?match MINUS { ?s :optional-excluded ?match }
+					    FILTER(SUBSTR('x', ?o) = 'x')
+					  }
+					}
+					""".formatted(projection));
+			assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(row -> {
+				if (projection.contains("?count")) {
+					assertThat(row.getValue("count")).isEqualTo(factory.createLiteral("1", XSD.INTEGER));
+				} else {
+					assertThat(row.getValue("s")).isEqualTo(subject);
+					assertThat(row.hasBinding("match")).isFalse();
+				}
+			});
+			connection.add(subject, right, factory.createLiteral(3));
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	/**
+	 * SPARQL 1.1 section 18.5 tests an OPTIONAL condition on pairs of compatible solutions only, so a condition that
+	 * can fail the query must not fail it for a left row without a match.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "?s", "?s ?match", "DISTINCT ?s", "DISTINCT ?s ?match", "(COUNT(*) AS ?n)",
+			"(COUNT(DISTINCT ?s) AS ?n)" })
+	void leftConditionFailsOnlyForAMatchedLeftRow(String projection) {
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI left = factory.createIRI("urn:rdf4j:test:optional-p");
+			IRI right = factory.createIRI("urn:rdf4j:test:optional-q");
+			IRI valid = factory.createIRI("urn:rdf4j:test:optional-valid");
+			IRI invalid = factory.createIRI("urn:rdf4j:test:optional-invalid");
+			connection.add(valid, left, factory.createLiteral(1));
+			connection.add(valid, right, factory.createLiteral(1));
+			connection.add(invalid, left, factory.createLiteral("not-an-integer", XSD.INTEGER));
+			var query = connection.prepareTupleQuery("""
+					PREFIX : <urn:rdf4j:test:>
+					SELECT %s WHERE {
+					  ?s :optional-p ?o
+					  OPTIONAL { ?s :optional-q ?match FILTER(SUBSTR('x', ?o) = 'x') }
+					}
+					""".formatted(projection));
+			var rows = QueryResults.asList(query.evaluate());
+			if (projection.startsWith("(")) {
+				assertThat(rows).singleElement()
+						.satisfies(row -> assertThat(row.iterator().next().getValue())
+								.isEqualTo(factory.createLiteral("2", XSD.INTEGER)));
+			} else {
+				assertThat(rows).extracting(row -> row.getValue("s")).containsExactlyInAnyOrder(valid, invalid);
+			}
+			connection.add(invalid, right, factory.createLiteral(1));
+			assertThatThrownBy(() -> QueryResults.asList(query.evaluate())).isInstanceOf(NumberFormatException.class);
+		}
+	}
+
+	@ParameterizedTest(name = "{0} with {1}")
+	@MethodSource("unusedOptionalCases")
+	void unusedOptionalFailureReachesEveryObserver(String query, String optionalBody) {
+		Function callback = new Function() {
+			@Override
+			public String getURI() {
+				return OPTIONAL_FUNCTION;
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				return factory.createLiteral(Integer.parseInt(arguments[0].stringValue()) > 0);
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(callback);
+		try (RepositoryConnection connection = open(false)) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI subject = factory.createIRI("urn:rdf4j:test:optional-s");
+			IRI checked = factory.createIRI("urn:rdf4j:test:optional-q");
+			connection.add(subject, factory.createIRI("urn:rdf4j:test:optional-p"), factory.createLiteral(1));
+			connection.add(subject, factory.createIRI("urn:rdf4j:test:optional-driver"), subject);
+			connection.add(subject, checked, factory.createLiteral(1));
+			var prepared = connection.prepareTupleQuery("PREFIX : <urn:rdf4j:test:>\n"
+					+ query.formatted("?s :optional-p ?o OPTIONAL { " + optionalBody + " }"));
+			assertThat(QueryResults.asList(prepared.evaluate())).as("valid input").hasSize(1);
+			connection.remove(subject, checked, null);
+			connection.add(subject, checked, factory.createLiteral("not-an-integer", XSD.INTEGER));
+			assertThatThrownBy(() -> QueryResults.asList(prepared.evaluate())).as("invalid input")
+					.isInstanceOf(NumberFormatException.class);
+		} finally {
+			registry.remove(callback);
+			previous.ifPresent(registry::add);
 		}
 	}
 
@@ -525,23 +664,25 @@ class LmdbNativeFatalErrorPreservationTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void runtimeEmptyScopedFilterPreservesFixedServiceFailureInBothKernels(boolean experimental) {
-		String failure = "scoped-filter SERVICE failure";
-		try (RepositoryConnection connection = open(experimental, serviceUrl -> {
-			throw new QueryEvaluationException(failure);
-		})) {
-			for (String route : List.of("irKernel", "irKernelInterpreted")) {
-				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(
-						"SELECT * { " + SCOPED_FILTER + " " + SVC + " }");
-				query.setForcedLmdbExecutionStrategy(route);
-				assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
-						.as(route)
-						.isInstanceOf(QueryEvaluationException.class)
-						.hasMessageContaining(failure);
+		// Set and restored by hand: the annotation on a parameterized test left the value set after the class.
+		try (LmdbTestSystemProperties ignored = LmdbTestSystemProperties.set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY,
+				"true", LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true",
+				LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0", LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+				"true")) {
+			String failure = "scoped-filter SERVICE failure";
+			try (RepositoryConnection connection = open(experimental, serviceUrl -> {
+				throw new QueryEvaluationException(failure);
+			})) {
+				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+					SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT * { " + SCOPED_FILTER_ON_STORED_TERMS + " " + SVC + " }");
+					query.setForcedLmdbExecutionStrategy(route);
+					assertThatThrownBy(() -> QueryResults.asList(query.evaluate()))
+							.as(route)
+							.isInstanceOf(QueryEvaluationException.class)
+							.hasMessageContaining(failure);
+				}
 			}
 		}
 	}
@@ -640,7 +781,32 @@ class LmdbNativeFatalErrorPreservationTest {
 		return open(experimental, null);
 	}
 
+	/**
+	 * The same join at a fixture of 51 statements: the cost-based planner now has statistics to rewrite the scoped
+	 * filter (estimated to match nothing) into a join with a finite VALUES, and the join must still be executed lazily.
+	 * Closing the unpulled result must send no remote request in any of the four parameter combinations.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void closingUnpulledRuntimeEmptyJoinDoesNotInvokeServiceAtAGrownFixture(boolean experimental) {
+		AtomicInteger requests = new AtomicInteger();
+		try (RepositoryConnection connection = open(experimental, serviceUrl -> {
+			requests.incrementAndGet();
+			throw new QueryEvaluationException("unexpected SERVICE request");
+		}, 50)) {
+			for (String right : List.of(SVC, "GRAPH ?g { " + SVC + " }")) {
+				String query = "SELECT * { " + SCOPED_FILTER + " " + right + " }";
+				connection.prepareTupleQuery(query).evaluate().close();
+			}
+		}
+		assertThat(requests).hasValue(0);
+	}
+
 	private RepositoryConnection open(boolean experimental, FederatedServiceResolver resolver) {
+		return open(experimental, resolver, 0);
+	}
+
+	private RepositoryConnection open(boolean experimental, FederatedServiceResolver resolver, int extraStatements) {
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(false));
@@ -655,6 +821,11 @@ class LmdbNativeFatalErrorPreservationTest {
 		connection.add(repository.getValueFactory().createIRI(EX + "a"),
 				repository.getValueFactory().createIRI(EX + "p"), repository.getValueFactory().createIRI(EX + "o"),
 				g1);
+		for (int i = 0; i < extraStatements; i++) {
+			connection.add(repository.getValueFactory().createIRI(EX + "s" + i),
+					repository.getValueFactory().createIRI(EX + "p"),
+					repository.getValueFactory().createIRI(EX + "o" + i), g1);
+		}
 		return connection;
 	}
 }

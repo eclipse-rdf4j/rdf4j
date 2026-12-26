@@ -16,14 +16,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -117,6 +121,19 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 		}
 	}
 
+	/**
+	 * The null-rejecting OPTIONAL to inner-join rewrite moved into the shared optimizer pipeline
+	 * ({@code LmdbNullRejectingOptionalSupport}), so the native compiler no longer sees the left join and its own
+	 * rewrite counter stays zero; the optimized plan simply contains no left join any more.
+	 */
+	private void assertOptimizerRewroteOptionalToInnerJoin(String query) {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
+					.as("the optimizer must have rewritten the null-rejected OPTIONAL as an inner join")
+					.doesNotContain("LeftJoin");
+		}
+	}
+
 	private void assertSameAsGeneric(String query) {
 		assertThat(rows(query)).as("native vs generic for:\n" + query).isEqualTo(genericRows(query));
 	}
@@ -165,11 +182,8 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	 */
 	@Test
 	public void nameFilteredTriangleCompilesAsInnerJoin() {
-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
 		assertSameAsGeneric(TRIANGLE_Q8_SHAPE);
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
-				.as("filter-over-left-join compiled as inner join")
-				.isGreaterThan(before);
+		assertOptimizerRewroteOptionalToInnerJoin(TRIANGLE_Q8_SHAPE);
 	}
 
 	/** user4 has two names in the IN set: each OPTIONAL match is its own row, exactly like an inner join. */
@@ -284,6 +298,55 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	}
 
 	/**
+	 * Once the statistics know the kinds of the objects of the predicate, the optimizer itself puts the constants in
+	 * the place of the filter, before the join planner runs. The fold must not depend on whether the statistics of the
+	 * first commits were published before the query was planned.
+	 */
+	@Test
+	public void topLevelLiteralEqualityDisjunctionFoldsWhenTheStatisticsAreKnown() {
+		assertThat(LmdbFrontierTestAccess.settle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(?a) AS ?count) WHERE {\n"
+				+ "  ?a ex:name ?n .\n"
+				+ "  FILTER(?n = \"user0\" || ?n = \"user4b\" || ?n = \"user5\")\n"
+				+ "}";
+		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
+		assertSameAsGeneric(query);
+		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get())
+				.as("a string-literal OR-of-equalities must fold into per-value index probes")
+				.isGreaterThan(before);
+		assertThat(rows(query)).containsExactly("[count=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>]");
+	}
+
+	/**
+	 * With known statistics numeric constants stand for every stored term of the same value. All those terms are
+	 * counted, and the filter-pushdown counter still counts string constants only.
+	 */
+	@Test
+	public void numericEqualityDisjunctionCountsEveryTermOfTheValueWhenTheStatisticsAreKnown() {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI number = vf.createIRI(EX, "number");
+			conn.begin();
+			conn.add(vf.createIRI(EX, "user0"), number, vf.createLiteral("1", XSD.INTEGER));
+			conn.add(vf.createIRI(EX, "user1"), number, vf.createLiteral("1", XSD.INT));
+			conn.add(vf.createIRI(EX, "user2"), number, vf.createLiteral("2", XSD.INTEGER));
+			conn.add(vf.createIRI(EX, "user3"), number, vf.createLiteral("3", XSD.INTEGER));
+			conn.commit();
+		}
+		assertThat(LmdbFrontierTestAccess.settle((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(?a) AS ?count) WHERE {\n"
+				+ "  ?a ex:number ?n .\n"
+				+ "  FILTER(?n = 1 || ?n = 2)\n"
+				+ "}";
+		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
+		assertSameAsGeneric(query);
+		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get()).isEqualTo(before);
+		assertThat(rows(query)).containsExactly("[count=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>]");
+	}
+
+	/**
 	 * The soundness predicate itself: a language-tagged literal is NOT probe-safe.
 	 *
 	 * {@code valueProbeSafeId} exists to admit only ids whose value-equality coincides with term-identity, because
@@ -344,11 +407,21 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 				.isEqualTo(before);
 	}
 
-	/** The q8 shape end-to-end: the OPTIONAL's IN filter becomes exact name probes that seed the triangle join. */
+	/**
+	 * The q8 shape end-to-end: the OPTIONAL's IN filter becomes exact name probes that seed the triangle join. A list
+	 * of at most 64 names is a small proved domain: the optimizer puts the names in the place of the filter and marks
+	 * them as exact values, and the native compiler folds them into the name pattern.
+	 */
 	@Test
 	public void triangleSeedsFromExactNameProbes() {
 		long before = LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get();
 		assertSameAsGeneric(TRIANGLE_Q8_SHAPE);
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(TRIANGLE_Q8_SHAPE).explain(Explanation.Level.Optimized).toString())
+					.as("the optional-name IN filter seeds the join as exact name probes")
+					.containsPattern("left=ExactDomainDrive\\(slot=\\?optName#1, arity=3, access=per-value-index, "
+							+ "index=posc");
+		}
 		assertThat(LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS.get())
 				.as("triangle's optional-name IN filter folded into exact pattern probes")
 				.isGreaterThan(before);
@@ -375,18 +448,16 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	/** BOUND(?optName) is null-rejecting without touching values; it must also take the inner-join path. */
 	@Test
 	public void boundFilterCompilesAsInnerJoin() {
-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
-		assertSameAsGeneric("PREFIX ex: <" + EX + ">\n"
+		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT (COUNT(DISTINCT ?a) AS ?count) WHERE {\n"
 				+ "  ?a ex:follows ?b .\n"
 				+ "  ?b ex:follows ?c .\n"
 				+ "  ?c ex:follows ?a .\n"
 				+ "  OPTIONAL { ?a ex:name ?optName . }\n"
 				+ "  FILTER(BOUND(?optName))\n"
-				+ "}");
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
-				.as("BOUND filter compiled as inner join")
-				.isGreaterThan(before);
+				+ "}";
+		assertSameAsGeneric(query);
+		assertOptimizerRewroteOptionalToInnerJoin(query);
 	}
 
 }

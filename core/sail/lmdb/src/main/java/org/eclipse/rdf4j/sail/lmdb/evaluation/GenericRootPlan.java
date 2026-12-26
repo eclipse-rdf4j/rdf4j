@@ -39,7 +39,7 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 	private final SyntheticValueSource source;
 
 	GenericRootPlan(TupleExpr originalExpr, QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
-			NativeLmdbQuerySource invocationSource, String reason) {
+			NativeLmdbQuerySource invocationSource, String reason, LmdbNativeEvaluationStrategy owner) {
 		this.originalExpr = originalExpr;
 		this.reason = reason;
 		this.strategy = strategy;
@@ -48,9 +48,9 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 				: new SyntheticValueSource(invocationSource, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(),
 						context);
 		// Keep the prepared operators, registry lookups and instrumentation. Only NOW's value is invocation-local.
-		this.generic = structural == null ? strategy.genericPrecompile(originalExpr, context)
+		this.generic = structural == null ? strategy.precompileOperator(originalExpr, context, owner)
 				: ScopedValue.where(PREPARING_NOW, context.getExecutionIdentity())
-						.call(() -> strategy.genericPrecompile(originalExpr, context));
+						.call(() -> strategy.precompileOperator(originalExpr, context, owner));
 	}
 
 	/** Includes callbacks prepared lazily inside a running host, such as GROUP member expressions. */
@@ -94,6 +94,8 @@ final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan 
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "generic dispatch",
 				LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, reason);
+		// The hosted root's actual route is the generic one; every other generic fallback records it the same way.
+		LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK);
 		if (structural == null || demand.empty()) {
 			return NativeResultSteps.evaluate(generic, bindings, demand);
 		}

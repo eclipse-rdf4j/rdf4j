@@ -71,6 +71,9 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 	private long[] contextChunk;
 	private long chunkStart;
 	private int chunkLength;
+	/** Edges read so far. An edge that a bound component rejects counts as filtered. */
+	private long rowsMatched;
+	private long rowsFiltered;
 	private int cancellationTick;
 	private volatile boolean closed;
 	private CursorCancellation cancellation;
@@ -180,6 +183,21 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 	}
 
 	@Override
+	public long getSourceRowsScannedActual() {
+		return rowsMatched + rowsFiltered;
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return rowsMatched;
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return rowsFiltered;
+	}
+
+	@Override
 	public boolean requestCancellation() {
 		if (closed) {
 			return false;
@@ -231,12 +249,14 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 					int at = chunkIndexOf(pos);
 					long neighbor = neighborChunk[at];
 					if (boundNeighbor != -1L && neighbor != boundNeighbor) {
+						rowsFiltered++;
 						pos = end;
 						break;
 					}
 					long context = contextChunk[at];
 					pos++;
 					if (boundContext >= 0 && context != boundContext) {
+						rowsFiltered++;
 						continue;
 					}
 					if (direction == LmdbDirectAdjacencyIterator.BY_SUBJECT) {
@@ -248,6 +268,7 @@ final class LmdbDirectNodeIterator implements RecordIterator {
 					}
 					quad[TripleIndex.PRED_IDX] = rawPredicate;
 					quad[TripleIndex.CONTEXT_IDX] = context;
+					rowsMatched++;
 					checkpointCancellation();
 					return quad;
 				}

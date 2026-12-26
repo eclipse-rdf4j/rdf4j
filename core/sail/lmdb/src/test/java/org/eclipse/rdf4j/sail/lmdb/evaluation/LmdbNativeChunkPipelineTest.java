@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -44,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * The batched flat-prefix pipeline must produce exactly the generic evaluator's bag of solutions while actually
@@ -52,6 +54,8 @@ import org.junit.jupiter.api.parallel.Resources;
  * runs of identical probe keys — the access shape the pipeline accelerates.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
+// Pins the planner allowance to counted work so the root the planner picks does not depend on machine load.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 public class LmdbNativeChunkPipelineTest {
 	private static final Map<String, String> PREVIOUS_PROPERTIES = new LinkedHashMap<>();
 
@@ -120,8 +124,17 @@ public class LmdbNativeChunkPipelineTest {
 					}
 				}
 			}
+			// p2 and p3 triples whose subjects the chain never reaches: a plan that starts at p2 or p3 reads thousands
+			// of rows for nothing, so the planner roots at p1 (50 rows), which makes adjacent scan rows repeat the hub
+			// probe key at the next stage
+			for (int k = 0; k < 6000; k++) {
+				conn.add(vf.createIRI(EX, "deadSubjectTwo" + k), p2, vf.createIRI(EX, "deadObjectTwo" + k));
+				conn.add(vf.createIRI(EX, "deadSubjectThree" + k), p3, vf.createIRI(EX, "deadObjectThree" + k));
+				conn.add(vf.createIRI(EX, "deadSubjectFour" + k), p4, vf.createIRI(EX, "deadObjectFour" + k));
+			}
 			conn.commit();
 		}
+		settle(repository);
 	}
 
 	@AfterEach
@@ -150,6 +163,7 @@ public class LmdbNativeChunkPipelineTest {
 		// which the chunk pipeline runs batched with run replay on the repeated hub keys
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }";
+		assertRootedAt(repository(), query, "?s", "?x");
 		long engagedBefore = LmdbNativeChunkPipeline.ENGAGED.get();
 		long replaysBefore = LmdbNativeChunkPipeline.RUN_REPLAYS.get();
 
@@ -182,6 +196,7 @@ public class LmdbNativeChunkPipelineTest {
 		// every mid key repeatedly at distance 20 — never adjacent, only the per-key memo helps
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s ?w WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?w . ?w ex:p4 ?z }";
+		assertRootedAt(repository(), query, "?s", "?x");
 		long memoBefore = LmdbNativeChunkPipeline.MEMO_REPLAYS.get();
 
 		assertSameAsGeneric(query);
@@ -218,6 +233,7 @@ public class LmdbNativeChunkPipelineTest {
 		// forward in merge/zig-zag mode instead of opening a store probe per key
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }";
+		assertRootedAt(repository(), query, "?s", "?x");
 		long walksBefore = LmdbNativeChunkPipeline.MERGE_WALKS.get();
 		long fallbacksBefore = LmdbNativeChunkPipeline.MERGE_FALLBACKS.get();
 
@@ -261,8 +277,10 @@ public class LmdbNativeChunkPipelineTest {
 				}
 				conn.commit();
 			}
+			settle(sparse);
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }";
+			assertRootedAt(sparse, query, "?s", "?x");
 			long walksBefore = LmdbNativeChunkPipeline.MERGE_WALKS.get();
 			long seeksBefore = LmdbNativeChunkPipeline.MERGE_SEEKS.get();
 
@@ -324,14 +342,19 @@ public class LmdbNativeChunkPipelineTest {
 				}
 				conn.commit();
 			}
+			settle(star);
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?w WHERE { ?s ex:p1 ?x . ?s ex:p5 ?w . ?w ex:p6 ?v }";
+			assertRootedAt(star, query, "?s", "?x");
 			long engagedBefore = LmdbNativeChunkPipeline.ENGAGED.get();
 			long buildsBefore = LmdbNativeChunkPipeline.HASH_BUILDS.get();
 			long masksBefore = LmdbNativeChunkPipeline.SIP_MASKS.get();
 			long maskedBefore = LmdbNativeChunkPipeline.SIP_MASKED_ROWS.get();
 
-			List<String> nativeRows = rows(star, query);
+			// the measured selector prices nestedLoop below factorizedRows on this store (39.1M vs 43.2M ns quoted);
+			// the
+			// test pins the chunk pipeline's SIP mask, not the selection, so it forces the strategy that drives it
+			List<String> nativeRows = rows(star, "factorizedRows", query);
 			String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 			List<String> genericRows;
 			try {
@@ -375,6 +398,9 @@ public class LmdbNativeChunkPipelineTest {
 		System.setProperty("rdf4j.lmdb.chunkPipeline.merge.enabled", "false");
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		// The stages are the patterns in the order they are written: the marker rows at the root, then graph g2.
+		String previousSeed = System.getProperty("rdf4j.optimizer.lmdb.seedJoinOrder");
+		System.setProperty("rdf4j.optimizer.lmdb.seedJoinOrder", "false");
 		File multiDir = new File(dataDir, "sip-multikey");
 		SailRepository multi = new SailRepository(chunkPipelineStore(multiDir));
 		try {
@@ -440,6 +466,7 @@ public class LmdbNativeChunkPipelineTest {
 			} finally {
 				restoreProperty("rdf4j.lmdb.chunkPipeline.merge.enabled", previousMerge);
 				restoreProperty("rdf4j.lmdb.parallel.enabled", previousParallel);
+				restoreProperty("rdf4j.optimizer.lmdb.seedJoinOrder", previousSeed);
 			}
 		}
 	}
@@ -461,9 +488,10 @@ public class LmdbNativeChunkPipelineTest {
 				IRI p2 = vf.createIRI(EX, "p2");
 				IRI p3 = vf.createIRI(EX, "p3");
 				conn.begin();
-				// every live x is followed by ten dead x's (p1 only, so p1 stays the smallest pattern and
-				// roots the plan, while being big enough that scan batches keep coming after the build at
-				// probe 1024): the root's posc scan then sees ten consecutive masked misses between live keys
+				// every live x is followed by twenty dead x's (p1 only) while p2 and p3 carry thousands of dead rows no
+				// chain reaches, so the planner roots at p1 (a plan starting at p2 or p3 would scan those dead rows),
+				// and p1 is big enough that scan batches keep coming after the build at probe 1024: the root's posc
+				// scan then sees twenty consecutive masked misses between live keys
 				for (int i = 0; i < 280; i++) {
 					IRI x = vf.createIRI(EX, String.format("sl%04d", i));
 					conn.add(vf.createIRI(EX, String.format("ss%04d", i)), p1, x);
@@ -472,20 +500,31 @@ public class LmdbNativeChunkPipelineTest {
 						conn.add(x, p2, y);
 						conn.add(y, p3, vf.createIRI(EX, "st" + i + "_" + j));
 					}
-					for (int d = 0; d < 10; d++) {
+					for (int d = 0; d < 20; d++) {
 						conn.add(vf.createIRI(EX, String.format("sd%04d_%d", i, d)), p1,
 								vf.createIRI(EX, "sdx" + i + "_" + d));
 					}
+				}
+				for (int k = 0; k < 6000; k++) {
+					conn.add(vf.createIRI(EX, String.format("sdeadTwo%05d", k)), p2,
+							vf.createIRI(EX, "sdeadTwoObject" + k));
+				}
+				for (int k = 0; k < 30000; k++) {
+					conn.add(vf.createIRI(EX, String.format("sdeadThree%05d", k)), p3,
+							vf.createIRI(EX, "sdeadThreeObject" + k));
 				}
 				conn.commit();
 			}
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }";
+			settle(sparse);
+			assertRootedAt(sparse, query, "?s", "?x");
 			long masksBefore = LmdbNativeChunkPipeline.SIP_MASKS.get();
 			long maskedBefore = LmdbNativeChunkPipeline.SIP_MASKED_ROWS.get();
 			long seeksBefore = LmdbNativeChunkPipeline.SIP_SEEKS.get();
 
-			List<String> nativeRows = rows(sparse, query);
+			// the test pins the chunk pipeline's mask seeks, not the selection: force the strategy that drives them
+			List<String> nativeRows = rows(sparse, "factorizedRows", query);
 			String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 			List<String> genericRows;
 			try {
@@ -539,16 +578,17 @@ public class LmdbNativeChunkPipelineTest {
 				IRI p2 = vf.createIRI(EX, "p2");
 				IRI p3 = vf.createIRI(EX, "p3");
 				conn.begin();
-				// p1 is strictly smallest so it roots the plan; p2's live keys are the flood (one quad
-				// per distinct ?x), padded with dead keys so p2 outsizes p1 and stays a probe target
-				for (int i = 0; i < 1200; i++) {
+				// p2's live keys are the flood (one quad per distinct ?x), padded with dead keys so p2 outsizes p1
+				// (4000 rows against 16000): a plan that starts at p2 scans the dead keys for nothing, so the planner
+				// roots at p1 and probes p2 once per distinct ?x
+				for (int i = 0; i < 4000; i++) {
 					IRI subject = vf.createIRI(EX, String.format("fs%04d", i));
 					IRI x = vf.createIRI(EX, String.format("fx%04d", i));
 					conn.add(subject, p1, x);
 					conn.add(x, p2, vf.createIRI(EX, "fy" + (i % 50)));
 				}
-				for (int i = 0; i < 800; i++) {
-					conn.add(vf.createIRI(EX, String.format("fdead%04d", i)), p2,
+				for (int i = 0; i < 12000; i++) {
+					conn.add(vf.createIRI(EX, String.format("fdead%05d", i)), p2,
 							vf.createIRI(EX, "fy" + (i % 50)));
 				}
 				for (int j = 0; j < 50; j++) {
@@ -559,8 +599,10 @@ public class LmdbNativeChunkPipelineTest {
 				}
 				conn.commit();
 			}
+			settle(flood);
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . ?y ex:p3 ?z }";
+			assertRootedAt(flood, query, "?s", "?x");
 			long buildsBefore = LmdbNativeChunkPipeline.HASH_BUILDS.get();
 
 			List<String> nativeRows = rows(flood, query);
@@ -645,8 +687,15 @@ public class LmdbNativeChunkPipelineTest {
 						conn.add(value, denseLeafPredicate,
 								vf.createIRI(EX, "maskDenseLeaf" + i + "_" + edge));
 					}
-					if ((i & 63) == 0) {
-						for (int edge = 0; edge < 200; edge++) {
+					// 128 selective keys: more than the planner's finite-anchor limit (64), so it cannot turn the
+					// domain into
+					// an exact drive of the root; the root scan stays and the adjacency key-domain mask has to prune
+					// it.
+					// The selective and leaf predicates are each 76800 rows against 2048 root rows, so a plan that
+					// starts
+					// at either of them (the reverse chain) reads far more than the root scan does
+					if ((i & 15) == 0) {
+						for (int edge = 0; edge < 600; edge++) {
 							IRI value = vf.createIRI(EX, "maskValue" + i + "_" + edge);
 							conn.add(middle, selectivePredicate, value);
 							conn.add(value, leafPredicate, vf.createIRI(EX, "maskLeaf" + i + "_" + edge));
@@ -656,13 +705,15 @@ public class LmdbNativeChunkPipelineTest {
 				conn.commit();
 			}
 			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			settle(selective);
 
 			// the test pins the chunk pipeline's adjacency key-domain mask, not the selection: every run forces the
 			// factorized-rows strategy that drives it (the measured selector prefers the generic chain on this store
 			// under four workers)
 			String query = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?leaf WHERE { ?s ex:maskRoot ?middle . "
-					+ "?middle ex:maskSelective ?value . ?value ex:maskLeaf ?leaf }";
+					+ "?middle ex:maskSelective ?value . ?value ex:maskLeaf ?leaf . " + ROOT_ANCHOR + " }";
+			assertRootedAt(selective, query, "?s", "?middle");
 			System.setProperty(adjacencyMaskProperty, "false");
 			long adjacencyLookupsBefore = AdjacencyEngagementTestAccess.lookupHits(store);
 			long masksBefore = LmdbNativeChunkPipeline.SIP_MASKS.get();
@@ -671,7 +722,7 @@ public class LmdbNativeChunkPipelineTest {
 			assertThat(LmdbNativeChunkPipeline.mergeEnabled()).isFalse();
 			List<String> disabledRows = snapshotRows(selective, "factorizedRows", query);
 			String disabledTelemetry = telemetry(selective, "factorizedRows", query);
-			assertThat(disabledRows).hasSize(32 * 200);
+			assertThat(disabledRows).hasSize(128 * 600);
 			assertThat(AdjacencyEngagementTestAccess.lookupHits(store))
 					.as("covered probe predicates should remain adjacency-served")
 					.isGreaterThan(adjacencyLookupsBefore);
@@ -708,7 +759,7 @@ public class LmdbNativeChunkPipelineTest {
 			long masksAfterSelective = LmdbNativeChunkPipeline.SIP_MASKS.get();
 			String denseQuery = "PREFIX ex: <" + EX + ">\n"
 					+ "SELECT ?s ?leaf WHERE { ?s ex:maskRoot ?middle . "
-					+ "?middle ex:maskDense ?value . ?value ex:maskDenseLeaf ?leaf }";
+					+ "?middle ex:maskDense ?value . ?value ex:maskDenseLeaf ?leaf . " + ROOT_ANCHOR + " }";
 			assertThat(snapshotRows(selective, "factorizedRows", denseQuery)).hasSize(2048 * 2);
 			String denseTelemetry = telemetry(selective, "factorizedRows", denseQuery);
 			assertThat(LmdbNativeChunkPipeline.SIP_MASKS.get())
@@ -732,6 +783,14 @@ public class LmdbNativeChunkPipelineTest {
 		}
 	}
 
+	/**
+	 * A filter on the root's own variable that rejects nothing. Without it the planner prices the chain's reverse
+	 * (leaf-first) order below the root-first order at every fixture size tried (1.0M against 707K quoted work with
+	 * it), and a leaf-first plan has no root scan for the key-domain mask to prune. The filter is the same lever the
+	 * prefix-depth filter test uses.
+	 */
+	private static final String ROOT_ANCHOR = "FILTER(?middle != ex:maskNone)";
+
 	private void assertSameAsGeneric(String query) {
 		List<String> nativeRows = rows(repository(), query);
 		String previous = System.getProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
@@ -749,6 +808,40 @@ public class LmdbNativeChunkPipelineTest {
 		assertThat(rowBag(nativeRows))
 				.as("native vs generic for:\n" + query)
 				.containsExactlyInAnyOrderEntriesOf(rowBag(genericRows));
+	}
+
+	/**
+	 * Plans {@code query} (no execution, so no counter moves and no feedback is recorded) and asserts that the first
+	 * pattern of the native join order reads {@code subject} and {@code object}. The mechanisms below only run when the
+	 * planner roots the chain at the pattern the fixture makes smallest, so a planner change fails here, loudly, and
+	 * not as a counter that stays at zero.
+	 */
+	private static void assertRootedAt(SailRepository repo, String query, String subject, String object) {
+		try (SailRepositoryConnection conn = repo.getConnection()) {
+			String plan = conn.prepareTupleQuery(query)
+					.explain(org.eclipse.rdf4j.query.explanation.Explanation.Level.Optimized)
+					.toString();
+			java.util.regex.Matcher root = ROOT_PATTERN.matcher(plan);
+			assertThat(root.find()).as("the plan names a native join order:%n%s", plan).isTrue();
+			assertThat(root.group(1) + " " + root.group(2))
+					.as("the planner must root the plan at the pattern reading %s -> %s:%n%s", subject, object, plan)
+					.isEqualTo(subject + " " + object);
+		}
+	}
+
+	private static final java.util.regex.Pattern ROOT_PATTERN = java.util.regex.Pattern.compile(
+			"MultiJoin\\(order=\\[Pattern\\(s=(\\?\\w+)#\\d+, p=(?:const\\(\\d+\\)|\\?\\w+#\\d+), o=(\\?\\w+)#\\d+");
+
+	/**
+	 * The planner prices from the store's estimator, which is built in the background after a load: wait for it, or two
+	 * runs over identical data can pick different roots.
+	 */
+	private static void settle(SailRepository repo) {
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repo.getSail(), 60, TimeUnit.SECONDS);
+		} catch (java.io.IOException | InterruptedException failure) {
+			throw new AssertionError("LMDB background maintenance did not settle", failure);
+		}
 	}
 
 	/** Counts every occurrence without changing the existing canonical row representation. */

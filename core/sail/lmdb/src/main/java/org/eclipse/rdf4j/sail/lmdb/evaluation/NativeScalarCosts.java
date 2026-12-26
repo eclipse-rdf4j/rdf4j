@@ -295,6 +295,9 @@ final class NativeScalarCosts {
 
 	private static LmdbNativeCostVector additionalForPlan(SlotPlan plan, RowState row, long mask,
 			Execution execution) {
+		while (plan instanceof NativeValuesFoldPlan guard) {
+			plan = guard.select(row, mask);
+		}
 		execution = execution.at(plan);
 		if (plan instanceof OptionalConditionCheckPlan check) {
 			// The native cursor retains ownership of every callback in both children and in its conditions.
@@ -341,8 +344,16 @@ final class NativeScalarCosts {
 		}
 		if (plan instanceof LeftJoinPlan join) {
 			if (join.lexicalSharedSlots != null && join.lexicalProblemSlots == null) {
-				return additionalForPlan(join.left, row, mask, execution)
+				LmdbNativeCostVector arms = additionalForPlan(join.left, row, mask, execution)
 						.plus(additionalForPlan(join.right, row, mask, execution));
+				if (join.lexicalCondition == null) {
+					return arms;
+				}
+				// The condition runs once per compatible pair. The output rows are its only available estimate.
+				double pairs = LmdbNativeCostVectors.rows(join, row, mask);
+				return arms.plus(LmdbNativeCostVectors.repeated(
+						additionalFilter(join.lexicalCondition, execution.filters()),
+						Double.isFinite(pairs) ? pairs : 0D, LmdbNativeWork.RowBounds.UNKNOWN));
 			}
 			long leftMask = join.leftBoundMask(row, mask);
 			LmdbNativeCostVector probes = additionalForPlan(join.right, row, join.rightBoundMask(mask), execution);
@@ -359,6 +370,17 @@ final class NativeScalarCosts {
 					.plus(forInput(additionalForPlan(lateral.right, lateral.rightCostingRow(row, mask),
 							lateral.rightBoundMask(mask), execution),
 							lateral.left, row, mask));
+		}
+		if (plan instanceof MaterializedMinusPlan minus) {
+			if (!MaterializedMinusPlan.eligibleAt(row, mask)) {
+				return minus.fallback instanceof GenericEvalPlan ? LmdbNativeCostVector.zero()
+						: additionalForPlan(minus.fallback, row, mask, execution);
+			}
+			// Row cursors own both children. The first left row drains the right side into the membership table.
+			return additionalForPlan(minus.left, row, mask, Execution.ALL)
+					.plus(LmdbNativeCostVectors.firstOpen(additionalForPlan(minus.right, row, mask, Execution.ALL),
+							LmdbNativeCostVectors.rows(minus.left, row, mask),
+							LmdbNativeCostVectors.rowBounds(minus.left, row, mask)));
 		}
 		if (plan instanceof MinusPlan minus) {
 			if (minus.sharedMask == 0L) {
@@ -428,6 +450,9 @@ final class NativeScalarCosts {
 
 	/** Native FIRST demand keeps eager scalar effects and all work that may precede an accepted witness. */
 	private static LmdbNativeCostVector additionalForFirst(SlotPlan plan, RowState row, long mask) {
+		while (plan instanceof NativeValuesFoldPlan guard) {
+			plan = guard.select(row, mask);
+		}
 		LmdbNativeCostVector full = additionalForPlan(plan, row, mask, Execution.ALL);
 		if (full.isZero()) {
 			return full;

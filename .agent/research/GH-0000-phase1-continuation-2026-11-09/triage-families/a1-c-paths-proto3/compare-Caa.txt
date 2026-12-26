@@ -1,0 +1,5 @@
+classes P0 152 P1 152 common 152
+cases P0 2323 P1 2323
+green->red 0 red->green 2 other (missing/skip) 0
+R2G LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1]
+R2G LmdbRdfTermDomainStartupCapacityTest#publicationCloseFailureRetainsOperationCapacityAndNeverInventsRetry(boolean, Path)[1]

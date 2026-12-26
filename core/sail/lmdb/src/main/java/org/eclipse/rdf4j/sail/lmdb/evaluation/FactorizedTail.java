@@ -159,33 +159,43 @@ final class FactorizedTail {
 		LmdbNativeCostVectors.TailBranch[] consumers = new LmdbNativeCostVectors.TailBranch[branches.length];
 		for (int b = 0; b < branches.length; b++) {
 			Branch branch = branches[b];
-			LmdbNativeCostVectors.BranchRole role = branch.existenceOnly ? LmdbNativeCostVectors.BranchRole.EXISTS
-					: branch.valueQuadPos.length > 0 ? LmdbNativeCostVectors.BranchRole.ENUM
-							: LmdbNativeCostVectors.BranchRole.COUNT;
-			// grouping by the tail value replays each memoised value of the (single) branch per prefix row
-			int valueSpecs = tailGroupPos >= 0 ? 1 : 0;
-			int distinctSpecs = 0;
-			for (int k = 0; k < specs.length; k++) {
-				if (specBranch[k] != b) {
-					continue;
-				}
+			consumers[b] = consumer(b, branch.existenceOnly, branch.valueQuadPos.length,
+					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, specs, specBranch, tailGroupPos,
+					branch.filters, branch.memoKeySlots, branch.memoEnabled, groupedMemoEnabled);
+		}
+		return consumers;
+	}
+
+	private static LmdbNativeCostVectors.TailBranch consumer(int branch, boolean exists, int valuePositions,
+			int scanOnceSlot, AggregateSpec[] specs, int[] specBranch, int tailGroupPos, NativeBooleanFilter[] filters,
+			int[] memoKeySlots, boolean memoEnabled, boolean groupedMemoEnabled) {
+		var role = exists ? LmdbNativeCostVectors.BranchRole.EXISTS
+				: valuePositions > 0
+						? LmdbNativeCostVectors.BranchRole.ENUM
+						: LmdbNativeCostVectors.BranchRole.COUNT;
+		int valueSpecs = tailGroupPos < 0 ? 0 : 1;
+		int distinctSpecs = 0;
+		for (int k = 0; k < specs.length; k++) {
+			if (specBranch[k] == branch) {
 				if (specs[k].distinct) {
 					distinctSpecs++;
 				} else if (specs[k].kind != AggKind.COUNT) {
 					valueSpecs++;
 				}
 			}
-			TailMemo memo = groupedMemoEnabled ? TailMemo.GROUPED_PAIRS
-					: branch.memoEnabled ? TailMemo.BRANCH_RESULT : TailMemo.NONE;
-			consumers[b] = new LmdbNativeCostVectors.TailBranch(role,
-					branch.scanOnceAdmission == null ? -1 : branch.varyingSlot, valueSpecs, distinctSpecs,
-					branch.filters, branch.memoKeySlots, memo);
 		}
-		return consumers;
+		TailMemo memo = groupedMemoEnabled ? TailMemo.GROUPED_PAIRS
+				: memoEnabled ? TailMemo.BRANCH_RESULT : TailMemo.NONE;
+		return new LmdbNativeCostVectors.TailBranch(role, scanOnceSlot, valueSpecs, distinctSpecs, filters,
+				memoKeySlots, memo);
 	}
 
 	/** Aggregate updates per prefix row: counts and prefix-valued specs fold the branch multiplicities. */
 	int rowSpecs() {
+		return rowSpecs(specs, specBranch);
+	}
+
+	private static int rowSpecs(AggregateSpec[] specs, int[] specBranch) {
 		int rowSpecs = 0;
 		for (int k = 0; k < specs.length; k++) {
 			if (specBranch[k] < 0 || !specs[k].distinct && specs[k].kind == AggKind.COUNT) {
@@ -296,7 +306,8 @@ final class FactorizedTail {
 
 	static FactorizedTail probe(MultiJoinPlan.OrderedPlan derived, MaskedFilter[] filters, long seedMask,
 			int[] groupSlots, AggregateSpec[] aggregates, LmdbNativeAttemptMetrics metrics) {
-		return create(derived, filters, seedMask, groupSlots, aggregates, metrics);
+		var shape = analyze(derived, filters, seedMask, groupSlots, aggregates);
+		return shape == null ? null : shape.bind(aggregates, metrics);
 	}
 
 	/** The order/tail pair {@link #select} committed to: {@code tail} is null when factorization declined. */
@@ -368,8 +379,47 @@ final class FactorizedTail {
 		}
 	}
 
-	private static FactorizedTail create(MultiJoinPlan.OrderedPlan derived, MaskedFilter[] filters, long seedMask,
-			int[] groupSlots, AggregateSpec[] aggregates, LmdbNativeAttemptMetrics metrics) {
+	/** A per-attempt description of the split and reducer lanes. It opens no cursor and owns no branch memo. */
+	record BranchShape(PatternPlan pattern, int[] keySlots, int[] valuePositions, boolean existsOnly,
+			boolean memoized, int scanOnceSlot, int scanOncePosition, NativeBooleanFilter[] filters,
+			int[] freshSlots, int[] freshPositions) {
+		Branch bind(MemoBudget budget) {
+			return new Branch(pattern, keySlots, valuePositions, existsOnly, memoized, scanOnceSlot, scanOncePosition,
+					budget, filters, freshSlots, freshPositions);
+		}
+	}
+
+	record Shape(BranchShape[] branches, int[] specBranch, int[] specValueColumn, int tailGroupPos,
+			boolean groupedMemoEnabled, NativeBooleanFilter[] prefixFilters) {
+		FactorizedTail bind(AggregateSpec[] specs, LmdbNativeAttemptMetrics metrics) {
+			var budget = new MemoBudget(MEMO_BYPASSES, metrics);
+			var bound = new Branch[branches.length];
+			for (int i = 0; i < branches.length; i++) {
+				bound[i] = branches[i].bind(budget);
+			}
+			return new FactorizedTail(bound, budget, specs, specBranch, specValueColumn, tailGroupPos,
+					groupedMemoEnabled,
+					prefixFilters, metrics);
+		}
+
+		LmdbNativeCostVectors.TailBranch[] consumers(AggregateSpec[] specs) {
+			var consumers = new LmdbNativeCostVectors.TailBranch[branches.length];
+			for (int b = 0; b < branches.length; b++) {
+				var branch = branches[b];
+				consumers[b] = consumer(b, branch.existsOnly, branch.valuePositions.length, branch.scanOnceSlot,
+						specs, specBranch, tailGroupPos, branch.filters, branch.keySlots, branch.memoized,
+						groupedMemoEnabled);
+			}
+			return consumers;
+		}
+
+		int rowSpecs(AggregateSpec[] specs) {
+			return FactorizedTail.rowSpecs(specs, specBranch);
+		}
+	}
+
+	static Shape analyze(MultiJoinPlan.OrderedPlan derived, MaskedFilter[] filters, long seedMask,
+			int[] groupSlots, AggregateSpec[] aggregates) {
 		if (!enabled()) {
 			return null;
 		}
@@ -536,8 +586,7 @@ final class FactorizedTail {
 			}
 		}
 
-		MemoBudget memoBudget = new MemoBudget(MEMO_BYPASSES, metrics);
-		Branch[] branches = new Branch[branchCount];
+		BranchShape[] branches = new BranchShape[branchCount];
 		for (int b = 0; b < branchCount; b++) {
 			PatternPlan pattern = (PatternPlan) order[branchStart + b];
 			int[] valueQuadPos = new int[valueColumnsPerBranch[b]];
@@ -566,13 +615,15 @@ final class FactorizedTail {
 			boolean existenceOnly = !anyNonDistinct && valueColumnsPerBranch[b] == 0 && tailGroupPos < 0;
 			// the memo key covers everything the branch's result can depend on: the pattern's probe
 			// slots plus any prefix slots its filters read
-			int[] memoKeySlots = slotsOf((pattern.producedMask() & boundByPrefix) | branchFilterReads[b]);
+			int[] memoKeySlots = slotsOf(
+					((pattern.producedMask() | pattern.readOnlyMask()) & boundByPrefix) | branchFilterReads[b]);
 			// scan-once (hash-join-style) mode needs exactly one row-varying correlated slot, count-only
 			// filter-free consumption, and a quad position for the key
 			long varyingMask = pattern.producedMask() & boundByPrefix & ~seedMask;
 			int varyingSlot = -1;
 			int varyingQuadPos = -1;
-			if (!existenceOnly && tailGroupPos < 0 && valueColumnsPerBranch[b] == 0 && branchFilters.length == 0
+			if (!pattern.hasEntryDependentFields() && !existenceOnly && tailGroupPos < 0
+					&& valueColumnsPerBranch[b] == 0 && branchFilters.length == 0
 					&& Long.bitCount(varyingMask) == 1) {
 				int slot = Long.numberOfTrailingZeros(varyingMask);
 				int quadPos = pattern.quadPositionOfSlot(slot);
@@ -581,8 +632,8 @@ final class FactorizedTail {
 					varyingQuadPos = quadPos;
 				}
 			}
-			branches[b] = new Branch(pattern, memoKeySlots, valueQuadPos, existenceOnly, tailGroupPos < 0,
-					varyingSlot, varyingQuadPos, memoBudget, branchFilters, filterFreshSlots, filterFreshQuadPos);
+			branches[b] = new BranchShape(pattern, memoKeySlots, valueQuadPos, existenceOnly, tailGroupPos < 0,
+					varyingSlot, varyingQuadPos, branchFilters, filterFreshSlots, filterFreshQuadPos);
 		}
 		boolean groupedMemoEnabled = tailGroupPos >= 0;
 		if (groupedMemoEnabled) {
@@ -596,8 +647,8 @@ final class FactorizedTail {
 				}
 			}
 		}
-		return new FactorizedTail(branches, memoBudget, aggregates, specBranch, specValueColumn, tailGroupPos,
-				groupedMemoEnabled, prefixOnly.toArray(new NativeBooleanFilter[0]), metrics);
+		return new Shape(branches, specBranch, specValueColumn, tailGroupPos, groupedMemoEnabled,
+				prefixOnly.toArray(new NativeBooleanFilter[0]));
 	}
 
 	void recordEngagement() {
@@ -625,7 +676,8 @@ final class FactorizedTail {
 			}
 		}
 		for (int i = 0; i < count; i++) {
-			long reads = order[start + i].producedMask();
+			PatternPlan branch = (PatternPlan) order[start + i];
+			long reads = branch.producedMask() | branch.readOnlyMask();
 			for (int j = 0; j < count; j++) {
 				if (i != j && (reads & fresh[j]) != 0L) {
 					return false;

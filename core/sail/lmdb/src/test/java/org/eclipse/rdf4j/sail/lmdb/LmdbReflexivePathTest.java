@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -49,7 +48,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
-import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
@@ -59,11 +58,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ParentReferenceChecker;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
-import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
-import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
@@ -71,10 +67,13 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbReflexivePathTest {
 	private final Source source = new Source();
@@ -92,10 +91,10 @@ class LmdbReflexivePathTest {
 		when(data.hasStatementsInSource()).thenReturn(true);
 		doAnswer(inv -> {
 			Object[] args = inv.getRawArguments();
-			return source.getStatements((Resource) args[0], (IRI) args[1], (Value) args[2], (Resource[]) args[3]);
+			return source.getStatements((Resource) args[1], (IRI) args[2], (Value) args[3], (Resource[]) args[4]);
 		})
 				.when(data)
-				.getStatements(nullable(Resource.class),
+				.getStatements(nullable(StatementPattern.class), nullable(Resource.class),
 						nullable(IRI.class),
 						nullable(Value.class),
 						any(Resource[].class));
@@ -248,6 +247,27 @@ class LmdbReflexivePathTest {
 	}
 
 	@Test
+	void nativePathsKeepExternalSeedsOutOfTheStoredIndex(@TempDir Path dataDir) {
+		var nativeStore = new SailRepository(lmdb(dataDir, true));
+		var memory = new SailRepository(new MemoryStore());
+		try {
+			for (String path : List.of("?s :p* ?o", "?o ^:p* ?s", "?s :p+ ?o", "?o ^:p+ ?s")) {
+				String query = "SELECT ?s ?o WHERE { VALUES ?s { :missing :q :a :a \"absent\" } " + path + " }";
+				assertEquals(rows(memory, query, null), rows(nativeStore, query, null), query);
+			}
+			for (String body : List.of(":missing :p* ?o", "?o :p* :missing",
+					"VALUES ?s { :missing :a } FILTER EXISTS { ?s :p* ?s }",
+					"VALUES (?s ?o) { (:missing :missing) (:a :a) } ?s :p* ?o")) {
+				String query = "SELECT * WHERE { " + body + " }";
+				assertEquals(rows(memory, query, null), rows(nativeStore, query, null), query);
+			}
+		} finally {
+			memory.shutDown();
+			nativeStore.shutDown();
+		}
+	}
+
+	@Test
 	void storesAgreeOnReflexiveStarsAtEveryTreePosition(@TempDir Path dataDir) {
 		List<String> selects = List.of(
 				"SELECT ?s WHERE { ?s :p* ?s }",
@@ -274,25 +294,11 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// The native engine answers these eight combinations of a query and a value supplied for ?s differently
-			// from the MemoryStore; the rows listed are what it returns today. The differences are older than the
-			// reflexive-star rewrite and do not depend on it: the native engine returns the same rows when
-			// ReflexiveStarPathOptimizer is not registered in the LMDB pipelines. Every other combination has to
-			// agree with the MemoryStore on both engines, and a pinned one has to keep the rows pinned here.
+			// Every store applies the request value to a join fed by VALUES: with ?s supplied as :a, only the VALUES
+			// row for :a joins (the shared evaluation refuses a pattern whose caller-supplied variable conflicts with
+			// the row). No difference from MemoryStore is pinned any more: every case must agree with it.
 			String missing = "urn:ref:missing";
-			String existsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER EXISTS { ?s :p* ?s } }";
-			String notExistsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER NOT EXISTS { ?s :p* ?s } }";
-			Map<String, List<String>> nativeDifferences = Map.of(
-					existsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:a}"),
-					existsOverValues + " | ?s=" + missing, List.of(),
-					notExistsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:missing}"),
-					notExistsOverValues + " | ?s=" + missing, List.of("{s=urn:ref:a}", "{s=urn:ref:missing}"),
-					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
-					List.of("{s=urn:ref:a}"),
-					"SELECT ?s FROM :g WHERE { ?s :p* ?s } | ?s=" + source.a, List.of("{s=urn:ref:a}"),
-					"SELECT ?s ?g WHERE { GRAPH ?g { ?s :p* ?s } } | ?s=" + source.a,
-					List.of("{g=urn:ref:g, s=urn:ref:a}", "{g=urn:ref:h, s=urn:ref:a}"),
-					"SELECT ?s WHERE { GRAPH :g { ?s :p* ?s } } | ?s=" + source.a, List.of("{s=urn:ref:a}"));
+			Map<String, List<String>> lmdbDifferences = Map.of();
 			Set<String> pinnedDifferencesSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
@@ -302,26 +308,25 @@ class LmdbReflexivePathTest {
 						assertTrue(expected.size() > 0, select);
 					}
 					String key = select + " | ?s=" + supplied;
-					List<String> actual = rows(generic, select, supplied);
-					if (!expected.equals(actual)) {
-						mismatches.add("generic | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
-					}
-					actual = rows(nativeEngine, select, supplied);
-					List<String> pinned = nativeDifferences.get(key);
-					if (pinned == null) {
-						if (!expected.equals(actual)) {
-							mismatches.add("native | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
-						}
-					} else {
-						pinnedDifferencesSeen.add(key);
-						if (!pinned.equals(actual) || pinned.equals(expected)) {
-							mismatches.add("native, pinned difference | " + key + "\n  memory: " + expected
-									+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
+					List<String> pinned = lmdbDifferences.get(key);
+					for (var engine : new Object[][] { { "generic", generic }, { "native", nativeEngine } }) {
+						List<String> actual = rows((SailRepository) engine[1], select, supplied);
+						if (pinned == null) {
+							if (!expected.equals(actual)) {
+								mismatches.add(engine[0] + " | " + key + "\n  memory: " + expected + "\n  lmdb:   "
+										+ actual);
+							}
+						} else {
+							pinnedDifferencesSeen.add(key);
+							if (!pinned.equals(actual) || pinned.equals(expected)) {
+								mismatches.add(engine[0] + ", pinned difference | " + key + "\n  memory: " + expected
+										+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
+							}
 						}
 					}
 				}
 			}
-			assertEquals(nativeDifferences.keySet(), pinnedDifferencesSeen);
+			assertEquals(lmdbDifferences.keySet(), pinnedDifferencesSeen);
 			assertEquals(List.of(), mismatches);
 		} finally {
 			memory.shutDown();
@@ -332,8 +337,8 @@ class LmdbReflexivePathTest {
 
 	/**
 	 * The matrix above runs on the standard pipeline only. This one evaluates reflexive stars on every pipeline a store
-	 * can plan with (standard, experimental without sketches, sketch) and on both engines, without a value supplied
-	 * through the query API, and compares each result with the MemoryStore.
+	 * configures (standard or experimental policies with physical costing, and experimental with Frontier) and on both
+	 * engines, without a value supplied through the query API, and compares each result with the MemoryStore.
 	 */
 	@Test
 	void everyPipelineAgreesWithTheMemoryStore(@TempDir Path dataDir) {
@@ -362,15 +367,6 @@ class LmdbReflexivePathTest {
 				valuesBeforeOptionalStar);
 		// The same star path written with two query variables. ReflexiveStarPathOptimizer never touches it.
 		String namedEndpoints = "SELECT ?s WHERE { VALUES ?s { :a :missing } ?s :p* ?o FILTER sameTerm(?s, ?o) }";
-		String varintDefect = "Negative value can not be encoded as varint";
-		// The one combination that does not return the rows of the MemoryStore: it throws. This is a defect of the
-		// native engine that does not depend on the rewrite. The native path cursor is started from :missing, a term
-		// the store has no id for, and fails when it writes that id into an index key. It gets there whenever a star
-		// path is left in the plan below such a row. Here one is left: on the sketch pipeline isIRI(?s) is merged
-		// into the sameTerm filter before the rewrite runs, and the rewrite declines a filter that holds more than
-		// the comparison. The named-endpoints query below shows the same exception where the rewrite has nothing to
-		// recognise, on every native pipeline.
-		Set<String> nativePathCursorThrows = Set.of("sketch-native | " + valuesBeforeOptionalStar);
 		var memory = new SailRepository(new MemoryStore());
 		Map<String, SailRepository> stores = new LinkedHashMap<>();
 		try {
@@ -385,7 +381,6 @@ class LmdbReflexivePathTest {
 					planWithThePipeline(store, pipeline, name);
 				}
 			}
-			Set<String> pinnedSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
 				List<String> expected = rows(memory, select, null);
@@ -394,16 +389,6 @@ class LmdbReflexivePathTest {
 				}
 				for (Map.Entry<String, SailRepository> store : stores.entrySet()) {
 					String key = store.getKey() + " | " + select;
-					if (nativePathCursorThrows.contains(key)) {
-						pinnedSeen.add(key);
-						IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-								() -> rows(store.getValue(), select, null), key);
-						assertTrue(thrown.getMessage().startsWith(varintDefect), () -> key + ": " + thrown);
-						String plan = plan(store.getValue(), select);
-						assertTrue(plan.contains("ArbitraryLengthPath") && !plan.contains("ZeroLengthPath"),
-								() -> key + "\n" + plan);
-						continue;
-					}
 					try {
 						List<String> actual = rows(store.getValue(), select, null);
 						if (!expected.equals(actual)) {
@@ -414,12 +399,9 @@ class LmdbReflexivePathTest {
 					}
 				}
 			}
-			assertEquals(nativePathCursorThrows, pinnedSeen);
 			assertEquals(List.of(), mismatches);
 
-			// The control. With two query variables there is nothing for the rewrite to recognise, and the star path
-			// stays in every plan. The generic engine returns the rows of the MemoryStore on all three pipelines, and
-			// the native engine throws the same exception on all three.
+			// With distinct endpoint variables, the physical path still has to handle a store-absent seed.
 			List<String> expected = rows(memory, namedEndpoints, null);
 			assertEquals(List.of("{s=urn:ref:a}"), expected);
 			for (Map.Entry<String, SailRepository> store : stores.entrySet()) {
@@ -427,13 +409,7 @@ class LmdbReflexivePathTest {
 				String plan = plan(store.getValue(), namedEndpoints);
 				assertTrue(plan.contains("ArbitraryLengthPath") && !plan.contains("ZeroLengthPath"),
 						() -> key + "\n" + plan);
-				if (store.getKey().endsWith("-native")) {
-					IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-							() -> rows(store.getValue(), namedEndpoints, null), key);
-					assertTrue(thrown.getMessage().startsWith(varintDefect), () -> key + ": " + thrown);
-				} else {
-					assertEquals(expected, rows(store.getValue(), namedEndpoints, null), key);
-				}
+				assertEquals(expected, rows(store.getValue(), namedEndpoints, null), key);
 				// Started only from :a, a term of the store, the same path returns the same row on both engines.
 				assertEquals(expected, rows(store.getValue(), namedEndpoints.replace(":a :missing", ":a"), null), key);
 			}
@@ -469,22 +445,28 @@ class LmdbReflexivePathTest {
 	}
 
 	/**
-	 * The zero-length path replaces the filtered star path where the join planner put it; it must not move the join.
-	 * With more than a hundred instances of the type, a planner that saw the zero-length path would put it first (its
-	 * estimate is a constant), and then every statement of the store is scanned to enumerate the nodes. Run for the
-	 * standard pipeline, the experimental pipeline without sketches and the sketch pipeline, on both engines.
-	 * <p>
-	 * The sketch rows pin today's plan only. The sketch planner rejects a zero-length path factor and falls back to an
-	 * order in which the statement pattern wins structurally, so those rows are green wherever the rewrite sits. On the
-	 * sketch pipeline the position of the rewrite is enforced by
-	 * {@link #pipelinesRunTheRewriteDirectlyAfterTheirJoinOptimizer()} and {@link LmdbOptimizerPipelineTest}.
-	 * <p>
-	 * In the planner's position the zero-length path also keeps the planner's estimates for the filtered star path, so
-	 * that explain and every later cost reader see them instead of the constant the statistics return for a zero-length
-	 * path between two variables.
+	 * A selective type statement should bind the reflexive path's endpoint before the join opens it. The rewritten path
+	 * stays in that chosen position, and the same typed result bag is returned on both engines with physical bounds and
+	 * with Frontier statistics.
 	 */
 	@Test
 	void typePatternLeadsTheJoinWithTheReflexiveStar(@TempDir Path dataDir) {
+		assertTypePatternLeadsTheJoin(dataDir);
+	}
+
+	/**
+	 * The same order by price alone. The default search may stop at its first complete plan when the query is cheap to
+	 * run, and that plan keeps the written order of a group that holds a path; with the search run to its end, every
+	 * pipeline and both engines open the type statement first because the path with both endpoints free is priced with
+	 * the nodes of the store.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void typePatternLeadsTheJoinWithTheReflexiveStarWhenTheSearchRunsToItsEnd(@TempDir Path dataDir) {
+		assertTypePatternLeadsTheJoin(dataDir);
+	}
+
+	private void assertTypePatternLeadsTheJoin(Path dataDir) {
 		IRI type = source.vf.createIRI("urn:ref:Type");
 		List<Statement> data = new ArrayList<>();
 		List<String> typed = new ArrayList<>();
@@ -503,20 +485,7 @@ class LmdbReflexivePathTest {
 		}
 		typed.sort(null);
 
-		// What each planner gives the star operand of this join. All of them start from the store's statistics.
-		// EvaluationStatistics values an arbitrary-length path at twice the pattern "?s ?anyPredicate ?alias", which
-		// LMDB estimates at the 1610 statements of the store (400 type, 10 :p and 1200 :q), and the sameTerm filter on
-		// the path has no learned or sketched selectivity, so it keeps every row: 3220.
-		// - QueryJoinOptimizer and its LMDB subclasses (the standard and the experimental stores) stamp that
-		// cardinality on the join argument. Its cost is (rows + 5) to the power of the share of its variables that are
-		// still unbound, which is one of two once the type pattern has bound ?s.
-		// - LmdbSketchJoinOptimizer (the sketch stores) annotates the finished tree: the star path with the 3220 rows
-		// of the statistics, and the filter with those rows times a pass ratio of 1. The filter's work is the 3220
-		// rows of the path plus the 3220 rows that pass through the filter. The planner records the work, its own name
-		// and the source of the estimate as planned metrics, and those stay with the estimate.
 		assertEquals(1610, data.size());
-		double starOperandRows = 3220;
-		String starOperand = "SELECT ?s WHERE { ?s a :Type . ?s :p* ?s }";
 
 		List<String> violations = new ArrayList<>();
 		List<String> plans = new ArrayList<>();
@@ -531,24 +500,7 @@ class LmdbReflexivePathTest {
 						connection.add(data);
 					}
 					planWithThePipeline(store, pipeline, name);
-					boolean sketch = pipeline.equals("sketch");
-					EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
-					assertEquals(starOperandRows, statistics.getCardinality(filteredStarPath(starOperand)), name);
 					try (SailRepositoryConnection connection = repository.getConnection()) {
-						// A reflexive star that is the whole group is no join argument. The sketch planner annotates
-						// it all the same, with the same numbers. QueryJoinOptimizer and its subclasses leave that
-						// filter without an estimate, so on the standard and the experimental stores the zero-length
-						// path has none to keep: nothing is asserted about it there.
-						if (sketch) {
-							GenericPlanNode wholeGroup = firstNode(
-									connection.prepareTupleQuery("PREFIX : <urn:ref:> SELECT ?s WHERE { ?s :p* ?s }")
-											.explain(Explanation.Level.Optimized)
-											.toGenericPlanNode(),
-									"ZeroLengthPath");
-							assertNotNull(wholeGroup, name);
-							assertEquals(starOperandRows, wholeGroup.getResultSizeEstimate(), name);
-							assertEquals(2 * starOperandRows, wholeGroup.getCostEstimate(), name);
-						}
 						for (String query : List.of(
 								"PREFIX : <urn:ref:> SELECT ?s WHERE { ?s a :Type . ?s :p* ?s }",
 								"PREFIX : <urn:ref:> SELECT DISTINCT ?s WHERE { ?s :p* ?s . ?s a :Type }")) {
@@ -563,22 +515,12 @@ class LmdbReflexivePathTest {
 								violations.add(name + " | " + query + " | join arguments " + order);
 								plans.add(name + " | " + query + "\n" + plan);
 							} else {
-								// The zero-length path keeps what the planner estimated for the filtered star path.
 								GenericPlanNode zeroLengthPath = join.getPlans().get(1);
 								String context = name + " | " + query + "\n" + plan;
-								assertEquals(starOperandRows, zeroLengthPath.getResultSizeEstimate(), context);
-								assertEquals(sketch ? 2 * starOperandRows : Math.pow(starOperandRows + 5, 0.5),
-										zeroLengthPath.getCostEstimate(), context);
-								assertEquals(
-										sketch ? Map.of(TelemetryMetricNames.PLANNED_WORK_ROWS, 2 * starOperandRows)
-												: Map.of(),
-										orEmpty(zeroLengthPath.getDoubleMetricsPlanned()), context);
-								assertEquals(
-										sketch ? Map.of(TelemetryMetricNames.PLANNER_ID, "lmdb-sketch",
-												TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE, "lmdb-synthetic")
-												: Map.of(),
-										orEmpty(zeroLengthPath.getStringMetricsPlanned()), context);
-								assertEquals(Map.of(), orEmpty(zeroLengthPath.getLongMetricsPlanned()), context);
+								assertTrue(Double.isFinite(zeroLengthPath.getResultSizeEstimate())
+										&& zeroLengthPath.getResultSizeEstimate() >= 0.0d, context);
+								assertTrue(Double.isFinite(zeroLengthPath.getCostEstimate())
+										&& zeroLengthPath.getCostEstimate() >= 0.0d, context);
 							}
 							List<String> rows = new ArrayList<>();
 							try (TupleQueryResult result = tupleQuery.evaluate()) {
@@ -599,13 +541,12 @@ class LmdbReflexivePathTest {
 	}
 
 	/**
-	 * In every LMDB pipeline the rewrite is the first optimizer after the one join optimizer, so the join is ordered
-	 * without it, and everything that reads the finished plan (the DISTINCT order marker, the ORDER BY and DISTINCT
-	 * witness passes) runs after it.
+	 * Generic planning preserves the selected position when lowering a reflexive path. Packed native planning lowers it
+	 * before pricing the executable operator. Final consumers always run after lowering.
 	 */
 	@Test
-	void pipelinesRunTheRewriteDirectlyAfterTheirJoinOptimizer() {
-		EvaluationStatistics sketchesReady = new EvaluationStatistics() {
+	void pipelinesPlaceReflexiveRewriteAtThePlanningBoundary() {
+		EvaluationStatistics joinEvidenceAvailable = new EvaluationStatistics() {
 			@Override
 			public boolean supportsJoinEstimation() {
 				return true;
@@ -615,15 +556,15 @@ class LmdbReflexivePathTest {
 		for (QueryExecutionPolicy policy : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
 			StrictEvaluationStrategy pipelineStrategy = new StrictEvaluationStrategy(source, null);
 			pipelineStrategy.setQueryExecutionPolicy(policy);
-			for (EvaluationStatistics statistics : List.of(new EvaluationStatistics(), sketchesReady)) {
+			for (EvaluationStatistics statistics : List.of(new EvaluationStatistics(), joinEvidenceAvailable)) {
 				for (boolean[] flags : new boolean[][] { { false, false }, { true, false }, { false, true } }) {
 					boolean nativeEngine = flags[0];
 					boolean stableOrderDistinct = flags[1];
 					for (QueryOptimizerPipeline pipeline : List.of(
 							new LmdbStandardQueryOptimizerPipeline(pipelineStrategy, source, statistics, nativeEngine,
 									stableOrderDistinct),
-							new LmdbQueryOptimizerPipeline(pipelineStrategy, source, statistics, nativeEngine,
-									stableOrderDistinct))) {
+							new LmdbQueryOptimizerPipeline(pipelineStrategy, source, statistics, false,
+									nativeEngine))) {
 						List<QueryOptimizer> optimizers = new ArrayList<>();
 						pipeline.getOptimizers().forEach(optimizer -> {
 							if (!(optimizer instanceof ParentReferenceChecker)) {
@@ -631,26 +572,28 @@ class LmdbReflexivePathTest {
 							}
 						});
 						String description = pipeline.getClass().getSimpleName() + " experimental="
-								+ policy.experimentalQueryOptimizations() + " sketchesReady="
+								+ policy.experimentalQueryOptimizations() + " joinEvidenceAvailable="
 								+ statistics.supportsJoinEstimation() + " native=" + nativeEngine + " stableOrder="
 								+ stableOrderDistinct + " " + optimizers.stream()
 										.map(optimizer -> optimizer.getClass().getSimpleName())
 										.toList();
 						List<QueryOptimizer> joinOptimizers = optimizers.stream()
 								.filter(optimizer -> optimizer instanceof QueryJoinOptimizer
-										|| optimizer instanceof LmdbSketchJoinOptimizer)
+										|| optimizer instanceof LmdbCascadesOptimizer)
 								.toList();
 						assertEquals(1, joinOptimizers.size(), description);
 						int rewrite = indexOf(optimizers, ReflexiveStarPathOptimizer.class);
-						assertEquals(optimizers.indexOf(joinOptimizers.get(0)) + 1, rewrite, description);
+						boolean packed = pipeline instanceof LmdbQueryOptimizerPipeline;
+						int adjacent = packed && nativeEngine ? -1 : 1;
+						assertEquals(optimizers.indexOf(joinOptimizers.get(0)) + adjacent, rewrite, description);
 						assertEquals(rewrite, lastIndexOf(optimizers, ReflexiveStarPathOptimizer.class), description);
 						assertTrue(indexOf(optimizers, SameTermFilterOptimizer.class) < rewrite, description);
 
 						int marker = indexOf(optimizers, LmdbDistinctOrderMarkingOptimizer.class);
-						assertEquals(stableOrderDistinct, marker >= 0, description);
-						if (stableOrderDistinct) {
+						assertEquals(packed ? !nativeEngine : stableOrderDistinct, marker >= 0, description);
+						if (marker >= 0) {
 							assertTrue(marker > rewrite, description);
-							if (policy.experimentalQueryOptimizations()) {
+							if (packed || policy.experimentalQueryOptimizations()) {
 								assertEquals(rewrite + 1, marker, description);
 							}
 						}
@@ -666,14 +609,9 @@ class LmdbReflexivePathTest {
 				}
 			}
 		}
-		// LmdbQueryOptimizerPipeline plans with LmdbSketchJoinOptimizer under the experimental policy (2 statistics x 3
-		// flag pairs) and hands the other 6 combinations to the standard pipeline. The standard pipeline keeps
-		// QueryJoinOptimizer without the experimental policy (its own 6 and the 6 handed over) and, under that policy,
-		// when sketches are ready and no stable order is asked for (2 engines). Under the experimental policy a stable
-		// DISTINCT order takes the anchor optimizer (2 statistics), and no sketches and no stable order the index-aware
-		// one (2 engines).
-		assertEquals(Map.of("QueryJoinOptimizer", 14, "LmdbSketchJoinOptimizer", 6, "LmdbDistinctAnchorJoinOptimizer",
-				2, "LmdbIndexAwareJoinOptimizer", 2), joinOptimizerClasses);
+		// The packed pipeline always owns its join. Standard planning selects its join optimizer from the policy.
+		assertEquals(Map.of("QueryJoinOptimizer", 8, "LmdbCascadesOptimizer", 12,
+				"LmdbDistinctAnchorJoinOptimizer", 2, "LmdbIndexAwareJoinOptimizer", 2), joinOptimizerClasses);
 	}
 
 	private static int indexOf(List<QueryOptimizer> optimizers, Class<? extends QueryOptimizer> type) {
@@ -709,28 +647,6 @@ class LmdbReflexivePathTest {
 		return null;
 	}
 
-	private static <K, V> Map<K, V> orEmpty(Map<K, V> metrics) {
-		return metrics == null ? Map.of() : metrics;
-	}
-
-	/** The parser's tree for the reflexive star of the query: the sameTerm filter over the star path. */
-	private static Filter filteredStarPath(String select) {
-		List<Filter> filters = new ArrayList<>();
-		QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, "PREFIX : <urn:ref:> " + select, null)
-				.getTupleExpr()
-				.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-					@Override
-					public void meet(Filter filter) {
-						if (filter.getArg() instanceof ArbitraryLengthPath) {
-							filters.add(filter);
-						}
-						super.meet(filter);
-					}
-				});
-		assertEquals(1, filters.size(), select);
-		return filters.get(0);
-	}
-
 	private static String plan(SailRepository repository, String select) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			return connection.prepareTupleQuery("PREFIX : <urn:ref:> " + select)
@@ -739,34 +655,31 @@ class LmdbReflexivePathTest {
 		}
 	}
 
-	private static final List<String> PIPELINES = List.of("standard", "experimental", "sketch");
+	private static final List<String> PIPELINES = List.of("standard", "experimental", "frontier");
 
-	/**
-	 * A store that plans with the named pipeline: "standard" is {@link LmdbStandardQueryOptimizerPipeline} without the
-	 * experimental optimizations, "experimental" is the same pipeline with them and without sketches, and "sketch" is
-	 * {@link LmdbQueryOptimizerPipeline} once {@link #planWithThePipeline} has built the sketches.
-	 */
+	/** Store profiles exercise both query policies with physical costing and the experimental Frontier profile. */
 	private static LmdbStore store(Path dataDir, String pipeline, boolean nativeEvaluation) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(nativeEvaluation)
-				.setSketchEstimatorEnabled(pipeline.equals("sketch"));
+				.setFrontierEstimatorMode(frontierMode(pipeline));
 		config.setExperimentalQueryOptimizations(!pipeline.equals("standard"));
 		return new LmdbStore(dataDir.toFile(), config);
 	}
 
-	/** To be called once the data is loaded: builds the sketches of a sketch store from it. */
 	private static void planWithThePipeline(LmdbStore store, String pipeline, String name) {
-		boolean sketch = pipeline.equals("sketch");
-		if (sketch) {
-			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking(), name);
+		LmdbGcTestMaintenance.awaitPostReady(store);
+		if (frontierMode(pipeline) == FrontierEstimatorMode.AUTHORITATIVE) {
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability(), name);
 		}
-		assertEquals(sketch, store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation(), name);
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
+				.getEvaluationStatistics();
+		assertEquals(frontierMode(pipeline), statistics.estimatorRuntime().frontierSettings().mode(), name);
 		assertEquals(!pipeline.equals("standard"), store.getQueryExecutionPolicy().experimentalQueryOptimizations(),
 				name);
+	}
+
+	private static FrontierEstimatorMode frontierMode(String profile) {
+		return profile.equals("frontier") ? FrontierEstimatorMode.AUTHORITATIVE : FrontierEstimatorMode.OFF;
 	}
 
 	private static Sail lmdb(Path dataDir, boolean nativeEvaluation) {

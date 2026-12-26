@@ -1,0 +1,40 @@
+S0/S1 proof: S0 TupleExprs sha 54522b6cd75f492c2bcff72981329600045c0fd9194a75007c6f45761bf16cea; S1 959f1d952e955b5c7879f6442064802c9f1e34a562d87f33791f3180ca2cb099
+complement: 829 classes (complement.txt), 11 batches of <=80; excluded LmdbStoreMultiRepoTest (OOM) and QueryBenchmarkTest (fork timeout)
+## b01 cases 709 {'PASS/PASS': 708, 'FAIL/FAIL': 1}
+## b02 cases 637 {'PASS/PASS': 620, 'FAIL/FAIL': 17}
+## b03 cases 804 {'PASS/PASS': 764, 'FAIL/FAIL': 22, 'SKIP/SKIP': 16, 'green->red': 2}
+## b04 cases 696 {'PASS/PASS': 683, 'FAIL/FAIL': 11, 'red->green': 2}
+## b05 cases 747 {'PASS/PASS': 697, 'FAIL/FAIL': 39, 'SKIP/SKIP': 11}
+## b06 cases 824 {'FAIL/FAIL': 59, 'SKIP/SKIP': 6, 'PASS/PASS': 757, 'green->red': 2}
+## b07 cases 848 {'PASS/PASS': 806, 'FAIL/FAIL': 42}
+## b08 cases 841 {'PASS/PASS': 794, 'red->green': 2, 'green->red': 3, 'SKIP/SKIP': 3, 'FAIL/FAIL': 39}
+## b09 cases 1333 {'PASS/PASS': 1318, 'FAIL/FAIL': 14, 'SKIP/SKIP': 1}
+## b10 cases 1051 {'PASS/PASS': 1033, 'SKIP/SKIP': 5, 'green->red': 1, 'FAIL/FAIL': 12}
+## b11 cases 449 {'PASS/PASS': 447, 'FAIL/FAIL': 1, 'SKIP/SKIP': 1}
+TOTAL cases 8939 {'PASS/PASS': 8627, 'FAIL/FAIL': 257, 'SKIP/SKIP': 43, 'green->red': 8, 'red->green': 4}
+  b03 GREEN->RED LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel
+  b03 GREEN->RED LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[12]
+  b04 RED->GREEN LmdbExplicitRetirementFailureTest#failedRollbackStillSettlesTheExactNativeOwner(String, String, Path)[3]
+  b04 RED->GREEN LmdbFilterReadContextIdentityTest#actualEntryParameterRolesSurviveEmptyOptimizationMappingAndContextCopies
+  b06 GREEN->RED LmdbNoneStreamingIngestionTest#admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]
+  b06 GREEN->RED LmdbOperatorFeedbackPlanningTest#secondPlanUsesLeftJoinOperatorFeedbackForBoundOptionalFanout(File)
+  b08 RED->GREEN LmdbRdfTermDomainStartupCapacityTest#domainEnabledEmptyStartupAcceptsSmallAutoGrowCapacity(long, Path)[1]
+  b08 GREEN->RED LmdbRdfTermDomainStartupCapacityTest#startupRebuildRetriesAnUnjournaledCommitAsOneCompleteOperation(boolean, Path)[2]
+  b08 RED->GREEN LmdbResourceDatasetCompositionTest#resourceAndExplicitEmptyQueriesKeepTheirDomainAfterCacheRefresh(boolean, Path)[2]
+  b08 GREEN->RED LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1]
+  b08 GREEN->RED LmdbSailStoreCloseTest#closeDrainsRunningScheduledPersistBeforeClosingEstimator(File)
+  b10 GREEN->RED SailSourceModelTest#testGetStatements_SingleLiteral
+
+RERUNS
+GREEN->RED unstable      ['FAIL', 'PASS', 'FAIL', 'PASS'] b03 LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel
+GREEN->RED unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b03 LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[12]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b04 LmdbExplicitRetirementFailureTest#failedRollbackStillSettlesTheExactNativeOwner(String, String, Path)[3]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'FAIL'] b04 LmdbFilterReadContextIdentityTest#actualEntryParameterRolesSurviveEmptyOptimizationMappingAndContextCopies
+GREEN->RED unstable      ['PASS', 'FAIL', 'PASS', 'PASS'] b06 LmdbNoneStreamingIngestionTest#admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]
+GREEN->RED unstable      ['FAIL', 'FAIL', 'FAIL', 'FAIL'] b06 LmdbOperatorFeedbackPlanningTest#secondPlanUsesLeftJoinOperatorFeedbackForBoundOptionalFanout(File)
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b08 LmdbRdfTermDomainStartupCapacityTest#domainEnabledEmptyStartupAcceptsSmallAutoGrowCapacity(long, Path)[1]
+GREEN->RED unstable      ['FAIL', 'FAIL', 'PASS', 'PASS'] b08 LmdbRdfTermDomainStartupCapacityTest#startupRebuildRetriesAnUnjournaledCommitAsOneCompleteOperation(boolean, Path)[2]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b08 LmdbResourceDatasetCompositionTest#resourceAndExplicitEmptyQueriesKeepTheirDomainAfterCacheRefresh(boolean, Path)[2]
+GREEN->RED unstable      ['FAIL', 'PASS', 'PASS', 'PASS'] b08 LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1]
+GREEN->RED unstable      ['FAIL', 'PASS', 'FAIL', 'PASS'] b08 LmdbSailStoreCloseTest#closeDrainsRunningScheduledPersistBeforeClosingEstimator(File)
+GREEN->RED unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b10 SailSourceModelTest#testGetStatements_SingleLiteral

@@ -77,7 +77,8 @@ record AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin,
 		long mask = row.boundMask();
 		SlotPlan[] order;
 		if (input instanceof MultiJoinPlan multi) {
-			order = multi.derivedPlanForLowering(row, mask).order;
+			// The order the kernel lowering derives: a neutral range order is applied to its input beforehand.
+			order = multi.derivedPlanForLowering(row, mask, false).order;
 		} else if (input instanceof JoinPlan join) {
 			order = new SlotPlan[] { join.left, join.right };
 		} else {

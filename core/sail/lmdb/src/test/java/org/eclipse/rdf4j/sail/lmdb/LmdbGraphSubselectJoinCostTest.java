@@ -285,6 +285,33 @@ class LmdbGraphSubselectJoinCostTest {
 		}
 	}
 
+	/**
+	 * A plan taken from the plan cache must be executed like the one it was copied from. The join decides between
+	 * hashing the subselects and probing them from the row counts of the selected graphs, which it can only take from
+	 * {@code VALUES} rows whose source is marked as repeatable.
+	 */
+	@ParameterizedTest
+	@EnumSource(Form.class)
+	void aCachedPlanDoesNotReevaluateTheSubselectsEither(Form form) {
+		boolean cached = false;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (int attempt = 0; attempt < 5; attempt++) {
+				int run = attempt;
+				Explanation explanation = prepare(connection, form, GraphAlgebraMode.GRAPH)
+						.explain(Explanation.Level.Executed);
+				cached |= explanation.toString().contains("optimizer.pipelinePlanCacheHit=true");
+				List<GenericPlanNode> selections = new ArrayList<>();
+				collectSelectedGraphs(explanation.toGenericPlanNode(), selections);
+				assertThat(selections).as("VALUES of ?g1 and ?g2 in run %d:%n%s", run, explanation)
+						.hasSize(2)
+						.allSatisfy(values -> assertThat(values.getResultSizeActual())
+								.as("selected graphs read in run %d, plan:%n%s", run, explanation)
+								.isEqualTo(SELECTED_GRAPHS));
+			}
+		}
+		assertThat(cached).as("one of the runs must have used the plan cache").isTrue();
+	}
+
 	@ParameterizedTest
 	@EnumSource(Form.class)
 	void legacyModeEvaluatesSubselectsOnce(Form form) {
@@ -329,6 +356,16 @@ class LmdbGraphSubselectJoinCostTest {
 		assertThat(kindOpens)
 				.as("summed openCountActual of ex:kind patterns (bound %d), plan:%n%s", kindBound, explanation)
 				.isBetween(1L, kindBound);
+	}
+
+	private static void collectSelectedGraphs(GenericPlanNode node, List<GenericPlanNode> found) {
+		if (node.getType().startsWith("BindingSetAssignment")
+				&& (node.getType().contains("g1=") || node.getType().contains("g2="))) {
+			found.add(node);
+		}
+		if (node.getPlans() != null) {
+			node.getPlans().forEach(child -> collectSelectedGraphs(child, found));
+		}
 	}
 
 	private static long openCount(List<GenericPlanNode> patterns, String predicate) {

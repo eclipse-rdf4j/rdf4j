@@ -96,7 +96,15 @@ public final class LmdbQueryMemoryManager {
 		if (additionalBytes > perQueryMaxBytes || additionalBytes > maxBytes) {
 			return false;
 		}
-		while (!fits(query, additionalBytes)) {
+		while (true) {
+			// Reclaimers may close the requesting ledger or the reservation being grown reentrantly.
+			if (query.closed || (excluded != null && excluded.closed)) {
+				return false;
+			}
+			if (fits(query, additionalBytes)) {
+				// Keep the admission decision tied to an open requester at the success boundary.
+				return !query.closed && (excluded == null || !excluded.closed);
+			}
 			boolean queryLimitExceeded = additionalBytes > perQueryMaxBytes - query.regularUsedBytes();
 			QueryLedger requiredOwner = queryLimitExceeded ? query : null;
 			if (evictOneCache(requiredOwner)) {
@@ -107,12 +115,12 @@ public final class LmdbQueryMemoryManager {
 				return false;
 			}
 			if (candidate.reclaim()) {
+				// Settle a successful callback before checking whether its caller closed the requester.
 				candidate.releaseAll();
 			} else {
 				candidate.disableReclamation();
 			}
 		}
-		return true;
 	}
 
 	private boolean evictOneCache(QueryLedger requiredOwner) {
@@ -235,6 +243,17 @@ public final class LmdbQueryMemoryManager {
 		private long overflowUsedBytes;
 		private boolean closed;
 
+		/** One aggregate owner's lifecycle is serialized by the same authority as its byte claims. */
+		public AggregateReservation openAggregateReservation() {
+			return new AggregateReservation(this, false);
+		}
+
+		/** An aggregate owner whose claims use the completed-result allowance and never reclaim other reservations. */
+		@InternalUseOnly
+		public AggregateReservation openCompletedResultAggregateReservation() {
+			return new AggregateReservation(this, true);
+		}
+
 		public Reservation reserve(long bytes, Reclaimable reclaimable) {
 			return reserve(bytes, reclaimable, false);
 		}
@@ -251,6 +270,10 @@ public final class LmdbQueryMemoryManager {
 			}
 			synchronized (LmdbQueryMemoryManager.this) {
 				if (closed || !(onlyAvailable ? fits(this, bytes) : makeRoom(this, bytes, null))) {
+					return null;
+				}
+				// A reclaimer may close this ledger reentrantly while makeRoom is running.
+				if (closed) {
 					return null;
 				}
 				Reservation reservation = new Reservation(this, bytes, reclaimable);
@@ -324,6 +347,122 @@ public final class LmdbQueryMemoryManager {
 				closed = true;
 				for (Reservation reservation : reservations.toArray(Reservation[]::new)) {
 					reservation.releaseAll();
+				}
+			}
+		}
+	}
+
+	/**
+	 * Growable aggregate allocation with terminal owner semantics. All state shares the manager monitor, including
+	 * reentrant reclamation, so no aggregate monitor can invert the manager's lock order. Explicit aggregate/ledger
+	 * closure makes later cleanup releases harmless; spending an open owner's claim does not waive over-release.
+	 */
+	@Experimental
+	public final class AggregateReservation implements AutoCloseable {
+		private final QueryLedger owner;
+		private final boolean completedResult;
+		private Reservation reservation;
+		private boolean closed;
+
+		private AggregateReservation(QueryLedger owner, boolean completedResult) {
+			this.owner = owner;
+			this.completedResult = completedResult;
+		}
+
+		public boolean tryReserve(long bytes) {
+			return tryReserve(bytes, false);
+		}
+
+		/** Admits optional state from free regular memory only, without reclaiming another owner's state. */
+		@InternalUseOnly
+		public boolean tryReserveIfAvailable(long bytes) {
+			return tryReserve(bytes, true);
+		}
+
+		private boolean tryReserve(long bytes, boolean onlyAvailable) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("allocation size must not be negative");
+			}
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (closed || owner.closed) {
+					return false;
+				}
+				if (bytes == 0L) {
+					return true;
+				}
+				Reservation claim = reservation;
+				if (claim == null) {
+					// A zero-byte anchor gives every fallible growth one stable identity. Reentrant owner
+					// close retires that anchor, so the existing post-reclaimer growth fence rejects it.
+					// Optional state never spends the completed-result allowance, so its claim is a regular one.
+					claim = completedResult && !onlyAvailable ? owner.reserveCompletedResult(0L)
+							: owner.reserve(0L, null, onlyAvailable);
+					if (claim == null) {
+						return false;
+					}
+					reservation = claim;
+				}
+				return onlyAvailable ? claim.tryGrowIfAvailable(bytes) : claim.tryGrow(bytes);
+			}
+		}
+
+		/** Grows an active claim from free regular memory only; an owner without a claim is refused. */
+		@InternalUseOnly
+		public boolean tryGrowIfAvailable(long bytes) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("allocation size must not be negative");
+			}
+			synchronized (LmdbQueryMemoryManager.this) {
+				return !closed && !owner.closed && reservation != null && reservation.tryGrowIfAvailable(bytes);
+			}
+		}
+
+		/** Registers optional state charged to the current claim; without a live claim there is nothing to evict. */
+		@InternalUseOnly
+		public void evictCacheOnPressure(LongSupplier discard) {
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (!closed && !owner.closed && reservation != null) {
+					reservation.evictCacheOnPressure(discard);
+				}
+			}
+		}
+
+		/** Bytes this owner currently holds; zero once it is spent, closed or reclaimed. */
+		public long bytes() {
+			synchronized (LmdbQueryMemoryManager.this) {
+				return closed || reservation == null ? 0L : reservation.bytes();
+			}
+		}
+
+		public void release(long bytes) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("released size must not be negative");
+			}
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (bytes == 0L || closed || owner.closed) {
+					return;
+				}
+				// An open owner with no claim is spent, not terminally closed. This distinction must be
+				// checked under the same monitor as a reclaimer and the waiting release.
+				if (reservation == null) {
+					throw new IllegalArgumentException("Cannot release more bytes than reserved");
+				}
+				reservation.release(bytes);
+				if (reservation.closed) {
+					reservation = null;
+				}
+			}
+		}
+
+		@Override
+		public void close() {
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (!closed) {
+					closed = true;
+					if (reservation != null) {
+						reservation.releaseAll();
+						reservation = null;
+					}
 				}
 			}
 		}
@@ -405,6 +544,10 @@ public final class LmdbQueryMemoryManager {
 					bytes = newBytes;
 				} else {
 					if (!makeRoom(owner, additionalBytes, this)) {
+						return false;
+					}
+					// Reclaimers can close this reservation or its owner before makeRoom returns.
+					if (closed || owner.closed) {
 						return false;
 					}
 					long newBytes = Math.addExact(bytes, additionalBytes);

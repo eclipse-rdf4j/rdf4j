@@ -234,8 +234,8 @@ class LmdbStoreModelLifecycleIT {
 		}
 
 		@Override
-		LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator) throws IOException {
-			lastSpill = super.createOverflowStore(directory, useSketchBasedJoinEstimator);
+		LmdbSailStore createOverflowStore(File directory) throws IOException {
+			lastSpill = super.createOverflowStore(directory);
 			spillDirectories.add(directory);
 			return lastSpill;
 		}

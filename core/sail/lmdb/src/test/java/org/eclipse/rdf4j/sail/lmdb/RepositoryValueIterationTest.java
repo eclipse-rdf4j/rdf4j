@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,8 +27,10 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -36,12 +39,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleTripleTerm;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.features.SailResultValueExtractor;
@@ -50,8 +58,122 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class RepositoryValueIterationTest {
+
+	private enum CancellationOutcome {
+		ACCEPTED,
+		DECLINED,
+		FAILED
+	}
+
+	@Test
+	void repositorySnapshotRetainsCompactMappingFromOriginCarrier(@TempDir File directory) throws IOException {
+		Value value = SimpleValueFactory.getInstance().createIRI("urn:compact:source");
+		var layout = new MapBindingSet.CompactLayout(new String[] { "value" });
+		MapBindingSet mapping = layout.snapshot(new Value[] { value }, 1);
+		BindingSet row = BindingSetOrigin.produced(mapping, Set.of("value"));
+		var source = new CloseableIteratorIteration<>(List.of(row).iterator());
+		try (ObservedValues store = new ObservedValues(directory);
+				var result = new RepositoryValueIteration<>(source, SailResultValueExtractor.BINDING_SETS, store,
+						null, ignored -> {
+						})) {
+			MapBindingSet snapshot = assertInstanceOf(MapBindingSet.class, result.next());
+			assertNotNull(snapshot.compactSnapshot());
+			assertSame(value, snapshot.getValue("value"));
+			assertFalse(BindingSetOrigin.isTrackedInput(snapshot));
+			assertTrue(BindingSetOrigin.of(row).isLocal("value"));
+			snapshot.removeBinding("value");
+			assertSame(value, row.getValue("value"));
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(CancellationOutcome.class)
+	void cancellationCallbackRetainsValueHorizonUntilItExits(CancellationOutcome outcome,
+			@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(directory); var workers = Executors.newSingleThreadExecutor()) {
+			ValueResolutionScope creator = store.openValueResolutionScope();
+			List<Value> values = seed(store, creator, 1);
+			ValueStoreRevision.Lazy earlier = (ValueStoreRevision.Lazy) ((LmdbValue) values.getFirst())
+					.getValueStoreRevision();
+			rotate(store, creator);
+			CountDownLatch entered = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			AtomicInteger sourceCloses = new AtomicInteger();
+			AtomicInteger drains = new AtomicInteger();
+			RuntimeException callbackFailure = new RuntimeException("cancellation callback failed");
+			RuntimeException drainFailure = new RuntimeException("value horizon drain failed");
+
+			class Source implements CloseableIteration<Value>, CooperativeCancellation {
+				@Override
+				public boolean requestCancellation() {
+					entered.countDown();
+					try {
+						assertTrue(release.await(10, TimeUnit.SECONDS));
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						throw new QueryInterruptedException(e);
+					}
+					assertTrue(isEpochProtected(store, earlier),
+							"the value horizon must still be retained inside the callback");
+					if (outcome == CancellationOutcome.FAILED) {
+						throw callbackFailure;
+					}
+					return outcome == CancellationOutcome.ACCEPTED;
+				}
+
+				@Override
+				public boolean hasNext() {
+					return false;
+				}
+
+				@Override
+				public Value next() {
+					throw new NoSuchElementException();
+				}
+
+				@Override
+				public void close() {
+					sourceCloses.incrementAndGet();
+				}
+			}
+
+			try (var result = new RepositoryValueIteration<>(new Source(), SailResultValueExtractor.VALUES, store,
+					null, ignored -> {
+						drains.incrementAndGet();
+						if (outcome == CancellationOutcome.FAILED) {
+							throw drainFailure;
+						}
+					})) {
+				creator.close();
+				var request = workers.submit(result::requestCancellation);
+				try {
+					assertTrue(entered.await(5, TimeUnit.SECONDS));
+					result.close();
+					assertEquals(1, sourceCloses.get(), "close must still signal the source immediately");
+					assertEquals(0, drains.get(), "the admitted callback must retain the value horizon");
+					assertTrue(isEpochProtected(store, earlier));
+				} finally {
+					release.countDown();
+				}
+				if (outcome == CancellationOutcome.FAILED) {
+					ExecutionException error = assertThrows(ExecutionException.class,
+							() -> request.get(5, TimeUnit.SECONDS));
+					assertSame(callbackFailure, error.getCause());
+					assertEquals(List.of(drainFailure), List.of(error.getCause().getSuppressed()));
+				} else {
+					// The iteration itself accepts the request (it stops exposing values at its next poll point), so
+					// the answer does not mirror the source's verdict; upstream's lifetime-monitor design, f0adec73f4.
+					assertTrue(request.get(5, TimeUnit.SECONDS));
+				}
+				assertEquals(1, drains.get(), "the callback exit must drain exactly once");
+				assertFalse(isEpochProtected(store, earlier));
+			}
+		}
+	}
 
 	@Test
 	void timeoutCancelsSourceBeforeDrainingAnAdmittedValueScope(@TempDir File directory) throws Exception {
@@ -496,6 +618,51 @@ class RepositoryValueIterationTest {
 					assertSame(injected, assertThrows(Throwable.class, result::next));
 				}
 				assertTrue(store.readers.stream().allMatch(reader -> reader.isIdle() || reader.isClosed()));
+			}
+		}
+	}
+
+	/** An iteration below the result answers an interrupt with "no more rows"; that is not the end of the result. */
+	@Test
+	void anInterruptThatEndsTheSourceIsNotTheEndOfTheResult(@TempDir File directory) throws Exception {
+		try (ObservedValues store = new ObservedValues(directory);
+				ValueResolutionScope creator = store.openValueResolutionScope()) {
+			List<Value> values = seed(store, creator, 3);
+			var rows = new LookAheadIteration<Value>() {
+				private final Iterator<Value> remaining = values.iterator();
+
+				@Override
+				protected Value getNextElement() {
+					return remaining.hasNext() ? remaining.next() : null;
+				}
+
+				@Override
+				protected void handleClose() {
+				}
+			};
+			var source = new LookAheadIteration<Value>() {
+				private boolean delivered;
+
+				@Override
+				protected Value getNextElement() {
+					if (delivered) {
+						Thread.currentThread().interrupt();
+					}
+					delivered = true;
+					return rows.hasNext() ? rows.next() : null;
+				}
+
+				@Override
+				protected void handleClose() {
+					rows.close();
+				}
+			};
+			try (var result = expose(store, source, null)) {
+				assertSame(values.get(0), result.next());
+				assertThrows(QueryInterruptedException.class, result::hasNext);
+				assertTrue(Thread.currentThread().isInterrupted(), "the interrupt is left for the caller");
+			} finally {
+				Thread.interrupted();
 			}
 		}
 	}

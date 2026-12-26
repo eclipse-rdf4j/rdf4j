@@ -105,7 +105,7 @@ class LmdbNativeMultiValueAccessCostTest {
 		PatternPlan[] alternatives = { pattern(Term.constantSlot(1, 11L), 1_000D),
 				pattern(Term.constantSlot(1, 12L), 10D) };
 		return new Fixture(row, new MultiValuePatternPlan(source, 1, new long[] { 11L, 12L }, alternatives,
-				fallback ? pattern(Term.slot(1), 2_000D) : null));
+				fallback ? pattern(Term.slot(1), 2_000D) : null, false, 0, true));
 	}
 
 	private static PatternPlan pattern(Term predicate, double estimate) {

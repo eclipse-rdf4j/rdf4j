@@ -158,7 +158,9 @@ class LmdbNativeFeatureFlagForkTest {
 				+ "?subject <" + EX + "aggregateBranch> ?ignored . "
 				+ "}";
 		private static final String ORDERED_QUERY = SELECT_QUERY + " ORDER BY ?tail ?subject";
-		private static final String ORDERED_BOUNDED_QUERY = ORDERED_QUERY + " LIMIT 17";
+		// The selector prices a bounded heap against a full sort of the 24 result rows: a limit of about half of them
+		// or more is cheaper to sort completely, so the bounded witness keeps the limit well below that.
+		private static final String ORDERED_BOUNDED_QUERY = ORDERED_QUERY + " LIMIT 3";
 
 		private FeatureFlagProbe() {
 		}

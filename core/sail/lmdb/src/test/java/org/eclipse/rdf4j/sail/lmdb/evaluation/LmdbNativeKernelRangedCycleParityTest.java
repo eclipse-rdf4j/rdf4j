@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -55,7 +56,11 @@ class LmdbNativeKernelRangedCycleParityTest {
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String NS = "urn:ranged-kernel-cycle:";
-	private static final int ROWS = 64;
+	/**
+	 * The packed planner expands a proved integer range of at most MAX_FINITE_ANCHOR_VALUES values into a VALUES anchor
+	 * and drops the FILTER (PackedLogicalRuleProgram); the selected range here is wider, so the FILTER stays a range.
+	 */
+	private static final int ROWS = 3 * PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES;
 	private static final int FIRST = ROWS / 2;
 	private static final String QUERY = "SELECT ?n WHERE { ?x <" + NS + "build> ?n . ?y <" + NS
 			+ "probe> ?n . ?x <" + NS + "link> ?y . FILTER(?n >= " + FIRST + ") }";

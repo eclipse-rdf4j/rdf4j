@@ -473,11 +473,6 @@ public class CreateServletTest {
 						Map.entry("Value hash cache enabled", "true"),
 						Map.entry("Inline literals", "false"),
 						Map.entry("Sketch estimator enabled", "true"),
-						Map.entry("Sketch estimator subject bucket count", "8192"),
-						Map.entry("Sketch estimator predicate bucket count", "128"),
-						Map.entry("Sketch estimator object bucket count", "16384"),
-						Map.entry("Sketch estimator context bucket count", "32"),
-						Map.entry("Sketch estimator context pair sketches enabled", "true"),
 						Map.entry("Sketch estimator throttle every N", "17"),
 						Map.entry("Sketch estimator throttle millis", "3"),
 						Map.entry("Optimizer sampling enabled", "false"),
@@ -504,20 +499,14 @@ public class CreateServletTest {
 		assertThat(rendered.contains(null, VF.createIRI(LMDB, "forceSync"), VF.createLiteral(true))).isTrue();
 		assertThat(rendered.contains(null, VF.createIRI(LMDB, "autoGrow"), VF.createLiteral(false))).isTrue();
 		assertThat(rendered.predicates()).doesNotContain(VF.createIRI(LMDB, "appendMode"));
+		assertThat(rendered.predicates())
+				.noneMatch(predicate -> predicate.getLocalName().startsWith("sketchEstimator"));
 		assertThat(rendered.contains(null, VF.createIRI(CONFIG.NAMESPACE, "sail.defaultQueryEvaluationMode"),
 				VF.createLiteral("STRICT"))).isTrue();
 
 		assertThat(invokeBooleanGetter(sailConfig, "getNoReadahead")).isTrue();
 		assertThat(invokeBooleanGetter(sailConfig, "getValueHashCacheEnabled")).isTrue();
 		assertThat(invokeBooleanGetter(sailConfig, "getInlineLiterals")).isFalse();
-		assertThat(invokeObjectGetter(sailConfig, "getSketchEstimatorEnabled")).isEqualTo(Boolean.TRUE);
-		assertThat(invokeIntGetter(sailConfig, "getSketchEstimatorSubjectBucketCount")).isEqualTo(8192);
-		assertThat(invokeIntGetter(sailConfig, "getSketchEstimatorPredicateBucketCount")).isEqualTo(128);
-		assertThat(invokeIntGetter(sailConfig, "getSketchEstimatorObjectBucketCount")).isEqualTo(16384);
-		assertThat(invokeIntGetter(sailConfig, "getSketchEstimatorContextBucketCount")).isEqualTo(32);
-		assertThat(invokeBooleanGetter(sailConfig, "getSketchEstimatorContextPairSketchesEnabled")).isTrue();
-		assertThat(invokeLongGetter(sailConfig, "getSketchEstimatorThrottleEveryN")).isEqualTo(17L);
-		assertThat(invokeLongGetter(sailConfig, "getSketchEstimatorThrottleMillis")).isEqualTo(3L);
 		assertThat(invokeBooleanGetter(sailConfig, "getOptimizerSamplingEnabled")).isFalse();
 		assertThat(invokeLongGetter(sailConfig, "getOptimizerSamplingMaxMillis")).isEqualTo(9L);
 		assertThat(invokeIntGetter(sailConfig, "getOptimizerSamplingMaxRows")).isEqualTo(11);

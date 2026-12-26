@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.iterator;
 
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -23,6 +24,23 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 
 /** The normal FILTER error, outcome and telemetry contract, owned by one evaluation. */
 public final class FilterCondition {
+
+	/** What the outcomes recorded for the original population are, seen as evidence about the filter. */
+	@InternalUseOnly
+	public enum Evidence {
+		/** The evaluation was cut before they were the whole input or a complete sample: nothing is taught. */
+		NONE,
+		/** The outcomes of a fixed first part of the input, the same in every evaluation over the same data. */
+		SAMPLE,
+		/** The outcomes of every input row. */
+		WHOLE_INPUT
+	}
+
+	/**
+	 * The rows a sample needs before it may say that no row passes. The sample is the first part of the input in its
+	 * own order, and a filter that keeps few rows often keeps none of those.
+	 */
+	private static final long ZERO_PASS_SAMPLE_ROWS = 1024;
 
 	private final Filter filter;
 	private final EvaluationStatistics statistics;
@@ -96,11 +114,17 @@ public final class FilterCondition {
 	}
 
 	public void close() {
+		close(Evidence.WHOLE_INPUT);
+	}
+
+	/** Closes the evaluation and teaches the recorded outcomes as far as they are evidence. */
+	@InternalUseOnly
+	public void close(Evidence evidence) {
 		if (closed) {
 			return;
 		}
 		closed = true;
-		if (recordOutcomes && (recordedPassed > 0 || recordedFiltered > 0)) {
+		if (recordOutcomes && teaches(evidence)) {
 			try {
 				statistics.recordFilterOutcome(filter, recordedPassed, recordedFiltered);
 			} catch (RuntimeException feedbackFailure) {
@@ -108,6 +132,11 @@ public final class FilterCondition {
 			}
 		}
 		if (telemetry) {
+			// This is the measured condition population at its actual gates, independent of static-placement
+			// selectivity feedback and of output consumption tracked by the enclosing operator.
+			filter.setSourceRowsScannedActual(Math.max(0, filter.getSourceRowsScannedActual()) + scanned);
+			filter.setSourceRowsMatchedActual(Math.max(0, filter.getSourceRowsMatchedActual()) + matched);
+			filter.setSourceRowsFilteredActual(Math.max(0, filter.getSourceRowsFilteredActual()) + filtered);
 			add(TelemetryMetricNames.PREDICATE_ERROR_COUNT_ACTUAL, errors);
 			add(TelemetryMetricNames.EXPR_EVAL_COUNT_ACTUAL, evaluations);
 			add(TelemetryMetricNames.EXPR_TRUE_COUNT_ACTUAL, trueCount);
@@ -116,6 +145,14 @@ public final class FilterCondition {
 					Math.max(0, filter.getDoubleMetricActual(TelemetryMetricNames.EXPR_EVAL_TIME_NANOS_ACTUAL))
 							+ evaluationNanos);
 		}
+	}
+
+	private boolean teaches(Evidence evidence) {
+		return switch (evidence) {
+		case NONE -> false;
+		case SAMPLE -> recordedPassed > 0 || recordedFiltered >= ZERO_PASS_SAMPLE_ROWS;
+		case WHOLE_INPUT -> recordedPassed > 0 || recordedFiltered > 0;
+		};
 	}
 
 	private void add(String metric, long value) {

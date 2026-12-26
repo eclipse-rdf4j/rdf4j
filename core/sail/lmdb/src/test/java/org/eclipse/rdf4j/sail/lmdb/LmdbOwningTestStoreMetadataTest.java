@@ -16,8 +16,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -45,6 +48,36 @@ class LmdbOwningTestStoreMetadataTest {
 	}
 
 	@Test
+	void savedFreshOwnerSidecarStillAllowsItsFirstNativeInitialization() throws Exception {
+		LmdbStoreConfig config = config();
+		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory.toFile(), config);
+		properties.save();
+		assertThat(properties.isLoaded())
+				.as("saving a live fresh owner does not turn it into a loaded reopen")
+				.isFalse();
+		assertThat(directory.resolve(StoreProperties.FILE_NAME)).isRegularFile();
+		assertThat(directory.resolve("values/data.mdb")).doesNotExist();
+		assertThat(directory.resolve("triples/data.mdb")).doesNotExist();
+
+		IRI iri = Values.iri("urn:owner-fixture:saved-fresh");
+		long id = seedPair(properties, iri);
+		assertThat(properties.isLoaded()).isFalse();
+		assertThat(directory.resolve("values/data.mdb")).isRegularFile();
+		assertThat(directory.resolve("triples/data.mdb")).isRegularFile();
+
+		StoreProperties reopened = LmdbOwningTestStoreMetadata.open(directory.toFile(), config);
+		assertThat(reopened.isLoaded()).isTrue();
+		ValueStore values = new ValueStore(directory.resolve("values").toFile(), reopened, config);
+		try (TripleStore triples = new TripleStore(directory.resolve("triples").toFile(), reopened, config,
+				values)) {
+			assertCapabilities(values.getFormat());
+			assertThat(values.getId(iri)).isEqualTo(id);
+		} finally {
+			values.close();
+		}
+	}
+
+	@Test
 	void initializedPairReopensWithTheSamePersistedCapabilitiesAndIds() throws Exception {
 		IRI iri = Values.iri("urn:owner-fixture:kept");
 		long id = seedPair(iri);
@@ -57,7 +90,10 @@ class LmdbOwningTestStoreMetadataTest {
 			assertCapabilities(values.getFormat());
 			assertThat(values.getId(iri)).isEqualTo(id);
 			properties.save();
-			assertThat(Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME))).isEqualTo(originalMetadata);
+			// Opening withdraws and the save republishes the domain qualification, so the file is rewritten and
+			// Properties.store stamps it with the current time: everything but that comment line must be identical.
+			assertThat(withoutTimestamp(Files.readAllBytes(directory.resolve(StoreProperties.FILE_NAME))))
+					.isEqualTo(withoutTimestamp(originalMetadata));
 		} finally {
 			values.close();
 		}
@@ -76,12 +112,19 @@ class LmdbOwningTestStoreMetadataTest {
 
 	@Test
 	void publishedMetadataWithoutNativeDataStillFailsWithoutMutation() throws Exception {
-		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory.toFile(), config());
-		// Deliberately reproduce a damaged existing generation; never relax its production admission fence.
-		properties.save();
+		StoreProperties liveProperties = LmdbOwningTestStoreMetadata.open(directory.toFile(), config());
+		// A persisted sidecar on the original live owner is still a fresh profile; model a damaged reopen by loading
+		// that durable metadata into a distinct owner before applying the existing-generation fence.
+		liveProperties.save();
+		assertThat(liveProperties.isLoaded()).isFalse();
+		assertThat(directory.resolve("values/data.mdb")).doesNotExist();
+		assertThat(directory.resolve("triples/data.mdb")).doesNotExist();
+		StoreProperties persistedProperties = new StoreProperties(directory.toFile());
+		assertThat(persistedProperties.load()).isTrue();
+		assertThat(persistedProperties.isLoaded()).isTrue();
 		var before = LmdbCompatibilityFixtures.snapshot(directory);
 		assertThatThrownBy(() -> {
-			ValueStore unexpected = new ValueStore(directory.resolve("values").toFile(), properties, config());
+			ValueStore unexpected = new ValueStore(directory.resolve("values").toFile(), persistedProperties, config());
 			unexpected.close();
 		}).isInstanceOf(IOException.class)
 				.hasMessage("Missing native ValueStore generation for existing LmdbStore format 8");
@@ -98,15 +141,33 @@ class LmdbOwningTestStoreMetadataTest {
 		assertThat(LmdbCompatibilityFixtures.snapshot(directory)).isEqualTo(before);
 	}
 
+	/** The properties file is a header comment, the store time stamp comment, then the sorted key/value lines. */
+	private static List<String> withoutTimestamp(byte[] metadata) {
+		List<String> lines = new ArrayList<>(new String(metadata, StandardCharsets.ISO_8859_1).lines().toList());
+		assertThat(lines.get(0)).isEqualTo("#LmdbStore meta-data");
+		assertThat(lines.get(1)).startsWith("#");
+		lines.remove(1);
+		return lines;
+	}
+
 	private long seedPair(IRI iri) throws Exception {
+		return seedPair(LmdbOwningTestStoreMetadata.open(directory.toFile(), config()), iri);
+	}
+
+	private long seedPair(StoreProperties properties, IRI iri) throws Exception {
 		File owner = directory.toFile();
 		LmdbStoreConfig config = config();
-		StoreProperties properties = LmdbOwningTestStoreMetadata.open(owner, config);
 		ValueStore values = new ValueStore(directory.resolve("values").toFile(), properties, config);
 		try (TripleStore triples = new TripleStore(directory.resolve("triples").toFile(), properties, config, values)) {
 			triples.initializeNamespaceSnapshot(Map.of());
 			properties.save();
-			assertThat(properties.isLoaded()).isTrue();
+			assertThat(properties.isLoaded())
+					.as("saving a live fresh owner keeps it in the new-generation state")
+					.isFalse();
+			StoreProperties persisted = new StoreProperties(owner);
+			assertThat(persisted.load()).isTrue();
+			assertThat(persisted.isLoaded()).isTrue();
+			assertCapabilities(LmdbStoreFormat.resolve(owner, persisted, config));
 			assertCapabilities(values.getFormat());
 			triples.startTransaction();
 			values.startTransaction(true);

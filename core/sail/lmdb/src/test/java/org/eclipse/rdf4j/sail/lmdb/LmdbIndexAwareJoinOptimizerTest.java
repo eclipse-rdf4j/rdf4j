@@ -54,8 +54,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 /**
- * Join ordering of the LMDB pipeline when the sketch-based estimator is not ready: plans must be connected and the cost
- * of a pattern must not be discounted for a bound variable that no available index can seek on.
+ * Join ordering of the LMDB pipeline without storage-backed join estimates. Plans must be connected, and a bound
+ * variable can reduce the cost of a pattern when an available index can seek on it.
  */
 class LmdbIndexAwareJoinOptimizerTest {
 
@@ -237,7 +237,8 @@ class LmdbIndexAwareJoinOptimizerTest {
 	private static final class FixedCardinalityStatistics extends LmdbEvaluationStatistics {
 
 		FixedCardinalityStatistics(TripleStore tripleStore) {
-			super(mock(ValueStore.class), tripleStore, null);
+			// Supply physical indexes and fixed test cardinalities while selecting the index-aware fallback.
+			super(mock(ValueStore.class), tripleStore, null, null);
 		}
 
 		@Override

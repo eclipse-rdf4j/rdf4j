@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 
@@ -267,13 +268,25 @@ final class LmdbNativeAggregateCompiler {
 	static QueryEvaluationStep tryCompileSemanticSubquery(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
 			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+		return tryCompileSemanticSubquery(expr, context, strategy, source, inheritedFrameInputNames,
+				inheritedLateralFrameInputNames, false);
+	}
+
+	/**
+	 * @param substitutedEntry whether the entry mapping of the scope is part of the row that an enclosing EXISTS
+	 *                         substitutes, so that a sub-select nested in the scope reads the names it projects
+	 */
+	static QueryEvaluationStep tryCompileSemanticSubquery(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source,
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			boolean substitutedEntry) {
 		Set<TupleExpr> compileStack = SEMANTIC_SUBQUERY_COMPILE_STACK.get();
 		if (!compileStack.add(expr)) {
 			return null;
 		}
 		try {
 			CompileResult result = compile(expr, context, strategy, source, false, inheritedFrameInputNames,
-					inheritedLateralFrameInputNames);
+					inheritedLateralFrameInputNames, false, substitutedEntry);
 			NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
 			if (assignments.internallyOccupied()) {
 				return null;
@@ -307,7 +320,11 @@ final class LmdbNativeAggregateCompiler {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return null;
 		}
+		if (!NativeContextSelection.supports(expr, context)) {
+			return null;
+		}
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
+		planner.substitutedEntry = true;
 		QueryEvaluationStep rows = planner.compileBareExists(expr);
 		if (!(rows instanceof NativeBareRowsStep)) {
 			return null;
@@ -330,7 +347,18 @@ final class LmdbNativeAggregateCompiler {
 	 */
 	static CompileOutcome compileRoot(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
-		CompileResult result = compile(expr, context, strategy, source, true);
+		return compileRoot(expr, context, strategy, source, false);
+	}
+
+	static CompileOutcome compileFinalTupleResult(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
+		return compileRoot(expr, context, strategy, source, true);
+	}
+
+	private static CompileOutcome compileRoot(TupleExpr expr, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean finalTupleResult) {
+		CompileResult result = compile(expr, context, strategy, source, true, Set.of(), Set.of(), finalTupleResult,
+				false);
 		NativeBindingAssignmentGuardStep.Analysis assignments = result.assignments;
 		if (assignments.internallyOccupied()) {
 			return CompileOutcome.unsupported("bind-target-occupied");
@@ -398,15 +426,18 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation) {
-		return compile(expr, context, strategy, source, rootEvaluation, Set.of(), Set.of());
+		return compile(expr, context, strategy, source, rootEvaluation, Set.of(), Set.of(), false, false);
 	}
 
 	private static CompileResult compile(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			boolean finalTupleResult, boolean substitutedEntry) {
+		// The preparations below may work on a copy without the original parents.
+		boolean substituted = substitutedEntry || BindingScopeAnalysis.isPartOfSubQuery(expr);
 		return withPreparedFunctions(expr, context, strategy, UNSUPPORTED,
-				bound -> compileBound(bound, context, strategy, source,
-						rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames));
+				bound -> compileBound(bound, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
+						inheritedLateralFrameInputNames, finalTupleResult, substituted));
 	}
 
 	private static final CompileResult UNSUPPORTED = new CompileResult(null, null, false, false);
@@ -424,13 +455,14 @@ final class LmdbNativeAggregateCompiler {
 		var tupleCalls = strategy.tupleCalls(expr);
 		if (tupleCalls != LmdbPreparedFunctions.TupleCalls.UNPINNED_LOCAL
 				&& !QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
-			return prepare.apply(expr);
+			return QueryEvaluationUtility.requiresIndependentMinusReplay(expr) ? fallback : prepare.apply(expr);
 		}
 		TupleExpr copy = expr.clone();
 		TupleExpr bound = tupleCalls == LmdbPreparedFunctions.TupleCalls.NONE
 				? QueryEvaluationUtility.pinPreparedFunctions(copy)
 				: LmdbPreparedFunctions.pin(copy);
-		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)) {
+		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)
+				|| QueryEvaluationUtility.requiresIndependentMinusReplay(bound)) {
 			return fallback;
 		}
 		NativeGraphFusion.linkLogicalOrigins(expr, bound);
@@ -440,19 +472,39 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compileBound(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			boolean finalTupleResult, boolean substitutedEntry) {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return new CompileResult(null, null, false, false);
 		}
+		if (!NativeContextSelection.hasCompleteGraphSets(context.getDataset())) {
+			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
+		}
 		NativeGraphFusion.Prepared physical = NativeGraphFusion.prepare(expr, context, strategy);
-		CompileResult result = strategy.withValuePositions(physical.positions(),
-				() -> compilePhysical(physical.expression(), expr, context, strategy, source, rootEvaluation,
-						inheritedFrameInputNames, inheritedLateralFrameInputNames));
+		NativeContextSelection.Guard guard = NativeContextSelection.Guard.of(physical.guardedSelectors());
+		if (guard == null && NativeContextSelection.frameSuppliesGuardedSelector(inheritedFrameInputNames,
+				inheritedLateralFrameInputNames)) {
+			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
+		}
+		CompileResult result = NativeSubSelectScopeBoundaryStep.Templates.during(physical.expression(), strategy,
+				() -> strategy.withValuePositions(physical.positions(),
+						() -> NativeContextSelection.withGuard(guard,
+								() -> compilePhysical(physical.expression(), expr, context, strategy, source,
+										rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames,
+										finalTupleResult, substitutedEntry))));
+		if (guard != null && guard.declined()
+				|| result.step == null && physical.expression() != expr
+						&& !NativeContextSelection.withGuard(guard,
+								() -> NativeContextSelection.supports(physical.expression(), context))) {
+			return NativeGraphFusion.withSemanticBoundaries(
+					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
+							inheritedLateralFrameInputNames, finalTupleResult, substitutedEntry));
+		}
 		if (result.step != null && !physical.guardedSelectors().isEmpty()) {
 			strategy.recordGuardedSelector();
 			QueryEvaluationStep guarded = new NativeGraphAliasGuardStep(result.step, physical.guardedSelectors(),
 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
-							inheritedLateralFrameInputNames).step);
+							inheritedLateralFrameInputNames, finalTupleResult, substitutedEntry).step);
 			return new CompileResult(guarded, result.kind, result.capacityExceeded, result.sawIsland,
 					result.assignments);
 		}
@@ -461,14 +513,28 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compilePhysical(TupleExpr expr, TupleExpr prepared, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			boolean finalTupleResult, boolean substitutedEntry) {
+		if (!NativeContextSelection.supports(expr, context)) {
+			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
+		}
 		LmdbNativeAggregatePlanner compiler = new LmdbNativeAggregatePlanner(context, strategy, source);
 		// Root-host compiles (one evaluate() = one query evaluation) may prepare generic bridges per evaluation;
 		// interior compiles must not — their steps evaluate once per outer input mapping (M-A1a).
 		compiler.rootEvaluationScoped = rootEvaluation;
+		compiler.finalTupleResult = finalTupleResult;
 		compiler.terminalResultGroup = rootEvaluation ? terminalResultGroup(expr) : null;
 		compiler.inheritedFrameInputNames = inheritedFrameInputNames;
 		compiler.inheritedLateralFrameInputNames = inheritedLateralFrameInputNames;
+		compiler.substitutedEntry = substitutedEntry;
+		if (!NativeRootPipeline.enabled() && NativeRootPipeline.needsProjectionModifiers(expr)) {
+			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
+		}
+		QueryEvaluationStep semanticProjection = NativeRootPipeline.projectionBoundary(expr, context, strategy, source,
+				substitutedEntry);
+		if (semanticProjection != null) {
+			return new CompileResult(semanticProjection, LmdbNativeExplain.KIND_ROW, false, false);
+		}
 		Set<ExtensionElem> semanticAssignments = Set.of();
 		QueryEvaluationStep step = null;
 		String kind = LmdbNativeExplain.KIND_ROW;
@@ -499,19 +565,23 @@ final class LmdbNativeAggregateCompiler {
 				// Preserve specialized row terminals (packed sort/top-K, generated rows, parallel rows) whenever the
 				// ordinary row compiler can represent the complete wrapper stack. The semantic pipeline is the total
 				// floor, not a higher-priority replacement for optimized row plans.
+				compiler = compiler.forNextRootAttempt();
 				step = compiler.compileRowRoot(expr);
 				rowRootAttempted = true;
 			}
 			if (step == null && NativeRootPipeline.enabled()) {
 				// Modifier stacks are peeled before the ordinary row compiler: an aggregate projection beneath
 				// ORDER/SLICE must reach the aggregate entry point, not be mistaken for computed BIND expressions.
-				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation);
+				var pipeline = NativeRootPipeline.tryCompile(expr, context, strategy, source, rootEvaluation,
+						substitutedEntry);
 				if (pipeline != null) {
 					step = pipeline.step();
 					semanticAssignments = pipeline.semanticAssignments();
 				}
 			}
 			if (step == null && !rowRootAttempted) {
+				// the aggregate attempt above may have declined after freezing its planner's layout
+				compiler = compiler.forNextRootAttempt();
 				step = compiler.compileRowRoot(expr);
 			}
 			if (step == null && rootEvaluation && compiler.slotBudgetExceeded) {
@@ -525,7 +595,9 @@ final class LmdbNativeAggregateCompiler {
 				// bare BGP fragments (no Projection root): a fresh planner, because the row-root
 				// attempt may have allocated slot state that must not leak into this compile. Bare fragments stay
 				// non-root-scoped: under a generic host they evaluate per outer row.
-				step = new LmdbNativeAggregatePlanner(context, strategy, source).compileBareRoot(expr);
+				LmdbNativeAggregatePlanner fragment = new LmdbNativeAggregatePlanner(context, strategy, source);
+				fragment.substitutedEntry = substitutedEntry;
+				step = fragment.compileBareRoot(expr);
 				kind = LmdbNativeExplain.KIND_BGP;
 			}
 		}
@@ -552,7 +624,7 @@ final class LmdbNativeAggregateCompiler {
 		return node instanceof Group group ? group : null;
 	}
 
-	private static boolean hasGroupOnModifierSpine(TupleExpr expr) {
+	static boolean hasGroupOnModifierSpine(TupleExpr expr) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot queryRoot) {
 			node = queryRoot.getArg();
@@ -698,28 +770,60 @@ final class LmdbNativeAggregateCompiler {
 	 * consult state outside declared slot masks.
 	 */
 	static long memoReadMask(SlotPlan plan) {
+		return memoReadMask(plan, null);
+	}
+
+	static long memoReadMask(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+		if (facts == null) {
+			if (!(plan instanceof NativeValuesFoldPlan)) {
+				return memoReadMaskUncached(plan, null);
+			}
+			facts = new java.util.IdentityHashMap<>();
+		}
+		Long previous = facts.get(plan);
+		if (previous != null) {
+			return previous;
+		}
+		long result = memoReadMaskUncached(plan, facts);
+		facts.put(plan, result);
+		return result;
+	}
+
+	static long memoReadMaskUncached(SlotPlan plan, java.util.IdentityHashMap<SlotPlan, Long> facts) {
+		if (plan instanceof NativeValuesFoldPlan guard) {
+			long fast = memoReadMask(guard.folded, facts), ordinary = memoReadMask(guard.original, facts);
+			return fast < 0L || ordinary < 0L ? -1L : fast | ordinary | guard.inputMask;
+		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan) {
 			return 0L;
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return memoReadMask(alias.original);
+			return memoReadMask(alias.original, facts);
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return memoReadMask(memo.original);
+			return memoReadMask(memo.original, facts);
 		}
 		if (plan instanceof LmdbNativePackedMorsels.Leaf leaf)
-			return memoReadMask(leaf.template);
-		if (plan instanceof PatternPlan || plan instanceof ValuesPlan || plan instanceof PathPlan) {
+			return memoReadMask(leaf.template, facts);
+		if (plan instanceof PatternPlan pattern) {
+			return pattern.producedMask() | pattern.readOnlyMask();
+		}
+		if (plan instanceof ValuesPlan || plan instanceof PathPlan) {
 			return plan.producedMask();
 		}
 		if (plan instanceof MultiValuePatternPlan) {
-			return plan.producedMask() | (1L << ((MultiValuePatternPlan) plan).constrainedSlot);
+			MultiValuePatternPlan multi = (MultiValuePatternPlan) plan;
+			long reads = plan.producedMask() | (1L << multi.constrainedSlot);
+			for (PatternPlan pattern : multi.alternatives) {
+				reads |= pattern.readOnlyMask();
+			}
+			return reads | (multi.fallback == null ? 0L : multi.fallback.readOnlyMask());
 		}
 		if (plan instanceof MultiJoinPlan) {
 			MultiJoinPlan multiJoin = (MultiJoinPlan) plan;
 			long mask = 0L;
 			for (SlotPlan child : multiJoin.children) {
-				long childMask = memoReadMask(child);
+				long childMask = memoReadMask(child, facts);
 				if (childMask < 0L) {
 					return -1L;
 				}
@@ -736,8 +840,8 @@ final class LmdbNativeAggregateCompiler {
 		}
 		if (plan instanceof JoinPlan) {
 			JoinPlan join = (JoinPlan) plan;
-			long left = memoReadMask(join.left);
-			long right = memoReadMask(join.right);
+			long left = memoReadMask(join.left, facts);
+			long right = memoReadMask(join.right, facts);
 			return left < 0L || right < 0L ? -1L : left | right;
 		}
 		if (plan instanceof LeftJoinPlan) {
@@ -748,22 +852,22 @@ final class LmdbNativeAggregateCompiler {
 			if (leftJoin.lexicalSharedSlots != null || leftJoin.lexicalProblemSlots != null) {
 				return -1L;
 			}
-			long left = memoReadMask(leftJoin.left);
-			long right = memoReadMask(leftJoin.right);
+			long left = memoReadMask(leftJoin.left, facts);
+			long right = memoReadMask(leftJoin.right, facts);
 			return left < 0L || right < 0L ? -1L : left | right;
 		}
 		if (plan instanceof UnionPlan) {
 			UnionPlan union = (UnionPlan) plan;
-			long left = memoReadMask(union.left);
-			long right = memoReadMask(union.right);
+			long left = memoReadMask(union.left, facts);
+			long right = memoReadMask(union.right, facts);
 			return left < 0L || right < 0L ? -1L : left | right;
 		}
 		if (plan instanceof MinusPlan) {
 			// The removal check additionally consults entry base bindings, which are constant for any one
 			// evaluation — the same lifetime every memoReadMask consumer caches within.
 			MinusPlan minus = (MinusPlan) plan;
-			long left = memoReadMask(minus.left);
-			long right = memoReadMask(minus.right);
+			long left = memoReadMask(minus.left, facts);
+			long right = memoReadMask(minus.right, facts);
 			return left < 0L || right < 0L ? -1L : left | right | minus.sharedMask;
 		}
 		if (plan instanceof FilterPlan) {
@@ -772,14 +876,14 @@ final class LmdbNativeAggregateCompiler {
 			if (reads < 0L) {
 				return -1L;
 			}
-			long argMask = memoReadMask(filterPlan.arg);
+			long argMask = memoReadMask(filterPlan.arg, facts);
 			return argMask < 0L ? -1L : argMask | reads;
 		}
 		if (plan instanceof ExtensionPlan) {
 			// M-F1: plain slot/constant copies are pure functions of the argument's row stream; computed copies keep
 			// the conservative -1 (their inline evaluators and interning carry read sets this mask cannot express).
 			ExtensionPlan extension = (ExtensionPlan) plan;
-			long argMask = memoReadMask(extension.arg);
+			long argMask = memoReadMask(extension.arg, facts);
 			if (argMask < 0L) {
 				return -1L;
 			}

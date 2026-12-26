@@ -413,7 +413,13 @@ class AsyncValueRetirementQueuePressureTest {
 		})) {
 			enqueue(f, 1000);
 			CountDownLatch waiting = new CountDownLatch(1);
-			f.cleanup.admissionWaitStartedForTest(waiting::countDown);
+			// The hook also fires for a wait on producer capacity, which precedes the pressure gate: only the pressure
+			// wait (it has a waiter and a fixed target) proves that the target is acknowledged.
+			f.cleanup.admissionWaitStartedForTest(() -> {
+				if (f.cleanup.metrics().pressureWaiters() > 0) {
+					waiting.countDown();
+				}
+			});
 			Object next = new Object();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			Thread writer = Thread.ofPlatform().start(() -> {

@@ -81,12 +81,21 @@ class QueryJoinOptimizerExistenceScopeTest {
 
 		List<Map<String, String>> optimizedResults = evaluate(optimized);
 		List<Join> branches = List.of((Join) union.getLeftArg(), (Join) union.getRightArg());
-		assertThat(branches).allSatisfy(branch -> assertThat(branch.getLeftArg()).isInstanceOf(Extension.class));
+		// The EXISTS body must not see the x that the BIND writes. Either the marked filter runs before the BIND, which
+		// is the order the optimizer keeps since it refuses to move a BIND past a sibling that observes a name the
+		// BIND writes (QueryJoinOptimizer#hasUnsafeExtensionReorder), or the two inputs are evaluated independently.
+		assertThat(branches).allSatisfy(branch -> {
+			if (branch.getLeftArg() instanceof Extension) {
+				assertThat(branch.getRightArg()).isInstanceOf(Filter.class);
+				assertThat(branch.getAlgorithmName()).isEqualTo("HashJoinIteration");
+			} else {
+				assertThat(branch.getLeftArg()).isInstanceOf(Filter.class);
+				assertThat(branch.getRightArg()).isInstanceOf(Extension.class);
+			}
+		});
 		assertThat(filters(union)).hasSize(2).allMatch(Filter::isVariableScopeChange);
 		assertThat(optimizedResults).as("QJO-only plan: %s", optimized)
 				.containsExactlyInAnyOrderElementsOf(rawResults);
-		assertThat(branches).extracting(Join::getAlgorithmName)
-				.containsExactly("HashJoinIteration", "HashJoinIteration");
 	}
 
 	private static TupleExpr scopedExistenceUnion() {

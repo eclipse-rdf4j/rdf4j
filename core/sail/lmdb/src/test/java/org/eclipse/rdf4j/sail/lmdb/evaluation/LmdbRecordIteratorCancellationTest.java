@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
@@ -34,6 +33,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
@@ -311,7 +311,7 @@ class LmdbRecordIteratorCancellationTest {
 				long subjectId = source.idOf(subject);
 				long predicateId = source.idOf(predicate);
 				long[] buffer = new long[8];
-				NativeCancellationToken cancellation = spy(new NativeCancellationToken());
+				ObservedToken cancellation = new ObservedToken();
 				NativeLmdbQuerySource.NativeProbe retained;
 				NativeLmdbQuerySource.CursorCancellation scanCancellation;
 				try (var scope = cancellation.enter()) {
@@ -335,7 +335,7 @@ class LmdbRecordIteratorCancellationTest {
 							assertNull(cursor.next());
 						}
 					}
-					verify(cancellation, atLeastOnce()).check();
+					assertTrue(cancellation.checks.get() >= 1, "the probes poll their token");
 					var unrelated = new NativeCancellationToken();
 					try (var outerScope = cancellation.enter()) {
 						for (int i = 0; i < 32; i++) {
@@ -347,7 +347,8 @@ class LmdbRecordIteratorCancellationTest {
 						}
 					}
 				}
-				verify(cancellation, atMost(16)).check();
+				assertTrue(cancellation.checks.get() <= 16,
+						() -> "short probes share one poll budget, polls=" + cancellation.checks);
 
 				var child = new NativeCancellationToken(cancellation);
 				var grandchild = new NativeCancellationToken(child);
@@ -400,16 +401,15 @@ class LmdbRecordIteratorCancellationTest {
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
 				long subjectId = source.idOf(subject);
 				long matchId = source.idOf(match);
-				NativeCancellationToken cancellation = spy(new NativeCancellationToken());
+				ObservedToken cancellation = new ObservedToken();
 				List<RecordIterator> active = new ArrayList<>();
 				AtomicLong finishedWork = new AtomicLong();
 				AtomicLong lastPollWork = new AtomicLong();
-				doAnswer(call -> {
+				cancellation.beforeCheck = () -> {
 					long work = finishedWork.get() + candidatesScanned(active);
 					assertTrue(work - lastPollWork.getAndSet(work) <= CURSOR_POLL_INTERVAL,
 							"polls must cover all live and closed cursors' filtered and accepted candidates");
-					return call.callRealMethod();
-				}).when(cancellation).check();
+				};
 				try (var scope = cancellation.enter()) {
 					var scanCancellation = NativeLmdbQuerySource.captureCursorCancellation();
 					try (var probe = source.newProbe(scanCancellation)) {
@@ -545,7 +545,7 @@ class LmdbRecordIteratorCancellationTest {
 
 	private static void assertMigratingCursorsUseIndependentWorkBudgets(NativeLmdbQuerySource creatorSource,
 			NativeLmdbQuerySource workerSource, long subject, long object) throws Exception {
-		var owner = spy(new NativeCancellationToken());
+		var owner = new ObservedToken();
 		var cancellation = NativeLmdbQuerySource.captureCursorCancellation(owner);
 		Thread creator = Thread.currentThread();
 		var start = new CyclicBarrier(2);
@@ -560,14 +560,13 @@ class LmdbRecordIteratorCancellationTest {
 				var workerSecond = workerSource.lmdbStatements(subject, UNKNOWN_ID, object, UNKNOWN_ID, null,
 						cancellation);
 				var executor = Executors.newSingleThreadExecutor()) {
-			doAnswer(call -> {
+			owner.beforeCheck = () -> {
 				if (Thread.currentThread() == creator) {
 					checkPollDistance(creatorFirst, creatorSecond, lastCreatorWork);
 				} else {
 					checkPollDistance(workerFirst, workerSecond, lastWorkerWork);
 				}
-				return call.callRealMethod();
-			}).when(owner).check();
+			};
 			var workerResult = executor.submit(() -> {
 				start.await(10L, TimeUnit.SECONDS);
 				long[] buffer = new long[350 * 4];
@@ -592,6 +591,23 @@ class LmdbRecordIteratorCancellationTest {
 					assertTrue(signal.observedBy(owner) && signal.origin() == owner);
 				}
 			}).get(10L, TimeUnit.SECONDS);
+		}
+	}
+
+	/**
+	 * Counts the checks and runs an action before each. A spy of the token would instrument its class for the rest of
+	 * the test JVM, see {@code LmdbPublicationPathMockingArchitectureTest}.
+	 */
+	private static final class ObservedToken extends NativeCancellationToken {
+		private final AtomicInteger checks = new AtomicInteger();
+		private volatile Runnable beforeCheck = () -> {
+		};
+
+		@Override
+		void check() {
+			checks.incrementAndGet();
+			beforeCheck.run();
+			super.check();
 		}
 	}
 

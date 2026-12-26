@@ -119,6 +119,9 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** Binds only proven independent lexical producers. The original AUTO plan remains a separate alternative. */
 	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row) {
+		if (input instanceof NativeValuesFoldPlan guard) {
+			return bindLexicalInputs(guard.select(row), row);
+		}
 		if (input instanceof NativeSubqueryPlan subquery) {
 			NativeSubqueryPlan bound = subquery.withPhysicalPlan(row, false);
 			return bound == null ? input : bound;
@@ -141,8 +144,7 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 			SlotPlan left = bindLexicalInputs(join.left, row);
 			SlotPlan right = bindLexicalInputs(join.right, row);
 			return left == join.left && right == join.right ? input
-					: new LeftJoinPlan(left, right, join.lexicalSharedSlots,
-							join.lexicalHashKeys, join.lexicalProblemSlots);
+					: join.withChildren(left, right);
 		}
 		if (input instanceof UnionPlan union) {
 			SlotPlan left = bindLexicalInputs(union.left, row);

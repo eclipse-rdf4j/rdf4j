@@ -16,13 +16,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Method;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class CanonicalTermCodecTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@ParameterizedTest
+	@CsvSource({ "\u017f,S", "\u03c2,\u03c3", "el-\u0391\u03a3,el-\u03b1\u03c3", "\u00b5,\u03bc", "\u0131,I",
+			"\u0130,i", "\u212a,k", "EN-us,en-US" })
+	void equalLanguageLiteralsHaveOneBulkKeyAndOneStoredRecord(String first, String second) {
+		Literal left = VF.createLiteral("label", first);
+		Literal right = VF.createLiteral("label", second);
+		assertThat(left).isEqualTo(right);
+
+		assertThat(CanonicalTermCodec.encode(left)).isEqualTo(CanonicalTermCodec.encode(right));
+		assertThat(ValueStoreRecordCodec.literalData(left, 7L, true))
+				.isEqualTo(ValueStoreRecordCodec.literalData(right, 7L, true));
+		assertThat(ValueStoreRecordCodec.literalData(left, 7L, false))
+				.as("a store without canonical tags keeps the spelling")
+				.isNotEqualTo(ValueStoreRecordCodec.literalData(right, 7L, false));
+	}
 
 	@Test
 	void canonicalizesRdf4jEqualityAndRoundTripsNestedTripleTerms() throws Exception {

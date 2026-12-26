@@ -1,0 +1,3 @@
+F0 cases 510 F1b cases 510 F0 FAIL 5 F1b FAIL 4
+differences: 1
+  FAIL -> PASS LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel

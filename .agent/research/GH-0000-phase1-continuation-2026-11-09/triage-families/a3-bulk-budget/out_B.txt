@@ -1,0 +1,89 @@
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=2097152 candidateRows=21845 bufferBytes=524280
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=2 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=2097152 candidateRows=21845 bufferBytes=524280
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=2 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=2097152 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=1 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=1 async=false dataCapacityBytes=32 recordCapacity=1 producerMemoryBytes=64 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=1 candidateRows=1 bufferBytes=32
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=2 runs=10001
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=2 runs=20002
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=2 runs=20002
+Nov 17, 2026 1:27:02 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 4443212 bytes, above the configured budget of 2097152 bytes
+Nov 17, 2026 1:27:08 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 7003468 bytes, above the configured budget of 2097152 bytes
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=1 async=false dataCapacityBytes=32 recordCapacity=1 producerMemoryBytes=64 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=2 runs=40008
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=2 runs=3
+Nov 17, 2026 1:28:16 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 12125208 bytes, above the configured budget of 2097152 bytes
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=64 candidateRows=1 bufferBytes=32
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=64 candidateRows=1 bufferBytes=32
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=2 runs=10000
+TRIAGE-FANIN tuple prefix=index-posc fanIn=2 runs=10000
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=2097152 candidateRows=65536 bufferBytes=524288
+TRIAGE-FANIN tuple prefix=contexts fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=249260 candidateRows=1947 bufferBytes=62304
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=249260 candidateRows=1947 bufferBytes=62304
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=2 runs=0
+01:28:48,823 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+01:28:48,823 |-INFO in ch.qos.logback.classic.util.ContextInitializer@7744c433 - No custom configurators were discovered as a service.
+01:28:48,823 |-INFO in ch.qos.logback.classic.util.ContextInitializer@7744c433 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+01:28:48,824 |-INFO in ch.qos.logback.classic.util.ContextInitializer@7744c433 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+01:28:48,824 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-bbB/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+01:28:48,841 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+01:28:48,841 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+01:28:48,852 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+01:28:48,854 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@1fa61ef8 - No contradictions in caller extraction instruction were detected
+01:28:48,855 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+01:28:48,855 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+01:28:48,857 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+01:28:48,865 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+01:28:48,865 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+01:28:48,865 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+01:28:48,866 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+01:28:48,866 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+01:28:48,866 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@23b7c8de - End of configuration.
+01:28:48,866 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@799791a0 - Registering current configuration as safe fallback point
+01:28:48,867 |-INFO in ch.qos.logback.classic.util.ContextInitializer@7744c433 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 42 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+TRIAGE-BB budgetMiB=2 workers=1 status=OK wallMs=124217 peakFiles=79942 peakRunFiles=79858 maxPass=12 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=2097152 candidateRows=21845 bufferBytes=524280
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=2 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=2097152 candidateRows=21845 bufferBytes=524280
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=2 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=2097152 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=1 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=1 async=false dataCapacityBytes=32 recordCapacity=1 producerMemoryBytes=64 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=1 candidateRows=1 bufferBytes=32
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=1 candidateRows=1 bufferBytes=24
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=2 runs=10001
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=2 runs=20002
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=2 runs=20002
+Nov 17, 2026 1:30:13 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 4443212 bytes, above the configured budget of 2097152 bytes
+Nov 17, 2026 1:30:33 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 7003468 bytes, above the configured budget of 2097152 bytes
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=1 async=false dataCapacityBytes=32 recordCapacity=1 producerMemoryBytes=64 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=2 runs=40008
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=2 runs=3
+Nov 17, 2026 1:31:01 AM org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler recordEffectiveMemoryMinimum
+WARNING: An LMDB bulk-load merge including retained producer storage requires an exclusive minimum working-memory reservation of 12125208 bytes, above the configured budget of 2097152 bytes
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=64 candidateRows=1 bufferBytes=32
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=64 candidateRows=1 bufferBytes=32
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=2 runs=10000
+TRIAGE-FANIN tuple prefix=index-posc fanIn=2 runs=10000
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=2097152 candidateRows=65536 bufferBytes=524288
+TRIAGE-FANIN tuple prefix=contexts fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=249260 candidateRows=1947 bufferBytes=62304
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=249260 candidateRows=1947 bufferBytes=62304
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=2 runs=0
+TRIAGE-BB budgetMiB=2 workers=4 status=OK wallMs=169115 peakFiles=79928 peakRunFiles=79840 maxPass=13 statements=10000 sha256=e6cbc35d7ec27d4d

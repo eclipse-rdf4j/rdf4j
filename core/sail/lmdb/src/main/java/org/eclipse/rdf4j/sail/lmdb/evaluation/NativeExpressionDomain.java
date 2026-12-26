@@ -64,7 +64,7 @@ final class NativeExpressionDomain implements AutoCloseable {
 	static final AtomicLong IO_WRITE_OPERATIONS = new AtomicLong();
 	static final AtomicLong IO_READ_BYTES = new AtomicLong();
 	static final AtomicLong IO_WRITE_BYTES = new AtomicLong();
-	private static final long WORKSPACE_BYTES = 4096L;
+	private static final long WORKSPACE_BYTES = NativeMembershipFootprint.WORKSPACE_BYTES;
 	// Conservative ownership with 8-byte references: scope 96, scope key 64, context-map entry 64, memory account 64,
 	// reservation bookkeeping 128, identity-map object 64, its initial Object[64] array, representative callback 64.
 	// The 128-byte per-carrier claim below covers later identity-index growth, including its replacement peak.
@@ -145,9 +145,8 @@ final class NativeExpressionDomain implements AutoCloseable {
 	}
 
 	private static Object uncached(LmdbNativeSlotReader row, Kind kind, Object evaluator) {
-		LmdbNativeExplain.addRuntimeMetric(row.expressionTelemetryTarget(), "nativeRowTermDomainInputRowsActual", 1L);
-		LmdbNativeExplain.addRuntimeMetric(row.expressionTelemetryTarget(), "nativeRowTermDomainEvaluationsActual", 1L);
-		LmdbNativeExplain.addRuntimeMetric(row.expressionTelemetryTarget(), "nativeRowTermDomainUncachedActual", 1L);
+		LmdbNativeExplain.addRuntimeMetrics(row.expressionTelemetryTarget(), "nativeRowTermDomainInputRowsActual",
+				"nativeRowTermDomainEvaluationsActual", "nativeRowTermDomainUncachedActual", 1L);
 		return compute(row, kind, evaluator);
 	}
 
@@ -300,6 +299,8 @@ final class NativeExpressionDomain implements AutoCloseable {
 	private boolean[] occupied;
 	private int capacity, size;
 	private long arenaBytes, payloadBytes;
+	/** Largest admitted overlap before an arena or resident payload was released. */
+	private long previousReservationPeak;
 	private Path payloadPath, indexPath;
 	private RandomAccessFile payload, index;
 	private long diskCapacity = 64L, diskSize;
@@ -359,15 +360,31 @@ final class NativeExpressionDomain implements AutoCloseable {
 		}
 
 		boolean add(long[] exactKey, long representativeId) {
-			boolean fresh = store.addMember(exactKey, representativeId);
+			return add(exactKey, representativeId, Long.MAX_VALUE);
+		}
+
+		boolean add(long[] exactKey, long representativeId, long maxResidentKeys) {
+			boolean fresh = store.addMember(exactKey, representativeId, maxResidentKeys);
 			if (fresh) {
 				size = Math.addExact(size, 1L);
 			}
 			return fresh;
 		}
 
+		boolean contains(long[] exactKey) {
+			return store.containsMember(exactKey);
+		}
+
 		long size() {
 			return size;
+		}
+
+		long peakReservedBytes() {
+			return Math.max(store.previousReservationPeak, store.residentReservation());
+		}
+
+		boolean spilled() {
+			return store.payload != null;
 		}
 
 		void forEachId(LongConsumer consumer) {
@@ -380,22 +397,47 @@ final class NativeExpressionDomain implements AutoCloseable {
 		}
 	}
 
-	private synchronized boolean addMember(long[] exactKey, long representativeId) {
+	private void checkMemberKey(long[] exactKey) {
 		checkAvailable();
 		if (exactKey.length != scratch.length) {
 			throw new IllegalArgumentException("Exact tuple width differs from membership recipe");
 		}
+	}
+
+	private long memberHash(long[] exactKey) {
+		check();
+		long hash = seed;
+		for (int position = 0; position < scratch.length; position++) {
+			poll(position);
+			scratch[position] = exactKey[position];
+			hash = mix(hash ^ mix(exactKey[position]));
+		}
+		return hash;
+	}
+
+	private synchronized boolean containsMember(long[] exactKey) {
+		checkMemberKey(exactKey);
 		try {
+			long hash = memberHash(exactKey);
+			boolean found = (payload == null ? findMemory(hash) : findDisk(hash)) != MISSING;
 			check();
-			long hash = seed;
-			for (int position = 0; position < scratch.length; position++) {
-				poll(position);
-				scratch[position] = exactKey[position];
-				hash = mix(hash ^ mix(exactKey[position]));
-			}
+			return found;
+		} catch (Throwable failure) {
+			failMembership(failure);
+			throw new AssertionError("unreachable");
+		}
+	}
+
+	private synchronized boolean addMember(long[] exactKey, long representativeId, long maxResidentKeys) {
+		checkMemberKey(exactKey);
+		try {
+			long hash = memberHash(exactKey);
 			if ((payload == null ? findMemory(hash) : findDisk(hash)) != MISSING) {
 				check();
 				return false;
+			}
+			if (payload == null && size >= maxResidentKeys) {
+				spill();
 			}
 			remember(hash, representativeId);
 			check();
@@ -572,14 +614,17 @@ final class NativeExpressionDomain implements AutoCloseable {
 	}
 
 	private boolean ensureCapacity() {
-		if (capacity != 0 && size < capacity - (capacity >>> 2)) {
+		if (capacity != 0 && size < NativeMembershipFootprint.loadLimit(capacity)) {
 			return true;
 		}
-		int replacement = capacity == 0 ? 16 : Math.multiplyExact(capacity, 2);
-		long bytes = 256L + replacement * (17L + Long.BYTES * dependencies.length);
+		int replacement = capacity == 0 ? NativeMembershipFootprint.INITIAL_CAPACITY : Math.multiplyExact(capacity, 2);
+		long bytes = NativeMembershipFootprint.arenaBytes(dependencies.length, replacement);
 		if (bytes > maxBytes - WORKSPACE_BYTES - arenaBytes - payloadBytes || !memory.tryReserve(bytes)) {
 			return false;
 		}
+		// Both arenas are reserved during growth. Once the old arena is released it cannot be observed
+		// by inspecting resident bytes at close, so record the high-water mark at admission.
+		previousReservationPeak = Math.max(previousReservationPeak, residentReservation() + bytes);
 		long[] oldKeys = keys, oldHashes = hashes;
 		Object[] oldOutcomes = outcomes;
 		boolean[] oldOccupied = occupied;
@@ -612,9 +657,13 @@ final class NativeExpressionDomain implements AutoCloseable {
 	private long outcomeBytes(Object outcome) {
 		return switch (kind) {
 		case TRUTH -> 0L;
-		case ID -> 24L;
+		case ID -> NativeMembershipFootprint.ID_OUTCOME_BYTES;
 		case VALUE -> outcome == null ? 0L : ((LmdbNativeValueCodec.DecodedValue) outcome).ownedBytes();
 		};
+	}
+
+	private long residentReservation() {
+		return (admitted ? WORKSPACE_BYTES : 0L) + arenaBytes + payloadBytes;
 	}
 
 	private void spill() throws IOException {
@@ -634,6 +683,7 @@ final class NativeExpressionDomain implements AutoCloseable {
 			hashes = null;
 			outcomes = null;
 			occupied = null;
+			previousReservationPeak = Math.max(previousReservationPeak, residentReservation());
 			memory.release(arenaBytes + payloadBytes);
 			arenaBytes = payloadBytes = 0L;
 			capacity = size = 0;

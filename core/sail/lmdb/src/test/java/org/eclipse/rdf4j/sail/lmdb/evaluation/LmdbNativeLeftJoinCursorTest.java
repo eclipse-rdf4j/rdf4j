@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -112,14 +113,23 @@ public class LmdbNativeLeftJoinCursorTest {
 
 	@Test
 	public void uncorrelatedOptionalMaterializesEmptyRightAndNullExtends() {
-		// This case pins the replay path for an EMPTY uncorrelated right side. Exact-empty pruning (default on
-		// since Milestone 3 of the three-tier plan) folds the constant-endpoint right to an empty plan at compile
-		// time, so the replay machinery is legitimately never reached — disable it here to keep exercising replay.
+		// A constant-endpoint right side that matches nothing is proved empty at plan time, so the physical plan keeps
+		// no LEFT JOIN at all and the replay machinery is legitimately never reached (the adjacency switch below only
+		// controls the adjacency-level pruning, the planner proves the emptiness on its own). The rows still have to
+		// null-extend every left row.
 		System.setProperty(EXACT_EMPTY_PRUNING_FLAG, "false");
-		assertAllModesAgree(q("SELECT ?s ?tag WHERE {\n"
+		String query = q("SELECT ?s ?tag WHERE {\n"
 				+ "  ?s ex:type ex:Item .\n"
 				+ "  OPTIONAL { ex:global ex:probe ?tag }\n"
-				+ "}"), true);
+				+ "}");
+		assertAllModesAgree(query, false);
+		System.setProperty(NATIVE_FLAG, "true");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.as("the provably empty OPTIONAL is folded out of the physical plan")
+					.contains("nativePhysicalPlan=SealedProjection(NativeRows(arg=Pattern(")
+					.doesNotContain("LeftJoin(left=");
+		}
 	}
 
 	@Test
@@ -132,10 +142,47 @@ public class LmdbNativeLeftJoinCursorTest {
 
 	@Test
 	public void conditionWrappedOptionalReplaysFilteredRows() {
+		// A condition-wrapped OPTIONAL that the sealed projection proof admits (BOUND over the optional's own variable;
+		// every other OPTIONAL condition probed here is refused with PLAN_RECIPE, see the next test): the right side is
+		// replayed for every left row.
 		assertAllModesAgree(q("SELECT ?s ?tag WHERE {\n"
 				+ "  ?s ex:type ex:Item .\n"
-				+ "  OPTIONAL { ex:global ex:tag ?tag FILTER(?tag = ex:tagA) }\n"
+				+ "  OPTIONAL { ex:global ex:tag ?tag FILTER(BOUND(?tag)) }\n"
 				+ "}"), true);
+	}
+
+	@Test
+	public void inequalityConditionWrappedOptionalKeepsTheProjectionBoundaryAndMatchesGeneric() {
+		// FILTER(?tag != ex:tagB) inside the OPTIONAL is refused by the sealed projection proof (PLAN_RECIPE): the
+		// OPTIONAL then runs in the ordinary evaluator over native pattern plans and no native LEFT JOIN replays it.
+		String query = q("SELECT ?s ?tag WHERE {\n"
+				+ "  ?s ex:type ex:Item .\n"
+				+ "  OPTIONAL { ex:global ex:tag ?tag FILTER(?tag != ex:tagB) }\n"
+				+ "}");
+		assertAllModesAgree(query, false);
+		System.setProperty(NATIVE_FLAG, "true");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.contains("nativeSealedProjectionRefusal=PLAN_RECIPE", "nativePhysicalPlan=NativeProjection(");
+		}
+	}
+
+	@Test
+	public void equalityConditionWrappedOptionalFoldsIntoTheRightPatternAndMatchesGeneric() {
+		// FILTER(?tag = ex:tagA) is folded into the right pattern's object (a Var with a fixed value): the sealed
+		// projection proof then refuses the pattern shape (PATTERN_SHAPE:Var), so the right arm is a native pattern
+		// evaluated beside the ordinary evaluator and no native LEFT JOIN replays it.
+		String query = q("SELECT ?s ?tag WHERE {\n"
+				+ "  ?s ex:type ex:Item .\n"
+				+ "  OPTIONAL { ex:global ex:tag ?tag FILTER(?tag = ex:tagA) }\n"
+				+ "}");
+		assertAllModesAgree(query, false);
+		System.setProperty(NATIVE_FLAG, "true");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.contains("nativeSealedProjectionRefusal=PATTERN_SHAPE:Var",
+							"nativePhysicalPlan=NativeProjection(");
+		}
 	}
 
 	@Test

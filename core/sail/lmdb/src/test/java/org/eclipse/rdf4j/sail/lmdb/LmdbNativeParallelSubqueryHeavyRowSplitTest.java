@@ -241,7 +241,12 @@ public class LmdbNativeParallelSubqueryHeavyRowSplitTest {
 					.toGenericPlanNode();
 			Files.writeString(Path.of("target", "subquery-auto-rows.txt"), plan.toString());
 			assertThat(metric(plan, "nativeDecisionOutcome")).startsWith("winner=irKernelParallelInterpreted;");
-			assertThat(metric(plan, "nativeExecutionPath")).endsWith("irKernelParallelInterpreted");
+			// The root projection names the boundary; the operator directly below it carries the route of the rows.
+			assertThat(plan.getStringMetricActual("nativeExecutionPath")).isEqualTo("nativeProjectionBoundary");
+			assertThat(plan.getPlans()).filteredOn(child -> child.getType().startsWith("LeftJoin"))
+					.singleElement()
+					.satisfies(rows -> assertThat(rows.getStringMetricActual("nativeExecutionPath"))
+							.endsWith("irKernelParallelInterpreted"));
 			try (var rows = c.prepareTupleQuery(filtered).evaluate()) {
 				assertThat(rows.stream().count()).isEqualTo(TYPES);
 			}

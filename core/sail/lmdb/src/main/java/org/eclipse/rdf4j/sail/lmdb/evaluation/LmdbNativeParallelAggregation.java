@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -69,12 +70,41 @@ final class LmdbNativeParallelAggregation {
 		if (proposal == null) {
 			return null;
 		}
+		List<BindingSet> results = null;
+		NativeExecutionContext.Lease contextLease = null;
 		try {
-			return proposal.open();
-		} catch (IOException e) {
-			throw new QueryEvaluationException(e);
-		} finally {
+			SyntheticValueSource scope = row.evaluationScope();
+			NativeExecutionContext context = scope == null ? null : scope.executionContext();
+			contextLease = context == null ? null : context.retainInternalLease();
+			proposal.filterParent(it.filterAttempt == null ? NativeFilterLease.parentOf(row) : it.filterAttempt);
+			results = proposal.open();
+			it.cancellation.check();
+			row.cancellation.check();
+			if (results != null) {
+				proposal.selected();
+				it.cancellation.check();
+				row.cancellation.check();
+				Throwable failure = LmdbNativeDispatchLoop.finishFilters(proposal.filterAttempt(), null);
+				KernelRuntime.rethrowCloseFailure(failure);
+			}
 			proposal.close();
+			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(contextLease, null));
+			return results;
+		} catch (IOException | RuntimeException | Error failure) {
+			Throwable retained = results instanceof AutoCloseable resource
+					? KernelRuntime.closeResource(resource, failure)
+					: failure;
+			retained = LmdbNativeDispatchLoop.finishFilters(proposal.filterAttempt(), retained);
+			retained = KernelRuntime.closeResource(proposal, retained);
+			retained = KernelRuntime.closeResource(contextLease, retained);
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
+			if (failure instanceof IOException io) {
+				throw new QueryEvaluationException(io);
+			}
+			if (failure instanceof RuntimeException problem) {
+				throw problem;
+			}
+			throw (Error) failure;
 		}
 	}
 
@@ -189,7 +219,7 @@ final class LmdbNativeParallelAggregation {
 				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, threads))
 				.plus(LmdbNativeStaticPrior.parallelMerge(shape, threads))
 				.plus(membershipUnion(it, plan, row, shape, threads));
-		return new LmdbNativeStrategyProposal<>(candidate::open, LmdbNativeWork.exact(estCost),
+		return new LmdbNativeStrategyProposal<>(filters -> candidate.open(filters), LmdbNativeWork.exact(estCost),
 				LmdbNativeWork.exact(LmdbNativeWork.parallelStartupCost()), Double.NaN,
 				LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, reservation::close)
 						.withCostQuote(new LmdbNativeCostQuote(startup, streaming,
@@ -375,6 +405,13 @@ final class LmdbNativeParallelAggregation {
 			this.reservation = reservation;
 			this.threads = threads;
 			this.sourceCount = sourceCount;
+		}
+
+		List<BindingSet> open(NativeFilterLease filters) {
+			MultiJoinPlan execution = filters.borrow(plan);
+			return LmdbNativeParallelAggregation.open(new AggregateCandidate(it.withArg(execution), execution,
+					parentMetrics, filters.borrow(derived), root, preflightAggregateSlots, partitions,
+					reservation, threads, sourceCount));
 		}
 
 		List<BindingSet> open() {
@@ -595,6 +632,28 @@ final class LmdbNativeParallelAggregation {
 
 		@Override
 		public RecordIterator open(long subj, long pred, long obj, long context) throws IOException {
+			return delegate().open(subj, pred, obj, context);
+		}
+
+		@Override
+		public RecordIterator open(long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().open(subj, pred, obj, context, observer);
+		}
+
+		@Override
+		public RecordIterator tryOpenIndex(String index, long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().tryOpenIndex(index, subj, pred, obj, context, observer);
+		}
+
+		@Override
+		public RecordIterator openRebound(StatementPattern pattern, long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().openRebound(pattern, subj, pred, obj, context, observer);
+		}
+
+		private NativeLmdbQuerySource.NativeProbe delegate() {
 			if (closed) {
 				throw new IllegalStateException("retained preflight probe is closed");
 			}
@@ -604,7 +663,7 @@ final class LmdbNativeParallelAggregation {
 					throw new IllegalStateException("native query source returned a null retained probe");
 				}
 			}
-			return delegate.open(subj, pred, obj, context);
+			return delegate;
 		}
 
 		@Override

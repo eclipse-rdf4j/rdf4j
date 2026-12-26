@@ -81,9 +81,9 @@ class LmdbMemoryOverflowMigrationTest {
 			int spills;
 
 			@Override
-			LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator) throws IOException {
+			LmdbSailStore createOverflowStore(File directory) throws IOException {
 				spills++;
-				return super.createOverflowStore(directory, useSketchBasedJoinEstimator);
+				return super.createOverflowStore(directory);
 			}
 		};
 		store.init();

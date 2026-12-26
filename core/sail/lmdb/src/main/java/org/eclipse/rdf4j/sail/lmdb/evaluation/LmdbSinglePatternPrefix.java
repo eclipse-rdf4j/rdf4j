@@ -24,12 +24,14 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /** Snapshot access for generic operators that need one representative per tuple of statement fields. */
@@ -57,6 +59,7 @@ final class LmdbSinglePatternPrefix {
 		// A direct prefix scan bypasses the triple source's statement methods, which subclasses may customize.
 		if (pattern.getClass() != StatementPattern.class
 				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern, null)
 				|| pattern.getContextVar() != null || !unrestrictedDataset(context.getDataset())
 				|| context.getActiveGraph() != null || !(tripleSource instanceof SailDatasetTripleTermSource sailSource)
 				|| sailSource.getClass() != SailDatasetTripleTermSource.class
@@ -117,11 +120,18 @@ final class LmdbSinglePatternPrefix {
 	}
 
 	boolean accepts(BindingSet bindings) {
-		return bindings.isEmpty() && context.getActiveGraph() == null && !tripleSource.hasPendingStatementChanges();
+		// An empty visible mapping can still carry request parameters across a subquery.
+		return bindings.isEmpty() && !BindingSetOrigin.of(bindings).hasRetainedMetadata()
+				&& context.getActiveGraph() == null && !tripleSource.hasPendingStatementChanges();
 	}
 
 	record Scan(NativeLmdbQuerySource source, LmdbPrefixRunPlan plan, StatementPattern statement, long subject,
 			long predicate, long object) {
+		/** The same scan, but seeking to the next prefix right after each representative. */
+		Scan withEagerSkip() {
+			return new Scan(source, plan.withEagerSkip(), statement, subject, predicate, object);
+		}
+
 		LmdbPrefixRunCursor open() throws IOException {
 			return source.prefixRuns(plan, subject, predicate, object, UNKNOWN_ID, false);
 		}
@@ -168,6 +178,17 @@ final class LmdbSinglePatternPrefix {
 						+ cursor.getSourceRowsMatchedActual());
 				statement.setSourceRowsFilteredActual(Math.max(0L, statement.getSourceRowsFilteredActual())
 						+ cursor.getSourceRowsFilteredActual());
+				// Seeks the cursor physically issued past the rest of a prefix; a cursor that does not count them
+				// reports nothing rather than a number derived from the rows it matched.
+				long skipSeeks = cursor.getDistinctCursorSkipSeekCountActual();
+				if (skipSeeks >= 0L) {
+					statement.setLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL,
+							Math.max(0L, statement.getLongMetricActual(
+									TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL)) + skipSeeks);
+					statement.setLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL,
+							Math.max(0L, statement.getLongMetricActual(
+									TelemetryMetricNames.DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL)) + skipSeeks);
+				}
 			}
 		}
 	}

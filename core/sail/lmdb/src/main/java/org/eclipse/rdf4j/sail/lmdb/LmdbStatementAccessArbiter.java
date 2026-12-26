@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -35,6 +36,11 @@ final class LmdbStatementAccessArbiter {
 	static final int TRAVERSAL_NATIVE_INDEX = 7;
 
 	private static final int MIN_COMPLETIONS = 8;
+	/** Decisions a preferred candidate loses in a row before it is selected again, doubling up to the maximum. */
+	private static final int RETRY_AFTER = 64;
+	private static final int RETRY_AFTER_MAX = 1024;
+	/** A preferred candidate measured more than this many times slower than its alternative is left alone. */
+	private static final double RETRY_MAX_RATIO = 4D;
 	private static final int SOURCE_COUNT = 2;
 	private static final int BINDING_MASK_COUNT = 16;
 	private static final int ORDER_CLASS_COUNT = 5;
@@ -207,6 +213,8 @@ final class LmdbStatementAccessArbiter {
 			if (this == target.sample) {
 				Stats previous = target.stats.get();
 				target.stats.compareAndSet(previous, previous.withSample(rate));
+			} else if (target.retry != null) {
+				target.retry.report(rate);
 			} else {
 				// A lost aggregate update would permanently waste one of just eight exploratory completions.
 				trialRate = rate;
@@ -254,10 +262,15 @@ final class LmdbStatementAccessArbiter {
 		private final Decision sample;
 		private final Decision[] trials;
 		private final AtomicInteger reservations;
+		/** The preferred candidate only: set once its first samples were dropped. */
+		private final AtomicBoolean remeasured;
+		private final Retry retry;
 
 		private Cell(long regime, Source source) {
 			this.regime = regime;
 			sample = new Decision(source, this);
+			remeasured = source == Source.ADJACENCY ? new AtomicBoolean() : null;
+			retry = source == Source.ADJACENCY ? new Retry(this) : null;
 			if (source == Source.LMDB) {
 				reservations = new AtomicInteger();
 				trials = new Decision[MIN_COMPLETIONS];
@@ -268,6 +281,19 @@ final class LmdbStatementAccessArbiter {
 				reservations = null;
 				trials = null;
 			}
+		}
+
+		/**
+		 * The preferred candidate is sampled first, in the first requests of a store, and its alternative only after
+		 * it. A rate of that first period (cold code, cold pages) is no comparison for a rate of the next one, so the
+		 * preferred candidate is measured once more, after the alternative, before measurements may overrule it.
+		 */
+		private boolean tryRemeasure() {
+			if (remeasured.get() || !remeasured.compareAndSet(false, true)) {
+				return false;
+			}
+			stats.set(Stats.EMPTY);
+			return true;
 		}
 
 		private Decision tryExplore() {
@@ -303,6 +329,78 @@ final class LmdbStatementAccessArbiter {
 		}
 	}
 
+	/**
+	 * Sampling the preferred candidate again after measurements overruled it. A candidate that lost is not selected, so
+	 * nothing would correct its measured rate and one noisy period would overrule the preference for good. After
+	 * {@link #RETRY_AFTER} decisions lost in a row it is therefore selected for the next {@link #MIN_COMPLETIONS}
+	 * decisions; the distance doubles while it keeps losing, up to {@link #RETRY_AFTER_MAX}, and starts over once it
+	 * wins. The new samples are kept apart and replace the old ones when there are {@link #MIN_COMPLETIONS} of them, so
+	 * a scan that never completes changes nothing.
+	 * <p>
+	 * The alternative is deliberately not sampled again while the preferred candidate holds: the rate of a scan is not
+	 * its whole price (the two sources deliver rows in different orders, which an operator above can pay for several
+	 * times over), so measurements get one bounded chance to overrule the preference, not a standing one.
+	 */
+	private static final class Retry {
+		private final Cell cell;
+		private final Decision sample;
+		private final AtomicReference<Stats> fresh = new AtomicReference<>(Stats.EMPTY);
+		private final AtomicInteger window = new AtomicInteger();
+		/** Racing decisions may lose a count here, which only moves the next window. */
+		private final AtomicInteger losses = new AtomicInteger();
+		private final AtomicInteger distance = new AtomicInteger(RETRY_AFTER);
+
+		private Retry(Cell cell) {
+			this.cell = cell;
+			sample = new Decision(Source.ADJACENCY, cell);
+		}
+
+		/** One decision that measurements took from the preferred candidate: true when it is selected nevertheless. */
+		private boolean lost(double preferredWork, double alternativeWork) {
+			int open = window.get();
+			if (open > 0) {
+				return window.compareAndSet(open, open - 1);
+			}
+			if (!(preferredWork <= RETRY_MAX_RATIO * alternativeWork)) {
+				return false;
+			}
+			int count = losses.getOpaque();
+			int after = distance.getOpaque();
+			if (count < after) {
+				losses.setOpaque(count + 1);
+				return false;
+			}
+			if (!window.compareAndSet(0, MIN_COMPLETIONS - 1)) {
+				return false;
+			}
+			losses.setOpaque(0);
+			distance.setOpaque(Math.min(after * 2, RETRY_AFTER_MAX));
+			return true;
+		}
+
+		private void won() {
+			if (losses.getOpaque() != 0) {
+				losses.setOpaque(0);
+			}
+			if (distance.getOpaque() != RETRY_AFTER) {
+				distance.setOpaque(RETRY_AFTER);
+			}
+		}
+
+		private void report(double rate) {
+			if (rate < 0D) {
+				Stats previous = cell.stats.get();
+				cell.stats.compareAndSet(previous, previous.withSample(rate));
+				return;
+			}
+			// At most one window of decisions competes here, so no sample is dropped.
+			Stats updated = fresh.updateAndGet(previous -> previous.withSample(rate));
+			if (updated.completions >= MIN_COMPLETIONS && fresh.compareAndSet(updated, Stats.EMPTY)) {
+				cell.stats.set(updated);
+			}
+		}
+	}
+
 	/** Store-scoped, bounded learning. A competing install or update never makes the reader retry. */
 	static final class RuntimeEvidence {
 		private final AtomicReferenceArray<Cell> cells = new AtomicReferenceArray<>(EVIDENCE_SLOTS);
@@ -327,6 +425,14 @@ final class LmdbStatementAccessArbiter {
 			if (beats(adjacencyLow, adjacencyHigh, lmdbLow)) {
 				return Decision.ADJACENCY;
 			}
+			if (adjacencyKey % TRAVERSAL_COUNT == TRAVERSAL_ROOT) {
+				// A root scan (the predicate bound, subject and object free) drives everything above it, and the two
+				// sources deliver it in different orders: by subject, or by object. What that order costs above the
+				// scan (a top-K, the locality of the probes it feeds) is no part of a measured scan rate, and a choice
+				// made from the samples of one store's first requests differs from one run to the next. A root scan
+				// therefore keeps the structural preference, and its alternative is never sampled.
+				return Decision.ADJACENCY;
+			}
 
 			Cell adjacency = activate(adjacencyKey, regime, Source.ADJACENCY);
 			Cell lmdb = activate(lmdbKey, regime, Source.LMDB);
@@ -343,10 +449,18 @@ final class LmdbStatementAccessArbiter {
 			if (alternative.completions < MIN_COMPLETIONS) {
 				return lmdb.tryExplore();
 			}
+			if (adjacency.tryRemeasure()) {
+				return adjacency.sample;
+			}
 			double adjacencyScale = Math.max(1D, adjacencyWork);
 			double lmdbScale = Math.max(1D, lmdbWork);
 			boolean useLmdb = beats(alternative.low * lmdbScale, alternative.high * lmdbScale,
 					preferred.low * adjacencyScale);
+			if (!useLmdb) {
+				adjacency.retry.won();
+			} else if (adjacency.retry.lost(preferred.mean * adjacencyScale, alternative.mean * lmdbScale)) {
+				return adjacency.retry.sample;
+			}
 			if (refresh.getAsBoolean()) {
 				return useLmdb ? lmdb.sample : adjacency.sample;
 			}
@@ -383,6 +497,10 @@ final class LmdbStatementAccessArbiter {
 		private long rows;
 		private boolean exhausted;
 		private AdjacencyAccessObserver observer;
+		private String closedIndexName = "";
+		private long closedScanned = -1L;
+		private long closedMatched = -1L;
+		private long closedFiltered = -1L;
 
 		private void reset(RecordIterator delegate, Decision decision, long openNanos, double estimatedWork,
 				AdjacencyAccessObserver observer) {
@@ -395,6 +513,10 @@ final class LmdbStatementAccessArbiter {
 			this.rows = 0L;
 			this.exhausted = false;
 			this.observer = observer;
+			this.closedIndexName = "";
+			this.closedScanned = -1L;
+			this.closedMatched = -1L;
+			this.closedFiltered = -1L;
 			this.delegateGeneration = delegate.cancellationGeneration();
 			this.delegate = delegate;
 			selection.open();
@@ -509,22 +631,22 @@ final class LmdbStatementAccessArbiter {
 
 		@Override
 		public String getIndexName() {
-			return delegate == null ? "" : delegate.getIndexName();
+			return delegate == null ? closedIndexName : delegate.getIndexName();
 		}
 
 		@Override
 		public long getSourceRowsScannedActual() {
-			return delegate == null ? -1L : delegate.getSourceRowsScannedActual();
+			return delegate == null ? closedScanned : delegate.getSourceRowsScannedActual();
 		}
 
 		@Override
 		public long getSourceRowsMatchedActual() {
-			return delegate == null ? -1L : delegate.getSourceRowsMatchedActual();
+			return delegate == null ? closedMatched : delegate.getSourceRowsMatchedActual();
 		}
 
 		@Override
 		public long getSourceRowsFilteredActual() {
-			return delegate == null ? -1L : delegate.getSourceRowsFilteredActual();
+			return delegate == null ? closedFiltered : delegate.getSourceRowsFilteredActual();
 		}
 
 		@Override
@@ -537,30 +659,62 @@ final class LmdbStatementAccessArbiter {
 			}
 			AdjacencyAccessObserver completedObserver = observer;
 			observer = null;
-			long scanned;
-			long matched;
-			long filtered;
+			Throwable failure = null;
+			long scanned = -1L;
+			long matched = -1L;
+			long filtered = -1L;
+			// Metadata is optional reporting; its failure cannot abandon the delegate this call owns.
+			try {
+				closedIndexName = owned.getIndexName();
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
 			try {
 				scanned = owned.getSourceRowsScannedActual();
-				matched = owned.getSourceRowsMatchedActual();
-				filtered = owned.getSourceRowsFilteredActual();
-			} catch (RuntimeException | Error failure) {
-				KernelRuntime.closeCursor(owned, failure);
-				decision.censored();
-				throw failure;
+				closedScanned = scanned;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
 			}
-
+			try {
+				matched = owned.getSourceRowsMatchedActual();
+				closedMatched = matched;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
+			try {
+				filtered = owned.getSourceRowsFilteredActual();
+				closedFiltered = filtered;
+			} catch (RuntimeException | Error metadataFailure) {
+				failure = retainCloseFailure(failure, metadataFailure);
+			}
 			long started = startTiming();
 			try {
 				owned.close();
-			} catch (RuntimeException | Error failure) {
-				finishTiming(started);
-				KernelRuntime.closeCursor(() -> reportMeasurement(completedObserver, scanned, matched, filtered),
-						failure);
-				throw failure;
+			} catch (RuntimeException | Error closeFailure) {
+				failure = retainCloseFailure(failure, closeFailure);
 			}
 			finishTiming(started);
-			reportMeasurement(completedObserver, scanned, matched, filtered);
+			try {
+				reportMeasurement(completedObserver, scanned, matched, filtered);
+			} catch (RuntimeException | Error observerFailure) {
+				failure = retainCloseFailure(failure, observerFailure);
+			}
+			if (failure instanceof RuntimeException exception) {
+				throw exception;
+			}
+			if (failure instanceof Error error) {
+				throw error;
+			}
+		}
+
+		private static Throwable retainCloseFailure(Throwable primary, Throwable next) {
+			if (primary == null) {
+				return next;
+			}
+			if (primary != next) {
+				primary.addSuppressed(next);
+			}
+			return primary;
 		}
 
 		private void reportMeasurement(AdjacencyAccessObserver completedObserver, long scanned, long matched,

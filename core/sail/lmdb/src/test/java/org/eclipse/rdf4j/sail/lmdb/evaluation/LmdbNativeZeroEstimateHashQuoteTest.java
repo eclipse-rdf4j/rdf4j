@@ -73,6 +73,7 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 	private static final String NS = "urn:zero-estimate-hash:";
 	private static final int BUILD_ROWS = 16;
 	private static final int PROBE_ROWS = 512;
+	private static final int EXTRA_KEYS = 80;
 	private static final IRI VALUE = SimpleValueFactory.getInstance().createIRI(NS + "value");
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "build");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "probe");
@@ -82,6 +83,8 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 	@TempDir
 	File directory;
 	private final Map<String, String> previous = new LinkedHashMap<>();
+	/** Rows added to each side after the fixture, so that a side exceeds the planner's finite key proof. */
+	private int extraRows;
 	private LmdbStore store;
 	private SailRepository repository;
 	private SailRepository memoryRepository;
@@ -174,12 +177,20 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 
 	@Test
 	void noMatchingKeysStillDrainTheNonemptyBuildAndProbe() throws Exception {
+		extraRows = EXTRA_KEYS;
 		for (SailRepository target : List.of(repository, memoryRepository)) {
 			try (SailRepositoryConnection connection = target.getConnection()) {
 				connection.begin();
 				for (int i = 0; i < BUILD_ROWS; i++) {
 					connection.remove(subject(i), BUILD, VALUE);
 					connection.add(SimpleValueFactory.getInstance().createIRI(NS + "disjoint" + i), BUILD, VALUE);
+				}
+				// The planner proves two disjoint subject sets empty while each has at most
+				// PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES (64) keys, and then no join is left to quote. Keep both
+				// sides above that bound; the keys stay disjoint.
+				for (int i = 0; i < EXTRA_KEYS; i++) {
+					connection.add(SimpleValueFactory.getInstance().createIRI(NS + "extraBuild" + i), BUILD, VALUE);
+					connection.add(SimpleValueFactory.getInstance().createIRI(NS + "extraProbe" + i), PROBE, VALUE);
 				}
 				connection.commit();
 			}
@@ -237,6 +248,18 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 						.isGreaterThanOrEqualTo(measured.consumedRows()));
 	}
 
+	/**
+	 * A top projection without a proved row origin runs under the projection boundary; the sealed proof accepts this
+	 * plain projection, so the complete parsed row query is the sealed native step below it. With a proved origin the
+	 * native step is the root itself.
+	 */
+	private static NativeRowsStep rowsStep(QueryEvaluationStep compiled) {
+		NativeRowsStep step = compiled instanceof NativeRowsStep direct ? direct
+				: NativeSealedProjection.sealedRowsStep(NativeRootPipeline.projectionBoundaryArgument(compiled));
+		assertThat(step).as("the ordinary compiler must retain the complete parsed row query").isNotNull();
+		return step;
+	}
+
 	private static IRI subject(int index) {
 		return SimpleValueFactory.getInstance().createIRI(NS + "s" + index);
 	}
@@ -252,7 +275,8 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			NativeLmdbQuerySource actual = (NativeLmdbQuerySource) dataset;
 			CountedSource counted = new CountedSource(actual, actual.idOf(BUILD), actual.idOf(PROBE));
-			assertThat(actual.count(UNKNOWN, counted.buildPredicate, UNKNOWN, UNKNOWN)).isEqualTo(BUILD_ROWS);
+			assertThat(actual.count(UNKNOWN, counted.buildPredicate, UNKNOWN, UNKNOWN))
+					.isEqualTo(BUILD_ROWS + extraRows);
 			if (!empty) {
 				assertThat(actual.meanFanOut(counted.buildPredicate, true)).isPresent();
 				assertThat(actual.meanFanOut(counted.buildPredicate, true).orElseThrow())
@@ -266,14 +290,11 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 			TupleExpr parsed = optimized.expression();
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
-			assertThat(compiled).as("the ordinary compiler must retain the complete parsed row query")
-					.isInstanceOf(NativeRowsStep.class);
-			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred((NativeRowsStep) compiled);
+			NativeHashQuoteTestFixture.assertSmallerFirstChainPreferred(rowsStep(compiled));
 			parsed = NativeHashQuoteTestFixture.probeFirst(parsed, PROBE);
 			compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
-			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) compiled;
+			NativeRowsStep step = rowsStep(compiled);
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
 			LmdbNativeCostQuote unknownQuote;
 			try {
@@ -339,7 +360,7 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 			try (var rows = compiled.evaluate(EmptyBindingSet.getInstance())) {
 				assertThat(rows.hasNext()).isEqualTo(!empty);
 				assertThat(counted.buildRows).as("all build rows precede the first consumer-visible BindingSet")
-						.isEqualTo(BUILD_ROWS);
+						.isEqualTo(BUILD_ROWS + extraRows);
 				assertThat(counted.buildExhaustions).as("the actual hash-build cursor must have reached EOF")
 						.isEqualTo(1);
 				while (rows.hasNext()) {
@@ -355,7 +376,7 @@ class LmdbNativeZeroEstimateHashQuoteTest {
 			assertThat(selected).as("exactly one successfully opened ordinary IR candidate").hasSize(1);
 			assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get()).isGreaterThan(binds);
 			assertThat(LmdbNativeKernelLowering.HASH_JOIN_LOWERINGS.get()).isGreaterThan(lowerings);
-			assertThat(counted.buildRows).isEqualTo(BUILD_ROWS);
+			assertThat(counted.buildRows).isEqualTo(BUILD_ROWS + extraRows);
 			assertThat(counted.buildOpens).isEqualTo(1);
 			assertThat(counted.buildCloses).as("the drained build cursor is released once")
 					.isEqualTo(counted.buildOpens);

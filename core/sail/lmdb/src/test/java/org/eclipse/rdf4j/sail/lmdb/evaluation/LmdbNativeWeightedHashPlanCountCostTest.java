@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSelectedBatchTestAccess.selectedFactors;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -51,6 +52,7 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	private final AtomicInteger storeProbeReads = new AtomicInteger();
 	private RowState row;
 	private MultiJoinPlan plan;
+	private int buildRows, buildFanout, probeRows, probeFanout;
 
 	@BeforeEach
 	void configure() throws Exception {
@@ -63,11 +65,23 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 		set("rdf4j.lmdb.factor.borrowed.enabled", "false");
 		set("rdf4j.lmdb.factor.transport.enabled", "true");
 		set(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY, "true");
+		join(1_000, 2, 5_000, 10);
+	}
+
+	/** Two patterns on one subject range; every build subject also occurs on the probe side. */
+	private void join(int buildRows, int buildFanout, int probeRows, int probeFanout) throws Exception {
+		this.buildRows = buildRows;
+		this.buildFanout = buildFanout;
+		this.probeRows = probeRows;
+		this.probeFanout = probeFanout;
+		if (row != null) {
+			row.memoryScope.close();
+		}
 		row = LmdbNativeFactorizedQuoteTest.row(spy(new StatsSource(100_000L)
-				.predicate(1L, 2D, 500L)
-				.predicate(2L, 10D, 500L)));
-		PatternPlan build = spy(LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1_000D));
-		PatternPlan probe = spy(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 5_000D));
+				.predicate(1L, buildFanout, buildRows / buildFanout)
+				.predicate(2L, probeFanout, probeRows / probeFanout)));
+		PatternPlan build = spy(LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, buildRows));
+		PatternPlan probe = spy(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, probeRows));
 		plan = new MultiJoinPlan(new SlotPlan[] { build, probe }, new MaskedFilter[0]);
 		doAnswer(call -> {
 			RowState scratch = call.getArgument(0);
@@ -77,12 +91,12 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 
 				@Override
 				public long[] next() {
-					if (next == 1_000) {
+					if (next == buildRows) {
 						return null;
 					}
 					int index = next++;
 					buildReads.incrementAndGet();
-					return new long[] { 11L + index / 2, 1L, 1_011L + index, 0L };
+					return new long[] { 11L + index / buildFanout, 1L, 1_011L + index, 0L };
 				}
 
 				@Override
@@ -97,11 +111,11 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 			public int fill(NativeBatch batch) {
 				batch.clear();
 				Arrays.fill(batch.slots, UNKNOWN);
-				int count = Math.min(batch.capacity, 5_000 - next);
+				int count = Math.min(batch.capacity, probeRows - next);
 				for (int i = 0; i < count; i++) {
 					int index = next++;
 					probeReads.incrementAndGet();
-					batch.set(0, i, 11L + index / 10);
+					batch.set(0, i, 11L + index / probeFanout);
 					batch.set(2, i, 2_011L + index);
 				}
 				batch.finishRows(count);
@@ -143,7 +157,8 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 			assertThat(flat).as("the selected grouped route must not be inferred from the flat hash gate").isNull();
 		}
 		try (var factors = plan.openFactors(row)) {
-			assertThat(factors).as("the actual priority chain skips unavailable packed, wildcard, and merge transports")
+			assertThat(selectedFactors(factors, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.as("packed, wildcard, and merge transports are unavailable")
 					.isInstanceOf(HashJoinFactorCursor.class);
 		}
 		var producer = (LmdbNativeKernelIr.PlanRows) lowered.kernel.pipeline.getFirst();
@@ -213,7 +228,9 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	}
 
 	@Test
-	void anAdmittedMergeKeepsPrecedenceOverTheGroupedHashAlternative() throws Exception {
+	void anAdmittedMergeIsSelectedAndQuotedWhenItCostsLessThanTheGroupedHash() throws Exception {
+		// One row per key on both sides: the hash compresses no output and pays for its table on top.
+		join(500, 1, 600, 1);
 		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
 		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
 		installStoreScans();
@@ -222,22 +239,25 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 						anyLong());
 		try (var merge = LmdbNativeMergeJoin.tryOpen(plan, row, 32);
 				var hash = LmdbNativeHashJoin.tryOpenFactors(plan, row, 32)) {
-			assertThat(merge).as("the earlier actual opener is available").isInstanceOf(MergeJoinBatchCursor.class);
-			assertThat(hash).as("hash also qualifies but remains behind merge").isNotNull();
+			assertThat(merge).as("the merge opener is available").isInstanceOf(MergeJoinBatchCursor.class);
+			assertThat(hash).as("hash also qualifies but costs more than merge").isNotNull();
 		}
+		assertThat(factorPrice(LmdbNativeMergeJoin.batchQuote(plan, row, NativeBatch.configuredRows())))
+				.isLessThan(factorPrice(LmdbNativeHashJoin.factorQuote(plan, row, NativeBatch.configuredRows(), 0L)));
 		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
 				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
 		try (var selected = plan.openFactors(row)) {
-			assertThat(selected).isNotNull().isNotInstanceOf(HashJoinFactorCursor.class);
+			assertThat(selectedFactors(selected, LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN))
+					.isNotInstanceOf(HashJoinFactorCursor.class);
 			assertThat(LmdbNativeFactorRows.expressionProducer(selected)).isNotNull();
 		}
 		var consumed = consumeWeighted(admission);
-		assertThat(consumed.physical()).isEqualTo(10_000L);
-		assertThat(consumed.logical()).isEqualTo(10_000L);
-		assertThat(storeBuildReads).hasValue(1_000);
-		assertThat(storeProbeReads).hasValue(5_000);
+		assertThat(consumed.physical()).isEqualTo(500L);
+		assertThat(consumed.logical()).isEqualTo(500L);
+		assertThat(storeBuildReads).hasValue(500);
+		assertThat(storeProbeReads.get()).as("the merge stops after the last shared subject").isBetween(500, 600);
 		var physical = admission.physicalPlan(plan, row, false);
-		assertThat(physical).as("the earlier selected merge producer needs its own physical recipe").isNotNull();
+		assertThat(physical).as("the selected merge producer needs its own physical recipe").isNotNull();
 		var work = physical.producer().quote(row);
 		assertThat(work.input().rows()).isEqualTo(consumed.physical());
 		try (var expected = LmdbNativeMergeJoin.propose(plan, row, NativeBatch.configuredRows())) {
@@ -247,10 +267,45 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 			}
 		}
 		assertThat(work.input().operations().expected(Feature.HASH_BUILD_ROW))
-				.as("a later hash alternative cannot replace the selected merge population")
+				.as("the dearer hash alternative cannot replace the selected merge population")
 				.isZero();
 		assertThat(work.extra().expected(Feature.INTERPRETED_ROW)).isEqualTo(consumed.physical());
 		assertCompleteFirstResult(admission, physical, consumed.physical(), work.input().operations());
+	}
+
+	@Test
+	void theGroupedHashIsSelectedAndQuotedWhenItCostsLessThanAnAdmittedMerge() throws Exception {
+		// Two build rows per key: the hash publishes one weighted row per probe row, the merge every logical row.
+		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
+		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
+		installStoreScans();
+		doReturn("spoc").when(row.source)
+				.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());
+		try (var merge = LmdbNativeMergeJoin.tryOpen(plan, row, 32)) {
+			assertThat(merge).isInstanceOf(MergeJoinBatchCursor.class);
+		}
+		LmdbNativeCostQuote hash = LmdbNativeHashJoin.factorQuote(plan, row, NativeBatch.configuredRows(), 0L);
+		assertThat(factorPrice(hash))
+				.isLessThan(factorPrice(LmdbNativeMergeJoin.batchQuote(plan, row, NativeBatch.configuredRows())));
+		try (var selected = plan.openFactors(row)) {
+			assertThat(selectedFactors(selected, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.isInstanceOf(HashJoinFactorCursor.class);
+		}
+		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
+		var consumed = consumeWeighted(admission);
+		assertThat(consumed.physical()).isEqualTo(5_000L);
+		assertThat(consumed.logical()).isEqualTo(10_000L);
+		assertThat(buildReads).hasValue(1_000);
+		assertThat(probeReads).hasValue(5_000);
+		var physical = admission.physicalPlan(plan, row, false);
+		assertThat(physical).isNotNull();
+		var work = physical.producer().quote(row);
+		assertThat(work.input().rows()).isEqualTo(consumed.physical());
+		for (Feature feature : Feature.values()) {
+			assertThat(work.input().operations().expected(feature)).as(feature + " selected grouped hash")
+					.isEqualTo(hash.total().expected(feature));
+		}
 	}
 
 	@ParameterizedTest
@@ -301,6 +356,8 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 
 	@Test
 	void aRefusedMergeRowAdapterRetainsTheNativeScalarFallbackCeiling() throws Exception {
+		// Without a hash join nothing else can serve the weighted input after the merge refuses.
+		set(LmdbNativeHashJoin.ENABLED_PROPERTY, "false");
 		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
 		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
 		installStoreScans();
@@ -334,6 +391,44 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 	}
 
 	@Test
+	void aRefusedMergeRowAdapterRetainsTheGroupedHashThatServesInstead() throws Exception {
+		join(500, 1, 600, 1);
+		set(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
+		set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
+		installStoreScans();
+		doReturn("spoc").when(row.source)
+				.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());
+		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.star("count") }, null, true, false, false, null);
+		try (var scope = LmdbFusedSipFactorizedRuntime.enter(43L, 1L)) {
+			try (var selected = plan.openFactors(row)) {
+				assertThat(selectedFactors(selected, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+						.isInstanceOf(HashJoinFactorCursor.class);
+			}
+			assertThat(scope.session().memoryRefusals()).as("the cheaper merge was tried first").isPositive();
+			var consumed = consumeWeighted(admission);
+			assertThat(consumed.physical()).isEqualTo(500L);
+			assertThat(consumed.logical()).isEqualTo(500L);
+		}
+		assertThat(buildReads).hasValue(500);
+		assertThat(probeReads).hasValue(600);
+		var work = admission.physicalPlan(plan, row, false).producer().quote(row);
+		LmdbNativeCostVector merge = LmdbNativeMergeJoin.batchQuote(plan, row, NativeBatch.configuredRows()).total();
+		LmdbNativeCostVector hash = LmdbNativeHashJoin.factorQuote(plan, row, NativeBatch.configuredRows(), 0L)
+				.total();
+		for (Feature feature : Feature.values()) {
+			assertThat(work.input().operations().expected(feature)).as(feature + " preferred merge")
+					.isEqualTo(merge.expected(feature));
+			assertThat(work.input().operations().low(feature)).as(feature + " hash after a refused merge, floor")
+					.isLessThanOrEqualTo(hash.low(feature));
+			assertThat(work.input().operations().high(feature)).as(feature + " hash after a refused merge")
+					.isGreaterThanOrEqualTo(hash.high(feature));
+		}
+		assertThat(work.input().operations().high(Feature.HASH_BUILD_ROW)).isGreaterThanOrEqualTo(buildReads.get());
+		assertThat(work.input().operations().high(Feature.HASH_PROBE)).isGreaterThanOrEqualTo(probeReads.get());
+	}
+
+	@Test
 	void aRefusableGroupedBuildRetainsItsOrdinaryScalarFallbackCeiling() {
 		set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		var admission = LmdbNativeKernelExecution.aggregateAdmission(plan, row, new int[0],
@@ -350,6 +445,10 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 		}
 		assertThat(work.input().highRows())
 				.isGreaterThanOrEqualTo(LmdbNativeCostVectors.rowBounds(plan, row, 0L).high());
+	}
+
+	private static double factorPrice(LmdbNativeCostQuote quote) {
+		return LmdbNativeStaticPrior.DEFAULT.expected(quote.total());
 	}
 
 	private void set(String key, String value) {
@@ -414,8 +513,8 @@ class LmdbNativeWeightedHashPlanCountCostTest {
 
 	private RecordIterator storeScan(long subject, long predicate, long object, long context) {
 		assertThat(predicate).isIn(1L, 2L);
-		int fanout = predicate == 1L ? 2 : 10;
-		int limit = predicate == 1L ? 1_000 : 5_000;
+		int fanout = predicate == 1L ? buildFanout : probeFanout;
+		int limit = predicate == 1L ? buildRows : probeRows;
 		long objectBase = predicate == 1L ? 1_011L : 2_011L;
 		return new RecordIterator() {
 			private int next;

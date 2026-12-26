@@ -739,6 +739,19 @@ final class TopKPayloadStore implements AutoCloseable {
 		return payloads[slot][Math.toIntExact(offset)];
 	}
 
+	/**
+	 * The row in slot {@code from} moved to slot {@code to}, whose own row was dropped: the payload follows its row,
+	 * and the dropped row's array stays reserved for the next row stored in {@code from}.
+	 */
+	void move(int from, int to) {
+		if (from >= payloads.length) {
+			return;
+		}
+		long[] moved = payloads[from];
+		payloads[from] = payloads[to];
+		payloads[to] = moved;
+	}
+
 	void copyTo(int slot, long offset, long[] target, int targetOffset, int length) {
 		System.arraycopy(payloads[slot], Math.toIntExact(offset), target, targetOffset, length);
 	}
@@ -918,11 +931,7 @@ final class NativeSpillSort implements AutoCloseable {
 		this.comparator = comparator;
 		this.retainRows = retainRows;
 		this.metrics = metrics;
-		// Budget arena growth (old + new) and the two primitive sort-index arrays.
-		long rowBytes = Math.max(32L, 2L * (slotCount + 1L) * Long.BYTES + 2L * Integer.BYTES);
-		long arrayRows = (Integer.MAX_VALUE - 8L) / Math.max(1, slotCount);
-		long configuredRows = Math.max(1L, Math.min(arrayRows, configured / rowBytes));
-		this.maxRows = (int) (retainRows < 0 ? configuredRows : Math.min(configuredRows, Math.max(1, retainRows)));
+		this.maxRows = bufferRowLimit(slotCount, retainRows, configured);
 		this.prepaidArenaBytes = prepaidArenaBytes;
 		this.prepaidMergeBytes = prepaidMergeBytes;
 		this.memory = memory;
@@ -940,6 +949,14 @@ final class NativeSpillSort implements AutoCloseable {
 			memory.close();
 			throw failure;
 		}
+	}
+
+	static int bufferRowLimit(int slotCount, int retainRows, long configured) {
+		// Budget arena growth (old + new) and the two primitive sort-index arrays.
+		long rowBytes = Math.max(32L, 2L * (slotCount + 1L) * Long.BYTES + 2L * Integer.BYTES);
+		long arrayRows = (Integer.MAX_VALUE - 8L) / Math.max(1, slotCount);
+		long configuredRows = Math.max(1L, Math.min(arrayRows, configured / rowBytes));
+		return (int) (retainRows < 0 ? configuredRows : Math.min(configuredRows, Math.max(1, retainRows)));
 	}
 
 	private void openBuffer() {

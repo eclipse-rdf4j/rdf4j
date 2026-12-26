@@ -91,7 +91,8 @@ class LmdbRecordIterator implements RecordIterator {
 
 	private int dbi;
 
-	private boolean closed;
+	private volatile boolean closed;
+	private Runnable generationRelease;
 	// High bits identify the retained selection; a racing request cannot cross a reset.
 	private volatile long cancellationState = ACTIVE;
 	private CursorCancellation cancellation;
@@ -112,6 +113,12 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean upperExclusive;
 
 	private final long[] quad;
+	private final long[] originalQuad;
+	private final LmdbValueIdFilter idFilter;
+	private final int distinctPrefixLength;
+	private long distinctCursorSkipCountActual;
+	private long distinctCursorSkipSeekCountActual;
+	private long skipAheadSeekCountActual;
 	// Staging buffers of the wrapper that reads this cursor. They live here because a cursor is reused for one index
 	// probe after another, while its wrapper is created for each probe.
 	private long[] stagingBatch;
@@ -125,7 +132,18 @@ class LmdbRecordIterator implements RecordIterator {
 
 	private boolean exactKeyFound = false;
 
-	private static final int SKIP_MIN_RUN = 4;
+	/**
+	 * Consecutive rejected keys after which a skip-scan seeks past the run; also the residual-scan bound's run length.
+	 */
+	static final int SKIP_MIN_RUN = 4;
+
+	/** A certified upper bound on rejected keys can exclude every adaptive skip in a prefix walk. */
+	static boolean cannotSkip(double prefixUpperRows, double matchingLowerRows) {
+		return Double.isFinite(prefixUpperRows) && Double.isFinite(matchingLowerRows)
+				&& matchingLowerRows >= 0d && prefixUpperRows >= matchingLowerRows
+				&& prefixUpperRows - matchingLowerRows < SKIP_MIN_RUN;
+	}
+
 	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
 	private int consecutiveFiltered;
 	private boolean onlyTrailingContextCanFilter;
@@ -160,6 +178,12 @@ class LmdbRecordIterator implements RecordIterator {
 	private long sourceRowsScannedActual;
 	private long sourceRowsMatchedActual;
 	private long sourceRowsFilteredActual;
+	/** Physical MDB_NEXT calls issued on the cursor for the current probe open. */
+	private long cursorStepCallsActual;
+	/** Physical positioning calls (MDB_SET_RANGE, MDB_FIRST) issued on the cursor for the current probe open. */
+	private long cursorSeekCallsActual;
+	/** Physical cursor calls that returned a key, counted where the call is made, independent of the row filters. */
+	private long cursorKeysReadActual;
 	private int cancellationTick;
 
 	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
@@ -176,8 +200,64 @@ class LmdbRecordIterator implements RecordIterator {
 
 	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
 			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
+			LmdbKeyRange range) throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, cursorPool, retainOnClose, range, null);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
+			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot) throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, cursorPool, retainOnClose, range,
+				readSnapshot, LmdbValueIdFilter.none(), 0);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, LmdbValueIdFilter idFilter) throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, idFilter, 0);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, LmdbKeyRange range, LmdbValueIdFilter idFilter)
+			throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, null, false, range, null, idFilter, 0);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, LmdbValueIdFilter idFilter, int distinctPrefixLength)
+			throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, idFilter, distinctPrefixLength, null);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, LmdbValueIdFilter idFilter, int distinctPrefixLength,
+			ValueStore.ReadSnapshot readSnapshot) throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, null, false, null, readSnapshot,
+				idFilter, distinctPrefixLength);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
 			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, CursorCancellation cancellation)
 			throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, cursorPool, retainOnClose, range,
+				readSnapshot, LmdbValueIdFilter.none(), 0, cancellation);
+	}
+
+	private LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
+			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, LmdbValueIdFilter idFilter,
+			int distinctPrefixLength) throws IOException {
+		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, cursorPool, retainOnClose, range,
+				readSnapshot, idFilter, distinctPrefixLength, null);
+	}
+
+	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
+			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, LmdbValueIdFilter idFilter,
+			int distinctPrefixLength, CursorCancellation cancellation) throws IOException {
+		this.idFilter = idFilter == null ? LmdbValueIdFilter.none() : idFilter;
+		this.distinctPrefixLength = Math.max(0, distinctPrefixLength);
+		this.originalQuad = new long[] { subj, pred, obj, context };
 		// A generic count uses the cursor's existing physical-key checkpoint without a second per-key poll.
 		CancellationSignal countSignal = cancellation == null ? null : cancellation.countOnlySignal();
 		this.countCancellation = countSignal == null ? CancellationSignal.NONE : countSignal;
@@ -205,7 +285,7 @@ class LmdbRecordIterator implements RecordIterator {
 		MDBVal key = null;
 		MDBVal value = null;
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				txnRef.ensureSnapshotValid();
 				if (readSnapshot != null) {
 					readSnapshot.ensureValid();
@@ -240,11 +320,9 @@ class LmdbRecordIterator implements RecordIterator {
 				}
 				onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 
-				if (range != null) {
-					if (exactKeySearch) {
-						throw new IllegalArgumentException("Bounded scans are not supported for exact key lookups");
-					}
-					if (range.lowKey() != null) {
+				if (range != null && !exactKeySearch) {
+					if (range.lowKey() != null
+							&& (minKeyBuf == null || compareKey(range.lowKey(), minKeyBuf) > 0)) {
 						if (minKeyBuf == null) {
 							minKeyBuf = txnRef.takeKeyBuffer();
 						}
@@ -252,7 +330,8 @@ class LmdbRecordIterator implements RecordIterator {
 						minKeyBuf.put(range.lowKey());
 						minKeyBuf.flip();
 					}
-					if (range.highKeyExclusive() != null) {
+					if (range.highKeyExclusive() != null
+							&& (maxKeyBuf == null || compareKey(range.highKeyExclusive(), maxKeyBuf) <= 0)) {
 						if (maxKeyBuf == null) {
 							maxKeyBuf = txnRef.takeKeyBuffer();
 						}
@@ -268,21 +347,27 @@ class LmdbRecordIterator implements RecordIterator {
 					// all four fields are bound, so the single mdb_get can run right here under the lock we
 					// already hold; a successful lookup means the key equals the probe and quad already holds
 					// the matching values, making next() JNI-free after snapshot validation
-					LmdbUtil.setMDBValData(keyData, minKeyBuf);
-					int rc = mdb_get(txn, dbi, keyData, valueData);
-					if (rc == MDB_SUCCESS) {
-						sourceRowsScannedActual++;
-						sourceRowsMatchedActual++;
-						exactKeyFound = true;
-					} else if (rc != MDB_NOTFOUND) {
-						E(rc);
+					if (range == null || range.includes(quad)) {
+						LmdbUtil.setMDBValData(keyData, minKeyBuf);
+						int rc = mdb_get(txn, dbi, keyData, valueData);
+						if (rc == MDB_SUCCESS) {
+							sourceRowsScannedActual++;
+							if (this.idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
+								sourceRowsMatchedActual++;
+								exactKeyFound = true;
+							} else {
+								sourceRowsFilteredActual++;
+							}
+						} else if (rc != MDB_NOTFOUND) {
+							E(rc);
+						}
 					}
 				} else {
 					openCursor();
 				}
 			}
 		} catch (IOException | RuntimeException | Error failure) {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (cursor != 0) {
 					releaseCursor(false);
 				}
@@ -317,7 +402,7 @@ class LmdbRecordIterator implements RecordIterator {
 	}
 
 	void resumeAfter(long[] lastQuad) {
-		synchronized (txnRef) {
+		synchronized (txnRef.nativeReadMonitor()) {
 			if (fetchNext || closed) {
 				throw new IllegalStateException("A bounded scan must set its continuation before reading");
 			}
@@ -334,7 +419,6 @@ class LmdbRecordIterator implements RecordIterator {
 
 	@Override
 	public long[] next() {
-
 		long readStamp;
 		try {
 			readStamp = txnLockManager.readLock();
@@ -342,7 +426,19 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException(e);
 		}
 		try {
-			synchronized (txnRef) {
+			return nextWithTxnReadLockHeld();
+		} catch (SailException failure) {
+			closeInternalUnderCurrentReadLock();
+			throw failure;
+		} finally {
+			txnLockManager.unlockRead(readStamp);
+		}
+	}
+
+	@Override
+	public long[] nextWithTxnReadLockHeld() {
+		try {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (closed) {
 					log.debug("Calling next() on an LmdbRecordIterator that is already closed, returning null");
 					return null;
@@ -390,7 +486,7 @@ class LmdbRecordIterator implements RecordIterator {
 				}
 
 				if (fetchNext) {
-					lastResult = readCandidate(MDB_NEXT);
+					lastResult = fetchNextCursorPosition();
 					fetchNext = false;
 				} else {
 					if (minKeyBuf != null) {
@@ -422,6 +518,12 @@ class LmdbRecordIterator implements RecordIterator {
 								continue;
 							}
 							resumeExclusive = null;
+							if (!idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
+								sourceRowsFilteredActual++;
+								cursorStepCallsActual++;
+								lastResult = mdb_cursor_get(cursor, keyData, valueData, MDB_NEXT);
+								continue;
+							}
 							sourceRowsMatchedActual++;
 							consecutiveFiltered = 0;
 							// fetch next value
@@ -434,7 +536,8 @@ class LmdbRecordIterator implements RecordIterator {
 							lastResult = MDB_NOTFOUND;
 						} else {
 							// value doesn't match search key/mask, fetch next value
-							lastResult = advancePastFiltered(keyAddress);
+							lastResult = distinctPrefixLength > 0 ? fetchNextFilteredCursorPosition()
+									: advancePastFiltered(keyAddress);
 						}
 					}
 				}
@@ -450,8 +553,6 @@ class LmdbRecordIterator implements RecordIterator {
 		} catch (RuntimeException | Error failure) {
 			closePreservingFailure(failure);
 			throw failure;
-		} finally {
-			txnLockManager.unlockRead(readStamp);
 		}
 	}
 
@@ -493,6 +594,9 @@ class LmdbRecordIterator implements RecordIterator {
 
 	@Override
 	public int fill(long[] buffer, int maxRows) {
+		if (maxRows <= 0) {
+			return 0;
+		}
 		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
 	}
 
@@ -524,7 +628,7 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException(e);
 		}
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (closed) {
 					return 0;
 				}
@@ -608,7 +712,7 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 
 		if (fetchNext) {
-			lastResult = readCandidate(MDB_NEXT);
+			lastResult = fetchNextCursorPosition();
 			fetchNext = false;
 		} else if (minKeyBuf != null) {
 			// set cursor to min key
@@ -637,6 +741,11 @@ class LmdbRecordIterator implements RecordIterator {
 					continue;
 				}
 				resumeExclusive = null;
+				if (!idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
+					sourceRowsFilteredActual++;
+					lastResult = readCandidate(MDB_NEXT);
+					continue;
+				}
 				sourceRowsMatchedActual++;
 				consecutiveFiltered = 0;
 				if (buffer != null) {
@@ -651,13 +760,15 @@ class LmdbRecordIterator implements RecordIterator {
 					fetchNext = true;
 					return rows;
 				}
-				lastResult = readCandidate(MDB_NEXT);
+				lastResult = fetchNextCursorPosition();
 			} else {
 				sourceRowsFilteredActual++;
 				if (matchStatus == TripleIndex.KEY_OUT_OF_RANGE) {
 					break;
 				}
-				lastResult = advancePastFiltered(keyAddress);
+				// A DISTINCT cursor skip seeks over the rejected remainder of its prefix instead of walking it.
+				lastResult = distinctPrefixLength > 0 ? fetchNextFilteredCursorPosition()
+						: advancePastFiltered(keyAddress);
 			}
 		}
 		finish();
@@ -686,7 +797,7 @@ class LmdbRecordIterator implements RecordIterator {
 	@Override
 	public boolean seekForward(long subj, long pred, long obj, long context) {
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (closed) {
 					return false;
 				}
@@ -828,6 +939,18 @@ class LmdbRecordIterator implements RecordIterator {
 		return upperExclusive ? keyLength >= maxLength : keyLength > maxLength;
 	}
 
+	/** LMDB's unsigned, shorter-prefix-first ordering for an external bound and a natural pattern bound. */
+	private static int compareKey(byte[] key, ByteBuffer bound) {
+		int common = Math.min(key.length, bound.limit());
+		for (int i = 0; i < common; i++) {
+			int compared = Integer.compare(key[i] & 0xff, bound.get(i) & 0xff);
+			if (compared != 0) {
+				return compared;
+			}
+		}
+		return Integer.compare(key.length, bound.limit());
+	}
+
 	/** Called with the transaction monitor held and the snapshot validated. */
 	private void openCursor() throws IOException {
 		if (cursorPool != null) {
@@ -876,6 +999,19 @@ class LmdbRecordIterator implements RecordIterator {
 			txnRef.giveKeyBuffer(skipKeyBuf);
 			skipKeyBuf = null;
 		}
+		if (generationRelease != null) {
+			Runnable release = generationRelease;
+			generationRelease = null;
+			release.run();
+		}
+	}
+
+	/** Installed while the iterator is admitted, before it is returned to its caller. */
+	void retainIndexGeneration(Runnable release) {
+		if (generationRelease != null || resourcesFreed) {
+			throw new IllegalStateException("Iterator already has an index generation or is closed");
+		}
+		generationRelease = release;
 	}
 
 	/** Releases all resources of a retained iterator. Idempotent; must be called by the retaining owner. */
@@ -888,7 +1024,7 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException(e);
 		}
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (disposed) {
 					return;
 				}
@@ -919,7 +1055,7 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException(e);
 		}
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				validateSnapshot();
 				if (disposed) {
 					throw new SailException("Iterator has been disposed");
@@ -932,11 +1068,18 @@ class LmdbRecordIterator implements RecordIterator {
 				this.sourceRowsScannedActual = 0L;
 				this.sourceRowsMatchedActual = 0L;
 				this.sourceRowsFilteredActual = 0L;
+				this.cursorStepCallsActual = 0L;
+				this.cursorSeekCallsActual = 0L;
+				this.cursorKeysReadActual = 0L;
 				this.cancellationTick = 0;
 				this.matchSubj = subj > 0 ? subj : -1;
 				this.matchPred = pred > 0 ? pred : -1;
 				this.matchObj = obj > 0 ? obj : -1;
 				this.matchContext = context >= 0 ? context : -1;
+				originalQuad[0] = subj;
+				originalQuad[1] = pred;
+				originalQuad[2] = obj;
+				originalQuad[3] = context;
 				quad[0] = subj;
 				quad[1] = pred;
 				quad[2] = obj;
@@ -995,8 +1138,12 @@ class LmdbRecordIterator implements RecordIterator {
 					int rc = mdb_get(txn, dbi, keyData, valueData);
 					if (rc == MDB_SUCCESS) {
 						sourceRowsScannedActual++;
-						sourceRowsMatchedActual++;
-						exactKeyFound = true;
+						if (idFilter.accept(quad[0], quad[1], quad[2], quad[3])) {
+							sourceRowsMatchedActual++;
+							exactKeyFound = true;
+						} else {
+							sourceRowsFilteredActual++;
+						}
 					} else if (rc != MDB_NOTFOUND) {
 						E(rc);
 					}
@@ -1065,7 +1212,28 @@ class LmdbRecordIterator implements RecordIterator {
 		if (cancellation != null) {
 			cancellation.poll();
 		}
-		return mdb_cursor_get(cursor, keyData, valueData, operation);
+		if (operation == MDB_NEXT) {
+			cursorStepCallsActual++;
+		} else {
+			cursorSeekCallsActual++;
+		}
+		int rc = mdb_cursor_get(cursor, keyData, valueData, operation);
+		if (rc == MDB_SUCCESS) {
+			cursorKeysReadActual++;
+		}
+		return rc;
+	}
+
+	long getCursorStepCallsActual() {
+		return cursorStepCallsActual;
+	}
+
+	long getCursorSeekCallsActual() {
+		return cursorSeekCallsActual;
+	}
+
+	long getCursorKeysReadActual() {
+		return cursorKeysReadActual;
 	}
 
 	private void finish() {
@@ -1103,7 +1271,7 @@ class LmdbRecordIterator implements RecordIterator {
 			}
 		}
 		try {
-			synchronized (txnRef) {
+			synchronized (txnRef.nativeReadMonitor()) {
 				if (!closed) {
 					try {
 						if (!retainOnClose) {
@@ -1151,4 +1319,75 @@ class LmdbRecordIterator implements RecordIterator {
 	public long getSourceRowsFilteredActual() {
 		return sourceRowsFilteredActual;
 	}
+
+	private int fetchNextCursorPosition() {
+		if (distinctPrefixLength > 0) {
+			distinctCursorSkipCountActual++;
+			if (minKeyBuf == null) {
+				minKeyBuf = txnRef.takeKeyBuffer();
+			}
+			if (!LmdbDistinctCursorSkipSupport.writeSuccessorKey(minKeyBuf, index, quad, originalQuad,
+					distinctPrefixLength)) {
+				return MDB_NOTFOUND;
+			}
+			keyData.mv_data(minKeyBuf);
+			distinctCursorSkipSeekCountActual++;
+			return readCandidate(MDB_SET_RANGE);
+		}
+		return readCandidate(MDB_NEXT);
+	}
+
+	private int fetchNextFilteredCursorPosition() {
+		if (distinctPrefixLength > 0) {
+			index.keyToQuad(keyData.mv_data(), quad);
+			int suffixComparison = LmdbDistinctCursorSkipSupport.compareFixedSuffixAfterPrefix(index.getFieldSeq(),
+					quad, originalQuad, distinctPrefixLength);
+			if (suffixComparison != 0) {
+				if (minKeyBuf == null) {
+					minKeyBuf = txnRef.takeKeyBuffer();
+				}
+				boolean hasSeekKey;
+				if (suffixComparison < 0) {
+					hasSeekKey = LmdbDistinctCursorSkipSupport.writeCurrentPrefixLowerBoundKey(minKeyBuf, index,
+							quad, originalQuad, distinctPrefixLength);
+				} else {
+					hasSeekKey = LmdbDistinctCursorSkipSupport.writeSuccessorKey(minKeyBuf, index, quad,
+							originalQuad, distinctPrefixLength);
+				}
+				if (!hasSeekKey) {
+					return MDB_NOTFOUND;
+				}
+				keyData.mv_data(minKeyBuf);
+				distinctCursorSkipSeekCountActual++;
+				return readCandidate(MDB_SET_RANGE);
+			}
+		}
+		return readCandidate(MDB_NEXT);
+	}
+
+	@Override
+	public long getDistinctCursorSkipCountActual() {
+		if (distinctPrefixLength <= 0) {
+			return -1;
+		}
+		return distinctCursorSkipCountActual;
+	}
+
+	@Override
+	public long getDistinctCursorSkipSeekCountActual() {
+		if (distinctPrefixLength <= 0) {
+			return -1;
+		}
+		return distinctCursorSkipSeekCountActual;
+	}
+
+	@Override
+	public boolean skipTo(long subject, long predicate, long object, long context) {
+		boolean advanced = seekForward(subject, predicate, object, context);
+		if (advanced) {
+			skipAheadSeekCountActual++;
+		}
+		return advanced;
+	}
+
 }

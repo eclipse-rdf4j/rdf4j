@@ -1,0 +1,13 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowPlans.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowPlans.java
+index dc0792e933..7e543cf6e6 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowPlans.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowPlans.java
+@@ -357,7 +357,7 @@ final class FilterCursor implements FactorizedRowCursor {
+ 				}
+ 			}
+ 		}
+-		if (!row.cancellation.isCancellationRequested()) {
++		if (row == null || !row.cancellation.isCancellationRequested()) {
+ 			filter.inputExhausted();
+ 		}
+ 		return false;

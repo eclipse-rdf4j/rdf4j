@@ -20,7 +20,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -38,7 +37,9 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -50,8 +51,7 @@ class LmdbNativeScopedJoinPolicyParityTest {
 
 	@ParameterizedTest
 	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void exportedSubselectKeyDrivesActualLookup(boolean sketch, boolean nativeEnabled, @TempDir File directory)
-			throws InterruptedException {
+	void exportedSubselectKeyDrivesActualLookup(boolean sketch, boolean nativeEnabled, @TempDir File directory) {
 		var config = new LmdbStoreConfig().setNativeEvaluationEnabled(nativeEnabled).setSketchEstimatorEnabled(sketch);
 		var store = new LmdbStore(directory, config);
 		store.setExperimentalQueryOptimizations(sketch);
@@ -69,9 +69,6 @@ class LmdbNativeScopedJoinPolicyParityTest {
 					connection.add(vf.createIRI("urn:" + i), predicate, inside);
 				}
 				connection.commit();
-				if (sketch) {
-					assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
-				}
 				String driver = "VALUES (?s ?hidden) { (<urn:0> <urn:outside>) (<urn:0> <urn:outside>) }";
 				String receiver = "{ SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }";
 				var expected = new MapBindingSet();
@@ -97,6 +94,37 @@ class LmdbNativeScopedJoinPolicyParityTest {
 					// Each keyed lookup can inspect its one matching statement and the next record that ends its range.
 					assertTrue(scan.getSourceRowsScannedActual() <= 4, plan::toString);
 				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void disablingTheScopeEdgeStampRestoresTheFullNativeSubselectScan(@TempDir File directory) {
+		var config = new LmdbStoreConfig().setNativeEvaluationEnabled(true).setSketchEstimatorEnabled(false);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try (var switchOff = LmdbTestSystemProperties.set("rdf4j.optimizer.lmdb.scopeEdgeStamp", "false")) {
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < 128; i++) {
+					connection.add(vf.createIRI("urn:" + i), vf.createIRI("urn:p"), vf.createIRI("urn:inside"));
+				}
+				connection.commit();
+				String driver = "VALUES (?s ?hidden) { (<urn:0> <urn:outside>) (<urn:0> <urn:outside>) }";
+				String receiver = "{ SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }";
+				var query = connection.prepareTupleQuery("SELECT * WHERE { " + driver + receiver + " }");
+				assertEquals(2, QueryResults.asList(query.evaluate()).size());
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				// The native strategy claims the whole join: no restriction receiver, the sub-select is one native
+				// step that reads every key (the native plan reports no per-pattern scan counter).
+				assertTrue(planNodes(plan).noneMatch(n -> n.getStringMetricPlanned("scopeRestrictionReceiver") != null),
+						plan::toString);
+				String executed = query.explain(Explanation.Level.Executed).toString();
+				assertTrue(executed.contains("Join(left=Values(rows=2), right=NativeSubquery("), executed);
 			}
 		} finally {
 			repository.shutDown();

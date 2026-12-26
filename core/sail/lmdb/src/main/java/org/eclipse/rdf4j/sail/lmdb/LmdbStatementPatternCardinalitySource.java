@@ -12,7 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -20,24 +25,194 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 final class LmdbStatementPatternCardinalitySource {
 
+	/**
+	 * Rows a planner-time exact scan may examine while the query holds its dataset lease. Beyond this the exact fact is
+	 * declined (or, for repeated-variable patterns, extrapolated and labelled non-exact).
+	 */
+	static final long PLANNING_EXACT_SCAN_MAX_ROWS = LmdbStoreConfig.OPTIMIZER_SAMPLING_MAX_ROWS;
+	/** Keys the bounded exact walk may examine when settling a sampled zero (unknown is never collapsed to zero). */
+	static final long ZERO_ESCALATION_MAX_KEYS = 8_192L;
+
+	private static final int KEY_SAMPLE_MAX_ROWS = 1_024;
+	private static final int KEY_SAMPLE_LOOKUPS = 32;
+	/** Odd, so that the lookups, one in each stride of a power of two rows, are all at different offsets. */
+	private static final int KEY_SAMPLE_OFFSET_STEP = 11;
+	private static final int KEY_SAMPLE_MIN_KEYS = 8;
+	/** Marks a sampled count in the key of the distinct cache, beside the component bits of the exact ones. */
+	private static final int KEY_SAMPLE_MASK = 1 << 8;
 	private static final int SHARED_CACHE_MAX_ENTRIES = 262_144;
-	private static final Map<SharedCardinalityKey, Double> SHARED_CARDINALITY_CACHE = new ConcurrentHashMap<>();
+	private static final Map<SharedCardinalityKey, LmdbPlanningCardinality> SHARED_CARDINALITY_CACHE = new ConcurrentHashMap<>();
+	private static final Map<SharedExactCardinalityKey, Double> SHARED_EXACT_CARDINALITY_CACHE = new ConcurrentHashMap<>();
+	private static final Map<SharedDistinctCardinalityKey, DistinctCardinalityProbe> SHARED_DISTINCT_CARDINALITY_CACHE = new ConcurrentHashMap<>();
 
 	private final ValueStore valueStore;
 	private final TripleStore tripleStore;
-	private final int tripleStoreIdentity;
+	private final long tripleStoreIdentity;
 
 	LmdbStatementPatternCardinalitySource(ValueStore valueStore, TripleStore tripleStore) {
+		this(valueStore, tripleStore, tripleStore == null ? 0L : tripleStore.instanceId());
+	}
+
+	// Identity override for tests only — production identity is the store's JVM-unique instance id.
+	LmdbStatementPatternCardinalitySource(ValueStore valueStore, TripleStore tripleStore, long tripleStoreIdentity) {
 		this.valueStore = valueStore;
 		this.tripleStore = tripleStore;
-		this.tripleStoreIdentity = System.identityHashCode(tripleStore);
+		this.tripleStoreIdentity = tripleStoreIdentity;
+	}
+
+	static void evictStore(long tripleStoreIdentity) {
+		SHARED_CARDINALITY_CACHE.keySet().removeIf(key -> key.tripleStoreIdentity == tripleStoreIdentity);
+		SHARED_EXACT_CARDINALITY_CACHE.keySet().removeIf(key -> key.tripleStoreIdentity() == tripleStoreIdentity);
+		SHARED_DISTINCT_CARDINALITY_CACHE.keySet().removeIf(key -> key.tripleStoreIdentity() == tripleStoreIdentity);
 	}
 
 	double estimate(StatementPattern pattern) {
+		return estimate(pattern, false);
+	}
+
+	double estimateForPlanning(StatementPattern pattern) {
+		if (pattern != null && pattern.getScope() == StatementPattern.Scope.NAMED_CONTEXTS
+				&& constantValue(pattern.getContextVar()) == null) {
+			double named = estimateNamedContextsForPlanning(pattern);
+			if (named >= 0.0d) {
+				return named;
+			}
+		}
+		return estimate(pattern, true);
+	}
+
+	/**
+	 * Rows of a pattern over the named contexts only: every context's rows minus the default context's rows. A count
+	 * over all contexts also holds the default graph's quads and would over-count {@code GRAPH ?g}. Returns a negative
+	 * value when the difference cannot be formed, in which case the all-contexts count stays an upper bound.
+	 */
+	private double estimateNamedContextsForPlanning(StatementPattern pattern) {
+		if (repeatedComponentPairMask(pattern) != 0) {
+			return -1.0d;
+		}
+		Value subj = constantValue(pattern.getSubjectVar());
+		Value pred = constantValue(pattern.getPredicateVar());
+		Value obj = constantValue(pattern.getObjectVar());
+		if (!(subj instanceof Resource)) {
+			subj = null;
+		}
+		if (!(pred instanceof IRI)) {
+			pred = null;
+		}
+		try {
+			long subjId = resolveId(subj);
+			long predId = resolveId(pred);
+			long objId = resolveId(obj);
+			if (subjId == Long.MIN_VALUE || predId == Long.MIN_VALUE || objId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			LmdbPlanningCardinality all = qualifiedIds(subjId, predId, objId, LmdbValue.UNKNOWN_ID, true);
+			LmdbPlanningCardinality inDefaultGraph = qualifiedIds(subjId, predId, objId, 0L, true);
+			if (all == null || inDefaultGraph == null) {
+				return -1.0d;
+			}
+			return Math.max(0.0d, all.rows() - inDefaultGraph.rows());
+		} catch (IOException | RuntimeException e) {
+			return -1.0d;
+		}
+	}
+
+	/**
+	 * Query-facing exact evidence from the legacy bounded BOTH/ANY counter. The source's actual paired read, graph
+	 * selection and equality predicates must describe that counter's population; a pinned snapshot alone does not prove
+	 * the selected query population. The direct physical {@link #estimateExact(StatementPattern)} API retains its raw
+	 * selector contract.
+	 */
+	double estimateExactForQuery(StatementPattern pattern, EstimateContext context) {
+		if (pattern == null || context == null || !context.nativeEvidenceAllowed() || pattern.getSubjectVar() == null
+				|| pattern.getPredicateVar() == null || pattern.getObjectVar() == null) {
+			return -1.0d;
+		}
+		for (Var variable : pattern.getVarList()) {
+			if (variable.getName() == null) {
+				return -1.0d;
+			}
+		}
+		Value subject = constantValue(pattern.getSubjectVar());
+		Value predicate = constantValue(pattern.getPredicateVar());
+		Value graph = constantValue(pattern.getContextVar());
+		// These are query type impossibilities, independent of plane, selector and dictionary contents.
+		if (subject != null && !(subject instanceof Resource) || predicate != null && !(predicate instanceof IRI)
+				|| graph != null && !(graph instanceof Resource)) {
+			return 0.0d;
+		}
+		if (valueStore == null || tripleStore == null) {
+			return -1.0d;
+		}
+		TxnManager.Txn transaction = tripleStore.borrowedPlanningTxn();
+		ValueStore.ReadSnapshot dictionary = valueStore.borrowedPlanningSnapshot();
+		if (dictionary == null || dictionary.valueStore() != valueStore || !dictionary.isPairedWith(transaction)
+				|| context.frontierSnapshotEpoch() < 0L
+				|| transaction.nativeTransactionId() != context.frontierSnapshotEpoch()
+				|| context.frontierPlaneMask() == 0
+				|| (context.frontierPlaneMask() & ~FrontierLeafProbe.BOTH_PLANES) != 0) {
+			return -1.0d;
+		}
+		try {
+			// Missing RDF terms in S/P/O prove zero on every subset of this same-store snapshot. A context alias
+			// is a selector program, so its dictionary absence is deliberately not used as an emptiness proof.
+			for (Var variable : new Var[] { pattern.getSubjectVar(), pattern.getPredicateVar(),
+					pattern.getObjectVar() }) {
+				Value value = constantValue(variable);
+				if (value instanceof IRI && valueStore.getId(dictionary, value) == LmdbValue.UNKNOWN_ID) {
+					return 0.0d;
+				}
+			}
+			if (context.readPopulation() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+					|| context.frontierPlaneMask() != FrontierLeafProbe.BOTH_PLANES
+					|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+					|| graph != null || !rawEqualitiesMatchQuery(pattern)) {
+				return -1.0d;
+			}
+			return estimateExact(pattern);
+		} catch (IOException | RuntimeException failure) {
+			return -1.0d;
+		}
+	}
+
+	/** The legacy scan groups names; evaluation compares complete Var occurrences before adding equality filters. */
+	private static boolean rawEqualitiesMatchQuery(StatementPattern pattern) {
+		Var[] variables = { pattern.getSubjectVar(), pattern.getPredicateVar(), pattern.getObjectVar(),
+				pattern.getContextVar() };
+		for (int left = 0; left < variables.length; left++) {
+			Var first = variables[left];
+			if (first == null) {
+				continue;
+			}
+			for (int right = left + 1; right < variables.length; right++) {
+				Var second = variables[right];
+				if (second == null) {
+					continue;
+				}
+				String firstName = repeatedVariableName(first);
+				boolean rawEquality = firstName != null && firstName.equals(repeatedVariableName(second));
+				boolean queryEquality = !first.hasValue() && first.equals(second);
+				if (rawEquality != queryEquality) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Exact row count for planning, or {@code -1} when no exact count is available within the planning scan cap. A
+	 * capped scan is never cached or served as exact.
+	 */
+	double estimateExact(StatementPattern pattern) {
 		if (pattern == null) {
 			return -1.0d;
 		}
@@ -54,10 +229,251 @@ final class LmdbStatementPatternCardinalitySource {
 		if (!(ctx instanceof Resource)) {
 			ctx = null;
 		}
-		return estimate((Resource) subj, (IRI) pred, obj, (Resource) ctx);
+		try {
+			long subjId = resolveId(subj);
+			long predId = resolveId(pred);
+			long objId = resolveId(obj);
+			long ctxId = resolveId(ctx);
+			if (subjId == Long.MIN_VALUE || predId == Long.MIN_VALUE || objId == Long.MIN_VALUE
+					|| ctxId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			int repeatedMask = repeatedComponentPairMask(pattern);
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedExactCardinalityKey key = new SharedExactCardinalityKey(tripleStoreIdentity,
+					dataRevision, subjId, predId, objId, ctxId, repeatedMask);
+			Double cached = SHARED_EXACT_CARDINALITY_CACHE.get(key);
+			if (cached != null) {
+				return cached;
+			}
+			double cardinality;
+			if (repeatedMask == 0) {
+				OptionalDouble exact = tripleStore.exactCardinality(subjId, predId, objId, ctxId,
+						PLANNING_EXACT_SCAN_MAX_ROWS);
+				if (exact.isEmpty()) {
+					return -1.0d;
+				}
+				cardinality = exact.getAsDouble();
+			} else {
+				LmdbPlanningCardinality repeated = tripleStore.repeatedVariableCardinality(subjId, predId, objId,
+						ctxId, repeatedMask, PLANNING_EXACT_SCAN_MAX_ROWS);
+				if (!repeated.exact()) {
+					// An index-order-biased extrapolation must never be published as an exact fact.
+					return -1.0d;
+				}
+				cardinality = repeated.rows();
+			}
+			// A commit between key construction and the count would cache a post-commit value under the
+			// pre-commit revision — only cache when the revision is unchanged.
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedExactCardinality(key, cardinality);
+			}
+			return cardinality;
+		} catch (IOException | RuntimeException e) {
+			return -1.0d;
+		}
 	}
 
-	double estimate(Resource subj, IRI pred, Value obj, Resource ctx) {
+	OptionalDouble estimateDistinctCursorSkip(StatementPattern pattern, int maximumPrefixes) {
+		return estimateDistinctCursorSkip(pattern, null, maximumPrefixes);
+	}
+
+	private OptionalDouble estimateDistinctCursorSkip(StatementPattern pattern, Set<String> distinctVariables,
+			int maximumPrefixes) {
+		if (pattern == null || maximumPrefixes < 1) {
+			return OptionalDouble.empty();
+		}
+		try {
+			long subjId = resolveId(constantValue(pattern.getSubjectVar()));
+			long predId = resolveId(constantValue(pattern.getPredicateVar()));
+			long objId = resolveId(constantValue(pattern.getObjectVar()));
+			long ctxId = resolveId(constantValue(pattern.getContextVar()));
+			if (subjId == Long.MIN_VALUE || predId == Long.MIN_VALUE || objId == Long.MIN_VALUE
+					|| ctxId == Long.MIN_VALUE) {
+				return OptionalDouble.of(0.0d);
+			}
+			int distinctComponentMask = distinctVariables == null
+					? distinctComponentMask(pattern)
+					: distinctComponentMask(pattern, distinctVariables);
+			if (distinctComponentMask == 0) {
+				return OptionalDouble.empty();
+			}
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedDistinctCardinalityKey key = new SharedDistinctCardinalityKey(tripleStoreIdentity,
+					dataRevision, subjId, predId, objId, ctxId, distinctComponentMask);
+			DistinctCardinalityProbe cached = SHARED_DISTINCT_CARDINALITY_CACHE.get(key);
+			if (cached != null && (cached.complete() || cached.probedLimit() >= maximumPrefixes)) {
+				return cached.cardinality();
+			}
+			OptionalLong prefixes = distinctVariables == null
+					? tripleStore.boundedDistinctCursorSkipCardinality(pattern, subjId, predId, objId, ctxId,
+							maximumPrefixes)
+					: tripleStore.boundedDistinctCursorSkipCardinality(pattern, distinctVariables, subjId, predId,
+							objId, ctxId, maximumPrefixes);
+			DistinctCardinalityProbe probe = prefixes.isPresent()
+					? DistinctCardinalityProbe.complete(prefixes.getAsLong())
+					: DistinctCardinalityProbe.incomplete(maximumPrefixes);
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedDistinctCardinality(key, probe);
+			}
+			return probe.cardinality();
+		} catch (IOException | RuntimeException e) {
+			return OptionalDouble.empty();
+		}
+	}
+
+	OptionalDouble estimateDistinct(StatementPattern pattern, String variableName, int maximumPrefixes) {
+		if (pattern == null || variableName == null || variableName.isBlank() || maximumPrefixes < 1) {
+			return OptionalDouble.empty();
+		}
+		return estimateDistinctCursorSkip(pattern, Set.of(variableName), maximumPrefixes);
+	}
+
+	/**
+	 * Gives the subject and the object variable of a pattern the number of their distinct values, where the adjacency
+	 * supplied none. Without it every row counts as a key of its own, and the pattern joins as if each key had one row.
+	 *
+	 * <p>
+	 * The count belongs to the pattern and not to the side that the search binds first, so it is given whatever the
+	 * prefix binds. Counting only a bound variable gives one join two estimates, and the search then takes the
+	 * direction whose estimate is too low. A pattern costs at most two samples for each revision of the data.
+	 */
+	BagEstimate withSampledKeys(StatementPattern pattern, BagEstimate resolved) {
+		BagEstimate result = resolved;
+		for (Var variable : new Var[] { pattern.getSubjectVar(), pattern.getObjectVar() }) {
+			String name = variable == null || variable.hasValue() ? null : variable.getName();
+			if (name == null || result.variable(name).sketch() != null
+					|| result.sketchRelation(Set.of(name)).isPresent()
+					|| result.finiteRelation(Set.of(name)).isPresent()) {
+				continue;
+			}
+			double keys = estimateDistinctFromSample(pattern, name).orElse(0.0d);
+			if (keys > 0.0d && keys < result.rows()) {
+				result = result.withSketchRelation(Set.of(name), new SampledDistinctCountSketch(keys, result.rows()));
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Distinct subjects or objects of a pattern, estimated from a small sample of its rows for a store that has no
+	 * statistics to ask: at most {@link #KEY_SAMPLE_MAX_ROWS} rows are read, and {@link #KEY_SAMPLE_LOOKUPS} of them
+	 * are looked up. A key of {@code c} rows is met {@code c} times as often as a key of one row, so the mean of
+	 * {@code 1 / c} over sampled rows is the number of keys per row, whichever index the rows come from. A pattern that
+	 * ends within the limit is counted. The rows come from the start of the range, so a store whose first keys differ
+	 * from the rest is misjudged. A sample of fewer than {@link #KEY_SAMPLE_MIN_KEYS} keys that hold less than half of
+	 * the rows says nothing: it may have met only the one large key that the range starts with.
+	 */
+	private OptionalDouble estimateDistinctFromSample(StatementPattern pattern, String variableName) {
+		if (pattern == null || tripleStore == null || variableName == null
+				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
+				|| repeatedComponentPairMask(pattern) != 0) {
+			return OptionalDouble.empty();
+		}
+		int component = isUnbound(pattern.getSubjectVar(), variableName) ? TripleStore.SUBJ_IDX
+				: isUnbound(pattern.getObjectVar(), variableName) ? TripleStore.OBJ_IDX : -1;
+		if (component < 0) {
+			return OptionalDouble.empty();
+		}
+		try {
+			long[] prefix = { resolveId(constantValue(pattern.getSubjectVar())),
+					resolveId(constantValue(pattern.getPredicateVar())),
+					resolveId(constantValue(pattern.getObjectVar())), LmdbValue.UNKNOWN_ID };
+			if (prefix[TripleStore.SUBJ_IDX] == Long.MIN_VALUE || prefix[TripleStore.PRED_IDX] == Long.MIN_VALUE
+					|| prefix[TripleStore.OBJ_IDX] == Long.MIN_VALUE) {
+				return OptionalDouble.of(0.0d);
+			}
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedDistinctCardinalityKey key = new SharedDistinctCardinalityKey(tripleStoreIdentity, dataRevision,
+					prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX], prefix[TripleStore.OBJ_IDX],
+					prefix[TripleStore.CONTEXT_IDX], KEY_SAMPLE_MASK | 1 << component);
+			DistinctCardinalityProbe cached = SHARED_DISTINCT_CARDINALITY_CACHE.get(key);
+			if (cached != null) {
+				return cached.cardinality();
+			}
+			OptionalDouble sampled = sampleDistinct(prefix, component);
+			DistinctCardinalityProbe probe = sampled.isPresent()
+					? DistinctCardinalityProbe.complete(Math.round(sampled.getAsDouble()))
+					: DistinctCardinalityProbe.incomplete(KEY_SAMPLE_MAX_ROWS);
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedDistinctCardinality(key, probe);
+			}
+			return probe.cardinality();
+		} catch (IOException e) {
+			return OptionalDouble.empty();
+		}
+	}
+
+	private OptionalDouble sampleDistinct(long[] prefix, int component) throws IOException {
+		// Both the sample and the lookups must be plain prefix reads: a component behind a gap in the index costs a
+		// walk over rows that do not match.
+		int bound = TripleIndex.boundMask(prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX],
+				prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX]);
+		if (Integer.bitCount(bound) == 2) {
+			// With both other positions constant a key has one row in each graph, so there is nothing to sample.
+			return OptionalDouble.empty();
+		}
+		int lookup = bound | 1 << component;
+		if (tripleStore.bestIndexPrefixMask(bound) != bound || tripleStore.bestIndexPrefixMask(lookup) != lookup) {
+			return OptionalDouble.empty();
+		}
+		long[] keys = new long[KEY_SAMPLE_MAX_ROWS];
+		int rows = tripleStore.sampleComponent(prefix[TripleStore.SUBJ_IDX], prefix[TripleStore.PRED_IDX],
+				prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX], component, keys);
+		if (rows < keys.length) {
+			return OptionalDouble.of(Arrays.stream(keys, 0, rows).distinct().count());
+		}
+		CardinalityEstimate population = tripleStore.planningCardinalityEstimate(prefix[TripleStore.SUBJ_IDX],
+				prefix[TripleStore.PRED_IDX], prefix[TripleStore.OBJ_IDX], prefix[TripleStore.CONTEXT_IDX]);
+		int stride = keys.length / KEY_SAMPLE_LOOKUPS;
+		Map<Long, Double> rowsByKey = new HashMap<>();
+		double keysPerRow = 0.0d;
+		for (int sample = 0; sample < KEY_SAMPLE_LOOKUPS; sample++) {
+			// At equal distances the rows of an index that alternates between two keys would all name the same key.
+			long value = keys[sample * stride + sample * KEY_SAMPLE_OFFSET_STEP % stride];
+			Double rowsOfKey = rowsByKey.get(value);
+			if (rowsOfKey == null) {
+				long[] probe = prefix.clone();
+				probe[component] = value;
+				rowsOfKey = Math.max(1.0d, tripleStore.planningCardinalityEstimate(probe[TripleStore.SUBJ_IDX],
+						probe[TripleStore.PRED_IDX], probe[TripleStore.OBJ_IDX], probe[TripleStore.CONTEXT_IDX])
+						.entries());
+				rowsByKey.put(value, rowsOfKey);
+			}
+			keysPerRow += 1.0d / rowsOfKey / KEY_SAMPLE_LOOKUPS;
+		}
+		double sampledRows = rowsByKey.values().stream().mapToDouble(Double::doubleValue).sum();
+		if (rowsByKey.size() < KEY_SAMPLE_MIN_KEYS && sampledRows < population.entries() / 2.0d) {
+			return OptionalDouble.empty();
+		}
+		return OptionalDouble.of(Math.max(rowsByKey.size(), population.entries() * keysPerRow));
+	}
+
+	private static boolean isUnbound(Var variable, String name) {
+		return variable != null && !variable.hasValue() && name.equals(variable.getName());
+	}
+
+	private double estimate(StatementPattern pattern, boolean planning) {
+		if (pattern == null) {
+			return -1.0d;
+		}
+		Value subj = constantValue(pattern.getSubjectVar());
+		if (!(subj instanceof Resource)) {
+			subj = null;
+		}
+		Value pred = constantValue(pattern.getPredicateVar());
+		if (!(pred instanceof IRI)) {
+			pred = null;
+		}
+		Value obj = constantValue(pattern.getObjectVar());
+		Value ctx = constantValue(pattern.getContextVar());
+		if (!(ctx instanceof Resource)) {
+			ctx = null;
+		}
+		int repeatedComponentPairMask = repeatedComponentPairMask(pattern);
+		if (repeatedComponentPairMask == 0) {
+			return estimate((Resource) subj, (IRI) pred, obj, (Resource) ctx, planning);
+		}
 		try {
 			long subjId = resolveId(subj);
 			if (subjId == Long.MIN_VALUE) {
@@ -75,30 +491,213 @@ final class LmdbStatementPatternCardinalitySource {
 			if (ctxId == Long.MIN_VALUE) {
 				return 0.0d;
 			}
-			return estimateIds(subjId, predId, objId, ctxId);
+			return rows(planning
+					? qualifiedIds(subjId, predId, objId, ctxId, true)
+					: qualifiedRepeatedIds(subjId, predId, objId, ctxId, repeatedComponentPairMask));
+		} catch (IOException | RuntimeException e) {
+			return -1.0d;
+		}
+	}
+
+	double estimate(Resource subj, IRI pred, Value obj, Resource ctx) {
+		return estimate(subj, pred, obj, ctx, false);
+	}
+
+	double estimateForPlanning(Resource subj, IRI pred, Value obj, Resource ctx, int repeatedComponentPairMask) {
+		LmdbPlanningCardinality qualified = estimateForPlanningQualified(subj, pred, obj, ctx,
+				repeatedComponentPairMask);
+		return qualified == null ? -1.0d : qualified.rows();
+	}
+
+	/**
+	 * Planning estimate that keeps exactness and hard bounds, or {@code null} when storage is unavailable. Terms that
+	 * do not exist in the store are an exact zero. A sampled zero for an existing prefix is escalated to a key-bounded
+	 * exact probe first, so the result is never a false emptiness certificate.
+	 */
+	LmdbPlanningCardinality estimateForPlanningQualified(Resource subj, IRI pred, Value obj, Resource ctx,
+			int repeatedComponentPairMask) {
+		try {
+			long subjId = resolveId(subj);
+			long predId = resolveId(pred);
+			long objId = resolveId(obj);
+			long ctxId = resolveId(ctx);
+			if (subjId == Long.MIN_VALUE || predId == Long.MIN_VALUE || objId == Long.MIN_VALUE
+					|| ctxId == Long.MIN_VALUE) {
+				return LmdbPlanningCardinality.exact(0.0d, 0L);
+			}
+			return repeatedComponentPairMask == 0
+					? qualifiedIds(subjId, predId, objId, ctxId, true)
+					: qualifiedRepeatedIds(subjId, predId, objId, ctxId, repeatedComponentPairMask);
+		} catch (IOException | RuntimeException e) {
+			return null;
+		}
+	}
+
+	private double estimate(Resource subj, IRI pred, Value obj, Resource ctx, boolean planning) {
+		try {
+			long subjId = resolveId(subj);
+			if (subjId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			long predId = resolveId(pred);
+			if (predId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			long objId = resolveId(obj);
+			if (objId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			long ctxId = resolveId(ctx);
+			if (ctxId == Long.MIN_VALUE) {
+				return 0.0d;
+			}
+			return rows(qualifiedIds(subjId, predId, objId, ctxId, planning));
 		} catch (IOException | RuntimeException e) {
 			return -1.0d;
 		}
 	}
 
 	double estimateIds(long subjId, long predId, long objId, long ctxId) {
+		return rows(qualifiedIds(subjId, predId, objId, ctxId, false));
+	}
+
+	double estimateIdsForPlanning(long subjId, long predId, long objId, long ctxId) {
+		return rows(qualifiedIds(subjId, predId, objId, ctxId, true));
+	}
+
+	private static double rows(LmdbPlanningCardinality cardinality) {
+		return cardinality == null ? -1.0d : cardinality.rows();
+	}
+
+	private LmdbPlanningCardinality qualifiedIds(long subjId, long predId, long objId, long ctxId,
+			boolean planning) {
 		try {
-			SharedCardinalityKey key = new SharedCardinalityKey(tripleStoreIdentity, tripleStore.getDataRevision(),
-					subjId, predId, objId, ctxId);
-			Double cached = SHARED_CARDINALITY_CACHE.get(key);
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedCardinalityKey key = new SharedCardinalityKey(tripleStoreIdentity, dataRevision,
+					subjId, predId, objId, ctxId, 0, planning);
+			LmdbPlanningCardinality cached = SHARED_CARDINALITY_CACHE.get(key);
 			if (cached != null) {
 				return cached;
 			}
-			double cardinality = tripleStore.cardinality(subjId, predId, objId, ctxId);
-			cacheSharedCardinality(key, cardinality);
+			LmdbPlanningCardinality cardinality;
+			if (planning) {
+				CardinalityEstimate estimate = tripleStore.planningCardinalityEstimate(subjId, predId, objId, ctxId);
+				if (estimate == null || !Double.isFinite(estimate.entries()) || estimate.entries() < 0.0d) {
+					return null;
+				}
+				cardinality = escalateSampledZero(LmdbPlanningCardinality.of(estimate), subjId, predId, objId,
+						ctxId);
+			} else {
+				double rows = tripleStore.cardinality(subjId, predId, objId, ctxId);
+				if (!Double.isFinite(rows) || rows < 0.0d) {
+					return null;
+				}
+				cardinality = LmdbPlanningCardinality.unqualified(rows);
+			}
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedCardinality(key, cardinality);
+			}
 			return cardinality;
 		} catch (IOException | RuntimeException e) {
-			return -1.0d;
+			return null;
+		}
+	}
+
+	/**
+	 * A non-exact zero means the estimator sampled a range without meeting a matching row; it is not evidence that no
+	 * row exists. Settle it with a key-bounded exact walk when the range is small enough, otherwise keep the sampled
+	 * value with its non-exact label (roadmap: unknown is never collapsed to zero or one).
+	 */
+	private LmdbPlanningCardinality escalateSampledZero(LmdbPlanningCardinality estimate, long subjId, long predId,
+			long objId, long ctxId) throws IOException {
+		if (estimate.exact() || estimate.rows() != 0.0d) {
+			return estimate;
+		}
+		OptionalLong exact = tripleStore.boundedExactCardinality(subjId, predId, objId, ctxId,
+				ZERO_ESCALATION_MAX_KEYS);
+		return exact.isPresent() ? LmdbPlanningCardinality.exact(exact.getAsLong(), 0L) : estimate;
+	}
+
+	private LmdbPlanningCardinality qualifiedRepeatedIds(long subjId, long predId, long objId, long ctxId,
+			int repeatedComponentPairMask) {
+		try {
+			long dataRevision = tripleStore.planningDataRevision();
+			SharedCardinalityKey key = new SharedCardinalityKey(tripleStoreIdentity, dataRevision,
+					subjId, predId, objId, ctxId, repeatedComponentPairMask, false);
+			LmdbPlanningCardinality cached = SHARED_CARDINALITY_CACHE.get(key);
+			if (cached != null) {
+				return cached;
+			}
+			LmdbPlanningCardinality cardinality = tripleStore.repeatedVariableCardinality(subjId, predId, objId,
+					ctxId, repeatedComponentPairMask, PLANNING_EXACT_SCAN_MAX_ROWS);
+			if (cardinality == null) {
+				return null;
+			}
+			if (tripleStore.planningDataRevision() == dataRevision) {
+				cacheSharedCardinality(key, cardinality);
+			}
+			return cardinality;
+		} catch (IOException | RuntimeException e) {
+			return null;
 		}
 	}
 
 	private static Value constantValue(Var var) {
 		return var == null ? null : var.getValue();
+	}
+
+	private static int repeatedComponentPairMask(StatementPattern pattern) {
+		Var[] vars = {
+				pattern.getSubjectVar(),
+				pattern.getPredicateVar(),
+				pattern.getObjectVar(),
+				pattern.getContextVar()
+		};
+		int mask = 0;
+		for (int left = 0; left < vars.length; left++) {
+			String leftName = repeatedVariableName(vars[left]);
+			if (leftName == null) {
+				continue;
+			}
+			for (int right = left + 1; right < vars.length; right++) {
+				if (leftName.equals(repeatedVariableName(vars[right]))) {
+					mask |= TripleStore.repeatedComponentPairMask(left, right);
+				}
+			}
+		}
+		return mask;
+	}
+
+	private static int distinctComponentMask(StatementPattern pattern) {
+		LmdbDistinctRequirement requirement = LmdbDistinctRequirement.from(pattern).orElse(null);
+		if (requirement == null) {
+			return 0;
+		}
+		return distinctComponentMask(pattern, requirement.distinctVars());
+	}
+
+	private static int distinctComponentMask(StatementPattern pattern, Set<String> distinctVariables) {
+		Var[] vars = {
+				pattern.getSubjectVar(),
+				pattern.getPredicateVar(),
+				pattern.getObjectVar(),
+				pattern.getContextVar()
+		};
+		int mask = 0;
+		for (int component = 0; component < vars.length; component++) {
+			Var var = vars[component];
+			if (var != null && !var.hasValue() && distinctVariables.contains(var.getName())) {
+				mask |= 1 << component;
+			}
+		}
+		return mask;
+	}
+
+	private static String repeatedVariableName(Var var) {
+		if (var == null || var.getName() == null || var.getName().isBlank()) {
+			return null;
+		}
+		return var.hasValue() && var.isAnonymous() ? null : var.getName();
 	}
 
 	private long resolveId(Value value) throws IOException {
@@ -109,36 +708,90 @@ final class LmdbStatementPatternCardinalitySource {
 		return id == LmdbValue.UNKNOWN_ID ? Long.MIN_VALUE : id;
 	}
 
-	private static void cacheSharedCardinality(SharedCardinalityKey key, double cardinality) {
+	private static void cacheSharedCardinality(SharedCardinalityKey key, LmdbPlanningCardinality cardinality) {
 		if (SHARED_CARDINALITY_CACHE.size() >= SHARED_CACHE_MAX_ENTRIES) {
 			SHARED_CARDINALITY_CACHE.clear();
 		}
 		SHARED_CARDINALITY_CACHE.put(key, cardinality);
 	}
 
+	private static void cacheSharedExactCardinality(SharedExactCardinalityKey key, double cardinality) {
+		if (SHARED_EXACT_CARDINALITY_CACHE.size() >= SHARED_CACHE_MAX_ENTRIES) {
+			SHARED_EXACT_CARDINALITY_CACHE.clear();
+		}
+		SHARED_EXACT_CARDINALITY_CACHE.put(key, cardinality);
+	}
+
+	private static void cacheSharedDistinctCardinality(SharedDistinctCardinalityKey key,
+			DistinctCardinalityProbe probe) {
+		if (SHARED_DISTINCT_CARDINALITY_CACHE.size() >= SHARED_CACHE_MAX_ENTRIES) {
+			SHARED_DISTINCT_CARDINALITY_CACHE.clear();
+		}
+		SHARED_DISTINCT_CARDINALITY_CACHE.merge(key, probe, DistinctCardinalityProbe::stronger);
+	}
+
+	private record SharedDistinctCardinalityKey(long tripleStoreIdentity, long dataRevision, long subjId, long predId,
+			long objId, long ctxId, int distinctComponentMask) {
+	}
+
+	private record SharedExactCardinalityKey(long tripleStoreIdentity, long dataRevision, long subjId, long predId,
+			long objId, long ctxId, int repeatedComponentPairMask) {
+	}
+
+	private record DistinctCardinalityProbe(int probedLimit, double rows, boolean complete) {
+
+		private static DistinctCardinalityProbe complete(long rows) {
+			return new DistinctCardinalityProbe(Integer.MAX_VALUE, Math.max(0L, rows), true);
+		}
+
+		private static DistinctCardinalityProbe incomplete(int probedLimit) {
+			return new DistinctCardinalityProbe(Math.max(0, probedLimit), Double.NaN, false);
+		}
+
+		private OptionalDouble cardinality() {
+			return complete ? OptionalDouble.of(rows) : OptionalDouble.empty();
+		}
+
+		private DistinctCardinalityProbe stronger(DistinctCardinalityProbe other) {
+			if (complete || other == null) {
+				return this;
+			}
+			if (other.complete || other.probedLimit > probedLimit) {
+				return other;
+			}
+			return this;
+		}
+	}
+
 	private static final class SharedCardinalityKey {
-		private final int tripleStoreIdentity;
+		private final long tripleStoreIdentity;
 		private final long dataRevision;
 		private final long subjId;
 		private final long predId;
 		private final long objId;
 		private final long ctxId;
+		private final int repeatedComponentPairMask;
+		private final boolean planning;
 		private final int hashCode;
 
-		private SharedCardinalityKey(int tripleStoreIdentity, long dataRevision, long subjId, long predId,
-				long objId, long ctxId) {
+		private SharedCardinalityKey(long tripleStoreIdentity, long dataRevision, long subjId, long predId,
+				long objId, long ctxId, int repeatedComponentPairMask, boolean planning) {
 			this.tripleStoreIdentity = tripleStoreIdentity;
 			this.dataRevision = dataRevision;
 			this.subjId = subjId;
 			this.predId = predId;
 			this.objId = objId;
 			this.ctxId = ctxId;
-			int hash = Integer.hashCode(tripleStoreIdentity);
+			this.repeatedComponentPairMask = repeatedComponentPairMask;
+			this.planning = planning;
+			int hash = Long.hashCode(tripleStoreIdentity);
 			hash = 31 * hash + Long.hashCode(dataRevision);
 			hash = 31 * hash + Long.hashCode(subjId);
 			hash = 31 * hash + Long.hashCode(predId);
 			hash = 31 * hash + Long.hashCode(objId);
 			hash = 31 * hash + Long.hashCode(ctxId);
+			hash = 31 * hash + Integer.hashCode(repeatedComponentPairMask);
+			hash = 31 * hash + Boolean.hashCode(planning);
 			this.hashCode = hash;
 		}
 
@@ -155,7 +808,9 @@ final class LmdbStatementPatternCardinalitySource {
 					&& subjId == other.subjId
 					&& predId == other.predId
 					&& objId == other.objId
-					&& ctxId == other.ctxId;
+					&& ctxId == other.ctxId
+					&& repeatedComponentPairMask == other.repeatedComponentPairMask
+					&& planning == other.planning;
 		}
 
 		@Override

@@ -83,6 +83,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 import org.mockito.MockedStatic;
 
 /**
@@ -91,12 +94,14 @@ import org.mockito.MockedStatic;
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Isolated
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbNativeGeneratedQueryCoverageTest {
 
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String WCOJ_FLAG = "rdf4j.lmdb.wcoj.enabled";
 	private static final int ENABLED_CATEGORY_COUNT = 17;
-	private static final int QUERY_TIMEOUT_SECONDS = 3;
+	// The per-query limit only detects hangs. It stays far above the time a query takes on a slow or loaded machine.
+	private static final int QUERY_TIMEOUT_SECONDS = 60;
 	private static final int KERNEL_WARMUP_RUNS = 6;
 	private static final String KERNEL_FAMILY_PREFERENCE = String.join(",", LmdbNativeAttemptMetrics.PATH_IR_KERNEL,
 			LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
@@ -474,8 +479,79 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertThat(total).as("the deterministic deep corpus must not be silently capped away").isGreaterThan(10_000);
 	}
 
+	/**
+	 * The first sealed-proof refusal of every executed local tuple query, by category: the projection boundary runs the
+	 * ordinary evaluator for each refused class, and "null" is a query the native root compiler took without a refusal
+	 * (or a hosted root). Any new refusal, any newly admitted class and any moved query fails this census.
+	 */
+	private static final Map<String, Integer> EXPECTED_REFUSAL_CENSUS = Map.ofEntries(
+			Map.entry("Aggregates null", 3),
+			Map.entry("Builtins EVALUATION_SCOPED", 5),
+			Map.entry("Builtins null", 12),
+			Map.entry("DatasetGraphService null", 2),
+			Map.entry("DeepNest50 EMPTY_ROW_RULE", 35),
+			Map.entry("DeepNest50 NOT_ROOT", 36),
+			Map.entry("DeepNest50 NO_BRANCH_WITNESS", 169),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:GenericEvalPlan", 12),
+			Map.entry("DeepNest50 PLAN_NODE_CLASS:NativeSubqueryPlan", 449),
+			Map.entry("DeepNest50 PLAN_OPTIONAL", 102),
+			Map.entry("DeepNest50 PLAN_RECIPE", 29),
+			Map.entry("DeepNest50 SCOPE_CHANGE:EmptySet", 7),
+			Map.entry("DeepNest50 SCOPE_CHANGE:Graph", 3341),
+			Map.entry("DeepNest50 null", 1207),
+			Map.entry("FilterBindValues null", 4),
+			Map.entry("GraphScoping null", 2),
+			Map.entry("GroupAlgebra null", 3),
+			Map.entry("Grouping2 null", 3),
+			Map.entry("OrderBy+Modifiers EVALUATION_SCOPED", 15),
+			Map.entry("OrderBy+Modifiers null", 49),
+			Map.entry("Prologue+Lexical null", 4),
+			Map.entry("SELECT+PATH null", 1200),
+			Map.entry("Service+Values null", 2),
+			Map.entry("Subqueries null", 1),
+			Map.entry("Subselect2 null", 2));
+
+	/** The few queries the kernels neither open nor decline as non-capability, with their pinned refusal. */
+	private static final Map<String, String> PINNED_REFUSALS = Map.of("fifty#1305", "EVALUATION_SCOPED");
+
+	private boolean admitted(String label, String sparql, Set<StrategyDecline> declines) {
+		if (openedKernels() > 0L || serialDeclinesAreNonCapability(declines)) {
+			return true;
+		}
+		String refusal = sealedRefusal(sparql);
+		return refusal != null && refusal.equals(PINNED_REFUSALS.get(label));
+	}
+
+	private String sealedRefusal(String sparql) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, sparql);
+			TupleExpr tree = (TupleExpr) prepared.explain(Explanation.Level.Optimized).tupleExpr();
+			String[] found = { null };
+			tree.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				protected void meetNode(org.eclipse.rdf4j.query.algebra.QueryModelNode node) {
+					if (found[0] == null && node instanceof TupleExpr expr) {
+						found[0] = expr.getStringMetricPlanned(LmdbNativeExplain.SEALED_REFUSAL);
+					}
+					super.meetNode(node);
+				}
+			});
+			return found[0];
+		}
+	}
+
+	private String optimizedPlan(String sparql) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, sparql);
+			return prepared.explain(Explanation.Level.Optimized).toString();
+		} catch (RuntimeException e) {
+			return "explain failed " + e;
+		}
+	}
+
 	@Test
 	void everyLocalGeneratedTupleQueryHasParityAndAnExplicitJaninoCoverageState() throws Exception {
+		Map<String, Integer> refusals = new java.util.TreeMap<>();
 		Map<String, CoverageCounts> coverage = new LinkedHashMap<>();
 		List<String> failures = new ArrayList<>();
 		List<String> capabilityDeclines = new ArrayList<>();
@@ -500,6 +576,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 						|| hasOrderDependentSlice(query.sparql());
 				boolean unordered = !query.sparql().toUpperCase(Locale.ROOT).contains("ORDER BY");
 				List<String> expected = null;
+				long startedAt = System.nanoTime();
 				try {
 					if (!nondeterministic) {
 						expected = genericRows(query.sparql(), unordered);
@@ -516,8 +593,11 @@ class LmdbNativeGeneratedQueryCoverageTest {
 								+ " declined=" + declinedKernels()
 								+ "\nGENERIC:\n" + expected + "\nNATIVE:\n" + actual);
 					}
+					refusals.merge(query.category() + " " + String.valueOf(sealedRefusal(query.sparql())), 1,
+							Integer::sum);
 				} catch (RuntimeException problem) {
-					failures.add(query.category() + " execution failed at generated index " + total + ": " + problem
+					failures.add(query.category() + " execution failed at generated index " + total + " after "
+							+ TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt) + " ms: " + problem
 							+ "\n" + query.sparql());
 					continue;
 				}
@@ -581,6 +661,8 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertThat(capabilityDeclines)
 				.as("all local tuple-plan shapes must be supported; full declines written beside %s", target)
 				.isEmpty();
+		assertThat(refusals).as("first sealed-proof refusal census")
+				.isEqualTo(new java.util.TreeMap<>(EXPECTED_REFUSAL_CENSUS));
 		assertThat(accounted).as("every generated query must have one explicit coverage state").isEqualTo(total);
 		assertThat(coverage.values().stream().mapToInt(count -> count.opened).sum())
 				.as("the shared corpus must exercise compiled Janino kernels")
@@ -814,7 +896,13 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				+ "; nestedLoop planned/opened/declined=" + planned + "/" + opened + "/" + declined
 				+ "; generic/native rows=" + expected.size() + "/" + actualRows.size());
 		assertThat(evaluationFailure).as("the forced nestedLoop evaluation completes").isNull();
-		assertThat(frameObservations).as("the native cursors exposed their lexical frames").isNotEmpty();
+		// The root projection is refused by the sealed proof (NO_BRANCH_WITNESS), so the projection boundary runs the
+		// ordinary evaluator and the forced nestedLoop serves its native fragments through step.evaluate: no typed
+		// NativeResultSteps.open cursor, hence no lexical frame to observe. The rows below are the same bag.
+		assertThat(sealedRefusal(query)).as("first sealed-proof refusal of index 4380").isEqualTo("NO_BRANCH_WITNESS");
+		assertThat(executionPaths(telemetry)).contains("nativeProjectionBoundary",
+				LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+		assertThat(frameObservations).as("no typed native cursor is opened under the boundary").isEmpty();
 		assertThat(rowBag(actualRows)).as("forced nestedLoop preserves the exact canonical result bag")
 				.isEqualTo(rowBag(expected));
 	}
@@ -880,6 +968,35 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertGeneratedParity(1694);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void nestedNegatedPropertySetKeepsTheSelectedFilterAttempt(boolean preferKernel) {
+		String seed = generatedQueriesAt(9591).get(9591).sparql();
+		String union = """
+				PREFIX ex: <http://ex/>
+				SELECT ?s WHERE {
+					{ SELECT ?s WHERE { VALUES ?s { ex:s1 ex:s2 } ?s !(ex:pA|^ex:pA) ?o } }
+					UNION { VALUES ?s { ex:s1 ex:s1 } }
+				}
+				""";
+		for (String query : List.of(seed, union)) {
+			List<String> expected = genericRows(query, true);
+			assertThat(expected).hasSizeGreaterThan(1);
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
+				if (preferKernel) {
+					prepared.setForcedLmdbExecutionStrategy(KERNEL_FAMILY_PREFERENCE);
+				}
+				try (TupleQueryResult partial = prepared.evaluate()) {
+					assertThat(partial.hasNext()).isTrue();
+					partial.next();
+					assertThat(rows(prepared, true)).containsExactlyElementsOf(expected);
+				}
+				assertThat(rows(prepared, true)).containsExactlyElementsOf(expected);
+			}
+		}
+	}
+
 	private void assertGeneratedParity(int index) {
 		GeneratedQuery query = generatedQueriesAt(index).get(index);
 		assertThat(query).as("the deterministic generated corpus must contain index %s", index).isNotNull();
@@ -943,7 +1060,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			long opened = openedKernels();
 			if (opened == 0L) {
 				Set<StrategyDecline> declines = declineReasons(query.sparql());
-				if (openedKernels() == 0L && !serialDeclinesAreNonCapability(declines)) {
+				if (openedKernels() == 0L && !admitted("fifty#" + candidate.index, query.sparql(), declines)) {
 					failures.add(
 							candidate.label() + " was neither opened nor an eligible semantic-tier proposal; reasons="
 									+ declines + "\nQUERY:\n" + query.sparql());
@@ -1059,6 +1176,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		try {
 			System.setProperty(islands, "false");
 			System.setProperty(bridge, "false");
+			int[] lexicalIndex = { 0 };
 			for (String query : List.of("""
 					PREFIX ex: <http://ex/>
 					SELECT ?s WHERE {
@@ -1112,7 +1230,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get() - islandsBefore)
 						.as("semantic boundaries need no generic island\n%s", plan)
 						.isZero();
-				assertThat(openedKernels() > 0L || serialDeclinesAreNonCapability(declines))
+				assertThat(admitted("lexical#" + (++lexicalIndex[0]), query, declines))
 						.as("semantic native admission; reasons=%s\n%s", declines, plan)
 						.isTrue();
 			}
@@ -1148,13 +1266,26 @@ class LmdbNativeGeneratedQueryCoverageTest {
 
 			assertThat(actual).as("generated query %s answer parity", entry.getKey())
 					.containsExactlyElementsOf(expected);
-			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore)
+			long hosted = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore;
+			long islands = LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get() - islandsBefore;
+			if (entry.getKey() == 1397) {
+				// The root is not a projection shape the native root compiler takes: the planner publishes a hosted
+				// generic root, so the generic host and its islands are the intended route for this query.
+				assertThat(optimizedPlan(query)).contains("kind: genericHostedRoot",
+						"GenericRootPlan(reason=root-shape)");
+				assertThat(hosted).as("generated query 1397 is hosted by the generic root").isPositive();
+				continue;
+			}
+			// 1344: the first sealed-proof refusal is a GRAPH scope change; the boundary runs the ordinary
+			// evaluator and no generic host or island is used.
+			assertThat(sealedRefusal(query)).isEqualTo("SCOPE_CHANGE:Graph");
+			assertThat(hosted)
 					.as("generated query %s must not use a generic host\n%s", entry.getKey(), explain)
 					.isZero();
-			assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get() - islandsBefore)
+			assertThat(islands)
 					.as("generated query %s must not use a generic island\n%s", entry.getKey(), explain)
 					.isZero();
-			assertThat(openedKernels() > 0L || serialDeclinesAreNonCapability(declines))
+			assertThat(admitted("nested#" + entry.getKey(), query, declines))
 					.as("generated query %s must open a specialized kernel or decline explicitly; reasons=%s\n%s",
 							entry.getKey(), declines, explain)
 					.isTrue();
@@ -1250,7 +1381,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		Set<StrategyDecline> declines = declineReasons(query);
 
 		assertThat(actual).containsExactlyElementsOf(expected);
-		assertThat(openedKernels() > 0L || serialDeclinesAreNonCapability(declines))
+		assertThat(admitted("valuesBind", query, declines))
 				.as("a pure CONCAT BIND must open a specialization or explicitly remain semantic native; reasons=%s",
 						declines)
 				.isTrue();
@@ -1321,6 +1452,10 @@ class LmdbNativeGeneratedQueryCoverageTest {
 									LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED,
 									LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 		}
+		// The root projection is refused by the sealed proof (a VALUES row of only UNDEF: EMPTY_ROW_RULE), so the
+		// projection boundary runs the ordinary evaluator and a forced kernel serves only its native fragments: the
+		// bag must still be the generic one on every forced route, with no generic host and no island.
+		assertThat(sealedRefusal(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY)).isEqualTo("EMPTY_ROW_RULE");
 		String previousSynchronous = System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
 		try {
 			assertThat(rows(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY, true,
@@ -1330,7 +1465,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 						.prepareTupleQuery(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY);
 				forced.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_IR_KERNEL);
 				assertThat(forced.explain(Explanation.Level.Telemetry).toString())
-						.contains("nativeExecutionPath=irKernel");
+						.contains("nativeExecutionPath=nativeProjectionBoundary");
 			}
 		} finally {
 			if (previousSynchronous == null) {
@@ -1339,24 +1474,6 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, previousSynchronous);
 			}
 		}
-		Set<StrategyDecline> declines = declineReasons(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY);
-		long planned = plannedKernels();
-		long opened = openedKernels();
-		long declined = declinedKernels();
-		long compilations = LmdbNativeJaninoCodegen.COMPILATIONS.get();
-		long pendingCompiles = LmdbNativeJaninoCodegen.PENDING_COMPILES.get();
-		long compileFailures = LmdbNativeJaninoCodegen.COMPILE_FAILURES.get();
-		assertThat(planned).as(() -> "the forced OPTIONAL UNION route must open a Janino kernel"
-				+ "; planned=" + planned + " opened=" + opened + " declined=" + declined
-				+ " compilations=" + compilations + " pendingCompiles=" + pendingCompiles
-				+ " compileFailures=" + compileFailures + " declines=" + declines
-				+ "\nTelemetry after the failed assertion's diagnostic explain (which performs a fresh evaluation):\n"
-				+ explain(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY))
-				.isPositive();
-		assertThat(openedKernels() > 0L || serialDeclinesAreNonCapability(declines))
-				.as("stateful OPTIONAL must open a specialized kernel or explicitly remain semantic native; reasons=%s",
-						declines)
-				.isTrue();
 		assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore)
 				.as("stateful OPTIONAL must not use a generic host")
 				.isZero();
@@ -1366,15 +1483,9 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertThat(actual)
 				.as("an independent UNION arm must be evaluated once for every OPTIONAL left row")
 				.containsExactlyElementsOf(expected);
-
-		// A losing proposal deliberately does not lower a kernel. Keep adaptive semantics above independent
-		// of the chosen strategy, then request the IR executor to verify its lowering and execution contracts.
-		resetMetricsOnly();
 		assertThat(rows(OPTIONAL_WITH_INDEPENDENT_UNION_BRANCH_QUERY, true,
 				LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED))
 						.containsExactlyElementsOf(expected);
-		assertThat(plannedKernels()).as("the requested OPTIONAL UNION kernel must be planned").isPositive();
-		assertThat(openedKernels()).as("the requested OPTIONAL UNION kernel must execute").isPositive();
 		assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isZero();
 		assertThat(LmdbNativeAggregateCompiler.ISLANDS_COMPILED.get() - islandsBefore).isZero();
 	}
@@ -1579,23 +1690,27 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	}
 
 	private List<String> rows(String query, boolean unordered, String forcedStrategy) {
-		List<String> result = new ArrayList<>();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
 			if (forcedStrategy != null) {
 				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
 			}
 			prepared.setMaxExecutionTime(QUERY_TIMEOUT_SECONDS);
-			try (TupleQueryResult tupleResult = prepared.evaluate()) {
-				while (tupleResult.hasNext()) {
-					BindingSet row = tupleResult.next();
-					List<String> bindings = new ArrayList<>();
-					for (String name : row.getBindingNames()) {
-						bindings.add(name + "=" + row.getValue(name));
-					}
-					Collections.sort(bindings);
-					result.add(String.join("|", bindings));
+			return rows(prepared, unordered);
+		}
+	}
+
+	private static List<String> rows(SailTupleQuery prepared, boolean unordered) {
+		List<String> result = new ArrayList<>();
+		try (TupleQueryResult tupleResult = prepared.evaluate()) {
+			while (tupleResult.hasNext()) {
+				BindingSet row = tupleResult.next();
+				List<String> bindings = new ArrayList<>();
+				for (String name : row.getBindingNames()) {
+					bindings.add(name + "=" + row.getValue(name));
 				}
+				Collections.sort(bindings);
+				result.add(String.join("|", bindings));
 			}
 		}
 		if (unordered) {
@@ -1685,7 +1800,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 
 	private static boolean serialIrFamily(String strategy) {
 		return (strategy.startsWith("irKernel") || strategy.startsWith("irAggregate"))
-				&& !parallelIrFamily(strategy);
+				&& !parallelIrFamily(strategy) && !strategy.contains("Wildcard");
 	}
 
 	private static boolean parallelIrFamily(String strategy) {

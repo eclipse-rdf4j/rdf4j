@@ -216,7 +216,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		this.context = context;
 		this.vf = vf;
 		this.cf = cf;
-		this.arguments = arguments;
+		this.arguments = Objects.requireNonNull(arguments, "arguments");
 		this.reusableAggregateArguments = reusableAggregateArguments;
 	}
 

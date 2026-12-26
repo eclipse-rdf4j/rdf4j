@@ -32,6 +32,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
+import org.apache.commons.lang3.time.StopWatch;
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -42,6 +43,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
@@ -50,7 +52,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceRes
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValueTripleSource;
 import org.eclipse.rdf4j.repository.sparql.federation.SPARQLServiceResolver;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
@@ -65,6 +66,7 @@ import org.eclipse.rdf4j.sail.helpers.AbstractNotifyingSail;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -158,6 +160,7 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	private EvaluationStrategyFactory explicitEvalStratFactory;
 
+	private LmdbEvaluationStrategyFactory lmdbEvalStratFactory;
 	private LmdbNativeEvaluationStrategyFactory nativeEvalStratFactory;
 
 	private DefaultEvaluationStrategyFactory defaultEvalStratFactory;
@@ -452,6 +455,9 @@ public class LmdbStore extends AbstractNotifyingSail
 		if (resolver != null && explicitEvalStratFactory instanceof FederatedServiceResolverClient) {
 			((FederatedServiceResolverClient) explicitEvalStratFactory).setFederatedServiceResolver(resolver);
 		}
+		if (resolver != null && lmdbEvalStratFactory != null) {
+			lmdbEvalStratFactory.setFederatedServiceResolver(resolver);
+		}
 		if (resolver != null && nativeEvalStratFactory != null) {
 			nativeEvalStratFactory.setFederatedServiceResolver(resolver);
 		}
@@ -512,8 +518,6 @@ public class LmdbStore extends AbstractNotifyingSail
 		try {
 			StoreProperties properties = new StoreProperties(dataDir);
 			properties.load();
-			// Diagnose unsupported persisted capabilities before optimization metadata is considered. This pure
-			// validation does not open either native environment or reinterpret mutable native index manifests.
 			LmdbStoreFormat loadedFormat = properties.isLoaded()
 					? LmdbStoreFormat.resolve(dataDir, properties, config)
 					: null;
@@ -530,15 +534,32 @@ public class LmdbStore extends AbstractNotifyingSail
 				LegacyStoreDiscovery.discover(dataDir, properties);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
+			if (properties.hasNativeGeneration()) {
+				LegacyStoreDiscovery.validateNativeFormatFence(dataDir, format);
+			}
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
 				format.initializeProperties(properties);
 				writeCoreLiteralReferenceMarker(dataDir.toPath());
 			} else if (properties.getVersion() == null) {
 				properties.setVersion(Integer.toString(format.getVersion()));
 			}
+			java.util.UUID ownerIdentity = null;
+			boolean separateLegacyIdentity = format.isLegacy() && properties.isLoaded()
+					&& properties.hasNativeGeneration() && properties.storeId == null;
+			try {
+				ownerIdentity = separateLegacyIdentity ? LegacyStoreIdentity.resolve(dataDir, properties, format)
+						: properties.getOrCreateStoreId();
+			} catch (IllegalStateException | IOException e) {
+				logger.warn(
+						"A durable logical identity is unavailable; UUID-owned alternate estimator persistence is disabled",
+						e);
+			}
+			// Existing/fresh properties retain their ordinary durable UUID receipt. A loaded legacy policy instead
+			// keeps its exact bytes; the separate logical receipt grants no native-generation or freshness authority.
+			properties.save();
+			properties.resolveOwnerIdentity(ownerIdentity);
 
-			boolean useSketchBasedJoinEstimator = shouldUseSketchBasedJoinEstimator();
-			backingStore = createBackingStore(dataDir, properties, config, useSketchBasedJoinEstimator);
+			backingStore = createBackingStore(dataDir, properties, config);
 			properties.completeNativeGenerationRecreation();
 			postCommitPublisher = backingStore.backupPublisher();
 			backupService = new LmdbBackupServiceImpl(this, backingStore, config, postCommitPublisher);
@@ -553,7 +574,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			this.store = new SnapshotSailStore(backingStore, () -> new MemoryOverflowModel() {
 				@Override
 				protected LmdbSailStore createSailStore(File dataDir) throws IOException, SailException {
-					return createOverflowStore(dataDir, useSketchBasedJoinEstimator);
+					return createOverflowStore(dataDir);
 				}
 			}) {
 
@@ -673,6 +694,11 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	@Override
 	public void shutDown() throws SailException {
+		LmdbSailStore current = backingStore;
+		if (current != null) {
+			// Reject before AbstractSail begins shutdown; its cleanup would otherwise release the directory lock.
+			current.rejectRetirementOwnerShutdown();
+		}
 		super.shutDown();
 		// edge case when re-initialize after shutdown
 		if (isTmpDatadir) {
@@ -716,7 +742,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/** Creates the disk-backed transaction delta when its in-memory model reaches the overflow threshold. */
-	LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator) throws IOException {
+	LmdbSailStore createOverflowStore(File directory) throws IOException {
 		StoreProperties overflowProperties = new StoreProperties();
 		LmdbStoreFormat overflowFormat = getFormat();
 		if (overflowFormat.isLegacy()) {
@@ -726,7 +752,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			overflowFormat.initializeProperties(overflowProperties);
 		}
 		LmdbSailStore overflowStore = new LmdbSailStore(directory, overflowProperties, config,
-				useSketchBasedJoinEstimator, overflowFormat, getQueryExecutionPolicy(), true);
+				overflowFormat, getQueryExecutionPolicy(), false, true, false);
 		overflowStore.enableMultiThreading = false;
 		return overflowStore;
 	}
@@ -808,6 +834,10 @@ public class LmdbStore extends AbstractNotifyingSail
 		return disabledIsolationLockManager.isActiveLock();
 	}
 
+	synchronized boolean usesDefaultAutomaticOptimizerPipeline() {
+		return explicitEvalStratFactory == null && automaticOptimizerPipeline == null;
+	}
+
 	SailStore getSailStore() {
 		return store;
 	}
@@ -818,10 +848,11 @@ public class LmdbStore extends AbstractNotifyingSail
 		return getSailStore();
 	}
 
-	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-		return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format,
-				getQueryExecutionPolicy());
+	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+			throws IOException, SailException {
+		return new LmdbSailStore(dataDir, properties, config, format,
+				getQueryExecutionPolicy(), offlineMaintenance, false,
+				!validationOnlyOpen && explicitEvalStratFactory == null);
 	}
 
 	LmdbSailStore getBackingStore() {
@@ -872,13 +903,14 @@ public class LmdbStore extends AbstractNotifyingSail
 		return factory;
 	}
 
+	/** @deprecated The historical sketch estimator has been retired. This method always returns false. */
+	@Deprecated
 	public boolean awaitSketchesReady(long timeout, TimeUnit unit) throws InterruptedException {
 		Objects.requireNonNull(unit, "unit");
 		if (timeout < 0L) {
 			throw new IllegalArgumentException("timeout must be non-negative");
 		}
-		LmdbSailStore current = backingStore;
-		return current != null && current.awaitSketchesReady(timeout, unit);
+		return false;
 	}
 
 	/** Bounded authority and maintenance information; obtaining it never walks native records. */
@@ -903,9 +935,7 @@ public class LmdbStore extends AbstractNotifyingSail
 					current.valueStore().hasDeferredValueMaintenance(),
 					current.getTripleStore().indexRebuildStatus(), current.valueStore().indexRebuildStatus(),
 					current.postReadyMaintenanceStatus(), current.valueStore().hasPendingValueOverlayMaintenance()
-							|| adjacency != null && adjacency.hasPendingMaintenance()
-							|| current.getSketchBasedJoinEstimator() != null
-									&& current.getSketchBasedJoinEstimator().hasPendingBackgroundRefresh());
+							|| adjacency != null && adjacency.hasPendingMaintenance());
 		} catch (IOException failure) {
 			throw new SailException("Could not inspect bounded value-maintenance metadata", failure);
 		}
@@ -971,9 +1001,31 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/**
+	 * Builds and atomically publishes a snapshot-bound Frontier base generation.
+	 *
+	 * @return the resulting persistent Frontier availability status
+	 * @throws SailException when the store is not initialized or a write transaction is active
+	 */
+	public FrontierStatisticsStatus rebuildFrontierStatistics() {
+		LmdbSailStore backingStore = this.backingStore;
+		if (backingStore == null) {
+			throw new SailException("LMDB store is not initialized");
+		}
+		StopWatch started = StopWatch.createStarted();
+		try {
+			return backingStore.rebuildFrontierStatistics();
+
+		} finally {
+			System.out.println(started.getTime(TimeUnit.MILLISECONDS) + " ms to rebuild Frontier statistics");
+		}
+	}
+
+	/**
 	 * Waits for the configured direct-adjacency maintenance work to publish an exact view of the current LMDB data
 	 * revision. Returns {@code false} when direct adjacency is disabled, refused, failed, has no scheduled build, or
-	 * the timeout expires.
+	 * the timeout expires. It also returns {@code false}, without waiting further, when that revision is served while a
+	 * write transaction of this store is open that adjacency does not read through: one with changes, or any when clean
+	 * transaction reads are off.
 	 */
 	@InternalUseOnly
 	public boolean awaitDirectAdjacencyReady(long timeout, TimeUnit unit) throws InterruptedException {
@@ -1047,32 +1099,15 @@ public class LmdbStore extends AbstractNotifyingSail
 				+ ", lastBuildFailure=" + adjacency.lastBuildFailureDescription() + adjacency.publicationDiagnostics();
 	}
 
-	private boolean shouldUseSketchBasedJoinEstimator() {
-		if (validationOnlyOpen) {
-			return false;
+	private LmdbEvaluationStrategyFactory getAutomaticLmdbEvaluationStrategyFactory() {
+		QueryOptimizerPipeline optimizerPipeline = getAutomaticOptimizerPipeline();
+		if (lmdbEvalStratFactory == null) {
+			lmdbEvalStratFactory = new LmdbEvaluationStrategyFactory(getFederatedServiceResolver());
 		}
-		return shouldUseSketchBasedJoinEstimator(Runtime.getRuntime().maxMemory());
-	}
-
-	boolean shouldUseSketchBasedJoinEstimator(long ignoredMaxMemoryBytes) {
-		if (!getQueryExecutionPolicy().experimentalQueryOptimizations()) {
-			return false;
+		if (optimizerPipeline != null) {
+			lmdbEvalStratFactory.setOptimizerPipeline(optimizerPipeline);
 		}
-		if (explicitEvalStratFactory != null) {
-			return false;
-		}
-
-		Boolean sketchEstimatorEnabled = config.getSketchEstimatorEnabled();
-		if (sketchEstimatorEnabled != null) {
-			return sketchEstimatorEnabled;
-		}
-
-		return false;
-	}
-
-	private SketchBasedJoinEstimator getSketchBasedJoinEstimator() {
-		LmdbSailStore backingStore = this.backingStore;
-		return backingStore == null ? null : backingStore.getSketchBasedJoinEstimator();
+		return lmdbEvalStratFactory;
 	}
 
 	private EvaluationStrategyFactory getAutomaticEvaluationStrategyFactory() {
@@ -1085,7 +1120,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			factory = nativeEvalStratFactory;
 		} else {
 			if (defaultEvalStratFactory == null) {
-				defaultEvalStratFactory = new LmdbDefaultEvaluationStrategyFactory(getFederatedServiceResolver());
+				defaultEvalStratFactory = getAutomaticLmdbEvaluationStrategyFactory();
 			}
 			factory = defaultEvalStratFactory;
 		}
@@ -1150,6 +1185,9 @@ public class LmdbStore extends AbstractNotifyingSail
 			if (explicitEvalStratFactory != null) {
 				explicitEvalStratFactory.setOptimizerPipeline(pipeline);
 			}
+			if (lmdbEvalStratFactory != null) {
+				lmdbEvalStratFactory.setOptimizerPipeline(pipeline);
+			}
 			if (nativeEvalStratFactory != null) {
 				nativeEvalStratFactory.setOptimizerPipeline(pipeline);
 			}
@@ -1166,12 +1204,24 @@ public class LmdbStore extends AbstractNotifyingSail
 		@Override
 		public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
 				EvaluationStatistics evaluationStatistics) {
+			return createEvaluationStrategy(dataset, tripleSource, evaluationStatistics, getQueryExecutionPolicy());
+		}
+
+		@Override
+		public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
+				EvaluationStatistics evaluationStatistics, QueryExecutionPolicy policy) {
+			// Every connection-level query passes through here, whichever strategy factory the user configured, so
+			// this is where the per-query statistics learn whether they read a committed snapshot and may publish
+			// feedback. The scope fails closed until bound.
+			if (evaluationStatistics instanceof LmdbEvaluationStatistics lmdbStatistics) {
+				lmdbStatistics.bindExecutionSource(tripleSource, dataset);
+			}
 			EvaluationStrategyFactory selected = getEvaluationStrategyFactory();
 			// The final built-in native factory owns its internal value boundary and needs the paired dataset source.
-			TripleSource exposed = selected == defaultEvalStratFactory
+			TripleSource exposed = selected == lmdbEvalStratFactory || selected == defaultEvalStratFactory
 					|| selected instanceof LmdbNativeEvaluationStrategyFactory ? tripleSource
 							: ExternalValueTripleSource.wrap(tripleSource, LmdbStoreConnection::protectValueTree);
-			return selected.createEvaluationStrategy(dataset, exposed, evaluationStatistics);
+			return selected.createEvaluationStrategy(dataset, exposed, evaluationStatistics, policy);
 		}
 
 		@Override

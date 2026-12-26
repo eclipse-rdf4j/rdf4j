@@ -135,6 +135,25 @@ public class LmdbWcojStreamingFrontierTest {
 	}
 
 	@Test
+	public void forcedFrontiersRetainUserValuesRestrictionsAndMultiplicities() {
+		captureProperties();
+		openRepositoryWithTriangles();
+		prepareAdjacency();
+		System.setProperty(STREAMING_FLAG, "true");
+		String a = "<" + EX + "a>";
+		String b = "<" + EX + "b>";
+		String[] domains = { a + " " + b, a + " " + b + " " + b, a + " UNDEF" };
+		for (String domain : domains) {
+			String query = TRIANGLE.replace("WHERE {", "WHERE { VALUES ?a { " + domain + " }");
+			System.setProperty(NATIVE_FLAG, "false");
+			var expected = rows(query);
+			assertThat(expected).isNotEmpty();
+			System.setProperty(NATIVE_FLAG, "true");
+			assertThat(rows(query, WCOJ_STRATEGY)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+	}
+
+	@Test
 	public void duplicateEdgesAcrossGraphsPreserveMultiplicityUnderStreamingFrontiers() throws Exception {
 		captureProperties();
 		openRepositoryWithTriangles();

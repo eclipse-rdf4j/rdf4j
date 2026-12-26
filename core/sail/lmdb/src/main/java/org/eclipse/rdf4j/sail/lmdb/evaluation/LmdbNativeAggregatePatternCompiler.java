@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -47,7 +48,9 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
@@ -176,7 +179,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
 				filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
-				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population);
+				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population,
+				base.accessSource, base.selectedAccess);
 	}
 
 	/**
@@ -213,7 +217,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 					duplicateInsensitive);
 			if (rightRange != null) {
 				SlotPlan left = compileTuple(join.getLeftArg(), duplicateInsensitive);
-				return left == null ? null : SlotPlan.join(rightRange, left);
+				return left == null ? null : joinFilteredProducer(rightRange, left);
 			}
 			return null;
 		}
@@ -236,6 +240,51 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return left == null || right == null ? null : SlotPlan.union(left, right);
 		}
 		return null;
+	}
+
+	/**
+	 * Joins the right operand of an inner join, whose pattern has absorbed a filter, with the left operand. The
+	 * filtered pattern leads, because it is usually the selective one. The left operand was ordered to run first,
+	 * though: its first patterns can share no variable with the filtered one, and then run once for each of its rows.
+	 * In that case the work model chooses between this order, the order in which the later patterns that do share a
+	 * variable come before them, and the order of the operands.
+	 */
+	final SlotPlan joinFilteredProducer(SlotPlan producer, SlotPlan left) {
+		SlotPlan promoted = SlotPlan.join(producer, left);
+		if (!(promoted instanceof MultiJoinPlan join)) {
+			return promoted;
+		}
+		SlotPlan[] order = join.connectedOrder(0L);
+		if (order == null) {
+			return promoted;
+		}
+		RowState row = pricingRow();
+		// The connected order stays on equal and on unknown prices.
+		var best = new MultiJoinPlan(order, join.filters);
+		double bestWork = expectedWork(best, row);
+		for (SlotPlan candidate : new SlotPlan[] { SlotPlan.join(left, producer), promoted }) {
+			if (candidate instanceof MultiJoinPlan other) {
+				double work = expectedWork(other, row);
+				if (work < bestWork) {
+					best = other;
+					bestWork = work;
+				}
+			}
+		}
+		return best;
+	}
+
+	private static double expectedWork(MultiJoinPlan join, RowState row) {
+		return LmdbNativeWork.expectedOrderedJoinWork(join.derivedPlan(0L), row, 0L);
+	}
+
+	/** An unbound row over the slots known so far. The compiler's own layout has to stay open for further slots. */
+	private RowState pricingRow() {
+		var known = new NativeSlotLayout(Map.copyOf(slots), null);
+		known.freeze(slotNames);
+		var row = new RowState(source, known, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		return row;
 	}
 
 	private OrderedRangeFilter extractOrderedRangeFilter(ValueExpr condition) {
@@ -459,19 +508,27 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				keepBinding);
 		Term o = compileTermWithConstant(sp.getObjectVar(), NativePatternField.OBJECT, variable, constantId,
 				keepBinding);
-		Term c = compileTermWithConstant(sp.getContextVar(), NativePatternField.CONTEXT, variable, constantId,
-				keepBinding);
+		Term c = sp.getContextVar() != null && sp.getContextVar().hasValue()
+				? compileStatementContextTerm(sp)
+				: compileTermWithConstant(sp.getContextVar(), NativePatternField.CONTEXT, variable, constantId,
+						keepBinding);
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
+		Term[] normalized = normalizePatternTerms(sp, new Term[] { s, p, o, c });
+		s = normalized[0];
+		p = normalized[1];
+		o = normalized[2];
+		c = normalized[3];
 		PatternPlan.Population pruning = pruningPopulation(s, p, o);
 		if (pruning.empty()) {
 			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
-		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
+		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c, contexts),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				staticEstimate(s, p, o, c, contexts), accessProfile(), costingPopulation(s, p, o, pruning));
+				staticEstimate(s, p, o, c, contexts), accessProfile(), costingPopulation(s, p, o, pruning), source,
+				sp);
 	}
 
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids,
@@ -490,7 +547,12 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids, Value[] values,
 			boolean keepBinding, boolean allowPartial, boolean exactFilterRewrite, int exactProbeCount) {
-		if (values != null ? !allValueProbeSafeIds(ids, values) : !allSafeExactIds(ids)) {
+		// Each folded alternative is a plain PatternPlan. Keep a raw restriction at the scan that owns it.
+		if (!LmdbValueIdFilter.coveredByLiteralTest(pattern, null)) {
+			return null;
+		}
+		boolean termExact = values != null ? allValueProbeSafeIds(ids, values) : allSafeExactIds(ids);
+		if (!exactFilterRewrite && !termExact) {
 			return null;
 		}
 		ArrayList<PatternPlan> alternatives = new ArrayList<>(ids.length);
@@ -514,8 +576,22 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			return alternatives.get(0);
 		}
 		PatternPlan fallback = compileStatementPattern(pattern);
+		layout.recordExactValuesProbes(exactFilterRewrite);
+		// Each alternative was compiled from this same occurrence with only this variable constrained.
+		// The fallback scan must expose the same slots. Its exact stored-key filter checks uniqueness
+		// before replacing these probes, including for RDF literals whose value equality is broader.
+		boolean membership = keepBinding && fallback != null
+				&& (fallback.producedMask() & 1L << slot(variable)) != 0L;
+		if (membership) {
+			for (var alternative : alternatives) {
+				if (alternative.producedMask() != fallback.producedMask()) {
+					membership = false;
+					break;
+				}
+			}
+		}
 		return new MultiValuePatternPlan(source, slot(variable), Arrays.copyOf(validIds, validSize),
-				alternatives.toArray(PatternPlan[]::new), fallback, exactFilterRewrite, exactProbeCount);
+				alternatives.toArray(PatternPlan[]::new), fallback, exactFilterRewrite, exactProbeCount, membership);
 	}
 
 	Term compileTermWithConstant(Var var, NativePatternField field, String variable, long constantId,
@@ -641,14 +717,75 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	PatternPlan compileStatementPattern(StatementPattern sp) {
-		return compileStatementPattern(sp, false);
+		return compileStatementPattern(sp, Double.NaN);
 	}
 
+	/** A detached GROUP quote already has the population of the selected physical scan. */
+	PatternPlan compileStatementPattern(StatementPattern sp, double frontierRows) {
+		return LmdbValueIdFilter.coveredByLiteralTest(sp, null) ? compileScan(sp, frontierRows, false) : null;
+	}
+
+	/** One step of a repeated path, whose endpoints do not restrict the edges the path visits. */
 	PatternPlan compilePathStatementPattern(StatementPattern sp) {
-		return compileStatementPattern(sp, true);
+		return LmdbValueIdFilter.coveredByLiteralTest(sp, null) ? compileScan(sp, Double.NaN, true) : null;
 	}
 
-	private PatternPlan compileStatementPattern(StatementPattern sp, boolean repeatedPathStep) {
+	/** Bulk algorithms may consume plain patterns. A restricted leaf exposes its checked rows to its parent. */
+	SlotPlan compileStoredRows(StatementPattern statement) {
+		PatternPlan scan = compileScan(statement, Double.NaN, false);
+		if (scan == null) {
+			return SlotPlan.empty();
+		}
+		LmdbValueIdFilter restriction = LmdbValueIdFilter.fromStatementPattern(statement);
+		int components = restriction.componentMask();
+		if (components == 0) {
+			return scan;
+		}
+		Term[] fields = { scan.s, scan.p, scan.o, scan.c };
+		long readMask = 0L;
+		for (int field = 0; field < fields.length; field++) {
+			Term term = fields[field];
+			if ((components & (1 << field)) == 0 || term.isConstant()) {
+				continue;
+			}
+			if (term.readOnly || !term.hasSlot()) {
+				// Only the storage cursor sees this field (for example a hidden graph on the default relation).
+				return island(statement);
+			}
+			readMask |= 1L << term.slot;
+		}
+		return new FilterPlan(scan, new RawStatementFilter(scan, restriction, readMask), readMask);
+	}
+
+	private record RawStatementFilter(PatternPlan scan, LmdbValueIdFilter restriction, long batchReadMask)
+			implements NativeBooleanFilter {
+		@Override
+		public boolean accept(RowState row) {
+			return restriction.accept(raw(scan.s, row), raw(scan.p, row), raw(scan.o, row), raw(scan.c, row));
+		}
+
+		private static long raw(Term term, RowState row) {
+			return term.isConstant() || !term.hasSlot() ? term.constant : row.slots[term.slot];
+		}
+
+		@Override
+		public NativePredicateCapabilities capabilities() {
+			return NativePredicateCapabilities.snapshot(batchReadMask, true, true);
+		}
+
+		@Override
+		public boolean parallelWorkerForkable() {
+			return true;
+		}
+
+		@Override
+		public NativeBooleanFilter forkForParallelWorker() {
+			// Immutable ID test without counters or resources, so every worker can use the same instance.
+			return this;
+		}
+	}
+
+	private PatternPlan compileScan(StatementPattern sp, double frontierRows, boolean repeatedPathStep) {
 		ContextConstraint contexts = compileContextConstraint(sp, context.getDataset());
 		if (contexts == ContextConstraint.EMPTY) {
 			return null;
@@ -656,27 +793,82 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		Term s = compileTerm(sp.getSubjectVar(), NativePatternField.SUBJECT);
 		Term p = compileTerm(sp.getPredicateVar(), NativePatternField.PREDICATE);
 		Term o = compileTerm(sp.getObjectVar(), NativePatternField.OBJECT);
-		Term c = compileTerm(sp.getContextVar(), NativePatternField.CONTEXT);
+		Term c = compileStatementContextTerm(sp);
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
+		Term[] normalized = normalizePatternTerms(sp, new Term[] { s, p, o, c });
+		s = normalized[0];
+		p = normalized[1];
+		o = normalized[2];
+		c = normalized[3];
 		// The endpoints select an entire path, not every edge in the step's repeated relation.
 		Term populationSubject = repeatedPathStep ? Term.unbound() : s;
 		Term populationObject = repeatedPathStep ? Term.unbound() : o;
-		PatternPlan.Population pruning = pruningPopulation(populationSubject, p, populationObject);
-		if (pruning.empty()) {
+		boolean detached = !Double.isNaN(frontierRows);
+		// The quote and the bound plan must read the same population, or the two prices of one producer differ. Only
+		// the bound plan is pruned: an empty scan still needs a price.
+		PatternPlan.Population population = pruningPopulation(populationSubject, p, populationObject);
+		if (!detached && population.empty()) {
 			EXACT_EMPTY_PRUNES.incrementAndGet();
 			return null;
 		}
-		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c),
+		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c, contexts),
 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
-				algebraEstimate(sp), accessProfile(),
-				costingPopulation(populationSubject, p, populationObject, pruning));
+				detached ? frontierRows : scanEstimate(sp, populationSubject, p, populationObject, c, contexts),
+				accessProfile(),
+				costingPopulation(populationSubject, p, populationObject, population), source, sp);
 	}
 
-	/** A parser-level {@code GRAPH rdf4j:nil} denotes the default graph despite its named-context algebra scope. */
-	private static boolean isNamedContextScope(StatementPattern pattern, Term contextTerm) {
-		return pattern.getScope() == Scope.NAMED_CONTEXTS
+	/**
+	 * Lookup operands retain every original field. As in the ordinary statement converter, only the first occurrence of
+	 * a name can emit it; Var equality is a separate physical-field constraint and deliberately ignores constant.
+	 */
+	private static Term[] normalizePatternTerms(StatementPattern pattern, Term[] terms) {
+		Var[] variables = { pattern.getSubjectVar(), pattern.getPredicateVar(), pattern.getObjectVar(),
+				pattern.getContextVar() };
+		for (int field = 0; field < terms.length; field++) {
+			Var variable = variables[field];
+			if (variable == null) {
+				continue;
+			}
+			int first = -1;
+			for (int earlier = 0; earlier < field; earlier++) {
+				if (variables[earlier] != null && variable.getName().equals(variables[earlier].getName())) {
+					first = earlier;
+					break;
+				}
+			}
+			if (first < 0) {
+				continue;
+			}
+			Term term = terms[field], preceding = terms[first];
+			// Keep the existing shared-slot fast grammar for an ordinary repeated variable: binding the one output
+			// also checks its equal physical fields. Other duplicate occurrences read only the entry frame.
+			if (!variable.hasValue() && variable.equals(variables[first]) && !term.isConstant()
+					&& !preceding.isConstant() && preceding.hasSlot() && !preceding.readOnly) {
+				term = Term.slot(preceding.slot);
+			} else {
+				term = term.isConstant() ? Term.constant(term.constant) : Term.inputSlot(term.slot);
+			}
+			int equals = 0;
+			if (!variable.hasValue()) {
+				for (int earlier = 0; earlier < field; earlier++) {
+					Term other = terms[earlier];
+					if (variable.equals(variables[earlier])
+							&& (term.readOnly || other.readOnly || term.slot != other.slot)) {
+						equals |= 1 << earlier;
+					}
+				}
+			}
+			terms[field] = term.withEqualFields(equals);
+		}
+		return terms;
+	}
+
+	/** The ordinary NAMED default-graph filter applies only to an unrestricted effective context array. */
+	private static boolean isNamedContextScope(StatementPattern pattern, Term contextTerm, ContextConstraint contexts) {
+		return pattern.getScope() == Scope.NAMED_CONTEXTS && !contexts.isFixed()
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
@@ -734,6 +926,27 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				p.isConstant() ? p.constant : UNKNOWN, o.isConstant() ? o.constant : UNKNOWN,
 				c.isConstant() ? c.constant : UNKNOWN);
 	}
+
+	/**
+	 * The rows this pattern holds when scanned on its own. The planner annotates a pattern that it probes under a
+	 * correlation with the rows over all of its invocations, so that figure is not a scan size: a consumer that prices
+	 * a scan or a hash build of the pattern would read it as a relation as large as the join output.
+	 */
+	double scanEstimate(StatementPattern sp, Term s, Term p, Term o, Term c, ContextConstraint contexts) {
+		if (sp.getDoubleMetricPlanned(PLANNED_REPEATED_INVOCATIONS_METRIC) > 1D) {
+			// the planner's own standalone figure keeps planning-time statistics; the source is the fallback
+			double global = sp.getDoubleMetricPlanned(PLANNED_CONTEXT_GLOBAL_ROWS_METRIC);
+			return Double.isFinite(global) && global >= 0D ? global : staticEstimate(s, p, o, c, contexts);
+		}
+		if (LmdbNativeCostVectors.annotatedWithoutEvidence(sp)) {
+			// rows a stopped search wrote from the shape of the pattern alone are not a scan size either
+			return staticEstimate(s, p, o, c, contexts);
+		}
+		return algebraEstimate(sp);
+	}
+
+	private static final String PLANNED_REPEATED_INVOCATIONS_METRIC = "plannedRepeatedInvocations";
+	private static final String PLANNED_CONTEXT_GLOBAL_ROWS_METRIC = "plannedContextGlobalRows";
 
 	double algebraEstimate(StatementPattern sp) {
 		double estimate = sp.getResultSizeEstimate();
@@ -801,8 +1014,13 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 			rows[i] = new ValuesRow(Arrays.copyOf(rowSlots, size), Arrays.copyOf(rowValues, size));
 		}
-		return SlotPlan.values(rows,
-				values.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES) == 1L);
+		return compiledValues(rows, values);
+	}
+
+	SlotPlan compiledValues(ValuesRow[] rows, BindingSetAssignment assignment) {
+		boolean probes = assignment.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES) == 1L;
+		layout.recordExactValuesProbes(probes && rows.length != 0);
+		return SlotPlan.values(rows, probes);
 	}
 
 	private record OrderedRangeFilter(String variable, Compare.CompareOp operator, long constant) {

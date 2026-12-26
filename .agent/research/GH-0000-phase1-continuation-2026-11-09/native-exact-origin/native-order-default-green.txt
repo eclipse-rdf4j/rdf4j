@@ -1,0 +1,5 @@
+Command: runtest.sh R NativeSealedOrderInRowStepTest (default on + ordinary tie order)
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 11.43 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOrderInRowStepTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS

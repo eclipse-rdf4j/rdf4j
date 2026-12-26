@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,6 +40,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -67,189 +69,56 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Optional positive lookup reuse must preserve native lifetime and caller callback boundaries. */
+/**
+ * Optional positive lookup reuse must preserve native lifetime and caller callback boundaries.
+ */
 @Timeout(30)
 class SnapshotPositiveLookupLifecycleTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
 	private static final IRI SUBJECT = VF.createIRI("urn:snapshot-lookup-lifecycle:subject");
+
 	private static final IRI PREDICATE = VF.createIRI("urn:snapshot-lookup-lifecycle:predicate");
+
 	private static final IRI OBJECT = VF.createIRI("urn:snapshot-lookup-lifecycle:object");
+
 	private static final Set<String> PAYLOAD_GETTERS = Set.of("getNamespace", "getLocalName", "getID", "getLabel",
 			"getDatatype", "getLanguage", "getBaseDirection", "getCoreDatatype", "getSubject", "getPredicate",
 			"getObject", "stringValue", "getType", "isTripleTerm");
 
-	@Test
-	void captureDeepSharedTreeWithoutRecursion(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			Value input = VF.createLiteral("leaf", "en", Literal.BaseDirection.RTL);
-			int depth = 10_000;
-			for (int level = 0; level < depth; level++) {
-				input = VF.createTripleTerm(SUBJECT, SUBJECT, input);
-			}
-			Value captured = fixture.values.valueCapturer(view.snapshot).apply(input);
-			for (int level = 0; level < depth; level++) {
-				TripleTerm triple = (TripleTerm) captured;
-				assertSame(triple.getSubject(), triple.getPredicate(), "one shared input has one captured owner");
-				captured = triple.getObject();
-			}
-			Literal leaf = (Literal) captured;
-			assertEquals("leaf", leaf.getLabel());
-			assertEquals("en", leaf.getLanguage().orElseThrow());
-			assertEquals(Literal.BaseDirection.RTL, leaf.getBaseDirection());
-		}
-	}
-
-	@Test
-	void captureSnapshotsInitializedNativeCompositeWithMutableForeignChild(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			MutableCaptureIRI mutableObject = new MutableCaptureIRI("before");
-			TripleTerm nativeComposite = fixture.values.createTripleTerm(SUBJECT, PREDICATE, mutableObject);
-			LmdbValue nativeValue = assertInstanceOf(LmdbValue.class, nativeComposite);
-			assertTrue(nativeValue.isInitialized());
-			assertEquals(LmdbValue.UNKNOWN_ID, nativeValue.getSemanticVersion(),
-					"A mutable foreign child makes the native composite unstable");
-
-			TripleTerm captured = (TripleTerm) fixture.values.valueCapturer(view.snapshot).apply(nativeComposite);
-			assertNotSame(nativeComposite, captured, "An unstable native composite needs a semantic snapshot");
-			assertEquals("urn:mutable-capture:before", captured.getObject().stringValue());
-
-			mutableObject.changeLocalName("after");
-			assertEquals("urn:mutable-capture:after", nativeComposite.getObject().stringValue());
-			assertEquals("urn:mutable-capture:before", captured.getObject().stringValue(),
-					"A captured composite must not retain a mutable foreign child");
-		}
-	}
-
-	@Test
-	void captureReusesCanonicalCoreDatatypeIris(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			var capturer = fixture.values.valueCapturer(view.snapshot);
-			Literal string = VF.createLiteral("procurement notice", XSD.STRING);
-			Literal json = VF.createLiteral("{\"status\":\"awarded\"}", RDF.JSON);
-			assertSame(XSD.STRING, string.getDatatype());
-			assertSame(RDF.JSON, json.getDatatype());
-
-			Literal capturedString = assertInstanceOf(Literal.class, capturer.apply(string));
-			Literal capturedJson = assertInstanceOf(Literal.class, capturer.apply(json));
-			assertSame(XSD.STRING, capturedString.getDatatype());
-			assertSame(RDF.JSON, capturedJson.getDatatype());
-			assertEquals(string, capturedString);
-			assertEquals(json, capturedJson);
+	@ParameterizedTest
+	@CsvSource({ "TRIPLE_STORE,false", "TRIPLE_STORE,true", "VALUE_STORE,false", "VALUE_STORE,true" })
+	void retiredPreparationRetainsAuthoritativeResizeKind(LmdbSailStore.MapResizeKind kind, boolean capture,
+			@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3);
+				DirectView view = new DirectView(fixture.values)) {
+			Function<Value, Value> preparation = capture ? fixture.values.valueCapturer(view.snapshot)
+					: fixture.values.valuePreparer(view.snapshot);
+			view.snapshot.retireForMapResize(kind);
+			LmdbSailStore.MapResizeConflictException failure = assertThrows(
+					LmdbSailStore.MapResizeConflictException.class, () -> preparation.apply(OBJECT));
+			assertEquals(kind, failure.kind(), "closed preparation must preserve the authoritative invalidation");
+			assertNull(failure.replayToken(), "forced retirement must not invent an accepted cooperative replay");
 		}
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void captureCarriesKnownCoreDatatypeWithoutLookingUpItsIri(boolean nativeLiteral, @TempDir Path directory)
+	void ordinaryClosedPreparationDoesNotInventResizeConflict(boolean capture, @TempDir Path directory)
 			throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3)) {
-			Literal external = VF.createLiteral("7", CoreDatatype.XSD.INT);
-			long id = fixture.store(external);
-			try (DirectView view = new DirectView(fixture.values)) {
-				Literal input = nativeLiteral
-						? new LmdbLiteral(view.snapshot.completedRevision(), "7", CoreDatatype.XSD.INT, id)
-						: external;
-				try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
-					Literal captured = (Literal) fixture.values.valueReplayCapturer(view.snapshot).apply(input);
-					assertNotSame(input, captured);
-					assertSame(CoreDatatype.XSD.INT, captured.getCoreDatatype());
-					assertSame(XSD.INT, captured.getDatatype());
-					lookup.verify(() -> CoreDatatype.from(XSD.INT), never());
-				}
-			}
-		}
-	}
-
-	@Test
-	void captureRetainsAnExplicitNonCoreDatatype(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			Literal input = VF.createLiteral("payload", OBJECT, CoreDatatype.NONE);
-			try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
-				Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
-				assertSame(CoreDatatype.NONE, captured.getCoreDatatype());
-				assertEquals(OBJECT.stringValue(), captured.getDatatype().stringValue());
-				lookup.verifyNoInteractions();
-			}
-		}
-	}
-
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void captureUsesTheCurrentTypeOfAMutableDatatypeIri(boolean initiallyCore, @TempDir Path directory)
-			throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			var datatype = new MutableCaptureIRI(XSD.NAMESPACE, initiallyCore ? "int" : "custom");
-			Literal input = VF.createLiteral("7", datatype);
-			assertSame(initiallyCore ? CoreDatatype.XSD.INT : CoreDatatype.NONE, input.getCoreDatatype());
-			datatype.changeLocalName(initiallyCore ? "custom" : "int");
-			Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
-			assertEquals(datatype.stringValue(), captured.getDatatype().stringValue());
-			assertSame(initiallyCore ? CoreDatatype.NONE : CoreDatatype.XSD.INT, captured.getCoreDatatype());
-		}
-	}
-
-	@Test
-	void captureSnapshotsMutableCustomDatatype(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			MutableCaptureIRI datatype = new MutableCaptureIRI("before");
-			Literal input = VF.createLiteral("payload", datatype);
-			Literal captured = assertInstanceOf(Literal.class,
-					fixture.values.valueCapturer(view.snapshot).apply(input));
-			assertNotSame(datatype, captured.getDatatype());
-
-			datatype.changeLocalName("after");
-			assertEquals("urn:mutable-capture:after", input.getDatatype().stringValue());
-			assertEquals("urn:mutable-capture:before", captured.getDatatype().stringValue());
-			assertEquals(input.getLabel(), captured.getLabel());
-		}
-	}
-
-	@Test
-	void captureRejectsCycleBeforeCreatingPreparedPayload(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
-			TripleTerm cycle = new AbstractTripleTerm() {
-				@Override
-				public Resource getSubject() {
-					return SUBJECT;
-				}
-
-				@Override
-				public IRI getPredicate() {
-					return PREDICATE;
-				}
-
-				@Override
-				public Value getObject() {
-					return this;
-				}
-			};
-			assertThrows(IllegalArgumentException.class,
-					() -> fixture.values.valueCapturer(view.snapshot).apply(cycle));
-		}
-	}
-
-	@Test
-	void foreignPreparedChildrenAcquireCurrentPreparationOwner(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, 3)) {
-			Value foreign;
-			try (DirectView first = new DirectView(fixture.values)) {
-				foreign = fixture.values.valueCapturer(first.snapshot)
-						.apply(VF.createTripleTerm(SUBJECT, SUBJECT, VF.createLiteral("typed", OBJECT)));
-			}
-			try (DirectView second = new DirectView(fixture.values)) {
-				var capturer = (OwnedValueCapturer) fixture.values.valueCapturer(second.snapshot);
-				TripleTerm captured = (TripleTerm) capturer.apply(foreign);
-				assertTrue(capturer.owns(captured));
-				assertTrue(capturer.owns(captured.getSubject()));
-				assertTrue(capturer.owns(captured.getPredicate()));
-				assertTrue(capturer.owns(captured.getObject()));
-				assertTrue(capturer.owns(((Literal) captured.getObject()).getDatatype()));
-				assertSame(captured.getSubject(), captured.getPredicate());
-			}
+		try (Fixture fixture = new Fixture(directory, 3);
+				DirectView view = new DirectView(fixture.values)) {
+			Function<Value, Value> preparation = capture ? fixture.values.valueCapturer(view.snapshot)
+					: fixture.values.valuePreparer(view.snapshot);
+			view.snapshot.close();
+			SailException failure = assertThrows(SailException.class, () -> preparation.apply(OBJECT));
+			assertFalse(failure instanceof LmdbSailStore.MapResizeConflictException);
+			assertInstanceOf(IOException.class, failure.getCause());
 		}
 	}
 
@@ -437,7 +306,6 @@ class SnapshotPositiveLookupLifecycleTest {
 				assertTrue(store.values.snapshotIdLookups().dictionaryReads() > firstDetachedReads,
 						"The detached view must not learn a new memo from its advancing fallback reader");
 				assertOldStatement(reader, input, originalId);
-
 				commitStatement(store, SUBJECT, OBJECT);
 				assertTrue(
 						store.getBackingStore().asyncValueCleanupCoordinator().metrics().unacknowledgedCandidates() > 0
@@ -487,8 +355,7 @@ class SnapshotPositiveLookupLifecycleTest {
 				growDictionary(store, originalMap);
 				assertTrue(store.values.mapSizeBytes() > originalMap);
 				LmdbSailStore.MapResizeConflictException conflict = assertThrows(
-						LmdbSailStore.MapResizeConflictException.class,
-						() -> store.values.getId(view.snapshot, input));
+						LmdbSailStore.MapResizeConflictException.class, () -> store.values.getId(view.snapshot, input));
 				assertEquals(LmdbSailStore.MapResizeKind.VALUE_STORE, conflict.kind());
 			}
 		} finally {
@@ -680,8 +547,8 @@ class SnapshotPositiveLookupLifecycleTest {
 					LmdbValue lazyPredicate = payloadTrap(store.values.getLazyValue(snapshot, predicateId), snapshot);
 					children.add(lazySubject);
 					children.add(lazyPredicate);
-					TripleTerm inner = store.values.createTripleTerm((Resource) lazySubject,
-							(IRI) lazyPredicate, input);
+					TripleTerm inner = store.values.createTripleTerm((Resource) lazySubject, (IRI) lazyPredicate,
+							input);
 					input = store.values.createTripleTerm((Resource) lazySubject, (IRI) lazyPredicate, inner);
 				}
 				assertEquals(LmdbValue.UNKNOWN_ID, assertInstanceOf(LmdbValue.class, input).getInternalIdentity().id());
@@ -791,16 +658,23 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	enum MixedShape {
+
 		LITERAL,
 		NESTED_TERM
 	}
 
 	private static final class TrackedIRI extends AbstractIRI {
+
 		private final IRI delegate;
+
 		private final ValueStore.ReadSnapshot snapshot;
+
 		private final AtomicInteger captureCalls = new AtomicInteger();
+
 		private final AtomicInteger validationCalls = new AtomicInteger();
+
 		private volatile Runnable onCapture;
+
 		private volatile Runnable onValidation;
 
 		private TrackedIRI(IRI delegate, ValueStore.ReadSnapshot snapshot) {
@@ -843,35 +717,8 @@ class SnapshotPositiveLookupLifecycleTest {
 		}
 	}
 
-	private static final class MutableCaptureIRI extends AbstractIRI {
-		private final String namespace;
-		private volatile String localName;
-
-		private MutableCaptureIRI(String localName) {
-			this("urn:mutable-capture:", localName);
-		}
-
-		private MutableCaptureIRI(String namespace, String localName) {
-			this.namespace = namespace;
-			this.localName = localName;
-		}
-
-		@Override
-		public String getNamespace() {
-			return namespace;
-		}
-
-		@Override
-		public String getLocalName() {
-			return localName;
-		}
-
-		private void changeLocalName(String localName) {
-			this.localName = localName;
-		}
-	}
-
 	private static final class Fixture implements AutoCloseable {
+
 		private final ValueStore values;
 
 		private Fixture(Path directory, int capacity) throws IOException {
@@ -909,7 +756,9 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	private static final class DirectView implements AutoCloseable {
+
 		private final ValueStore.ReadSnapshotReservation reservation;
+
 		private final ValueStore.ReadSnapshot snapshot;
 
 		private DirectView(ValueStore values) throws IOException {
@@ -933,6 +782,7 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	private static final class InspectingValueStore extends ValueStore {
+
 		private volatile ReadSnapshot lastPairedSnapshot;
 
 		private InspectingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config)
@@ -943,6 +793,7 @@ class SnapshotPositiveLookupLifecycleTest {
 		@Override
 		ReadSnapshotReservation reserveReadSnapshot() throws IOException {
 			return new ReadSnapshotReservation(getTxnManager().reserveReadTxn(false)) {
+
 				@Override
 				synchronized ReadSnapshot tryStart(Txn tripleTxn) throws IOException {
 					ReadSnapshot snapshot = super.tryStart(tripleTxn);
@@ -956,7 +807,9 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	private static final class InspectingStore extends LmdbStore {
+
 		private InspectingValueStore values;
+
 		private TripleStore triples;
 
 		private InspectingStore(File directory) {
@@ -974,9 +827,9 @@ class SnapshotPositiveLookupLifecycleTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> {
 						values = new InspectingValueStore(valueDirectory, valueProperties, valueConfig);
 						return values;
@@ -984,6 +837,207 @@ class SnapshotPositiveLookupLifecycleTest {
 						triples = new TripleStore(tripleDirectory, tripleProperties, tripleConfig, valueStore);
 						return triples;
 					});
+		}
+	}
+
+	@Test
+	void captureDeepSharedTreeWithoutRecursion(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3);
+				DirectView view = new DirectView(fixture.values)) {
+			Value input = VF.createLiteral("leaf", "en", Literal.BaseDirection.RTL);
+			int depth = 10_000;
+			for (int level = 0; level < depth; level++) {
+				input = VF.createTripleTerm(SUBJECT, SUBJECT, input);
+			}
+			Value captured = fixture.values.valueCapturer(view.snapshot).apply(input);
+			for (int level = 0; level < depth; level++) {
+				TripleTerm triple = (TripleTerm) captured;
+				assertSame(triple.getSubject(), triple.getPredicate(), "one shared input has one captured owner");
+				captured = triple.getObject();
+			}
+			Literal leaf = (Literal) captured;
+			assertEquals("leaf", leaf.getLabel());
+			assertEquals("en", leaf.getLanguage().orElseThrow());
+			assertEquals(Literal.BaseDirection.RTL, leaf.getBaseDirection());
+		}
+	}
+
+	@Test
+	void captureSnapshotsInitializedNativeCompositeWithMutableForeignChild(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3);
+				DirectView view = new DirectView(fixture.values)) {
+			MutableCaptureIRI mutableObject = new MutableCaptureIRI("before");
+			TripleTerm nativeComposite = fixture.values.createTripleTerm(SUBJECT, PREDICATE, mutableObject);
+			LmdbValue nativeValue = assertInstanceOf(LmdbValue.class, nativeComposite);
+			assertTrue(nativeValue.isInitialized());
+			assertEquals(LmdbValue.UNKNOWN_ID, nativeValue.getSemanticVersion(),
+					"A mutable foreign child makes the native composite unstable");
+			TripleTerm captured = (TripleTerm) fixture.values.valueCapturer(view.snapshot).apply(nativeComposite);
+			assertNotSame(nativeComposite, captured, "An unstable native composite needs a semantic snapshot");
+			assertEquals("urn:mutable-capture:before", captured.getObject().stringValue());
+			mutableObject.changeLocalName("after");
+			assertEquals("urn:mutable-capture:after", nativeComposite.getObject().stringValue());
+			assertEquals("urn:mutable-capture:before", captured.getObject().stringValue(),
+					"A captured composite must not retain a mutable foreign child");
+		}
+	}
+
+	@Test
+	void captureReusesCanonicalCoreDatatypeIris(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			var capturer = fixture.values.valueCapturer(view.snapshot);
+			Literal string = VF.createLiteral("procurement notice", XSD.STRING);
+			Literal json = VF.createLiteral("{\"status\":\"awarded\"}", RDF.JSON);
+			assertSame(XSD.STRING, string.getDatatype());
+			assertSame(RDF.JSON, json.getDatatype());
+
+			Literal capturedString = assertInstanceOf(Literal.class, capturer.apply(string));
+			Literal capturedJson = assertInstanceOf(Literal.class, capturer.apply(json));
+			assertSame(XSD.STRING, capturedString.getDatatype());
+			assertSame(RDF.JSON, capturedJson.getDatatype());
+			assertEquals(string, capturedString);
+			assertEquals(json, capturedJson);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureCarriesKnownCoreDatatypeWithoutLookingUpItsIri(boolean nativeLiteral, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3)) {
+			Literal external = VF.createLiteral("7", CoreDatatype.XSD.INT);
+			long id = fixture.store(external);
+			try (DirectView view = new DirectView(fixture.values)) {
+				Literal input = nativeLiteral
+						? new LmdbLiteral(view.snapshot.completedRevision(), "7", CoreDatatype.XSD.INT, id)
+						: external;
+				try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+					Literal captured = (Literal) fixture.values.valueReplayCapturer(view.snapshot).apply(input);
+					assertNotSame(input, captured);
+					assertSame(CoreDatatype.XSD.INT, captured.getCoreDatatype());
+					assertSame(XSD.INT, captured.getDatatype());
+					lookup.verify(() -> CoreDatatype.from(XSD.INT), never());
+				}
+			}
+		}
+	}
+
+	@Test
+	void captureRetainsAnExplicitNonCoreDatatype(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			Literal input = VF.createLiteral("payload", OBJECT, CoreDatatype.NONE);
+			try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+				Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+				assertSame(CoreDatatype.NONE, captured.getCoreDatatype());
+				assertEquals(OBJECT.stringValue(), captured.getDatatype().stringValue());
+				lookup.verifyNoInteractions();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureUsesTheCurrentTypeOfAMutableDatatypeIri(boolean initiallyCore, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			var datatype = new MutableCaptureIRI(XSD.NAMESPACE, initiallyCore ? "int" : "custom");
+			Literal input = VF.createLiteral("7", datatype);
+			assertSame(initiallyCore ? CoreDatatype.XSD.INT : CoreDatatype.NONE, input.getCoreDatatype());
+			datatype.changeLocalName(initiallyCore ? "custom" : "int");
+			Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+			assertEquals(datatype.stringValue(), captured.getDatatype().stringValue());
+			assertSame(initiallyCore ? CoreDatatype.NONE : CoreDatatype.XSD.INT, captured.getCoreDatatype());
+		}
+	}
+
+	@Test
+	void captureSnapshotsMutableCustomDatatype(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			MutableCaptureIRI datatype = new MutableCaptureIRI("before");
+			Literal input = VF.createLiteral("payload", datatype);
+			Literal captured = assertInstanceOf(Literal.class,
+					fixture.values.valueCapturer(view.snapshot).apply(input));
+			assertNotSame(datatype, captured.getDatatype());
+
+			datatype.changeLocalName("after");
+			assertEquals("urn:mutable-capture:after", input.getDatatype().stringValue());
+			assertEquals("urn:mutable-capture:before", captured.getDatatype().stringValue());
+			assertEquals(input.getLabel(), captured.getLabel());
+		}
+	}
+
+	@Test
+	void captureRejectsCycleBeforeCreatingPreparedPayload(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3);
+				DirectView view = new DirectView(fixture.values)) {
+			TripleTerm cycle = new AbstractTripleTerm() {
+
+				@Override
+				public Resource getSubject() {
+					return SUBJECT;
+				}
+
+				@Override
+				public IRI getPredicate() {
+					return PREDICATE;
+				}
+
+				@Override
+				public Value getObject() {
+					return this;
+				}
+			};
+			assertThrows(IllegalArgumentException.class,
+					() -> fixture.values.valueCapturer(view.snapshot).apply(cycle));
+		}
+	}
+
+	@Test
+	void foreignPreparedChildrenAcquireCurrentPreparationOwner(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3)) {
+			Value foreign;
+			try (DirectView first = new DirectView(fixture.values)) {
+				foreign = fixture.values.valueCapturer(first.snapshot)
+						.apply(VF.createTripleTerm(SUBJECT, SUBJECT, VF.createLiteral("typed", OBJECT)));
+			}
+			try (DirectView second = new DirectView(fixture.values)) {
+				var capturer = (OwnedValueCapturer) fixture.values.valueCapturer(second.snapshot);
+				TripleTerm captured = (TripleTerm) capturer.apply(foreign);
+				assertTrue(capturer.owns(captured));
+				assertTrue(capturer.owns(captured.getSubject()));
+				assertTrue(capturer.owns(captured.getPredicate()));
+				assertTrue(capturer.owns(captured.getObject()));
+				assertTrue(capturer.owns(((Literal) captured.getObject()).getDatatype()));
+				assertSame(captured.getSubject(), captured.getPredicate());
+			}
+		}
+	}
+
+	private static final class MutableCaptureIRI extends AbstractIRI {
+		private final String namespace;
+		private volatile String localName;
+
+		private MutableCaptureIRI(String localName) {
+			this("urn:mutable-capture:", localName);
+		}
+
+		private MutableCaptureIRI(String namespace, String localName) {
+			this.namespace = namespace;
+			this.localName = localName;
+		}
+
+		@Override
+		public String getNamespace() {
+			return namespace;
+		}
+
+		@Override
+		public String getLocalName() {
+			return localName;
+		}
+
+		private void changeLocalName(String localName) {
+			this.localName = localName;
 		}
 	}
 }

@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.base;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -34,6 +36,9 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.junit.jupiter.api.Test;
 
@@ -143,6 +148,56 @@ class SailDatasetTripleTermSourceTest {
 				.as("a statement the subclass does not return must not be found by the existence probe")
 				.isFalse();
 		assertThat(datasetProbes).hasValue(1);
+	}
+
+	@Test
+	void evaluationPreservesPatternAndValueLookupOverrides() {
+		var occurrence = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var demand = mock(StatementFieldSelection.Demand.class);
+		when(demand.statementPattern()).thenReturn(occurrence);
+		List<StatementPattern> observed = new ArrayList<>();
+		var patterned = new SailDatasetTripleTermSource(VF, new MutableSailDataset()) {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(StatementPattern pattern, Resource subject,
+					IRI predicate, Value object, Resource... contexts) {
+				observed.add(pattern);
+				return new EmptyIteration<>();
+			}
+		};
+		try (var scan = patterned.getStatementsForEvaluation(demand, null, null, null)) {
+			assertThat(scan.hasNext()).isFalse();
+		}
+		assertThat(observed).containsExactly(occurrence);
+
+		var valueReads = new AtomicInteger();
+		var filtered = new SailDatasetTripleTermSource(VF, new MutableSailDataset()) {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
+					Resource... contexts) {
+				valueReads.incrementAndGet();
+				return new EmptyIteration<>();
+			}
+		};
+		try (var scan = filtered.getStatementsForEvaluation(demand, null, null, null)) {
+			assertThat(scan.hasNext()).isFalse();
+		}
+		assertThat(valueReads).hasValue(1);
+
+		observed.clear();
+		var dataset = new MutableSailDataset() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(StatementPattern pattern, Resource subject,
+					IRI predicate, Value object, Resource... contexts) {
+				observed.add(pattern);
+				return new EmptyIteration<>();
+			}
+		};
+		var inherited = new SailDatasetTripleTermSource(VF, dataset) {
+		};
+		try (var scan = inherited.getStatementsForEvaluation(demand, null, null, null)) {
+			assertThat(scan.hasNext()).isFalse();
+		}
+		assertThat(observed).containsExactly(occurrence);
 	}
 
 	private static class MutableSailDataset implements SailDataset {

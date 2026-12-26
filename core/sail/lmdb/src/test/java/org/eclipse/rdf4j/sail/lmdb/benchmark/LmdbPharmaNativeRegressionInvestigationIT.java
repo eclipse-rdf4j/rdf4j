@@ -34,14 +34,15 @@ import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.queryrender.sparql.TupleExprIRRenderer;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
@@ -51,13 +52,23 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 	private static final Theme THEME = Theme.PHARMA;
 	private static final int[] QUERY_INDEXES = { 0, 5 };
 	private static final String NATIVE_ENGINE_PROPERTY = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String MAX_PLANNING_MILLIS = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis";
 	private static final String PHARMA_NS = "http://example.com/theme/pharma/";
 
 	@Test
-	void pharmaQ0Q5UseDevelopFiniteAnchorsWithSketchesDisabled(@TempDir Path tempDir) throws Exception {
+	void pharmaQ0Q5UseDevelopFiniteAnchorsWithFrontierDisabled(@TempDir Path tempDir) throws Exception {
 		String previousNativeEngineProperty = System.getProperty(NATIVE_ENGINE_PROPERTY);
+		String previousWorkUnitPrice = System.getProperty(PLANNING_NANOS_PER_WORK_UNIT);
+		String previousMaximum = System.getProperty(MAX_PLANNING_MILLIS);
 		List<QueryEvidence> evidence = new ArrayList<>();
 
+		// The default search measures its allowance on the clock, so one stall of a few seconds right after the bulk
+		// load
+		// ended it before it had compared a second join order. Counted work makes the order depend on the prices alone;
+		// the maximum planning time is a real clock even then.
+		System.setProperty(PLANNING_NANOS_PER_WORK_UNIT, "1000");
+		System.setProperty(MAX_PLANNING_MILLIS, "60000");
 		try (StoreFixture fixture = StoreFixture.create(tempDir)) {
 			for (boolean nativeEngineEnabled : new boolean[] { false, true }) {
 				System.setProperty(NATIVE_ENGINE_PROPERTY, Boolean.toString(nativeEngineEnabled));
@@ -69,12 +80,14 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 			}
 		} finally {
 			restoreProperty(NATIVE_ENGINE_PROPERTY, previousNativeEngineProperty);
+			restoreProperty(PLANNING_NANOS_PER_WORK_UNIT, previousWorkUnitPrice);
+			restoreProperty(MAX_PLANNING_MILLIS, previousMaximum);
 		}
 
 		List<Executable> checks = evidence.stream()
 				.map(queryEvidence -> (Executable) () -> assertEvidence(queryEvidence))
 				.collect(Collectors.toList());
-		assertAll("PHARMA q0/q5 disabled-sketch regression evidence", checks);
+		assertAll("PHARMA q0/q5 disabled-Frontier regression evidence", checks);
 	}
 
 	private static QueryEvidence captureEvidence(StoreFixture fixture, boolean nativeEngineEnabled, int queryIndex)
@@ -138,12 +151,11 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 				.map(pipeline -> pipeline.getClass().getName())
 				.orElse("<factory-default>");
 		EvaluationStatistics evaluationStatistics = evaluationStatistics(store);
-		SketchBasedJoinEstimator sketchEstimator = sketchEstimator(store);
 		return new StoreState(
 				evaluationFactoryClass,
 				optimizerPipelineClass,
 				evaluationStatistics.supportsJoinEstimation(),
-				sketchEstimator == null ? "disabled" : "present, ready=" + sketchEstimator.isReadyNonBlocking());
+				store.rebuildFrontierStatistics().availability());
 	}
 
 	private static EvaluationStatistics evaluationStatistics(LmdbStore store) throws Exception {
@@ -151,13 +163,6 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 		Method method = backingStore.getClass().getDeclaredMethod("getEvaluationStatistics");
 		method.setAccessible(true);
 		return (EvaluationStatistics) method.invoke(backingStore);
-	}
-
-	private static SketchBasedJoinEstimator sketchEstimator(LmdbStore store) throws Exception {
-		Object backingStore = backingStore(store);
-		Method method = backingStore.getClass().getDeclaredMethod("getSketchBasedJoinEstimator");
-		method.setAccessible(true);
-		return (SketchBasedJoinEstimator) method.invoke(backingStore);
 	}
 
 	private static Object backingStore(LmdbStore store) throws Exception {
@@ -177,22 +182,25 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 	}
 
 	private static void assertEvidence(QueryEvidence evidence) {
-		assertFalse(evidence.storeState().supportsJoinEstimation(),
-				evidence.label() + " unexpectedly supports join estimation");
-		assertEquals("disabled", evidence.storeState().sketchState(),
-				evidence.label() + " should run with sketches disabled");
-		assertFalse(evidence.storeState().optimizerPipelineClass().contains("LmdbQueryOptimizerPipeline"),
-				evidence.label() + " should not use the LMDB optimizer pipeline");
-		assertNoSketchPlannerMarkers(evidence);
+		// Without Frontier the cost model still counts rows in the store's own indexes, so it can estimate joins.
+		assertTrue(evidence.storeState().supportsJoinEstimation(),
+				evidence.label() + " should estimate joins from the store's indexes");
+		assertEquals(FrontierStatisticsAvailability.NO_GENERATION, evidence.storeState().frontierAvailability(),
+				evidence.label() + " should run with Frontier disabled");
+		assertEquals("<factory-default>", evidence.storeState().optimizerPipelineClass(),
+				evidence.label() + " should leave the choice of pipeline to the factory");
+		assertTrue(evidence.optimized().explanation().contains("plannerId=lmdb-packed-cascades"),
+				evidence.label() + " should be planned by the packed planner");
+		assertNoFrontierPlannerMarkers(evidence);
 		assertFiniteAnchorPlan(evidence);
 		assertNativePhysicalPlanDoesNotStartFromClinicalTrial(evidence);
 	}
 
-	private static void assertNoSketchPlannerMarkers(QueryEvidence evidence) {
+	private static void assertNoFrontierPlannerMarkers(QueryEvidence evidence) {
 		String combinedPlan = evidence.optimized().rendered() + "\n" + evidence.optimized().explanation()
 				+ "\n" + evidence.telemetry().explanation();
-		assertFalse(combinedPlan.contains("plannerId=lmdb-sketch"), evidence.label() + " used sketch planner");
-		assertFalse(combinedPlan.contains("plannerPath=ROBUST_USED"), evidence.label() + " used robust sketch path");
+		assertFalse(combinedPlan.contains("plannedFrontierStatus=ready"),
+				evidence.label() + " used Frontier statistics");
 		assertFalse(combinedPlan.contains("optimizer.logicalExploration"),
 				evidence.label() + " contains logical exploration markers");
 	}
@@ -260,8 +268,9 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 	private record StoreFixture(SailRepository repository, LmdbStore store) implements AutoCloseable {
 
 		private static StoreFixture create(Path tempDir) throws Exception {
-			LmdbStoreConfig config = ConfigUtil.createBulkLoadConfig();
-			config.setSketchEstimatorEnabled(false);
+			LmdbStoreConfig config = ConfigUtil.createBulkLoadConfig()
+					.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+
 			LmdbStore store = new LmdbStore(new File(tempDir.toFile(), "lmdb"), config);
 			SailRepository repository = new SailRepository(store);
 			repository.init();
@@ -295,7 +304,7 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 			String evaluationFactoryClass,
 			String optimizerPipelineClass,
 			boolean supportsJoinEstimation,
-			String sketchState) {
+			FrontierStatisticsAvailability frontierAvailability) {
 	}
 
 	private record PlanSnapshot(String explanation, String rendered) {
@@ -321,7 +330,7 @@ class LmdbPharmaNativeRegressionInvestigationIT {
 			System.out.println("evalFactory=" + storeState.evaluationFactoryClass());
 			System.out.println("optimizerPipeline=" + storeState.optimizerPipelineClass());
 			System.out.println("supportsJoinEstimation=" + storeState.supportsJoinEstimation());
-			System.out.println("sketchState=" + storeState.sketchState());
+			System.out.println("frontierAvailability=" + storeState.frontierAvailability());
 			System.out.println("resultRows=" + resultRows());
 			System.out.println("elapsedMicros=" + (elapsedNanos() / 1_000.0));
 			System.out.println("nativePhysicalPlan=" + nativePhysicalPlan());

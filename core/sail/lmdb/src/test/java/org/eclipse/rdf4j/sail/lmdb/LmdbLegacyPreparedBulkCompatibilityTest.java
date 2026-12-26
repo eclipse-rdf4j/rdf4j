@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -55,6 +56,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore.LanguageTagKeyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.io.TempDir;
@@ -95,6 +97,11 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		LmdbStore initial = store(inline);
 		SailRepository repository = new SailRepository(initial);
 		repository.init();
+		LmdbTestUtil.awaitPostReadyInitialization(initial, 30, TimeUnit.SECONDS);
+		String expectedDomainVersion = initial.getBackingStore().getTripleStore().effectiveRdfTermDomainsVersion();
+		assertThat(((ValueStore) initial.getValueFactory()).languageTagKeyMode())
+				.as("v2 keeps its physical format while applying the independent canonical language-key migration")
+				.isEqualTo(LanguageTagKeyMode.CANONICAL);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.begin();
 			connection.setNamespace("legacyBulk", "urn:legacy-bulk:");
@@ -116,6 +123,22 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		} finally {
 			repository.shutDown();
 		}
+
+		Properties initializedProperties = new Properties();
+		try (var metadataInput = Files.newInputStream(directory.resolve("store.properties"))) {
+			initializedProperties.load(metadataInput);
+		}
+		String initialStoreId = initializedProperties.getProperty(StoreProperties.STORE_ID_KEY);
+		assertThat(initialStoreId).as("current store startup publishes its durable owner identity").isNotBlank();
+		assertThat(UUID.fromString(initialStoreId).toString()).isEqualTo(initialStoreId);
+		Properties expectedProperties = new Properties();
+		expectedProperties.load(new ByteArrayInputStream(originalProperties));
+		// A legacy owner's no-op language inspection adopts canonical lookup in memory only; it never adds
+		// language-tag-key to the original sidecar (ValueStore.adoptLegacyCanonicalLanguageLookup).
+		expectedProperties.setProperty(StoreProperties.STORE_ID_KEY, initialStoreId);
+		expectedProperties.setProperty(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY, expectedDomainVersion);
+		assertThat(initializedProperties).as("only the source-owned store identity and domain version are added")
+				.isEqualTo(expectedProperties);
 
 		List<Value> objects = objects();
 		Set<Statement> payload = payload(objects);
@@ -164,6 +187,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 				assertThat(ValueIds.getIdType(id)).isEqualTo(ValueIds.T_URI);
 				assertThat(ordinals.add(ValueIds.referenceOrdinal(id))).isTrue();
 			}
+			awaitDomainMarker(bulkStore);
 		} finally {
 			repository.shutDown();
 		}
@@ -192,6 +216,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			duplicateResizeChecks = backing.trackedTripleResizeCheckCount();
 			assertRows(reopened, connection, expected);
 			assertIds(reopened, ids);
+			awaitDomainMarker(reopened);
 		} finally {
 			repository.shutDown();
 		}
@@ -213,6 +238,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			for (Value dependency : List.of(OUTER, INNER, LEAF_SUBJECT, LONG_LITERAL)) {
 				assertThat(((ValueStore) collected.getValueFactory()).getId(dependency)).isEqualTo(ids.get(dependency));
 			}
+			awaitDomainMarker(collected);
 		} finally {
 			repository.shutDown();
 		}
@@ -231,15 +257,17 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 			connection.commit();
 			expected.add(KEEPER);
 			assertRows(afterCollection, connection, expected);
+			awaitDomainMarker(afterCollection);
 		} finally {
 			repository.shutDown();
 		}
-		Properties expectedProperties = new Properties();
-		expectedProperties.load(new ByteArrayInputStream(originalProperties));
 		Properties reopenedProperties = new Properties();
 		try (var metadataInput = Files.newInputStream(directory.resolve("store.properties"))) {
 			reopenedProperties.load(metadataInput);
 		}
+		// A legacy owner withdraws the derived predicate-domain marker when it opens
+		// (RdfTermDomainQualification.beginPairedWriter), rebuilds the domains and then writes the marker again. Each
+		// owner above finished that rebuild before it closed, so every property survives unchanged.
 		assertThat(reopenedProperties).as("canonical metadata keeps every protocol and capability property")
 				.isEqualTo(expectedProperties);
 		assertThat(directory.resolve("lmdbrdf.ver")).doesNotExist();
@@ -261,6 +289,14 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 				.isBetween(3, duplicateMaximumBatches + 2);
 		// Duplicate main keys do not insert secondary keys; the stream retains the aligned native path.
 		assertThat(duplicateResizeChecks).isBetween(1, input.size() + duplicateMaximumBatches + 4);
+	}
+
+	/**
+	 * An owner that closes before its post-ready worker has written the marker again leaves the store without it, and
+	 * no later owner of a legacy store writes a marker that it did not find.
+	 */
+	private static void awaitDomainMarker(LmdbStore store) throws Exception {
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 	}
 
 	private int maximumNativeBatches(int statementCount) {

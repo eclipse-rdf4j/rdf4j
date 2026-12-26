@@ -362,6 +362,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.telemetry = kernel.telemetryMode == Kernel.TelemetryMode.FULL;
 	}
 
+	private boolean filterInputExhausted;
+
+	@Override
+	public boolean filterInputExhausted() {
+		return filterInputExhausted && LmdbNativeKernelIr.filterInputCompletionSupported(kernel);
+	}
+
 	private void poll() {
 		if ((++pollTick & 1023) == 0) {
 			KernelRuntime.checkCancelled(cancel);
@@ -395,6 +402,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.context = context;
 		this.aggregateMemory = KernelRuntime.AggregateMemory.forLedger(context.groupMemoryLedger());
 		this.ran = false;
+		this.filterInputExhausted = false;
 		this.outCount = 0;
 		this.outPos = 0;
 		this.pollTick = 0;
@@ -535,6 +543,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (!ran) {
 			ran = true;
 			root.run();
+			filterInputExhausted = aggregate != null || emitCutoffCap < 0 || outCount < emitCutoffCap;
 			flush();
 		}
 		if (groupSink != null)
@@ -769,8 +778,13 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		int count = 0;
 		while (count < maximum) {
 			pullRemaining = maximum - count;
-			if (emitCutoffCap >= 0 && pullAccepted >= emitCutoffCap || !pullRows.next()) {
-				// Exhaustion already closed the stages. At LIMIT the owner closes after receiving the final rows.
+			// Exhaustion already closed the stages. At LIMIT the owner closes after receiving the final rows.
+			if (emitCutoffCap >= 0 && pullAccepted >= emitCutoffCap) {
+				pullDone = true;
+				break;
+			}
+			if (!pullRows.next()) {
+				filterInputExhausted = true;
 				pullDone = true;
 				break;
 			}
@@ -3261,7 +3275,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return buildSipKeyWildcard((SipKeyWildcard) node, next);
 		}
 		if (node instanceof ScanQuad) {
-			return buildScanQuad((ScanQuad) node, next);
+			return buildScanQuad((ScanQuad) node, next, booleanMode);
 		}
 		if (node instanceof PlanFactors factors)
 			return buildPlanFactors(factors, next);
@@ -3301,7 +3315,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		if (node instanceof BindAlias) {
 			BindAlias bind = (BindAlias) node;
 			return () -> {
-				v[bind.dstCol] = read(bind.source);
+				long value = read(bind.source);
+				v[bind.dstCol] = bind.nullIsError && value == 0L ? NativeLmdbQuerySource.UNKNOWN_ID : value;
 				return next.run();
 			};
 		}
@@ -4736,7 +4751,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		return buffer;
 	}
 
-	private Op buildScanQuad(ScanQuad scan, Op next) {
+	private Op buildScanQuad(ScanQuad scan, Op next, boolean booleanMode) {
 		return () -> {
 			long t0 = scan.terms[0] == null ? -1L : read(scan.terms[0]);
 			long t1 = scan.terms[1] == null ? -1L : read(scan.terms[1]);
@@ -4751,7 +4766,9 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			try {
 				long[] buffer = scanBuffer(scan.scan);
 				int n;
-				while ((n = cur.fill(buffer, KernelRuntime.SCAN_BATCH_ROWS)) > 0) {
+				int demand = booleanMode ? 1 : KernelRuntime.SCAN_BATCH_ROWS;
+				while ((n = cur.fill(buffer, demand)) > 0) {
+					demand = KernelRuntime.SCAN_BATCH_ROWS;
 					KernelRuntime.checkCancelled(cancel);
 					for (int i = 0; i < n; i++) {
 						for (int position = 0; position < 4; position++) {

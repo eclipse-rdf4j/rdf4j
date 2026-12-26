@@ -76,6 +76,9 @@ public class OrderLimitOptimizer implements QueryOptimizer {
 					if (distinct instanceof Distinct distinctNode && !containsBackendOrderHint(replacement)) {
 						Reduced reduced = new Reduced(replacement.clone());
 						reduced.setVariableScopeChange(distinctNode.isVariableScopeChange());
+						// The relaxed root takes the place of the DISTINCT: the diagnostics the planner attached to
+						// that node (its price availability and search effort among them) belong to the new root.
+						distinctNode.copyPlannedMetricsTo(reduced);
 						distinct.replaceWith(reduced);
 					}
 					analysis.invalidate();

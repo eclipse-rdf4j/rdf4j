@@ -14,10 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
@@ -69,6 +72,9 @@ class LmdbBackupMetadataTest {
 		LmdbStore store = new LmdbStore(source.toFile(), config());
 		store.init();
 		try {
+			// Owner metadata is published by deferred post-ready initialization; settle it before the test
+			// appends its own bytes, or the background rewrite replaces them.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			try (SailConnection connection = store.getConnection()) {
 				connection.begin();
 				for (Literal literal : literals()) {
@@ -105,9 +111,9 @@ class LmdbBackupMetadataTest {
 			}
 			Path restored = service.restore(new PointInTimeRestoreRequest(backups,
 					directory.resolve("restored"), backup.getEndTransactionId(), true));
-			assertMetadata(restored, original, version);
+			assertRestoredMetadata(restored, original, version);
 			assertReadable(restored, version);
-			assertMetadata(restored, original, version);
+			assertRestoredMetadata(restored, original, version);
 			assertMetadata(source, original, version);
 		} finally {
 			store.shutDown();
@@ -133,6 +139,23 @@ class LmdbBackupMetadataTest {
 
 	private void assertMetadata(Path path, byte[] original, int version) throws Exception {
 		assertThat(Files.readAllBytes(path.resolve(StoreProperties.FILE_NAME))).isEqualTo(original);
+		assertFormat(path, version);
+	}
+
+	/**
+	 * Restore opens the restored store to replay its delta logs. An open withdraws the derived
+	 * {@code predicate-object-domains-version} marker until a close certifies it again (de7d35f97b) and rewrites
+	 * store.properties through {@link Properties#store}, which keeps no comments and writes its keys sorted. Every
+	 * persisted property, including the owner's unknown one, must survive; only the derived marker may go.
+	 */
+	private void assertRestoredMetadata(Path path, byte[] original, int version) throws Exception {
+		Properties expected = new Properties();
+		expected.load(new ByteArrayInputStream(original));
+		expected.remove("predicate-object-domains-version");
+		Properties actual = new Properties();
+		actual.load(new ByteArrayInputStream(Files.readAllBytes(path.resolve(StoreProperties.FILE_NAME))));
+		actual.remove("predicate-object-domains-version");
+		assertThat(actual).isEqualTo(expected);
 		assertFormat(path, version);
 	}
 

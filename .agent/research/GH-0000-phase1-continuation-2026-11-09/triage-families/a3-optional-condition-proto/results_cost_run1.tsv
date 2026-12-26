@@ -1,0 +1,17 @@
+run	round	state	query	rows	min_ms	median_ms	max_ms	boundaries_created	exits	root_path
+run1	1	Q1	04-optional-cond	120000	318	328	421	0	-	nativeProjectionBoundary|irKernelInterpreted
+run1	1	Q1	05-optional-plain	120000	313	327	338	0	-	nativeProjectionBoundary|irKernelInterpreted
+run1	1	Q1	04b-optional-cond-const	120000	288	297	310	0	-	nativeProjectionBoundary|irKernelInterpreted
+run1	1	Q1	16-two-pattern	120000	284	300	313	0	-	irKernelInterpreted
+run1	1	BOUNDARY_OFF	04-optional-cond	120000	271	279	288	0	-	irKernelInterpreted
+run1	1	BOUNDARY_OFF	05-optional-plain	120000	265	278	280	0	-	irKernelInterpreted
+run1	1	BOUNDARY_OFF	04b-optional-cond-const	120000	237	246	264	0	-	irKernelInterpreted
+run1	1	BOUNDARY_OFF	16-two-pattern	120000	286	294	304	0	-	irKernelInterpreted
+run1	2	Q1	04-optional-cond	120000	322	327	352	0	-	nativeProjectionBoundary|irKernel
+run1	2	Q1	05-optional-plain	120000	316	328	373	0	-	nativeProjectionBoundary|irKernel
+run1	2	Q1	04b-optional-cond-const	120000	303	313	324	0	-	nativeProjectionBoundary|irKernel
+run1	2	Q1	16-two-pattern	120000	289	313	377	0	-	irKernel
+run1	2	BOUNDARY_OFF	04-optional-cond	120000	273	285	316	0	-	irKernel
+run1	2	BOUNDARY_OFF	05-optional-plain	120000	269	277	291	0	-	irKernel
+run1	2	BOUNDARY_OFF	04b-optional-cond-const	120000	241	253	307	0	-	irKernel
+run1	2	BOUNDARY_OFF	16-two-pattern	120000	286	293	303	0	-	irKernel

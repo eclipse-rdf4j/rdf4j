@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -176,6 +177,18 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return new GraphQueryEvaluationStep(graph, source, context,
 				(operand, operandContext) -> precompileWithAdmittedInputs(strategy, operand, operandContext), strategy,
 				specializer, fixedBodyValidator, standardGraphBodyEvaluation, source::getContextIDs);
+	}
+
+	/**
+	 * Like the strategy-owned form, but the body is prepared by a store-specific preparer. The strategy still owns the
+	 * restriction policy, so the step keeps exposing its certified restriction plan.
+	 */
+	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
+			QueryEvaluationContext context,
+			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
+			BodyRestrictionSpecializer specializer) {
+		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, strategy, specializer, null,
+				false, source::getContextIDs);
 	}
 
 	private GraphQueryEvaluationStep(Graph graph, TripleSource source, QueryEvaluationContext context,
@@ -954,6 +967,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			// Pass the public graph name through the query's value ownership path before advancing the child.
 			if (existing == null) {
 				addGraph.accept(selected, result);
+				BindingSetOrigin.set(result, BindingSetOrigin.of(row).producing(Set.of(graphName.getName())));
 			} else if (existing != selected) {
 				setGraph.accept(selected, result);
 			}

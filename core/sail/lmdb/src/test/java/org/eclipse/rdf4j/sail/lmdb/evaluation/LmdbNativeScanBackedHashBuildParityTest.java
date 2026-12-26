@@ -1189,6 +1189,10 @@ class LmdbNativeScanBackedHashBuildParityTest {
 		}
 	}
 
+	private static NativeRowsStep sealedRows(QueryEvaluationStep boundaryArgument) {
+		return boundaryArgument == null ? null : NativeSealedProjection.sealedRowsStep(boundaryArgument);
+	}
+
 	private void assertScanFallback(String query, String route, String... bindingNames) throws Exception {
 		Map<List<Value>, Integer> expected = bag(memoryRepository, query, bindingNames);
 		set(NATIVE, "false");
@@ -1204,11 +1208,16 @@ class LmdbNativeScanBackedHashBuildParityTest {
 			LmdbNativeEvaluationStrategy strategy = spy(new LmdbNativeEvaluationStrategy(triples, null, null, 0L,
 					new EvaluationStatistics(), false));
 			doReturn(route).when(strategy).forcedExecutionStrategyName();
-			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
-					new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
-			assertThat(compiled).as("the guarded query remains a row-kernel candidate: %s", query)
-					.isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep step = (NativeRowsStep) compiled;
+			// A GRAPH ?context lowers to a NAMED_CONTEXTS pattern whose runtime selector the native compiler accepts
+			// only as a guarded selector (NativeContextSelection.supports); the dispatch compiles it under that guard.
+			Set<String> guardedSelectors = query.equals(CONTEXT_QUERY) ? Set.of("context") : Set.of();
+			QueryEvaluationStep compiled = NativeContextSelection.withGuardedSelectors(guardedSelectors,
+					() -> LmdbNativeAggregateCompiler.tryCompile(optimized.expression(),
+							new QueryEvaluationContext.Minimal((Dataset) null), strategy, source));
+			// The top projection runs under the projection boundary, whose sealed proof admits this shape.
+			NativeRowsStep step = compiled instanceof NativeRowsStep rows ? rows
+					: sealedRows(NativeRootPipeline.projectionBoundaryArgument(compiled));
+			assertThat(step).as("the guarded query remains a row-kernel candidate: %s", query).isNotNull();
 			assertThat(step.arg).isInstanceOf(MultiJoinPlan.class);
 			RowState row = new RowState(step.source, step.layout, EmptyBindingSet.getInstance());
 			try {

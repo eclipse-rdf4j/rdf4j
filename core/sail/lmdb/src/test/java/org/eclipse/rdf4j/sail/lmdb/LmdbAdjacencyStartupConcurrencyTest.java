@@ -149,6 +149,9 @@ class LmdbAdjacencyStartupConcurrencyTest {
 				new LmdbStoreConfig().setDirectAdjacencyEnabled(true).setDirectAdjacencyBuildOnStart(false));
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
+		// The start-up worker publishes native commits of its own; a baseline taken before it settles would count
+		// one of them as the writer's commit.
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 		LmdbDirectAdjacencyStore adjacency = sail.getBackingStore().directAdjacencyStore();
 		TripleStore triples = sail.getBackingStore().getTripleStore();
 		long nativeGenerationBefore = triples.getNativeCommitGeneration();

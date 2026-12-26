@@ -13,7 +13,9 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atMost;
@@ -25,14 +27,18 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -43,19 +49,31 @@ import org.eclipse.rdf4j.model.util.Statements;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -68,7 +86,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
@@ -88,6 +108,7 @@ import tools.jackson.databind.json.JsonMapper;
  * must stay sequential too. DISTINCT aggregates used to belong on that list; since plan 32 they merge as a union of id
  * sets, exactly as the interpreted parallel engine has always merged them.
  */
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 class LmdbNativeIrAggregateParallelTest {
 
 	private static final String EX = "http://example.com/iragg/";
@@ -235,7 +256,7 @@ class LmdbNativeIrAggregateParallelTest {
 	}
 
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Exception {
 		previousProperties = new HashMap<>();
 		for (String property : PROPERTIES) {
 			previousProperties.put(property, System.getProperty(property));
@@ -296,6 +317,13 @@ class LmdbNativeIrAggregateParallelTest {
 			conn.add(statements);
 			conn.commit();
 		}
+		// Parallel workers need sibling read snapshots with the owner's LMDB transaction id: the start-up worker and
+		// background maintenance publish commits of their own, which declined the forced rung as
+		// 'snapshot-unavailable'.
+		LmdbStore lmdbStore = (LmdbStore) repository.getSail();
+		LmdbTestUtil.awaitPostReadyInitialization(lmdbStore, 30, TimeUnit.SECONDS);
+		LmdbTestUtil.awaitBackgroundMaintenance(lmdbStore, 30, TimeUnit.SECONDS);
+		LmdbFrontierTestAccess.settle(lmdbStore, 30, TimeUnit.SECONDS);
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
 		System.setProperty("rdf4j.lmdb.janinoCodegen.synchronous", "true");
@@ -471,8 +499,20 @@ class LmdbNativeIrAggregateParallelTest {
 				"NOT EXISTS { ?m <" + EX + "q2> ?probe FILTER(?probe != ?v) MINUS { " + subquery
 						+ " FILTER(?probe = ?v) } }",
 				"EXISTS { FILTER NOT EXISTS { ?m <" + EX + "q2> ?probe FILTER(?probe != ?v) } }")) {
-			assertAllExecutionRungs("SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
-					+ "q> ?v . FILTER(" + predicate + ") }");
+			try {
+				String query = "SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
+						+ "q> ?v . FILTER(" + predicate + ") }";
+				if (predicate.startsWith("NOT EXISTS { ?m <" + EX + "q2> ?probe FILTER(?probe != ?v) MINUS {")) {
+					// A MINUS arm holding a sub-select has no worker-bindable recipe: the filter's predicate
+					// capabilities are replaySafe && workerBindable (NativeBooleanFilter:1175), so the parallel
+					// aggregate declines it ('filter-not-forkable'); the serial rungs still agree with generic.
+					assertSerialRungsAndDeclinedParallel(query, "filter-not-forkable");
+				} else {
+					assertAllExecutionRungs(query);
+				}
+			} catch (QueryEvaluationException failure) {
+				throw new AssertionError("Failing predicate: " + predicate, failure);
+			}
 		}
 		assertThat(NativeSubqueryPlan.WORKER_BINDINGS.get()).isGreaterThan(subqueriesBefore);
 		assertThat(NativeGraphPlan.WORKER_BINDINGS.get()).isGreaterThan(graphsBefore);
@@ -523,6 +563,138 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(NativeSubqueryPlan.WORKER_BINDINGS.get())
 				.as("the actual workers must prepare the LATERAL lexical producer")
 				.isGreaterThan(subqueriesBefore);
+	}
+
+	/**
+	 * An EXISTS body is evaluated with the current row substituted. A sub-select in it reads the names of that row that
+	 * it projects before its LIMIT, also through a group, GRAPH and a further sub-select. A name that one of the
+	 * enclosing sub-selects does not project is a different variable inside it.
+	 */
+	@Test
+	void limitedSubSelectsOfAnExistsBodyReadTheProjectedNamesOfTheCurrentRow() {
+		String pattern = "?m <" + EX + "q2> ?probe";
+		String limited = "{ SELECT ?m ?probe WHERE { " + pattern + " } LIMIT 1 }";
+		String first = "{ SELECT ?m ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }";
+		Map<String, Long> accepted = new LinkedHashMap<>();
+		accepted.put(limited, 600L);
+		accepted.put("{ " + limited + " FILTER(?probe >= 0) }", 600L);
+		accepted.put("{ SELECT ?m ?probe WHERE { " + limited + " } }", 600L);
+		accepted.put("GRAPH ?graph { " + limited + " FILTER(?probe >= 0) }", 600L);
+		accepted.put("{ SELECT ?m (MAX(?value) AS ?probe) WHERE { ?m <" + EX + "q2> ?value } GROUP BY ?m LIMIT 1 }",
+				600L);
+		accepted.put("{ SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 1L);
+		accepted.put("{ SELECT ?probe WHERE { " + first + " } }", 1L);
+		// Every level projects ?m.
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?m ?probe WHERE { " + limited + " } } } }", 600L);
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?m (MAX(?value) AS ?probe) WHERE { ?m <" + EX
+				+ "q2> ?value } GROUP BY ?m LIMIT 1 } } }", 600L);
+		// An alias is a new name, so this level does not project ?m.
+		accepted.put("{ SELECT (?m AS ?key) ?probe WHERE { " + first + " } }", 1L);
+		// The middle or the innermost level does not project ?m, so the levels below read all of its values.
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?probe WHERE { " + first + " } } } }", 1L);
+		accepted.put("{ SELECT ?m ?probe WHERE { { SELECT ?probe WHERE { " + pattern
+				+ " } ORDER BY ?probe LIMIT 1 } } }", 1L);
+		// The sub-select of a MINUS arm reads the row as well: it removes the row's own ?probe, so nothing is left.
+		accepted.put(pattern + " MINUS " + limited, 0L);
+		accepted.put(pattern + " MINUS { SELECT ?probe WHERE { " + pattern + " } ORDER BY ?probe LIMIT 1 }", 599L);
+		// It does not project ?m, so it removes every ?probe that is a q3 value of any subject: 171 of the 600.
+		accepted.put(pattern + " MINUS { SELECT ?probe WHERE { ?m <" + EX + "q3> ?probe } }", 429L);
+		assertAll(accepted.entrySet().stream().<Executable>map(example -> () -> {
+			String query = "SELECT (COUNT(?v) AS ?c) WHERE { ?s <" + EX + "p> ?m . ?m <" + EX
+					+ "q> ?v . FILTER EXISTS { " + example.getKey() + " FILTER(?probe = ?v) } }";
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			assertThat(count(query, null)).as("ordinary: %s", query).isEqualTo(example.getValue());
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "false");
+			System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
+			assertThat(count(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)).as("generated: %s", query)
+					.isEqualTo(example.getValue());
+			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+			assertThat(count(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED))
+					.as("interpreted: %s", query)
+					.isEqualTo(example.getValue());
+		}));
+	}
+
+	/**
+	 * A value without a native id sends a native sub-select to its ordinary form at run time. Inside an EXISTS body the
+	 * sub-selects of that form read the row by the same rule as the native ones.
+	 */
+	@Test
+	void ordinaryFormOfASubSelectInAnExistsBodyReadsTheProjectedNamesOfTheCurrentRow() throws Exception {
+		String values = "?m <" + EX + "q2> ?value";
+		String own = "?m <" + EX + "q3> ?rank . { SELECT ?m ?value WHERE { " + values
+				+ " } ORDER BY ?value LIMIT 1 }";
+		String all = "?m <" + EX + "q3> ?rank . { SELECT ?value WHERE { " + values + " } ORDER BY ?value LIMIT 1 }";
+		String optional = " OPTIONAL { ?m <" + EX + "q4> ?z }";
+		String union = " } UNION { ?m <" + EX + "q4> ?z }";
+		String group = "SELECT ?m ?z (MAX(?value) AS ?probe) WHERE { ";
+		String rows = "SELECT ?m ?z (?value AS ?probe) WHERE { ";
+		// Without a group the outer sub-select is a projection boundary, which prepares its operand for the row itself.
+		String boundary = "nativeProjectionBoundary";
+		assertAll(
+				() -> assertOrdinaryForm("genericFallback(optionalOnlyBinding)",
+						group + own + optional + " } GROUP BY ?m ?z", 37),
+				() -> assertOrdinaryForm("genericFallback(optionalOnlyBinding)",
+						group + all + optional + " } GROUP BY ?m ?z", 0),
+				() -> assertOrdinaryForm("genericFallback(unrepresentableEntry)",
+						group + "{ " + own + union + " } GROUP BY ?m ?z", 37),
+				() -> assertOrdinaryForm("genericFallback(unrepresentableEntry)",
+						group + "{ " + all + union + " } GROUP BY ?m ?z", 0),
+				() -> assertOrdinaryForm(boundary, rows + own + optional + " }", 37),
+				() -> assertOrdinaryForm(boundary, rows + all + optional + " }", 0),
+				() -> assertOrdinaryForm(boundary, rows + "{ " + own + union + " }", 37),
+				() -> assertOrdinaryForm(boundary, rows + "{ " + all + union + " }", 0));
+	}
+
+	/** Runs the sub-select for a row that binds ?m to a stored subject and ?z to a term that is not stored. */
+	private void assertOrdinaryForm(String path, String subSelect, int expected) throws Exception {
+		TupleExpr root = new SPARQLParser()
+				.parseQuery("SELECT * WHERE { ?m <" + EX + "q> ?v . FILTER EXISTS { { " + subSelect + " } } }", null)
+				.getTupleExpr();
+		List<Exists> conditions = new ArrayList<>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Exists node) {
+				conditions.add(node);
+			}
+		});
+		TupleExpr body = conditions.getFirst().getSubQuery();
+		List<TupleExpr> operators = new ArrayList<>();
+		body.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr operator) {
+					operator.setExecutionSummaryEnabled(true);
+					operators.add(operator);
+				}
+				super.meetNode(node);
+			}
+		});
+		ValueFactory vf = repository.getValueFactory();
+		QueryBindingSet row = new QueryBindingSet();
+		row.addBinding("m", vf.createIRI(EX, "m5_1"));
+		row.addBinding("z", vf.createLiteral("not stored", "en"));
+		List<Integer> probes = new ArrayList<>();
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(vf, dataset), null, null, 0L, new EvaluationStatistics(), false);
+			QueryEvaluationStep step = strategy.withValuePositions(NativeValuePositionAnalysis.analyze(root),
+					() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(body,
+							new QueryEvaluationContext.Minimal(null), strategy, (NativeLmdbQuerySource) dataset,
+							Set.of("m", "z"), Set.of(), true));
+			assertThat(step).as("native step of %s", subSelect).isNotNull();
+			try (var solutions = step.evaluate(row)) {
+				while (solutions.hasNext()) {
+					probes.add(((Literal) solutions.next().getValue("probe")).intValue());
+				}
+			}
+		}
+		assertThat(operators).as("execution paths of %s", subSelect)
+				.extracting(operator -> operator.getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH))
+				.contains(path);
+		assertThat(probes).as(subSelect).containsExactly(expected);
 	}
 
 	@Test
@@ -1302,6 +1474,29 @@ class LmdbNativeIrAggregateParallelTest {
 	 * Exercise every aggregate execution rung explicitly. The parallel assertions must observe a worker run, so this
 	 * helper catches a scheduler that silently falls back to a sequential result with the same bindings.
 	 */
+	private void assertSerialRungsAndDeclinedParallel(String query, String declineCode) {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		Map<String, Integer> expectedBag = rowBag(rows(query));
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "false");
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "true");
+		assertThat(rowBag(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+		System.setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
+		assertThat(rowBag(rows(query, LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED)))
+				.containsExactlyInAnyOrderEntriesOf(expectedBag);
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "true");
+		for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED)) {
+			System.setProperty("rdf4j.lmdb.janinoCodegen.enabled",
+					Boolean.toString(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL.equals(route)));
+			assertThatThrownBy(() -> rows(query, route)).isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("'" + declineCode + "'");
+		}
+	}
+
 	private void assertAllExecutionRungs(String query) {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
 		List<String> expected = rows(query);
@@ -1418,7 +1613,27 @@ class LmdbNativeIrAggregateParallelTest {
 		return null;
 	}
 
+	/**
+	 * A forced parallel rung opens sibling read snapshots that must carry the owner's LMDB transaction id; a commit by
+	 * the start-up worker, background maintenance or published statistics between the two declines it as
+	 * 'snapshot-unavailable'. Let that work finish before each forced evaluation.
+	 */
+	private void settle() {
+		LmdbStore lmdbStore = (LmdbStore) repository.getSail();
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(lmdbStore, 30, TimeUnit.SECONDS);
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(e);
+		}
+	}
+
 	private List<String> rows(String query, String forcedStrategy) {
+		if (forcedStrategy != null) {
+			settle();
+		}
 		List<String> rows = new ArrayList<>();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			SailTupleQuery preparedQuery = (SailTupleQuery) conn.prepareTupleQuery(query);

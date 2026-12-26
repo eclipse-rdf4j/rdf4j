@@ -82,8 +82,7 @@ public class LmdbSpillAppendBenchmark {
 					.setTripleDBSize(512L << 20)
 					.setValueDBSize(512L << 20));
 			owner.init();
-			store = owner.createOverflowStore(Files.createDirectory(directory.toPath().resolve("spill")).toFile(),
-					false);
+			store = owner.createOverflowStore(Files.createDirectory(directory.toPath().resolve("spill")).toFile());
 			model = new SailSourceModel(store, seed);
 			initialCheckpoints = store.noneIngestionMetrics().checkpoints();
 		} catch (IOException | RuntimeException | Error failure) {

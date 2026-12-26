@@ -68,10 +68,15 @@ class LmdbNativeKeyedAccessPricingTest {
 		return source;
 	}
 
+	/** A term written in the query, as the parser builds it: its hidden name is no output of the pattern. */
+	private static Var constant(String name, IRI value) {
+		return Var.of(name, value, true, true);
+	}
+
 	private static PatternPlan compile(NativeLmdbQuerySource source, Var subject, Var object, Var graph) {
 		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
 				mock(LmdbNativeEvaluationStrategy.class), source);
-		var pattern = new StatementPattern(subject, Var.of("p", PREDICATE, true), object, graph);
+		var pattern = new StatementPattern(subject, constant("p", PREDICATE), object, graph);
 		pattern.setResultSizeEstimate(401D);
 		return planner.compileStatementPattern(pattern);
 	}
@@ -80,10 +85,21 @@ class LmdbNativeKeyedAccessPricingTest {
 	@ValueSource(booleans = { true, false })
 	void concreteKeysUseTheSnapshotDegreeInBothDirections(boolean forward) {
 		var source = source();
-		Var key = Var.of("key", KEY, true);
+		Var key = constant("key", KEY);
 		PatternPlan plan = compile(source, forward ? key : Var.of("s"), forward ? Var.of("o") : key, null);
 		assertThat(plan.estimateForBoundMask(0, source)).isEqualTo(forward ? 3D : 17D);
 		assertThat(plan.withOrder(null, "").rowBounds(null, 0).high()).isEqualTo(forward ? 3D : 17D);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void aValueAssignedToANamedVariableStillUsesTheSnapshotDegree(boolean forward) {
+		var source = source();
+		Var key = Var.of("key", KEY);
+		PatternPlan plan = compile(source, forward ? key : Var.of("s"), forward ? Var.of("o") : key, null);
+		assertThat(plan.hasEntryDependentFields()).as("the name keeps an earlier binding").isTrue();
+		assertThat(plan.estimateForBoundMask(0, source)).isEqualTo(forward ? 3D : 17D);
+		assertThat(plan.rowBounds(null, 0).high()).isEqualTo(forward ? 3D : 17D);
 	}
 
 	@Test
@@ -110,7 +126,7 @@ class LmdbNativeKeyedAccessPricingTest {
 	void metadataCannotTurnAFilterOrMissingProofIntoAnExactPopulation() {
 		var source = source();
 		assertThat(compile(source, Var.of("x"), Var.of("x"), null).staticEstimate).isEqualTo(401D);
-		assertThat(compile(source, Var.of("s"), Var.of("o"), Var.of("g", KEY, true)).staticEstimate)
+		assertThat(compile(source, Var.of("s"), Var.of("o"), constant("g", KEY)).staticEstimate)
 				.isEqualTo(401D);
 		when(source.exactPredicateCount(P)).thenReturn(OptionalLong.empty());
 		assertThat(compile(source, Var.of("s"), Var.of("o"), null).staticEstimate).isEqualTo(401D);
@@ -359,7 +375,7 @@ class LmdbNativeKeyedAccessPricingTest {
 	@ValueSource(booleans = { true, false })
 	void constantEndpointEnumeratesOneDomainRatherThanChargingAKeyLookupPerRow(boolean forward) {
 		var source = source();
-		Var key = Var.of("key", KEY, true);
+		Var key = constant("key", KEY);
 		var pattern = compile(source, forward ? key : Var.of("s"), forward ? Var.of("o") : key, null);
 		RowState row = LmdbNativeFactorizedQuoteTest.row(source);
 		try {

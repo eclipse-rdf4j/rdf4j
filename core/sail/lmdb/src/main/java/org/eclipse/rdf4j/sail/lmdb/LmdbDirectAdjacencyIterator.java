@@ -54,6 +54,9 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 	private long[] contextChunk;
 	private long chunkStart;
 	private int chunkLength;
+	/** Edges read in the current or last use. An edge that a bound component rejects counts as filtered. */
+	private long rowsMatched;
+	private long rowsFiltered;
 
 	/**
 	 * Re-aims this iterator at one bound row: {@code key} is the bound side (subject for BY_SUBJECT, object for
@@ -99,6 +102,8 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 		}
 		this.cancellation = cancellation == null ? null : cancellation.forWorker();
 		cancellationTick = 0;
+		rowsMatched = 0L;
+		rowsFiltered = 0L;
 		try {
 			pollCancellation();
 			this.view = view;
@@ -175,6 +180,21 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return indexName;
+	}
+
+	@Override
+	public long getSourceRowsScannedActual() {
+		return rowsMatched + rowsFiltered;
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return rowsMatched;
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return rowsFiltered;
 	}
 
 	/** Ensures the chunk buffers cover {@code pos}; one codec batch decode per {@value #CHUNK_EDGES} edges. */
@@ -263,6 +283,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				long context = contextChunk[at];
 				pos++;
 				if (boundContext >= 0 && context != boundContext) {
+					rowsFiltered++;
 					continue;
 				}
 				if (direction == BY_SUBJECT) {
@@ -274,6 +295,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				}
 				quad[TripleIndex.PRED_IDX] = pred;
 				quad[TripleIndex.CONTEXT_IDX] = context;
+				rowsMatched++;
 				return quad;
 			}
 			request.sealExhaustion();
@@ -297,6 +319,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				cancellation.poll();
 			}
 			pos++;
+			rowsMatched++;
 			return true;
 		}
 		request.sealExhaustion();
@@ -320,6 +343,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				long context = contextChunk[at];
 				pos++;
 				if (boundContext >= 0 && context != boundContext) {
+					rowsFiltered++;
 					continue;
 				}
 				int base = rows * 4;
@@ -329,6 +353,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 				buffer[base + TripleIndex.CONTEXT_IDX] = context;
 				rows++;
 			}
+			rowsMatched += rows;
 			if (rows < maxRows) {
 				request.sealExhaustion();
 			}

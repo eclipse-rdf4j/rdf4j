@@ -37,10 +37,13 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
@@ -219,6 +222,13 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	 * would make the row-enumerating join appear to describe this algorithm and can suppress the IR.
 	 */
 	WorkEstimate estimateWork() {
+		var population = LmdbTypeMatrixGroupArm.Population.capture(source, subjectTypePredicate, objectTypePredicate,
+				predicateFilters.length > 0);
+		if (population != null) {
+			return new WorkEstimate(
+					Math.max(64D, population.edges() + population.sourceTypes() + population.targetTypes()),
+					population.work());
+		}
 		double edges = source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 		double sourceTypes = source.estimate(UNKNOWN, subjectTypePredicate, UNKNOWN, UNKNOWN);
 		double targetTypes = linkageMode()
@@ -251,8 +261,11 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		if (strategy != null) {
 			strategy.captureEvaluationValues(evaluationSource);
 		}
-		if (evaluationSource != source) {
-			return copyForEvaluation(evaluationSource).evaluateCurrentSource(bindings);
+		NativeFilterLease filters = evaluationSource instanceof SyntheticValueSource synthetic
+				? synthetic.filterParent()
+				: null;
+		if (evaluationSource != source || filters != null) {
+			return copyForEvaluation(evaluationSource, filters).evaluateCurrentSource(bindings);
 		}
 		return evaluateCurrentSource(bindings);
 	}
@@ -351,10 +364,19 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		}
 	}
 
-	private LmdbNativeTypeMatrix copyForEvaluation(NativeLmdbQuerySource evaluationSource) {
+	private LmdbNativeTypeMatrix copyForEvaluation(NativeLmdbQuerySource evaluationSource, NativeFilterLease filters) {
+		MaskedFilter[] evaluationFilters = predicateFilters;
+		if (filters != null && predicateFilters.length != 0) {
+			evaluationFilters = new MaskedFilter[predicateFilters.length];
+			for (int i = 0; i < predicateFilters.length; i++) {
+				MaskedFilter filter = predicateFilters[i];
+				evaluationFilters[i] = new MaskedFilter(filters.borrow(filter.filter), filter.mask, filter.adaptive,
+						filter.plannedDepth);
+			}
+		}
 		return new LmdbNativeTypeMatrix(evaluationSource, subjectTypePredicate, objectTypePredicate,
 				subjectTypeKeyPosition,
-				groupNames, aggregateNames, predicateFilters, edgePredicateSlot, layout, strategy, originalExpr,
+				groupNames, aggregateNames, evaluationFilters, edgePredicateSlot, layout, strategy, originalExpr,
 				context, false, valuePositions);
 	}
 
@@ -447,10 +469,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			}
 			NativeAdjacency sourceTypes = probe.adjacency(subjectTypePredicate, false);
 			NativeAdjacency targetTypes = linkageMode() ? probe.adjacency(objectTypePredicate, true) : null;
-			RunView outgoingRuns = outgoingPredicates;
-			if (sourceTypes == null || outgoingRuns == null || linkageMode() && targetTypes == null
-					|| !sourceTypes.runsNeighborOrdered() || !outgoingRuns.runsNeighborOrdered()
-					|| targetTypes != null && !targetTypes.runsNeighborOrdered()) {
+			if (!nodePredicateRootInputsSupported(outgoingPredicates, sourceTypes, targetTypes, linkageMode())) {
 				closeAdjacency(sourceTypes);
 				closeAdjacency(targetTypes);
 				return null;
@@ -464,7 +483,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 					return null;
 				}
 				ArrayList<BindingSet> results = new ArrayList<>();
-				RunMerge targetMerge = linkageMode() ? new RunMerge(outgoingRuns) : null;
+				RunMerge targetMerge = linkageMode() ? new RunMerge(outgoingPredicates) : null;
 				int pollTick = 0;
 				while (typeRoots.advance()) {
 					pollCancellation(++pollTick);
@@ -514,6 +533,13 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				return results;
 			}
 		}
+	}
+
+	static boolean nodePredicateRootInputsSupported(NodePredicates outgoing, NativeAdjacency sourceTypes,
+			NativeAdjacency targetTypes, boolean linkage) {
+		return outgoing != null && outgoing.runsNeighborOrdered()
+				&& sourceTypes != null && sourceTypes.runsNeighborOrdered()
+				&& (!linkage || targetTypes != null && targetTypes.runsNeighborOrdered());
 	}
 
 	/**
@@ -826,14 +852,31 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				: WorkEstimate.UNKNOWN;
 		WorkEstimate pageWork = morselWork(pageWorkRows(pageAdmission));
 		// Two morsel schedules compete on their quoted work; the cheaper opens, a declined one yields to the other.
-		LmdbNativeStrategy<Void, List<BindingSet>> sideways = morselStrategy(SIDEWAYS_MORSEL_CANDIDATE, sidewaysWork,
-				() -> tryParallelSidewaysTypeMorselAdjacencyScan(eligiblePredicates, predicateCatalog,
-						sidewaysRoots, reverseLinkage, optimization));
-		LmdbNativeStrategy<Void, List<BindingSet>> page = morselStrategy(PAGE_MORSEL_CANDIDATE, pageWork,
-				() -> tryParallelPageMorselAdjacencyScan(probe, eligiblePredicates, predicateCatalog, acceptedRoots,
-						optimization));
+		TupleExpr origin = LmdbNativeExplain.logicalOrigin(originalExpr);
+		var group = origin instanceof Group g ? g
+				: origin instanceof Filter filter && filter.getArg() instanceof Group g ? g : null;
+		var selectedGroup = group == null ? null : PackedPhysicalStrategy.selected(group);
+		List<LmdbGroupDecisionProgram.MorselArm> declared = null;
+		if (selectedGroup != null && "lmdb".equals(selectedGroup.provider())) {
+			if (selectedGroup.payload() instanceof LmdbGroupDecisionProgram program && program.linkage()) {
+				declared = program.morselArms();
+			} else if (selectedGroup.payload() instanceof LmdbStructuralGroupProgram structural
+					&& !structural.linkageSchedules().isEmpty()) {
+				declared = structural.linkageSchedules();
+			}
+		}
+		var arms = declared == null ? LmdbGroupDecisionProgram.LINKAGE_SCHEDULES : declared;
+		var offers = new ArrayList<LmdbNativeStrategy<Void, List<BindingSet>>>(arms.size());
+		for (var arm : arms) {
+			offers.add(switch (arm) {
+			case SIDEWAYS -> morselStrategy(arm.id, sidewaysWork, () -> tryParallelSidewaysTypeMorselAdjacencyScan(
+					eligiblePredicates, predicateCatalog, sidewaysRoots, reverseLinkage, optimization));
+			case PAGE -> morselStrategy(arm.id, pageWork, () -> tryParallelPageMorselAdjacencyScan(probe,
+					eligiblePredicates, predicateCatalog, acceptedRoots, optimization));
+			});
+		}
 		LmdbNativeDispatchLoop.Selection<List<BindingSet>> selection = new LmdbNativeDispatchLoop<>(
-				LmdbNativeDecisionPoint.TYPE_MATRIX_MORSEL, List.of(sideways, page), originalExpr).dispatch(null);
+				LmdbNativeDecisionPoint.TYPE_MATRIX_MORSEL, offers, originalExpr).dispatch(null);
 		List<BindingSet> selected = selection == null ? null : selection.value();
 		String winner = selection == null ? null : selection.id();
 		if (SIDEWAYS_MORSEL_CANDIDATE.equals(winner)) {
@@ -842,6 +885,9 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			PAGE_MORSEL_ARBITER_WINS.incrementAndGet();
 		}
 		recordMorselArbitration(winner, sidewaysWork.bounds(), pageWork.bounds(), pageAdmission);
+		if (declared != null && winner != null) {
+			LmdbPhysicalExecutionReceipt.record(group, selectedGroup.strategy(), winner, null);
+		}
 		return selected;
 	}
 
@@ -2006,9 +2052,8 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	}
 
 	private long[] predicateCatalog() throws IOException {
-		LmdbPrefixRunPlan plan = source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN, UNKNOWN, UNKNOWN,
-				UNKNOWN);
-		if (plan == null || !plan.usesAdjacency()) {
+		LmdbPrefixRunPlan plan = adjacencyPredicateCatalogPlan(source);
+		if (plan == null) {
 			return null;
 		}
 		long[] predicates = new long[32];
@@ -2027,6 +2072,12 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			}
 		}
 		return Arrays.copyOf(predicates, size);
+	}
+
+	static LmdbPrefixRunPlan adjacencyPredicateCatalogPlan(NativeLmdbQuerySource source) {
+		LmdbPrefixRunPlan plan = source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN, UNKNOWN, UNKNOWN,
+				UNKNOWN);
+		return plan != null && plan.usesAdjacency() ? plan : null;
 	}
 
 	/** Projection-independent SOC evaluation: one root cursor per accepted predicate, merged by subject. */

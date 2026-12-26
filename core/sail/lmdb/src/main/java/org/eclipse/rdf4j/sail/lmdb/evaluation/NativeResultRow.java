@@ -19,6 +19,9 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Immutable physical cells with a schema shared by every row of a native result. */
@@ -57,12 +60,18 @@ final class NativeResultRow {
 
 	private final Schema schema;
 	private final NativeResultCell[] cells;
+	private final NativeRowProvenance provenance;
 
 	NativeResultRow(String[] names, NativeResultCell[] cells) {
 		this(new Schema(names), cells);
 	}
 
 	NativeResultRow(Schema schema, NativeResultCell[] cells) {
+		this(schema, cells, NativeRowProvenance.EMPTY);
+	}
+
+	NativeResultRow(Schema schema, NativeResultCell[] cells, NativeRowProvenance provenance) {
+		this.provenance = Objects.requireNonNull(provenance, "row provenance");
 		this.schema = Objects.requireNonNull(schema, "result schema");
 		if (cells.length != schema.size()) {
 			throw new IllegalArgumentException("Result cell count does not match schema");
@@ -81,10 +90,17 @@ final class NativeResultRow {
 	static NativeResultRow fromBindingSet(Schema schema, BindingSet bindings) {
 		NativeResultCell[] cells = new NativeResultCell[schema.size()];
 		for (int index = 0; index < cells.length; index++) {
-			var value = bindings.getValue(schema.name(index));
-			cells[index] = value == null ? NativeResultCell.unbound() : NativeResultCell.term(value);
+			cells[index] = NativeResultCell.fromBinding(bindings, schema.name(index));
 		}
-		return new NativeResultRow(schema, cells);
+		return new NativeResultRow(schema, cells, NativeRowProvenance.from(bindings));
+	}
+
+	NativeResultRow withProvenance(NativeRowProvenance provenance) {
+		return this.provenance == provenance ? this : new NativeResultRow(schema, cells, provenance);
+	}
+
+	NativeRowProvenance provenance() {
+		return provenance;
 	}
 
 	Schema schema() {
@@ -115,10 +131,11 @@ final class NativeResultRow {
 		return bindings;
 	}
 
-	/** The bound terms of this row in schema order, as a binding set of its own that shares only the schema's names. */
+	/** Materializes the RDF mapping, retaining explicit nulls and provenance where present. */
 	BindingSet toBindingSet() {
 		Value[] values = new Value[cells.length];
 		int bound = 0;
+		boolean presentNull = false;
 		for (int index = 0; index < cells.length; index++) {
 			NativeResultCell cell = cells[index];
 			if (cell.kind() != NativeResultCell.Kind.RDF_TERM) {
@@ -128,8 +145,20 @@ final class NativeResultRow {
 			if (cell.state() == NativeResultCell.State.BOUND) {
 				values[index] = cell.value();
 				bound++;
+			} else if (cell.state() == NativeResultCell.State.PRESENT_NULL) {
+				presentNull = true;
 			}
 		}
-		return schema.layout.snapshot(values, bound);
+		if (!presentNull && provenance.graphs == GraphFrameBindings.EMPTY) {
+			BindingSet bindings = schema.layout.snapshot(values, bound);
+			return provenance.tracked ? BindingSetOrigin.with(bindings, provenance.origin) : bindings;
+		}
+		QueryBindingSet bindings = new QueryBindingSet(cells.length);
+		for (int index = 0; index < cells.length; index++) {
+			if (cells[index].hasBinding()) {
+				bindings.addBinding(schema.name(index), values[index]);
+			}
+		}
+		return provenance.apply(bindings);
 	}
 }

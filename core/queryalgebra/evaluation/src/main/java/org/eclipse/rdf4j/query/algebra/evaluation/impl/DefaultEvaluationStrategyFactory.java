@@ -48,6 +48,10 @@ public class DefaultEvaluationStrategyFactory extends AbstractEvaluationStrategy
 		this.collectionFactorySupplier = collectionFactory;
 	}
 
+	public Supplier<CollectionFactory> getCollectionFactorySupplier() {
+		return collectionFactorySupplier;
+	}
+
 	/**
 	 * @deprecated This compatibility hook will be removed in the next major release, when explicit Graph algebra is
 	 *             required.

@@ -311,9 +311,9 @@ class LmdbShaclReplayTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new,
 					(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new CountingTripleStore(
 							tripleDirectory, tripleProperties, tripleConfig, valueStore, probe));
 		}

@@ -174,6 +174,45 @@ public final class ScopeJoinOrdering {
 		return (Join) left;
 	}
 
+	/**
+	 * Stamps the planned edge of {@link #build} on an existing join without changing its operands, when its right
+	 * operand publishes seek names the left operand binds and the shared work formulas (independent 1 + rows against
+	 * prefixRows * (1 + sqrt(rows))) prefer probes. Returns whether the edge was stamped.
+	 */
+	@InternalUseOnly
+	public static boolean stampPlannedEdge(Join join, QueryAlgebraBindingAnalysis bindings,
+			EvaluationStatistics statistics) {
+		TupleExpr leftArg = join.getLeftArg();
+		TupleExpr rightArg = join.getRightArg();
+		if (rightArg instanceof Graph || !TupleExprs.requiresIndependentEvaluation(rightArg)
+				|| !RestrictionModifierRules.hasStableBagConsumers(join) || !stableFilterFrames(rightArg)) {
+			return false;
+		}
+		Set<String> seeks = ScopeChangeOptimizer.restrictionSeekNames(rightArg);
+		if (seeks.isEmpty()) {
+			return false;
+		}
+		var input = bindings.contextAt(join);
+		Set<String> entry = input.guaranteedNames();
+		double leftRows = statistics.getCardinality(leftArg);
+		double rightRows = statistics.getCardinality(rightArg);
+		if (!Double.isFinite(leftRows) || leftRows < 0 || !Double.isFinite(rightRows) || rightRows < 0) {
+			return false;
+		}
+		Operand left = costed(leftArg, bindings.outputFacts(leftArg, input), Set.of(), leftRows);
+		Operand right = costed(rightArg, bindings.outputFacts(rightArg, input), seeks, rightRows);
+		Set<String> prefix = new HashSet<>(entry);
+		prefix.addAll(left.assured());
+		if (!right.prefersProbe(prefix, left.rows()) || !hasNewKey(right.seeks(), prefix, entry)) {
+			return false;
+		}
+		Set<String> keys = new HashSet<>(right.seeks());
+		keys.retainAll(prefix);
+		keys.removeAll(entry);
+		join.setQueryModelMetadata(PLANNED_EDGE, new PlannedEdge(join, leftArg, rightArg, keys));
+		return true;
+	}
+
 	/** Reversing this edge could replay an earlier restricted prefix or undo its supplier order. */
 	@InternalUseOnly
 	public static boolean hasPlannedDirection(Join join) {

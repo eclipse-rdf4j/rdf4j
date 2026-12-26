@@ -1,0 +1,12 @@
+GREEN->RED unstable      ['FAIL', 'PASS', 'FAIL', 'PASS'] b03 LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel
+GREEN->RED unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b03 LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[12]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b04 LmdbExplicitRetirementFailureTest#failedRollbackStillSettlesTheExactNativeOwner(String, String, Path)[3]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'FAIL'] b04 LmdbFilterReadContextIdentityTest#actualEntryParameterRolesSurviveEmptyOptimizationMappingAndContextCopies
+GREEN->RED unstable      ['PASS', 'FAIL', 'PASS', 'PASS'] b06 LmdbNoneStreamingIngestionTest#admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]
+GREEN->RED unstable      ['FAIL', 'FAIL', 'FAIL', 'FAIL'] b06 LmdbOperatorFeedbackPlanningTest#secondPlanUsesLeftJoinOperatorFeedbackForBoundOptionalFanout(File)
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b08 LmdbRdfTermDomainStartupCapacityTest#domainEnabledEmptyStartupAcceptsSmallAutoGrowCapacity(long, Path)[1]
+GREEN->RED unstable      ['FAIL', 'FAIL', 'PASS', 'PASS'] b08 LmdbRdfTermDomainStartupCapacityTest#startupRebuildRetriesAnUnjournaledCommitAsOneCompleteOperation(boolean, Path)[2]
+RED->GREEN unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b08 LmdbResourceDatasetCompositionTest#resourceAndExplicitEmptyQueriesKeepTheirDomainAfterCacheRefresh(boolean, Path)[2]
+GREEN->RED unstable      ['FAIL', 'PASS', 'PASS', 'PASS'] b08 LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1]
+GREEN->RED unstable      ['FAIL', 'PASS', 'FAIL', 'PASS'] b08 LmdbSailStoreCloseTest#closeDrainsRunningScheduledPersistBeforeClosingEstimator(File)
+GREEN->RED unstable      ['PASS', 'PASS', 'PASS', 'PASS'] b10 SailSourceModelTest#testGetStatements_SingleLiteral

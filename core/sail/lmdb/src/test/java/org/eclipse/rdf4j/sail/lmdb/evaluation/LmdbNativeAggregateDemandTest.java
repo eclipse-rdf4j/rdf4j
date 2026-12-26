@@ -30,9 +30,14 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.GroupElem;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -510,7 +515,13 @@ class LmdbNativeAggregateDemandTest {
 			String query = "SELECT (STRLEN(?cat) AS ?length) WHERE { " + input + " }";
 			assertThat(canonical(evaluate(query, true))).containsExactlyInAnyOrderElementsOf(
 					canonical(evaluate(query, false)));
-			assertThat(explain(query)).contains("FULL_VALUE").doesNotContain("LEXICAL_LENGTH");
+			// A DISTINCT root stage renders as "NativeDistinct" without the plan of its argument, so the aggregate
+			// demand
+			// of the group below it is read from the demand analysis itself, for every input shape.
+			assertThat(explain(query)).doesNotContain("LEXICAL_LENGTH");
+			assertThat(analysedDemands(query)).as("aggregate demands of %s", query)
+					.isNotEmpty()
+					.allMatch(NativeAggregateResultDemand.FULL_VALUE::equals);
 		}
 	}
 
@@ -724,6 +735,20 @@ class LmdbNativeAggregateDemandTest {
 				var result = connection.prepareTupleQuery(query).evaluate()) {
 			return QueryResults.asList(result);
 		}
+	}
+
+	private static List<NativeAggregateResultDemand> analysedDemands(String query) {
+		TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		List<GroupElem> elements = new ArrayList<>();
+		parsed.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(GroupElem element) {
+				elements.add(element);
+				super.meet(element);
+			}
+		});
+		NativeAggregateDemandAnalysis analysis = NativeAggregateDemandAnalysis.analyze(parsed);
+		return elements.stream().map(analysis::demand).toList();
 	}
 
 	private List<BindingSet> evaluateWithBinding(String query, boolean nativeEnabled, String name, Value value) {

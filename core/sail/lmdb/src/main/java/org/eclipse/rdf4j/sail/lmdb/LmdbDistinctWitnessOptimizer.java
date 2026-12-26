@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedDistinctWitness;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Replaces hidden statement fan-out with first-match probes before projected DISTINCT. */
@@ -46,7 +47,7 @@ final class LmdbDistinctWitnessOptimizer implements QueryOptimizer {
 	public void optimize(TupleExpr expression, Dataset dataset, BindingSet bindings) {
 		TupleExpr root = expression instanceof QueryRoot queryRoot ? queryRoot.getArg() : expression;
 		if (!(root instanceof Distinct distinct) || !(distinct.getArg() instanceof Projection projection)
-				|| projection.getProjectionContext() != null) {
+				|| projection.getProjectionContext() != null || PackedDistinctWitness.wasConsidered(distinct)) {
 			return;
 		}
 		Map<String, Integer> uses = new HashMap<>();
@@ -81,7 +82,13 @@ final class LmdbDistinctWitnessOptimizer implements QueryOptimizer {
 	private static boolean collectUses(TupleExpr expression, Map<String, Integer> uses) {
 		// Unknown effects, graph frames, filters, expressions and subquery boundaries can observe other inputs.
 		if (expression.getClass() == StatementPattern.class) {
-			for (String name : variableNames((StatementPattern) expression)) {
+			StatementPattern pattern = (StatementPattern) expression;
+			for (Var term : pattern.getVarList()) {
+				if (!PackedDistinctWitness.hasRelationalTerm(term)) {
+					return false;
+				}
+			}
+			for (String name : variableNames(pattern)) {
 				uses.merge(name, 1, Integer::sum);
 			}
 			return true;

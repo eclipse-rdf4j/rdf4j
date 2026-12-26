@@ -1,0 +1,38 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeNonCountAggregateTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeNonCountAggregateTest.java
+index b1990f821c..bf65f9f707 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeNonCountAggregateTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeNonCountAggregateTest.java
+@@ -107,7 +107,15 @@ public class LmdbNativeNonCountAggregateTest {
+ 	private List<String> rows(String query) {
+ 		try (SailRepositoryConnection conn = repository.getConnection()) {
+ 			List<BindingSet> result = QueryResults.asList(conn.prepareTupleQuery(query).evaluate());
+-			return result.stream().map(Object::toString).sorted().collect(Collectors.toList());
++			// binding-name order inside a row is a property of the BindingSet's backing map, not of the result
++			return result.stream()
++					.map(row -> row.getBindingNames()
++							.stream()
++							.sorted()
++							.map(name -> name + "=" + row.getValue(name))
++							.collect(Collectors.joining(";", "[", "]")))
++					.sorted()
++					.collect(Collectors.toList());
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativePrimitiveGroupingTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativePrimitiveGroupingTest.java
+index f920181293..24e3c73ae7 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativePrimitiveGroupingTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativePrimitiveGroupingTest.java
+@@ -422,7 +422,11 @@ public class LmdbNativePrimitiveGroupingTest {
+ 			prepared.setForcedLmdbExecutionStrategy(strategy);
+ 			return QueryResults.asList(prepared.evaluate())
+ 					.stream()
+-					.map(Object::toString)
++					.map(row -> row.getBindingNames()
++							.stream()
++							.sorted()
++							.map(name -> name + "=" + row.getValue(name))
++							.collect(java.util.stream.Collectors.joining(";", "[", "]")))
+ 					.sorted()
+ 					.toList();
+ 		}

@@ -30,7 +30,6 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.Iterations;
-import org.eclipse.rdf4j.common.iteration.ReducedIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -120,10 +119,14 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 		assertNotNull(distinct);
 		assertEquals("LmdbNativeEvaluationStrategy", strategy.getClass().getSimpleName());
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+		// The step wraps its rows in a declared-output origin event, so the class of the returned iteration no longer
+		// names the iteration that ran underneath. The probe counts the partitioned iterations the step really opens.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			}
+			assertEquals(1, partitioned.opened(), "the DISTINCT should run on the partitioned iteration");
 		}
 	}
 
@@ -146,13 +149,16 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 		Distinct distinct = findNode(tupleExpr, Distinct.class);
 		assertNotNull(distinct);
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> first = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, first.getClass().getSimpleName());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(first, "type"));
-		}
-		try (CloseableIteration<BindingSet> second = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(second, "type"));
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> first = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(first, "type"));
+			}
+			assertEquals(1, partitioned.opened(), "the first evaluation should run on the partitioned iteration");
+			try (CloseableIteration<BindingSet> second = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(second, "type"));
+			}
+			assertEquals(2, partitioned.opened(), "the re-evaluation should run on the partitioned iteration");
 		}
 		assertEquals(2, created.get(), "each evaluation owns (and closes) its own collection factory");
 	}
@@ -179,14 +185,16 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 
 	@Test
 	void testReducedUsesBoundedIterationForVisibleStableOrder() {
-		EvaluationStrategy strategy = createExperimentalStrategy();
+		// The step wraps its rows in a declared-output origin event, so the class of the returned iteration no longer
+		// names the iteration underneath. Its semantics do: ReducedIteration removes only consecutive duplicates, so a
+		// source that repeats a value after another one keeps both occurrences, which a full DISTINCT would drop.
+		EvaluationStrategy strategy = createExperimentalStrategy(new InterleavedTripleSource());
 		Reduced reduced = new Reduced(((Distinct) findNode(parse("select distinct ?type where { ?a a ?type. }"),
 				Distinct.class)).getArg().clone());
 
 		QueryEvaluationStep prepared = strategy.precompile(reduced);
 		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(ReducedIteration.class, iteration.getClass());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			assertEquals(List.of("urn:type1", "urn:type2", "urn:type1"), extractValues(iteration, "type"));
 		}
 	}
 
@@ -245,13 +253,15 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 		assertSame(leading, join.getLeftArg());
 		assertEquals("parent", leading.getOrder().getName());
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		assertSame(leading, join.getLeftArg());
-		assertEquals("parent", leading.getOrder().getName());
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			assertSame(leading, join.getLeftArg());
+			assertEquals("parent", leading.getOrder().getName());
 
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "a"));
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "a"));
+			}
+			assertEquals(1, partitioned.opened(), "the DISTINCT should run on the partitioned iteration");
 		}
 	}
 
@@ -328,7 +338,7 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 		@Override
 		public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
 				Resource... contexts) {
-			return getStatements(null, subj, pred, obj, contexts);
+			return getStatements((StatementOrder) null, subj, pred, obj, contexts);
 		}
 
 		@Override
@@ -365,6 +375,25 @@ class LmdbEvaluationStrategyTest extends EvaluationStrategyTest {
 				return Comparator.comparing(statement -> statement.getObject().stringValue());
 			}
 			return Comparator.comparing(statement -> statement.getSubject().stringValue());
+		}
+	}
+
+	/** Delivers the typed subjects so that the same type value reappears after another one. */
+	private final class InterleavedTripleSource extends OrderedDuplicateTripleSource {
+		private final List<Statement> interleaved = List.of(
+				vf.createStatement(vf.createIRI("urn:s1"), RDF.TYPE, vf.createIRI("urn:type1")),
+				vf.createStatement(vf.createIRI("urn:s2"), RDF.TYPE, vf.createIRI("urn:type1")),
+				vf.createStatement(vf.createIRI("urn:s3"), RDF.TYPE, vf.createIRI("urn:type2")),
+				vf.createStatement(vf.createIRI("urn:s4"), RDF.TYPE, vf.createIRI("urn:type1")));
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(StatementOrder order, Resource subj, IRI pred,
+				Value obj, Resource... contexts) {
+			List<Statement> filtered = new ArrayList<>(interleaved);
+			filtered.removeIf(statement -> subj != null && !subj.equals(statement.getSubject()));
+			filtered.removeIf(statement -> pred != null && !pred.equals(statement.getPredicate()));
+			filtered.removeIf(statement -> obj != null && !obj.equals(statement.getObject()));
+			return new CloseableIteratorIteration<>(filtered.iterator());
 		}
 	}
 

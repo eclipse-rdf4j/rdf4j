@@ -193,6 +193,8 @@ class LmdbEmergencyProjectedDemandTest {
 		try {
 			store.init();
 			assertTrue(store.awaitIndexRebuild(20, TimeUnit.SECONDS), store.getStartupStatus().toString());
+			// The native generations below measure this writer after startup's RDF term-domain publication.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			ValueStore valueStore = store.capturedValueStore();
@@ -480,6 +482,10 @@ class LmdbEmergencyProjectedDemandTest {
 		InspectableLmdbStore store = new InspectableLmdbStore(dataDir.toFile(), smallMapConfig());
 		try {
 			store.init();
+			// The start-up worker commits its own value-store pages (LmdbStore-PostReady); a baseline taken before it
+			// has
+			// finished would count them as part of the grouped write.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			ValueStore valueStore = store.capturedValueStore();
@@ -755,9 +761,9 @@ class LmdbEmergencyProjectedDemandTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> {
 						capturedValueStore = new CapturingValueStore(valueDir, valueProperties, valueConfig, this);
 						return capturedValueStore;

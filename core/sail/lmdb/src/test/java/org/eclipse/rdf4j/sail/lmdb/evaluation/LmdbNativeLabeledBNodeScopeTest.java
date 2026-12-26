@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryLanguage;
@@ -37,10 +39,14 @@ import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Service;
@@ -48,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
@@ -123,13 +130,8 @@ class LmdbNativeLabeledBNodeScopeTest {
 				}
 				ORDER BY DESC(?row) LIMIT 2
 				""";
-		assertOrder(List.of(3, 2), repository -> {
-			try (var connection = repository.getConnection()) {
-				var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
-				assertDistinctBlankNodes(rows);
-				return rowNumbers(rows);
-			}
-		});
+		// The projection boundary evaluates the whole BIND with ordinary operators, so its labels need no generic root.
+		assertNativeLabeledOrder(query, List.of(3, 2), LmdbNativeLabeledBNodeScopeTest::assertDistinctBlankNodes);
 	}
 
 	private static void assertDistinctBlankNodes(List<BindingSet> rows) {
@@ -181,12 +183,82 @@ class LmdbNativeLabeledBNodeScopeTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void labelsInsideOneOrderKeyStayInTheNativeSortStage(boolean topK) {
+		// Both labels of the key are one node, so the key is -?row; two nodes would make it ?row.
+		assertLabeledKeys(topK, true, List.of(), (label, readLabel) -> List.of(new OrderElem(negatedRowIfSame(label))));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void labelsInTwoOrderKeysShareOneNodePerSolution(boolean topK) {
+		assertLabeledKeys(topK, false, List.of(2, 2, 2), (label, readLabel) -> List.of(
+				new OrderElem(readLabel.get()), new OrderElem(readLabel.get(), false),
+				new OrderElem(negatedRowIfSame(label))));
+	}
+
+	private static ValueExpr negatedRowIfSame(BNodeGenerator label) {
+		var zero = new ValueConstant(SimpleValueFactory.getInstance().createLiteral(0));
+		return new If(new SameTerm(label.clone(), label.clone()),
+				new MathExpr(zero, Var.of("row"), MathExpr.MathOp.MINUS), Var.of("row"));
+	}
+
+	private void assertLabeledKeys(boolean topK, boolean nativeSort, List<Integer> expectedReadsPerLabel,
+			BiFunction<BNodeGenerator, Supplier<ValueExpr>, List<OrderElem>> keys) {
+		class LabelReader implements org.eclipse.rdf4j.query.algebra.evaluation.function.Function {
+			private final List<Value> labels = new ArrayList<>();
+
+			@Override
+			public String getURI() {
+				return "urn:rdf4j:test:order-label-reader";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				labels.add(arguments[0]);
+				return factory.createLiteral(0);
+			}
+		}
+		var reader = new LabelReader();
+		var registry = FunctionRegistry.getInstance();
+		var previous = registry.add(reader);
+		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+		repository.init();
+		try {
+			load(repository);
+			ValueFactory vf = repository.getValueFactory();
+			var label = new BNodeGenerator(new ValueConstant(vf.createLiteral("x")));
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p", vf.createIRI("urn:p")), Var.of("row"));
+			var order = new Order(new Projection(pattern, new ProjectionElemList(new ProjectionElem("row"))),
+					keys.apply(label, () -> new FunctionCall(reader.getURI(), label.clone())));
+			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
+			long pipelinesBefore = LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get();
+			assertThat(evaluate(repository, new QueryRoot(topK ? new Slice(order, 0, 2) : order)))
+					.containsExactlyElementsOf(topK ? List.of(3, 2) : List.of(3, 2, 1));
+			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isEqualTo(nativeSort ? 0 : 1);
+			assertThat(LmdbNativeAggregateCompiler.PIPELINE_ROOTS.get() - pipelinesBefore)
+					.isEqualTo(nativeSort ? 1 : 0);
+			assertThat(reader.labels).allMatch(BNode.class::isInstance);
+			Map<Value, Integer> readsPerLabel = new HashMap<>();
+			reader.labels.forEach(value -> readsPerLabel.merge(value, 1, Integer::sum));
+			assertThat(readsPerLabel.values()).as("one label per solution, read by both keys")
+					.containsExactlyElementsOf(expectedReadsPerLabel);
+		} finally {
+			repository.shutDown();
+			registry.remove(reader);
+			previous.ifPresent(registry::add);
+		}
+	}
+
 	private void assertNativeLabeledOrder(String query, List<Integer> expectedOrder, Consumer<List<BindingSet>> check) {
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
 		repository.init();
 		try {
 			load(repository);
+			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
 			try (var connection = repository.getConnection()) {
 				var prepared = connection.prepareTupleQuery(query);
 				var rows = QueryResults.asList(prepared.evaluate());
@@ -194,8 +266,9 @@ class LmdbNativeLabeledBNodeScopeTest {
 				check.accept(rows);
 				assertThat(prepared.explain(Explanation.Level.Telemetry).toString())
 						.as("the ordered query actually opens a native row producer")
-						.contains("nativeInvocationsActual=1");
+						.contains("nativeInvocationsActual=1", "nativeExecutionPath=nativeProjectionBoundary");
 			}
+			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get()).isEqualTo(hostedBefore);
 		} finally {
 			repository.shutDown();
 		}
@@ -219,7 +292,9 @@ class LmdbNativeLabeledBNodeScopeTest {
 				  FILTER(sameTerm(?b, BNODE("x")))
 				}
 				""" + order;
-		assertHostedNowPerEvaluation(query, 3, repository -> null, results -> {
+		// Without ORDER BY the projection boundary owns the evaluation: every labelled operator below it is ordinary.
+		String boundaryPlan = order.isEmpty() ? "NativeProjection(arg=EvaluationScopedSubtree(Extension))" : null;
+		assertNowPerEvaluation(query, 3, boundaryPlan, repository -> null, results -> {
 			List<Integer> expectedOrder = order.isEmpty() ? List.of(1, 2, 3) : rowNumbers(results.generic().get());
 			assertThat(expectedOrder).containsExactlyInAnyOrder(1, 2, 3);
 			for (var rows : results.evaluations()) {
@@ -278,6 +353,12 @@ class LmdbNativeLabeledBNodeScopeTest {
 
 	private void assertHostedNowPerEvaluation(String query, int expectedRows,
 			Function<SailRepository, FederatedServiceResolver> resolver, Consumer<HostedNowResults> assertRows) {
+		assertNowPerEvaluation(query, expectedRows, null, resolver, assertRows);
+	}
+
+	/** @param boundaryPlan the exact plan of the projection boundary, or null when a generic root hosts the query */
+	private void assertNowPerEvaluation(String query, int expectedRows, String boundaryPlan,
+			Function<SailRepository, FederatedServiceResolver> resolver, Consumer<HostedNowResults> assertRows) {
 		LmdbStore store = new LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
 		SailRepository repository = new SailRepository(store);
@@ -290,14 +371,22 @@ class LmdbNativeLabeledBNodeScopeTest {
 						new EvaluationStatistics(), false);
 				TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
 				TupleExpr genericRoot = assertRows == null ? null : root.clone();
+				root.setExecutionSummaryEnabled(boundaryPlan != null);
 				var input = EmptyBindingSet.getInstance();
 				long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
 				long nativeRowsBefore = NativeBatch.ROOT_ITERATIONS.get();
 				var step = strategy.precompile(root);
-				assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get()).isGreaterThan(hostedBefore);
+				if (boundaryPlan == null) {
+					assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get()).isGreaterThan(hostedBefore);
+				} else {
+					assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get()).isEqualTo(hostedBefore);
+					assertThat(root.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN)).isEqualTo(boundaryPlan);
+				}
 				List<BindingSet> first = QueryResults.asList(step.evaluate(input));
 				List<BindingSet> second = QueryResults.asList(step.evaluate(input));
-				assertThat(NativeBatch.ROOT_ITERATIONS.get()).isEqualTo(nativeRowsBefore);
+				// Below the projection boundary only the pattern itself is native: one root iteration per evaluation.
+				assertThat(NativeBatch.ROOT_ITERATIONS.get() - nativeRowsBefore)
+						.isEqualTo(boundaryPlan == null ? 0 : 2);
 				var evaluations = List.of(first, second);
 				for (var rows : evaluations) {
 					assertThat(rows).hasSize(expectedRows);

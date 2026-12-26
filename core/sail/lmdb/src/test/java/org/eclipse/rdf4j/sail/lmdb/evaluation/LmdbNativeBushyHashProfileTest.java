@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSelectedBatchTestAccess.selectedCursor;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -63,7 +64,8 @@ class LmdbNativeBushyHashProfileTest {
 	@EnumSource(value = Feature.class, names = { "HASH_BUILD_ROW", "HASH_PROBE" })
 	void aSelectedBushyBatchJoinIsQuotedAsItsActualBuildAndProbe(Feature feature) throws Exception {
 		try (BatchCursor cursor = plan.openBatch(row, 32)) {
-			assertThat(cursor).as("the actual batch opener selected the hash cursor")
+			assertThat(selectedCursor(cursor, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.as("the actual batch opener selected the hash cursor")
 					.isInstanceOf(HashJoinBatchCursor.class);
 		}
 		LmdbNativeCostVector cost = LmdbNativePlanExecutionProfile.profile(plan, row, 0L, Mode.BATCH);
@@ -79,7 +81,8 @@ class LmdbNativeBushyHashProfileTest {
 	@Test
 	void aNullableHypotheticalProbeKeyRetainsThePossibleHashRoute() throws Exception {
 		try (BatchCursor cursor = plan.openBatch(row, 32)) {
-			assertThat(cursor).isInstanceOf(HashJoinBatchCursor.class);
+			assertThat(selectedCursor(cursor, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.isInstanceOf(HashJoinBatchCursor.class);
 		}
 		var cost = LmdbNativePlanExecutionProfile.profile(plan, row, 1L, 0L, Mode.BATCH);
 		assertThat(cost.expected(Feature.HASH_BUILD_ROW)).isZero();
@@ -101,7 +104,8 @@ class LmdbNativeBushyHashProfileTest {
 	@Test
 	void aNullableEntryKeepsThePossibleBuildInTheStartupCeiling() throws Exception {
 		try (BatchCursor cursor = plan.openBatch(row, 32)) {
-			assertThat(cursor).isInstanceOf(HashJoinBatchCursor.class);
+			assertThat(selectedCursor(cursor, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.isInstanceOf(HashJoinBatchCursor.class);
 		}
 		var phases = LmdbNativePlanExecutionProfile.phases(plan, row, 1L, 0L, Mode.BATCH,
 				Feature.GENERATED_ROW);
@@ -113,7 +117,8 @@ class LmdbNativeBushyHashProfileTest {
 	void aBatchJoinsLeftChildRetainsItsSelectedHashBuild() throws Exception {
 		JoinPlan outer = new JoinPlan(plan, SlotPlan.singleton());
 		try (BatchCursor cursor = outer.openBatch(row, 32)) {
-			assertThat(cursor).isInstanceOf(RowBatchCursor.class);
+			assertThat(selectedCursor(cursor, LmdbNativeAttemptMetrics.PATH_BATCH))
+					.isInstanceOf(RowBatchCursor.class);
 		}
 		var phases = LmdbNativePlanExecutionProfile.phases(outer, row, 0L, Mode.BATCH, Feature.GENERATED_ROW);
 		assertThat(phases.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
@@ -132,7 +137,8 @@ class LmdbNativeBushyHashProfileTest {
 				new ValuesRow(new int[0], new long[0]), new ValuesRow(new int[0], new long[0]) });
 		JoinPlan outer = new JoinPlan(prefix, plan);
 		try (BatchCursor cursor = outer.openBatch(row, 32)) {
-			assertThat(cursor).isInstanceOf(RowBatchCursor.class);
+			assertThat(selectedCursor(cursor, LmdbNativeAttemptMetrics.PATH_BATCH))
+					.isInstanceOf(RowBatchCursor.class);
 		}
 		var cost = LmdbNativePlanExecutionProfile.profile(outer, row, 0L, Mode.BATCH);
 		assertThat(cost.high(Feature.HASH_BUILD_ROW)).isZero();

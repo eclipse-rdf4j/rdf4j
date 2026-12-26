@@ -340,6 +340,46 @@ class AsyncValueRetirementCoordinatorTest {
 		}
 	}
 
+	/** The worker is the only one of its store: an exhausted heap may cost a pass, never the clean-up itself. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anErrorInOnePassDoesNotEndTheCleanup(boolean inIdlePass) throws Exception {
+		AtomicBoolean fail = new AtomicBoolean(true);
+		CountDownLatch failed = new CountDownLatch(1);
+		AsyncValueRetirementCoordinator.Processor processor = new AsyncValueRetirementCoordinator.Processor() {
+			@Override
+			public boolean process(long[] ids, int size, ValueStore.CleanupReservation guard) {
+				failOnce(!inIdlePass);
+				return true;
+			}
+
+			@Override
+			public boolean idle() {
+				failOnce(inIdlePass);
+				return false;
+			}
+
+			private void failOnce(boolean here) {
+				if (here && fail.getAndSet(false)) {
+					failed.countDown();
+					throw new OutOfMemoryError("Injected heap exhaustion");
+				}
+			}
+		};
+		try (Fixture fixture = new Fixture(directory, config(), processor)) {
+			if (inIdlePass) {
+				fixture.cleanup.start();
+				assertTrue(failed.await(10, TimeUnit.SECONDS));
+			}
+			publish(fixture.cleanup, 1, 3);
+			fixture.cleanup.start();
+			assertTrue(fixture.cleanup.awaitEmpty(10, TimeUnit.SECONDS),
+					"candidates published after the error must still be cleaned up");
+			assertEquals(3L, fixture.cleanup.metrics().acknowledgedCandidates());
+			assertEquals(1L, fixture.cleanup.metrics().failedBatches());
+		}
+	}
+
 	@Test
 	void shutdownWakesWaitingProducerAndRetainsTheActiveNativeWorker() throws Exception {
 		CountDownLatch nativeEntered = new CountDownLatch(1);

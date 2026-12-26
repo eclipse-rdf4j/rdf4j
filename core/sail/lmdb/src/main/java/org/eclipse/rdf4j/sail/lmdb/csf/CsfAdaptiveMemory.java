@@ -133,7 +133,7 @@ final class CsfAdaptiveMemory {
 	 */
 	static long tryClaim(long bytes) {
 		long aligned = align8(bytes);
-		if (!ENABLED || aligned <= 0 || aligned > MAX_TOTAL_BYTES || aligned > heapHeadroom() - MIN_HEADROOM) {
+		if (!ENABLED || aligned <= 0 || aligned > MAX_TOTAL_BYTES || !fitsHeap(aligned)) {
 			REFUSALS.increment();
 			return 0;
 		}
@@ -178,7 +178,7 @@ final class CsfAdaptiveMemory {
 
 	/** Returns true when retained optional arrays should be shed at the next safe cursor/page boundary. */
 	static boolean underPressure() {
-		return !ENABLED || heapHeadroom() < MIN_HEADROOM;
+		return !ENABLED || !fitsHeap(0L);
 	}
 
 	static void released() {
@@ -214,7 +214,7 @@ final class CsfAdaptiveMemory {
 	}
 
 	private static boolean admit(long bytes) {
-		if (!ENABLED || bytes <= 0 || bytes > MAX_OBJECT_BYTES || bytes > heapHeadroom() - MIN_HEADROOM) {
+		if (!ENABLED || bytes <= 0 || bytes > MAX_OBJECT_BYTES || !fitsHeap(bytes)) {
 			REFUSALS.increment();
 			return false;
 		}
@@ -225,12 +225,21 @@ final class CsfAdaptiveMemory {
 	static long maxCache = Runtime.getRuntime().maxMemory();
 	static long count = 0;
 
-	private static long heapHeadroom() {
-		if (count++ % 10 == 0) {
-			usedCache = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
-			maxCache = Runtime.getRuntime().maxMemory();
-		}
+	/**
+	 * Whether the heap keeps its minimum headroom with {@code bytes} more. A reading can be several calls old, so it
+	 * may admit but never refuse: the callers keep the result of a refusal much longer than the moment it describes.
+	 */
+	private static boolean fitsHeap(long bytes) {
+		return bytes <= heapHeadroom() - MIN_HEADROOM || bytes <= readHeapHeadroom() - MIN_HEADROOM;
+	}
 
+	private static long heapHeadroom() {
+		return count++ % 10 == 0 ? readHeapHeadroom() : maxCache - usedCache;
+	}
+
+	private static long readHeapHeadroom() {
+		usedCache = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
+		maxCache = Runtime.getRuntime().maxMemory();
 		return maxCache - usedCache;
 	}
 

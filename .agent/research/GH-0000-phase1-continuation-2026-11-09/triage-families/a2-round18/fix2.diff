@@ -1,0 +1,83 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
+@@ -7835,6 +7835,7 @@
+ 			boolean waitForCommitBarrier = false;
+ 			boolean retry = false;
+ 			boolean prepared = false;
++			long mapSizeAtPublication = tripleStore.mapSizeBytes();
+ 			IOException capacity = null;
+ 			TripleStore.DomainCommitBarrierUnavailable unavailableBarrier = null;
+ 			Object domainOwner = new Object();
+@@ -7917,26 +7918,49 @@
+ 				if (!autoGrow || capacity.getSuppressed().length != 0) {
+ 					throw firstCapacity;
+ 				}
++				// Another admitted writer (or the growth it owns) may legitimately make emergency growth unavailable
++				// here: the failed publication was rolled back, so wait for that writer and retry it completely.
++				boolean writerConflict = false;
+ 				try {
+ 					Object owner = new Object();
+ 					try (MapGrowthAttempt growth = mapGrowthCoordinator.begin(owner)) {
+ 						growth.requestQuiescence(MapResizeKind.TRIPLE_STORE);
+ 						if (!tripleStore.growMapForEstimatedWrite(tripleStore.mapSizeBytes(), growth)) {
+-							throw new IOException("Predicate-domain rebuild could not grow the TripleStore map");
++							// False means a write transaction was open (another writer owns the store) or the map
++							// no longer needs to grow. The failed publication was rolled back, so retry it after the
++							// writer is gone, unless nothing changed and the map still reports no need to grow.
++							long mapSize = tripleStore.mapSizeBytes();
++							if (mapSize == mapSizeAtPublication && !tripleStore.requiresResizeForEstimatedWrite(mapSize)) {
++								throw new IOException("Predicate-domain rebuild could not grow the TripleStore map");
++							}
++							writerConflict = true;
+ 						}
+ 					}
+ 				} catch (IOException | RuntimeException | Error growthFailure) {
+-					if (firstCapacity != growthFailure) {
+-						Throwable contextualFailure = growthFailure;
+-						if (growthFailure instanceof IOException
+-								&& growthFailure.getCause() instanceof InterruptedException) {
+-							contextualFailure = new IOException(
+-									"Interrupted while growing the TripleStore map for domain initialization",
+-									growthFailure);
++					if (growthFailure instanceof LmdbTransactionRetryException conflict
++							&& isAdmittedWriterConflict(conflict)) {
++						// Emergency growth cannot replace another admitted writer's continuation: wait for it.
++						writerConflict = true;
++					} else {
++						if (firstCapacity != growthFailure) {
++							Throwable contextualFailure = growthFailure;
++							if (growthFailure instanceof IOException
++									&& growthFailure.getCause() instanceof InterruptedException) {
++								contextualFailure = new IOException(
++										"Interrupted while growing the TripleStore map for domain initialization",
++										growthFailure);
++							}
++							firstCapacity.addSuppressed(contextualFailure);
+ 						}
+-						firstCapacity.addSuppressed(contextualFailure);
++						throw firstCapacity;
+ 					}
+-					throw firstCapacity;
++				}
++				if (writerConflict) {
++					// Released as soon as the conflicting logical writer is gone; closing or interrupt end the wait
++					// by throwing from the lease acquisition, exactly as in the waitForWriter arm below.
++					try (WriterLease ignored = acquireWriterLease(new Object())) {
++						// Rescan and republish the complete domain after the conflicting writer released authority.
++					}
+ 				}
+ 			} else if (waitForWriter) {
+ 				try (WriterLease ignored = acquireWriterLease(new Object())) {
+@@ -7961,6 +7985,12 @@
+ 		}
+ 	}
+ 
++	/** Only this reason ends when the conflicting writer's lease is released; the other reasons do not. */
++	private static boolean isAdmittedWriterConflict(LmdbTransactionRetryException conflict) {
++		String message = conflict.getMessage();
++		return message != null && message.contains("another admitted writer's continuation");
++	}
++
+ 	private boolean finishDeferredRdfTermDomains() throws IOException {
+ 		while (!closing) {
+ 			boolean waitForWriter = false;

@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
@@ -40,6 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -295,6 +297,19 @@ public interface NativeLmdbQuerySource {
 		}
 	}
 
+	/**
+	 * Optionally retains dictionary-term membership for this query source's current paired read view. A successful
+	 * result certifies that subsequent dictionary lookups for the same source continue to use the retained mapping;
+	 * {@code false} declines to certify the mapping. Composite sources may have retained some earlier child views
+	 * before a later contributing source declines, so this operation is intended only after a complete finite candidate
+	 * is already known absent. Implementations must establish retention under the dictionary's native read barrier.
+	 * Synthetic and composite sources may opt in only by delegating to every source whose dictionary lookup or
+	 * statements contribute to the proof. The default is deliberately conservative.
+	 */
+	default boolean tryRetainDictionaryTermMembership() throws QueryEvaluationException {
+		return false;
+	}
+
 	Value lazyValue(long id) throws QueryEvaluationException;
 
 	/**
@@ -509,6 +524,13 @@ public interface NativeLmdbQuerySource {
 		return statements(subj, pred, obj, context, partition);
 	}
 
+	default RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+			LmdbRootScanPartition partition, StatementPattern selected, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation) throws IOException {
+		return selected == null ? partitionStatements(subj, pred, obj, context, partition, cancellation)
+				: statements(subj, pred, obj, context, partition, selected, observer);
+	}
+
 	default RecordIterator tripleTerms(long subj, long pred, long obj, CursorCancellation cancellation)
 			throws IOException {
 		return tripleTerms(subj, pred, obj);
@@ -565,11 +587,130 @@ public interface NativeLmdbQuerySource {
 		return statements(subj, pred, obj, context);
 	}
 
+	/** Returns a cursor on this reader's selected index, or declines before opening any cursor. */
+	default RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
+			throws IOException {
+		return null;
+	}
+
+	default RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation) throws IOException {
+		return tryStatementsUsingIndex(index, order, range, encounterOrder, subj, pred, obj, context, observer);
+	}
+
+	/** A rebound ordinary lookup can reposition the caller's retained cursor on its original reader. */
+	default RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			NativeProbe retained) throws IOException {
+		return statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context, observer, retained,
+				captureCursorCancellation());
+	}
+
+	default RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			NativeProbe retained, CursorCancellation cancellation) throws IOException {
+		if (retained != null && order == null && range == null && !encounterOrder) {
+			if (pattern.getSelectedStatementIndexLookupMask() != TripleIndex.boundMask(subj, pred, obj, context)) {
+				return retained.openRebound(pattern, subj, pred, obj, context, observer);
+			}
+			String selected = pattern.getSelectedStatementIndex();
+			RecordIterator records = retained.tryOpenIndex(selected, subj, pred, obj, context, observer);
+			if (records != null) {
+				try {
+					if (!pattern.isRuntimeTelemetryEnabled() && observer == null) {
+						return records;
+					}
+					boolean direct = retained.adjacencyCacheBacked();
+					String actual = direct ? "adjacency" : records.getIndexName();
+					boolean bound = selected.equals(actual);
+					if (pattern.isRuntimeTelemetryEnabled()) {
+						LmdbPhysicalExecutionReceipt.record(pattern, actual, direct ? "adjacency" : "lmdbIndex",
+								bound ? null : "selected index unavailable for this reader");
+					}
+					if (bound && observer != null) {
+						observer.selected(false, "PLAN_SELECTED_LMDB_INDEX[index=" + actual + "]", null,
+								subj, pred, obj, context);
+					}
+					return records;
+				} catch (RuntimeException | Error failure) {
+					KernelRuntime.closeResource(records, failure);
+					throw failure;
+				}
+			}
+		}
+		return statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context, observer,
+				cancellation);
+	}
+
+	/** Binds the physical choice to this reader using the actual parameter values and consumer order. */
+	default RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
+			throws IOException {
+		return statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context, observer,
+				captureCursorCancellation());
+	}
+
+	default RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+			boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation) throws IOException {
+		String selected = pattern.getSelectedStatementIndex();
+		boolean matchesLookup = pattern.getSelectedStatementIndexLookupMask() == TripleIndex.boundMask(subj, pred, obj,
+				context);
+		RecordIterator records = matchesLookup
+				? tryStatementsUsingIndex(selected, order, range, encounterOrder, subj, pred, obj, context, observer,
+						cancellation)
+				: null;
+		boolean bound = records != null;
+		if (!bound) {
+			if (order != null) {
+				records = statements(order, subj, pred, obj, context, observer, cancellation);
+			} else if (encounterOrder) {
+				records = statementsInEncounterOrder(subj, pred, obj, context, observer, cancellation);
+			} else if (range != null) {
+				records = statements(subj, pred, obj, context, range, observer, cancellation);
+			} else {
+				records = statements(subj, pred, obj, context, observer, cancellation);
+			}
+			if (range != null && (order != null || encounterOrder)) {
+				records = range.filterInSourceOrder(records, cancellation);
+			}
+		}
+		try {
+			boolean telemetry = pattern.isRuntimeTelemetryEnabled();
+			if (!telemetry && (observer == null || !bound)) {
+				return records;
+			}
+			String actual = records.getIndexName();
+			if (telemetry) {
+				LmdbPhysicalExecutionReceipt.record(pattern, actual, "lmdbIndex", bound ? null
+						: matchesLookup ? "selected index unavailable for this reader, range or required order"
+								: "execution bindings differ from the selected index lookup mask");
+			}
+			if (bound && observer != null) {
+				observer.selected(false, "PLAN_SELECTED_LMDB_INDEX[index=" + actual + "]", order, subj, pred, obj,
+						context);
+			}
+			return records;
+		} catch (RuntimeException | Error failure) {
+			try {
+				records.close();
+			} catch (RuntimeException | Error cleanup) {
+				if (failure != cleanup) {
+					failure.addSuppressed(cleanup);
+				}
+			}
+			throw failure;
+		}
+	}
+
 	/**
-	 * Opens a scan preserving the ordinary candidate-capable encounter order exposed by
-	 * {@link #statements(long, long, long, long, AdjacencyAccessObserver)}. Order-sensitive native attempts use this to
-	 * replay the same row order as generic evaluation after speculation declines. This is not a source mandate:
-	 * implementations may still select adjacency or LMDB, but must not substitute a different physical index order.
+	 * Opens a scan preserving the complete encounter order of the same source's ordinary generic statement access.
+	 * Order-sensitive native attempts use this to replay that row order after speculation declines. Implementations may
+	 * still select adjacency or LMDB, provided their complete varying key order agrees with generic access; a shared
+	 * leading field is insufficient. Sources whose ordinary native and generic accesses already share one order may use
+	 * this default. Sources that arbitrate different physical orders must implement the constraint.
 	 */
 	default RecordIterator statementsInEncounterOrder(long subj, long pred, long obj, long context,
 			AdjacencyAccessObserver observer) throws IOException {
@@ -649,7 +790,14 @@ public interface NativeLmdbQuerySource {
 	 */
 	@Experimental
 	record IndexAccessProfile(long entries, int sources, int[][] prefixes, boolean adjacencyPossible,
-			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
+			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork,
+			NamedStatementPrefixes namedPrefixes) {
+		public IndexAccessProfile(long entries, int sources, int[][] prefixes, boolean adjacencyPossible,
+				long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
+			this(entries, sources, prefixes, adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork,
+					incomingAdjacencyWork, null);
+		}
+
 		public IndexAccessProfile {
 			if (entries < 0 || sources < 1 || adjacencyPredicateWork < -2L || outgoingAdjacencyWork < -1L
 					|| incomingAdjacencyWork < -1L
@@ -672,6 +820,17 @@ public interface NativeLmdbQuerySource {
 		public int prefixMask(StatementOrder order, int bindingMask) {
 			return prefixes[order == null ? 0 : order.ordinal() + 1][bindingMask];
 		}
+
+		public int prefixMask(String name, int mask, StatementOrder order, LmdbKeyRange range, boolean encounterOrder) {
+			return namedPrefixes == null ? prefixMask(order, mask)
+					: namedPrefixes.prefixMask(name, mask, order, range, encounterOrder);
+		}
+	}
+
+	/** Structural prefix of the named arm or its ordinary fallback, within an immutable index generation. */
+	@FunctionalInterface
+	interface NamedStatementPrefixes {
+		int prefixMask(String name, int mask, StatementOrder order, LmdbKeyRange range, boolean encounterOrder);
 	}
 
 	default LmdbPrefixRunPlan prefixRunPlan(int[] prefixFields, long subj, long pred, long obj, long context) {
@@ -738,6 +897,32 @@ public interface NativeLmdbQuerySource {
 	interface NativeProbe extends java.io.Closeable {
 
 		RecordIterator open(long subj, long pred, long obj, long context) throws IOException;
+
+		/**
+		 * Binds a named unordered access, rebinding to a current access when the reader no longer has the index.
+		 * Returns null when this probe leaves named access to its source.
+		 */
+		default RecordIterator tryOpenIndex(String index, long subj, long pred, long obj, long context,
+				AdjacencyAccessObserver observer) throws IOException {
+			return null;
+		}
+
+		default RecordIterator openRebound(StatementPattern pattern, long subj, long pred, long obj, long context,
+				AdjacencyAccessObserver observer) throws IOException {
+			RecordIterator records = open(subj, pred, obj, context, observer);
+			try {
+				if (pattern.isRuntimeTelemetryEnabled()) {
+					boolean direct = adjacencyCacheBacked();
+					LmdbPhysicalExecutionReceipt.record(pattern, direct ? "adjacency" : records.getIndexName(),
+							direct ? "adjacency" : "lmdbIndex",
+							"execution bindings differ from the selected index lookup mask");
+				}
+				return records;
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeResource(records, failure);
+				throw failure;
+			}
+		}
 
 		default RecordIterator open(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
 				throws IOException {
@@ -997,6 +1182,11 @@ public interface NativeLmdbQuerySource {
 	interface DatatypeSummary extends AutoCloseable {
 
 		GroupCursor cursor();
+
+		/** Number of physical summary entries; different entries may resolve to the same datatype. */
+		default int groupCount() {
+			return -1;
+		}
 
 		/** Releases query-owned correction storage; borrowed cached summaries retain their owner's storage. */
 		@Override
@@ -2811,6 +3001,29 @@ public interface NativeLmdbQuerySource {
 		return OptionalLong.empty();
 	}
 
+	/** Whether a probe on this reader may supply a non-empty-run key directory. Unknown sources defer to bind. */
+	default boolean mayHavePredicateKeyDirectory(long predicate, boolean bySubject) {
+		return true;
+	}
+
+	/** Exact headers in one directly enumerable predicate plane with no pending merge or overlay startup. */
+	default OptionalLong flatPredicateKeyRuns(long predicate, boolean bySubject) {
+		return OptionalLong.empty();
+	}
+
+	/**
+	 * Number of retained latest overlay rows a directional prefix-run cursor may visit to prepare its key directory.
+	 * Empty when this reader cannot quote the current merged snapshot without enumerating data.
+	 */
+	default OptionalLong prefixRunOverlayRows(long predicate) {
+		return OptionalLong.empty();
+	}
+
+	/** Visits priced by a retained statement source on this reader's concrete, unordered default-graph lookup. */
+	default double selectedStatementVisits(StatementPattern pattern, long subject, long predicate, long object) {
+		return Double.NaN;
+	}
+
 	/**
 	 * Conservative, non-opening capability for wildcard views. False means the source knows such views are disabled,
 	 * not merely that metadata or a current view is unavailable. Unknown sources remain possible, and wrappers must
@@ -2827,6 +3040,26 @@ public interface NativeLmdbQuerySource {
 	 */
 	default OptionalLong predicateDomainCardinality() {
 		return OptionalLong.empty();
+	}
+
+	/** Source-owned upper bounds for preparing an unrestricted predicate directory and reading its count headers. */
+	record PredicateDirectoryWork(double directoryRows, double maxGroups, double countLookups,
+			double reducerVisitsFloor, long outgoingRootHeaders, long incomingRootHeaders,
+			boolean datatypeSynopsisEnabled, int retainedIncomingDatatypeGroups) {
+		public PredicateDirectoryWork(double directoryRows, double maxGroups, double countLookups,
+				double reducerVisitsFloor) {
+			this(directoryRows, maxGroups, countLookups, reducerVisitsFloor, -1L, -1L, false, -1);
+		}
+	}
+
+	/** Compressed membership probes/bitmap words for an already retained exact read view, or -1 if unavailable. */
+	default long retainedNodeDomainWork(boolean leftSubject, boolean rightSubject) {
+		return -1L;
+	}
+
+	/** Declines when a single, exact directory for this snapshot and occurrence cannot be priced. */
+	default PredicateDirectoryWork predicateDirectoryWork() {
+		return null;
 	}
 
 	/**
@@ -3092,6 +3325,12 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
+	/** Plans the same disjoint family on the selected B-tree when its lookup mask matches the actual operands. */
+	default LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
+			int targetPartitions, StatementPattern selected) throws IOException {
+		return selected == null ? planRootScanPartitions(subj, pred, obj, context, targetPartitions) : null;
+	}
+
 	/**
 	 * Opens the bounded scan for one raw or in-memory partition previously planned by {@link #planRootScanPartitions}
 	 * on this source or on a same-snapshot family sibling.
@@ -3099,5 +3338,11 @@ public interface NativeLmdbQuerySource {
 	default RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition)
 			throws IOException {
 		throw new UnsupportedOperationException("Range-partitioned scans are not supported by this source");
+	}
+
+	/** Opens the selected member's own partition; implementations can observe its effective source and index. */
+	default RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition,
+			StatementPattern selected, AdjacencyAccessObserver observer) throws IOException {
+		return statements(subj, pred, obj, context, partition);
 	}
 }

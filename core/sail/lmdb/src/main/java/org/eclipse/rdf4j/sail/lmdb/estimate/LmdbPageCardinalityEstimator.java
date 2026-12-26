@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -246,10 +247,13 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	/** Protects mapped page views for the complete duration of every estimate, including cache hits. */
 	private final ReentrantReadWriteLock snapshotLock = new ReentrantReadWriteLock();
 	private volatile SnapshotCache lastSnapshot;
+	/** The page that was read last for {@link #snapshotMeta(long)}: most snapshots start on the same commit. */
+	private volatile SnapshotMeta lastSnapshotMeta;
+	private volatile LongFunction<SnapshotMeta> keptSnapshotMetas = txnId -> null;
 	private boolean closed;
 	private IndexConfiguration indexConfiguration;
 
-	/** File-channel fallback constructor, retained for compatibility and standalone tests. */
+	/** File-read fallback constructor, retained for compatibility and standalone tests. */
 	public LmdbPageCardinalityEstimator(File dataMdbFile) throws IOException {
 		this(dataMdbFile, 0L);
 	}
@@ -283,10 +287,73 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	}
 
 	/**
+	 * The meta page of one committed LMDB transaction. LMDB replaces the page two commits later, while a read
+	 * transaction can go on reading the snapshot that it describes.
+	 */
+	@InternalUseOnly
+	public static final class SnapshotMeta {
+		private final LmdbMeta meta;
+
+		private SnapshotMeta(LmdbMeta meta) {
+			this.meta = meta;
+		}
+	}
+
+	/**
+	 * Reads the meta page of a snapshot that has just started, for its read transaction to keep. This costs one page
+	 * read per commit, not per snapshot.
+	 *
+	 * @return the page, or null when it is replaced or cannot be read; an estimate then reports the reason
+	 */
+	@InternalUseOnly
+	public SnapshotMeta snapshotMeta(long txnId) {
+		SnapshotMeta last = lastSnapshotMeta;
+		if (last != null && last.meta.txnId() == txnId) {
+			return last;
+		}
+		try {
+			LmdbMeta meta = dataFile.readMetaOfCommit(txnId);
+			if (meta == null) {
+				return null;
+			}
+			SnapshotMeta read = new SnapshotMeta(meta);
+			lastSnapshotMeta = read;
+			return read;
+		} catch (IOException unreadable) {
+			logger.debug("No LMDB meta page to keep for transaction {}", txnId, unreadable);
+			return null;
+		}
+	}
+
+	/**
+	 * Sets where to find the page that an open read transaction keeps, by transaction ID. It is asked only when later
+	 * commits have replaced both pages in the file, and answers null when no open transaction keeps the page.
+	 */
+	@InternalUseOnly
+	public void setKeptSnapshotMetas(LongFunction<SnapshotMeta> keptSnapshotMetas) {
+		this.keptSnapshotMetas = Objects.requireNonNull(keptSnapshotMetas);
+	}
+
+	private LmdbMeta readMeta(long txnId) throws IOException {
+		try {
+			return dataFile.readMetaForTxn(txnId);
+		} catch (LmdbSnapshotMetaUnavailableException replaced) {
+			SnapshotMeta kept = keptSnapshotMetas.apply(txnId);
+			if (kept == null || kept.meta.txnId() != txnId) {
+				throw replaced;
+			}
+			return kept.meta;
+		}
+	}
+
+	/**
 	 * Borrows an active read-only LMDB transaction for a thread-confined estimation scope. Close the scope before
 	 * resetting or ending the transaction, and exclude environment resize/close throughout it, as LMDB requires for all
 	 * mapped pointers. Closing this scope does not close the transaction or unmap any memory. The estimator must remain
 	 * open until the scope is closed.
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when two later commits have replaced the transaction's meta page and
+	 *                                              no open transaction keeps it, see {@link #setKeptSnapshotMetas}
 	 */
 	public ReadView readTransaction(long readTxn) throws IOException {
 		if (readTxn == 0L) {
@@ -308,6 +375,9 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	 * A matching transaction ID and generation certify the immutable mapping bounds already checked during discovery,
 	 * so a managed cache hit validates the environment and transaction without querying map bounds again.
 	 * </p>
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when two later commits have replaced the transaction's meta page and
+	 *                                              no open transaction keeps it, see {@link #setKeptSnapshotMetas}
 	 */
 	public ReadView readTransaction(long readTxn, long mappingGeneration) throws IOException {
 		if (readTxn == 0L) {
@@ -918,7 +988,7 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 				return refreshed;
 			}
 
-			LmdbMeta meta = dataFile.readMetaForTxn(txnId);
+			LmdbMeta meta = readMeta(txnId);
 			LmdbDataFile.MappingAnchor anchor = null;
 			if (borrowed) {
 				anchor = dataFile.mappingAnchor(meta);

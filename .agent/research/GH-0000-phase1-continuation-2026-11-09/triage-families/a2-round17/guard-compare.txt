@@ -1,0 +1,5 @@
+F0 cases 510 F1 cases 510 F0 FAIL 5 F1 FAIL 6
+differences: 3
+  FAIL -> PASS LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel
+  PASS -> FAIL LmdbNoneStreamingIngestionTest#admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]
+  PASS -> FAIL LmdbSailStoreTest#directSourceFlushPublishesPreparedAndNamespaceWorkBeforeNativeStart

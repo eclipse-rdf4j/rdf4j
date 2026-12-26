@@ -1,0 +1,211 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundSimplifierOptimizerTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundSimplifierOptimizerTest.java
+index b640be5e46..8000627b99 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundSimplifierOptimizerTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBoundSimplifierOptimizerTest.java
+@@ -12,10 +12,12 @@
+ package org.eclipse.rdf4j.sail.lmdb;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ import java.io.File;
++import java.util.Set;
+ 
+ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+ import org.eclipse.rdf4j.model.IRI;
+@@ -26,6 +28,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
+ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+ import org.eclipse.rdf4j.query.QueryEvaluationException;
+ import org.eclipse.rdf4j.query.QueryResults;
++import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+ import org.eclipse.rdf4j.query.algebra.Bound;
+ import org.eclipse.rdf4j.query.algebra.Difference;
+ import org.eclipse.rdf4j.query.algebra.EmptySet;
+@@ -90,7 +93,12 @@ class LmdbBoundSimplifierOptimizerTest {
+ 		QueryRoot root = optimizeBeforeSketch(
+ 				new Filter(statementPattern("s", "p", "o"), new Bound(new Var("missing"))));
+ 
+-		assertInstanceOf(EmptySet.class, root.getArg(), () -> root.getArg().toString());
++		// FilterOptimizer (6cc97f2503) replaces a filter that always rejects with an empty VALUES that keeps the
++		// declared binding names, instead of a name-less EmptySet; the result is still the empty relation.
++		BindingSetAssignment empty = assertInstanceOf(BindingSetAssignment.class, root.getArg(),
++				() -> root.getArg().toString());
++		assertFalse(empty.getBindingSets().iterator().hasNext(), () -> root.getArg().toString());
++		assertEquals(Set.of("s", "p", "o"), empty.getBindingNames(), () -> root.getArg().toString());
+ 	}
+ 
+ 	@Test
+@@ -194,15 +202,15 @@ class LmdbBoundSimplifierOptimizerTest {
+ 	}
+ 
+ 	@Test
+-	void leavesScopeChangedFilterOnOptionalRightSideUntouched() {
++	void foldsBoundOfOuterNameInsideScopeChangedOptionalGroupToFalse() {
++		// A scope-changing FILTER is a nested group: it sees only its own group's bindings (BindingScopeAnalysis,
++		// FilterIterator), so BOUND(?x) is false there exactly as for a sub-SELECT, and the OPTIONAL side is empty.
+ 		Filter nestedGroup = new Filter(statementPattern("s", "q", "o"), new Bound(new Var("x")));
+ 		nestedGroup.setVariableScopeChange(true);
+ 		QueryRoot root = optimizeBoundSimplifier(new LeftJoin(statementPattern("s", "p", "x"), nestedGroup));
+ 
+ 		LeftJoin leftJoin = assertInstanceOf(LeftJoin.class, root.getArg(), () -> root.getArg().toString());
+-		Filter retained = assertInstanceOf(Filter.class, leftJoin.getRightArg(), () -> root.getArg().toString());
+-		assertInstanceOf(Bound.class, retained.getCondition());
+-		assertTrue(retained.isVariableScopeChange());
++		assertInstanceOf(EmptySet.class, leftJoin.getRightArg(), () -> root.getArg().toString());
+ 	}
+ 
+ 	@Test
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFilterSimplifierOptimizerTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFilterSimplifierOptimizerTest.java
+index 9f31eda7c1..6a1ce5491c 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFilterSimplifierOptimizerTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFilterSimplifierOptimizerTest.java
+@@ -115,9 +115,9 @@ class LmdbFilterSimplifierOptimizerTest {
+ 		Join correlated = new Join(statementPattern("owner", "innerLimit", "outerLimit"), outer);
+ 		QueryRoot root = new QueryRoot(correlated);
+ 		new LmdbFilterSimplifierOptimizer(new EvaluationStatistics()).optimize(root, null, null);
+-		Join retained = assertInstanceOf(Join.class, root.getArg());
+-		Filter merged = assertInstanceOf(Filter.class, retained.getRightArg());
+-		assertInstanceOf(And.class, merged.getCondition());
++		Join retained = assertInstanceOf(Join.class, root.getArg(), () -> root.toString());
++		Filter merged = assertInstanceOf(Filter.class, retained.getRightArg(), () -> root.toString());
++		assertInstanceOf(And.class, merged.getCondition(), () -> root.toString());
+ 		assertEquals(Set.of("innerLimit", "outerLimit"), merged.getRequiredInputBindingNames());
+ 		assertInstanceOf(Join.class, merged.getArg());
+ 	}
+@@ -818,8 +818,8 @@ class LmdbFilterSimplifierOptimizerTest {
+ 						new Not(new Exists(nestedDue))));
+ 		QueryRoot root = new QueryRoot(filter);
+ 		new LmdbFilterSimplifierOptimizer(new EvaluationStatistics()).optimize(root, null, null);
+-		Filter retainedFilter = assertInstanceOf(Filter.class, root.getArg());
+-		assertInstanceOf(Join.class, retainedFilter.getArg());
++		Filter retainedFilter = assertInstanceOf(Filter.class, root.getArg(), () -> root.toString());
++		assertInstanceOf(Join.class, retainedFilter.getArg(), () -> root.toString());
+ 		assertFalse(containsLeftJoin(retainedFilter.getArg()));
+ 		assertInstanceOf(And.class, retainedFilter.getCondition());
+ 	}
+@@ -1595,9 +1595,9 @@ class LmdbFilterSimplifierOptimizerTest {
+ 		Filter filter = new Filter(new LeftJoin(required, volatileOptional), listMember("optName", "A", "B"));
+ 		QueryRoot root = new QueryRoot(filter);
+ 		new LmdbFilterSimplifierOptimizer(new EvaluationStatistics()).optimize(root, null, null);
+-		Filter retainedFilter = assertInstanceOf(Filter.class, root.getArg());
+-		LeftJoin retainedOptional = assertInstanceOf(LeftJoin.class, retainedFilter.getArg());
+-		assertInstanceOf(Filter.class, retainedOptional.getRightArg());
++		Filter retainedFilter = assertInstanceOf(Filter.class, root.getArg(), () -> root.toString());
++		LeftJoin retainedOptional = assertInstanceOf(LeftJoin.class, retainedFilter.getArg(), () -> root.toString());
++		assertInstanceOf(Filter.class, retainedOptional.getRightArg(), () -> root.toString());
+ 		assertFalse(containsBindingSetAssignment(retainedFilter.getArg()));
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbGenericOptionalMemoTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbGenericOptionalMemoTest.java
+index ba7a4b0398..e59989ec03 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbGenericOptionalMemoTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbGenericOptionalMemoTest.java
+@@ -163,7 +163,9 @@ class LmdbGenericOptionalMemoTest {
+ 			var key = vf.createIRI("urn:key");
+ 			var root = vf.createIRI("urn:root");
+ 			int keyCount = 12;
+-			int valuesPerKey = 1_200;
++			// Since 437fd596ea a captured row is charged for its carrier, value array and name set, so a run only fits
++			// the per-run cell budget up to a smaller row count; 700 rows still exceed what the pool keeps for 12 keys.
++			int valuesPerKey = 700;
+ 			connection.begin(IsolationLevels.NONE);
+ 			for (int i = 0; i < keyCount; i++) {
+ 				var right = vf.createIRI("urn:right:" + i);
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbMappedPlanningPublicationRaceTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbMappedPlanningPublicationRaceTest.java
+index b8f255c8e0..eb919cf793 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbMappedPlanningPublicationRaceTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbMappedPlanningPublicationRaceTest.java
+@@ -169,7 +169,9 @@ class LmdbMappedPlanningPublicationRaceTest {
+ 					public PackedCostSession openSession(PackedQueryView query, PackedProviderWork work,
+ 							PackedProviderMemory memory) {
+ 						PackedCostSession admitted = delegate.openSession(query, work, memory);
+-						assertInstanceOf(LmdbFrontierStatisticsCostSession.class, admitted);
++						// An admitted session is wrapped since 437fd596ea so that wall-clock cuts are tracked; the explicit
++						// snapshot population asserted below still proves it is the Frontier session underneath.
++						assertInstanceOf(LmdbPlanningCutAwareCostSession.class, admitted);
+ 						try {
+ 							publication[0] = fixture.store.getBackingStore().beginPublication(new Object());
+ 							return admitted;
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java
+index acca02ffb4..495b2e4ca1 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java
+@@ -691,9 +691,10 @@ class LmdbOptimizerPipelineTest {
+ 				}
+ 				optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+ 			}
+-			Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg());
+-			Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg());
+-			Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg());
++			Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg(), () -> root.toString());
++			Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg(), () -> root.toString());
++			Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg(),
++					() -> root.toString());
+ 			assertInstanceOf(BindingSetAssignment.class, selectedInput.getArg());
+ 			assertEquals("COMPLETE", root.getStringMetricPlanned("optimizer.cascadesCompleteness"));
+ 		} finally {
+@@ -1605,26 +1606,15 @@ class LmdbOptimizerPipelineTest {
+ 			}
+ 		}
+ 		assertTrue(encounteredCascades, "The costed D3 boundary must actually be executed before finalization");
+-		// Generic statistics expose no physical lookup/invocation profile. Costed D3 retains the conservative filter;
+-		// the independent algebra-equivalent finalizer may subsequently represent its exact string terms as VALUES.
++		// Generic statistics expose no physical lookup/invocation profile. Costed D3 retains the conservative filter,
++		// and the shared FilterInValuesOptimizer no longer authors a new VALUES anchor (b89b1fcca6): it only
++		// intersects the filter with an existing VALUES relation, so the filter stays authoritative.
+ 		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
+ 		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
+ 		StandardQueryOptimizerPipeline.getFilterInValuesOptimizer()
+ 				.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+-		List<Value> anchorValues = new ArrayList<>();
+-		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+-			@Override
+-			public void meet(BindingSetAssignment assignment) {
+-				if (assignment.getBindingNames().equals(Set.of("candidate"))) {
+-					assignment.getBindingSets().forEach(row -> anchorValues.add(row.getValue("candidate")));
+-				}
+-			}
+-		});
+-		assertEquals(2, anchorValues.size(), tupleExpr.toString());
+-		assertEquals(Set.of(SimpleValueFactory.getInstance().createLiteral("alpha"),
+-				SimpleValueFactory.getInstance().createLiteral("beta")), new HashSet<>(anchorValues),
+-				tupleExpr.toString());
+-		assertFalse(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
++		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
++		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
+ 	}
+ 
+ 	@Test
+@@ -3031,7 +3021,8 @@ class LmdbOptimizerPipelineTest {
+ 				BindingSetAssignment assignment = firstBindingSetAssignment(tupleExpr);
+ 				if (valueCount <= 64) {
+ 					assertFalse(containsFilter(tupleExpr),
+-							"Safe exact values should replace the filter for " + valueCount + " distinct constants");
++							"Safe exact values should replace the filter for " + valueCount + " distinct constants (run "
++									+ execution + "):\n" + tupleExpr);
+ 					assertEquals(valueCount, bindingSetCount(assignment),
+ 							"Duplicate constants must not count against the shared distinct-value limit");
+ 				} else {
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSubSelectDirectLookupEstimateTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSubSelectDirectLookupEstimateTest.java
+index fa3d21940f..4a06f566ed 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSubSelectDirectLookupEstimateTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSubSelectDirectLookupEstimateTest.java
+@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeAll;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
++import org.junitpioneer.jupiter.SetSystemProperty;
+ import org.junit.rules.TemporaryFolder;
+ 
+ class LmdbSubSelectDirectLookupEstimateTest {
+@@ -124,6 +125,8 @@ class LmdbSubSelectDirectLookupEstimateTest {
+ 		cleanupStore();
+ 	}
+ 
++	// Asserts the shape of a completed join search; the default clock-bounded search may stop earlier on a loaded machine.
++	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+ 	@Test
+ 	void subSelectPlanDoesNotDoubleCountRepeatedDirectLookupRows() {
+ 		try (SailRepositoryConnection connection = repository.getConnection()) {

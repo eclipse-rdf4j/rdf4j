@@ -28,6 +28,8 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -628,6 +630,32 @@ class LmdbNativeKernelLoweringTest {
 		assertTrue(key.contains("x{"), "the probe suffix must fold into an existential witness: " + key);
 	}
 
+	@Test
+	void distinctCountOverCommonRootUnionHasPartitionableDomain() {
+		long clazz = 9L << 7 | 1L << 1;
+		long firstPredicate = 11L << 7 | 1L << 1;
+		long secondPredicate = 12L << 7 | 1L << 1;
+		PatternPlan firstType = new PatternPlan(Term.slot(0), Term.constant(PRED), Term.constant(clazz), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan secondType = new PatternPlan(Term.slot(0), Term.constant(PRED), Term.constant(clazz),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan firstArm = new PatternPlan(Term.slot(0), Term.constant(firstPredicate), Term.slot(1),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan secondArm = new PatternPlan(Term.slot(0), Term.constant(secondPredicate), Term.slot(2),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		UnionPlan union = new UnionPlan(
+				new MultiJoinPlan(new SlotPlan[] { firstType, firstArm }, new MaskedFilter[0]),
+				new MultiJoinPlan(new SlotPlan[] { secondType, secondArm }, new MaskedFilter[0]));
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerAggregate(union, freshRow(),
+				new int[0], new AggregateSpec[] { AggregateSpec.slot("count", 0, true, AggKind.COUNT) }, null);
+		assertNotNull(lowered, "both union arms must lower through the native aggregate path");
+		assertTrue(LmdbNativeKernelPartitions.partitionableRootDomain(lowered.kernel.pipeline) >= 0,
+				() -> "the shared root domain must remain partitionable: " + lowered.kernel.shapeKey());
+	}
+
 	/** A variable predicate has no adjacency view; with scan sources on it lowers to a direct quad scan instead. */
 	@Test
 	void variablePredicatePatternLowersToAQuadScan() {
@@ -1003,7 +1031,7 @@ class LmdbNativeKernelLoweringTest {
 
 		assertNotNull(lowered, "a runtime OPTIONAL entry binding must remain inside the generated root");
 		String key = lowered.kernel.shapeKey();
-		assertTrue(key.contains("ec(v2,c0);ba(c0->2);"), key);
+		assertTrue(key.contains("ec(v2,c0);ba(c0->2:false);"), key);
 		assertArrayEquals(new long[] { 777L }, lowered.bindings.constants);
 	}
 
@@ -2749,8 +2777,13 @@ class LmdbNativeKernelLoweringTest {
 			var filter = new Filter(new SingletonSet(), expression);
 			var lease = new NativeFilterLease();
 			var observed = lease.borrow(new RecordingNativeBooleanFilter(predicate, filter, statistics));
+			// The outcome belongs to the evaluation: a committed lease hands it to the context, which publishes one
+			// completed observation after the root is exhausted and everything it opened is closed.
+			var evaluation = new SyntheticValueSource(new StubSource(), PlanValueCatalog.EMPTY).forEvaluation();
+			var context = evaluation.executionContext();
+			var row = freshRow(evaluation);
 			var lowered = LmdbNativeKernelLowering.lowerRows(
-					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), freshRow(), null);
+					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), row, null);
 			assertNotNull(lowered);
 			assertTrue(lowered.kernel.shapeKey().contains("fragment="), lowered.kernel.shapeKey());
 			var direct = recipe.directPredicate();
@@ -2761,7 +2794,7 @@ class LmdbNativeKernelLoweringTest {
 			assertTrue(direct.test(3L, 4L, -1L));
 			var execution = compiled ? KernelCompilationTestSupport.compile(lowered.kernel)
 					: LmdbNativeKernelInterpreter.forRows(lowered.kernel);
-			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			var hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
 			try {
 				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
 				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
@@ -2774,12 +2807,18 @@ class LmdbNativeKernelLoweringTest {
 				assertEquals(5, rows);
 				// The producer visits three unique pairs and emits two of them twice. Feedback counts tests.
 				assertEquals(3L, execution.workCounters().valueFilterEvaluations());
+				assertTrue(execution.filterInputExhausted());
 			} finally {
+				hooks.closeFilters(execution.filterInputExhausted());
 				execution.close();
-				hooks.closeFilters();
 				lease.commit();
 			}
-			verify(statistics).recordFilterOutcome(filter, 3L, 0L);
+			verifyNoInteractions(statistics);
+			context.filterRootExhausted();
+			context.close();
+			verify(statistics).recordFilterOutcome(filter,
+					EvaluationStatistics.FilterOutcomeObservation.completed(3L, 0L));
+			verifyNoMoreInteractions(statistics);
 		}
 	}
 
@@ -3247,7 +3286,7 @@ class LmdbNativeKernelLoweringTest {
 		try (var compiler = mockStatic(LmdbNativeAggregateCompiler.class)) {
 			QueryEvaluationStep scope = bindings -> QueryEvaluationStep.EMPTY_ITERATION;
 			compiler.when(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(slice, context, strategy,
-					source, Set.of(), Set.of())).thenReturn(scope);
+					source, Set.of(), Set.of(), false)).thenReturn(scope);
 			var root = planner.compileTuple(slice, false);
 			assertTrue(root instanceof NativeSubqueryPlan);
 			assertEquals(1L, root.producedMask());
@@ -3258,7 +3297,7 @@ class LmdbNativeKernelLoweringTest {
 	@Test
 	void automaticSubqueryRowQuoteNeedsABoundedChildPrice() {
 		var root = new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 				worker -> null, null, true, 2L, 1L);
 		var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
 		var row = freshRow(new FanOutStubSource(PRED, true, 80_000D));
@@ -3279,7 +3318,7 @@ class LmdbNativeKernelLoweringTest {
 		};
 		var row = freshRow(source);
 		var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 				worker -> null, null, true, 2L, 1L));
 		var selected = mock(NativeSubqueryPlan.class);
 		var evidence = mock(NativePhysicalOutputEvidence.class);
@@ -3303,7 +3342,7 @@ class LmdbNativeKernelLoweringTest {
 	void automaticSubqueryRowQuoteUsesTheDownstreamRunAndChargesItsSetup() {
 		for (long assured : new long[] { 1L, 0L }) {
 			var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-					new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+					new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 					worker -> null, null, true, 2L, assured));
 			var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
 			for (boolean interpreted : List.of(true, false)) {

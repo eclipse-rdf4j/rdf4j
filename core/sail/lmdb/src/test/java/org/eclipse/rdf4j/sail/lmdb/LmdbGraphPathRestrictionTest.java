@@ -67,7 +67,7 @@ class LmdbGraphPathRestrictionTest {
 
 			GenericPlanNode plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(actualMetric(plan, "graphRestrictionPathProbes"))
-					.as("the ordinary LMDB evaluator must restrict the selected path by its endpoint")
+					.as("the ordinary LMDB evaluator must restrict the selected path by its endpoint%n%s", plan)
 					.isGreaterThan(0L);
 			assertThat(actualMetric(plan, "graphRestrictionReplayRows"))
 					.as("a selective path must not enumerate and spool every reachable pair")
@@ -88,7 +88,7 @@ class LmdbGraphPathRestrictionTest {
 
 			GenericPlanNode plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(actualMetric(plan, "graphRestrictionPathProbes"))
-					.as("the parser's DISTINCT path region must retain a restriction adapter")
+					.as("the parser's DISTINCT path region must retain a restriction adapter%n%s", plan)
 					.isGreaterThan(0L);
 			assertThat(actualMetric(plan, "graphRestrictionReplayRows")).isZero();
 		} finally {
@@ -126,7 +126,7 @@ class LmdbGraphPathRestrictionTest {
 		LmdbStore store = new LmdbStore(directory, config);
 		store.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
 		// Use LMDB's real default factory: a manually installed generic factory hides this regression.
-		assertThat(store.getEvaluationStrategyFactory()).isInstanceOf(LmdbDefaultEvaluationStrategyFactory.class);
+		assertThat(store.getEvaluationStrategyFactory()).isExactlyInstanceOf(LmdbEvaluationStrategyFactory.class);
 		return new SailRepository(store);
 	}
 

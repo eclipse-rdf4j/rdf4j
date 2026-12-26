@@ -1,0 +1,497 @@
+--- a/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedJoinEnumerator.java
++++ b/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedJoinEnumerator.java
+@@ -5245,7 +5245,8 @@
+ 						prefixRelations, prefixCount, states.rows[state], states.costs[state], states.rows[factorState],
+ 						factorWork, candidateRows, states.evidenceStateIds[state],
+ 						states.evidenceStateIds[factorState],
+-						iteratorProbeWork, joinEstimate, costEstimate);
++						iteratorProbeWork, joinEstimate, costEstimate,
++						rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factors[factorOrdinal]));
+ 				if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount,
+ 						factors[factorOrdinal])) {
+ 					dependentCost = Double.POSITIVE_INFINITY;
+@@ -5940,7 +5941,8 @@
+ 				bindingLayoutId, correlationMaskId, semanticScopeMaskId);
+ 		setUnrelatedPrefixRows(prefixRelations, prefixContributionRows, prefixCount, factorRelationId);
+ 		costSession.estimate(factorRelationId, costContext, costEstimate);
+-		if (unavailableFactorWork(costEstimate, factorWork)) {
++		if (unavailableFactorWork(costEstimate, factorWork) && !(finiteNonNegative(factorWork)
++				&& rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factorRelationId))) {
+ 			budget.markUnavailableCostComparison();
+ 			return 1;
+ 		}
+@@ -6077,7 +6079,8 @@
+ 		double dependentCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
+ 				prefixRelations, prefixCount, states.rows[stateId], states.costs[stateId], baseRows, factorWork,
+ 				candidateRows, states.evidenceStateIds[stateId], winnerEvidenceStateId(factorWinnerId),
+-				iteratorProbeWork, joinEstimate, costEstimate);
++				iteratorProbeWork, joinEstimate, costEstimate,
++				rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factorRelationId));
+ 		if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, factors[factorOrdinal])) {
+ 			dependentCost = Double.POSITIVE_INFINITY;
+ 		}
+@@ -6469,7 +6472,8 @@
+ 				bindingLayoutId, correlationMaskId, semanticScopeMaskId);
+ 		setUnrelatedPrefixRows(prefixRelations, prefixContributionRows, prefixCount, factorRelationId);
+ 		costSession.estimate(factorRelationId, costContext, costEstimate);
+-		if (unavailableFactorWork(costEstimate, factorWork)) {
++		if (unavailableFactorWork(costEstimate, factorWork) && !(finiteNonNegative(factorWork)
++				&& rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factorRelationId))) {
+ 			budget.markUnavailableCostComparison();
+ 			return 1;
+ 		}
+@@ -6607,7 +6611,8 @@
+ 		double dependentCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
+ 				prefixRelations, prefixCount, states.rows[stateId], states.costs[stateId], baseRows, factorWork,
+ 				candidateRows, states.evidenceStateIds[stateId], winnerEvidenceStateId(factorWinnerId),
+-				iteratorProbeWork, joinEstimate, costEstimate);
++				iteratorProbeWork, joinEstimate, costEstimate,
++				rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factorRelationId));
+ 		if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, factorRelationId)) {
+ 			dependentCost = Double.POSITIVE_INFINITY;
+ 		}
+@@ -7211,7 +7216,9 @@
+ 										contextualRows,
+ 										states.evidenceStateIds[leftStateId],
+ 										winnerEvidenceStateId(contextualRightWinnerId),
+-										0.0d, joinEstimate, costEstimate)
++										0.0d, joinEstimate, costEstimate,
++										rightInputUnrelatedToPrefix(leftRelations, prefixCount, rightRelations, 0,
++												rightCount))
+ 								: Double.POSITIVE_INFINITY;
+ 				incumbentStateId = states.bestStateIds[states.fullSet];
+ 				incumbentCost = incumbentStateId == 0
+@@ -7472,7 +7479,8 @@
+ 				0, 0, query.relSemanticScope(rootRelationId));
+ 		setUnrelatedPrefixRows(contextRelations, contextContributionRows, contextCount, factorRelationId);
+ 		costSession.estimate(factorRelationId, costContext, costEstimate);
+-		if (unavailableFactorWork(costEstimate, factorWork)) {
++		if (unavailableFactorWork(costEstimate, factorWork) && !(finiteNonNegative(factorWork)
++				&& rightInputUnrelatedToPrefix(contextRelations, contextCount, factorRelationId))) {
+ 			// This retained continuation is an actual dependent input. Its isolated winner cannot price the new frame.
+ 			budget.markUnavailableCostComparison();
+ 			return 0;
+@@ -7616,7 +7624,8 @@
+ 					prefixRelations, prefixCount, states.rows[stateId], states.costs[stateId],
+ 					states.rows[factorStateId], factorWork, candidateRows, states.evidenceStateIds[stateId],
+ 					winnerEvidenceStateId(factorWinnerId),
+-					iteratorProbeWork, joinEstimate, costEstimate);
++					iteratorProbeWork, joinEstimate, costEstimate,
++					rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factors[factorOrdinal]));
+ 			if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, factors[factorOrdinal])) {
+ 				dependentCost = Double.POSITIVE_INFINITY;
+ 			}
+@@ -8441,7 +8450,8 @@
+ 					totalCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
+ 							prefixRelations, prefixCount, currentRows, currentCost, factorRows, factorWork,
+ 							outputRows, currentEvidenceStateId, winnerEvidenceStateId(independentFactorWinnerId),
+-							iteratorProbeWork, joinEstimate, costEstimate);
++							iteratorProbeWork, joinEstimate, costEstimate,
++							rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factorRelationId));
+ 				} else {
+ 					joinEstimate.setRows(outputRows, totalCost);
+ 				}
+@@ -8924,7 +8934,8 @@
+ 									prefixRelations, prefixCount, states.rows(stateId), states.cost(stateId),
+ 									states.rows(factorStateId), factorWork, candidateRows,
+ 									states.evidenceStateId(stateId), winnerEvidenceStateId(factorWinnerId),
+-									iteratorProbeWork, joinEstimate, costEstimate);
++									iteratorProbeWork, joinEstimate, costEstimate,
++									rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factors[factorOrdinal]));
+ 							if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount,
+ 									factors[factorOrdinal])) {
+ 								dependentCost = Double.POSITIVE_INFINITY;
+@@ -9147,7 +9158,8 @@
+ 		double dependentCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
+ 				prefixRelations, prefixCount, states.rows(stateId), states.cost(stateId),
+ 				states.rows(factorStateId), factorWork, candidateRows, states.evidenceStateId(stateId),
+-				winnerEvidenceStateId(factorWinnerId), iteratorProbeWork, joinEstimate, costEstimate);
++				winnerEvidenceStateId(factorWinnerId), iteratorProbeWork, joinEstimate, costEstimate,
++				rightInputUnrelatedToPrefix(prefixRelations, prefixCount, factors[factorOrdinal]));
+ 		if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, factors[factorOrdinal])) {
+ 			dependentCost = Double.POSITIVE_INFINITY;
+ 		}
+@@ -9475,7 +9487,8 @@
+ 						states.rows(leftStateId), states.cost(leftStateId), contextualRightRows,
+ 						memo.winnerTotalCost(contextualRightWinnerId), contextualRows,
+ 						states.evidenceStateId(leftStateId), winnerEvidenceStateId(contextualRightWinnerId), 0.0d,
+-						joinEstimate, costEstimate);
++						joinEstimate, costEstimate,
++						rightInputUnrelatedToPrefix(leftRelations, prefixCount, rightRelations, 0, rightCount));
+ 				if (!PackedInputFrameScheduling.dependent(query, leftRelations, prefixCount, rightRelations, 0,
+ 						rightCount)) {
+ 					contextualCost = Double.POSITIVE_INFINITY;
+@@ -9949,7 +9962,8 @@
+ 							states.rows[leftStateId], states.costs[leftStateId], contextualRightRows,
+ 							memo.winnerTotalCost(contextualRightWinnerId), contextualRows,
+ 							states.evidenceStateIds[leftStateId], winnerEvidenceStateId(contextualRightWinnerId),
+-							0.0d, joinEstimate, costEstimate);
++							0.0d, joinEstimate, costEstimate,
++							rightInputUnrelatedToPrefix(prefixRelations, prefixCount, rightRelations, 0, rightCount));
+ 					if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, rightRelations, 0,
+ 							rightCount)) {
+ 						contextualCost = Double.POSITIVE_INFINITY;
+@@ -10593,7 +10607,8 @@
+ 						costPrefix, costPrefixCount, currentRows, currentCost,
+ 						selectedRowsByGroup[factorGroupId], factorWork, outputRows,
+ 						currentEvidenceStateId, winnerEvidenceStateId(factorWinnerId), iteratorProbeWork,
+-						joinEstimate, costEstimate);
++						joinEstimate, costEstimate,
++						rightInputUnrelatedToPrefix(costPrefix, costPrefixCount, factorRelationId));
+ 				if (finiteNonNegative(totalCost)) {
+ 					int physicalExpressionId = memo.addPhysicalAlternative(targetGroupId, PackedRelOp.JOIN, 0,
+ 							anyPropertyId, JOIN_IMPLEMENTATION,
+@@ -10788,7 +10803,8 @@
+ 						leftEvidenceStateId, rightEvidenceStateId, 0.0d, logicalEstimate)
+ 				: refinePhysicalJoinCandidate(implementation, leftRelations, leftCount,
+ 						leftRows, leftWork, rightRows, rightWork, outputRows,
+-						leftEvidenceStateId, rightEvidenceStateId, 0.0d, logicalEstimate, rightEstimate);
++						leftEvidenceStateId, rightEvidenceStateId, 0.0d, logicalEstimate, rightEstimate,
++						rightInputUnrelatedToPrefix(leftRelations, leftCount, rightRelationId));
+ 		copyEstimate(physicalJoinEstimate, logicalEstimate);
+ 		return totalCost;
+ 	}
+@@ -10819,10 +10835,19 @@
+ 			double leftRows, double leftWork, double rightRows, double rightWork, double outputRows,
+ 			int leftEvidenceStateId, int rightEvidenceStateId, double dependentProbeWork,
+ 			PackedCostEstimate logicalEstimate, PackedCostEstimate rightEstimate) {
++		return refinePhysicalJoinCandidate(implementation, prefixRelations, prefixCount, leftRows, leftWork,
++				rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId, dependentProbeWork,
++				logicalEstimate, rightEstimate, false);
++	}
++
++	private double refinePhysicalJoinCandidate(int implementation, int[] prefixRelations, int prefixCount,
++			double leftRows, double leftWork, double rightRows, double rightWork, double outputRows,
++			int leftEvidenceStateId, int rightEvidenceStateId, double dependentProbeWork,
++			PackedCostEstimate logicalEstimate, PackedCostEstimate rightEstimate, boolean rightUnrelatedToPrefix) {
+ 		double reopenMultiplier = dependentReopenMultiplier(leftRows, rightEstimate);
+ 		return refinePhysicalJoinCandidate(implementation, prefixRelations, prefixCount, leftRows, leftWork,
+ 				rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId, dependentProbeWork,
+-				logicalEstimate, reopenMultiplier, rightEstimate);
++				logicalEstimate, reopenMultiplier, rightEstimate, 0, 0, rightUnrelatedToPrefix);
+ 	}
+ 
+ 	private double refinePhysicalJoinCandidate(int implementation, int[] prefixRelations, int prefixCount,
+@@ -10840,7 +10865,7 @@
+ 			PackedCostEstimate logicalEstimate, double executionPartitions, PackedCostEstimate rightEstimate) {
+ 		return refinePhysicalJoinCandidate(implementation, prefixRelations, prefixCount, leftRows, leftWork,
+ 				rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId, dependentProbeWork,
+-				logicalEstimate, executionPartitions, rightEstimate, 0, 0);
++				logicalEstimate, executionPartitions, rightEstimate, 0, 0, false);
+ 	}
+ 
+ 	private double refineIndependentHashPhysicalCandidate(int[] prefixRelations, int prefixCount,
+@@ -10871,7 +10896,8 @@
+ 		}
+ 		return refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.INDEPENDENT_HASH, prefixRelations, prefixCount,
+ 				leftRows, leftWork, rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId,
+-				dependentProbeWork, logicalEstimate, executionPartitions, null, lookupMaskId, compatibilityMaskId);
++				dependentProbeWork, logicalEstimate, executionPartitions, null, lookupMaskId, compatibilityMaskId,
++				false);
+ 	}
+ 
+ 	private double refineIndependentHashPhysicalCandidate(int[] leftRelations, int leftCount,
+@@ -10912,7 +10938,29 @@
+ 		}
+ 		return refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.INDEPENDENT_HASH, leftRelations, leftCount,
+ 				leftRows, leftWork, rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId,
+-				dependentProbeWork, logicalEstimate, executionPartitions, null, lookupMaskId, compatibilityMaskId);
++				dependentProbeWork, logicalEstimate, executionPartitions, null, lookupMaskId, compatibilityMaskId,
++				false);
++	}
++
++	/**
++	 * A dependent iteration's right input is unrelated to its prefix when no prefix binding can reach it. Compared sets
++	 * (prefixMayChangeFactorInput): the possible outputs of every prefix relation against, for every right relation,
++	 * its possible outputs and its input contract - required, protected and nullable inputs (every variable it reads
++	 * from outside, including the reads of FILTER conditions and EXTENSION expressions anywhere inside it), independent
++	 * outputs and ordinary writes. An unknown output domain on either side counts as shared.
++	 */
++	private boolean rightInputUnrelatedToPrefix(int[] prefixRelations, int prefixCount, int rightRelationId) {
++		return !prefixMayChangeFactorInput(prefixRelations, prefixCount, rightRelationId);
++	}
++
++	private boolean rightInputUnrelatedToPrefix(int[] prefixRelations, int prefixCount, int[] rightRelations,
++			int rightOffset, int rightCount) {
++		for (int ordinal = 0; ordinal < rightCount; ordinal++) {
++			if (prefixMayChangeFactorInput(prefixRelations, prefixCount, rightRelations[rightOffset + ordinal])) {
++				return false;
++			}
++		}
++		return rightCount > 0;
+ 	}
+ 
+ 	private int prefixBindingMask(int[] prefixRelations, int prefixCount, boolean assured) {
+@@ -10933,20 +10981,32 @@
+ 			double leftRows, double leftWork, double rightRows, double rightWork, double outputRows,
+ 			int leftEvidenceStateId, int rightEvidenceStateId, double dependentProbeWork,
+ 			PackedCostEstimate logicalEstimate, double executionPartitions, PackedCostEstimate rightEstimate,
+-			int hashLookupMaskId, int hashCompatibilityMaskId) {
++			int hashLookupMaskId, int hashCompatibilityMaskId, boolean rightUnrelatedToPrefix) {
+ 		int expectedRightFrame = memo.matchesCostInputFrame(activeFactorInputFrame, activeFactorInputContext)
+ 				&& memo.matchesCostInputLeft(activeFactorInputFrame, prefixRelations, prefixCount,
+ 						leftRows, leftEvidenceStateId) ? activeFactorInputFrame : 0;
+ 		int expectedRightSource = activeFactorSourceCompletion;
+ 		copyEstimate(logicalEstimate, physicalJoinEstimate);
++		boolean unrelatedRightPrice = false;
+ 		if (implementation == PackedPhysicalJoinCosting.DEPENDENT_ITERATION
+ 				&& (!finiteNonNegative(rightWork) || unavailableFactorWork(rightEstimate, rightWork))) {
++			if (!rightUnrelatedToPrefix || !finiteNonNegative(rightWork)) {
++				/*
++				 * No comparable price exists. rightWork is the work this candidate repeats per left binding, so a known
++				 * event objective cannot stand in for an unknown rightWork. An independent alternative may still be
++				 * priced.
++				 */
++				budget.markUnavailableCostComparison();
++				return Double.NaN;
++			}
+ 			/*
+-			 * No comparable price exists. rightWork is the work this candidate repeats per left binding, so a known
+-			 * event objective cannot stand in for an unknown rightWork. An independent alternative may still be priced.
++			 * The right input reads and writes no binding its prefix can produce, so every invocation evaluates the
++			 * same standalone input: its finite standalone price applies to each invocation and repeats once per left
++			 * row, plus the dependent-iteration overheads below (probe work per invocation and the join's local
++			 * objective).
+ 			 */
+-			budget.markUnavailableCostComparison();
+-			return Double.NaN;
++			unrelatedRightPrice = true;
++			executionPartitions = Math.max(1.0d, leftRows);
+ 		}
+ 		if (logicalEstimate.hasComponentOutputRows()) {
+ 			physicalJoinEstimate.setComponentOutputRowsPreservingPhysicalCost(outputRows);
+@@ -10959,6 +11019,10 @@
+ 		double effectiveDependentProbeWork = dependentProbeWork;
+ 		if (implementation == PackedPhysicalJoinCosting.INDEPENDENT_HASH) {
+ 			effectiveRightWork = saturatedMultiply(rightWork, executionPartitions);
++		} else if (unrelatedRightPrice) {
++			effectiveRightWork = saturatedMultiply(rightWork, executionPartitions);
++			effectiveDependentProbeWork = saturatedMultiply(dependentProbeWork, executionPartitions);
++			resetDependentReopenComponents(rightWork);
+ 		} else if (executionPartitions > 1.0d) {
+ 			effectiveRightWork = dependentReopenWork(rightEstimate, rightWork, executionPartitions);
+ 			effectiveDependentProbeWork = saturatedMultiply(dependentProbeWork, executionPartitions);
+@@ -11002,6 +11066,9 @@
+ 					0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+ 			physicalJoinEstimate.putPlannedStringMetric("optimizer.dependentCostSource",
+ 					"inherited-prefix");
++		}
++		if (unrelatedRightPrice) {
++			physicalJoinEstimate.putPlannedStringMetric("optimizer.dependentRightPrice", "unrelated-to-prefix");
+ 		}
+ 		physicalJoinEstimate.setPlannerRightExecution(expectedRightFrame, expectedRightSource, implementation,
+ 				executionPartitions);
+@@ -11742,7 +11809,8 @@
+ 			double dependentCost = refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION,
+ 					retainedPrefixRelations, retainedPrefixCount, currentRows, currentCost, baseRows, factorWork,
+ 					outputRows, currentEvidenceStateId, winnerEvidenceStateId(candidateWinnerId),
+-					iteratorProbeWork, joinEstimate, costEstimate);
++					iteratorProbeWork, joinEstimate, costEstimate,
++					rightInputUnrelatedToPrefix(retainedPrefixRelations, retainedPrefixCount, candidateRelationId));
+ 			double hashCost = refineIndependentHashCandidate(retainedPrefixRelations, retainedPrefixCount,
+ 					candidateRelationId, currentRows, currentCost, currentEvidenceStateId, candidateWinnerId,
+ 					costEstimate, 1.0d);
+--- a/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedUnrelatedRightDependentIterationTest.java
++++ b/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedUnrelatedRightDependentIterationTest.java
+@@ -0,0 +1,201 @@
++/*******************************************************************************
++ * Copyright (c) 2026 Eclipse RDF4J contributors.
++ *
++ * All rights reserved. This program and the accompanying materials
++ * are made available under the terms of the Eclipse Distribution License v1.0
++ * which accompanies this distribution, and is available at
++ * http://www.eclipse.org/org/documents/edl-v10.php.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ *******************************************************************************/
++// Some portions generated by Claude
++package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
++import org.eclipse.rdf4j.query.algebra.Compare;
++import org.eclipse.rdf4j.query.algebra.Filter;
++import org.eclipse.rdf4j.query.algebra.Join;
++import org.eclipse.rdf4j.query.algebra.StatementPattern;
++import org.eclipse.rdf4j.query.algebra.TupleExpr;
++import org.eclipse.rdf4j.query.algebra.Var;
++import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
++import org.junit.jupiter.api.Test;
++
++/**
++ * A dependent iteration whose right input reads and writes no binding of its prefix evaluates the same input on every
++ * invocation, so the right input's finite price applies to each of them. The provider below prices a pattern in
++ * isolation and when the prefix binds its subject, but reports unknown work for any other prefix (it cannot tell an
++ * unrelated prefix from one that changes its input). The planner must then price the dependent iteration over an
++ * unrelated right input from its standalone price by the existing dependent-iteration formula, and keep it unpriced
++ * when any binding is shared - including a prefix binding read only by a FILTER nested in the right input, which the
++ * compared sets (the right input's input contract) must expose.
++ */
++class PackedUnrelatedRightDependentIterationTest {
++
++	private static final SimpleValueFactory VALUES = SimpleValueFactory.getInstance();
++
++	@Test
++	void unrelatedRightInputRepeatsItsStandalonePricePerPrefixRow() {
++		Join prefix = prefix();
++		StatementPattern right = pattern("other", "urn:c", "w");
++
++		// Written with the unrelated pattern first, so only join enumeration can reach "prefix, then right".
++		PackedPlanQualityAlternative dependent = pricedDependentAlternative(new Join(right, prefix));
++		assertNotNull(dependent, "the dependent iteration over the unrelated right input must be priced");
++
++		PackedPlanningResult standalonePrefix = optimize(prefix);
++		double prefixPrice = standalonePrefix.totalPrice().orElseThrow();
++		double prefixRows = standalonePrefix.outputRows();
++		double rightPrice = optimize(right).totalPrice().orElseThrow();
++		double joinRows = prefixRows * 100.0d;
++		assertEquals(prefixPrice + prefixRows * rightPrice + joinRows, dependent.estimatedCost(), 1.0e-9,
++				() -> "prefix price + prefix rows x standalone right price + emitted join rows; prefix=" + prefixPrice
++						+ " rows=" + prefixRows + " right=" + rightPrice);
++		assertEquals("unrelated-to-prefix",
++				dependent.plan().getStringMetricPlanned("optimizer.dependentRightPrice"));
++	}
++
++	@Test
++	void sharedVariableKeepsTheDependentCandidateUnpriced() {
++		PackedPlanQualityAlternative dependent = pricedDependentAlternative(
++				new Join(pattern("other", "urn:c", "z"), prefix()));
++
++		assertNull(dependent,
++				() -> "the right input reads the prefix's ?z, so it cannot reuse its standalone price: " + dependent);
++	}
++
++	@Test
++	void prefixVariableReadOnlyByANestedFilterMakesTheRightInputRelated() {
++		Filter readsPrefix = new Filter(pattern("other", "urn:c", "w"),
++				new Compare(Var.of("w"), Var.of("y"), Compare.CompareOp.NE));
++		Filter readsOnlyItself = new Filter(pattern("other", "urn:c", "w"),
++				new Compare(Var.of("w"), Var.of("other"), Compare.CompareOp.NE));
++		PackedQuery query = PackedQueryCodec.encodeForPlanning(new Join(prefix(), readsPrefix));
++		int[] prefixRelations = { relation(query, "urn:a"), relation(query, "urn:b") };
++		int readingFilter = filterOver(query);
++		int prefixOutputs = query.unionMasks(query.relOutputMaskId(prefixRelations[0]),
++				query.relOutputMaskId(prefixRelations[1]));
++		assertFalse(query.masksIntersect(prefixOutputs, query.relOutputMaskId(readingFilter)),
++				"fixture: the filtered input produces no prefix binding, so it only looks disconnected");
++		assertTrue(enumerator(query).prefixMayChangeFactorInput(prefixRelations, 2, readingFilter),
++				"the nested FILTER reads the prefix's ?y: the right input's input contract shares it");
++
++		PackedQuery unrelated = PackedQueryCodec.encodeForPlanning(new Join(prefix(), readsOnlyItself));
++		int[] unrelatedPrefix = { relation(unrelated, "urn:a"), relation(unrelated, "urn:b") };
++		assertFalse(enumerator(unrelated).prefixMayChangeFactorInput(unrelatedPrefix, 2, filterOver(unrelated)),
++				"a FILTER over the input's own bindings leaves it unrelated");
++	}
++
++	private static int relation(PackedQuery query, String predicate) {
++		for (int relationId = 1; relationId <= query.relationCount(); relationId++) {
++			if (query.relOperator(relationId) == PackedRelOp.STATEMENT_PATTERN
++					&& predicate
++							.equals(new PackedQueryView(query).statementPatternValue(relationId, 1).stringValue())) {
++				return relationId;
++			}
++		}
++		throw new AssertionError("no pattern " + predicate);
++	}
++
++	private static int filterOver(PackedQuery query) {
++		for (int relationId = 1; relationId <= query.relationCount(); relationId++) {
++			if (query.relOperator(relationId) == PackedRelOp.FILTER) {
++				return relationId;
++			}
++		}
++		throw new AssertionError("no filter");
++	}
++
++	private static PackedJoinEnumerator enumerator(PackedQuery query) {
++		int relationCount = query.relationCount();
++		PackedMemo memo = new PackedMemo(query, query.symbolCount(), relationCount, relationCount, 4, relationCount,
++				relationCount * 2);
++		PackedIncumbentSearch incumbent = new PackedIncumbentSearch(query, memo,
++				new PackedSearchBudget(Long.MAX_VALUE, Long.MAX_VALUE), false, model());
++		incumbent.build();
++		return new PackedJoinEnumerator(query, memo, incumbent.selectedRowsByGroup(),
++				new PackedSearchBudget(Long.MAX_VALUE, Long.MAX_VALUE), model());
++	}
++
++	/** Two connected patterns whose dependent join the provider can price (the prefix binds the second's subject). */
++	private static Join prefix() {
++		return new Join(pattern("x", "urn:a", "y"), pattern("x", "urn:b", "z"));
++	}
++
++	private static StatementPattern pattern(String subject, String predicate, String object) {
++		return new StatementPattern(Var.of(subject), Var.of(predicate.substring(4) + "Predicate",
++				VALUES.createIRI(predicate), true, true), Var.of(object));
++	}
++
++	private static PackedCostModel model() {
++		return new PackedCostModel() {
++			@Override
++			public double estimateRows(PackedQueryView query, int relationId) {
++				if (!query.isStatementPattern(relationId)) {
++					return Double.NaN;
++				}
++				return switch (query.statementPatternValue(relationId, 1).stringValue()) {
++				case "urn:a" -> 2.0d;
++				case "urn:b" -> 3.0d;
++				default -> 100.0d;
++				};
++			}
++
++			@Override
++			public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
++					PackedCostEstimate output) {
++				if (!query.isStatementPattern(relationId)) {
++					return;
++				}
++				double rows = estimateRows(query, relationId);
++				if (context.prefixRelationCount() == 0) {
++					output.setRows(rows, rows);
++					output.setLocalPhysicalCost(rows, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d);
++					return;
++				}
++				if (query.prefixBindsStatementComponent(context, relationId, 0)) {
++					double invocations = Math.max(1.0d, context.prefixRows());
++					output.setContextualRows(invocations, invocations);
++					output.setLocalPhysicalCost(invocations, 0.0d, invocations, 0.0d, 0.0d, 0.0d, 0.0d,
++							invocations, 0.0d, 0.0d);
++					output.setInvocations(invocations);
++					return;
++				}
++				// Any other prefix: the provider cannot tell whether it changes the pattern's input.
++				output.setRows(rows, Double.NaN);
++			}
++		};
++	}
++
++	private static PackedPlanningResult optimize(TupleExpr expression) {
++		return PackedCascadesPlanner.optimize(expression.clone(), OptimizationGoal.root(), model());
++	}
++
++	private static boolean readsPredicate(TupleExpr input, String predicate) {
++		TupleExpr pattern = input instanceof Filter filter ? filter.getArg() : input;
++		return pattern instanceof StatementPattern statement
++				&& predicate.equals(statement.getPredicateVar().getValue().stringValue());
++	}
++
++	/** The priced audit alternative "two-pattern prefix, then the urn:c input by dependent iteration", or null. */
++	private static PackedPlanQualityAlternative pricedDependentAlternative(Join source) {
++		PackedPlanQualityAuditResult audit = PackedCascadesPlanner.auditPlanQuality(source,
++				OptimizationGoal.root(), model(), null, 100, PackedPlannerLimits.unbounded());
++		for (PackedPlanQualityAlternative alternative : audit.alternatives()) {
++			TupleExpr plan = alternative.plan();
++			if (plan instanceof Join join && join.getLeftArg() instanceof Join && readsPredicate(join.getRightArg(),
++					"urn:c") && alternative.priceAvailable()
++					&& "dependent-iteration".equals(
++							plan.getStringMetricPlanned("optimizer.physicalJoinImplementation"))) {
++				return alternative;
++			}
++		}
++		return null;
++	}
++}

@@ -98,7 +98,7 @@ final class PreparedLmdbValue {
 	record Proof(Generation generation, LmdbValue.InternalIdentity identity) {
 	}
 
-	interface Prepared extends LmdbValue {
+	sealed interface Prepared extends LmdbValue permits PreparedIRI, PreparedBNode, PreparedLiteral, PreparedTriple {
 		State state();
 
 		@Override

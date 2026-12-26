@@ -255,17 +255,20 @@ public final class KernelRuntime {
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
 		private static final EventType USAGE = EventType.getEventType(AggregateMemoryUsage.class);
+		private final LmdbQueryMemoryManager.AggregateReservation managed;
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
-		private final boolean completedResult;
 		private final String owner;
 		private final boolean observeUsage;
-		private LmdbQueryMemoryManager.Reservation reservation;
-		private long peakBytes;
-		private boolean closed;
+		/** Advisory telemetry only; a racing worker may publish a slightly lower peak. */
+		private volatile long peakBytes;
+		/** Legacy unbounded callers have no manager state; a volatile terminal bit is sufficient. */
+		private volatile boolean closed;
 
 		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult, String owner) {
+			managed = ledger == null ? null
+					: completedResult ? ledger.openCompletedResultAggregateReservation()
+							: ledger.openAggregateReservation();
 			this.ledger = ledger;
-			this.completedResult = completedResult;
 			this.owner = owner;
 			this.observeUsage = ledger != null && USAGE.isEnabled();
 		}
@@ -292,8 +295,8 @@ public final class KernelRuntime {
 		/** Register optional state charged to this kernel activation for eviction by its query ledger. */
 		@InternalUseOnly
 		public void evictCacheOnPressure(LongSupplier discard) {
-			if (reservation != null) {
-				reservation.evictCacheOnPressure(discard);
+			if (managed != null) {
+				managed.evictCacheOnPressure(discard);
 			}
 		}
 
@@ -303,14 +306,14 @@ public final class KernelRuntime {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("allocation size must not be negative");
 			}
-			if (closed || ledger == null) {
+			if (managed == null) {
 				return !closed;
 			}
-			if (reservation == null || !reservation.tryGrowIfAvailable(bytes)) {
+			if (!managed.tryGrowIfAvailable(bytes)) {
 				return false;
 			}
 			if (observeUsage) {
-				peakBytes = Math.max(peakBytes, reservation.bytes());
+				peakBytes = Math.max(peakBytes, managed.bytes());
 			}
 			return true;
 		}
@@ -330,28 +333,15 @@ public final class KernelRuntime {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("allocation size must not be negative");
 			}
-			if (closed) {
-				return false;
+			if (managed == null) {
+				return !closed;
 			}
-			if (bytes == 0L) {
-				return true;
-			}
-			if (ledger == null) {
-				return true;
-			}
-			boolean admitted;
-			if (reservation == null) {
-				reservation = onlyAvailable ? ledger.reserveIfAvailable(bytes)
-						: completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
-				admitted = reservation != null;
-			} else {
-				admitted = onlyAvailable ? reservation.tryGrowIfAvailable(bytes) : reservation.tryGrow(bytes);
-			}
+			boolean admitted = onlyAvailable ? managed.tryReserveIfAvailable(bytes) : managed.tryReserve(bytes);
 			if (admitted) {
 				if (observeUsage) {
-					peakBytes = Math.max(peakBytes, reservation.bytes());
+					peakBytes = Math.max(peakBytes, managed.bytes());
 				}
-			} else {
+			} else if (bytes != 0L && !closed) {
 				recordRefusal(bytes);
 			}
 			return admitted;
@@ -362,7 +352,7 @@ public final class KernelRuntime {
 			if (event.isEnabled()) {
 				event.owner = owner;
 				event.requestedBytes = bytes;
-				event.ownerBytes = reservation == null ? 0L : reservation.bytes();
+				event.ownerBytes = managed.bytes();
 				event.queryBytes = ledger.usedBytes();
 				event.regularRemainingBytes = ledger.regularRemainingBytes();
 				event.commit();
@@ -374,12 +364,8 @@ public final class KernelRuntime {
 			if (bytes < 0L) {
 				throw new IllegalArgumentException("released size must not be negative");
 			}
-			if (bytes > 0L && ledger != null && reservation != null && !closed) {
-				reservation.release(bytes);
-				if (reservation.bytes() == 0L) {
-					reservation.close();
-					reservation = null;
-				}
+			if (managed != null) {
+				managed.release(bytes);
 			}
 		}
 
@@ -389,19 +375,17 @@ public final class KernelRuntime {
 				return;
 			}
 			closed = true;
-			LmdbQueryMemoryManager.Reservation owned = reservation;
-			reservation = null;
-			try {
-				if (peakBytes != 0L) {
-					AggregateMemoryUsage event = new AggregateMemoryUsage();
-					event.owner = owner;
-					event.liveBytes = owned == null ? 0L : owned.bytes();
-					event.peakBytes = peakBytes;
-					event.commit();
-				}
-			} finally {
-				if (owned != null) {
-					owned.close();
+			if (managed != null) {
+				try {
+					if (peakBytes != 0L) {
+						AggregateMemoryUsage event = new AggregateMemoryUsage();
+						event.owner = owner;
+						event.liveBytes = managed.bytes();
+						event.peakBytes = peakBytes;
+						event.commit();
+					}
+				} finally {
+					managed.close();
 				}
 			}
 		}
@@ -923,7 +907,8 @@ public final class KernelRuntime {
 	public static boolean testDateCompare(long candidate, long constant, int op, boolean constantOnLeft,
 			boolean checkBound, KernelHooks hooks, int filterId) {
 		if (candidate == -1L) {
-			return !checkBound && hooks.testFilter(filterId, candidate, -1L, -1L);
+			return checkBound ? recordFilterDecision(hooks, filterId, false)
+					: hooks.testFilter(filterId, candidate, -1L, -1L);
 		}
 		if (ValueIds.getIdType(candidate) == ValueIds.T_DATE && ValueIds.getIdType(constant) == ValueIds.T_DATE) {
 			long candidatePayload = ValueIds.getValue(candidate);
@@ -935,10 +920,15 @@ public final class KernelRuntime {
 				if (constantOnLeft) {
 					comparison = -comparison;
 				}
-				return compareResult(comparison, op);
+				return recordFilterDecision(hooks, filterId, compareResult(comparison, op));
 			}
 		}
 		return hooks.testFilter(filterId, candidate, -1L, -1L);
+	}
+
+	private static boolean recordFilterDecision(KernelHooks hooks, int filterId, boolean accepted) {
+		hooks.recordFilterDecision(filterId, accepted);
+		return accepted;
 	}
 
 	private static int dateKey(long payload) {
@@ -955,14 +945,14 @@ public final class KernelRuntime {
 	public static boolean testOrderedCompare(long candidate, long constant, int op, boolean constantOnLeft,
 			KernelHooks hooks, int filterId) {
 		if (candidate == -1L) {
-			return false;
+			return recordFilterDecision(hooks, filterId, false);
 		}
 		if (ValueIds.isOrderedInteger(candidate) && ValueIds.isOrderedInteger(constant)) {
 			int comparison = ValueIds.compareOrderedIntegers(candidate, constant);
 			if (constantOnLeft) {
 				comparison = -comparison;
 			}
-			return compareResult(comparison, op);
+			return recordFilterDecision(hooks, filterId, compareResult(comparison, op));
 		}
 		return hooks.testFilter(filterId, candidate, -1L, -1L);
 	}

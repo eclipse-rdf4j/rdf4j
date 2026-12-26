@@ -212,12 +212,15 @@ class LmdbNativeParallelNodeDomainIntersectionTest {
 		long parallelRunsBefore = parallelBefore.get();
 		List<BindingSet> results;
 		try {
-			results = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
+			List<BindingSet> produced = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
 					new NativeLmdbQuerySource.NativeAdjacency[0],
 					LmdbNativeKernelBindings.VariablePredicateViews.NONE,
 					new NativeLmdbQuerySource.NodeDomainIntersection[] { rootView },
 					null, domains, SlotPlan.singleton(), row, emitter, telemetry,
 					LmdbNativeParallelNodeDomainIntersectionTest::compiledKernel);
+			// The result list replays rows through the execution context's memory ledger; drain it before the
+			// context is closed.
+			results = produced == null ? null : List.copyOf(produced);
 		} finally {
 			row.closeDecodedInputs();
 			source.executionContext().close();

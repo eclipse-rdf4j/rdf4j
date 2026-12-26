@@ -185,6 +185,50 @@
       }
     },
     {
+      "id": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "name": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "version": "UNKNOWN",
+      "source": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer-page.js",
+      "reason": "Manual evidence required for: Missing or unknown license declaration; No complete license text found in local evidence; Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory",
+      "declaredLicenses": [],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "Missing or unknown license declaration",
+        "No complete license text found in local evidence",
+        "Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "javascript:tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "name": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "version": "UNKNOWN",
+      "source": "tools/workbench/src/main/frontend/static/scripts/query-plan-explorer.js",
+      "reason": "Manual evidence required for: Missing or unknown license declaration; No complete license text found in local evidence; Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory",
+      "declaredLicenses": [],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "Missing or unknown license declaration",
+        "No complete license text found in local evidence",
+        "Uncatalogued JavaScript: supply version, provenance, and complete license evidence in manual inventory"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [],
+        "existingDocuments": []
+      }
+    },
+    {
       "id": "maven:at.yawk.lz4:lz4-java:1.11.4",
       "name": "at.yawk.lz4:lz4-java",
       "version": "1.11.4",
@@ -1808,6 +1852,38 @@
           {
             "name": "Apache-2.0",
             "url": "https://www.apache.org/licenses/LICENSE-2.0"
+          }
+        ],
+        "existingDocuments": []
+      }
+    },
+    {
+      "id": "maven:it.unimi.dsi:fastutil:8.5.18",
+      "name": "it.unimi.dsi:fastutil",
+      "version": "8.5.18",
+      "source": "fastutil-8.5.18.jar",
+      "reason": "Manual evidence required for: No complete license text found in local evidence",
+      "declaredLicenses": [
+        "Apache License, Version 2.0"
+      ],
+      "attribution": [],
+      "documents": [],
+      "unresolved": [
+        "No complete license text found in local evidence"
+      ],
+      "discoveryEvidence": {
+        "artifacts": [
+          {
+            "source": "fastutil-8.5.18.jar",
+            "sha256": "9094ae67d01d0ad246f886f11ad557fc2e79c72cbf3feed83e1512a8ae90a74a"
+          }
+        ],
+        "installations": [],
+        "nativePayloads": [],
+        "licenseMetadata": [
+          {
+            "name": "Apache License, Version 2.0",
+            "url": "http://www.apache.org/licenses/LICENSE-2.0.html"
           }
         ],
         "existingDocuments": []

@@ -120,4 +120,9 @@ public class ExtendedEvaluationStrategy extends StrictEvaluationStrategy {
 			throws QueryEvaluationException {
 		return prepareTupleFunction(expr, context, tupleFuncRegistry);
 	}
+
+	@Override
+	boolean marksTupleFunctionResultsLocal() {
+		return false;
+	}
 }

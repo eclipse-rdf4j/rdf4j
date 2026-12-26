@@ -119,8 +119,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 				return EmptyCursor.INSTANCE;
 			}
 			long identity = subj != UNKNOWN ? subj : obj;
-			boolean requiresMembership = requiresNodeMembership(subj != UNKNOWN, obj != UNKNOWN);
-			if (requiresMembership && !isGraphNode(row, identity)) {
+			if (!allowsIdentity(row, subj, obj)) {
 				return EmptyCursor.INSTANCE;
 			}
 			return new ZeroLengthIdentityCursor(row, subjSlot, subj != UNKNOWN ? subj : identity,
@@ -141,6 +140,11 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			CANONICAL_SCAN_OPENS.incrementAndGet();
 		}
 		return new ZeroLengthNodeCursor(row, this, canonicalNodes);
+	}
+
+	boolean allowsIdentity(RowState row, long subject, long object) throws IOException {
+		return !requiresNodeMembership(subject != UNKNOWN, object != UNKNOWN)
+				|| isGraphNode(row, subject != UNKNOWN ? subject : object);
 	}
 
 	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */

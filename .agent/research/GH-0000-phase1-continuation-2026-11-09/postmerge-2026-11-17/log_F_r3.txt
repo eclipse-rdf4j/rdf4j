@@ -1,0 +1,499 @@
+Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)
+Maven home: /opt/homebrew/Cellar/maven/3.10.0/libexec
+Java version: 27.0.1, vendor: Azul Systems, Inc., runtime: /Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu
+Default locale: en_US, platform encoding: UTF-8, time zone: Europe/Oslo
+OS name: "mac os x", version: "26.7.2", arch: "aarch64", family: "mac"
+[INFO] Scanning for projects...
+[INFO] Loaded 24472 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[INFO] Loaded 64 auto-discovered prefixes for remote repository apache.snapshots (prefixes-apache.snapshots.txt)
+[INFO] 
+[INFO] -----------------< org.eclipse.rdf4j:rdf4j-sail-lmdb >------------------
+[INFO] Building RDF4J: LmdbStore 6.2.0-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-maven-3) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-logging-dependencies) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-javaee-provided) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-ban-duplicate-classes) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.codehaus.mojo.extraenforcer.dependencies.BanDuplicateClasses passed
+[INFO] 
+[INFO] --- properties:1.3.1:write-project-properties (default) @ rdf4j-sail-lmdb ---
+[INFO] 
+[INFO] --- resources:3.5.0:resources (default-resources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 1 resource from src/main/resources to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[INFO] 
+[INFO] --- spotless:3.10.4:apply (spotless-apply) @ rdf4j-sail-lmdb ---
+[INFO] Spotless apply skipped
+[INFO] 
+[INFO] --- compiler:3.16.0:compile (default-compile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 879 source files with javac [debug release 25] to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[53,38] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[68,32] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[79,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[91,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[493,54] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[18,16] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[28,22] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[70,47] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[72,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[96,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[101,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[106,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[117,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[133,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[149,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[154,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[163,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[497,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[501,65] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,78] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[34,39] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[36,35] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use or override a deprecated API.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:deprecation for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Recompile with -Xlint:removal for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use unchecked or unsafe operations.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- bundle:6.2.0:manifest (generate-osgi-manifest) @ rdf4j-sail-lmdb ---
+[INFO] Writing manifest: /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes/META-INF/MANIFEST.MF
+[INFO] 
+[INFO] --- properties:1.3.1:set-system-properties (capture-test-reactor-concurrency) @ rdf4j-sail-lmdb ---
+[INFO] Set 1 system property
+[INFO] 
+[INFO] --- resources:3.5.0:testResources (default-testResources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 330 resources from src/test/resources to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] 
+[INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed dependency.
+[INFO] Compiling 1816 source files with javac [debug release 25] to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Some input files use or override a deprecated API.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Recompile with -Xlint:deprecation for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Recompile with -Xlint:removal for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Some input files use unchecked or unsafe operations.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- antrun:3.2.0:run (prepare-test-fork-directories) @ rdf4j-sail-lmdb ---
+[INFO] Executing tasks
+[INFO] Executed tasks
+[INFO] 
+[INFO] --- dependency:3.11.0:copy (stage-workspace-mockito-javaagent) @ rdf4j-sail-lmdb ---
+[INFO] org.mockito:mockito-core:5.24.0:jar already exists in /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-agents
+[INFO] 
+[INFO] --- surefire:3.6.1:test (default-test) @ rdf4j-sail-lmdb ---
+[INFO] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[WARNING] The system property java.io.tmpdir is configured twice! The property appears in <argLine/> and any of <systemPropertyVariables/>, <systemProperties/> or user property.
+[INFO] 
+[INFO] -------------------------------------------------------
+[INFO]  T E S T S
+[INFO] -------------------------------------------------------
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x0000010001415c00 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x00000f80013a3800 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+[ERROR] Tests run: 24, Failures: 7, Errors: 0, Skipped: 0, Time elapsed: 61.85 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[3] -- Time elapsed: 5.696 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(LmdbGenericActualSourceFilterAdmissionTest.java:157)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.exhaustedActualGenericSourceTrainsTheSameStoresQualifiedEstimate -- Time elapsed: 0.554 s <<< FAILURE!
+java.lang.AssertionError: 
+[new store-owned service receives the compiled prebound observation] 
+Expecting actual:
+  0
+to be greater than:
+  0
+
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.exhaustedActualGenericSourceTrainsTheSameStoresQualifiedEstimate(LmdbGenericActualSourceFilterAdmissionTest.java:118)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence -- Time elapsed: 0.467 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting actual:
+  HEURISTIC
+to be in:
+  [LEARNED_FILTER, LEARNED_TEMPLATE, LEARNED_PATTERN]
+
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.assertLearned(LmdbGenericActualSourceFilterAdmissionTest.java:418)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence(LmdbGenericActualSourceFilterAdmissionTest.java:604)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.nextActualExplicitFactorySourceReusesOnlyItsOwnReadIdentity -- Time elapsed: 0.396 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting actual:
+  HEURISTIC
+to be in:
+  [LEARNED_FILTER, LEARNED_TEMPLATE, LEARNED_PATTERN]
+
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.assertLearned(LmdbGenericActualSourceFilterAdmissionTest.java:418)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.nextActualExplicitFactorySourceReusesOnlyItsOwnReadIdentity(LmdbGenericActualSourceFilterAdmissionTest.java:555)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.unrelatedActualRequestInputDoesNotDisableQualifiedLearning -- Time elapsed: 0.434 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.unrelatedActualRequestInputDoesNotDisableQualifiedLearning(LmdbGenericActualSourceFilterAdmissionTest.java:592)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[1] -- Time elapsed: 0.583 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(LmdbGenericActualSourceFilterAdmissionTest.java:196)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[3] -- Time elapsed: 0.369 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.compile(LmdbGenericActualSourceFilterAdmissionTest.java:337)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(LmdbGenericActualSourceFilterAdmissionTest.java:196)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest
+[ERROR] Tests run: 16, Failures: 3, Errors: 1, Skipped: 0, Time elapsed: 7.335 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[3] -- Time elapsed: 0.332 s <<< ERROR!
+java.lang.NullPointerException: Cannot invoke "org.eclipse.rdf4j.sail.lmdb.LmdbOperatorFeedbackStats.reset()" because the return value of "org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.feedback()" is null
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain(LmdbGenericPreboundLearnedFilterCompositionTest.java:172)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate -- Time elapsed: 0.451 s <<< FAILURE!
+java.lang.AssertionError: actual unmodified OFF source needs a FILTER-only contract
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.lambda$compile$1(LmdbGenericPreboundLearnedFilterCompositionTest.java:336)
+	at java.base/java.util.Optional.orElseThrow(Optional.java:407)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.compile(LmdbGenericPreboundLearnedFilterCompositionTest.java:336)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate(LmdbGenericPreboundLearnedFilterCompositionTest.java:106)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[1] -- Time elapsed: 0.305 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.compile(LmdbGenericPreboundLearnedFilterCompositionTest.java:327)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(LmdbGenericPreboundLearnedFilterCompositionTest.java:199)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[3] -- Time elapsed: 0.358 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.compile(LmdbGenericPreboundLearnedFilterCompositionTest.java:327)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust(LmdbGenericPreboundLearnedFilterCompositionTest.java:199)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+[ERROR] Tests run: 28, Failures: 5, Errors: 1, Skipped: 0, Time elapsed: 49.74 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(Path) -- Time elapsed: 0.596 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: A fresh explicit rebuild must scan both statements after the captured scope closes ==> expected: <2> but was: <0>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:705)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication(LmdbEstimatorPublicationAdmissionTest.java:845)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path) -- Time elapsed: 5.466 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: The holder's borrowed source read must acquire the native guard ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(LmdbEstimatorPublicationAdmissionTest.java:379)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path) -- Time elapsed: 0.197 s <<< ERROR!
+org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSourceException: org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.deferredEstimatorStatementSource(LmdbSailStore.java:8934)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$GuardedEstimatorStatementSource.getStatements(LmdbSailStore.java:8804)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(LmdbEstimatorPublicationAdmissionTest.java:1002)
+Caused by: org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+	... 3 more
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[1] -- Time elapsed: 5.217 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[2] -- Time elapsed: 6.543 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(RebuildMode, Path)[3] -- Time elapsed: 6.390 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds(LmdbEstimatorPublicationAdmissionTest.java:151)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbLazyNamespaceTest
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 16.85 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbLazyNamespaceTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbPredicateObjectDomainIndexTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 14.52 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbPredicateObjectDomainIndexTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDistinctDemandQuoteTest
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 14.68 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDistinctDemandQuoteTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeOffersLifecycleTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.683 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeOffersLifecycleTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbTypeMatrixTest
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+
+Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "LmdbValueCleanup"
+[INFO] Tests run: 24, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 173.3 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbTypeMatrixTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest
+[ERROR] Tests run: 24, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 39.71 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(int, File)[1] -- Time elapsed: 0.361 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: composing an authenticated tree must inspect each leaf at most once: leaves=16, inspections=32 ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(LmdbPhysicalReadCompositionTest.java:87)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(int, File)[2] -- Time elapsed: 0.537 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: composing an authenticated tree must inspect each leaf at most once: leaves=64, inspections=128 ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly(LmdbPhysicalReadCompositionTest.java:87)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 554.2 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.testRandomLoadManyRepositoriesInParallel -- Time elapsed: 553.9 s <<< ERROR!
+java.util.concurrent.ExecutionException: java.util.concurrent.ExecutionException: java.lang.OutOfMemoryError: Java heap space
+	at java.base/java.util.concurrent.FutureTask.report(FutureTask.java:124)
+	at java.base/java.util.concurrent.FutureTask.get(FutureTask.java:193)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.testRandomLoadManyRepositoriesInParallel(LmdbStoreMultiRepoTest.java:134)
+	Suppressed: java.lang.AssertionError: Scheduled reader tasks failed 2 time(s)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.testRandomLoadManyRepositoriesInParallel(LmdbStoreMultiRepoTest.java:150)
+		Suppressed: java.lang.RuntimeException: Repository 0: Error checking size
+			at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.lambda$testRandomLoadManyRepositoriesInParallel$2(LmdbStoreMultiRepoTest.java:98)
+		Caused by: java.lang.IllegalArgumentException: Self-suppression not permitted
+			at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1101)
+			at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.lambda$testRandomLoadManyRepositoriesInParallel$2(LmdbStoreMultiRepoTest.java:91)
+		Caused by: java.lang.OutOfMemoryError: Java heap space
+		Suppressed: java.lang.RuntimeException: Repository 99: Error checking size
+			at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.lambda$testRandomLoadManyRepositoriesInParallel$2(LmdbStoreMultiRepoTest.java:98)
+		Caused by: java.lang.IllegalArgumentException: Self-suppression not permitted
+			at java.base/java.lang.Throwable.addSuppressed(Throwable.java:1101)
+			at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.lambda$testRandomLoadManyRepositoriesInParallel$2(LmdbStoreMultiRepoTest.java:91)
+		Caused by: [CIRCULAR REFERENCE: java.lang.OutOfMemoryError: Java heap space]
+Caused by: java.util.concurrent.ExecutionException: java.lang.OutOfMemoryError: Java heap space
+	at java.base/java.util.concurrent.FutureTask.report(FutureTask.java:124)
+	at java.base/java.util.concurrent.FutureTask.get(FutureTask.java:193)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreMultiRepoTest.lambda$testRandomLoadManyRepositoriesInParallel$1(LmdbStoreMultiRepoTest.java:122)
+Caused by: [CIRCULAR REFERENCE: java.lang.OutOfMemoryError: Java heap space]
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest
+[ERROR] Tests run: 344, Failures: 4, Errors: 0, Skipped: 0, Time elapsed: 56.03 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[47] -- Time elapsed: 0.318 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[native-indexes/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(LmdbNativeIndexedCountParityTest.java:294)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[48] -- Time elapsed: 0.173 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[native-indexes/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(LmdbNativeIndexedCountParityTest.java:294)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[219] -- Time elapsed: 0.255 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[native-adjacency/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(LmdbNativeIndexedCountParityTest.java:294)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[220] -- Time elapsed: 0.117 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[native-adjacency/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation(LmdbNativeIndexedCountParityTest.java:294)
+
+[ERROR] Tests run: 7, Failures: 1, Errors: 4, Skipped: 0, Time elapsed: 359.0 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.noThemeQueryDeclinesTheKernel -- Time elapsed: 257.9 s <<< FAILURE!
+java.lang.AssertionError: 
+[theme queries that failed to execute] 
+Expecting empty but was: ["HIGHLY_CONNECTED q12: org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity",
+    "ELECTRICAL_GRID q12: org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity"]
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.noThemeQueryDeclinesTheKernel(LmdbNativeKernelDeclineCensusTest.java:233)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.pharmaUncorrelatedWitnessStaysOnSemanticNativeAggregateTier -- Time elapsed: 5.010 s <<< ERROR!
+org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5352)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5343)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openResultValueResolutionScope(ValueStore.java:5339)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.exposeValue(LmdbStoreConnection.java:310)
+	at org.eclipse.rdf4j.repository.sail.SailRepositoryConnection.exposeValue(SailRepositoryConnection.java:717)
+	at org.eclipse.rdf4j.repository.sail.SailQuery.explain(SailQuery.java:129)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.declineReasons(LmdbNativeKernelDeclineCensusTest.java:384)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.pharmaUncorrelatedWitnessStaysOnSemanticNativeAggregateTier(LmdbNativeKernelDeclineCensusTest.java:252)
+Caused by: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5573)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5350)
+	... 7 more
+Caused by: java.lang.InterruptedException
+	at java.base/java.util.concurrent.locks.ReentrantLock$Sync.lockInterruptibly(ReentrantLock.java:160)
+	at java.base/java.util.concurrent.locks.ReentrantLock.lockInterruptibly(ReentrantLock.java:373)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5570)
+	... 8 more
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.highlyConnectedDenormalizedViewCancelsBlockingKernelWithoutHeapExhaustion -- Time elapsed: 5.006 s <<< ERROR!
+org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5352)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5343)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openResultValueResolutionScope(ValueStore.java:5339)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.exposeValue(LmdbStoreConnection.java:310)
+	at org.eclipse.rdf4j.repository.sail.SailRepositoryConnection.exposeValue(SailRepositoryConnection.java:717)
+	at org.eclipse.rdf4j.repository.sail.SailQuery.explain(SailQuery.java:129)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.declineReasons(LmdbNativeKernelDeclineCensusTest.java:384)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.highlyConnectedDenormalizedViewCancelsBlockingKernelWithoutHeapExhaustion(LmdbNativeKernelDeclineCensusTest.java:273)
+Caused by: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5573)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5350)
+	... 7 more
+Caused by: java.lang.InterruptedException
+	at java.base/java.util.concurrent.locks.ReentrantLock$Sync.lockInterruptibly(ReentrantLock.java:160)
+	at java.base/java.util.concurrent.locks.ReentrantLock.lockInterruptibly(ReentrantLock.java:373)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5570)
+	... 8 more
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback -- Time elapsed: 12.90 s <<< ERROR!
+org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5352)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5343)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openResultValueResolutionScope(ValueStore.java:5339)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.exposeValue(LmdbStoreConnection.java:310)
+	at org.eclipse.rdf4j.repository.sail.SailRepositoryConnection.exposeValue(SailRepositoryConnection.java:717)
+	at org.eclipse.rdf4j.repository.sail.SailQuery.explain(SailQuery.java:129)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.declineReasons(LmdbNativeKernelDeclineCensusTest.java:384)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback(LmdbNativeKernelDeclineCensusTest.java:264)
+Caused by: java.io.IOException: Interrupted while capturing dictionary identity
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5573)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.openValueResolutionScope(ValueStore.java:5350)
+	... 7 more
+Caused by: java.lang.InterruptedException
+	at java.base/java.util.concurrent.locks.ReentrantLock$Sync.lockInterruptibly(ReentrantLock.java:160)
+	at java.base/java.util.concurrent.locks.ReentrantLock.lockInterruptibly(ReentrantLock.java:373)
+	at org.eclipse.rdf4j.sail.lmdb.ValueStore.acquireAssociationGate(ValueStore.java:5570)
+	... 8 more
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.LmdbNativeKernelDeclineCensusTest.everyCompiledKernelStrategyWinsTheThemeCensus -- Time elapsed: 59.79 s <<< ERROR!
+org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException: kernel execution cancelled by query evaluation
+
+[INFO] 
+[INFO] Results:
+[INFO] 
+[ERROR] Failures: 
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.estimatorWaitMustNotBlockThePublicationItNeeds:151 the estimator must identify the thread opening its native snapshot ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss:379 The holder's borrowed source read must acquire the native guard ==> expected: <true> but was: <false>
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.unboundCapturedMultiViewContextDefersEstimatorReadDuringPublication:845 A fresh explicit rebuild must scan both statements after the captured scope closes ==> expected: <2> but was: <0>
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence:604->assertLearned:418 
+Expecting actual:
+  HEURISTIC
+to be in:
+  [LEARNED_FILTER, LEARNED_TEMPLATE, LEARNED_PATTERN]
+
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.exhaustedActualGenericSourceTrainsTheSameStoresQualifiedEstimate:118 [new store-owned service receives the compiled prebound observation] 
+Expecting actual:
+  0
+to be greater than:
+  0
+
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain:157->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.nextActualExplicitFactorySourceReusesOnlyItsOwnReadIdentity:555->assertLearned:418 
+Expecting actual:
+  HEURISTIC
+to be in:
+  [LEARNED_FILTER, LEARNED_TEMPLATE, LEARNED_PATTERN]
+
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.unrelatedActualRequestInputDoesNotDisableQualifiedLearning:592->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust:196->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericActualSourceFilterAdmissionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust:196->compile:337 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericPreboundLearnedFilterCompositionTest.exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate:106->compile:336->lambda$compile$1:336 actual unmodified OFF source needs a FILTER-only contract
+[ERROR]   LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust:199->compile:327 
+Expecting value to be true but was false
+[ERROR]   LmdbGenericPreboundLearnedFilterCompositionTest.validCompiledKeysStillRequireEveryFilterOpenToExhaust:199->compile:327 
+Expecting value to be true but was false
+[ERROR]   LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation:294 [native-adjacency/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+[ERROR]   LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation:294 [native-adjacency/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+[ERROR]   LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation:294 [native-indexes/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+[ERROR]   LmdbNativeIndexedCountParityTest.scalarCountAndComposedQueriesMatchGenericEvaluation:294 [native-indexes/named-star must offer its structurally eligible candidate] 
+Expecting value to be true but was false
+[ERROR]   LmdbNativeKernelDeclineCensusTest.noThemeQueryDeclinesTheKernel:233 [theme queries that failed to execute] 
+Expecting empty but was: ["HIGHLY_CONNECTED q12: org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity",
+    "ELECTRICAL_GRID q12: org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity"]
+[ERROR]   LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly:87 composing an authenticated tree must inspect each leaf at most once: leaves=16, inspections=32 ==> expected: <true> but was: <false>
+[ERROR]   LmdbPhysicalReadCompositionTest.skewedCompositionVisitsEachNativeLeafOnlyLinearly:87 composing an authenticated tree must inspect each leaf at most once: leaves=64, inspections=128 ==> expected: <true> but was: <false>
+[ERROR] Errors: 
+[ERROR]   LmdbEstimatorPublicationAdmissionTest.capturedLiveViewRemainsBorrowableAfterItsAttemptCloses:1002 » SketchStatementSource org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+[ERROR]   LmdbGenericPreboundLearnedFilterCompositionTest.incompleteFailedOrStaleRealGenericPlanDoesNotTrain:172 NullPointer Cannot invoke "org.eclipse.rdf4j.sail.lmdb.LmdbOperatorFeedbackStats.reset()" because the return value of "org.eclipse.rdf4j.sail.lmdb.LmdbEstimatorRuntime.feedback()" is null
+[ERROR]   LmdbNativeKernelDeclineCensusTest.everyCompiledKernelStrategyWinsTheThemeCensus » KernelQueryCancelled kernel execution cancelled by query evaluation
+[ERROR]   LmdbNativeKernelDeclineCensusTest.highlyConnectedDenormalizedViewCancelsBlockingKernelWithoutHeapExhaustion:273->declineReasons:384 » Sail java.io.IOException: Interrupted while capturing dictionary identity
+[ERROR]   LmdbNativeKernelDeclineCensusTest.pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback:264->declineReasons:384 » Sail java.io.IOException: Interrupted while capturing dictionary identity
+[ERROR]   LmdbNativeKernelDeclineCensusTest.pharmaUncorrelatedWitnessStaysOnSemanticNativeAggregateTier:252->declineReasons:384 » Sail java.io.IOException: Interrupted while capturing dictionary identity
+[ERROR]   LmdbStoreMultiRepoTest.testRandomLoadManyRepositoriesInParallel:134 » Execution java.util.concurrent.ExecutionException: java.lang.OutOfMemoryError: Java heap space
+[INFO] 
+[ERROR] Tests run: 513, Failures: 22, Errors: 7, Skipped: 0
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[ERROR] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  14:02 min
+[INFO] Finished at: 2026-11-18T06:36:31+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test (default-test) on project rdf4j-sail-lmdb: There are test failures.
+[ERROR] 
+[ERROR] See /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports for the individual test results.
+[ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException

@@ -43,6 +43,8 @@ import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
@@ -190,7 +192,7 @@ class LmdbNativeCensusAggregateTest {
 	@ParameterizedTest
 	@MethodSource("finiteKindCountQueries")
 	void finiteKindCountChannelsAdmitTheExistingExactCensusAlgorithm(String query) {
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		TupleExpr root = graphAlgebra(query);
 		Group group = group(root);
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			var triples = new SailDatasetTripleTermSource(repository.getValueFactory(), dataset);
@@ -222,6 +224,12 @@ class LmdbNativeCensusAggregateTest {
 					.as("the prepared direct factory must preserve the generic result bag: " + query)
 					.containsExactlyInAnyOrderElementsOf(expected);
 		}
+	}
+
+	/** The LMDB store reports GRAPH algebra support, so its prepared queries carry explicit Graph nodes. */
+	private static TupleExpr graphAlgebra(String query) {
+		return QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null,
+				QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH)).getTupleExpr();
 	}
 
 	static Stream<String> finiteKindCountQueries() {
@@ -479,7 +487,7 @@ class LmdbNativeCensusAggregateTest {
 	void specializedCensusResultSharesPostGroupNowWithinEvaluationAndRefreshes() {
 		String query = CENSUS.replace("  (COUNT(DISTINCT ?o) AS ?objects)\n",
 				"  (COUNT(DISTINCT ?o) AS ?objects) (NOW() AS ?now)\n");
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		TupleExpr root = graphAlgebra(query);
 		LmdbStore store = (LmdbStore) repository.getSail();
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(

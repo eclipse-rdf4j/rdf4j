@@ -1,0 +1,281 @@
+package org.eclipse.rdf4j.sail.lmdb.evaluation;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
+
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
+class A1SliceProbeTest {
+	private static final String FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+	private static final String EX = "urn:sp:";
+	private static final String PREFIX = "PREFIX : <" + EX + "> ";
+	private static final String OUT = "/private/tmp/rdf4j-phase1-continue-20261109-2OK1vQjv/triage-families/a1/c-paths-slice23-facts/";
+
+	@TempDir
+	Path directory;
+
+	record Row(Map<String, Value> values, boolean tracked, Set<String> requests, Set<String> locals,
+			Map<String, Value> parameters, Map<String, Value> graphs) {
+		@Override
+		public String toString() {
+			return new TreeMap<>(values) + " tracked=" + tracked + " locals=" + new java.util.TreeSet<>(locals)
+					+ " requests=" + new java.util.TreeSet<>(requests) + " params=" + new TreeMap<>(parameters)
+					+ " graphs=" + new TreeMap<>(graphs);
+		}
+	}
+
+	static IRI iri(String l) {
+		return VF.createIRI(EX, l);
+	}
+
+	static IRI node(int n) {
+		return iri("n" + n);
+	}
+
+	static SailRepository open(Path dir) {
+		SailRepository r = new SailRepository(new LmdbStore(dir.toFile(), new LmdbStoreConfig("spoc,posc,ospc,cspo")
+				.setNativeEvaluationEnabled(true).setDirectAdjacencyEnabled(true)));
+		r.init();
+		return r;
+	}
+
+	static void fixed(SailRepository repo) {
+		IRI p = iri("p"), q = iri("q");
+		try (SailRepositoryConnection c = repo.getConnection()) {
+			c.begin();
+			int[][] e = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 }, { 3, 1 }, { 1, 4 }, { 5, 5 }, { 5, 6 }, { 4, 7 },
+					{ 6, 7 }, { 8, 9 } };
+			for (int[] x : e) {
+				c.add(node(x[0]), p, node(x[1]));
+			}
+			c.add(node(7), p, VF.createLiteral("leaf"));
+			BNode b = VF.createBNode("b1");
+			c.add(node(7), p, b);
+			c.add(b, p, node(8));
+			for (int n = 0; n <= 8; n += 2) {
+				c.add(node(n), q, VF.createLiteral(n));
+			}
+			c.add(node(1), q, VF.createLiteral("one"));
+			c.add(node(2), q, node(5)); // q edge to a node, for (p|q)
+			c.add(node(0), q, node(6));
+			c.commit();
+		}
+	}
+
+	Map<Row, Integer> rows(SailRepository repo, String query, boolean nativeEngine) {
+		System.setProperty(FLAG, Boolean.toString(nativeEngine));
+		TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, PREFIX + query, null).getTupleExpr();
+		TupleExpr root = parsed instanceof QueryRoot ? parsed.clone() : new QueryRoot(parsed.clone());
+		Map<Row, Integer> result = new HashMap<>();
+		try (SailRepositoryConnection c = repo.getConnection();
+				var rows = c.getSailConnection().evaluate(root, null, EmptyBindingSet.getInstance(), true)) {
+			while (rows.hasNext()) {
+				BindingSet row = rows.next();
+				Map<String, Value> values = new LinkedHashMap<>();
+				for (String name : row.getBindingNames()) {
+					values.put(name, row.getValue(name));
+				}
+				BindingSetOrigin origin = BindingSetOrigin.of(row);
+				result.merge(new Row(Collections.unmodifiableMap(values), BindingSetOrigin.isTrackedInput(row),
+						Set.copyOf(origin.requestNames()), Set.copyOf(origin.localNames()),
+						Collections.unmodifiableMap(new LinkedHashMap<>(origin.retainedParametersForTransport())),
+						Collections.unmodifiableMap(new LinkedHashMap<>(
+								GraphFrameBindings.from(row).retainedParametersForTransport()))), 1, Integer::sum);
+			}
+		}
+		return result;
+	}
+
+	boolean sealed(SailRepository repo, String query) {
+		System.setProperty(FLAG, "true");
+		try (SailRepositoryConnection c = repo.getConnection()) {
+			TupleQuery tq = c.prepareTupleQuery(PREFIX + query);
+			return tq.explain(Explanation.Level.Telemetry).toString().contains("SealedProjection(");
+		}
+	}
+
+	static void out(String file, String text) {
+		try {
+			Files.writeString(Path.of(OUT + file), text + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+		} catch (Exception e) {
+			throw new RuntimeException(e);
+		}
+	}
+
+	static final String[][] SHAPES = {
+			{ "c stored :p* ?o", "SELECT ?o WHERE { :n0 :p* ?o }" },
+			{ "c stored no outgoing :p* ?o", "SELECT ?o WHERE { :n9 :p* ?o }" },
+			{ "c absent :p* ?o", "SELECT ?o WHERE { :absent :p* ?o }" },
+			{ "?s :p* c", "SELECT ?s WHERE { ?s :p* :n4 }" },
+			{ "?s :p* c absent", "SELECT ?s WHERE { ?s :p* :absent }" },
+			{ "c :p* d (c!=d reachable)", "SELECT * WHERE { :n0 :p* :n4 }" },
+			{ "c :p* d (unreachable)", "SELECT * WHERE { :n4 :p* :n0 }" },
+			{ "c :p* c", "SELECT * WHERE { :n3 :p* :n3 }" },
+			{ "absent :p* absent", "SELECT * WHERE { :absent :p* :absent }" },
+			{ "?s :p* ?o", "SELECT ?s ?o WHERE { ?s :p* ?o }" },
+			{ "c :p* ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }" },
+			{ "?s :q ?v . c :p* ?s", "SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }" },
+			{ "?s :q ?v OPTIONAL ?s :p* d", "SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }" },
+			{ "c :p* ?o OPTIONAL ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }" },
+			{ "UNION p* / q", "SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }" },
+			{ "c (:p|:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|:q)+ ?o }" },
+			{ "c (:p|^:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }" },
+			{ "c (:p/:q)+ ?o", "SELECT ?o WHERE { :n0 (:p/:q)+ ?o }" },
+			{ "c (:p|:q)* ?o", "SELECT ?o WHERE { :n0 (:p|:q)* ?o }" },
+			{ "c :p? ?o", "SELECT ?o WHERE { :n0 :p? ?o }" },
+			{ "?s (:p|:q)+ d", "SELECT ?s WHERE { ?s (:p|:q)+ :n4 }" },
+			{ "c (:p|:q)+ ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }" },
+			{ "c (:p|:q)+ d", "SELECT * WHERE { :n0 (:p|:q)+ :n4 }" } };
+
+	/** Facts: semantic-route origin facts (native disabled) and a native run that triggers the plan prints. */
+	@Test
+	void facts() {
+		SailRepository repo = open(directory.resolve("facts"));
+		try {
+			fixed(repo);
+			for (String[] shape : SHAPES) {
+				out("sem-origin.txt", "==== " + shape[0] + " :: " + shape[1]);
+				Map<Row, Integer> sem = rows(repo, shape[1], false);
+				new java.util.TreeMap<String, Integer>(toStrings(sem)).forEach((k, v) -> out("sem-origin.txt", "  " + v + "x " + k));
+				System.out.println("A1F ==== " + shape[0] + " :: " + shape[1]);
+				Map<Row, Integer> nat = rows(repo, shape[1], true);
+				boolean sealed = sealed(repo, shape[1]);
+				out("native-route.txt", shape[0] + "\tsealed=" + sealed + "\tsameRows=" + toStrings(sem).equals(toStrings(nat)));
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	static Map<String, Integer> toStrings(Map<Row, Integer> rows) {
+		Map<String, Integer> m = new TreeMap<>();
+		rows.forEach((k, v) -> m.put(k.toString(), v));
+		return m;
+	}
+
+	static IRI randomNode(Random r, int n) {
+		return node(r.nextInt(n));
+	}
+
+	/** Differential over the fixed graph and seeded random graphs: bag + origin facts, native off vs on. */
+	@Test
+	void diff() {
+		List<String> mismatches = new ArrayList<>();
+		List<String[]> jobs = new ArrayList<>();
+		SailRepository repo = open(directory.resolve("fixed"));
+		try {
+			fixed(repo);
+			for (String[] shape : SHAPES) {
+				check(repo, "fixed", shape[0], shape[1], mismatches);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		for (long seed : new long[] { 11L, 23L, 37L }) {
+			Random random = new Random(seed);
+			SailRepository r = open(directory.resolve("seed" + seed));
+			try {
+				int nodes = 150;
+				IRI p = iri("p"), q = iri("q");
+				try (SailRepositoryConnection c = r.getConnection()) {
+					c.begin();
+					for (int i = 0; i < 5; i++) {
+						int n = random.nextInt(nodes);
+						c.add(node(n), p, node(n));
+					}
+					for (int i = 0; i < 450; i++) {
+						int from = random.nextInt(nodes), kind = random.nextInt(10);
+						if (kind == 0) {
+							c.add(node(from), p, VF.createLiteral("lit" + random.nextInt(30)));
+						} else if (kind == 1) {
+							BNode b = VF.createBNode("b" + random.nextInt(30));
+							c.add(node(from), p, b);
+							c.add(b, p, node(random.nextInt(nodes)));
+						} else {
+							c.add(node(from), p, node(random.nextInt(nodes)));
+						}
+					}
+					for (int i = 0; i < 100; i++) {
+						c.add(node(random.nextInt(nodes)), q, VF.createLiteral(random.nextInt(50)));
+					}
+					for (int i = 0; i < 60; i++) {
+						c.add(node(random.nextInt(nodes)), q, node(random.nextInt(nodes)));
+					}
+					c.commit();
+				}
+				for (int i = 0; i < 10; i++) {
+					check(r, "seed" + seed, "c :p* ?o", "SELECT ?o WHERE { :n" + random.nextInt(nodes) + " :p* ?o }", mismatches);
+					check(r, "seed" + seed, "?s :p* c", "SELECT ?s WHERE { ?s :p* :n" + random.nextInt(nodes) + " }", mismatches);
+					check(r, "seed" + seed, "c (:p|:q)+ ?o", "SELECT ?o WHERE { :n" + random.nextInt(nodes) + " (:p|:q)+ ?o }", mismatches);
+					check(r, "seed" + seed, "c :p* d", "SELECT * WHERE { :n" + random.nextInt(nodes) + " :p* :n" + random.nextInt(nodes) + " }", mismatches);
+				}
+				for (int i = 0; i < 3; i++) {
+					check(r, "seed" + seed, "c :p* ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n" + random.nextInt(nodes) + " :p* ?o . ?o :q ?v }", mismatches);
+					check(r, "seed" + seed, "c (:p|^:q)+ ?o", "SELECT ?o WHERE { :n" + random.nextInt(nodes) + " (:p|^:q)+ ?o }", mismatches);
+				}
+				check(r, "seed" + seed, "absent :p* ?o", "SELECT ?o WHERE { :absent :p* ?o }", mismatches);
+			} finally {
+				r.shutDown();
+			}
+		}
+		mismatches.forEach(m -> out("mismatches.txt", m));
+		assertTrue(mismatches.isEmpty(), mismatches.size() + " mismatches, first: " + (mismatches.isEmpty() ? "" : mismatches.get(0)));
+	}
+
+	void check(SailRepository repo, String graph, String label, String query, List<String> mismatches) {
+		Map<String, Integer> off = toStrings(rows(repo, query, false));
+		Map<String, Integer> on = toStrings(rows(repo, query, true));
+		Map<Map<String, Value>, Integer> bagOff = bag(rows(repo, query, false)), bagOn = bag(rows(repo, query, true));
+		if (!bagOff.equals(bagOn)) {
+			mismatches.add("BAG " + graph + " " + label + " :: " + query + "\n   off=" + bagOff + "\n   on =" + bagOn);
+		} else if (!off.equals(on)) {
+			mismatches.add("ORIGIN " + graph + " " + label + " :: " + query + "\n   off=" + off + "\n   on =" + on);
+		}
+		if (graph.equals("fixed")) {
+			out("diff-sealed.txt", label + "\tsealed=" + sealed(repo, query));
+		}
+	}
+
+	static Map<Map<String, Value>, Integer> bag(Map<Row, Integer> rows) {
+		Map<Map<String, Value>, Integer> b = new HashMap<>();
+		rows.forEach((k, v) -> b.merge(k.values(), v, Integer::sum));
+		return b;
+	}
+}

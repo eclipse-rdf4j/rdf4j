@@ -36,20 +36,24 @@ final class NativePhysicalInputRecipe {
 		EMPTY
 	}
 
-	private record TermRecipe(int slot, long constant, boolean bindConstant) {
+	private record TermRecipe(int slot, long constant, boolean bindConstant, boolean preserveExisting, boolean readOnly,
+			int equalFields) {
 		static TermRecipe of(Term term) {
-			return new TermRecipe(term.slot, term.constant, term.bindConstant);
+			return new TermRecipe(term.slot, term.constant, term.bindConstant, term.preserveExisting, term.readOnly,
+					term.equalFields);
 		}
 	}
 
 	private record PatternRecipe(TermRecipe subject, TermRecipe predicate, TermRecipe object, TermRecipe context,
-			List<Long> contexts, boolean unrestricted, boolean named, LmdbKeyRange range) {
+			List<Long> contexts, boolean unrestricted, boolean named, LmdbKeyRange range, String selectedIndex,
+			int selectedLookupMask) {
 	}
 
 	private record OrderedPattern(PatternRecipe semantics, StatementOrder order, String index) {
 	}
 
 	private record Assignment(int target, int source, long constant, boolean checked, boolean nullOnError,
+			boolean assignment,
 			boolean replaySafe, NativeScalarPlan scalar) {
 	}
 
@@ -83,7 +87,11 @@ final class NativePhysicalInputRecipe {
 					new OrderedPattern(new PatternRecipe(TermRecipe.of(pattern.s), TermRecipe.of(pattern.p),
 							TermRecipe.of(pattern.o),
 							TermRecipe.of(pattern.c), contexts, pattern.contexts.ids == null, pattern.namedContextScope,
-							pattern.range), pattern.statementOrder, pattern.indexName),
+							pattern.range, pattern.selectedAccess == null ? null
+									: pattern.selectedAccess.getSelectedStatementIndex(),
+							pattern.selectedAccess == null ? 0
+									: pattern.selectedAccess.getSelectedStatementIndexLookupMask()),
+							pattern.statementOrder, pattern.indexName),
 					null);
 		}
 		if (plan instanceof ExtensionPlan extension) {
@@ -99,7 +107,7 @@ final class NativePhysicalInputRecipe {
 					return null;
 				}
 				assignments.add(new Assignment(copy.targetSlot, copy.sourceSlot, copy.constant, copy.termChecked,
-						copy.setNullOnError, copy.encounterOrderReplaySafe, scalar));
+						copy.setNullOnError, copy.assignment, copy.encounterOrderReplaySafe, scalar));
 			}
 			return new NativePhysicalInputRecipe(Kind.EXTENSION, List.copyOf(assignments), child);
 		}

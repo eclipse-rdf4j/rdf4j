@@ -1,0 +1,10 @@
+classes P0 150 P1 150 common 150
+cases P0 2402 P1 2402
+green->red 1 red->green 6 other (missing/skip) 0
+G2R LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1] | Multiple Failures (1 failure) 	org.opentest4j.AssertionFailedError: a native-barrier wait must return the statement reader ==> expected: <126> but was: <127>" type="org.opentest4j.MultipleFailuresErro
+R2G LmdbRolledBackFeedbackTest#writeFreeTransactionStillPublishesFeedback(Path)
+R2G LmdbSharedEpochVisibilityTest#sharedLazyDecodeUsesAvailableHandleWithoutNestedAdmission(boolean, Path)[1]
+R2G LmdbRetirementPairedReaderAdmissionTest#dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[2]
+R2G LmdbPredicateObjectDomainIndexTest#rebuildsDegradedGuaranteeOnRestartAfterPotentiallyRestoringDelete(File)
+R2G LmdbSailStoreCloseTest#closeDrainsRunningScheduledPersistBeforeClosingEstimator(File)
+R2G LmdbRetirementPairedReaderAdmissionTest#dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[1]

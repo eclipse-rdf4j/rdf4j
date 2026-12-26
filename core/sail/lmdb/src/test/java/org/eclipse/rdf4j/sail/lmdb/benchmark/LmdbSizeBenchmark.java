@@ -71,7 +71,6 @@ public class LmdbSizeBenchmark {
 		try {
 			dataDir = Files.createTempDirectory("rdf4j-lmdb-size-").toFile();
 			repository = new SailRepository(new LmdbStore(dataDir, new LmdbStoreConfig("spoc,cspo")
-					.setSketchEstimatorEnabled(false)
 					.setDirectAdjacencyMode(DirectAdjacencyMode.DISABLED)));
 			connection = repository.getConnection();
 			ValueFactory vf = connection.getValueFactory();

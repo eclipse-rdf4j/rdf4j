@@ -364,6 +364,9 @@ public class QueryPlanRetrievalTest {
 		try (SailRepositoryConnection connection = sailRepository.getConnection()) {
 			TupleQuery query = connection.prepareTupleQuery(sparql);
 			String actual = query.explain(Explanation.Level.Optimized).toString();
+			// UNION B never binds ?o2, so the pushed-down ?o2 IN (...) can only reject its rows. FilterOptimizer
+			// replaces that branch by an empty VALUES (GH-6189); assertSpecificScopeResultBags above proves the
+			// bag is unchanged, including with a matching named-graph row for the pruned branch.
 			assertExplainTextEqualsIgnoringAnnotations(actual, """
 					Projection
 					╠══ ProjectionElemList
@@ -374,7 +377,7 @@ public class QueryPlanRetrievalTest {
 					║     ProjectionElem "g"
 					╚══ LeftJoin (LeftJoinIterator)
 					      Compare (>)
-					      ╠══ PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#string-length)
+					      ╠══ Prepared (http://www.w3.org/2005/xpath-functions#string-length)
 					      ║     Str
 					      ║        Var (name=x)
 					      ╚══ ValueConstant (value="3"^^<http://www.w3.org/2001/XMLSchema#integer>)
@@ -413,20 +416,7 @@ public class QueryPlanRetrievalTest {
 					         │     ValueConstant (value="3"^^<http://www.w3.org/2001/XMLSchema#integer>)
 					         │     ValueConstant (value="4"^^<http://www.w3.org/2001/XMLSchema#integer>)
 					         │     ValueConstant (value="5"^^<http://www.w3.org/2001/XMLSchema#integer>)
-					         └── Filter (new scope)
-					            ╠══ Compare (!=)
-					            ║     Var (name=g)
-					            ║     ValueConstant (value=http://example.com/Bad)
-					            ╚══ Filter
-					               ├── Compare (!=)
-					               │     Var (name=o)
-					               │     ValueConstant (value="42"^^<http://www.w3.org/2001/XMLSchema#integer>)
-					               └── Graph
-					                  ╠══ Var (name=g)
-					                  ╚══ StatementPattern (resultSizeEstimate=0)
-					                        s: Var (name=s)
-					                        p: Var (name=_const_2, value=http://example.com/r, anonymous)
-					                        o: Var (name=o)
+					         └── BindingSetAssignment ([]) (new scope)
 					      Filter
 					      ╠══ Var (name=hasX)
 					      ╚══ Extension
@@ -616,16 +606,16 @@ public class QueryPlanRetrievalTest {
 			String actual = query.explain(Explanation.Level.Optimized).toString();
 			assertExplainTextEqualsIgnoringAnnotations(actual,
 					"""
-							Join (JoinIterator)
-							╠══ Filter (new scope) [left]
-							║  ├── Not
-							║  │     Exists
-							║  │        StatementPattern (resultSizeEstimate=12)
-							║  │           s: Var (name=o)
-							║  │           p: Var (name=s)
-							║  │           o: Var (name=c)
-							║  └── BindingSetAssignment ([])
-							╚══ BindingSetAssignment ([[s=http://example/S]]) (costEstimate=6.00, resultSizeEstimate=1.00) [right]
+							Join (HashJoinIteration)
+							╠══ BindingSetAssignment ([[s=http://example/S]]) [left]
+							╚══ Filter (new scope) [right]
+							   ├── Not
+							   │     Exists
+							   │        StatementPattern (resultSizeEstimate=12)
+							   │           s: Var (name=o)
+							   │           p: Var (name=s)
+							   │           o: Var (name=c)
+							   └── BindingSetAssignment ([])
 							""");
 		}
 		sailRepository.shutDown();
@@ -1062,7 +1052,7 @@ public class QueryPlanRetrievalTest {
 	}
 
 	@Test
-	public void testEstimateStabilityStatsAreHiddenUntilTelemetryLevel() {
+	public void testEstimateStabilityStatsAreHiddenWhenNoEstimateSamplesExist() {
 		SailRepository sailRepository = closeAfterTest(new SailRepository(new MemoryStore()));
 		addData(sailRepository);
 
@@ -1089,10 +1079,10 @@ public class QueryPlanRetrievalTest {
 			assertThat(timed).doesNotContain("stddevActual=");
 			assertThat(timed).doesNotContain("confidenceScoreActual=");
 
-			assertThat(telemetry).contains("sampleCountActual=");
-			assertThat(telemetry).contains("varianceActual=");
-			assertThat(telemetry).contains("stddevActual=");
-			assertThat(telemetry).contains("confidenceScoreActual=");
+			assertThat(telemetry).doesNotContain("sampleCountActual=");
+			assertThat(telemetry).doesNotContain("varianceActual=");
+			assertThat(telemetry).doesNotContain("stddevActual=");
+			assertThat(telemetry).doesNotContain("confidenceScoreActual=");
 		}
 		sailRepository.shutDown();
 
@@ -1293,10 +1283,12 @@ public class QueryPlanRetrievalTest {
 
 	private static String stripExplainTextAnnotations(String text) {
 		return text.replaceAll(
-				", (bindingState|joinType|indexName|indexNames|plannedFilterPassRatioLower|plannedFilterConfidence)=[^)]*",
+				", (bindingState|joinType|indexName|indexNames|plannedFilterPassRatioLower|plannedFilterConfidence"
+						+ "|adaptiveFilterPlacementPlanned|adaptiveFilterTrackingPlanned)=[^)]*",
 				"")
 				.replaceAll(
-						" \\((bindingState|joinType|indexName|indexNames|plannedFilterPassRatioLower|plannedFilterConfidence)=[^)]*\\)",
+						" \\((bindingState|joinType|indexName|indexNames|plannedFilterPassRatioLower|plannedFilterConfidence"
+								+ "|adaptiveFilterPlacementPlanned|adaptiveFilterTrackingPlanned)=[^)]*\\)",
 						"");
 	}
 
@@ -1660,9 +1652,9 @@ public class QueryPlanRetrievalTest {
 					+
 					"            ║  │                                o: Var (name=buyerrole)\n" +
 					"            ║  └── ExtensionElem (year)\n" +
-					"            ║        PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
+					"            ║        Prepared (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
 					+
-					"            ║           PinnedFunctionCall (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
+					"            ║           Prepared (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
 					"            ║              Var (name=ddate)\n" +
 					"            ╚══ Distinct (new scope) [right]\n" +
 					"                  Projection\n" +
@@ -2199,9 +2191,9 @@ public class QueryPlanRetrievalTest {
 				+
 				"            ║  │                                o: Var (name=buyerrole)\n" +
 				"            ║  └── ExtensionElem (year)\n" +
-				"            ║        PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
+				"            ║        Prepared (http://www.w3.org/2005/xpath-functions#year-from-dateTime)\n"
 				+
-				"            ║           PinnedFunctionCall (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
+				"            ║           Prepared (http://www.w3.org/2001/XMLSchema#dateTime)\n" +
 				"            ║              Var (name=ddate)\n" +
 				"            ╚══ Distinct (new scope) [right]\n" +
 				"                  Projection\n" +

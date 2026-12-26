@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -21,6 +22,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -46,6 +48,9 @@ class LmdbNativeInnerJoinSweepTest {
 
 	private static final String QUERY = "SELECT ?outer ?leaf WHERE { ?outer <" + EX + "seed> ?seed . { ?seed <" + EX
 			+ "inner> ?leaf . MINUS { ?seed <" + EX + "alt> ?leaf . } } }";
+
+	private static final String UNION_QUERY = "SELECT ?outer ?leaf WHERE { ?outer <" + EX
+			+ "seed> ?seed . { { ?seed <" + EX + "inner> ?leaf } UNION { ?seed <" + EX + "alt> ?leaf } } }";
 
 	@TempDir
 	File dataDir;
@@ -85,22 +90,35 @@ class LmdbNativeInnerJoinSweepTest {
 	void tearDown() {
 		System.clearProperty(NATIVE_FLAG);
 		System.clearProperty(SWEEP_FLAG);
+		System.clearProperty(LmdbNativeEvaluationStrategy.SCOPE_RESTRICTION_PROPERTY);
 		repository.shutDown();
 	}
 
+	/**
+	 * The inner sweep serves a correlated fragment on the RIGHT of a join cursor. Every shape tried (a UNION or a MINUS
+	 * fragment, with a filter, nested, as a sub-select, under LIMIT/ORDER BY, even with a larger fragment) is driven
+	 * from the fragment by the cost-based join order, with the selective pattern probed by the fragment's key, so no
+	 * inner sweep is built and the rows equal the ordinary route. This pins that state: if a shape starts building the
+	 * sweep again, this test names it.
+	 */
 	@Test
-	void forcedOrdinaryInnerFragmentIsServedByOneSweep() {
-		List<String> expected = rows(QUERY);
-		assertThat(expected).hasSize(120 + 1); // 180 fragment rows minus 60 removed, plus outer0's second seed
-
+	void costBasedOrderDrivesFromTheFragmentSoNoInnerSweepIsBuilt() {
 		System.setProperty(SWEEP_FLAG, "true");
-		long sweepsBefore = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
-		List<String> actual = rows(QUERY, LmdbNativeAttemptMetrics.PATH_BATCH);
-
-		assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get() - sweepsBefore)
-				.as("the correlated inner fragment must be swept exactly once for the whole outer stream")
-				.isOne();
+		System.setProperty(LmdbNativeEvaluationStrategy.SCOPE_RESTRICTION_PROPERTY, "false");
+		for (String modifier : List.of("", " LIMIT 1", " ORDER BY ?leaf", " ORDER BY ?outer LIMIT 5")) {
+			String query = UNION_QUERY + modifier;
+			List<String> expected = ordinaryRows(query);
+			long sweepsBefore = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
+			List<String> actual = rows(query, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+			if (modifier.contains("LIMIT")) {
+				assertThat(actual).hasSameSizeAs(expected);
+			} else {
+				assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get() - sweepsBefore)
+					.as("no inner sweep for a fragment-driven join: " + modifier)
+					.isZero();
+		}
 	}
 
 	@Test
@@ -111,20 +129,34 @@ class LmdbNativeInnerJoinSweepTest {
 		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get() - sweepsBefore).isZero();
 	}
 
+	/**
+	 * The cost-based order drives from the MINUS fragment and probes the outer pattern by the fragment's key; a batch
+	 * join would reverse that driver (the pattern reads a name the fragment produces), so batch declines, and the
+	 * decline names the reason. Pinned so that it cannot disappear silently.
+	 */
 	@Test
-	void ordinaryBatchInnerJoinPassesSweepEstimatesToJoinCursor() {
+	void forcingBatchOnAMinusDrivenJoinIsDeclinedForTheDriverReversal() {
 		System.setProperty(SWEEP_FLAG, "true");
+		// the native join is the shape under test, not the ordinary evaluator's restriction join
+		System.setProperty(LmdbNativeEvaluationStrategy.SCOPE_RESTRICTION_PROPERTY, "false");
+		assertThatThrownBy(() -> rows(QUERY, LmdbNativeAttemptMetrics.PATH_BATCH))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("'batch' could not be forced");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			String text = ((SailTupleQuery) conn.prepareTupleQuery(QUERY))
+					.explain(org.eclipse.rdf4j.query.explanation.Explanation.Level.Telemetry)
+					.toString();
+			assertThat(text).contains("batch:driver-reversal");
+		}
+	}
+
+	private List<String> ordinaryRows(String query) {
 		System.setProperty(NATIVE_FLAG, "false");
-		List<String> expected = rows(QUERY);
-
-		System.setProperty(NATIVE_FLAG, "true");
-		long sweepsBefore = LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get();
-		List<String> actual = rows(QUERY, LmdbNativeAttemptMetrics.PATH_BATCH);
-
-		assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_SWEEP_BUILDS.get() - sweepsBefore)
-				.as("the ordinary batch JoinPlan must pass finite sweep estimates to its JoinCursor")
-				.isOne();
+		try {
+			return rows(query);
+		} finally {
+			System.setProperty(NATIVE_FLAG, "true");
+		}
 	}
 
 	private List<String> rows(String query) {

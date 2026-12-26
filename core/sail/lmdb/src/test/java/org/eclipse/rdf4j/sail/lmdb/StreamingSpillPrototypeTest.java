@@ -257,7 +257,7 @@ public class StreamingSpillPrototypeTest {
 				.setTripleDBSize(512L * 1024 * 1024)
 				.setValueDBSize(512L * 1024 * 1024)
 				.setForceSync(false);
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(), config, false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(), config);
 		store.enableMultiThreading = false;
 		return store;
 	}

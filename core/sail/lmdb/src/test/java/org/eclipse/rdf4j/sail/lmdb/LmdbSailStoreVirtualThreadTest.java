@@ -126,6 +126,9 @@ class LmdbSailStoreVirtualThreadTest {
 		int abandonedRows = bulkSize == 0 ? 1 : LmdbSailStore.INITIAL_BULK_OPERATION_CAPACITY + 1;
 		try (ExecutorService callers = Executors.newVirtualThreadPerTaskExecutor()) {
 			repository.init();
+			// The post-ready maintenance thread publishes the deferred term domains in a native transaction of its
+			// own; the events under test start once it has finished.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			store.triples.events.clear();
 			store.triples.mutationCounts.clear();
 			Thread caller = callers.submit(() -> {
@@ -206,9 +209,9 @@ class LmdbSailStoreVirtualThreadTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new,
 					(dir, props, cfg, values) -> triples = new ObservedTriples(dir, props, cfg, values));
 		}
 	}

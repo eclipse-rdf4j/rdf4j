@@ -18,10 +18,12 @@ import java.util.List;
 import java.util.PriorityQueue;
 import java.util.function.Function;
 import java.util.function.LongFunction;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /** One stable bounded ranking over typed keys, independent of the producer's output representation. */
@@ -30,7 +32,26 @@ final class NativeTopKSelection<T> {
 	private static final byte INTEGER = 1;
 	private static final byte STORED_TERM = 2;
 
+	/**
+	 * Orders rows that tie on every key by the contents of the row ORDER BY compared, as the staged sort orders them.
+	 *
+	 * @param orderInput maps a ranked row to the row ORDER BY would have read
+	 * @param contents   the ordinary total order over those rows
+	 */
+	record ContentTies(UnaryOperator<BindingSet> orderInput, Comparator<BindingSet> contents) {
+		/** The same order for rows ranked below a wrapper that maps each of its inputs to one output. */
+		ContentTies below(UnaryOperator<BindingSet> wrapper) {
+			return new ContentTies(row -> orderInput.apply(wrapper.apply(row)), contents);
+		}
+
+		BindingSet content(BindingSet ranked) {
+			return orderInput.apply(ranked);
+		}
+	}
+
 	static final class Entry<T> {
+		/** The owner's cached tie content. It never outlives the payload or the admission it describes. */
+		BindingSet tieContent;
 		private final byte[] kinds;
 		private final long[] primitives;
 		private final Value[] terms;
@@ -79,6 +100,7 @@ final class NativeTopKSelection<T> {
 
 		void spill(NativeTopKRdfSpill.Row row) {
 			spilled = row;
+			tieContent = null;
 			Arrays.fill(terms, null);
 		}
 
@@ -86,6 +108,7 @@ final class NativeTopKSelection<T> {
 			long bytes = payloadBytes;
 			payloadBytes = 0L;
 			payload = null;
+			tieContent = null;
 			Arrays.fill(terms, null);
 			if (spilled != null) {
 				spilled.close();
@@ -111,6 +134,7 @@ final class NativeTopKSelection<T> {
 	private final ValueComparator comparator;
 	private final LongFunction<Value> storedTerms;
 	private final Runnable checkCancellation;
+	private final Comparator<Entry<T>> ties;
 	private final Comparator<Entry<T>> bestFirst = this::compare;
 	private final PriorityQueue<Entry<T>> heap;
 	private Entry<T> candidate;
@@ -119,6 +143,13 @@ final class NativeTopKSelection<T> {
 
 	NativeTopKSelection(int capacity, boolean[] ascending, ValueComparator comparator,
 			LongFunction<Value> storedTerms, Runnable checkCancellation) {
+		this(capacity, ascending, comparator, storedTerms, checkCancellation, null);
+	}
+
+	/** @param ties orders entries whose keys all tie, before arrival order; null keeps arrival order alone */
+	NativeTopKSelection(int capacity, boolean[] ascending, ValueComparator comparator,
+			LongFunction<Value> storedTerms, Runnable checkCancellation, Comparator<Entry<T>> ties) {
+		this.ties = ties;
 		this.capacity = capacity;
 		this.ascending = ascending;
 		this.comparator = comparator;
@@ -148,10 +179,12 @@ final class NativeTopKSelection<T> {
 		if (capacity == 0 || heap.size() == capacity && compare(candidate, heap.element()) >= 0) {
 			// A rejected candidate may have borrowed terms from a worker batch that now releases its memory.
 			Arrays.fill(candidate.terms, null);
+			candidate.tieContent = null;
 			return null;
 		}
 		Entry<T> admitted = candidate;
 		candidate = heap.size() == capacity ? heap.remove() : new Entry<>(ascending.length);
+		candidate.tieContent = null;
 		heap.add(admitted);
 		return admitted;
 	}
@@ -193,6 +226,12 @@ final class NativeTopKSelection<T> {
 			}
 			if (comparison != 0) {
 				return ascending[index] ? comparison : -Integer.signum(comparison);
+			}
+		}
+		if (ties != null) {
+			int tied = ties.compare(left, right);
+			if (tied != 0) {
+				return tied;
 			}
 		}
 		int order = Long.compare(left.ordinal, right.ordinal);

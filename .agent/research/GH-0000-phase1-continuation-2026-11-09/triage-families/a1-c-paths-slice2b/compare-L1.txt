@@ -1,0 +1,8 @@
+classes P0 149 P1 149 common 149
+cases P0 1785 P1 1785
+green->red 2 red->green 3 other (missing/skip) 0
+G2R LmdbGenericActualSourceFilterAdmissionTest#actualApiBoundInputDoesNotTeachTheUnboundSurface |  Expecting value to be true but was false" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError:   Expecting value to be true but was false 	at org.eclipse.rdf4j.sai
+G2R LmdbGenericActualSourceFilterAdmissionTest#actualBoundLookupKeepsNullableProjectedUndefAndUnknownEffectSurfacesDistinct |  Expecting value to be true but was false" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError:   Expecting value to be true but was false 	at org.eclipse.rdf4j.sai
+R2G LmdbGenericFilterFactorReadContextTest#actualDetachedSnapshotRetainsItsOwnExplicitConsumerIdentity
+R2G LmdbLazyNamespaceTest#lossOfAPublishedNativeEmptyNamespaceSnapshotStillFencesPublication
+R2G LmdbInitialRunImportTest#namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport

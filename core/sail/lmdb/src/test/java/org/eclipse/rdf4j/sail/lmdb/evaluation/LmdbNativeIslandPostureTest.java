@@ -294,9 +294,13 @@ public class LmdbNativeIslandPostureTest {
 				.as("the direct LATERAL right arm must be evaluated for every duplicate left mapping")
 				.hasSize(nativeRows.size());
 		assertThat(new HashSet<>(nativeCalls)).hasSize(nativeCalls.size());
+		// A LATERAL scope change is a decided refusal of the sealed projection proof (the same refusal as
+		// LmdbNativeLateralDifferentialTest pins): the projection boundary stays and the ordinary evaluator runs the
+		// LATERAL and its direct right arm, so the native compiler opens no island. The right arm still runs once per
+		// duplicate left mapping (the volatile calls above).
 		assertThat(islandOpens)
-				.as("the native path must open the direct right GenericEvalPlan")
-				.isEqualTo(16);
+				.as("the projection boundary keeps the LATERAL out of the native island compiler")
+				.isZero();
 	}
 
 	@Test

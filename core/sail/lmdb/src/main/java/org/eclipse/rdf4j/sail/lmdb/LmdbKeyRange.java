@@ -19,6 +19,7 @@ import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
 /**
  * A raw key subrange of one triple index, used to constrain a pattern scan to a disjoint partition of the index's
@@ -33,6 +34,16 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 @Experimental
 @InternalUseOnly
 public final class LmdbKeyRange {
+
+	/** Applies this range after a source has supplied the consumer's required order. */
+	public RecordIterator filterInSourceOrder(RecordIterator source) {
+		return filterInSourceOrder(source, null);
+	}
+
+	public RecordIterator filterInSourceOrder(RecordIterator source,
+			NativeLmdbQuerySource.CursorCancellation cancellation) {
+		return new LmdbKeyRangeFilteringIterator(source, this, true, cancellation);
+	}
 
 	private final byte[] lowKey;
 	private final byte[] highKeyExclusive;

@@ -1,0 +1,1201 @@
+Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)
+Maven home: /opt/homebrew/Cellar/maven/3.10.0/libexec
+Java version: 27.0.1, vendor: Azul Systems, Inc., runtime: /Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu
+Default locale: en_US, platform encoding: UTF-8, time zone: Europe/Oslo
+OS name: "mac os x", version: "26.7.2", arch: "aarch64", family: "mac"
+[INFO] Scanning for projects...
+[INFO] Loaded 24472 auto-discovered prefixes for remote repository central (prefixes-central.txt)
+[INFO] Loaded 64 auto-discovered prefixes for remote repository apache.snapshots (prefixes-apache.snapshots.txt)
+[INFO] 
+[INFO] -----------------< org.eclipse.rdf4j:rdf4j-sail-lmdb >------------------
+[INFO] Building RDF4J: LmdbStore 6.2.0-SNAPSHOT
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-maven-3) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.version.RequireMavenVersion passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-logging-dependencies) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-javaee-provided) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.6.3:enforce (enforce-ban-duplicate-classes) @ rdf4j-sail-lmdb ---
+[INFO] Rule 0: org.codehaus.mojo.extraenforcer.dependencies.BanDuplicateClasses passed
+[INFO] 
+[INFO] --- properties:1.3.1:write-project-properties (default) @ rdf4j-sail-lmdb ---
+[INFO] 
+[INFO] --- resources:3.5.0:resources (default-resources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 1 resource from src/main/resources to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[INFO] 
+[INFO] --- spotless:3.10.4:apply (spotless-apply) @ rdf4j-sail-lmdb ---
+[INFO] Spotless apply skipped
+[INFO] 
+[INFO] --- compiler:3.16.0:compile (default-compile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 879 source files with javac [debug release 25] to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[53,38] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[68,32] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[79,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[91,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[493,54] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[18,16] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[28,22] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[70,47] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[72,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[96,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[101,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[106,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[117,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[133,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[149,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[154,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java:[163,25] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[497,41] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[501,65] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,57] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ConcurrentCache.java:[503,78] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[34,39] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[WARNING] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/csf/UnsafeAccess.java:[36,35] sun.misc.Unsafe is internal proprietary API and may be removed in a future release
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use or override a deprecated API.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:deprecation for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbUtil.java: Recompile with -Xlint:removal for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Some input files use unchecked or unsafe operations.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- bundle:6.2.0:manifest (generate-osgi-manifest) @ rdf4j-sail-lmdb ---
+[INFO] Writing manifest: /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes/META-INF/MANIFEST.MF
+[INFO] 
+[INFO] --- properties:1.3.1:set-system-properties (capture-test-reactor-concurrency) @ rdf4j-sail-lmdb ---
+[INFO] Set 1 system property
+[INFO] 
+[INFO] --- resources:3.5.0:testResources (default-testResources) @ rdf4j-sail-lmdb ---
+[INFO] Copying 330 resources from src/test/resources to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] 
+[INFO] --- compiler:3.16.0:testCompile (default-testCompile) @ rdf4j-sail-lmdb ---
+[INFO] Recompiling the module because of changed dependency.
+[INFO] Compiling 1816 source files with javac [debug release 25] to ../../../.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Some input files use or override a deprecated API.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedBindingFactsOwnershipTest.java: Recompile with -Xlint:deprecation for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Some input files use or override a deprecated API that is marked for removal.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbAccessCostModelTest.java: Recompile with -Xlint:removal for details.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Some input files use unchecked or unsafe operations.
+[INFO] /Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/base/StreamingPreflightBranchFactory.java: Recompile with -Xlint:unchecked for details.
+[INFO] 
+[INFO] --- antrun:3.2.0:run (prepare-test-fork-directories) @ rdf4j-sail-lmdb ---
+[INFO] Executing tasks
+[INFO] Executed tasks
+[INFO] 
+[INFO] --- dependency:3.11.0:copy (stage-workspace-mockito-javaagent) @ rdf4j-sail-lmdb ---
+[INFO] org.mockito:mockito-core:5.24.0:jar already exists in /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-agents
+[INFO] 
+[INFO] --- surefire:3.6.1:test (default-test) @ rdf4j-sail-lmdb ---
+[INFO] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[WARNING] The system property java.io.tmpdir is configured twice! The property appears in <argLine/> and any of <systemPropertyVariables/>, <systemProperties/> or user property.
+[INFO] 
+[INFO] -------------------------------------------------------
+[INFO]  T E S T S
+[INFO] -------------------------------------------------------
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkEngineContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkProfileContractTest
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x0000080001483000 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::load has been called by org.lwjgl.system.Library$$Lambda/0x00000ffc014dd800 in an unnamed module (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 23.34 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkEngineContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.OrderByBenchmarkTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.724 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.OrderByBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryQ11MemoryOracleTest
+[WARNING] Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryQ11MemoryOracleTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest
+[ERROR] Tests run: 4, Failures: 1, Errors: 0, Skipped: 1, Time elapsed: 47.87 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest.generatedDatasetCellsEngageTheTiersTheyClaim -- Time elapsed: 31.53 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: repeatedNodeDump must record a PREDICATE_ENUMERATION_INCOMPLETE fallback while the projection is off; recording none means the shape never even asked ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest.assertRouteLedgerHolds(ThreeTierEngagementCensusTest.java:415)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest.census(ThreeTierEngagementCensusTest.java:298)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThreeTierEngagementCensusTest.generatedDatasetCellsEngageTheTiersTheyClaim(ThreeTierEngagementCensusTest.java:247)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullLifecycleProbeTest
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.002 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullLifecycleProbeTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullLifecycleProbeTest.runFullThemeQueryLifecycle -- Time elapsed: 0.001 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: missing system property: rdf4j.q12.mode ==> expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:345)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullLifecycleProbeTest.required(ThemeQueryFullLifecycleProbeTest.java:274)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullLifecycleProbeTest.runFullThemeQueryLifecycle(ThemeQueryFullLifecycleProbeTest.java:58)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryPlanRunBenchmarkTest
+[INFO] Tests run: 53, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.974 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryPlanRunBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest
+[ERROR] Tests run: 3, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 0.001 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupAndExecution -- Time elapsed: 0 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.requiredPath(ThemeQueryFullPostAliasReceiptTest.java:292)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.runBenchmarkLifecycle(ThemeQueryFullPostAliasReceiptTest.java:225)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupAndExecution(ThemeQueryFullPostAliasReceiptTest.java:61)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupTelemetryAndExecution -- Time elapsed: 0.001 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.requiredPath(ThemeQueryFullPostAliasReceiptTest.java:292)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.runBenchmarkLifecycle(ThemeQueryFullPostAliasReceiptTest.java:225)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupTelemetryAndExecution(ThemeQueryFullPostAliasReceiptTest.java:67)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.fullDatasetRowsMatchPreservedMemoryMedicalBag -- Time elapsed: 0 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.requiredPath(ThemeQueryFullPostAliasReceiptTest.java:292)
+	at org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryFullPostAliasReceiptTest.fullDatasetRowsMatchPreservedMemoryMedicalBag(ThemeQueryFullPostAliasReceiptTest.java:73)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkStoreReuseTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 136.9 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkProfileContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ParallelismBenchmarkTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.687 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ParallelismBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.RangeFilterBenchmarkTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.866 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.RangeFilterBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkExplanationTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.003 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkExplanationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryAdaptiveSwitchTraceTest
+[WARNING] Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryAdaptiveSwitchTraceTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TelemetryActivationSpikeTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.293 s -- in org.eclipse.rdf4j.sail.lmdb.TelemetryActivationSpikeTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.inlined.StringsTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.inlined.StringsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SailSourceModelTest
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+[WARNING] Tests run: 27, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 5.829 s -- in org.eclipse.rdf4j.sail.lmdb.SailSourceModelTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.StagedComponentBucketsTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.015 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.StagedComponentBucketsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.PartitionConcurrencyControllerTest
+[INFO] Tests run: 22, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.014 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.PartitionConcurrencyControllerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.ParallelStagerTest
+[INFO] Tests run: 21, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.804 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.ParallelStagerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.StatementIndexBulkRecordsTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.103 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.StatementIndexBulkRecordsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.ResolvedIdQuadSpoolTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.845 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.ResolvedIdQuadSpoolTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.bulk.PartitionValueDictionaryBuilderTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.323 s -- in org.eclipse.rdf4j.sail.lmdb.bulk.PartitionValueDictionaryBuilderTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StorePropertiesAtomicSaveContractTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.043 s -- in org.eclipse.rdf4j.sail.lmdb.StorePropertiesAtomicSaveContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ReadAttemptFixtureCleanupTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.095 s -- in org.eclipse.rdf4j.sail.lmdb.ReadAttemptFixtureCleanupTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleStoreAlignedSortResetTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.021 s -- in org.eclipse.rdf4j.sail.lmdb.TripleStoreAlignedSortResetTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TermIndexBuildTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.003 s -- in org.eclipse.rdf4j.sail.lmdb.TermIndexBuildTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ProductionLearningKeyTest
+[INFO] Tests run: 14, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.034 s -- in org.eclipse.rdf4j.sail.lmdb.ProductionLearningKeyTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleStoreAutoGrowTest
+[INFO] Tests run: 25, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 11.85 s -- in org.eclipse.rdf4j.sail.lmdb.TripleStoreAutoGrowTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PlanLifecycleStorePeekTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.073 s -- in org.eclipse.rdf4j.sail.lmdb.PlanLifecycleStorePeekTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.RdfTermDomainClassificationTest
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.013 s -- in org.eclipse.rdf4j.sail.lmdb.RdfTermDomainClassificationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StorePropertiesTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.884 s -- in org.eclipse.rdf4j.sail.lmdb.StorePropertiesTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.csf.PackedLongVectorTest
+[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.073 s -- in org.eclipse.rdf4j.sail.lmdb.csf.PackedLongVectorTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SlotCacheVariantsTest
+[INFO] Tests run: 36, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.202 s -- in org.eclipse.rdf4j.sail.lmdb.SlotCacheVariantsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StorePropertiesSaveOrderingTest
+[INFO] Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.743 s -- in org.eclipse.rdf4j.sail.lmdb.StorePropertiesSaveOrderingTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleIndexPrecomputationTest
+[INFO] Tests run: 16, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.028 s -- in org.eclipse.rdf4j.sail.lmdb.TripleIndexPrecomputationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest
+[ERROR] Tests run: 14, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 2.190 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(CancellationOutcome, File)[1] -- Time elapsed: 0.147 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:190)
+	at org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(RepositoryValueIterationTest.java:141)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(CancellationOutcome, File)[2] -- Time elapsed: 0.126 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <false> but was: <true>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1199)
+	at org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(RepositoryValueIterationTest.java:138)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(CancellationOutcome, File)[3] -- Time elapsed: 0.108 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:190)
+	at org.eclipse.rdf4j.sail.lmdb.RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits(RepositoryValueIterationTest.java:141)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PreparedStatementBatchTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.004 s -- in org.eclipse.rdf4j.sail.lmdb.PreparedStatementBatchTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.Pr5951ReviewProbeTest
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 45.74 s -- in org.eclipse.rdf4j.sail.lmdb.Pr5951ReviewProbeTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StatementIndexBuildTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.StatementIndexBuildTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.QueryBenchmarkTest
+[INFO] Tests run: 18, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 16.86 s -- in org.eclipse.rdf4j.sail.lmdb.QueryBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StorePropertiesConcurrentPublicationTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.072 s -- in org.eclipse.rdf4j.sail.lmdb.StorePropertiesConcurrentPublicationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualificationTest
+[INFO] Tests run: 16, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.005 s -- in org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualificationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.RdfTermDomainTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.RdfTermDomainTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.factor.SelectedTupleContractTest
+[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.037 s -- in org.eclipse.rdf4j.sail.lmdb.factor.SelectedTupleContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.factor.SelectedFactorContractTest
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.026 s -- in org.eclipse.rdf4j.sail.lmdb.factor.SelectedFactorContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SailSourceModelCapacityRetryTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.808 s -- in org.eclipse.rdf4j.sail.lmdb.SailSourceModelCapacityRetryTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleIndexTupleOrderTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.004 s -- in org.eclipse.rdf4j.sail.lmdb.TripleIndexTupleOrderTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PersistentSetClearTest
+[INFO] Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.118 s -- in org.eclipse.rdf4j.sail.lmdb.PersistentSetClearTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PlanLifecycleStoreTest
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.PlanLifecycleStoreTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest
+WARNING: Final field namespace in class org.eclipse.rdf4j.model.base.InternedIRI has been mutated reflectively by class org.eclipse.rdf4j.model.base.InternedIRI in unnamed module @4d154ccd (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar)
+WARNING: Use --enable-final-field-mutation=ALL-UNNAMED to avoid a warning
+WARNING: Mutating final fields will be blocked in a future release unless final field mutation is enabled
+[INFO] Tests run: 44, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 166.3 s -- in org.eclipse.rdf4j.sail.lmdb.benchmark.ThemeQueryBenchmarkStoreReuseTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisPersistenceTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.082 s -- in org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisPersistenceTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisTest
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.388 s -- in org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisPersistenceBatchingTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.023 s -- in org.eclipse.rdf4j.sail.lmdb.estimation.QuadSynopsisPersistenceBatchingTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.StreamingSpillPrototypeTest
+[WARNING] Tests run: 3, Failures: 0, Errors: 0, Skipped: 2, Time elapsed: 0.711 s -- in org.eclipse.rdf4j.sail.lmdb.StreamingSpillPrototypeTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TestLmdbStoreMemoryOverflow
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.908 s -- in org.eclipse.rdf4j.sail.lmdb.TestLmdbStoreMemoryOverflow
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleIndexToKeyCacheTest
+[ERROR] Tests run: 5, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.101 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.TripleIndexToKeyCacheTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.TripleIndexToKeyCacheTest.bestIndexStopsAfterPerfectScore -- Time elapsed: 0.033 s <<< ERROR!
+java.lang.UnsupportedOperationException
+	at java.base/java.util.ImmutableCollections.uoe(ImmutableCollections.java:156)
+	at java.base/java.util.ImmutableCollections$AbstractImmutableCollection.clear(ImmutableCollections.java:163)
+	at org.eclipse.rdf4j.sail.lmdb.TripleIndexToKeyCacheTest.bestIndexStopsAfterPerfectScore(TripleIndexToKeyCacheTest.java:153)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ScanBenchmarkTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in org.eclipse.rdf4j.sail.lmdb.ScanBenchmarkTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValueResolutionContractTest
+[INFO] Tests run: 42, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.099 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValueResolutionContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValuesFoldPlanTest
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+[INFO] Tests run: 147, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 10.75 s -- in org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupCacheTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubquerySummaryNullCompatibilityTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.402 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValuesFoldPlanTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.SmallTransactionsTest
+[WARNING] Tests run: 4, Failures: 0, Errors: 0, Skipped: 4, Time elapsed: 0.001 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.SmallTransactionsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryWorkerScopeTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.036 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryWorkerScopeTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSummaryRowStateTest
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.120 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubquerySummaryNullCompatibilityTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubquerySummaryNullCompatibilityTest.anActualReturnedNullMappingKeepsAnExistingGroupConcatSummaryWithoutRdfCoercion -- Time elapsed: 0.119 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:336)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubquerySummaryNullCompatibilityTest.anActualReturnedNullMappingKeepsAnExistingGroupConcatSummaryWithoutRdfCoercion(NativeSubquerySummaryNullCompatibilityTest.java:107)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeStructuralAggregateMemoryTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.249 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSummaryRowStateTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValuePositionAnalysisTest
+[INFO] Tests run: 22, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.142 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeValuePositionAnalysisTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTermDomainExecutionTest
+[ERROR] Tests run: 10, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.616 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTermDomainExecutionTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTermDomainExecutionTest.visiblePrefixRunsReuseExactProjectedMultiplicityWithoutExpandingRows -- Time elapsed: 0.215 s <<< FAILURE!
+java.lang.AssertionError: 
+[physical quote telemetry must identify estimates separately from completed timings] 
+Expecting actual not to be null
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTermDomainExecutionTest.visiblePrefixRunsReuseExactProjectedMultiplicityWithoutExpandingRows(NativeTermDomainExecutionTest.java:279)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest
+[ERROR] Tests run: 16, Failures: 4, Errors: 0, Skipped: 0, Time elapsed: 0.069 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(Scope, boolean)[1] -- Time elapsed: 0.025 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:345)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(NativeSubqueryNullWritebackTest.java:189)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(Scope, boolean)[2] -- Time elapsed: 0.002 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:345)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(NativeSubqueryNullWritebackTest.java:189)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(Scope, boolean)[3] -- Time elapsed: 0.003 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:345)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(NativeSubqueryNullWritebackTest.java:189)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(Scope, boolean)[4] -- Time elapsed: 0.003 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+	at org.junit.jupiter.api.Assertions.assertNotNull(Assertions.java:345)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge(NativeSubqueryNullWritebackTest.java:189)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubSelectScopePresentNullAuthorityTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSubSelectScopePresentNullAuthorityTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.OptionalNullRejectionContractTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.138 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.OptionalNullRejectionContractTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTerminalFilterAttemptOwnershipTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.012 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeTerminalFilterAttemptOwnershipTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.evaluation.RuntimeBuildAdmissionTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.004 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.RuntimeBuildAdmissionTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleStoreFanOutStatsTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.016 s -- in org.eclipse.rdf4j.sail.lmdb.TripleStoreFanOutStatsTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PlanTemplateCacheTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.003 s -- in org.eclipse.rdf4j.sail.lmdb.PlanTemplateCacheTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SailSourceModelLifecycleTest
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.704 s -- in org.eclipse.rdf4j.sail.lmdb.SailSourceModelLifecycleTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.QueryExecutionPolicyIntegrationTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.019 s -- in org.eclipse.rdf4j.sail.lmdb.QueryExecutionPolicyIntegrationTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PersistentSetFactoryTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.004 s -- in org.eclipse.rdf4j.sail.lmdb.PersistentSetFactoryTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.estimate.PageEstimatorPredicateCardinalityRegressionTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.423 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeStructuralAggregateMemoryTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.260 s -- in org.eclipse.rdf4j.sail.lmdb.estimate.PageEstimatorPredicateCardinalityRegressionTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ThreadApplierSchedulerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ReverseIdCacheTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in org.eclipse.rdf4j.sail.lmdb.ThreadApplierSchedulerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.QueryBenchmarkFixtureCleanupTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.120 s -- in org.eclipse.rdf4j.sail.lmdb.QueryBenchmarkFixtureCleanupTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest
+[INFO] Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.139 s -- in org.eclipse.rdf4j.sail.lmdb.ReverseIdCacheTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PersistentSetTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.031 s -- in org.eclipse.rdf4j.sail.lmdb.PersistentSetTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleStoreBackgroundReindexTest
+[INFO] Tests run: 38, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.388 s -- in org.eclipse.rdf4j.sail.lmdb.TripleStoreBackgroundReindexTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.RemoveAddTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.470 s -- in org.eclipse.rdf4j.sail.lmdb.RemoveAddTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorLifecycleTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.007 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorLifecycleTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorDanglingMarkerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorDanglingMarkerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorMarkerSafetyTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.135 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorMarkerSafetyTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorEvictionTest
+[INFO] Tests run: 44, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.012 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorEvictionTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorEarlyPersistenceTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.075 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorEarlyPersistenceTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorMalformedMarkerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.027 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorMalformedMarkerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorInaccessibleMarkerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.008 s -- in org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimatorInaccessibleMarkerTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupLifecycleTest
+[ERROR] Tests run: 14, Failures: 6, Errors: 0, Skipped: 0, Time elapsed: 10.37 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes(QueryEvaluationMode)[1] -- Time elapsed: 0.723 s <<< FAILURE!
+java.lang.AssertionError: 
+[independent Memory result: VERSION "1.2"
+SELECT ?x WHERE {
+  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+}
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes(ScopedUnionFilterStoreTest.java:391)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes(QueryEvaluationMode)[2] -- Time elapsed: 4.058 s <<< FAILURE!
+java.lang.AssertionError: 
+[independent Memory result: VERSION "1.2"
+SELECT ?x WHERE {
+  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+}
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes(ScopedUnionFilterStoreTest.java:391)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(QueryEvaluationMode)[1] -- Time elapsed: 0.772 s <<< FAILURE!
+org.assertj.core.error.AssertJMultipleFailuresError: 
+
+Multiple Failures (8 failures)
+-- failure 1 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 2 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 3 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 4 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 5 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 6 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 7 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 8 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:458)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(QueryEvaluationMode)[2] -- Time elapsed: 0.629 s <<< FAILURE!
+org.assertj.core.error.AssertJMultipleFailuresError: 
+
+Multiple Failures (8 failures)
+-- failure 1 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 2 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 3 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 4 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 5 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 6 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 7 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 8 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:458)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb(QueryEvaluationMode)[1] -- Time elapsed: 0.441 s <<< FAILURE!
+java.lang.AssertionError: 
+[STRICT / VERSION "1.2"
+SELECT ?x WHERE {
+  VALUES ?x { 1 2 }
+  FILTER EXISTS {
+    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+  }
+}
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.7M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=19, optimizer.cascadesLogicalExpressions=10, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=27, plannedCostRowQErrorMax=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=809.2K, optimizer.cascadesPhysicalExpressions=13, optimizer.cascadesFrontierHighWaterMark=13, optimizer.costEventSequentialRows=17, optimizer.cascadesWinners=11, plannedObjectiveScore=19, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=551.3K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=27, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=4.9M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=11, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=2.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=19, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=11, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=true, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=true, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=172a5350d825d5f3944ea3e95b2ea12d)
+Strategies — Decision 1: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (800 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eliminated | Priced above batch (800 ns ceiling below 5220 ns floor)
+3 | irKernelInterpreted | Yes | Eliminated | Priced above batch (800 ns ceiling below 5240 ns floor)
+4 | nestedLoop | Yes | Eligible | Priced 28..2688 ns (expected 896)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 2: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+Strategies — Decision 3: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+╠══ ProjectionElemList
+║     ProjectionElem "x"
+╚══ Filter (costEstimate=10, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedSemiAntiStreamingExhaustionWork=19, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=10, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=18, optimizer.costEventHashProbeRows=2.00, optimizer.costEventExpressionEvaluations=0, plannedDependentSubqueryReopenObjectiveCost=19, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, optimizer.dependentCostEventOrdinal=6.00, plannedDependentSubqueryOutputRows=1.00, plannedSemiAntiStreamingObjectiveCost=40, plannedWorkRows=10, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=2.00, optimizer.costEventInvocations=1.00, plannedCorrelationDistinctKeys=2.00, optimizer.costEventSequentialRows=4.00, plannedCostPeakMemoryRows=1.00, plannedCostCartesianWorkRows=0, plannedSemiAntiMaterializationWorkRows=4.00, optimizer.dependentCostEventCount=1.00, plannedDependentSubqueryObjectiveCost=19, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=1.00, optimizer.costEventHashBuildRows=1.00, plannedSemiAntiMemoizedObjectiveCost=42, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedSemiAntiStreamingFirstMatchWork=19, plannedDependentSubqueryContainsOuterIndependentWork=1.00, plannedSemiAntiMaterializationOutputRows=1.00, plannedDependentSubqueryStartupOnceObjectiveCost=1.00, plannedSemiAntiProbeWorkRows=19, optimizer.costEventObjective=10, plannedCostHashBuildRows=1.00, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=1.00, plannedSemiAntiMaterializedObjectiveCost=7.00, plannedCorrelationOuterRows=2.00, plannedCostWorkRows=10, plannedCostFinalRows=2.00, plannedSemiAntiProbeOutputRows=1.00, plannedCostSequentialRows=4.00, plannedSemiAntiMaterializationPartitions=1.00, plannedDependentSubqueryReopenStartupOnceObjectiveCost=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, optimizer.filterAlgorithmHint=materialized-hash, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.semiAntiAlgorithm=materialized-hash, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.semiAntiCosting=scalar-native, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=4017aba4f1ed95afdf42949a63af6b80, optimizer.semiAntiKind=exists)
+   ├── Exists
+   │     Projection (costEstimate=19, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, optimizer.costEventResultRows=0, optimizer.filterComplete=0, optimizer.costEventWorkRows=19, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=6.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedCompositeChildWorkRows=4.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=19, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=19, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, optimizer.costEventObjective=19, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=19, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=19, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=inclusive, plannedEstimateSource=projection, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=inclusive, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=c2c22332ad77b5702aed1da2b1576f10)
+   │     ├── ProjectionElemList
+   │     │     ProjectionElem "z"
+   │     └── Filter (costEstimate=3.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=1.00, optimizer.filterComplete=0, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=4.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostResultRows=1.00, plannedCompositeChildWorkRows=2.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=2.00, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=1.00, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, plannedFilterPassRatioRaw=0.50, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=3.00, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=uniform-filter, nativePhysicalPlan=NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.costEventCostScope=local, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=140cfef81ff61062907be27934a9ce10)
+   │        ╠══ Compare (=)
+   │        ║     Var (name=x) (bindingState=bound)
+   │        ║     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   │        ╚══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083, optimizer.guaranteeOptionReason=no-finite-rewrite-domain)
+   │              s: Var (name=z) (bindingState=unbound)
+   │              p: Var (name=_const_0, value=urn:q, anonymous)
+   │              o: Var (name=v) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, bindingState=unbound)
+   └── BindingSetAssignment ([[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>]]) (costEstimate=5.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=5.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=5.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=5.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=5.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=2.00, plannedAccessPathCandidates=3.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=0aa8650dfae6f91630eec0cca5dcfa44)
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb(ScopedUnionFilterStoreTest.java:266)
+
+[ERROR] org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb(QueryEvaluationMode)[2] -- Time elapsed: 0.522 s <<< FAILURE!
+java.lang.AssertionError: 
+[STANDARD / VERSION "1.2"
+SELECT ?x WHERE {
+  VALUES ?x { 1 2 }
+  FILTER EXISTS {
+    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+  }
+}
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.7M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=19, optimizer.cascadesLogicalExpressions=10, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=27, plannedCostRowQErrorMax=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=228.5K, optimizer.cascadesPhysicalExpressions=13, optimizer.cascadesFrontierHighWaterMark=13, optimizer.costEventSequentialRows=17, optimizer.cascadesWinners=11, plannedObjectiveScore=19, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=135.4K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=27, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=1.3M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=11, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=2.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=19, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=11, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=true, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=true, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=172a5350d825d5f3944ea3e95b2ea12d)
+Strategies — Decision 1: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (800 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eliminated | Priced above batch (800 ns ceiling below 5220 ns floor)
+3 | irKernelInterpreted | Yes | Eliminated | Priced above batch (800 ns ceiling below 5240 ns floor)
+4 | nestedLoop | Yes | Eligible | Priced 28..2688 ns (expected 896)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 2: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+Strategies — Decision 3: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+╠══ ProjectionElemList
+║     ProjectionElem "x"
+╚══ Filter (costEstimate=10, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedSemiAntiStreamingExhaustionWork=19, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=10, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=18, optimizer.costEventHashProbeRows=2.00, optimizer.costEventExpressionEvaluations=0, plannedDependentSubqueryReopenObjectiveCost=19, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, optimizer.dependentCostEventOrdinal=6.00, plannedDependentSubqueryOutputRows=1.00, plannedSemiAntiStreamingObjectiveCost=40, plannedWorkRows=10, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=2.00, optimizer.costEventInvocations=1.00, plannedCorrelationDistinctKeys=2.00, optimizer.costEventSequentialRows=4.00, plannedCostPeakMemoryRows=1.00, plannedCostCartesianWorkRows=0, plannedSemiAntiMaterializationWorkRows=4.00, optimizer.dependentCostEventCount=1.00, plannedDependentSubqueryObjectiveCost=19, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=1.00, optimizer.costEventHashBuildRows=1.00, plannedSemiAntiMemoizedObjectiveCost=42, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedSemiAntiStreamingFirstMatchWork=19, plannedDependentSubqueryContainsOuterIndependentWork=1.00, plannedSemiAntiMaterializationOutputRows=1.00, plannedDependentSubqueryStartupOnceObjectiveCost=1.00, plannedSemiAntiProbeWorkRows=19, optimizer.costEventObjective=10, plannedCostHashBuildRows=1.00, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=1.00, plannedSemiAntiMaterializedObjectiveCost=7.00, plannedCorrelationOuterRows=2.00, plannedCostWorkRows=10, plannedCostFinalRows=2.00, plannedSemiAntiProbeOutputRows=1.00, plannedCostSequentialRows=4.00, plannedSemiAntiMaterializationPartitions=1.00, plannedDependentSubqueryReopenStartupOnceObjectiveCost=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, optimizer.filterAlgorithmHint=materialized-hash, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.semiAntiAlgorithm=materialized-hash, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.semiAntiCosting=scalar-native, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=4017aba4f1ed95afdf42949a63af6b80, optimizer.semiAntiKind=exists)
+   ├── Exists
+   │     Projection (costEstimate=19, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, optimizer.costEventResultRows=0, optimizer.filterComplete=0, optimizer.costEventWorkRows=19, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=6.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedCompositeChildWorkRows=4.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=19, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=19, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, optimizer.costEventObjective=19, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=19, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=19, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=inclusive, plannedEstimateSource=projection, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=inclusive, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=c2c22332ad77b5702aed1da2b1576f10)
+   │     ├── ProjectionElemList
+   │     │     ProjectionElem "z"
+   │     └── Filter (costEstimate=3.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=1.00, optimizer.filterComplete=0, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=4.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostResultRows=1.00, plannedCompositeChildWorkRows=2.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=2.00, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=1.00, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, plannedFilterPassRatioRaw=0.50, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=3.00, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=uniform-filter, nativePhysicalPlan=NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.costEventCostScope=local, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=140cfef81ff61062907be27934a9ce10)
+   │        ╠══ Compare (=)
+   │        ║     Var (name=x) (bindingState=bound)
+   │        ║     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   │        ╚══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083, optimizer.guaranteeOptionReason=no-finite-rewrite-domain)
+   │              s: Var (name=z) (bindingState=unbound)
+   │              p: Var (name=_const_0, value=urn:q, anonymous)
+   │              o: Var (name=v) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, bindingState=unbound)
+   └── BindingSetAssignment ([[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>]]) (costEstimate=5.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=5.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=5.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=5.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=5.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=2.00, plannedAccessPathCandidates=3.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=0aa8650dfae6f91630eec0cca5dcfa44)
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+	at org.eclipse.rdf4j.sail.lmdb.ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb(ScopedUnionFilterStoreTest.java:266)
+
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.PersistentSetFactoryTransactionOwnershipTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.037 s -- in org.eclipse.rdf4j.sail.lmdb.PersistentSetFactoryTransactionOwnershipTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.TripleEmergencySizingTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.074 s -- in org.eclipse.rdf4j.sail.lmdb.TripleEmergencySizingTest
+[INFO] Running org.eclipse.rdf4j.sail.lmdb.SailSourceModelFreshSessionBoundTest
+[INFO] Tests run: 19, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.314 s -- in org.eclipse.rdf4j.sail.lmdb.SnapshotPositiveLookupLifecycleTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.462 s -- in org.eclipse.rdf4j.sail.lmdb.SailSourceModelFreshSessionBoundTest
+[INFO] Running org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedOwnedEvidenceReplacementTest
+[INFO] Running org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedBindingFactsOwnershipTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.011 s -- in org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedBindingFactsOwnershipTest
+[INFO] Running org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalSourceIdentityTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.014 s -- in org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalSourceIdentityTest
+[INFO] Running org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCacheOwnershipSnapshotTest
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.037 s -- in org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCacheOwnershipSnapshotTest
+[INFO] Running org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCanonicalLearningNamesTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.124 s -- in org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedOwnedEvidenceReplacementTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.020 s -- in org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCanonicalLearningNamesTest
+[INFO] 
+[INFO] Results:
+[INFO] 
+[ERROR] Failures: 
+[ERROR]   RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits:141 expected: <true> but was: <false>
+[ERROR]   RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits:138 expected: <false> but was: <true>
+[ERROR]   RepositoryValueIterationTest.cancellationCallbackRetainsValueHorizonUntilItExits:141 expected: <true> but was: <false>
+[ERROR]   ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb:266 [STRICT / VERSION "1.2"
+SELECT ?x WHERE {
+  VALUES ?x { 1 2 }
+  FILTER EXISTS {
+    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+  }
+}
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.7M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=19, optimizer.cascadesLogicalExpressions=10, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=27, plannedCostRowQErrorMax=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=809.2K, optimizer.cascadesPhysicalExpressions=13, optimizer.cascadesFrontierHighWaterMark=13, optimizer.costEventSequentialRows=17, optimizer.cascadesWinners=11, plannedObjectiveScore=19, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=551.3K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=27, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=4.9M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=11, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=2.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=19, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=11, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=true, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=true, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=172a5350d825d5f3944ea3e95b2ea12d)
+Strategies — Decision 1: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (800 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eliminated | Priced above batch (800 ns ceiling below 5220 ns floor)
+3 | irKernelInterpreted | Yes | Eliminated | Priced above batch (800 ns ceiling below 5240 ns floor)
+4 | nestedLoop | Yes | Eligible | Priced 28..2688 ns (expected 896)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 2: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+Strategies — Decision 3: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+╠══ ProjectionElemList
+║     ProjectionElem "x"
+╚══ Filter (costEstimate=10, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedSemiAntiStreamingExhaustionWork=19, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=10, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=18, optimizer.costEventHashProbeRows=2.00, optimizer.costEventExpressionEvaluations=0, plannedDependentSubqueryReopenObjectiveCost=19, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, optimizer.dependentCostEventOrdinal=6.00, plannedDependentSubqueryOutputRows=1.00, plannedSemiAntiStreamingObjectiveCost=40, plannedWorkRows=10, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=2.00, optimizer.costEventInvocations=1.00, plannedCorrelationDistinctKeys=2.00, optimizer.costEventSequentialRows=4.00, plannedCostPeakMemoryRows=1.00, plannedCostCartesianWorkRows=0, plannedSemiAntiMaterializationWorkRows=4.00, optimizer.dependentCostEventCount=1.00, plannedDependentSubqueryObjectiveCost=19, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=1.00, optimizer.costEventHashBuildRows=1.00, plannedSemiAntiMemoizedObjectiveCost=42, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedSemiAntiStreamingFirstMatchWork=19, plannedDependentSubqueryContainsOuterIndependentWork=1.00, plannedSemiAntiMaterializationOutputRows=1.00, plannedDependentSubqueryStartupOnceObjectiveCost=1.00, plannedSemiAntiProbeWorkRows=19, optimizer.costEventObjective=10, plannedCostHashBuildRows=1.00, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=1.00, plannedSemiAntiMaterializedObjectiveCost=7.00, plannedCorrelationOuterRows=2.00, plannedCostWorkRows=10, plannedCostFinalRows=2.00, plannedSemiAntiProbeOutputRows=1.00, plannedCostSequentialRows=4.00, plannedSemiAntiMaterializationPartitions=1.00, plannedDependentSubqueryReopenStartupOnceObjectiveCost=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, optimizer.filterAlgorithmHint=materialized-hash, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.semiAntiAlgorithm=materialized-hash, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.semiAntiCosting=scalar-native, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=4017aba4f1ed95afdf42949a63af6b80, optimizer.semiAntiKind=exists)
+   ├── Exists
+   │     Projection (costEstimate=19, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, optimizer.costEventResultRows=0, optimizer.filterComplete=0, optimizer.costEventWorkRows=19, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=6.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedCompositeChildWorkRows=4.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=19, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=19, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, optimizer.costEventObjective=19, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=19, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=19, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=inclusive, plannedEstimateSource=projection, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=inclusive, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=c2c22332ad77b5702aed1da2b1576f10)
+   │     ├── ProjectionElemList
+   │     │     ProjectionElem "z"
+   │     └── Filter (costEstimate=3.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=1.00, optimizer.filterComplete=0, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=4.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostResultRows=1.00, plannedCompositeChildWorkRows=2.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=2.00, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=1.00, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, plannedFilterPassRatioRaw=0.50, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=3.00, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=uniform-filter, nativePhysicalPlan=NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.costEventCostScope=local, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=140cfef81ff61062907be27934a9ce10)
+   │        ╠══ Compare (=)
+   │        ║     Var (name=x) (bindingState=bound)
+   │        ║     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   │        ╚══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083, optimizer.guaranteeOptionReason=no-finite-rewrite-domain)
+   │              s: Var (name=z) (bindingState=unbound)
+   │              p: Var (name=_const_0, value=urn:q, anonymous)
+   │              o: Var (name=v) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, bindingState=unbound)
+   └── BindingSetAssignment ([[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>]]) (costEstimate=5.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=5.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=5.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=5.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=5.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=2.00, plannedAccessPathCandidates=3.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=0aa8650dfae6f91630eec0cca5dcfa44)
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+[ERROR]   ScopedUnionFilterStoreTest.correlatedSelectSubqueriesPreserveEntryBindingsInLmdb:266 [STANDARD / VERSION "1.2"
+SELECT ?x WHERE {
+  VALUES ?x { 1 2 }
+  FILTER EXISTS {
+    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+  }
+}
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+LMDB native physical plan (planned)
+  kind: row
+  plan:
+    NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1)
+
+Query explanation
+Projection (costEstimate=17, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.7M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=17, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=19, optimizer.cascadesLogicalExpressions=10, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=27, plannedCostRowQErrorMax=1.00, plannedWorkRows=17, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=228.5K, optimizer.cascadesPhysicalExpressions=13, optimizer.cascadesFrontierHighWaterMark=13, optimizer.costEventSequentialRows=17, optimizer.cascadesWinners=11, plannedObjectiveScore=19, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=135.4K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=27, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=1.3M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=11, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=2.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=19, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=17, plannedCostHashBuildRows=0, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=11, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=17, plannedCostFinalRows=2.00, plannedCostSequentialRows=17, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=true, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=true, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=FilterIterator$$Lambda/0x000008000223d400), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=172a5350d825d5f3944ea3e95b2ea12d)
+Strategies — Decision 1: row/join dispatch
+Would select now: batch (normal)
+Lowest expected price (800 ns) among 2 eligible candidates
+Priority | Strategy | Can attempt? | Decision | Reason
+1 | batch | Yes | Would select now | Execution-time binding and admission must still succeed
+2 | irKernel | Yes | Eliminated | Priced above batch (800 ns ceiling below 5220 ns floor)
+3 | irKernelInterpreted | Yes | Eliminated | Priced above batch (800 ns ceiling below 5240 ns floor)
+4 | nestedLoop | Yes | Eligible | Priced 28..2688 ns (expected 896)
+— | prefixRun | No | Declined | No prefix-run plan over a leading pattern
+— | factorizedRows | No | Declined | not-multi-join
+— | parallelPipelines | No | Declined | not-multi-join
+— | irKernelParallel | No | Declined | below-threshold
+— | irKernelParallelInterpreted | No | Declined | below-threshold
+— | irKernelWildcard | No | Declined | No eligible wildcard-view input for this source and shape
+— | irKernelWildcardInterpreted | No | Declined | No eligible wildcard-view input for this source and shape
+— | adaptiveFilterPlacement | No | Declined | not-multi-join
+Strategies — Decision 2: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+Strategies — Decision 3: row/join dispatch
+Would select now: No strategy required (no dispatch)
+A filter requires an entry binding that is absent
+Priority | Strategy | Can attempt? | Decision | Reason
+╠══ ProjectionElemList
+║     ProjectionElem "x"
+╚══ Filter (costEstimate=10, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedSemiAntiStreamingExhaustionWork=19, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=10, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=18, optimizer.costEventHashProbeRows=2.00, optimizer.costEventExpressionEvaluations=0, plannedDependentSubqueryReopenObjectiveCost=19, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, optimizer.dependentCostEventOrdinal=6.00, plannedDependentSubqueryOutputRows=1.00, plannedSemiAntiStreamingObjectiveCost=40, plannedWorkRows=10, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=2.00, optimizer.costEventInvocations=1.00, plannedCorrelationDistinctKeys=2.00, optimizer.costEventSequentialRows=4.00, plannedCostPeakMemoryRows=1.00, plannedCostCartesianWorkRows=0, plannedSemiAntiMaterializationWorkRows=4.00, optimizer.dependentCostEventCount=1.00, plannedDependentSubqueryObjectiveCost=19, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=1.00, optimizer.costEventHashBuildRows=1.00, plannedSemiAntiMemoizedObjectiveCost=42, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedSemiAntiStreamingFirstMatchWork=19, plannedDependentSubqueryContainsOuterIndependentWork=1.00, plannedSemiAntiMaterializationOutputRows=1.00, plannedDependentSubqueryStartupOnceObjectiveCost=1.00, plannedSemiAntiProbeWorkRows=19, optimizer.costEventObjective=10, plannedCostHashBuildRows=1.00, optimizer.costEventRows=2.00, optimizer.costEventIteratorOpens=1.00, plannedSemiAntiMaterializedObjectiveCost=7.00, plannedCorrelationOuterRows=2.00, plannedCostWorkRows=10, plannedCostFinalRows=2.00, plannedSemiAntiProbeOutputRows=1.00, plannedCostSequentialRows=4.00, plannedSemiAntiMaterializationPartitions=1.00, plannedDependentSubqueryReopenStartupOnceObjectiveCost=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, optimizer.filterAlgorithmHint=materialized-hash, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.semiAntiAlgorithm=materialized-hash, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.semiAntiCosting=scalar-native, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=4017aba4f1ed95afdf42949a63af6b80, optimizer.semiAntiKind=exists)
+   ├── Exists
+   │     Projection (costEstimate=19, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, optimizer.costEventResultRows=0, optimizer.filterComplete=0, optimizer.costEventWorkRows=19, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=6.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedCompositeChildWorkRows=4.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=19, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=19, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, optimizer.costEventObjective=19, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=19, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=19, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=inclusive, plannedEstimateSource=projection, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=e2c80db06a0db277, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=inclusive, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=c2c22332ad77b5702aed1da2b1576f10)
+   │     ├── ProjectionElemList
+   │     │     ProjectionElem "z"
+   │     └── Filter (costEstimate=3.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=2.00, optimizer.estimateConfidence=0.55, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=1.00, optimizer.filterComplete=0, optimizer.costEventWorkRows=3.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=4.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostResultRows=1.00, plannedCompositeChildWorkRows=2.00, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=3.00, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=2.00, optimizer.estimateUpperRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=2.00, optimizer.costEventAccessRows=2.00, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=1.00, optimizer.costEventHashBuildRows=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=1.00, optimizer.costEventObjective=3.00, plannedCostHashBuildRows=0, optimizer.costEventRows=1.00, optimizer.costEventIteratorOpens=0, plannedFilterPassRatioRaw=0.50, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=3.00, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=uniform-filter, nativePhysicalPlan=NativeRows(arg=Filter(mask=sticky, arg=Pattern(s=?z#0, p=const(898), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?z#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d43e5326a24b61ca, optimizer.costEventCostScope=local, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=140cfef81ff61062907be27934a9ce10)
+   │        ╠══ Compare (=)
+   │        ║     Var (name=x) (bindingState=bound)
+   │        ║     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   │        ╚══ StatementPattern (costEstimate=6.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=6.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=6.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=6.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=2.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=6.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=2.00, plannedCostSequentialRows=2.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=45b9083e7d2bcb97e8b29ed382a14083, optimizer.guaranteeOptionReason=no-finite-rewrite-domain)
+   │              s: Var (name=z) (bindingState=unbound)
+   │              p: Var (name=_const_0, value=urn:q, anonymous)
+   │              o: Var (name=v) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:q, bindingState=unbound)
+   └── BindingSetAssignment ([[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>]]) (costEstimate=5.00, resultSizeEstimate=2.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=5.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=5.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=5.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=5.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=2.00, plannedAccessPathCandidates=3.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesProofs=rule=packed-typed-semi-anti, kind=TRANSFORMATION, semanticScope=logical-bag, facts=typedSemiAnti, reason=pure existence predicate exposes streaming, memoized, and materialized physical alternatives, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=2), sourceSlots=[?x#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=0aa8650dfae6f91630eec0cca5dcfa44)
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+[ERROR]   ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes:391 [independent Memory result: VERSION "1.2"
+SELECT ?x WHERE {
+  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+}
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+[ERROR]   ScopedUnionFilterStoreTest.projectedAndVersion12CorrelationsMatchMemoryAndBothLmdbModes:391 [independent Memory result: VERSION "1.2"
+SELECT ?x WHERE {
+  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+}
+] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+
+[ERROR]   ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions:458 
+Multiple Failures (8 failures)
+-- failure 1 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 2 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 3 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 4 --
+[Memory STRICT / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 5 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 6 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 7 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 8 --
+[Memory STRICT / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+[ERROR]   ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions:458 
+Multiple Failures (8 failures)
+-- failure 1 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 2 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 3 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 4 --
+[Memory STANDARD / VERSION "1.1" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 5 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 6 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } }] 
+Expecting actual:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="2"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    []]
+to contain exactly in any order:
+  [[x="2"^^<http://www.w3.org/2001/XMLSchema#integer>], []]
+but the following elements were unexpected:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 7 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { { ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+-- failure 8 --
+[Memory STANDARD / VERSION "1.2" SELECT ?x WHERE { ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } } }] 
+Expecting actual:
+  []
+to contain exactly in any order:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+but could not find the following elements:
+  [[x="1"^^<http://www.w3.org/2001/XMLSchema#integer>],
+    [x="1"^^<http://www.w3.org/2001/XMLSchema#integer>]]
+at ScopedUnionFilterStoreTest.witnessSubqueryInputsMatchIndependentBaselinesInBothVersions(ScopedUnionFilterStoreTest.java:447)
+[ERROR]   ThemeQueryFullLifecycleProbeTest.runFullThemeQueryLifecycle:58->required:274 missing system property: rdf4j.q12.mode ==> expected: not <null>
+[ERROR]   ThemeQueryFullPostAliasReceiptTest.fullDatasetRowsMatchPreservedMemoryMedicalBag:73->requiredPath:292 missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+[ERROR]   ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupAndExecution:61->runBenchmarkLifecycle:225->requiredPath:292 missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+[ERROR]   ThemeQueryFullPostAliasReceiptTest.realBenchmarkSetupTelemetryAndExecution:67->runBenchmarkLifecycle:225->requiredPath:292 missing system property: rdf4j.q12.postAliasRoot ==> expected: <true> but was: <false>
+[ERROR]   ThreeTierEngagementCensusTest.generatedDatasetCellsEngageTheTiersTheyClaim:247->census:298->assertRouteLedgerHolds:415 repeatedNodeDump must record a PREDICATE_ENUMERATION_INCOMPLETE fallback while the projection is off; recording none means the shape never even asked ==> expected: <true> but was: <false>
+[ERROR]   NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge:189 the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+[ERROR]   NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge:189 the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+[ERROR]   NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge:189 the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+[ERROR]   NativeSubqueryNullWritebackTest.aNormallyScannedGraphSlotAndALexicalUnitUseTheirActualOrdinaryMerge:189 the normal compiler must admit the exact composition before any native result claim ==> expected: not <null>
+[ERROR]   NativeSubquerySummaryNullCompatibilityTest.anActualReturnedNullMappingKeepsAnExistingGroupConcatSummaryWithoutRdfCoercion:107 expected: not <null>
+[ERROR]   NativeTermDomainExecutionTest.visiblePrefixRunsReuseExactProjectedMultiplicityWithoutExpandingRows:279 [physical quote telemetry must identify estimates separately from completed timings] 
+Expecting actual not to be null
+[ERROR] Errors: 
+[ERROR]   TripleIndexToKeyCacheTest.bestIndexStopsAfterPerfectScore:153 » UnsupportedOperation
+[INFO] 
+[ERROR] Tests run: 1029, Failures: 20, Errors: 1, Skipped: 10
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[ERROR] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  05:50 min
+[INFO] Finished at: 2026-11-18T06:21:46+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test (default-test) on project rdf4j-sail-lmdb: There are test failures.
+[ERROR] 
+[ERROR] See /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports for the individual test results.
+[ERROR] See dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException

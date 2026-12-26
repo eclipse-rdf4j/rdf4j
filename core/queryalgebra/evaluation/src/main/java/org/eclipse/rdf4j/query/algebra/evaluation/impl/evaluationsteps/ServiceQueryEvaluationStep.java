@@ -34,6 +34,8 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
@@ -44,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries;
@@ -52,8 +55,10 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	private final Service service;
 	private final Var serviceRef;
 	private final FederatedServiceResolver serviceResolver;
+	private final DeferredServiceTelemetry deferredTelemetry;
 	private final BlankNodeAllocationScope allocation;
 	private final ValueFactory localFactory;
+	private volatile Set<String> producedNames;
 	private final ServiceEvaluationContext serviceContext;
 
 	public ServiceQueryEvaluationStep(Service service, Var serviceRef, FederatedServiceResolver serviceResolver) {
@@ -70,6 +75,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		this.service = service;
 		this.serviceRef = serviceRef;
 		this.serviceResolver = serviceResolver;
+		this.deferredTelemetry = DeferredServiceTelemetry.create(service);
 	}
 
 	@Override
@@ -77,6 +83,8 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		boolean runtimeTelemetryEnabled = isRuntimeTelemetryEnabled(service);
 		BindingSet originalBindings = RemoteBNode.originalBindings(bindings);
 		BindingSet resultBindings = originalBindings;
+		// A SERVICE returns new mappings: each takes this input row's origin facts, see BindingSetOrigin.externalRow.
+		BindingSet originInput = originalBindings == null ? EmptyBindingSet.getInstance() : originalBindings;
 		Value endpoint = serviceRef.hasValue() ? serviceRef.getValue()
 				: bindings == null ? null : bindings.getValue(serviceRef.getName());
 		if (endpoint == null) {
@@ -85,11 +93,16 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 
 		long started = runtimeTelemetryEnabled ? System.nanoTime() : 0L;
 		if (runtimeTelemetryEnabled) {
-			incrementLongMetric(service, TelemetryMetricNames.REMOTE_REQUEST_COUNT_ACTUAL);
+			addMetric(DeferredServiceTelemetry.REQUEST, TelemetryMetricNames.REMOTE_REQUEST_COUNT_ACTUAL, 1L);
 		}
 		try {
 			SPARQLQueries.initializeServiceReferences(service);
 			TupleExpr body = service.getServiceExpr();
+			Set<String> produced = producedNames;
+			if (produced == null) {
+				producedNames = produced = producedNames(service);
+			}
+			Set<String> writtenNames = produced;
 			QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(body,
 					originalBindings);
 			QueryAlgebraBindingAnalysis.OutputFacts outputs = analysis.outputFacts(body);
@@ -118,7 +131,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 			bindings = prepareOutgoingBindings(service, invocationBindings, receivingScope, referenceSupport,
 					canonicalIDs);
 			if (runtimeTelemetryEnabled) {
-				addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_SENT_ACTUAL,
+				addMetric(DeferredServiceTelemetry.BYTES_SENT, TelemetryMetricNames.REMOTE_BYTES_SENT_ACTUAL,
 						estimateRequestBytes(service, bindings, freeVars));
 			}
 
@@ -129,7 +142,8 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 			// special case: no free variables => perform ASK query
 			if (outputs.possibleOutputsKnown() && freeVars.isEmpty()) {
 				if (runtimeTelemetryEnabled) {
-					incrementLongMetric(service, TelemetryMetricNames.REMOTE_ASK_REQUEST_COUNT_ACTUAL);
+					addMetric(DeferredServiceTelemetry.ASK, TelemetryMetricNames.REMOTE_ASK_REQUEST_COUNT_ACTUAL,
+							1L);
 				}
 				boolean exists;
 				try (var allocationActivation = allocation.activate();
@@ -138,12 +152,14 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				if (runtimeTelemetryEnabled) {
-					addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL, exists ? 4 : 5);
+					addMetric(DeferredServiceTelemetry.BYTES_RECEIVED,
+							TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL, exists ? 4L : 5L);
 				}
 
 				// check if triples are available (with inserted bindings)
 				if (exists) {
-					return new SingletonIteration<>(invocationBindings);
+					return new SingletonIteration<>(
+							BindingSetOrigin.externalRow(invocationBindings, originInput, writtenNames));
 				} else {
 					return EMPTY_ITERATION;
 				}
@@ -152,7 +168,8 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 
 			// otherwise: perform a SELECT query
 			if (runtimeTelemetryEnabled) {
-				incrementLongMetric(service, TelemetryMetricNames.REMOTE_SELECT_REQUEST_COUNT_ACTUAL);
+				addMetric(DeferredServiceTelemetry.SELECT, TelemetryMetricNames.REMOTE_SELECT_REQUEST_COUNT_ACTUAL,
+						1L);
 			}
 			CloseableIteration<BindingSet> results = null;
 			try {
@@ -163,19 +180,21 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				QueryExecutionContext.checkpointReplaySafepoint();
 				boolean admitted = results instanceof FederatedServiceIdentity.AdmittedResults;
 				if (runtimeTelemetryEnabled) {
-					results = trackResponseBytes(service, results);
+					results = trackResponseBytes(service, deferredTelemetry, results);
 				}
-				if (!admitted) {
-					RemoteBNode.ResponseScope response = RemoteBNode.newResponseScope(allocation, localFactory,
-							receivingScope, canonicalIDs);
+				RemoteBNode.ResponseScope response = admitted ? null
+						: RemoteBNode.newResponseScope(allocation,
+								localFactory, receivingScope, canonicalIDs);
+				if (response != null) {
 					response.seedOriginalBindings(invocationBindings);
-					results = new ConvertingIteration<BindingSet, BindingSet>(results) {
-						@Override
-						protected BindingSet convert(BindingSet row) {
-							return response.map(row, invocationBindings);
-						}
-					};
 				}
+				results = new ConvertingIteration<BindingSet, BindingSet>(results) {
+					@Override
+					protected BindingSet convert(BindingSet row) {
+						BindingSet mapped = response == null ? row : response.map(row, invocationBindings);
+						return BindingSetOrigin.externalRow(mapped, originInput, writtenNames);
+					}
+				};
 				CloseableIteration<BindingSet> checked = ExternalValuePreparation.checkReplayAfterCalls(results);
 				if (service.isSilent()) {
 					results = null;
@@ -194,9 +213,10 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				throw e;
 			}
 			if (runtimeTelemetryEnabled) {
-				incrementLongMetric(service, TelemetryMetricNames.REMOTE_ERROR_COUNT_ACTUAL);
+				addMetric(DeferredServiceTelemetry.ERROR, TelemetryMetricNames.REMOTE_ERROR_COUNT_ACTUAL, 1L);
 				if (isTimeoutException(e)) {
-					incrementLongMetric(service, TelemetryMetricNames.REMOTE_TIMEOUT_COUNT_ACTUAL);
+					addMetric(DeferredServiceTelemetry.TIMEOUT, TelemetryMetricNames.REMOTE_TIMEOUT_COUNT_ACTUAL,
+							1L);
 				}
 			}
 			// suppress exceptions if silent
@@ -207,19 +227,36 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 			}
 		} finally {
 			if (runtimeTelemetryEnabled) {
-				recordRequestLatency(service, started);
+				recordRequestLatency(service, deferredTelemetry, started);
 			}
 		}
 	}
 
+	private void addMetric(int counter, String metricName, long delta) {
+		if (deferredTelemetry != null) {
+			deferredTelemetry.add(counter, delta);
+		} else {
+			addLongMetric(service, metricName, delta);
+		}
+	}
+
+	/**
+	 * The names an invocation of this SERVICE can write: the possible outputs of its pattern that occur as variables in
+	 * the request syntax. The per-row and the batched route use the same set, so a row's origin facts do not depend on
+	 * the route. Call after the SERVICE references are initialized.
+	 */
+	public static Set<String> producedNames(Service service) {
+		TupleExpr body = service.getServiceExpr();
+		QueryAlgebraBindingAnalysis.OutputFacts outputs = QueryAlgebraBindingAnalysis
+				.withBindingValues(body, EmptyBindingSet.getInstance())
+				.outputFacts(body);
+		return SPARQLQueries.getLexicalBindingNames(service.getAskQueryString(),
+				outputs.possibleOutputsKnown() ? outputs.possibleOutputs() : service.getServiceVars());
+	}
+
 	private static BindingSet restoreRuntimeBindings(BindingSet originals, BindingSet runtimeInputs) {
-		MapBindingSet restored = new MapBindingSet(originals.size() + 1);
-		for (Binding binding : originals) {
-			restored.addBinding(binding);
-		}
-		for (Binding binding : runtimeInputs) {
-			restored.addBinding(binding);
-		}
+		QueryBindingSet restored = new QueryBindingSet(originals);
+		restored.addAll(runtimeInputs);
 		return restored;
 	}
 
@@ -231,10 +268,6 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				canonicalIDs);
 	}
 
-	private static void incrementLongMetric(Service service, String metricName) {
-		addLongMetric(service, metricName, 1L);
-	}
-
 	private static void addLongMetric(Service service, String metricName, long delta) {
 		if (!isRuntimeTelemetryEnabled(service) || delta <= 0) {
 			return;
@@ -242,8 +275,13 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		service.setLongMetricActual(metricName, Math.max(0L, service.getLongMetricActual(metricName)) + delta);
 	}
 
-	private static void recordRequestLatency(Service service, long startedNanos) {
+	private static void recordRequestLatency(Service service, DeferredServiceTelemetry deferredTelemetry,
+			long startedNanos) {
 		long latencyNanos = Math.max(0L, System.nanoTime() - startedNanos);
+		if (deferredTelemetry != null) {
+			deferredTelemetry.recordLatency(latencyNanos);
+			return;
+		}
 		addLongMetric(service, TelemetryMetricNames.REMOTE_LATENCY_TOTAL_NANOS_ACTUAL, latencyNanos);
 		updateLatencyQuantileEstimate(service, TelemetryMetricNames.REMOTE_LATENCY_P50_NANOS_ACTUAL, 0.50,
 				latencyNanos);
@@ -272,12 +310,17 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	}
 
 	private static CloseableIteration<BindingSet> trackResponseBytes(Service service,
+			DeferredServiceTelemetry deferredTelemetry,
 			CloseableIteration<BindingSet> delegate) {
 		return new ConvertingIteration<BindingSet, BindingSet>(delegate) {
 			@Override
 			protected BindingSet convert(BindingSet sourceObject) {
-				addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL,
-						estimateBindingSetBytes(sourceObject));
+				long bytes = estimateBindingSetBytes(sourceObject);
+				if (deferredTelemetry != null) {
+					deferredTelemetry.add(DeferredServiceTelemetry.BYTES_RECEIVED, bytes);
+				} else {
+					addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL, bytes);
+				}
 				return sourceObject;
 			}
 		};

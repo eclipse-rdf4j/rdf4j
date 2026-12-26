@@ -206,9 +206,9 @@ class LmdbInitialNoneFreshImportTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDir, storeProperties, settings) -> {
 						values = new FailingFreshValueStore(valueDir, storeProperties, settings);
 						return values;

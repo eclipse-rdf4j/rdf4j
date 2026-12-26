@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.iterator;
 
 import static org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy.precompileWithAdmittedInputs;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -46,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -68,15 +70,38 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	private static final String START = "$start_from_path_iteration";
 	private static final String CONTEXT = "$context_from_path_iteration";
 
-	/**
-	 * Required as we can't prepare the queries yet.
-	 */
+	public static final String PATH_CANDIDATE_ROWS_ACTUAL = "optimizer.pathCandidateRowsActual";
+
+	public static final String PATH_RETURNED_ROWS_ACTUAL = "optimizer.pathReturnedRowsActual";
+
+	public static final String PATH_DISCARDED_ROWS_ACTUAL = "optimizer.pathDiscardedRowsActual";
+
+	public static final String PATH_DUPLICATE_ROWS_ACTUAL = "optimizer.pathDuplicateRowsActual";
+
+	public static final String PATH_ENDPOINT_MISS_ROWS_ACTUAL = "optimizer.pathEndpointMissRowsActual";
+
+	public static final String PATH_SELF_LOOP_PRUNED_ROWS_ACTUAL = "optimizer.pathSelfLoopPrunedRowsActual";
+
+	public static final String PATH_QUEUE_ENQUEUE_ROWS_ACTUAL = "optimizer.pathQueueEnqueueRowsActual";
+
+	public static final String PATH_EXPANSION_ITERATIONS_ACTUAL = "optimizer.pathExpansionIterationsActual";
+
+	public static final String PATH_MAX_FRONTIER_SIZE_ACTUAL = "optimizer.pathMaxFrontierSizeActual";
+
+	public static final String PATH_MAX_LENGTH_ACTUAL = "optimizer.pathMaxLengthActual";
+
+	public static final String PATH_DISCARD_RATIO_ACTUAL = "optimizer.pathDiscardRatioActual";
+
+	/** Evaluation strategy remains necessary for the one-off zero-length branch. */
 	private final EvaluationStrategy strategy;
 	private final QueryEvaluationContext context;
 
 	private long currentLength;
 
-	private CloseableIteration<BindingSet> currentIter;
+	private long currentIterationLength;
+
+	private volatile CloseableIteration<BindingSet> currentIter;
+	private final Object iterationMonitor = new Object();
 
 	private final BindingSet bindings;
 
@@ -106,43 +131,112 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 
 	private ValuePair currentVp;
 
-	private final Set<String> namedIntermediateJoins = new HashSet<>();
+	private String currentJoinVar1;
+
+	private String currentJoinVar2;
 
 	private final CollectionFactory collectionFactory;
-	private final PathVariableScope names;
+	/** Private names of this invocation, disjoint from lexical, API and nested path variables. */
+	private final String variablePrefix;
+
 	private final PreparedSimpleSteps preparedSteps;
 	private final Runnable validateWitness;
-	private String variablePrefix;
-	private String endVarName;
-	private final String frontierParameter;
 	private final boolean admittedFrontiers;
-	private final boolean firstWitnessEligible;
+	private final String frontierParameter;
 	private QueryEvaluationStep simpleFrontier;
 	private MutableBindingSet frontierFrame;
-	private final boolean directlyAddReportedValues;
-	private final boolean skipZeroLength;
 	private boolean customFrontierVariables;
-	private boolean fixedPathMatch;
+
+	private final String startVarName;
+
+	private final String endVarName;
+
+	private final String internalEndVarName;
+
+	private final String internalInputVarName;
+
+	private final boolean standardCompiler;
+	private final boolean reuseExpansionStep;
+
+	private QueryEvaluationStep expansionEvaluationStep;
+	private final Function<TupleExpr, QueryEvaluationStep> stepCompiler;
+
+	private final Value fixedStartValue;
+
+	private final Value fixedEndValue;
+
+	private boolean done;
+
+	private final QueryModelNode pathNode;
+
+	private final boolean runtimeTelemetryEnabled;
+
+	private long pathCandidateRowsActual;
+
+	private long pathReturnedRowsActual;
+
+	private long pathDiscardedRowsActual;
+
+	private long pathDuplicateRowsActual;
+
+	private long pathEndpointMissRowsActual;
+
+	private long pathSelfLoopPrunedRowsActual;
+
+	private long pathQueueEnqueueRowsActual;
+
+	private long pathExpansionIterationsActual;
+
+	private long pathMaxFrontierSizeActual;
+
+	private long pathMaxLengthActual;
+
+	private boolean telemetryRecorded;
 
 	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
 			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings)
 			throws QueryEvaluationException {
-		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, null);
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, (QueryModelNode) null);
+	}
+
+	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
+			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
+			QueryModelNode pathNode)
+			throws QueryEvaluationException {
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, pathNode,
+				strategy::precompile, null);
 	}
 
 	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
 			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
 			QueryEvaluationContext context) throws QueryEvaluationException {
-		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, context,
-				PathVariableScope.prepare(pathExpression));
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, null, null, context);
+	}
+
+	@InternalUseOnly
+	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
+			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
+			QueryModelNode pathNode, Function<TupleExpr, QueryEvaluationStep> stepCompiler)
+			throws QueryEvaluationException {
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, pathNode,
+				stepCompiler, null);
+	}
+
+	@InternalUseOnly
+	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
+			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
+			QueryModelNode pathNode, Function<TupleExpr, QueryEvaluationStep> stepCompiler,
+			QueryEvaluationContext context) throws QueryEvaluationException {
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, pathNode,
+				stepCompiler, context, PathVariableScope.prepare(pathExpression), true, true, false, false, null, null);
 	}
 
 	@InternalUseOnly
 	public PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar, TupleExpr pathExpression, Var endVar,
 			Var contextVar, long minLength, BindingSet bindings, QueryEvaluationContext context,
 			PathVariableScope names) {
-		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, context, names, true,
-				false, false, null, null);
+		this(strategy, scope, startVar, pathExpression, endVar, contextVar, minLength, bindings, null, null, context,
+				names, true, true, false, false, null, null);
 	}
 
 	/** Compile a SPARQL path, whose solution mappings bind only variable endpoints. */
@@ -183,51 +277,68 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 				&& unvaluedEndpoint(start) && unvaluedEndpoint(end)) {
 			return new PreparedPathStep(start.getName(), end.getName(),
 					(bindings, validate) -> new PathIteration(strategy, scope, start, expression, end, graph, minLength,
-							bindings, context, names, false, reuseSimpleFrontier, admittedFrontiers, prepared,
+							bindings, path, null, context, names, false, reuseSimpleFrontier, reuseSimpleFrontier,
+							admittedFrontiers, prepared,
 							validate));
 		}
 		return bindings -> new PathIteration(strategy, scope, start, expression, end, graph, minLength, bindings,
-				context, names, false, reuseSimpleFrontier, admittedFrontiers, prepared, null);
+				path, null, context, names, false, reuseSimpleFrontier, reuseSimpleFrontier, admittedFrontiers,
+				prepared, null);
 	}
 
-	private PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar, TupleExpr pathExpression, Var endVar,
-			Var contextVar, long minLength, BindingSet bindings, QueryEvaluationContext context,
-			PathVariableScope names, boolean includeConstantEndpoints, boolean reuseSimpleFrontier,
-			boolean admittedFrontiers, PreparedSimpleSteps preparedSteps, Runnable validateWitness) {
-		this.names = names;
+	private PathIteration(EvaluationStrategy strategy, Scope scope, Var startVar,
+			TupleExpr pathExpression, Var endVar, Var contextVar, long minLength, BindingSet bindings,
+			QueryModelNode pathNode, Function<TupleExpr, QueryEvaluationStep> stepCompiler,
+			QueryEvaluationContext context, PathVariableScope names, boolean includeConstantEndpoints,
+			boolean reuseExpansionStep,
+			boolean reuseSimpleFrontier, boolean admittedFrontiers, PreparedSimpleSteps preparedSteps,
+			Runnable validateWitness)
+			throws QueryEvaluationException {
+		variablePrefix = names.freshPrefix(bindings);
 		this.strategy = strategy;
-		this.admittedFrontiers = admittedFrontiers;
-		this.bindings = bindings;
 		this.scope = scope;
 		this.startVar = startVar;
 		this.endVar = endVar;
+		this.startVarName = startVar.getName();
+		this.endVarName = endVar.getName();
+		this.internalEndVarName = variablePrefix + "end";
+		this.internalInputVarName = variablePrefix + "input";
 
-		this.startVarFixed = startVar.hasValue() || bindings.hasBinding(startVar.getName());
-		this.endVarFixed = endVar.hasValue() || bindings.hasBinding(endVar.getName());
-		this.validateWitness = startVarFixed != endVarFixed ? validateWitness : null;
+		this.startVarFixed = startVar.hasValue() || bindings.hasBinding(startVarName);
+		this.endVarFixed = endVar.hasValue() || bindings.hasBinding(endVarName);
+		this.fixedStartValue = startVarFixed ? fixedValue(startVar, startVarName, bindings) : null;
+		this.fixedEndValue = endVarFixed ? fixedValue(endVar, endVarName, bindings) : null;
 		bindStart = includeConstantEndpoints || !startVar.isConstant();
 		bindEnd = includeConstantEndpoints || !endVar.isConstant();
 
-		this.pathExpression = pathExpression;
-		this.contextVar = contextVar;
 		boolean bothEndpointsFixed = startVarFixed && endVarFixed;
-		// Two fixed endpoints use a separate rewritten target and may adjust the term-substitution context.
-		// A direct caller can also supply the private parameter name after compilation.
+		this.validateWitness = startVarFixed != endVarFixed ? validateWitness : null;
+		this.admittedFrontiers = admittedFrontiers;
+		this.reuseExpansionStep = reuseExpansionStep;
 		this.preparedSteps = preparedSteps != null && !bothEndpointsFixed
 				&& !bindings.hasBinding(preparedSteps.frontierName()) ? preparedSteps : null;
-		this.context = this.preparedSteps == null ? pathContext(pathExpression, context) : preparedSteps.context();
+		this.context = this.preparedSteps == null ? pathContext(pathExpression, context) : this.preparedSteps.context();
 		boolean simplePath = this.preparedSteps != null || reuseSimpleFrontier && this.context != null
 				&& isSimpleFrontier(pathExpression, startVar, endVar, contextVar, scope);
-		frontierParameter = this.preparedSteps != null ? preparedSteps.frontierName()
-				: simplePath ? variablePrefix() + "frontier" : null;
-		// A fixed, simple default-graph path has one observable endpoint mapping, however many walks witness it.
-		// Graph-producing and selected-graph paths still need regular result admission.
-		firstWitnessEligible = simplePath && scope == Scope.DEFAULT_CONTEXTS && contextVar == null
-				&& bothEndpointsFixed && this.context.getActiveGraph() == null;
-		skipZeroLength = firstWitnessEligible && minLength == 0 && lexicalIri(startVar) && lexicalIri(endVar)
-				&& !startVar.getValue().equals(endVar.getValue());
+		frontierParameter = this.preparedSteps != null ? this.preparedSteps.frontierName()
+				: simplePath ? variablePrefix + "frontier" : null;
+		boolean skipZeroLength = simplePath && bothEndpointsFixed && scope == Scope.DEFAULT_CONTEXTS
+				&& contextVar == null
+				&& this.context.getActiveGraph() == null && minLength == 0 && lexicalIri(startVar) && lexicalIri(endVar)
+				&& !fixedStartValue.equals(fixedEndValue);
 
-		this.currentLength = minLength;
+		this.pathExpression = pathExpression;
+		this.contextVar = contextVar;
+		this.pathNode = pathNode;
+		this.runtimeTelemetryEnabled = pathNode != null;
+		// A caller-supplied compiler owns its own context; only the standard compiler can anchor endpoint terms.
+		this.standardCompiler = stepCompiler == null;
+		this.stepCompiler = stepCompiler != null ? stepCompiler
+				: expression -> this.context == null ? strategy.precompile(expression)
+						: strategy.precompileRuntimeSubtree(expression, this.context);
+
+		this.currentLength = skipZeroLength ? 1L : minLength;
+		this.bindings = bindings;
 
 		this.collectionFactory = strategy.getCollectionFactory().get();
 
@@ -236,12 +347,10 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		try {
 			this.reportedValues = collectionFactory.createSetOfBindingSets(ValuePair::new, PathIteration::getHas,
 					PathIteration::getGet, PathIteration::getSet);
-			// Only the ordinary hash set can admit a candidate without perturbing spill accounting
-			// or invoking a subclass's admission hook for duplicates.
-			this.directlyAddReportedValues = getClass() == PathIteration.class
-					&& reportedValues.getClass() == HashSet.class && !bothEndpointsFixed;
-			this.unreportedValues = collectionFactory.createSetOfBindingSets(ValuePair::new, PathIteration::getHas,
-					PathIteration::getGet, PathIteration::getSet);
+			this.unreportedValues = startVarFixed && endVarFixed
+					? collectionFactory.createSetOfBindingSets(ValuePair::new, PathIteration::getHas,
+							PathIteration::getGet, PathIteration::getSet)
+					: null;
 			this.valueQueue = collectionFactory.createBindingSetQueue(ValuePair::new, PathIteration::getHas,
 					PathIteration::getGet, PathIteration::getSet);
 			createIteration();
@@ -272,6 +381,12 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 			return invocation.apply(bindings, null);
+		}
+
+		/** Both ordinary and witnessed evaluations produce their path endpoint bindings. */
+		public PreparedPathStep withProducedBindings(Set<String> produced) {
+			return new PreparedPathStep(start, end,
+					(input, validate) -> BindingSetOrigin.produced(invocation.apply(input, validate), produced, input));
 		}
 
 		/** Selects a witness from a positive ordinary statement in the same pinned active graph. */
@@ -322,6 +437,127 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 				return edge == null ? null : precompileWithAdmittedInputs(strategy, edge, context);
 			});
 		}
+	}
+
+	private QueryEvaluationStep prepareInitialEvaluationStep(Function<TupleExpr, QueryEvaluationStep> stepCompiler,
+			boolean standardCompiler) {
+		TupleExpr initialExpression = pathExpression;
+		if (startVarFixed && endVarFixed) {
+			initialExpression = pathExpression.clone();
+			Var replacement = createAnonVar(internalEndVarName, null, true);
+			replaceExpansionEndpoints(initialExpression, endVar, replacement, startVar, null);
+		}
+		if (standardCompiler && context != null && (startVarFixed || endVarFixed)) {
+			// The repeated operand is evaluated as a graph path. A binding captured by EXISTS can
+			// fix its direction, but cannot make the first nullable step witness a missing graph node.
+			return strategy.precompileRuntimeSubtree(initialExpression, firstStepContext());
+		}
+		return stepCompiler.apply(initialExpression);
+	}
+
+	/**
+	 * Only lexical constants and certified parameters can anchor a repeated operand. With two fixed endpoints, the
+	 * rewritten free frontier must also preserve a terminal term when the endpoints coincide.
+	 */
+	private QueryEvaluationContext firstStepContext() {
+		Set<String> substitutions = context.getSubstitutionBindingNames();
+		Set<String> terms = withoutCorrelatedEndpoints(substitutions);
+		QueryEvaluationContext firstStep = withEndpointTerms(context, substitutions, terms);
+		if (!startVar.isConstant() && !terms.contains(startVarName)
+				&& (endVar.isConstant() || terms.contains(endVarName))
+				&& fixedStartValue != null && fixedStartValue.equals(fixedEndValue)) {
+			// When the concrete endpoints coincide, a closed walk from a term has the same existence in either
+			// direction. Replacing the terminal term with the frontier must preserve that term as the start
+			// of the first step: a nullable edge may reach it even when it is absent from nodes(G).
+			Set<String> anchored = new HashSet<>(terms);
+			anchored.add(startVarName);
+			firstStep = withEndpointTerms(firstStep, terms, anchored);
+		}
+		return firstStep;
+	}
+
+	private CloseableIteration<BindingSet> evaluateZeroLength(ZeroLengthPath expression) {
+		if (context != null && startVarFixed && endVarFixed && !startVar.isConstant() && !endVar.isConstant()
+				&& !startVar.isAnonymous() && !endVar.isAnonymous()) {
+			Set<String> substitutions = context.getSubstitutionBindingNames();
+			if (substitutions.contains(startVarName) != substitutions.contains(endVarName)) {
+				// A named endpoint bound inside the pattern still needs to be a node of the active graph.
+				QueryEvaluationContext zeroStep = withEndpointTerms(context, substitutions,
+						withoutCorrelatedEndpoints(substitutions));
+				return evaluatePath(expression, bindings, zeroStep);
+			}
+		}
+		return evaluatePath(expression);
+	}
+
+	private Set<String> withoutCorrelatedEndpoints(Set<String> substitutions) {
+		Set<String> correlations = context.getCorrelatedPathBindingNames();
+		if (!correlations.contains(startVarName) && !correlations.contains(endVarName)) {
+			return substitutions;
+		}
+		Set<String> retained = new HashSet<>(substitutions);
+		if (correlations.contains(startVarName)) {
+			retained.remove(startVarName);
+		}
+		if (correlations.contains(endVarName)) {
+			retained.remove(endVarName);
+		}
+		return retained;
+	}
+
+	private static QueryEvaluationContext withEndpointTerms(QueryEvaluationContext base, Set<String> substitutions,
+			Set<String> terms) {
+		return terms == substitutions ? base
+				: new BindingSetQueryEvaluationContext(base, terms, base.hasEnclosingProjection());
+	}
+
+	private QueryEvaluationStep prepareExpansionEvaluationStep(Function<TupleExpr, QueryEvaluationStep> stepCompiler) {
+		TupleExpr expansionExpression = pathExpression.clone();
+		if (startVarFixed && endVarFixed) {
+			Var startReplacement = createAnonVar(internalInputVarName, null, false);
+			Var endReplacement = createAnonVar(internalEndVarName, null, false);
+			replaceExpansionEndpoints(expansionExpression, startVar, startReplacement, endVar, endReplacement);
+		} else {
+			Var endpoint = endVarFixed ? endVar : startVar;
+			Var replacement = createAnonVar(internalInputVarName, null, true);
+			replaceExpansionEndpoints(expansionExpression, endpoint, replacement, endVarFixed ? startVar : endVar,
+					null);
+		}
+		return stepCompiler.apply(expansionExpression);
+	}
+
+	private QueryEvaluationStep expansionEvaluationStep() {
+		if (isClosed()) {
+			return null;
+		}
+		QueryEvaluationStep prepared = expansionEvaluationStep;
+		if (prepared == null) {
+			prepared = prepareExpansionEvaluationStep(stepCompiler);
+			if (isClosed()) {
+				return null;
+			}
+			if (reuseExpansionStep) {
+				expansionEvaluationStep = prepared;
+			}
+		}
+		return prepared;
+	}
+
+	private void publishCurrentIteration(CloseableIteration<BindingSet> iteration) {
+		synchronized (iterationMonitor) {
+			if (!isClosed()) {
+				currentIter = iteration;
+				return;
+			}
+		}
+		if (iteration != null) {
+			iteration.close();
+		}
+	}
+
+	private static Value fixedValue(Var var, String varName, BindingSet bindings) {
+		Value value = var.getValue();
+		return value != null ? value : bindings.getValue(varName);
 	}
 
 	/**
@@ -399,97 +635,120 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	}
 
 	private BindingSet nextElement() {
+		if (done || isClosed()) {
+			return null;
+		}
 		while (true) {
 			CancellationPoints.check(isCancellationRequested());
-			if (fixedPathMatch) {
-				return null;
-			}
 			while (currentIter != null && !currentIter.hasNext()) {
 				closeCurrentIteration();
 				createIteration();
 				// stop condition: if the iter is an EmptyIteration
 				if (currentIter == null) {
-					break;
+					recordRuntimeTelemetry();
+					return null;
 				}
 			}
 
-			// The exhaustion loop already established availability.
-			if (currentIter != null) {
+			while (currentIter != null && currentIter.hasNext()) {
 				BindingSet potentialNextElement = currentIter.next();
-				QueryBindingSet nextElement;
-				// if it is not a compatible type of BindingSet
-				if (potentialNextElement instanceof QueryBindingSet) {
-					nextElement = (QueryBindingSet) potentialNextElement;
-				} else {
-					nextElement = new QueryBindingSet(potentialNextElement);
-				}
+				pathCandidateRowsActual++;
+				QueryBindingSet nextElement = asQueryBindingSet(potentialNextElement);
 
 				if (!startVarFixed && !endVarFixed && currentVp != null) {
 					Value startValue = currentVp.getStartValue();
 
 					if (startValue != null) {
 						nextElement = new QueryBindingSet(nextElement);
-						addBinding(nextElement, startVar.getName(), startValue);
+						addBinding(nextElement, startVarName, startValue);
 					}
 				}
 
 				ValuePair vp = valuePairFromStartAndEnd(nextElement);
 
-				boolean duplicate = directlyAddReportedValues ? !reportedValues.add(vp) : reportedValues.contains(vp);
-				if (duplicate) {
+				if (startVarFixed && endVarFixed) {
+					if (!Objects.equals(fixedEndValue, vp.endValue)) {
+						pathEndpointMissRowsActual++;
+						if (admit(unreportedValues, vp)) {
+							enqueueIfNotSelfLoop(vp);
+						} else {
+							pathDuplicateRowsActual++;
+						}
+						pathDiscardedRowsActual++;
+						continue;
+					}
+
+					if (!admit(reportedValues, vp)) {
+						pathDuplicateRowsActual++;
+						pathDiscardedRowsActual++;
+						continue;
+					}
+
+					addEndpointBindings(nextElement, vp);
+					if (contextVar == null || contextVar.hasValue() || bindings.hasBinding(contextVar.getName())) {
+						stopAfterFixedEndpointHit();
+					}
+					pathReturnedRowsActual++;
+					return removeIntermediateJoinVars(nextElement);
+				}
+
+				if (!admit(reportedValues, vp)) {
+					pathDuplicateRowsActual++;
+					pathDiscardedRowsActual++;
 					continue;
 				}
 
-				if (startVarFixed && endVarFixed) {
-					Value endValue = getVarValue(endVar, endVarFixed, nextElement);
-					if (endValue.equals(vp.endValue)) {
-						if (firstWitnessEligible) {
-							// A second simple path with the same fixed endpoints cannot add a result mapping.
-							fixedPathMatch = true;
-						} else {
-							add(reportedValues, vp);
-							if (!vp.startValue.equals(vp.endValue)) {
-								addToQueue(valueQueue, vp);
-							}
-						}
-						return pathResult(nextElement, vp);
-					} else {
-						if (add(unreportedValues, vp)) {
-							if (!vp.startValue.equals(vp.endValue)) {
-								addToQueue(valueQueue, vp);
-							}
-						}
-						continue;
-					}
-				} else {
-					if (!directlyAddReportedValues) {
-						add(reportedValues, vp);
-					}
-					if (!vp.startValue.equals(vp.endValue)) {
-						addToQueue(valueQueue, vp);
-					}
-					return pathResult(nextElement, vp);
-				}
+				enqueueIfNotSelfLoop(vp);
+				addEndpointBindings(nextElement, vp);
+				pathReturnedRowsActual++;
+				return removeIntermediateJoinVars(nextElement);
 			}
 
-			// We are done but let the close deal with clearing up resources.
-			// That method knows how to do it in the cheapest way possible.
-			return null;
+			if (currentIter == null) {
+				recordRuntimeTelemetry();
+				return null;
+			}
 		}
 	}
 
-	private BindingSet pathResult(QueryBindingSet nextElement, ValuePair vp) {
-		if (bindStart && !nextElement.hasBinding(startVar.getName())) {
-			addBinding(nextElement, startVar.getName(), vp.startValue);
-		}
-		if (bindEnd && !nextElement.hasBinding(endVar.getName())) {
-			addBinding(nextElement, endVar.getName(), vp.endValue);
-		}
-		if (frontierFrame != null && namedIntermediateJoins.size() == 1
-				&& nextElement.getClass() == QueryBindingSet.class) {
-			nextElement.removeBinding(frontierParameter);
+	private QueryBindingSet asQueryBindingSet(BindingSet bindingSet) {
+		return bindingSet instanceof QueryBindingSet qbs ? qbs : new QueryBindingSet(bindingSet);
+	}
+
+	private void enqueueIfNotSelfLoop(ValuePair vp) throws QueryEvaluationException {
+		if (!Objects.equals(vp.startValue, vp.endValue)) {
+			if (addToQueue(valueQueue, vp)) {
+				pathQueueEnqueueRowsActual++;
+				pathMaxFrontierSizeActual = Math.max(pathMaxFrontierSizeActual, valueQueue.size());
+			}
 		} else {
-			nextElement.removeAll(namedIntermediateJoins);
+			pathSelfLoopPrunedRowsActual++;
+		}
+	}
+
+	private void addEndpointBindings(QueryBindingSet nextElement, ValuePair vp) {
+		if (bindStart && !nextElement.hasBinding(startVarName)) {
+			addBinding(nextElement, startVarName, vp.startValue);
+		}
+		if (bindEnd && !nextElement.hasBinding(endVarName)) {
+			addBinding(nextElement, endVarName, vp.endValue);
+		}
+	}
+
+	private void stopAfterFixedEndpointHit() throws QueryEvaluationException {
+		done = true;
+
+		closeCurrentIteration();
+
+		valueQueue.clear();
+	}
+
+	private BindingSet removeIntermediateJoinVars(QueryBindingSet nextElement) {
+		if (currentJoinVar1 != null) {
+			nextElement.removeBinding(currentJoinVar1);
+		}
+		if (currentJoinVar2 != null) {
+			nextElement.removeBinding(currentJoinVar2);
 		}
 		return nextElement;
 	}
@@ -497,12 +756,11 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	private ValuePair valuePairFromStartAndEnd(MutableBindingSet nextElement) {
 		Value v1, v2;
 
-		if (startVarFixed && endVarFixed && currentLength > 2) {
+		if (startVarFixed && endVarFixed) {
 			v1 = getVarValue(startVar, startVarFixed, nextElement);
-			v2 = nextElement.getValue(endVarName());
-		} else if (startVarFixed && endVarFixed && currentLength == 2) {
-			v1 = getVarValue(startVar, startVarFixed, nextElement);
-			v2 = nextElement.getValue(varNameAtPathLengthOf(currentLength - 1));
+			v2 = currentIterationLength == 0L
+					? fixedEndValue
+					: nextElement.getValue(internalEndVarName);
 		} else {
 			v1 = getVarValue(startVar, startVarFixed, nextElement);
 			v2 = getVarValue(endVar, endVarFixed, nextElement);
@@ -529,13 +787,53 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 				}
 			}
 			throw failure;
+		} finally {
+			recordRuntimeTelemetry();
 		}
 		collectionFactory.close();
 	}
 
+	private void recordRuntimeTelemetry() {
+		if (!runtimeTelemetryEnabled || telemetryRecorded) {
+			return;
+		}
+		telemetryRecorded = true;
+		addLongMetric(PATH_CANDIDATE_ROWS_ACTUAL, pathCandidateRowsActual);
+		addLongMetric(PATH_RETURNED_ROWS_ACTUAL, pathReturnedRowsActual);
+		addLongMetric(PATH_DISCARDED_ROWS_ACTUAL, pathDiscardedRowsActual);
+		addLongMetric(PATH_DUPLICATE_ROWS_ACTUAL, pathDuplicateRowsActual);
+		addLongMetric(PATH_ENDPOINT_MISS_ROWS_ACTUAL, pathEndpointMissRowsActual);
+		addLongMetric(PATH_SELF_LOOP_PRUNED_ROWS_ACTUAL, pathSelfLoopPrunedRowsActual);
+		addLongMetric(PATH_QUEUE_ENQUEUE_ROWS_ACTUAL, pathQueueEnqueueRowsActual);
+		addLongMetric(PATH_EXPANSION_ITERATIONS_ACTUAL, pathExpansionIterationsActual);
+		setLongMetricAtLeast(PATH_MAX_FRONTIER_SIZE_ACTUAL, pathMaxFrontierSizeActual);
+		setLongMetricAtLeast(PATH_MAX_LENGTH_ACTUAL, pathMaxLengthActual);
+		if (pathCandidateRowsActual > 0L) {
+			pathNode.setDoubleMetricActual(PATH_DISCARD_RATIO_ACTUAL,
+					(double) pathDiscardedRowsActual / (double) pathCandidateRowsActual);
+		}
+	}
+
+	private void addLongMetric(String metricName, long delta) {
+		if (delta <= 0L) {
+			return;
+		}
+		pathNode.setLongMetricActual(metricName, Math.max(0L, pathNode.getLongMetricActual(metricName)) + delta);
+	}
+
+	private void setLongMetricAtLeast(String metricName, long value) {
+		if (value > 0L) {
+			pathNode.setLongMetricActual(metricName,
+					Math.max(Math.max(0L, pathNode.getLongMetricActual(metricName)), value));
+		}
+	}
+
 	private void closeCurrentIteration() {
-		CloseableIteration<BindingSet> previous = currentIter;
-		currentIter = null;
+		CloseableIteration<BindingSet> previous;
+		synchronized (iterationMonitor) {
+			previous = currentIter;
+			currentIter = null;
+		}
 		if (previous != null) {
 			previous.close();
 		}
@@ -559,6 +857,11 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		return valueQueue2.add(vp);
 	}
 
+	private boolean admit(Set<BindingSet> valueSet, ValuePair vp) {
+		// Subclasses may observe or limit each newly admitted result.
+		return (getClass() == PathIteration.class || !valueSet.contains(vp)) && add(valueSet, vp);
+	}
+
 	/**
 	 * @param valueSet
 	 * @param vp
@@ -570,10 +873,7 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	private Value getVarValue(Var var, boolean fixedValue, BindingSet bindingSet) {
 		Value v;
 		if (fixedValue) {
-			v = var.getValue();
-			if (v == null) {
-				v = this.bindings.getValue(var.getName());
-			}
+			v = var == startVar ? fixedStartValue : fixedEndValue;
 		} else {
 			v = bindingSet.getValue(var.getName());
 		}
@@ -582,81 +882,67 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	}
 
 	private void createIteration() throws QueryEvaluationException {
-
-		// Distinct lexical endpoints cannot have a zero-length solution in this ordinary path. Leave other
-		// endpoint origins and GRAPH membership to the regular zero-length path evaluator.
-		if (currentLength == 0 && skipZeroLength) {
-			currentLength = 1;
+		if (isClosed()) {
+			return;
 		}
+		resetCurrentJoinVars();
+		currentIterationLength = currentLength;
+		pathMaxLengthActual = Math.max(pathMaxLengthActual, currentLength);
+
 		if (isUnbound(startVar, bindings) || isUnbound(endVar, bindings)) {
 			// the variable must remain unbound for this solution see https://www.w3.org/TR/sparql11-query/#assignment
 			currentIter = null;
 		} else if (currentLength == 0L) {
 			if (validateWitness != null) {
-				currentIter = witnessedIdentity();
+				publishCurrentIteration(witnessedIdentity());
 			} else if (preparedSteps != null) {
-				currentIter = preparedSteps.zeroLength().get().evaluate(bindings);
+				publishCurrentIteration(preparedSteps.zeroLength().get().evaluate(bindings));
 			} else {
 				ZeroLengthPath zlp = new ZeroLengthPath(scope, startVar.clone(), endVar.clone(),
 						contextVar != null ? contextVar.clone() : null);
-				currentIter = evaluateZeroLength(zlp);
+				publishCurrentIteration(evaluateZeroLength(zlp));
 			}
+			pathExpansionIterationsActual++;
 			currentLength++;
 		} else if (currentLength == 1) {
-			if (preparedSteps != null) {
-				currentIter = preparedSteps.firstHop().get().evaluate(bindings);
-			} else {
-				TupleExpr pathExprClone = pathExpression.clone();
-				if (startVarFixed && endVarFixed) {
-					Var replacement = createAnonVar(varNameAtPathLengthOf(currentLength), null, true);
-					VarReplacer replacer = new VarReplacer(endVar, replacement, 0, false);
-					pathExprClone.visit(replacer);
-				}
-				currentIter = evaluateFirstStep(pathExprClone);
+			if (startVarFixed && endVarFixed) {
+				rememberCurrentJoinVar(internalEndVarName);
 			}
+			publishCurrentIteration(
+					(preparedSteps == null ? prepareInitialEvaluationStep(stepCompiler, standardCompiler)
+							: preparedSteps.firstHop().get())
+									.evaluate(bindings));
+			pathExpansionIterationsActual++;
 			currentLength++;
 		} else {
 
 			currentVp = (ValuePair) valueQueue.poll();
 
 			if (currentVp != null) {
-				if (frontierParameter != null && !customFrontierVariables && trySimpleFrontier(frontierValue())) {
+				Value inputValue = startVarFixed && endVarFixed
+						? currentVp.getEndValue()
+						: endVarFixed ? currentVp.getStartValue() : currentVp.getEndValue();
+				if (frontierParameter != null && !customFrontierVariables && trySimpleFrontier(inputValue)) {
+					pathExpansionIterationsActual++;
 					currentLength++;
 					return;
 				}
-
-				TupleExpr pathExprClone = pathExpression.clone();
-
-				if (startVarFixed && endVarFixed) {
-
-					Value v = currentVp.getEndValue();
-					Var startReplacement = createAnonVar(varNameAtPathLengthOf(currentLength), v, false, startVar);
-					Var endReplacement = createAnonVar(endVarName(), null, false);
-
-					VarReplacer replacer = new VarReplacer(startVar, startReplacement, 0, false);
-					pathExprClone.visit(replacer);
-
-					replacer = new VarReplacer(endVar, endReplacement, 0, false);
-					pathExprClone.visit(replacer);
-				} else {
-					Var toBeReplaced;
-					Value v;
-					if (!endVarFixed) {
-						toBeReplaced = startVar;
-						v = currentVp.getEndValue();
-					} else {
-						toBeReplaced = endVar;
-						v = currentVp.getStartValue();
-					}
-
-					String varName = varNameAtPathLengthOf(currentLength);
-					Var replacement = createAnonVar(varName, v, true, toBeReplaced);
-
-					VarReplacer replacer = new VarReplacer(toBeReplaced, replacement, 0, false);
-					pathExprClone.visit(replacer);
+				QueryBindingSet expansionBindings = new QueryBindingSet(bindings);
+				if (inputValue != null) {
+					expansionBindings.addBinding(internalInputVarName, inputValue);
 				}
-
-				currentIter = evaluatePath(pathExprClone, frontierBindings());
+				rememberCurrentJoinVar(internalInputVarName);
+				if (startVarFixed && endVarFixed) {
+					rememberCurrentJoinVar(internalEndVarName);
+				}
+				if (contextVar != null && currentVp.contextValue != null) {
+					expansionBindings.setBinding(contextVar.getName(), currentVp.contextValue);
+				}
+				QueryEvaluationStep expansion = expansionEvaluationStep();
+				if (expansion != null && !isClosed()) {
+					publishCurrentIteration(expansion.evaluate(expansionBindings));
+					pathExpansionIterationsActual++;
+				}
 			} else {
 				currentIter = null;
 			}
@@ -697,20 +983,6 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 				return identity;
 			}
 		};
-	}
-
-	private Value frontierValue() {
-		return endVarFixed && !startVarFixed ? currentVp.getStartValue() : currentVp.getEndValue();
-	}
-
-	private BindingSet frontierBindings() {
-		if (contextVar == null || currentVp.contextValue == null) {
-			return bindings;
-		}
-		// Continue in the graph that produced this frontier entry.
-		QueryBindingSet scoped = new QueryBindingSet(bindings);
-		scoped.setBinding(contextVar.getName(), currentVp.contextValue);
-		return scoped;
 	}
 
 	private static boolean lexicalIri(Var endpoint) {
@@ -782,7 +1054,7 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		StatementPattern edge = null;
 		if (simpleFrontier == null && preparedSteps == null) {
 			edge = frontierEdge(pathExpression, from, frontierParameter, bothEndpointsFixed ? endVar : null,
-					bothEndpointsFixed ? endVarName() : null);
+					bothEndpointsFixed ? internalEndVarName : null);
 			if (edge == null) {
 				customFrontierVariables = true;
 				return false;
@@ -800,10 +1072,6 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 				customFrontierVariables = true;
 				return false;
 			}
-			namedIntermediateJoins.add(frontierParameter);
-			if (bothEndpointsFixed) {
-				namedIntermediateJoins.add(endVarName());
-			}
 			if (contextVar == null && simpleFrontier.getClass() == StatementPatternQueryEvaluationStep.class) {
 				// One endpoint is always free, so this exact step copies every emitted row. No input
 				// can escape, and the previous step is closed before this iterator mutates the frame.
@@ -815,7 +1083,11 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 			args.setBinding(contextVar.getName(), currentVp.contextValue);
 		}
 		args.setBinding(frontierParameter, frontier);
-		currentIter = simpleFrontier.evaluate(args);
+		rememberCurrentJoinVar(frontierParameter);
+		if (bothEndpointsFixed) {
+			rememberCurrentJoinVar(internalEndVarName);
+		}
+		publishCurrentIteration(simpleFrontier.evaluate(args));
 		return true;
 	}
 
@@ -834,82 +1106,24 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		}
 	}
 
-	private String varNameAtPathLengthOf(long atLength) {
-		return variablePrefix() + atLength;
+	private void resetCurrentJoinVars() {
+		currentJoinVar1 = null;
+		currentJoinVar2 = null;
 	}
 
-	private String variablePrefix() {
-		if (variablePrefix == null) {
-			variablePrefix = names.freshPrefix(bindings);
+	private void rememberCurrentJoinVar(String varName) {
+		if (varName == null || Objects.equals(varName, currentJoinVar1)
+				|| Objects.equals(varName, currentJoinVar2)) {
+			return;
 		}
-		return variablePrefix;
-	}
 
-	private String endVarName() {
-		if (endVarName == null) {
-			endVarName = variablePrefix() + "end";
+		if (currentJoinVar1 == null) {
+			currentJoinVar1 = varName;
+		} else if (currentJoinVar2 == null) {
+			currentJoinVar2 = varName;
+		} else {
+			throw new IllegalStateException("Unexpected number of generated path join variables");
 		}
-		return endVarName;
-	}
-
-	private CloseableIteration<BindingSet> evaluateZeroLength(ZeroLengthPath expression) {
-		if (context != null && startVarFixed && endVarFixed && !startVar.isConstant() && !endVar.isConstant()
-				&& !startVar.isAnonymous() && !endVar.isAnonymous()) {
-			Set<String> substitutions = context.getSubstitutionBindingNames();
-			if (substitutions.contains(startVar.getName()) != substitutions.contains(endVar.getName())) {
-				// A named endpoint bound inside the pattern still needs to be a node of the active graph.
-				QueryEvaluationContext zeroStep = withEndpointTerms(context, substitutions,
-						withoutCorrelatedEndpoints(substitutions));
-				return evaluatePath(expression, bindings, zeroStep);
-			}
-		}
-		return evaluatePath(expression);
-	}
-
-	private CloseableIteration<BindingSet> evaluateFirstStep(TupleExpr expression) {
-		if (context != null && startVarFixed && endVarFixed) {
-			Set<String> substitutions = context.getSubstitutionBindingNames();
-			// With two fixed endpoints the free frontier comes from the rewrite. Only lexical constants and
-			// certified parameters can provide its term anchor.
-			Set<String> terms = withoutCorrelatedEndpoints(substitutions);
-			QueryEvaluationContext firstStep = withEndpointTerms(context, substitutions, terms);
-			if (!startVar.isConstant() && !terms.contains(startVar.getName())
-					&& (endVar.isConstant() || terms.contains(endVar.getName()))
-					&& getVarValue(startVar, true, bindings).equals(getVarValue(endVar, true, bindings))) {
-				// When the concrete endpoints coincide, a closed walk from a term has the same existence in either
-				// direction. Replacing the terminal term with the frontier must preserve that term as the start
-				// of the first step: a nullable edge may reach it even when it is absent from nodes(G).
-				Set<String> anchored = new HashSet<>(terms);
-				anchored.add(startVar.getName());
-				firstStep = withEndpointTerms(firstStep, terms, anchored);
-			}
-			return evaluatePath(expression, bindings, firstStep);
-		}
-		return evaluatePath(expression);
-	}
-
-	private Set<String> withoutCorrelatedEndpoints(Set<String> substitutions) {
-		Set<String> correlations = context.getCorrelatedPathBindingNames();
-		String start = startVar.getName();
-		String end = endVar.getName();
-		if (!correlations.contains(start) && !correlations.contains(end)) {
-			return substitutions;
-		}
-		Set<String> retained = new HashSet<>(substitutions);
-		if (correlations.contains(start)) {
-			retained.remove(start);
-		}
-		if (correlations.contains(end)) {
-			retained.remove(end);
-		}
-		return retained;
-	}
-
-	private static QueryEvaluationContext withEndpointTerms(QueryEvaluationContext base, Set<String> substitutions,
-			Set<String> terms) {
-		return terms == substitutions ? base
-				: new BindingSetQueryEvaluationContext(base, terms,
-						base.hasEnclosingProjection());
 	}
 
 	private CloseableIteration<BindingSet> evaluatePath(TupleExpr expression) {
@@ -923,7 +1137,7 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 	private CloseableIteration<BindingSet> evaluatePath(TupleExpr expression, BindingSet stepBindings,
 			QueryEvaluationContext stepContext) {
 		return stepContext == null ? strategy.evaluate(expression, stepBindings)
-				: precompileWithAdmittedInputs(strategy, expression, stepContext).evaluate(stepBindings);
+				: strategy.precompile(expression, stepContext).evaluate(stepBindings);
 	}
 
 	protected boolean isUnbound(Var var, BindingSet bindings) {
@@ -1015,24 +1229,49 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 
 		@Override
 		public Iterator<Binding> iterator() {
-			Binding sb = new SimpleBinding(START, startValue);
-			Binding eb = new SimpleBinding(END, endValue);
-			return contextValue == null ? List.of(sb, eb).iterator()
-					: List.of(sb, eb, new SimpleBinding(CONTEXT, contextValue)).iterator();
+			if (contextValue == null) {
+				if (startValue == null) {
+					return endValue == null ? Collections.emptyIterator()
+							: Collections.<Binding>singleton(new SimpleBinding(END, endValue)).iterator();
+				}
+				if (endValue == null) {
+					return Collections.<Binding>singleton(new SimpleBinding(START, startValue)).iterator();
+				}
+				return List.<Binding>of(new SimpleBinding(START, startValue), new SimpleBinding(END, endValue))
+						.iterator();
+			}
+			Binding graph = new SimpleBinding(CONTEXT, contextValue);
+			if (startValue == null) {
+				return endValue == null ? List.of(graph).iterator()
+						: List.<Binding>of(new SimpleBinding(END, endValue), graph).iterator();
+			}
+			return endValue == null ? List.<Binding>of(new SimpleBinding(START, startValue), graph).iterator()
+					: List.<Binding>of(new SimpleBinding(START, startValue), new SimpleBinding(END, endValue), graph)
+							.iterator();
 		}
 
 		@Override
 		public Set<String> getBindingNames() {
-			return contextValue == null ? Set.of(START, END) : Set.of(START, END, CONTEXT);
+			return switch ((startValue == null ? 0 : 1) | (endValue == null ? 0 : 2)
+					| (contextValue == null ? 0 : 4)) {
+			case 0 -> Set.of();
+			case 1 -> Set.of(START);
+			case 2 -> Set.of(END);
+			case 3 -> Set.of(START, END);
+			case 4 -> Set.of(CONTEXT);
+			case 5 -> Set.of(START, CONTEXT);
+			case 6 -> Set.of(END, CONTEXT);
+			default -> Set.of(START, END, CONTEXT);
+			};
 		}
 
 		@Override
 		public Binding getBinding(String bindingName) {
 			switch (bindingName) {
 			case START:
-				return new SimpleBinding(START, startValue);
+				return startValue == null ? null : new SimpleBinding(START, startValue);
 			case END:
-				return new SimpleBinding(END, endValue);
+				return endValue == null ? null : new SimpleBinding(END, endValue);
 			case CONTEXT:
 				return contextValue == null ? null : new SimpleBinding(CONTEXT, contextValue);
 			default:
@@ -1042,16 +1281,12 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 
 		@Override
 		public boolean hasBinding(String bindingName) {
-			switch (bindingName) {
-			case START:
-				return true;
-			case END:
-				return true;
-			case CONTEXT:
-				return contextValue != null;
-			default:
-				return false;
-			}
+			return switch (bindingName) {
+			case START -> startValue != null;
+			case END -> endValue != null;
+			case CONTEXT -> contextValue != null;
+			default -> false;
+			};
 		}
 
 		@Override
@@ -1070,7 +1305,8 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 
 		@Override
 		public int size() {
-			return contextValue == null ? 2 : 3;
+			return (startValue == null ? 0 : 1) + (endValue == null ? 0 : 1)
+					+ (contextValue == null ? 0 : 1);
 		}
 
 		@Override
@@ -1120,53 +1356,71 @@ public class PathIteration extends LookAheadIteration<BindingSet> {
 		}
 	}
 
-	private class VarReplacer extends AbstractQueryModelVisitor<QueryEvaluationException> {
+	/** Whether a path step replaces this occurrence when it advances its traversal frontier. */
+	@InternalUseOnly
+	public static boolean matchesExpansionEndpoint(Var endpoint, Var occurrence) {
+		return matchesExpansionEndpoint(endpoint, null, occurrence);
+	}
 
-		private final Var toBeReplaced;
-
-		private final Var replacement;
-
-		private final long index;
-
-		private final boolean replaceAnons;
-
-		public VarReplacer(Var toBeReplaced, Var replacement, long index, boolean replaceAnons) {
-			this.toBeReplaced = toBeReplaced;
-			this.replacement = replacement;
-			this.index = index;
-			this.replaceAnons = replaceAnons;
+	/** An occurrence bearing the other endpoint's exact identity belongs to that endpoint on a closed walk. */
+	@InternalUseOnly
+	public static boolean matchesExpansionEndpoint(Var endpoint, Var otherEndpoint, Var occurrence) {
+		if (!endpoint.equals(occurrence) && !(endpoint.isAnonymous() && occurrence.isAnonymous()
+				&& endpoint.hasValue() && endpoint.getValue().equals(occurrence.getValue())
+				&& (otherEndpoint == null || !otherEndpoint.equals(occurrence)))) {
+			return false;
 		}
-
-		@Override
-		public void meet(ProjectionElem element) {
-			// A nested zero-or-one path projects its endpoints. Its traversal frontier must pass
-			// through this projection under the same name as the rewritten edge.
-			if (element.getName().equals(toBeReplaced.getName())) {
-				element.setName(replacement.getName());
-			}
-			if (element.getProjectionAlias().filter(toBeReplaced.getName()::equals).isPresent()) {
-				element.setProjectionAlias(replacement.getName());
-			}
+		if (!occurrence.isConstant() && !(occurrence.isAnonymous() && occurrence.hasValue())) {
+			return true;
 		}
-
-		@Override
-		public void meet(Var var) {
-			if (toBeReplaced.equals(var) || (toBeReplaced.isAnonymous() && var.isAnonymous()
-					&& (toBeReplaced.hasValue() && toBeReplaced.getValue().equals(var.getValue())))) {
-				QueryModelNode parent = var.getParentNode();
-				parent.replaceChildNode(var, replacement.clone());
-			} else if (replaceAnons && var.isAnonymous() && !var.hasValue()) {
-				String varName = variablePrefix() + "anon/" + index + "/" + var.getName();
-				Var replacementVar = createAnonVar(varName, null, true);
-				QueryModelNode parent = var.getParentNode();
-				parent.replaceChildNode(var, replacementVar);
-			}
+		// The parser may give the endpoint and an independent predicate or graph IRI the same constant name.
+		// Only node positions in the path expression carry that constant as a traversal endpoint.
+		QueryModelNode parent = occurrence.getParentNode();
+		if (parent instanceof StatementPattern pattern) {
+			return occurrence == pattern.getSubjectVar() || occurrence == pattern.getObjectVar();
 		}
+		if (parent instanceof ZeroLengthPath path) {
+			return occurrence == path.getSubjectVar() || occurrence == path.getObjectVar();
+		}
+		return parent instanceof ArbitraryLengthPath path
+				&& (occurrence == path.getSubjectVar() || occurrence == path.getObjectVar());
+	}
 
+	/** Installs private bindings in a mutable step clone. A null second replacement preserves that endpoint. */
+	@InternalUseOnly
+	public static void replaceExpansionEndpoints(TupleExpr step, Var first, Var firstReplacement, Var second,
+			Var secondReplacement) {
+		step.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(ProjectionElem element) {
+				// A nested zero-or-one path projects its endpoints through the expansion.
+				String source = replacementName(element.getName());
+				if (source != null) {
+					element.setName(source);
+				}
+				element.getProjectionAlias().map(this::replacementName).ifPresent(element::setProjectionAlias);
+			}
+
+			private String replacementName(String name) {
+				if (name.equals(first.getName())) {
+					return firstReplacement.getName();
+				}
+				return secondReplacement != null && name.equals(second.getName()) ? secondReplacement.getName() : null;
+			}
+
+			@Override
+			public void meet(Var var) {
+				if (matchesExpansionEndpoint(first, second, var)) {
+					var.replaceWith(firstReplacement.clone());
+				} else if (secondReplacement != null && matchesExpansionEndpoint(second, first, var)) {
+					var.replaceWith(secondReplacement.clone());
+				}
+			}
+		});
 	}
 
 	private Var createAnonVar(String varName, Value v, boolean anonymous) {
-		namedIntermediateJoins.add(varName);
+		rememberCurrentJoinVar(varName);
 		return Var.of(varName, v, anonymous, false);
 	}
 

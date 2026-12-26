@@ -14,12 +14,17 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SESAME;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -27,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -40,6 +46,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeNullableContextOptionalPruneTest {
 
@@ -95,6 +103,67 @@ class LmdbNativeNullableContextOptionalPruneTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest(name = "direct adjacency = {0}")
+	@ValueSource(booleans = { false, true })
+	void hiddenDefaultContextKeepsOneRowPerGraph(boolean adjacency) throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		IRI subject = factory.createIRI("urn:subject");
+		IRI predicate = factory.createIRI("urn:predicate");
+		IRI graph = factory.createIRI("urn:graph");
+		SailRepository memory = new SailRepository(new MemoryStore());
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,cspo")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(adjacency));
+		SailRepository lmdb = new SailRepository(store);
+		try (SailRepositoryConnection memoryConnection = memory.getConnection();
+				SailRepositoryConnection lmdbConnection = lmdb.getConnection()) {
+			for (SailRepositoryConnection connection : List.of(memoryConnection, lmdbConnection)) {
+				connection.add(subject, predicate, factory.createLiteral(1));
+				connection.add(subject, predicate, factory.createLiteral(1), graph, factory.createIRI("urn:other"));
+				connection.add(subject, predicate, factory.createLiteral(2), graph);
+			}
+			if (adjacency) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			}
+			var projection = new Projection(new StatementPattern(StatementPattern.Scope.DEFAULT_CONTEXTS, Var.of("s"),
+					TupleExprs.createConstVar(predicate), Var.of("o"), Var.of("g")),
+					new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("o")));
+			BindingSet none = EmptyBindingSet.getInstance();
+			for (TupleExpr query : List.of(new QueryRoot(projection.clone()),
+					new QueryRoot(new Distinct(projection.clone())))) {
+				assertThat(nativeRows(lmdbConnection, query))
+						.hasSize(((QueryRoot) query).getArg() instanceof Distinct ? 2 : 4)
+						.containsExactlyInAnyOrderElementsOf(rows(memoryConnection, query, none));
+				for (IRI supplied : List.of(graph, factory.createIRI("urn:missing"), RDF4J.NIL, SESAME.NIL)) {
+					var bindings = new MapBindingSet();
+					bindings.addBinding("g", supplied);
+					assertThat(rows(lmdbConnection, query, bindings)).as("%s for%n%s", supplied, query)
+							.containsExactlyInAnyOrderElementsOf(rows(memoryConnection, query, bindings));
+				}
+			}
+			// Without an ORDER BY only the number of the remaining rows is defined.
+			assertThat(nativeRows(lmdbConnection, new QueryRoot(new Slice(projection.clone(), 1, 10)))).hasSize(3);
+		} finally {
+			lmdb.shutDown();
+			memory.shutDown();
+		}
+	}
+
+	private static List<BindingSet> nativeRows(SailRepositoryConnection connection, TupleExpr query) {
+		long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+		List<BindingSet> rows = rows(connection, query, EmptyBindingSet.getInstance());
+		assertThat(KernelExecutionTestAccess.semanticNativeCompiles() - nativeBefore).as("native roots").isEqualTo(1);
+		assertThat(KernelExecutionTestAccess.hostedGenericCompiles()).as("no generic root").isEqualTo(hostedBefore);
+		return rows;
+	}
+
+	private static List<BindingSet> rows(SailRepositoryConnection connection, TupleExpr query, BindingSet bindings) {
+		try (var rows = connection.getSailConnection().evaluate(query.clone(), null, bindings, false)) {
+			return new ArrayList<>(Iterations.asList(rows));
 		}
 	}
 

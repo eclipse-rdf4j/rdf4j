@@ -12,9 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -51,7 +48,7 @@ class LmdbBlankNodeQueryAdmissionTest {
 			var factory = store.getValueFactory();
 			var start = factory.createIRI("urn:start");
 			var predicate = factory.createIRI("urn:edge");
-			var middle = factory.createBNode("stored-middle");
+			var middle = factory.createBNode("stored-0");
 			var end = factory.createIRI("urn:end");
 			connection.begin();
 			connection.addStatement(start, predicate, middle);
@@ -60,7 +57,7 @@ class LmdbBlankNodeQueryAdmissionTest {
 
 			var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
 					"SELECT ?target WHERE { <urn:start> <urn:edge>+ ?target }", null);
-			var allocation = spy(new BlankNodeAllocationScope());
+			var allocation = new BlankNodeAllocationScope("stored-", id -> false);
 			List<Value> targets = new ArrayList<>();
 			try (var ignored = allocation.activate();
 					var rows = connection.evaluate(parsed.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)) {
@@ -69,9 +66,12 @@ class LmdbBlankNodeQueryAdmissionTest {
 				}
 			}
 			assertThat(targets).containsExactlyInAnyOrder(middle, end);
-			verify(allocation, never()).reserve(middle.getID());
-			verify(allocation, never()).reserveKnownID(middle.getID());
-			verify(allocation, never()).reserve(middle);
+			// Without the dictionary's answer only a reservation keeps the scope from allocating the stored identity.
+			allocation.bindPinnedBNodeIdResolver(id -> false);
+			assertThat(allocation.createBNode(factory).getID()).isEqualTo(middle.getID());
+			var reserving = new BlankNodeAllocationScope("stored-", id -> false);
+			reserving.reserve(middle);
+			assertThat(reserving.createBNode(factory).getID()).isEqualTo("stored-1");
 		} finally {
 			store.shutDown();
 		}

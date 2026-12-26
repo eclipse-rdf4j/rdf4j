@@ -15,9 +15,13 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -71,6 +75,27 @@ public class BindingSetAssignmentInlinerOptimizer implements QueryOptimizer {
 				var.replaceWith(replacement);
 				bindingAnalysis.invalidate(root);
 			}
+		}
+
+		@Override
+		public void meet(Filter filter) {
+			// The condition reads the rows of the argument. A value folded into the argument is a fact for the
+			// condition, so the argument goes first.
+			filter.getArg().visit(this);
+			filter.getCondition().visit(this);
+		}
+
+		@Override
+		public void meetOther(QueryModelNode node) {
+			if (node instanceof TupleFunctionCall call) {
+				// A result position joins the function's cell with the row's own binding, and a cell the function
+				// leaves unbound keeps that binding. A folded value would be one the function has to produce.
+				for (ValueExpr argument : call.getArgs()) {
+					argument.visit(this);
+				}
+				return;
+			}
+			super.meetOther(node);
 		}
 
 		@Override

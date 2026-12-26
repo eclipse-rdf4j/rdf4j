@@ -71,6 +71,8 @@ class LmdbSharedEpochVisibilityTest {
 		try {
 			commitReadyStatement(store, BASE_SUBJECT, VF.createBNode("first-independent-payload"));
 			commitReadyStatement(store, APPENDED_SUBJECT, VF.createBNode("second-independent-payload"));
+			// The post-ready term-domain scan decodes terms and refills the caches; wait so the clear is final.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.values.clearCaches();
 			try (SailDataset dataset = store.getBackingStore()
 					.getExplicitSailSource()
@@ -127,6 +129,8 @@ class LmdbSharedEpochVisibilityTest {
 		store.init();
 		try {
 			commitReadyStatement(store, BASE_SUBJECT, VF.createLiteral("nested dictionary payload", datatype));
+			// The post-ready term-domain scan decodes terms and refills the caches; wait so the clear is final.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.values.clearCaches();
 			try (SailDataset dataset = store.getBackingStore()
 					.getExplicitSailSource()
@@ -440,9 +444,9 @@ class LmdbSharedEpochVisibilityTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> {
 						values = new InspectingValueStore(valueDirectory, valueProperties, valueConfig);
 						return values;

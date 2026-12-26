@@ -38,7 +38,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 final class LmdbRegressionAnalysisSupport {
 
-	private static final Path DEFAULT_OUTPUT_DIRECTORY = Path.of("target", "lmdb-regression-plan-capture");
+	private static final Path DEFAULT_OUTPUT_DIRECTORY = BenchmarkPathSupport
+			.resolveTarget("lmdb-regression-plan-capture");
 	private static final String PERSISTENT_STORE_KEY_PREFIX = "regression-analysis-support";
 	private static final String PERSISTENT_STORE_HINT = "Set -D"
 			+ BenchmarkJoinEstimatorSupport.persistentThemeRegressionStoreEnabledPropertyName()
@@ -103,10 +104,10 @@ final class LmdbRegressionAnalysisSupport {
 							targetQuery);
 					QueryPlanSnapshot snapshot = capture.readSnapshot(snapshotPath);
 					snapshots.add(new CapturedRegressionSnapshot(targetQuery, snapshotPath, snapshot));
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 				BenchmarkJoinEstimatorSupport.deleteStoreDirectory(preparedStore.storeDirectory());
 			}
 		}
@@ -192,7 +193,7 @@ final class LmdbRegressionAnalysisSupport {
 	}
 
 	private static PreparedThemeStore prepareThemeStore(Path dataDir, Theme theme) throws Exception {
-		LmdbStoreConfig storeConfig = ConfigUtil.createConfig();
+		LmdbStoreConfig storeConfig = ConfigUtil.createPlanCaptureConfig();
 		String storeKey = PERSISTENT_STORE_KEY_PREFIX + "/" + theme.name() + "/cold";
 		BenchmarkJoinEstimatorSupport.ThemeRegressionStore preparedStore = BenchmarkJoinEstimatorSupport
 				.prepareThemeRegressionStore(
@@ -207,7 +208,7 @@ final class LmdbRegressionAnalysisSupport {
 								BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -277,14 +278,6 @@ final class LmdbRegressionAnalysisSupport {
 		TupleExprIRRenderer.Config config = new TupleExprIRRenderer.Config();
 		config.verifyRoundTrip = false;
 		return new TupleExprIRRenderer(config).render(tupleExpr);
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
 	}
 
 	private static String debugMetric(QueryPlanExplanation explanation, String key) {

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -22,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -53,8 +55,31 @@ final class LmdbNativeDispatchLoop<C, T> {
 	 * timing a lazily consumed value reports to the learner, or null when nothing observes this run.
 	 */
 	record Selection<T>(T value, String id, double expectedNanos, LmdbNativeDecisionRecord record,
-			LmdbNativeCostObservation observation) {
+			LmdbNativeCostObservation observation, NativeFilterLease filters, boolean eager) {
+		/** Retire the selected lease after the producer and its enclosing owner have finished cleanup. */
+		Throwable finish(Throwable failure) {
+			Throwable retained = finishFilters(filters, failure);
+			if (eager && observation != null) {
+				if (retained == null) {
+					retained = KernelRuntime.closeResource(observation::completed, null);
+				} else {
+					observation.closed(false, false, retained, observation.beginCleanup());
+				}
+			}
+			return retained;
+		}
 	}
+
+	static Throwable finishFilters(NativeFilterLease filters, Throwable failure) {
+		if (filters == null) {
+			return failure;
+		}
+		return failure == null ? KernelRuntime.closeResource(filters::commit, null)
+				: KernelRuntime.closeResource(() -> filters.abort(failure), failure);
+	}
+
+	/** How often the strategies of a row decision were asked for their prices. */
+	static final AtomicLong ROW_ADMISSIONS = new AtomicLong();
 
 	private final LmdbNativeDecisionPoint point;
 	private final List<? extends LmdbNativeStrategy<C, T>> strategies;
@@ -63,16 +88,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private double sliceRows = -1D;
 	private boolean distinctConsumer;
 	private String forcedTag;
+	private boolean advisoryForcing;
 	private RowState sharedRow;
+	private NativeFilterLease filterParent;
 	private RowState.AttemptStart sharedRowStart;
 	private LmdbNativeStaticPrior prior = LmdbNativeStaticPrior.DEFAULT;
 	private LmdbNativeAdvisoryLearner.Scope advice;
 	private boolean eager;
 	private boolean handlesBudgetRefusals;
 	private boolean retriesBudgetRefusals;
+	private NativeCancellationToken encounterReplayCancellation;
 	private boolean retriesParallelGroupMemoryRefusals;
 	private NativeGroupResultCursor.PrefixTrial groupPrefixTrial;
 	private LmdbNativePhysicalAccessTrace.Decision trace;
+	/** The candidates that {@link #quote} admitted for the dispatch that follows. */
+	private Admitted quoted;
 
 	LmdbNativeDispatchLoop<C, T> trace(SlotPlan plan, RowState row) {
 		if (LmdbNativeExplain.recordsRuntimeTelemetry(explainTarget)) {
@@ -116,6 +146,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 				point != LmdbNativeDecisionPoint.GROUP_PHYSICAL && point != LmdbNativeDecisionPoint.GROUP);
 	}
 
+	/**
+	 * A forced strategy that this decision cannot honour falls through to the caller instead of failing the query. Set
+	 * for an interior leaf the ordinary evaluator hosts, whose plan is not the query's root: the forced strategy names
+	 * the root plan's operator, and a leaf without that operator's inputs (a single scan has nothing to fuse) simply
+	 * runs under the engine's own selection.
+	 */
+	LmdbNativeDispatchLoop<C, T> advisoryForcing(boolean advisory) {
+		this.advisoryForcing = advisory;
+		return this;
+	}
+
+	private boolean forcedMandatory() {
+		return point.forcedMandatory() && !advisoryForcing;
+	}
+
 	/** The strategy the request forces, or null. */
 	LmdbNativeDispatchLoop<C, T> forcing(String tag) {
 		this.forcedTag = tag;
@@ -125,6 +170,14 @@ final class LmdbNativeDispatchLoop<C, T> {
 	/** The entry row every candidate binds against; it is restored between attempts. */
 	LmdbNativeDispatchLoop<C, T> sharedRow(RowState row) {
 		this.sharedRow = row;
+		if (filterParent == null && row != null) {
+			filterParent = NativeFilterLease.parentOf(row);
+		}
+		return this;
+	}
+
+	LmdbNativeDispatchLoop<C, T> filterParent(NativeFilterLease parent) {
+		this.filterParent = parent;
 		return this;
 	}
 
@@ -156,6 +209,12 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return this;
 	}
 
+	/** The caller can replay this entire input in encounter order after a clean opening failure. */
+	LmdbNativeDispatchLoop<C, T> encounterOrderReplay(NativeCancellationToken cancellation) {
+		this.encounterReplayCancellation = java.util.Objects.requireNonNull(cancellation);
+		return this;
+	}
+
 	/** Allows replay of an admitted GROUP parallel plan through its serial counterpart after memory refusal. */
 	LmdbNativeDispatchLoop<C, T> parallelGroupMemoryRefusals(boolean retry) {
 		this.retriesParallelGroupMemoryRefusals = retry;
@@ -181,7 +240,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return sliceRows < 0D ? advice : null;
 	}
 
-	/** Starts this run's observation, reporting at once when opening was the whole run. */
+	/** Starts this run's observation. An eager run reports it when the caller finishes the selection. */
 	private LmdbNativeCostObservation observation(LmdbNativeCandidate<T> chosen, double quotedExpected,
 			long openStarted, boolean fallback, LmdbNativePhysicalAccessTrace.Attempt attempt) {
 		LmdbNativeAdvisoryLearner.Scope scope = fallback || !Double.isFinite(quotedExpected) ? null : fullRunAdvice();
@@ -193,10 +252,6 @@ final class LmdbNativeDispatchLoop<C, T> {
 				: new LmdbNativeCostObservation(null, null, Double.NaN);
 		observation.trace(attempt);
 		observation.opened(System.nanoTime() - openStarted);
-		if (eager) {
-			observation.completed();
-			return null;
-		}
 		return observation;
 	}
 
@@ -220,6 +275,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 		final Set<NativeAccessRequirement> exclusions = new LinkedHashSet<>();
 
 		void admit(C context) throws IOException {
+			if (point == LmdbNativeDecisionPoint.ROW) {
+				ROW_ADMISSIONS.incrementAndGet();
+			}
 			admit(context, strategies);
 		}
 
@@ -469,6 +527,38 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 	}
 
+	/**
+	 * Quotes the candidate that wins at this moment, or returns null, and keeps all of them for the {@link #dispatch}
+	 * that follows on this loop: it ranks and opens them as if it had admitted them itself. A caller that does not get
+	 * that far calls {@link #releaseQuoted}. Only an unforced decision can be quoted ahead, because a forced strategy
+	 * is visible to the strategies while they are asked.
+	 */
+	LmdbNativeCostQuote quote(C context) throws IOException {
+		if (forcedTag != null || quoted != null) {
+			throw new IllegalStateException("only one unforced dispatch can be quoted ahead");
+		}
+		Admitted admitted = new Admitted();
+		try {
+			admitted.admit(context);
+			int winner = rank(admitted.candidates).winner();
+			LmdbNativeCostQuote quote = winner < 0 ? null : admitted.candidates.get(winner).quote();
+			quoted = admitted;
+			return quote;
+		} catch (IOException | RuntimeException | Error failure) {
+			admitted.releaseAll(failure);
+			throw failure;
+		}
+	}
+
+	/** Releases the candidates of a quote that no dispatch took. */
+	void releaseQuoted() {
+		Admitted unused = quoted;
+		quoted = null;
+		if (unused != null) {
+			unused.releaseAll();
+		}
+	}
+
 	/** Logs a choice a site made without ranking, under the same format as a ranked selection. */
 	static void logDirect(TupleExpr target, String point, String tag, String reason) {
 		if (!LmdbNativeStrategyPreview.active()) {
@@ -476,10 +566,6 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 	}
 
-	/**
-	 * Selects and opens a strategy. Returns null when nothing was admitted, nothing could bind, or a non-mandatory
-	 * forced strategy was not admitted here; throws when a mandatory forced strategy cannot be honoured.
-	 */
 	/** The forced value of the dispatch running on this thread, for strategies asked during admission or open. */
 	private static final ThreadLocal<String> ACTIVE_FORCING = new ThreadLocal<>();
 	private static final ThreadLocal<ServingAttempt> ACTIVE_SERVING = new ThreadLocal<>();
@@ -555,6 +641,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return ACTIVE_FORCING.get();
 	}
 
+	/** Runs the action under the forced strategy value of an enclosing dispatch. */
+	static <R> R withActiveForcing(String forced, Supplier<R> action) {
+		String previousForcing = ACTIVE_FORCING.get();
+		ACTIVE_FORCING.set(forced);
+		try {
+			return action.get();
+		} finally {
+			ACTIVE_FORCING.set(previousForcing);
+		}
+	}
+
+	/**
+	 * Selects and opens a strategy. Returns null when nothing was admitted, nothing could bind, or a non-mandatory
+	 * forced strategy was not admitted here; throws when a mandatory forced strategy cannot be honoured.
+	 */
 	Selection<T> dispatch(C context) throws IOException {
 		String previousForcing = ACTIVE_FORCING.get();
 		ACTIVE_FORCING.set(forcedTag);
@@ -568,12 +669,19 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private Selection<T> dispatchForced(C context) throws IOException {
 		long decisionId = DECISIONS.incrementAndGet();
 		LmdbNativePhysicalAccessTrace.Attempt attempt = null;
-		Admitted admitted = new Admitted();
+		boolean known = quoted != null;
+		Admitted admitted = known ? quoted : new Admitted();
+		quoted = null;
+		// A bind-time decline does not establish a replacement. Retain unselected filter attempts until one opens,
+		// or abort them with the terminal failure if every rival declines or the decision itself fails.
+		List<LmdbNativeCandidate<T>> unselectedAttempts = new ArrayList<>();
 		try {
-			admitted.admit(context);
+			if (!known) {
+				admitted.admit(context);
+			}
 			recordProposalCosts(admitted);
 			if (!admitted.applyForcing()) {
-				if (point.forcedMandatory()) {
+				if (forcedMandatory()) {
 					throw forcedUnavailable(forcedDecline(admitted), false);
 				}
 				admitted.releaseAll();
@@ -646,7 +754,10 @@ final class LmdbNativeDispatchLoop<C, T> {
 				try (var capture = parallelGroup
 						? new LmdbNativeAttemptMetrics.GroupMemoryRefusal(explainTarget, chosen.id())
 						: null) {
-					outcome = !forcing ? chosen.bind()
+					if (chosen.proposal() != null) {
+						chosen.proposal().defaultFilterParent(filterParent);
+					}
+					outcome = !forcing ? bindCandidate(chosen)
 							: openCapturingDeclines(chosen, admitted);
 					reportedMemoryDecline = capture != null && capture.declined;
 				} catch (KernelRuntime.AllocationDeniedException refused) {
@@ -661,6 +772,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 					memoryDecline = true;
 					outcome = new Declined<>(null);
 					recordBudgetDecline(chosen.id(), admitted);
+				} catch (EncounterOrderFallback fallback) {
+					if (encounterReplayCancellation == null) {
+						throw fallback;
+					}
+					// The actual GROUP owner will replay only after every discarded candidate has cleaned up.
+					// Keep the failed proposal out of releaseAll so that close cannot abort its private lease first.
+					if (chosen.proposal() != null && chosen.proposal().ownsUnselectedFilterAttempt()) {
+						admitted.candidates.remove(chosenIndex);
+						unselectedAttempts.add(chosen);
+					}
+					admitted.releaseAll(fallback);
+					NativeGroupIteration.throwRealFailureSuppressedBy(fallback);
+					encounterReplayCancellation.check();
+					discardUnselectedAttempts(unselectedAttempts);
+					throw fallback;
 				} finally {
 					if (serving != previousServing) {
 						ACTIVE_SERVING.set(previousServing);
@@ -695,15 +821,26 @@ final class LmdbNativeDispatchLoop<C, T> {
 							attempt.opened(route, compilerFallback ? "COMPILER_FALLBACK" : null);
 						}
 						boolean substituted = compilerFallback || serving != null && serving.retried;
-						return new Selection<>(value, route, expected, record,
-								observation(chosen, ranking.quotedExpectedNanos()[winner], openStarted,
-										substituted, attempt));
+						LmdbNativeCostObservation observation = observation(chosen,
+								ranking.quotedExpectedNanos()[winner], openStarted, substituted, attempt);
+						discardUnselectedAttempts(unselectedAttempts);
+						NativeFilterLease filters = chosen.proposal() == null ? null
+								: chosen.proposal().filterAttempt();
+						if (chosen.proposal() != null) {
+							chosen.proposal().selected();
+						}
+						return new Selection<>(value, route, expected, record, observation, filters, eager);
 					} catch (RuntimeException | Error failure) {
 						// The result has not been handed to the caller if cleanup or observation fails.
-						if (value instanceof AutoCloseable resource) {
-							KernelRuntime.rethrowCloseFailureIfNotPrimary(
-									KernelRuntime.closeResource(resource, failure), failure);
+						Throwable retained = value instanceof AutoCloseable resource
+								? KernelRuntime.closeResource(resource, failure)
+								: failure;
+						if (chosen.proposal() == null) {
+							retained = KernelRuntime.closeResource(chosen.release()::run, retained);
+						} else {
+							unselectedAttempts.add(chosen);
 						}
+						KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
 						throw failure;
 					}
 				}
@@ -725,7 +862,13 @@ final class LmdbNativeDispatchLoop<C, T> {
 						attempt = null;
 					}
 					restoreSharedRow();
+					if (retainsAttempt(chosen)) {
+						// Its strategy is asked again. Closing it now would abort the attempt with a handled refusal.
+						admitted.candidates.remove(chosenIndex);
+						unselectedAttempts.add(chosen);
+					}
 					admitted.reconsider(context, refusal.requirement());
+					admitted.owners.remove(chosen);
 					recordProposalCosts(admitted);
 					admitted.applyForcing();
 					mode = forcedTag == null || !admitted.forcingApplies ? "normal" : "forced";
@@ -734,7 +877,11 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 				admitted.candidates.remove(chosenIndex);
 				admitted.owners.remove(chosen);
-				chosen.release().run();
+				if (retainsAttempt(chosen)) {
+					unselectedAttempts.add(chosen);
+				} else {
+					chosen.release().run();
+				}
 				if (groupPrefixTrial != null && groupPrefixTrial.takeDecline()) {
 					String reason = NativeGroupResultCursor.PrefixTrial.DECLINE;
 					admitted.declines.put(chosen.id(), reason);
@@ -765,21 +912,59 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 			}
 			restoreSharedRow();
-			if (forcedTag != null && admitted.forcingApplies && point.forcedMandatory()) {
+			if (forcedTag != null && admitted.forcingApplies && forcedMandatory()) {
 				throw forcedUnavailable(forcedDecline(admitted), forcedReturnedNull);
 			}
-			admitted.releaseAll();
 			if (budgetRefusal != null) {
 				throw budgetExhausted(budgetRefusal);
 			}
+			discardUnselectedAttempts(unselectedAttempts);
+			admitted.releaseAll();
 			return null;
 		} catch (IOException | RuntimeException | Error failure) {
 			if (attempt != null) {
 				attempt.finish(LmdbNativePhysicalAccessTrace.failure(failure), null);
 			}
-			admitted.releaseAll(failure);
+			Set<NativeBooleanFilter> closedFilters = Collections.newSetFromMap(new IdentityHashMap<>());
+			Throwable retained = abortUnselectedAttempts(unselectedAttempts, failure, closedFilters);
+			for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
+				if (candidate.proposal() != null && candidate.proposal().ownsUnselectedFilterAttempt()) {
+					retained = abortFilters(candidate.proposal().filterAttempt(), retained, closedFilters);
+				}
+			}
+			admitted.releaseAll(retained);
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
 			throw failure;
 		}
+	}
+
+	/** The replacement is open or the caller owns fallback; earlier attempts are private work. */
+	private static <T> void discardUnselectedAttempts(List<LmdbNativeCandidate<T>> unselected) {
+		Throwable failure = null;
+		for (LmdbNativeCandidate<T> candidate : unselected) {
+			LmdbNativeStrategyProposal<T> proposal = candidate.proposal();
+			failure = KernelRuntime.closeResource(proposal::discardUnselectedAttempt, failure);
+			failure = KernelRuntime.closeResource((AutoCloseable) candidate.release()::run, failure);
+		}
+		unselected.clear();
+		KernelRuntime.rethrowCloseFailure(failure);
+	}
+
+	/** No replacement was handed off: every attempted input must retain terminal failure and cleanup. */
+	private static <T> Throwable abortUnselectedAttempts(List<LmdbNativeCandidate<T>> unselected, Throwable failure,
+			Set<NativeBooleanFilter> closedFilters) {
+		for (LmdbNativeCandidate<T> candidate : unselected) {
+			failure = abortFilters(candidate.proposal().filterAttempt(), failure, closedFilters);
+			failure = KernelRuntime.closeResource((AutoCloseable) candidate.release()::run, failure);
+		}
+		unselected.clear();
+		return failure;
+	}
+
+	private static Throwable abortFilters(NativeFilterLease filters, Throwable failure,
+			Set<NativeBooleanFilter> closedFilters) {
+		return filters == null ? failure
+				: KernelRuntime.closeResource(() -> filters.abort(failure, closedFilters), failure);
 	}
 
 	private void priceGroupPrefixTrial(LmdbNativeCandidate<T> chosen, List<LmdbNativeCandidate<T>> candidates) {
@@ -878,10 +1063,26 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private OpenOutcome<T> openCapturingDeclines(LmdbNativeCandidate<T> chosen, Admitted admitted) throws IOException {
 		Map<String, String> previous = LmdbNativeAttemptMetrics.installDeclineCapture(admitted.declines);
 		try {
-			return chosen.bind();
+			return bindCandidate(chosen);
 		} finally {
 			LmdbNativeAttemptMetrics.installDeclineCapture(previous);
 		}
+	}
+
+	private OpenOutcome<T> bindCandidate(LmdbNativeCandidate<T> chosen) throws IOException {
+		LmdbNativeStrategyProposal<T> proposal = chosen.proposal();
+		return proposal != null && answersOpenFailure(chosen) ? chosen.bind(proposal::openForDecision) : chosen.bind();
+	}
+
+	/** Whether this decision, rather than the proposal, settles the filter attempt of a failed opening. */
+	private boolean answersOpenFailure(LmdbNativeCandidate<T> chosen) {
+		return retriesBudgetRefusals || encounterReplayCancellation != null || !chosen.requirements().isEmpty();
+	}
+
+	/** Whether a declined candidate leaves a filter attempt that must wait for a replacement or a terminal failure. */
+	private boolean retainsAttempt(LmdbNativeCandidate<T> chosen) {
+		return answersOpenFailure(chosen) && chosen.proposal() != null
+				&& chosen.proposal().ownsUnselectedFilterAttempt();
 	}
 
 	private boolean forcedTagMatches(String candidateId) {
@@ -951,31 +1152,61 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 		StringBuilder rendered = new StringBuilder();
 		StringBuilder features = new StringBuilder();
+		int batchCount = 0;
+		for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
+			if (LmdbNativeForceableStrategies.matches(LmdbNativeAttemptMetrics.PATH_BATCH, candidate.id())) {
+				batchCount++;
+			}
+		}
 		for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
 			if (rendered.length() > 0) {
 				rendered.append(',');
 				features.append(',');
 			}
 			LmdbNativeCostVector vector = consumedQuote(candidate);
-			rendered.append(candidate.id())
-					.append('=')
-					.append(String.format(java.util.Locale.ROOT, "%.0f",
-							prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id())));
-			features.append(candidate.id()).append('=');
-			boolean first = true;
-			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-				double expected = vector.expected(feature);
-				if (expected > 0D) {
-					features.append(first ? "" : "|")
-							.append(feature)
-							.append(':')
-							.append(String.format(java.util.Locale.ROOT, "%.0f", expected));
-					first = false;
-				}
+			// The historical cost and feature maps use "batch" for a lone ordinary batched join. When several
+			// compete, expose a distinct map entry for each. The decision record always uses the precise variant.
+			String metricId = candidate.id();
+			if (batchCount == 1 && (LmdbNativeAttemptMetrics.BATCH_HASH_JOIN.equals(metricId)
+					|| LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN.equals(metricId))) {
+				metricId = LmdbNativeAttemptMetrics.PATH_BATCH;
 			}
+			appendProposalQuote(rendered, features, metricId, vector,
+					prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id()));
 		}
 		LmdbNativeExplain.recordStrategyProposalCosts(explainTarget, rendered.toString());
 		LmdbNativeExplain.recordStrategyProposalFeatures(explainTarget, features.toString());
+	}
+
+	/** A detached planner already compared the alternatives. Report the source-qualified offer actually bound. */
+	static void recordBoundOffer(TupleExpr target, String strategy, LmdbNativeCostVector vector) {
+		recordBoundOffer(target, strategy, vector,
+				LmdbNativeStaticPrior.DEFAULT.expected(vector) + LmdbNativeStaticPrior.fixedNanos(strategy));
+	}
+
+	static void recordBoundOffer(TupleExpr target, String strategy, LmdbNativeCostVector vector, double expectedNanos) {
+		StringBuilder costs = new StringBuilder();
+		StringBuilder features = new StringBuilder();
+		appendProposalQuote(costs, features, strategy, vector, expectedNanos);
+		LmdbNativeExplain.recordStrategyProposalCosts(target, costs.toString());
+		LmdbNativeExplain.recordStrategyProposalFeatures(target, features.toString());
+	}
+
+	private static void appendProposalQuote(StringBuilder costs, StringBuilder features, String metricId,
+			LmdbNativeCostVector vector, double expectedNanos) {
+		costs.append(metricId).append('=').append(String.format(java.util.Locale.ROOT, "%.0f", expectedNanos));
+		features.append(metricId).append('=');
+		boolean first = true;
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			double expected = vector.expected(feature);
+			if (expected > 0D) {
+				features.append(first ? "" : "|")
+						.append(feature)
+						.append(':')
+						.append(String.format(java.util.Locale.ROOT, "%.0f", expected));
+				first = false;
+			}
+		}
 	}
 
 	private QueryEvaluationException forcedUnavailable(String declineReason, boolean returnedNull) {

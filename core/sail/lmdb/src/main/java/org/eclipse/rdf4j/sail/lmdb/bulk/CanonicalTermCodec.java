@@ -17,7 +17,6 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.model.BNode;
@@ -28,6 +27,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreRecordCodec;
 
 /**
  * Canonical byte representation used by every bulk-loader staging phase.
@@ -108,6 +108,7 @@ final class CanonicalTermCodec {
 		return encoded;
 	}
 
+	/** Encodes UTF-8 slices and folds a validated ASCII language tag directly into the final canonical key. */
 	static byte[] encodeLiteral(byte[] label, int labelOffset, int labelLength, byte[] datatype, int datatypeOffset,
 			int datatypeLength, byte[] language, int languageOffset, int languageLength, int direction) {
 		if (direction < 0 || direction > 2) {
@@ -124,7 +125,12 @@ final class CanonicalTermCodec {
 		if (language == null) {
 			cursor = putInt(encoded, cursor, -1);
 		} else {
-			cursor = putBytes(encoded, cursor, language, languageOffset, languageLength);
+			Objects.checkFromIndexSize(languageOffset, languageLength, language.length);
+			cursor = putInt(encoded, cursor, languageLength);
+			for (int i = languageOffset; i < languageOffset + languageLength; i++) {
+				byte value = language[i];
+				encoded[cursor++] = value >= 'A' && value <= 'Z' ? (byte) (value + ('a' - 'A')) : value;
+			}
 		}
 		encoded[cursor] = (byte) direction;
 		return encoded;
@@ -217,7 +223,7 @@ final class CanonicalTermCodec {
 			writeUtf8(output, literal.getLabel());
 			writeUtf8(output, literal.getDatatype().stringValue());
 			writeNullableUtf8(output,
-					literal.getLanguage().map(language -> language.toLowerCase(Locale.ROOT)).orElse(null));
+					literal.getLanguage().map(ValueStoreRecordCodec::canonicalLanguageTag).orElse(null));
 			Literal.BaseDirection direction = literal.getBaseDirection();
 			output.writeByte(direction == Literal.BaseDirection.LTR ? 1
 					: direction == Literal.BaseDirection.RTL ? 2 : 0);

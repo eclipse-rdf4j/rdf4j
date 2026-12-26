@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.Collections;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
@@ -50,7 +52,11 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
  */
 public class GraphScopeOptimizer implements QueryOptimizer {
 
+	private static final BiConsumer<StatementPattern, StatementPattern> NO_STORE_RESTRICTION = (source, target) -> {
+	};
+
 	private final GraphJoinOptimization mode;
+	private final BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions;
 	private final GraphPreparationSafety preparation;
 	private final boolean sourceAware;
 
@@ -59,7 +65,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * use {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
 	 */
 	public GraphScopeOptimizer() {
-		this(QueryExecutionPolicy.DEFAULT, GraphPreparationSafety.assumingNoPreparer(true), false);
+		this(QueryExecutionPolicy.DEFAULT);
 	}
 
 	/**
@@ -67,17 +73,31 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
 	 */
 	public GraphScopeOptimizer(QueryExecutionPolicy policy) {
-		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false);
+		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false, NO_STORE_RESTRICTION);
+	}
+
+	/** Carries store-defined per-row restrictions when the same statement moves to its selected named graph. */
+	public GraphScopeOptimizer(QueryExecutionPolicy policy,
+			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
+		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false, copyStatementRestrictions);
 	}
 
 	@InternalUseOnly
 	public GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation) {
-		this(policy, preparation, true);
+		this(policy, preparation, true, NO_STORE_RESTRICTION);
+	}
+
+	/** Source-aware variant that also carries store-defined per-row restrictions. */
+	@InternalUseOnly
+	public GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation,
+			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
+		this(policy, preparation, true, copyStatementRestrictions);
 	}
 
 	private GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation,
-			boolean sourceAware) {
+			boolean sourceAware, BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		mode = policy.graphJoinOptimization();
+		this.copyStatementRestrictions = Objects.requireNonNull(copyStatementRestrictions);
 		this.preparation = preparation;
 		this.sourceAware = sourceAware;
 	}
@@ -156,6 +176,8 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
+		PlanningGraphDomain originalInputDomain = PlanningGraphDomains.ambientDomain(tupleExpr);
+		boolean[] loweredAny = { false };
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, bindings);
 		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			private Set<StatementPattern> magicStatements;
@@ -199,15 +221,21 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 					if (retainForRestriction && !onlyMagicStatements(graph.getArg(), magicStatements())) {
 						return;
 					}
-					TupleExpr lowered = lowerBasicGraphPattern(graph.getArg(), graph.getGraphName());
+					TupleExpr lowered = lowerBasicGraphPattern(graph.getArg(), graph.getGraphName(),
+							inheritsSelector(graph), copyStatementRestrictions);
 					// GRAPH receives invocation input, not bindings produced by an ordinary join sibling. Keep that
 					// boundary when the physical context lookup replaces its active-graph evaluator.
 					((VariableScopeChange) lowered).setVariableScopeChange(true);
+					lowered.setIndependentInputScope(true);
 					graph.replaceWith(lowered);
+					loweredAny[0] = true;
 					analysis.invalidate();
 				}
 			}
 		});
+		if (loweredAny[0]) {
+			PlanningGraphDomains.refresh(tupleExpr, originalInputDomain);
+		}
 	}
 
 	private static boolean onlyMagicStatements(TupleExpr expression, Set<StatementPattern> consumed) {
@@ -327,7 +355,8 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 */
 	private static TupleExpr lowerPositiveBasicGraphPattern(Graph graph) {
 		return canLowerPositiveBasicGraphPattern(graph)
-				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName())
+				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName(), inheritsSelector(graph),
+						NO_STORE_RESTRICTION)
 				: null;
 	}
 
@@ -347,29 +376,60 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 */
 	@InternalUseOnly
 	public static TupleExpr lowerPositiveGraphPattern(Graph graph) {
+		return lowerPositiveGraphPattern(graph, NO_STORE_RESTRICTION);
+	}
+
+	/** Copies only the source owner's row restrictions to each corresponding named-context occurrence. */
+	public static TupleExpr lowerPositiveGraphPattern(Graph graph,
+			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		return canLowerPositiveGraphPattern(graph)
-				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName())
+				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName(), inheritsSelector(graph),
+						copyStatementRestrictions)
 				: null;
 	}
 
-	private static TupleExpr lowerBasicGraphPattern(TupleExpr expression, Var graphName) {
+	/** A variable selector that the graph body does not itself bind is supplied by the invocation input. */
+	private static boolean inheritsSelector(Graph graph) {
+		return !graph.getGraphName().isConstant()
+				&& !graph.getArg().getBindingNames().contains(graph.getGraphName().getName());
+	}
+
+	/** Rebase a proved graph-body scan, retaining its column order and store-owned per-row selection. */
+	public static StatementPattern namedContextStatement(StatementPattern statement, Var graphName,
+			boolean inheritedSelector, BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
+		StatementPattern lowered = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
+				statement.getSubjectVar().clone(), statement.getPredicateVar().clone(),
+				statement.getObjectVar().clone(), graphName.clone());
+		lowered.setVariableScopeChange(statement.isVariableScopeChange());
+		lowered.setIndependentInputScope(statement.isIndependentInputScope());
+		lowered.setContextBindingOriginInherited(inheritedSelector);
+		lowered.setIndexName(statement.getIndexName());
+		if (statement.getStatementOrder() != null) {
+			// Different positions can hold equal Vars. Preserve the ordered column of this occurrence.
+			lowered.setOrder(switch (statement.getStatementOrder()) {
+			case S -> lowered.getSubjectVar();
+			case P -> lowered.getPredicateVar();
+			case O -> lowered.getObjectVar();
+			case C -> lowered.getContextVar();
+			});
+		}
+		copyStatementRestrictions.accept(statement, lowered);
+		return lowered;
+	}
+
+	private static TupleExpr lowerBasicGraphPattern(TupleExpr expression, Var graphName, boolean inheritedSelector,
+			BiConsumer<StatementPattern, StatementPattern> copyStatementRestrictions) {
 		if (expression instanceof StatementPattern statement) {
-			StatementPattern lowered = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
-					statement.getSubjectVar().clone(), statement.getPredicateVar().clone(),
-					statement.getObjectVar().clone(), graphName.clone());
-			lowered.setVariableScopeChange(statement.isVariableScopeChange());
-			lowered.setIndexName(statement.getIndexName());
-			if (statement.getStatementOrder() != null) {
-				lowered.setOrder(statement.getOrder());
-			}
-			return lowered;
+			return namedContextStatement(statement, graphName, inheritedSelector, copyStatementRestrictions);
 		}
 		if (expression instanceof BindingSetAssignment) {
 			return expression;
 		}
 		Join join = (Join) expression;
-		join.setLeftArg(lowerBasicGraphPattern(join.getLeftArg(), graphName));
-		join.setRightArg(lowerBasicGraphPattern(join.getRightArg(), graphName));
+		join.setLeftArg(lowerBasicGraphPattern(join.getLeftArg(), graphName, inheritedSelector,
+				copyStatementRestrictions));
+		join.setRightArg(lowerBasicGraphPattern(join.getRightArg(), graphName, inheritedSelector,
+				copyStatementRestrictions));
 		return join;
 	}
 }

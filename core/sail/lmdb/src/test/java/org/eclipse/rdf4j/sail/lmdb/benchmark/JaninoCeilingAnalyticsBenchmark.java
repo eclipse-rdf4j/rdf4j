@@ -88,7 +88,7 @@ public class JaninoCeilingAnalyticsBenchmark {
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc");
-			config.setSketchEstimatorEnabled(false);
+
 			config.setForceSync(false);
 			config.setValueDBSize(1_073_741_824L);
 			config.setTripleDBSize(config.getValueDBSize());

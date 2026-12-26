@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.function.IntUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 
 @Experimental
 final class PrimitiveHashJoinTable {
@@ -129,6 +130,10 @@ final class PrimitiveHashJoinTable {
 	}
 
 	void add(long[] row, int[] keySlots, int[] payloadSlots) {
+		tryAdd(row, keySlots, payloadSlots, null);
+	}
+
+	boolean tryAdd(long[] row, int[] keySlots, int[] payloadSlots, Reservation reservation) {
 		if (sealed) {
 			throw new IllegalStateException("hash table is borrowed and immutable");
 		}
@@ -137,11 +142,31 @@ final class PrimitiveHashJoinTable {
 		boolean inserted = entries[bucket] == 0L;
 		// Duplicate payload rows do not consume a bucket. In particular a duplicate at 75% load
 		// must not double the index and all key/statistic arrays.
-		if (inserted && distinctKeys >= entries.length - (entries.length >>> 2)) {
+		boolean growBuckets = inserted && distinctKeys >= entries.length - (entries.length >>> 2);
+		int requiredRows = Math.addExact(payloadCount, 1);
+		boolean growPayload = requiredRows > next.length;
+		long previousReservation = 0L;
+		if (reservation != null && (growBuckets || growPayload)) {
+			previousReservation = reservation.bytes();
+			long bucketBytes = growBuckets ? entries.length * (8L * keyWidth + 17L) : 0L;
+			long payloadBytes = growPayload ? next.length * (8L * payloadWidth + 4L) : 0L;
+			// The old arrays are still live during each copy. Bucket growth finishes before payload growth.
+			long peak = byteSize() + Math.max(2L * bucketBytes, bucketBytes + 2L * payloadBytes);
+			if (peak > previousReservation && !reservation.tryGrow(peak - previousReservation)) {
+				return false;
+			}
+		}
+		if (growBuckets) {
 			growBuckets();
 			bucket = find(row, keySlots, hash);
 		}
-		ensurePayloadCapacity(Math.addExact(payloadCount, 1));
+		ensurePayloadCapacity(requiredRows);
+		if (reservation != null && (growBuckets || growPayload)) {
+			long surplus = reservation.bytes() - Math.max(previousReservation, byteSize());
+			if (surplus > 0L) {
+				reservation.release(surplus);
+			}
+		}
 		int payload = payloadCount;
 		int payloadAt = payload * payloadWidth;
 		for (int i = 0; i < payloadWidth; i++) {
@@ -166,6 +191,7 @@ final class PrimitiveHashJoinTable {
 		if (length > maxChainLength) {
 			maxChainLength = length;
 		}
+		return true;
 	}
 
 	/**

@@ -442,15 +442,20 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 
 	private NativeAggregatePhysicalPlan.Work alternativePlanCount(RowState row, MultiJoinPlan join) {
 		// The admitted count request has only fixed-predicate patterns and no filters, excluding wildcard
-		// transport. When packed projection is unavailable, MultiJoin.openFactors still offers merge first.
+		// transport. When packed projection is unavailable, MultiJoin.openFactors ranks merge and hash by price and
+		// keeps merge on a tie.
 		LmdbNativeCostQuote selected = null;
+		LmdbNativeCostQuote hash = null;
 		boolean groupedHash = false;
 		if (LmdbNativeFactorRows.enabled()) {
 			int capacity = NativeBatch.configuredRows();
 			selected = LmdbNativeMergeJoin.batchQuote(join, row, capacity);
-			if (selected == null) {
-				selected = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);
-				groupedHash = selected != null;
+			hash = LmdbNativeHashJoin.factorQuote(join, row, capacity, 0L);
+			if (hash != null && (selected == null || factorPrice(hash,
+					LmdbNativeAttemptMetrics.BATCH_HASH_JOIN) < factorPrice(selected,
+							LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN))) {
+				selected = hash;
+				groupedHash = true;
 			}
 		}
 		double rows = selected == null ? LmdbNativeWork.rowsOut(join, row, row.boundMask()) : selected.outputRows();
@@ -466,14 +471,19 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 		if (groupedHash) {
 			operations = operations.plus(groupedHashGrowthCeiling(join, row));
 		} else if (selected != null) {
-			// The merge-to-row bridge reserves its batch before either source is opened. A refusal closes
-			// the untouched merge and opens the native chain, so these are alternative complete executions.
-			LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
+			// The merge-to-row bridge reserves its batch before either source is opened. A refusal closes the
+			// untouched merge; the selector then opens an offered grouped hash, and without one the native chain
+			// runs. These are alternative complete executions.
+			LmdbNativeCostVector chain = LmdbNativePlanExecutionProfile.profile(join, row, row.boundMask(),
 					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			LmdbNativeCostVector grouped = hash == null ? chain
+					: hash.total().plus(groupedHashGrowthCeiling(join, row));
 			LmdbNativeCostVector.Builder alternatives = LmdbNativeCostVector.builder();
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-				alternatives.add(feature, Math.min(operations.low(feature), fallback.low(feature)),
-						operations.expected(feature), Math.max(operations.high(feature), fallback.high(feature)));
+				alternatives.add(feature,
+						Math.min(operations.low(feature), Math.min(chain.low(feature), grouped.low(feature))),
+						operations.expected(feature),
+						Math.max(operations.high(feature), Math.max(chain.high(feature), grouped.high(feature))));
 			}
 			operations = alternatives.build();
 		}
@@ -483,6 +493,13 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 				LmdbNativeCostVectors.rowBounds(join, row, row.boundMask()).high());
 		var description = new NativeAggregateCostQuotes.Input(rows, 0D, 0D, 0D, 0D, 0D, maximum, operations);
 		return work(row, description, 1, 0D, rows, maximum);
+	}
+
+	/** The selector gives an arm without a finite expectation no price, so it loses to every priced arm. */
+	private static double factorPrice(LmdbNativeCostQuote quote, String strategy) {
+		double price = LmdbNativeStaticPrior.DEFAULT.expected(quote.total())
+				+ LmdbNativeStaticPrior.fixedNanos(strategy);
+		return Double.isFinite(price) ? price : Double.POSITIVE_INFINITY;
 	}
 
 	private static LmdbNativeCostVector groupedHashGrowthCeiling(MultiJoinPlan join, RowState row) {

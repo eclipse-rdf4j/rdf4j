@@ -133,22 +133,29 @@ class LmdbNativeOrderedPatternAdmissionTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void previewDeclinesImpossibleOrderedFactorizationByExactId(boolean limited) throws Exception {
+	void previewDoesNotOfferImpossibleOrderedFactorization(boolean limited) throws Exception {
 		Measured measured = measureSinglePattern(limited);
 		String id = limited ? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K
 				: LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT;
-		Captured candidate = candidate(onlyOrder(measured.preview()), id);
-		assertThat(candidate.admitted()).as("%s requires an ordered factorized join input", id).isFalse();
-		assertThat(candidate.declineReason()).isEqualTo("not-multi-join");
+		// A factorized sort needs an ordered factorized join input; a single pattern has none, so the arm is not
+		// offered at all (LmdbNativeOrderArm.Frame#admits) instead of being priced and declined.
+		assertThat(onlyOrder(measured.preview()).candidates()).extracting(Captured::id).doesNotContain(id);
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void executionDoesNotRankKnownImpossibleOrderedOpeners(boolean limited) throws Exception {
 		Measured measured = measureSinglePattern(limited);
-		assertThat(measured.executed().stream().filter(group -> group.point().equals("ORDER")))
+		// The general sorts are themselves ORDER candidates (a bounded heap only under a LIMIT); they are the only
+		// ones a single pattern can run, so exactly one of them wins and every other opener is declined unranked.
+		List<String> sorts = generalSorts(limited);
+		CapturedDecision order = onlyOrder(measured.executed());
+		assertThat(order.candidates().stream().filter(Captured::admitted).map(Captured::id).toList())
 				.as("no impossible ordered opener should enter the rank/open/retry loop")
-				.isEmpty();
+				.containsExactlyInAnyOrderElementsOf(sorts);
+		assertThat(order.candidates().stream().filter(Captured::winner).map(Captured::id).toList())
+				.singleElement()
+				.isIn(sorts);
 	}
 
 	@Test
@@ -255,26 +262,39 @@ class LmdbNativeOrderedPatternAdmissionTest {
 			assertThat(canonical(evaluate(repository, query), false)).containsExactlyElementsOf(expected);
 		}
 		assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isZero();
-		assertThat(decisions.stream().filter(group -> group.point().equals("ORDER")))
+		// The general sorts are the only ORDER candidates that can serve a real sort key above an OPTIONAL.
+		CapturedDecision order = onlyOrder(decisions);
+		assertThat(order.candidates().stream().map(Captured::id).toList())
 				.as("a real ordered Emit always fails the row bridge's resumability gate before binding")
-				.isEmpty();
+				.containsExactlyInAnyOrderElementsOf(generalSorts(limited));
+		assertThat(order.candidates()).allMatch(Captured::admitted);
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void disabledOrderedFactorizationIsAnExplicitAdmissionRefusal(boolean limited) throws Exception {
-		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+	void disabledOrderedFactorizationIsNotOffered(boolean limited) throws Exception {
 		String query = "SELECT ?s ?age ?tag WHERE { ?s <" + AGE + "> ?age . ?s <" + TAG
 				+ "> ?tag } ORDER BY ?missing" + (limited ? " LIMIT 5" : "");
-		List<CapturedDecision> decisions = new ArrayList<>();
-		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions)) {
-			explain(query, Explanation.Level.Optimized);
-		}
 		String id = limited ? LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K
 				: LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT;
-		Captured refused = candidate(onlyOrder(decisions), id);
-		assertThat(refused.admitted()).isFalse();
-		assertThat(refused.declineReason()).isEqualTo("disabled");
+		List<CapturedDecision> enabled = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(enabled)) {
+			explain(query, Explanation.Level.Optimized);
+		}
+		assertThat(candidate(onlyOrder(enabled), id).admitted()).as("the same join supports %s", id).isTrue();
+
+		set("rdf4j.lmdb.orderedFactorizedRows.enabled", "false");
+		List<CapturedDecision> disabled = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(disabled)) {
+			explain(query, Explanation.Level.Optimized);
+		}
+		// An arm whose static guard fails is not a candidate (LmdbNativeOrderArm.Frame#admits). The other arms stay.
+		assertThat(onlyOrder(disabled).candidates().stream().map(Captured::id).toList())
+				.containsExactlyInAnyOrderElementsOf(onlyOrder(enabled).candidates()
+						.stream()
+						.map(Captured::id)
+						.filter(offered -> !offered.equals(id))
+						.toList());
 	}
 
 	@Test
@@ -283,6 +303,7 @@ class LmdbNativeOrderedPatternAdmissionTest {
 				+ "> ?tag } ORDER BY ?missing";
 		List<CapturedDecision> preview = new ArrayList<>();
 		List<CapturedDecision> execution = new ArrayList<>();
+		List<Selected> selected = new ArrayList<>();
 		try (var connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 			prepared.setBinding("s", connection.getValueFactory().createIRI(NS + 1));
@@ -291,16 +312,35 @@ class LmdbNativeOrderedPatternAdmissionTest {
 				prepared.explain(Explanation.Level.Optimized);
 			}
 			try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(execution);
+					AutoCloseable selections = LmdbNativeDecisionTestAccess.captureSelections(selected);
 					var result = prepared.evaluate()) {
 				assertThat(canonical(QueryResults.asList(result), true))
 						.containsExactly(NS + 1 + "|1|" + NS + "tag-1");
 			}
 		}
-		Captured refused = candidate(onlyOrder(preview), LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT);
-		assertThat(refused.admitted()).as("the opener always declines a factorization with correlated produced slots")
-				.isFalse();
-		assertThat(refused.declineReason()).isEqualTo("correlated-entry");
-		assertThat(execution.stream().filter(group -> group.point().equals("ORDER"))).hasSize(1);
+		List<CapturedDecision> uncorrelated = new ArrayList<>();
+		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(uncorrelated)) {
+			explain(query, Explanation.Level.Optimized);
+		}
+		assertThat(candidate(onlyOrder(uncorrelated), LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT).admitted())
+				.as("without the binding the same join supports the factorized sort")
+				.isTrue();
+		assertThat(onlyOrder(preview).candidates()).extracting(Captured::id)
+				.as("a factorization with correlated produced slots is not a candidate")
+				.contains(LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT)
+				.doesNotContain(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT,
+						LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K);
+		// The executed plan holds the caller's binding as a constant, so none of its slots is correlated. One
+		// decision with one opened candidate proves that no opener declined and forced another round.
+		assertThat(onlyOrder(execution).candidates().stream().filter(Captured::winner)).hasSize(1);
+		assertThat(selected.stream().filter(selection -> selection.point().equals("ORDER"))).hasSize(1);
+	}
+
+	/** The sorts that every ordered input offers: a bounded heap only under a LIMIT. */
+	private static List<String> generalSorts(boolean limited) {
+		return limited
+				? List.of(LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K, LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT)
+				: List.of(LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT);
 	}
 
 	private Measured measureSinglePattern(boolean limited) throws Exception {
@@ -340,10 +380,14 @@ class LmdbNativeOrderedPatternAdmissionTest {
 		assertThat(ExplainPath.executionPathsByNode(actual).values()).containsExactly("batch | "
 				+ (limited ? LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K
 						: LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT));
-		assertThat(selected).singleElement().satisfies(selection -> {
-			assertThat(selection.point()).isEqualTo("ROW");
-			assertThat(selection.id()).isEqualTo(LmdbNativeAttemptMetrics.PATH_BATCH);
-		});
+		// The general sort is an ORDER candidate: one ROW selection for the producer and one ORDER selection for it.
+		assertThat(selected.stream().filter(selection -> selection.point().equals("ROW"))).singleElement()
+				.satisfies(selection -> assertThat(selection.id()).isEqualTo(LmdbNativeAttemptMetrics.PATH_BATCH));
+		assertThat(selected.stream().filter(selection -> selection.point().equals("ORDER"))).singleElement()
+				.satisfies(selection -> assertThat(selection.id())
+						.isEqualTo(limited ? LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K
+								: LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT));
+		assertThat(selected).hasSize(2);
 		assertThat(LmdbNativeKernelExecution.COMPILED_BINDS.get() - compiledBefore).isZero();
 		assertThat(LmdbNativeKernelExecution.INTERPRETED_BINDS.get() - interpretedBefore).isZero();
 		return new Measured(List.copyOf(preview), List.copyOf(executed));

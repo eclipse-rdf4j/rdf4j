@@ -142,9 +142,9 @@ class LmdbDirectAdjacencySnapshotTest {
 		CountDownLatch releaseStartup = new CountDownLatch(1);
 		LmdbStore sail = new LmdbStore(dataDir, snapshotConfig(null, null)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, config, sketches, ValueStore::new,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, config, ValueStore::new,
 						(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new TripleStore(
 								tripleDirectory,
 								tripleProperties, tripleConfig, valueStore) {

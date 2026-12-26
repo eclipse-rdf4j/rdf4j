@@ -136,6 +136,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	static RowBounds rowBounds(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof NativeValuesFoldPlan guard) {
+			return rowBounds(guard.select(row, boundMask), row, boundMask);
+		}
 		if (plan instanceof OptionalConditionCheckPlan check) {
 			return rowBounds(check.left, row, boundMask);
 		}
@@ -270,6 +273,9 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		if (plan instanceof NativeValuesFoldPlan guard) {
+			return expectedEstimate(guard.select(row, boundMask), row, boundMask);
+		}
 		if (plan instanceof OptionalConditionCheckPlan check) {
 			return new ExpectedEstimate(rowsOut(check.left, row, boundMask),
 					LmdbNativeOptionalConditionCosts.expectedWork(check, row, boundMask));
@@ -344,7 +350,12 @@ record LmdbNativeWork(double low, double high) {
 			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
 				ExpectedEstimate left = expectedEstimate(leftJoin.left, row, boundMask);
 				ExpectedEstimate right = expectedEstimate(leftJoin.right, row, boundMask);
-				return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask), addExpected(left.work(), right.work()));
+				double work = addExpected(left.work(), right.work());
+				if (leftJoin.lexicalCondition != null) {
+					// Each compatible pair of the materialized arms evaluates the retained condition.
+					work = addExpected(work, multiplyExpected(left.rows(), right.rows()));
+				}
+				return new ExpectedEstimate(rowsOut(leftJoin, row, boundMask), work);
 			}
 			ExpectedEstimate left = expectedEstimate(leftJoin.left, row, leftJoin.leftBoundMask(row, boundMask));
 			if (left.rows() == 0D) {
@@ -394,6 +405,17 @@ record LmdbNativeWork(double low, double high) {
 		return new ExpectedEstimate(rows, quote.point());
 	}
 
+	static double assuredPatternWork(PatternPlan pattern, RowState row, long boundMask) {
+		// A cached shape decision may serve many different term IDs. It must never borrow the zero-cost proof
+		// for a concrete synthetic value currently occupying a slot.
+		if (expectedRowsRepresentScannedRows(pattern, boundMask, row)) {
+			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
+			double setup = facts == null ? SEEK : facts.setupWork(pattern.physicalMask(boundMask));
+			return setup + pattern.workRowsForBoundMask(boundMask, row.source);
+		}
+		return LmdbNativeAccessFacts.forRow(pattern, row).expectedWork(pattern.physicalMask(boundMask));
+	}
+
 	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask) {
 		LmdbNativeWork quote = pattern.estimateWork(row, boundMask);
 		double rows = patternRowsOut(pattern, row, boundMask);
@@ -405,11 +427,12 @@ record LmdbNativeWork(double low, double high) {
 		int physicalMask = pattern.physicalMask(boundMask);
 		double work;
 		if (pattern.hasDirectEstimateForBoundMask(boundMask, source)
-				&& expectedRowsRepresentScannedRows(pattern, boundMask)) {
+				&& expectedRowsRepresentScannedRows(pattern, boundMask, row)) {
 			work = addExpected(facts == null ? SEEK : facts.setupWork(physicalMask), rows);
 		} else if (facts != null) {
 			// Physical bounds retain the whole pinned source. Planning still uses the selected access's
-			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling.
+			// sampled prefix/fanout expectation rather than the midpoint of that complete-open ceiling. A slot that
+			// an upstream producer may leave unbound widens those bounds and does not change this expectation.
 			work = facts.expectedWork(physicalMask);
 		} else {
 			// With no physical profile, estimate the logical statements API's seek and matching rows.
@@ -427,7 +450,7 @@ record LmdbNativeWork(double low, double high) {
 		return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 	}
 
-	private static boolean expectedRowsRepresentScannedRows(PatternPlan pattern, long boundMask) {
+	private static boolean expectedRowsRepresentScannedRows(PatternPlan pattern, long boundMask, RowState row) {
 		NativeLmdbQuerySource.IndexAccessProfile profile = pattern.accessProfile;
 		if (profile == null) {
 			return true;
@@ -442,7 +465,8 @@ record LmdbNativeWork(double low, double high) {
 		if (pattern.contexts.isFixed()) {
 			mask |= 8;
 		}
-		int prefix = profile.prefixMask(pattern.statementOrder, mask);
+		int prefix = pattern.pricedPrefix(mask, row == null ? null : row.source,
+				row != null && row.encounterOrderRequired);
 		return prefix >= 0 && (mask & ~prefix) == 0;
 	}
 
@@ -713,7 +737,11 @@ record LmdbNativeWork(double low, double high) {
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
 			if (leftJoin.lexicalSharedSlots != null && leftJoin.lexicalProblemSlots == null) {
-				return planning(leftJoin.left, row, boundMask).plus(planning(leftJoin.right, row, boundMask));
+				LmdbNativeWork arms = planning(leftJoin.left, row, boundMask)
+						.plus(planning(leftJoin.right, row, boundMask));
+				return leftJoin.lexicalCondition == null ? arms
+						: arms.plus(exact(planningRows(leftJoin.right, row, boundMask))
+								.times(planningRows(leftJoin.left, row, boundMask)));
 			}
 			long leftMask = leftJoin.leftBoundMask(row, boundMask);
 			LmdbNativeWork left = planning(leftJoin.left, row, leftMask);
@@ -748,6 +776,9 @@ record LmdbNativeWork(double low, double high) {
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
 			return planningChain(ordered.order, ordered.order.length, row, boundMask);
+		}
+		if (plan instanceof NativeValuesFoldPlan guard) {
+			return planning(guard.select(row, boundMask), row, boundMask);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
 			return planning(alias.select(row, boundMask), row, boundMask);

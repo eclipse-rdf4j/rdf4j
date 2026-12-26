@@ -44,7 +44,7 @@ class LmdbOverflowStoreSyncTest {
 
 			File overflowDir = new File(tempDir, "overflow");
 			overflowDir.mkdirs();
-			LmdbSailStore overflow = store.createOverflowStore(overflowDir, false);
+			LmdbSailStore overflow = store.createOverflowStore(overflowDir);
 			try {
 				assertThat(hasEnvFlag(overflow.valueStore(), MDB_NOSYNC)).as("overflow value store").isTrue();
 				assertThat(hasEnvFlag(overflow.getTripleStore(), MDB_NOSYNC)).as("overflow triple store").isTrue();

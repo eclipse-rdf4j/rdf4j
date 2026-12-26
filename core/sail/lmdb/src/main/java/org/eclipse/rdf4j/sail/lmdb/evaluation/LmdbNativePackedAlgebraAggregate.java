@@ -19,7 +19,6 @@ import java.util.List;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.sail.lmdb.factor.FactorProjectionLayout;
 
 /** The ordinary native aggregate state, fed by demand-projected packed bag algebra. */
 final class LmdbNativePackedAlgebraAggregate {
@@ -43,7 +42,9 @@ final class LmdbNativePackedAlgebraAggregate {
 			return true;
 		}
 		for (AggregateSpec aggregate : aggregates) {
-			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
+			if (aggregate.kind == AggKind.GROUP_CONCAT || aggregate.kind == AggKind.CUSTOM
+					|| aggregate.kind == AggKind.SAMPLE
+					|| aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
 				return true;
 			}
 		}
@@ -52,14 +53,52 @@ final class LmdbNativePackedAlgebraAggregate {
 
 	private static List<BindingSet> evaluate(SlotPlan plan, RowState row, int[] groupSlots, AggregateSpec[] aggregates,
 			NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel) throws IOException {
-		if (!LmdbNativeFactorAlgebra.candidate(plan))
+		if (!candidate(plan, row, aggregates)) {
 			return null;
+		}
+		// This admitted aggregate owns its internal dispatch decisions. Include lazy input preparation, draining
+		// and cleanup in the same scope, and retain any enclosing owner's scope when this aggregate finishes.
+		boolean nested = LmdbNativeEvaluationStrategy.enterKernelSubplan();
+		try {
+			return evaluateOwned(plan, row, groupSlots, aggregates, owner, explainTarget, allowParallel);
+		} finally {
+			LmdbNativeEvaluationStrategy.leaveKernelSubplan(nested);
+		}
+	}
+
+	private static List<BindingSet> evaluateOwned(SlotPlan plan, RowState row, int[] groupSlots,
+			AggregateSpec[] aggregates, NativeGroupIteration owner, TupleExpr explainTarget, boolean allowParallel)
+			throws IOException {
+		boolean ordered = requiresOrderedInput(plan, row, aggregates);
+		boolean countOnePass = onePass(plan, row, aggregates);
+		if (!countOnePass && ordered && owner.consumerInput != null) {
+			// This collector declares ordered input before construction, including when the outer COUNT permits a bag.
+			// Requalify the exact lexical alternative before any owned open; the selected graph drives actual
+			// telemetry.
+			LmdbNativeInteriorPlans.Selection lexical = LmdbNativeInteriorPlans.select(owner.consumerInput.original,
+					row, null);
+			owner = owner.withArg(lexical.plan);
+			owner.consumerInput = lexical;
+			owner.consumerRequest = null;
+			plan = lexical.plan;
+			if (!candidate(plan, row, aggregates)) {
+				return null;
+			}
+		}
 		List<BindingSet> results;
-		if (requiresOrderedInput(plan, row, aggregates)) {
-			// Use the original mapping order from the first advance. Only this cursor owns a selected child.
+		OnePassResult completed = null;
+		if (countOnePass) {
+			completed = collectOnePass(plan, row, groupSlots, aggregates, owner);
+			results = completed.rows();
+		} else if (ordered) {
+			// Never speculatively evaluate, then replay, a volatile BIND or a custom aggregate. Its input is
+			// expanded and replayed one logical mapping at a time from the outset. Only this cursor owns a selected
+			// child.
 			results = collect(plan, row, groupSlots, aggregates, owner, true);
 		} else {
-			NativeFilterLease lease = new NativeFilterLease();
+			NativeFilterLease lease = new NativeFilterLease(owner.filterAttempt == null
+					? NativeFilterLease.parentOf(row)
+					: owner.filterAttempt);
 			try {
 				SlotPlan attempt = lease.borrow(plan);
 				results = allowParallel ? LmdbNativePackedMorsels.tryAggregate(attempt, row, groupSlots, aggregates,
@@ -93,18 +132,70 @@ final class LmdbNativePackedAlgebraAggregate {
 				: LmdbNativePackedFtree.AGGREGATE_SERIAL;
 		if (row.runtimePlan != null)
 			row.runtimePlan.activate(tag, new SlotPlan[] { plan });
+		if (completed != null) {
+			LmdbNativeExplain.addCompletedRuntimeCount(explainTarget,
+					"nativeOnePassPackedRegionsOpenedActual", completed.packedRegions());
+		}
 		LmdbNativeExplain.recordExecutionPath(explainTarget, tag);
 		return results;
+	}
+
+	/** COUNT folds are permutation-invariant; every other aggregate retains its existing encounter-order policy. */
+	private static boolean onePass(SlotPlan plan, RowState row, AggregateSpec[] aggregates) {
+		if (LmdbNativeFactorAlgebra.candidate(plan) || row.encounterOrderRequired
+				|| SlotPlan.encounterOrderReplaySafe(plan) || aggregates.length == 0) {
+			return false;
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.kind != AggKind.COUNT) {
+				return false;
+			}
+		}
+		return LmdbNativeFactorAlgebra.onePassCandidate(plan, row);
+	}
+
+	static boolean candidate(SlotPlan plan, RowState row, AggregateSpec[] aggregates) {
+		return LmdbNativeFactorAlgebra.candidate(plan) || onePass(plan, row, aggregates);
+	}
+
+	private record OnePassResult(List<BindingSet> rows, long packedRegions) {
+	}
+
+	private static OnePassResult collectOnePass(SlotPlan plan, RowState row, int[] groupSlots,
+			AggregateSpec[] aggregates, NativeGroupIteration owner) throws IOException {
+		// No projections, marginals, worker siblings, speculative leases or value-driven retry in this route.
+		AggContext context = new AggContext(row.source, owner.strictCompare, false);
+		try (NativeGroupTable table = NativeGroupTable.create(groupSlots, aggregates, context,
+				AggregateDistinctChannels.allHash(aggregates), true, false)) {
+			LmdbNativeFactorAlgebra.OnePass input = LmdbNativeFactorAlgebra.openOnePass(plan, row);
+			long matched = 0L;
+			try (input) {
+				if (owner.consumerInput != null) {
+					owner.consumerInput.opened(row, plan);
+				}
+				while (row.advance(input)) {
+					table.add(row, 1L);
+					if (row.exactValuesMetrics != null && matched != Long.MAX_VALUE) {
+						matched++;
+					}
+				}
+			}
+			// Authority comes from the pinned physical capability, never whether an earlier island emitted a row.
+			input.requireComplete();
+			List<BindingSet> results = table.results(owner, LmdbNativeAttemptMetrics.direct());
+			row.recordExactValuesMatched(matched);
+			return new OnePassResult(results, input.packedRegions);
+		} finally {
+			context.close();
+		}
 	}
 
 	private static List<BindingSet> collect(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, boolean ordered) throws IOException {
 		AggregateSpec[] effective = ordered ? aggregates
-				: LmdbNativeFactorAlgebra.normalizeWeightedCounts(plan, aggregates);
-		if (!ordered && row.exactValuesMetrics == null
-				&& !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
-				&& Arrays.stream(effective).allMatch(spec -> spec.reducer.supportsMarginal()))
-			return collectMarginals(plan, row, groupSlots, effective, owner);
+				: LmdbPackedAggregateDemand.normalizeCounts(aggregates, SlotPlan.assuredMask(plan));
+		if (!ordered && row.exactValuesMetrics == null && LmdbPackedAggregateDemand.supportsMarginals(effective))
+			return collectMarginals(plan, row, groupSlots, effective, owner, branchProducer(owner, plan, row));
 		long demanded = 0L;
 		for (int slot : groupSlots)
 			demanded |= 1L << slot;
@@ -123,7 +214,7 @@ final class LmdbNativePackedAlgebraAggregate {
 			try (RowCursor input = ordered
 					? LmdbNativePackedMorsels.openOrderedScalar(plan, row)
 					: LmdbNativeFactorProjections.openRows(plan, row,
-							LmdbNativeAggregateCompiler.slotsOf(demanded), true)) {
+							LmdbNativeAggregateCompiler.slotsOf(demanded), true, branchProducer(owner, plan, row))) {
 				while (row.advance(input)) {
 					long weight = input instanceof FactorizedRowCursor weighted ? weighted.multiplicity() : 1L;
 					table.add(row, weight);
@@ -139,32 +230,26 @@ final class LmdbNativePackedAlgebraAggregate {
 		}
 	}
 
+	private static LmdbNativeFactorAlgebra.OpenBranch branchProducer(NativeGroupIteration owner, SlotPlan plan,
+			RowState row) {
+		return owner.storedUnion(plan, row) == null ? LmdbNativeFactorAlgebra::open
+				: LmdbNativeFactorAlgebra::flatUnion;
+	}
+
 	/**
 	 * Establish groups, then fold each argument's marginal without enumerating independent sibling arguments. A group's
 	 * membership channels belong to one projection because equal argument demands share a traversal. The producer (and
 	 * every pure BIND in it) advances only once, regardless of the number of aggregate consumers.
 	 */
 	private static List<BindingSet> collectMarginals(SlotPlan plan, RowState row, int[] groupSlots,
-			AggregateSpec[] specs, NativeGroupIteration owner) throws IOException {
-		int[] arguments = new int[specs.length];
-		boolean[] needsWeight = new boolean[specs.length];
-		for (int i = 0; i < specs.length; i++) {
-			arguments[i] = specs[i].slot;
-			needsWeight[i] = specs[i].reducer.weightSensitive;
-		}
-		FactorProjectionLayout layout = new FactorProjectionLayout(groupSlots, arguments, needsWeight);
-		int[][] columns = layout.columns();
+			AggregateSpec[] specs, NativeGroupIteration owner, LmdbNativeFactorAlgebra.OpenBranch branchProducer)
+			throws IOException {
+		var demand = new LmdbPackedAggregateDemand(groupSlots, specs, true, 0L);
+		int[][] columns = demand.columns;
+		boolean[] needsWeight = demand.needsWeight;
 		AggregateDistinctChannels membership = AggregateDistinctChannels.allHash(specs);
-		int[][] updates = new int[layout.size()][];
-		int[][] memberships = new int[layout.size()][];
-		for (int p = 0; p < updates.length; p++) {
-			updates[p] = layout.channels(p);
-			memberships[p] = Arrays.stream(updates[p])
-					.map(i -> membership.specChannels[i])
-					.filter(i -> i >= 0)
-					.distinct()
-					.toArray();
-		}
+		int[][] updates = demand.updates;
+		int[][] memberships = demand.membershipChannels(membership);
 		// The consuming row must not share the producer's trail: one projection may omit variables that another
 		// binds, and its temporary scalar bindings must never constrain a later producer/OPTIONAL/UNION branch.
 		RowState producer = row.fork();
@@ -173,7 +258,7 @@ final class LmdbNativePackedAlgebraAggregate {
 		AggContext context = new AggContext(row.source, owner.strictCompare, true);
 		try (NativeGroupTable table = NativeGroupTable.create(groupSlots, specs, context, membership, true, false);
 				NativeFactorProjections input = LmdbNativeFactorProjections.open(plan, producer, columns,
-						layout.exactWeights())) {
+						demand.exact, branchProducer)) {
 			if (input == null)
 				throw new IllegalStateException("Admitted packed algebra declined marginal transport");
 			while (input.nextBatch()) {

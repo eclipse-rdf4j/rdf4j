@@ -1,0 +1,22 @@
+04:08:58,851 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+04:08:58,852 |-INFO in ch.qos.logback.classic.util.ContextInitializer@6ac4944a - No custom configurators were discovered as a service.
+04:08:58,852 |-INFO in ch.qos.logback.classic.util.ContextInitializer@6ac4944a - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:08:58,852 |-INFO in ch.qos.logback.classic.util.ContextInitializer@6ac4944a - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:08:58,853 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkC/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+04:08:58,870 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+04:08:58,870 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+04:08:58,882 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+04:08:58,885 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@5a772895 - No contradictions in caller extraction instruction were detected
+04:08:58,886 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+04:08:58,886 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+04:08:58,888 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+04:08:58,901 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+04:08:58,901 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+04:08:58,901 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+04:08:58,902 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+04:08:58,902 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+04:08:58,902 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@39fc6b2c - End of configuration.
+04:08:58,902 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@704b2127 - Registering current configuration as safe fallback point
+04:08:58,903 |-INFO in ch.qos.logback.classic.util.ContextInitializer@6ac4944a - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 50 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+NATIVE_PREDICATE_WORKERS_ADMITTED

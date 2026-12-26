@@ -74,6 +74,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.QuerySafetySnapshot;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -81,6 +83,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 
 @Experimental
 abstract class LmdbNativeAggregatePlannerBase {
@@ -135,6 +138,13 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * where a generic island inside a native fragment inside a generic host adds indirection without coverage.
 	 */
 	boolean islandsSuppressed;
+	/** Compiling the demand copy of a sealed projection, whose native step runs only for an empty caller frame. */
+	boolean sealedRowRoot;
+	/**
+	 * Whether the entry mapping of this scope is part of the row that an enclosing EXISTS substitutes. This scope can
+	 * be compiled from a copy without its original parents, so the compiler passes the fact on.
+	 */
+	boolean substitutedEntry;
 	/** Whether this compile produced at least one interior generic island (drives the hybrid plan class). */
 	boolean sawIsland;
 	/**
@@ -336,13 +346,15 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	private int nextAdaptiveFilterId;
+	/** The compiled program is only priced and then dropped: its filters never run, so nothing records outcomes. */
+	boolean compiledForPrice;
 
 	LmdbNativeAggregatePlannerBase(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source) {
 		this.context = context;
 		this.strategy = strategy;
 		this.source = source;
-		this.layout = new NativeSlotLayout(slots, LmdbQueryEvaluationContext.layoutOf(context));
+		this.layout = NativeSlotLayout.forCompilation(slots, LmdbQueryEvaluationContext.layoutOf(context));
 	}
 
 	abstract SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive);
@@ -361,6 +373,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	CopyBinding[] configureExtensionErrorMode(Extension extension, CopyBinding[] copies) {
 		for (CopyBinding copy : copies) {
 			copy.setNullOnError = false;
+			copy.assignment = true;
 		}
 		return copies;
 	}
@@ -429,21 +442,44 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	NativeBooleanFilter recordFilterOutcomes(Filter filter, NativeBooleanFilter delegate) {
-		if (filter == null || strategy.evaluationStatistics() == null) {
+		return recordFilterOutcomes(filter, delegate, filter, true);
+	}
+
+	/** Folding preserves duplicate-insensitive results, not the eliminated join's row population. */
+	NativeBooleanFilter recordFoldedValuesFilterOutcomes(Filter surface, NativeBooleanFilter delegate, Filter origin) {
+		return recordFilterOutcomes(surface, delegate, origin, false);
+	}
+
+	private NativeBooleanFilter recordFilterOutcomes(Filter surface, NativeBooleanFilter delegate, Filter origin,
+			boolean logicalInputPopulation) {
+		if (surface == null || strategy.evaluationStatistics() == null) {
 			return delegate;
 		}
-		return new RecordingNativeBooleanFilter(delegate, filter, strategy.evaluationStatistics(),
-				AdaptiveFilterMetadata.forFilter(nextAdaptiveFilterId++, filter));
+		requiresExecutionContext = true;
+		return new RecordingNativeBooleanFilter(delegate, surface, strategy.evaluationStatistics(),
+				AdaptiveFilterMetadata.forFilter(nextAdaptiveFilterId++, surface),
+				compiledForPrice ? null : strategy.prepareFilterOutcomeFeedback(surface, origin),
+				logicalInputPopulation);
+	}
+
+	/** A diagnostic surface only: the folded recorder separately withholds logical completion. */
+	Filter feedbackFilterForValuesFold(Filter filter) {
+		return feedbackFilterForValuesInput(filter.getArg().clone(), filter);
 	}
 
 	Filter feedbackFilterForValuesFold(TupleExpr dataExpr, Filter valuesFilter) {
-		Filter feedback = new Filter(new Join(dataExpr.clone(), valuesFilter.getArg().clone()),
-				valuesFilter.getCondition().clone());
+		return feedbackFilterForValuesInput(new Join(dataExpr.clone(), valuesFilter.getArg().clone()), valuesFilter);
+	}
+
+	private Filter feedbackFilterForValuesInput(TupleExpr input, Filter valuesFilter) {
+		Filter feedback = new Filter(input, valuesFilter.getCondition().clone());
 		feedback.setConditionBindingScope(FilterBindingScope.resolve(valuesFilter));
+		PlanningGraphDomains.compose(feedback.getArg());
+		PlanningGraphDomains.compose(feedback);
 		return feedback;
 	}
 
-	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root) {
+	static Set<String> wellDesignedOptionalOnlyNames(TupleExpr root) {
 		return wellDesignedOptionalOnlyNames(root, java.util.Collections.emptySet());
 	}
 
@@ -471,7 +507,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return violators;
 	}
 
-	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
+	static Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
 		if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_WELL_DESIGNED_CHECK, "true"))) {
 			return Set.of();
 		}
@@ -499,7 +535,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** All LeftJoins of the tree except those a null-rejecting filter turns into effective inner joins. */
-	private List<LeftJoin> candidateLeftJoins(TupleExpr root) {
+	private static List<LeftJoin> candidateLeftJoins(TupleExpr root) {
 		Set<LeftJoin> nullRejected = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -532,7 +568,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return leftJoins;
 	}
 
-	Set<String> leftJoinOptionalOnlyNames(LeftJoin leftJoin) {
+	static Set<String> leftJoinOptionalOnlyNames(LeftJoin leftJoin) {
 		Set<String> rightNames = bindingAndExtensionNames(leftJoin.getRightArg());
 		if (leftJoin.hasCondition()) {
 			rightNames.addAll(VarNameCollector.process(leftJoin.getCondition()));
@@ -542,7 +578,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return optionalOnly;
 	}
 
-	Set<String> bindingAndExtensionNames(TupleExpr expression) {
+	static Set<String> bindingAndExtensionNames(TupleExpr expression) {
 		java.util.HashSet<String> names = new java.util.HashSet<>(VarNameCollector.process(expression));
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -554,7 +590,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return names;
 	}
 
-	Map<String, String> plainAliases(TupleExpr expression) {
+	static Map<String, String> plainAliases(TupleExpr expression) {
 		Map<String, String> aliases = new HashMap<>();
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -568,7 +604,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return aliases;
 	}
 
-	Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded) {
+	static Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded) {
 		java.util.HashSet<String> names = new java.util.HashSet<>();
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -643,7 +679,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 						Value value = binding.getValue();
 						long id = idOf(value, layout.positionMask(binding.getName()));
 						boolean unknown = id == UNKNOWN;
-						boolean unsafeEligible = !unknown && !termProbeSafeId(id, value)
+						boolean unsafeEligible = !unknown && !valuesProbeSafeId(id, value)
 								&& !patternOrCopyVars.contains(binding.getName());
 						if (unknown && !termSafeAbsenceProof(value)
 								&& patternOrCopyVars.contains(binding.getName())) {
@@ -672,6 +708,23 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 */
 	static boolean termProbeSafeId(long id, Value value) {
 		return id != UNKNOWN && termSafeAbsenceProof(value);
+	}
+
+	/**
+	 * Whether this known id can stand for the VALUES cell {@code value} in the plan. Besides the ids that are safe in
+	 * every store ({@link #termProbeSafeId}), a language-tagged literal has exactly one id in a store that writes
+	 * canonical language tags. The canonical spelling of an ASCII tag is its lower case, so the cell must be spelled
+	 * that way too: the id then resolves to the very term the query wrote. Any other tag keeps the guarded path.
+	 */
+	boolean valuesProbeSafeId(long id, Value value) {
+		if (termProbeSafeId(id, value)) {
+			return true;
+		}
+		return id != UNKNOWN && value instanceof Literal literal && source.idSpace() instanceof ValueStore store
+				&& store.usesCanonicalLanguageTags()
+				&& literal.getLanguage()
+						.filter(tag -> tag.chars().allMatch(unit -> unit <= 0x7F && (unit < 'A' || unit > 'Z')))
+						.isPresent();
 	}
 
 	/**
@@ -1266,7 +1319,60 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	ContextConstraint compileContextConstraint(StatementPattern sp, Dataset dataset) {
+		Var contextVar = sp.getContextVar();
+		Set<Resource> graphs = selectedContextGraphs(sp.getScope(), dataset);
+		if (contextVar != null && contextVar.hasValue() && graphs != null) {
+			Value value = contextVar.getValue();
+			// Dataset membership is over the original RDF graph name, before any default-context conversion.
+			if (!(value instanceof Resource) || !(value.isIRI() || value.isBNode()) || !graphs.contains(value)) {
+				return ContextConstraint.EMPTY;
+			}
+			// A selected member is sent to getStatements as its original graph name, including either NIL IRI.
+			long id = idOf(value, ValuePosition.CONTEXT);
+			return id == UNKNOWN ? ContextConstraint.EMPTY : new ContextConstraint(new long[] { id });
+		}
 		return compileContextConstraint(sp.getScope(), dataset);
+	}
+
+	/** A nonempty original selected set, or null when store-default/active-graph selection applies. */
+	private Set<Resource> selectedContextGraphs(Scope scope, Dataset dataset) {
+		if (dataset == null || context.getActiveGraph() != null && scope == Scope.DEFAULT_CONTEXTS) {
+			return null;
+		}
+		Set<Resource> graphs = scope == Scope.DEFAULT_CONTEXTS ? dataset.getDefaultGraphResources()
+				: dataset.getNamedGraphResources();
+		return graphs == null || graphs.isEmpty() ? null : graphs;
+	}
+
+	/** Keep the existing output/entry role while probing the selected member's original physical graph name. */
+	Term selectedContextTerm(StatementPattern pattern, Term term) {
+		Var variable = pattern.getContextVar();
+		if (term == null || variable == null || !variable.hasValue()
+				|| selectedContextGraphs(pattern.getScope(), context.getDataset()) == null) {
+			return term;
+		}
+		long id = idOf(variable.getValue(), ValuePosition.CONTEXT);
+		return id == UNKNOWN ? null : term.withConstant(id);
+	}
+
+	/** A selected fixed graph keeps its physical lookup and named producer independently. */
+	Term compileStatementContextTerm(StatementPattern pattern) {
+		Var variable = pattern.getContextVar();
+		if (variable != null && variable.hasValue()
+				&& selectedContextGraphs(pattern.getScope(), context.getDataset()) != null) {
+			if (!validValueForField(variable.getValue(), NativePatternField.CONTEXT)) {
+				return null;
+			}
+			if (!variable.isConstant()) {
+				layout.patternPosition(variable.getName(), 1 << NativePatternField.CONTEXT.ordinal());
+			}
+			long id = idOf(variable.getValue(), ValuePosition.CONTEXT);
+			if (id == UNKNOWN) {
+				return null;
+			}
+			return fixedPatternTerm(variable, id);
+		}
+		return compileTerm(variable, NativePatternField.CONTEXT);
 	}
 
 	ContextConstraint compileContextConstraint(Scope scope, Dataset dataset) {
@@ -1313,16 +1419,29 @@ abstract class LmdbNativeAggregatePlannerBase {
 					continue;
 				}
 			}
-			ids[size++] = id;
+			// Several default-graph aliases (and an explicit null) select the same physical graph, which is scanned
+			// once.
+			if (!containsId(ids, size, id)) {
+				ids[size++] = id;
+			}
 		}
 		return size == 0 ? ContextConstraint.EMPTY : new ContextConstraint(Arrays.copyOf(ids, size));
+	}
+
+	private static boolean containsId(long[] ids, int size, long id) {
+		for (int i = 0; i < size; i++) {
+			if (ids[i] == id) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	Term compileTerm(Var var, NativePatternField field) {
 		if (var == null) {
 			return Term.unbound();
 		}
-		if (!var.isConstant() && (!var.hasValue() || !var.isAnonymous())) {
+		if (!var.isConstant()) {
 			layout.patternPosition(var.getName(), 1 << field.ordinal());
 		}
 		if (var.hasValue()) {
@@ -1337,19 +1456,22 @@ abstract class LmdbNativeAggregatePlannerBase {
 			if (id == UNKNOWN) {
 				return null;
 			}
-			if (var.isAnonymous()) {
-				return Term.constant(id);
-			}
-			// a named var carrying an optimizer-assigned value (e.g. an inlined prepared-query binding)
-			// must both constrain the scan and still emit the binding under its name, exactly like the
-			// generic engine; compiling it as a bare constant would make the name invisible to filters
-			// and drop it from result rows
-			return Term.constantSlot(slot(var.getName()), id);
+			return fixedPatternTerm(var, id);
 		}
 		if (var.isConstant()) {
-			return Term.unbound();
+			return Term.inputSlot(slot(var.getName()));
 		}
 		return Term.slot(slot(var.getName()));
+	}
+
+	private Term fixedPatternTerm(Var var, long id) {
+		if (var.isConstant()) {
+			return Term.constant(id);
+		}
+		// An API substitution proves equality even if a sibling now produces this slot first.
+		// A model fixed-value producer preserves an earlier mapping while probing its own fixed field.
+		int outputSlot = slot(var.getName());
+		return var.hasApiInputOrigin() ? Term.constantSlot(outputSlot, id) : Term.fixedValueSlot(outputSlot, id);
 	}
 
 	/**
@@ -1376,8 +1498,18 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return island(expr, restrictTo, false);
 	}
 
+	/** Whether the entry mapping of the node's scope is part of the row that an enclosing EXISTS substitutes. */
+	boolean entrySubstituted(TupleExpr node) {
+		return substitutedEntry || BindingScopeAnalysis.isPartOfSubQuery(node);
+	}
+
 	private SlotPlan island(TupleExpr expr, Set<String> restrictTo, boolean serviceJoinOperand) {
 		if (!islandsEnabled || islandsSuppressed) {
+			return null;
+		}
+		if (entrySubstituted(expr) && NativeSubstitutedRowStep.containsSubSelectWithOwnInput(expr)) {
+			// The input of an island mixes the substituted row with the rows of its siblings, which a sub-select must
+			// not see. The ordinary evaluator owns an EXISTS as a whole when the row can change its sub-select.
 			return null;
 		}
 		Set<String> names = expr.getBindingNames();
@@ -1408,7 +1540,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		varNames.addAll(names);
 		return new GenericEvalPlan(GenericSubplanDescriptor.create(expr, strategy), expr.getClass().getSimpleName(),
 				outSlots,
-				outNames, varNames, strategy, context, serviceJoinOperand);
+				outNames, varNames, strategy, context, serviceJoinOperand, entrySubstituted(expr));
 	}
 
 	/** {@code compileTuple} with the island fallback at a decline (M-A1b). */

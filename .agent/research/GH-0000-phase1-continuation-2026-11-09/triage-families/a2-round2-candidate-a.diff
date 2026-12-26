@@ -1,0 +1,42 @@
+--- core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java	2026-11-06 07:46:46
++++ core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java	2026-11-16 11:45:48
+@@ -660,9 +660,38 @@
+ 
+ 	private static boolean references(TupleExpr expr, String variable) {
+ 		var observed = org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.tupleBindingObservationDomain(expr);
+-		return !observed.known() || expr.getBindingNames().contains(variable) || observed.names().contains(variable);
++		if (!observed.known()) {
++			return referencesDespiteLmdbConstants(expr, variable);
++		}
++		return expr.getBindingNames().contains(variable) || observed.names().contains(variable);
+ 	}
+ 
++	/**
++	 * The generic analysis cannot prove a pattern whose constants are {@code LmdbValueVar} (not Var itself; an exact-class table
++	 * miss, and the class is package-private to the sail so it is recognised by being a constant Var with a value). Such a constant carries a value and is never a binding name, so decide from the pattern's own variables;
++	 * anything else that is unknown still counts as referencing.
++	 */
++	private static boolean referencesDespiteLmdbConstants(TupleExpr expr, String variable) {
++		if (expr instanceof Join join) {
++			return references(join.getLeftArg(), variable) || references(join.getRightArg(), variable);
++		}
++		if (expr instanceof org.eclipse.rdf4j.query.algebra.StatementPattern pattern) {
++			for (Var var : pattern.getVarList()) {
++				if (var == null) {
++					continue;
++				}
++				if (var.hasValue() && var.isConstant()) {
++					continue;
++				}
++				if (var.getClass() != Var.class || variable.equals(var.getName())) {
++					return true;
++				}
++			}
++			return false;
++		}
++		return true;
++	}
++
+ 	private DomainDrivenPlan compileFoldingValues(TupleExpr expr, ValuesLeaf leaf, BindingSetAssignment values,
+ 			String valuesVariable, IdentityHashMap<Filter, FoldedValueSet> folds, FoldedValueSet wrapperFold,
+ 			boolean[] wrapperPushed, boolean duplicateInsensitive) {

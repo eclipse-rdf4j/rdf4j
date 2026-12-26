@@ -39,6 +39,8 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
@@ -51,7 +53,8 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 /** Immutable projected native ids that materialize RDF values only when a caller reads a binding. */
 @Experimental
 @InternalUseOnly
-public final class NativeProjectedBindingSet extends AbstractBindingSet implements Utf8BindingSet {
+public final class NativeProjectedBindingSet extends AbstractBindingSet
+		implements BindingSetOrigin.ReadOnlyCarrier, GraphFrameBindings.Carrier, Utf8BindingSet {
 
 	/** Serial form of detached Sail results before the addition of compact snapshot metadata. */
 	@Serial
@@ -76,6 +79,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	private transient MapBindingSet.CompactLayout snapshotLayout;
 	final int size;
 	Set<String> bindingNames;
+	private final NativeRowProvenance provenance;
 	private transient boolean fullyCaptured;
 	private Term[] utf8;
 	private transient boolean hasCapturedValue;
@@ -95,6 +99,12 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	}
 
 	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row) {
+		this(source, layout, row, NativeRowProvenance.EMPTY);
+	}
+
+	NativeProjectedBindingSet(NativeLmdbQuerySource source, ProjectionLayout layout, long[] row,
+			NativeRowProvenance provenance) {
+		this.provenance = provenance;
 		this.source = source;
 		this.names = layout.names;
 		this.positionMasks = layout.positionMasks;
@@ -110,6 +120,21 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 		}
 		this.size = bound;
 		CREATED.increment();
+	}
+
+	@Override
+	public BindingSetOrigin getBindingSetOrigin() {
+		return provenance.origin;
+	}
+
+	@Override
+	public boolean isBindingSetOriginTracked() {
+		return provenance.tracked;
+	}
+
+	@Override
+	public GraphFrameBindings getGraphFrameBindings() {
+		return provenance.graphs;
 	}
 
 	private static int indexOf(String[] names, int length, String name) {
@@ -170,6 +195,14 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 					? new ProjectionLayout(names, sourceSlots, null, uniqueMasks)
 					: new ProjectionLayout(Arrays.copyOf(uniqueNames, uniqueCount), sourceSlots, targets,
 							Arrays.copyOf(uniqueMasks, uniqueCount));
+		}
+
+		/** Linear layout construction when the owning compiler has already proved unique target names. */
+		static ProjectionLayout uniqueTargets(String[] names, int[] sourceSlots, int[] positionMasks) {
+			if (names.length != sourceSlots.length || names.length != positionMasks.length) {
+				throw new IllegalArgumentException("projection metadata lengths differ");
+			}
+			return new ProjectionLayout(names, sourceSlots, null, positionMasks.clone());
 		}
 
 		void copyIds(long[] row, long[] ids) {

@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -113,8 +114,8 @@ public class LmdbNativePackedSortTest {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
 					.contains("NativeRows")
-					.contains("orderSlots=[")
-					.doesNotContain("orderSlots=[]");
+					// the ordered row step carries the sort; the separate leaf row steps of the OPTIONAL arm do not
+					.containsPattern("orderSlots=\\[\\?");
 		}
 		List<String> generic = rowsWithProperty(NATIVE_FLAG, "false", query);
 		resetCounters();
@@ -178,7 +179,11 @@ public class LmdbNativePackedSortTest {
 		String query = query(" LIMIT 100001");
 		List<String> generic = rowsWithProperty(NATIVE_FLAG, "false", query);
 		resetCounters();
-		List<String> nativeRows = rowsWithProperty(NativeSpillSort.MAX_BYTES_PROPERTY, "256", query);
+		// Unforced, the measured selector currently picks orderedFullSort for this shape (the 500 stored rows are far
+		// below the declared limit), so the strategy is forced: the property is that the bounded top-K stays
+		// admitted and bounded above the legacy 100000 cliff.
+		List<String> nativeRows = rowsWithProperty(NativeSpillSort.MAX_BYTES_PROPERTY, "256", query,
+				LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 
 		assertThat(nativeRows).isEqualTo(generic);
 		assertThat(NativeSortBuffer.TOP_K_CANDIDATES.get()).isEqualTo(500L);
@@ -390,12 +395,20 @@ public class LmdbNativePackedSortTest {
 	}
 
 	private List<String> rowsWithProperty(String property, String value, String query) {
+		return rowsWithProperty(property, value, query, null);
+	}
+
+	private List<String> rowsWithProperty(String property, String value, String query, String forcedStrategy) {
 		String previous = System.getProperty(property);
 		try {
 			System.setProperty(property, value);
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				List<String> rows = new ArrayList<>();
-				for (BindingSet row : QueryResults.asList(connection.prepareTupleQuery(query).evaluate())) {
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				if (forcedStrategy != null) {
+					prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
+				}
+				for (BindingSet row : QueryResults.asList(prepared.evaluate())) {
 					rows.add(row.getBindingNames()
 							.stream()
 							.sorted()

@@ -1,0 +1,30 @@
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeFactorizedTailAggregationTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeFactorizedTailAggregationTest.java
+@@ -138,7 +138,15 @@
+ 			SailTupleQuery preparedQuery = (SailTupleQuery) conn.prepareTupleQuery(query);
+ 			preparedQuery.setForcedLmdbExecutionStrategy(forcedStrategy);
+ 			List<BindingSet> result = QueryResults.asList(preparedQuery.evaluate());
+-			return result.stream().map(Object::toString).sorted().collect(Collectors.toList());
++			// binding-name order inside a row is a property of the BindingSet's backing map, not of the result
++			return result.stream()
++					.map(row -> row.getBindingNames()
++							.stream()
++							.sorted()
++							.map(name -> name + "=" + row.getValue(name))
++							.collect(Collectors.joining(";", "[", "]")))
++					.sorted()
++					.collect(Collectors.toList());
+ 		}
+ 	}
+ 
+--- a/core/sail/lmdb/src/test/resources/lmdb-native/sealed-shape-matrix.tsv
++++ b/core/sail/lmdb/src/test/resources/lmdb-native/sealed-shape-matrix.tsv
+@@ -85,7 +85,7 @@
+ subselect: ordered slice	sealed	
+ subselect: with an optional inside	sealed	
+ subselect: inside an optional	refused	PLAN_OPTIONAL
+-subselect: alias projection	refused	PLAN_NODE_CLASS:GenericEvalPlan
++subselect: alias projection	sealed	
+ subselect: a hidden inner variable shares an outer name	sealed	
+ subselect: computed projection that can fail	sealed	
+ subselect: aggregate	refused	NODE_CLASS:Group

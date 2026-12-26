@@ -112,9 +112,14 @@ config.setForceSync(true);
 config.setAutoGrow(false);
 // persist value hash codes across restarts, disabled by default
 config.setValueHashCacheEnabled(true);
-// enable optional query optimizations and sketch-based join estimation, both disabled by default
+// disable the predicate guarantee index, enabled by default
+config.setPredicateGuaranteeIndexEnabled(false);
+// disable automatic predicate guarantee rebuilds on startup, enabled by default
+config.setPredicateGuaranteeIndexAutoRebuild(false);
+// exclude selected predicates from predicate guarantee tracking
+config.setPredicateGuaranteeExcludedPredicates("http://example.com/vocab/volatilePredicate");
+// enable optional query optimizations, disabled by default
 config.setExperimentalQueryOptimizations(true);
-config.setSketchEstimatorEnabled(true);
 // set maximum size of value db to 1 GiB
 
 config.setValueDBSize(1_073_741_824L);
@@ -165,19 +170,63 @@ When enabled, LMDB writes a `hashes.dat.integrity` sidecar on clean shutdown and
 next startup if that integrity metadata validates. Invalid or stale hash cache files are discarded automatically and
 the store falls back to recomputing hashes lazily.
 
-Sketch-based join estimation is disabled by default. To enable it, set
-both `LmdbStoreConfig.setExperimentalQueryOptimizations(true)` and
-`LmdbStoreConfig.setSketchEstimatorEnabled(true)` when creating the store. Repository configuration files can enable it
-with both `http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled` and
-`config:sail.experimentalQueryOptimizations` set to `true`.
+### Predicate guarantee index
+
+The predicate guarantee index is enabled by default. It records, per predicate, whether all known object values have
+the same RDF term domain, for example only IRIs or only literals. The LMDB query planner can use that guarantee to
+avoid work for statement patterns whose object position is known to be incompatible with the predicate's object
+domain.
+
+The index is maintained during normal writes and is rebuilt on startup when the stored index metadata is missing,
+stale, or uses different exclusion settings. Automatic startup rebuilds are enabled by default. Disabling automatic
+rebuilds keeps startup predictable for large stores, but LMDB will only use the predicate guarantee index if the
+stored metadata is current. If the metadata is stale and rebuilds are disabled, the store ignores the index until it
+is rebuilt by starting with automatic rebuilds enabled again.
+
+Predicate guarantees are stored in LMDB for persistence and also loaded into an in-memory copy when the store starts.
+Query planning reads the in-memory copy rather than relying on the operating system to keep the LMDB mmap pages hot.
+Every committed guarantee write updates both the persisted record and the in-memory copy together, so the planner does
+not observe a heap/disk mismatch during normal operation.
+
+Use `LmdbStoreConfig.setPredicateGuaranteeIndexEnabled(false)` to disable the feature completely. When disabled,
+LMDB neither records new predicate guarantees nor reads existing ones.
+
+Use `LmdbStoreConfig.setPredicateGuaranteeIndexAutoRebuild(false)` to keep the feature available while preventing
+startup from rebuilding missing or stale guarantee data.
+
+Use `LmdbStoreConfig.setPredicateGuaranteeExcludedPredicates(...)` to skip selected predicates. The value is a comma
+or whitespace separated list of predicate IRIs. IRIs may be written either as plain strings or wrapped in angle
+brackets. Excluded predicates are not recorded, are not used for planning, and changing the exclusion list changes
+the metadata version so that automatic rebuilds refresh the remaining guarantees.
+
+### Frontier statistics
+
+LMDB uses Frontier statistics for cardinality and join costing when a current statistics generation
+covers the query's snapshot. LMDB can use page and index evidence while Frontier statistics are
+being built or are unavailable.
+
+The default mode is `FrontierEstimatorMode.AUTHORITATIVE`. Choose `SHADOW` to collect statistics
+without using them for plan selection, or `OFF` to disable Frontier:
+
+```java
+config.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+```
+
+In an RDF repository configuration, set the mode using
+`http://rdf4j.org/config/sail/lmdb#frontierEstimatorMode`:
 
 ```turtle
 @prefix lmdb: <http://rdf4j.org/config/sail/lmdb#> .
-@prefix config: <tag:rdf4j.org,2023:config/> .
 
-[] lmdb:sketchEstimatorEnabled true ;
-   config:sail.experimentalQueryOptimizations true .
+[] lmdb:frontierEstimatorMode "off" .
 ```
+
+Existing configurations with `lmdb:sketchEstimatorEnabled` or the old sketch size and throttle
+predicates can still be opened. Those settings are ignored. Use the Frontier mode, synopsis
+budget, and heap budget settings to configure the current statistics provider.
+
+LMDB ignores files left behind by the retired estimator. Opening and updating a repository
+leaves those files in place. Frontier builds its own statistics from the store.
 
 ## Dictionary value cleanup
 
@@ -396,9 +445,8 @@ reference-count reconstruction, value reclamation, retirement recovery and map g
 retain bounded startup authority. Current-format stores can also use native clean metadata when the optional preparation
 sidecar is missing: startup checks known database names, manifests and statistics rather than traversing stored RDF values.
 Dirty or stale native integrity metadata, unknown writers, invalid formats and real pending reclamation or retirement work
-trigger the required validation or recovery. A reusable free-ID pool alone does not require recovery. Explicitly enabled
-experimental value-overlay, sketch-estimator and
-direct-adjacency caches retain their separate startup build behavior; the standalone defaults leave them disabled.
+trigger the required validation or recovery. A reusable free-ID pool alone does not require recovery.
+Value-overlay, direct-adjacency, and Frontier statistics retain their separate startup policies.
 
 For the Java bulk-loader API, repository configuration remains application-owned. Its
 `preparedGenerationWriter` callback receives the private directory and effective `LmdbStoreConfig`, so application
@@ -409,7 +457,7 @@ metadata must be restarted from their inputs using a new workspace.
 
 A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
-accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
+derived statistics are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
 into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
 
 Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that

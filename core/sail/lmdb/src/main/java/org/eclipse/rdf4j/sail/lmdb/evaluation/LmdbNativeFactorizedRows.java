@@ -62,6 +62,14 @@ interface FlatRowCursor extends AutoCloseable {
 
 	long enumMatches(int i);
 
+	/** A materialized run can cache its smallest visible tuple for this flat cursor's projected ORDER contract. */
+	default int minimumTuple(int branch) {
+		return -1;
+	}
+
+	default void rememberMinimumTuple(int branch, int entry) {
+	}
+
 	@Override
 	void close();
 }
@@ -287,6 +295,84 @@ final class LmdbNativeFactorizedRows {
 		return split == null ? derived.order.length : plannedFlatCount(split, requiredPrefixMask, minimumFlatCount);
 	}
 
+	/** The same split the flat cursor will execute, with no result buffers, memo arena or consumer preparation. */
+	record OrderedShape(MultiJoinPlan.OrderedPlan order, int prefixLength, LmdbNativeCostVectors.BranchRole[] roles) {
+		int width(int sortWidth) {
+			int width = sortWidth + 1;
+			for (var role : roles) {
+				if (role == LmdbNativeCostVectors.BranchRole.ENUM) {
+					width += 2;
+				}
+			}
+			return width;
+		}
+
+		LmdbNativeCostVector cost(RowState row, long emitCap, double outputs, boolean sealed, boolean heap) {
+			var vector = LmdbNativeCostVectors.orderedFactorized(order.order, prefixLength, roles, Double.NaN, row,
+					row.boundMask(), emitCap, outputs, heap);
+			double emitted = emitCap == Long.MAX_VALUE ? outputs : Math.min(emitCap, outputs);
+			var extra = LmdbNativeCostVector.builder()
+					.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0d, emitted,
+							LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			if (sealed && java.util.Arrays.asList(roles).contains(LmdbNativeCostVectors.BranchRole.ENUM)) {
+				// Each retained header is ranked by its smallest visible expansion. Bounded sorting may consume
+				// the eligible tail runs once per prefix to establish that minimum, then sort surviving expansions.
+				// Unbounded sorting needs the complete expanded tie ordering without the minimum search.
+				var facts = LmdbNativeFanOutFacts.forFactorized(order.order, order.order.length, prefixLength, row,
+						row.boundMask(), Double.NaN);
+				double ties = 0d;
+				if (heap) {
+					for (int branch = 0; branch < roles.length; branch++) {
+						if (roles[branch] == LmdbNativeCostVectors.BranchRole.ENUM) {
+							var depth = facts.depth(prefixLength + branch);
+							// The first two encounters may read a transient run before promotion to the per-key branch
+							// memo.
+							double runs = Math.min(depth.prefixRows(), 2d * depth.distinctKeys());
+							double visits = runs * depth.rowsPerKey();
+							ties += Double.isNaN(visits) ? outputs : visits;
+						}
+					}
+				}
+				double headers = facts.prefixRowsAfterPrefix();
+				double expandedFraction = heap && Double.isFinite(headers) && headers > 0d
+						? Math.min(1d, emitCap / headers)
+						: 1d;
+				double expansion = emitCap == 1 ? 0d : outputs * expandedFraction;
+				double comparisons = expansion * Math.log(Math.max(2d, heap ? Math.min(emitCap, expansion) : expansion))
+						/ Math.log(2d);
+				extra.add(LmdbNativeCostVector.Feature.INTERPRETED_ROW, 0d,
+						Math.min(Double.MAX_VALUE, ties + expansion),
+						LmdbNativeCostQuote.UNBOUNDED_COUNT);
+				extra.add(LmdbNativeCostVector.Feature.SORT_N_LOG2_N, 0d, Math.min(Double.MAX_VALUE, comparisons),
+						LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			}
+			return vector.plus(extra.build());
+		}
+	}
+
+	static OrderedShape orderedShape(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, long bound,
+			long requiredPrefix, int[] outputs) {
+		var split = analyzeSplit(plan, order, bound);
+		if (split == null) {
+			return null;
+		}
+		int prefix = plannedFlatCount(split, requiredPrefix, 0);
+		if (prefix == order.order.length) {
+			return null;
+		}
+		long projected = outputMask(outputs);
+		var roles = new LmdbNativeCostVectors.BranchRole[order.order.length - prefix];
+		for (int depth = prefix; depth < order.order.length; depth++) {
+			if ((split.fresh[depth] & requiredPrefix) != 0L) {
+				return null;
+			}
+			roles[depth - prefix] = (split.fresh[depth] & projected) == 0L
+					? LmdbNativeCostVectors.BranchRole.COUNT
+					: LmdbNativeCostVectors.BranchRole.ENUM;
+		}
+		return new OrderedShape(order, prefix, roles);
+	}
+
 	private static int plannedFlatCount(Split split, long requiredPrefixMask, int minimumFlatCount) {
 		int n = split.fresh.length;
 		int flatCount = Math.max(split.flatCount, minimumFlatCount);
@@ -490,12 +576,21 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		/**
-		 * Distinct-key estimate for the enumerated side: the sampled per-predicate figure when the source has one, else
-		 * the pattern estimate divided by the mean fan-out, else NaN (no cap — pricing falls back to the flat
-		 * estimate).
+		 * Expected key visits for the keys-only cursor. A sampled endpoint count says nothing about whether this reader
+		 * has an enumerable predicate directory; in that case the ordinary prefix enumerates its raw rows.
 		 */
 		double distinctKeyEstimate(RowState row) {
 			long predicate = pattern.p.lookup(row.slots);
+			if (!row.source.mayHavePredicateKeyDirectory(predicate, bySubject)) {
+				return Double.NaN;
+			}
+			var exact = row.source.flatPredicateKeyRuns(predicate, bySubject);
+			if (exact.isEmpty()) {
+				exact = row.source.adjacencyKeyDomainCardinality(predicate, bySubject);
+			}
+			if (exact.isPresent()) {
+				return exact.getAsLong();
+			}
 			java.util.OptionalDouble keys = row.source.distinctFanOutKeys(predicate, bySubject);
 			if (keys.isPresent()) {
 				return keys.getAsDouble();
@@ -799,6 +894,49 @@ final class LmdbNativeFactorizedRows {
 		}
 	}
 
+	/**
+	 * The tail branch that decides this plan's only filter exactly once per row of that filter's own input population,
+	 * or -1. One filter in the plan, none in front of the tail; it sits on an ENUM branch that no lexical producer
+	 * shortcuts, and every branch ordered before it is a COUNT branch, which multiplies the rows the filter sees (a
+	 * decision is exact only while that count is one; otherwise the input is left incomplete). Branches after it cannot
+	 * change what the filter sees. Every other shape keeps treating its filters as opaque, so the lease publishes
+	 * nothing.
+	 */
+	private int certifiedBranch() {
+		if (plan.filters.length != 1 || prefixOnlyTailFilters.length != 0) {
+			return -1;
+		}
+		int found = -1;
+		for (int i = 0; i < branches.length; i++) {
+			TailBranch branch = branches[i];
+			if (branch.filters.length > 0) {
+				if (found >= 0 || branch.filters.length != 1 || branch.role != ROLE_ENUM || branch.lexical != null) {
+					return -1;
+				}
+				found = i;
+			} else if (found < 0 && branch.role != ROLE_COUNT) {
+				return -1;
+			}
+		}
+		return found;
+	}
+
+	void openCertifiedInputs(RowState row) throws IOException {
+		int certified = certifiedBranch();
+		if (certified >= 0) {
+			branches[certified].openCertifiedInput(row);
+		}
+	}
+
+	/** The flat prefix ended on its own: every row of the filter's input has been decided. */
+	void certifiedInputsExhausted(RowState row) {
+		if (!row.cancellation.isCancellationRequested()) {
+			for (TailBranch branch : branches) {
+				branch.certifiedInputExhausted();
+			}
+		}
+	}
+
 	FactorizedRowCursor open(RowState row) throws IOException {
 		return new Cursor(this, row, openPrefix(row));
 	}
@@ -908,10 +1046,11 @@ final class LmdbNativeFactorizedRows {
 		boolean adaptiveSuffixFailed;
 		boolean closed;
 
-		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) {
+		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) throws IOException {
 			this.owner = owner;
 			this.row = row;
 			this.prefix = prefix;
+			owner.openCertifiedInputs(row);
 		}
 
 		@Override
@@ -940,6 +1079,7 @@ final class LmdbNativeFactorizedRows {
 					enumActive = false;
 				}
 				if (!prefix.next()) {
+					owner.certifiedInputsExhausted(row);
 					close();
 					if (!sawRefusal || sawOptimizedPrefix) {
 						owner.recordEngagement();
@@ -955,6 +1095,7 @@ final class LmdbNativeFactorizedRows {
 				multiplicity = 1L;
 				enumCount = 0;
 				for (TailBranch branch : owner.branches) {
+					branch.decisionWeight = multiplicity;
 					TailResult result = branch.result(row, owner);
 					if (result == TailResult.REFUSED) {
 						clearEnumSlots();
@@ -1167,10 +1308,11 @@ final class LmdbNativeFactorizedRows {
 		int enumCount;
 		boolean closed;
 
-		FlatCursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) {
+		FlatCursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) throws IOException {
 			this.owner = owner;
 			this.row = row;
 			this.prefix = prefix;
+			owner.openCertifiedInputs(row);
 		}
 
 		@Override
@@ -1187,6 +1329,7 @@ final class LmdbNativeFactorizedRows {
 				multiplicity = 1L;
 				enumCount = 0;
 				for (TailBranch branch : owner.branches) {
+					branch.decisionWeight = multiplicity;
 					TailResult result = branch.result(row, owner);
 					if (result == TailResult.REFUSED) {
 						throw new EnumMaterializationRefused();
@@ -1209,6 +1352,7 @@ final class LmdbNativeFactorizedRows {
 				}
 				return true;
 			}
+			owner.certifiedInputsExhausted(row);
 			close();
 			return false;
 		}
@@ -1236,6 +1380,16 @@ final class LmdbNativeFactorizedRows {
 		@Override
 		public long enumMatches(int i) {
 			return owner.enumResults[i].count;
+		}
+
+		@Override
+		public int minimumTuple(int branch) {
+			return owner.enumResults[branch].minimumTuple;
+		}
+
+		@Override
+		public void rememberMinimumTuple(int branch, int entry) {
+			owner.enumResults[branch].minimumTuple = entry;
 		}
 
 		@Override
@@ -1275,6 +1429,8 @@ final class LmdbNativeFactorizedRows {
 
 		final long count;
 		final long[] values;
+		// Set only for a nonempty ENUM run owned by one factorized ORDER evaluation.
+		int minimumTuple = -1;
 
 		TailResult(long count, long[] values) {
 			this.count = count;
@@ -1323,6 +1479,55 @@ final class LmdbNativeFactorizedRows {
 			this.probeKey = new GroupKey(new long[keySlots.length]);
 		}
 
+		/** Invocations of this branch's filters while the owner certifies their input population; else null. */
+		private NativeBooleanFilter[] certified;
+		/** Rows of the filter's input that one decision here stands for: the COUNT branches ordered before it. */
+		long decisionWeight = 1L;
+
+		void openCertifiedInput(RowState row) throws IOException {
+			if (closed) {
+				return;
+			}
+			if (certified != null) {
+				// a second opening on the same branch would mix two inputs in one invocation
+				uncertifiableInput();
+				return;
+			}
+			NativeBooleanFilter[] opened = new NativeBooleanFilter[filters.length];
+			for (int i = 0; i < opened.length; i++) {
+				try {
+					opened[i] = filters[i].open(row);
+				} catch (RuntimeException | Error failure) {
+					rethrowCloseFailure(closeFilters(Arrays.copyOf(opened, i), failure));
+				}
+			}
+			certified = opened;
+		}
+
+		/**
+		 * A decision made while COUNT branches multiply the row stands for several rows of the filter's input, but the
+		 * invocation counts it once: only a multiplicity of one is exact, anything else leaves the lease incomplete.
+		 */
+		private void weighDecision(NativeBooleanFilter invocation) {
+			invocation.incompleteInput();
+		}
+
+		void certifiedInputExhausted() {
+			if (certified != null) {
+				for (NativeBooleanFilter invocation : certified) {
+					invocation.inputExhausted();
+				}
+			}
+		}
+
+		void uncertifiableInput() {
+			if (certified != null) {
+				for (NativeBooleanFilter invocation : certified) {
+					invocation.incompleteInput();
+				}
+			}
+		}
+
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
 			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
 				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
@@ -1332,15 +1537,20 @@ final class LmdbNativeFactorizedRows {
 			probeKey.refill(row.slots, keySlots);
 			long enumKeyHash = role == ROLE_ENUM ? enumKeyHash() : 0L;
 			if (role == ROLE_ENUM && enumRefusedKeyHashes != null && enumRefusedKeyHashes.contains(enumKeyHash)) {
+				uncertifiableInput();
 				return TailResult.REFUSED;
 			}
 			TailResult memoized = memo.get(probeKey);
 			if (memoized != null && memoized != TailResult.SEEN_ONCE) {
+				// A replayed key skips the filter: this row's decisions are not counted again.
+				uncertifiableInput();
 				return memoized;
 			}
 			if (role == ROLE_ENUM) {
 				TailResult result = collectEnum(row, owner.quadBuffer, memoized == TailResult.SEEN_ONCE);
 				if (result == TailResult.REFUSED) {
+					// The ordinary suffix decides this prefix row's candidates again.
+					uncertifiableInput();
 					rememberEnumRefusal(enumKeyHash);
 				}
 				return result;
@@ -1688,8 +1898,12 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
-				for (int f = 0; f < filters.length && ok; f++) {
-					ok = filters[f].accept(row);
+				NativeBooleanFilter[] deciding = certified == null ? filters : certified;
+				for (int f = 0; f < deciding.length && ok; f++) {
+					ok = deciding[f].accept(row);
+					if (certified != null && decisionWeight != 1L) {
+						weighDecision(certified[f]);
+					}
 				}
 				return ok;
 			} finally {
@@ -1724,6 +1938,11 @@ final class LmdbNativeFactorizedRows {
 				} catch (RuntimeException | Error problem) {
 					failure = addCloseFailure(failure, problem);
 				}
+			}
+			NativeBooleanFilter[] invocations = certified;
+			certified = null;
+			if (invocations != null) {
+				failure = closeFilters(invocations, failure);
 			}
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;

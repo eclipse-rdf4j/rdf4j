@@ -30,11 +30,13 @@ import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -540,10 +542,10 @@ class LmdbValueResolutionScopeTest {
 				reader.begin(IsolationLevels.SNAPSHOT);
 			}
 			int count = 0;
-			try (CloseableIteration<? extends BindingSet> rows = reader.evaluate(QueryParserUtil.parseTupleQuery(
-					QueryLanguage.SPARQL,
-					"SELECT ?s (STR(?o) AS ?label) WHERE { ?s <urn:rows:predicate> ?o }", null).getTupleExpr(),
-					null, EmptyBindingSet.getInstance(), false)) {
+			try (CloseableIteration<? extends BindingSet> rows = reader.evaluate(QueryParserUtil
+					.parseTupleQuery(QueryLanguage.SPARQL,
+							"SELECT ?s (STR(?o) AS ?label) WHERE { ?s <urn:rows:predicate> ?o }", null)
+					.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)) {
 				while (rows.hasNext()) {
 					BindingSet row = rows.next();
 					assertTrue(row.getValue("label").stringValue().startsWith("row-dictionary-"));
@@ -580,10 +582,10 @@ class LmdbValueResolutionScopeTest {
 		try (HookValueStore store = new HookValueStore(dataDir);
 				ValueResolutionScope scope = store.openValueResolutionScope()) {
 			SimpleValueFactory vf = SimpleValueFactory.getInstance();
-			long id = commitValue(store, vf.createTripleTerm(vf.createIRI("urn:cold:subject"),
-					vf.createIRI("urn:cold:predicate"), vf.createTripleTerm(vf.createBNode("cold-child"),
-							vf.createIRI("urn:cold:inner"),
-							vf.createLiteral("cold-label", vf.createIRI("urn:cold:type")))));
+			long id = commitValue(store,
+					vf.createTripleTerm(vf.createIRI("urn:cold:subject"), vf.createIRI("urn:cold:predicate"),
+							vf.createTripleTerm(vf.createBNode("cold-child"), vf.createIRI("urn:cold:inner"),
+									vf.createLiteral("cold-label", vf.createIRI("urn:cold:type")))));
 			LmdbValue parent;
 			try (SailClosable activation = scope.activate()) {
 				parent = store.getLazyValue(id);
@@ -609,10 +611,10 @@ class LmdbValueResolutionScopeTest {
 			HookValueStore store = new HookValueStore(dataDir);
 			try (ValueResolutionScope creator = store.openValueResolutionScope();
 					ValueResolutionScope worker = store.openValueResolutionScope()) {
-				long id = commitValue(store, vf.createTripleTerm(vf.createIRI("urn:ambient:subject"),
-						vf.createIRI("urn:ambient:predicate"), vf.createTripleTerm(vf.createBNode("ambient-child"),
-								vf.createIRI("urn:ambient:inner"),
-								vf.createLiteral("ambient-label", vf.createIRI("urn:ambient:type")))));
+				long id = commitValue(store,
+						vf.createTripleTerm(vf.createIRI("urn:ambient:subject"), vf.createIRI("urn:ambient:predicate"),
+								vf.createTripleTerm(vf.createBNode("ambient-child"), vf.createIRI("urn:ambient:inner"),
+										vf.createLiteral("ambient-label", vf.createIRI("urn:ambient:type")))));
 				LmdbValue parent;
 				try (SailClosable activation = creator.activate()) {
 					parent = store.getLazyValue(id);
@@ -783,9 +785,7 @@ class LmdbValueResolutionScopeTest {
 						((LmdbValue) ((TripleTerm) parent).getObject()).getValueStoreRevision());
 			}
 			assertSame(parent, lazyLookup ? store.getLazyValue(id) : store.getValue(id),
-					"cold escape must preserve the already initialized canonical composite; lazyLookup=" + lazyLookup
-							+ ", version=" + parent.getSemanticVersion()
-							+ ", lexicalLength=" + parent.retainedLexicalLength());
+					"cold escape must preserve the already initialized canonical composite");
 			store.close();
 			assertEquals(expected, parent,
 					"all descendants of a naked cached composite must remain usable after store shutdown");
@@ -842,9 +842,7 @@ class LmdbValueResolutionScopeTest {
 				insideNative.countDown();
 				await(releaseNative);
 			};
-			Future<?> getter = workers.submit(() -> {
-				held.init();
-			});
+			Future<?> getter = workers.submit(() -> held.init());
 			Future<?> writer = null;
 			try {
 				assertTrue(insideNative.await(10, TimeUnit.SECONDS), "the reserved short fallback must enter decode");
@@ -907,9 +905,7 @@ class LmdbValueResolutionScopeTest {
 			};
 			List<Future<?>> getters = new ArrayList<>();
 			for (LmdbValue value : values) {
-				getters.add(workers.submit(() -> {
-					value.init();
-				}));
+				getters.add(workers.submit(() -> value.init()));
 			}
 			assertTrue(insideNative.await(10, TimeUnit.SECONDS));
 			Future<?> admission = workers.submit(() -> {
@@ -1002,9 +998,7 @@ class LmdbValueResolutionScopeTest {
 			};
 			List<Future<?>> getters = new ArrayList<>();
 			for (LmdbValue value : values) {
-				getters.add(workers.submit(() -> {
-					value.init();
-				}));
+				getters.add(workers.submit(() -> value.init()));
 			}
 			Future<?> reservation = null;
 			try {
@@ -1100,8 +1094,8 @@ class LmdbValueResolutionScopeTest {
 		} finally {
 			repository.shutDown();
 		}
-		assertEquals("nested-egress-label", ((Literal) ((TripleTerm) ((TripleTerm) escaped.getObject()).getObject())
-				.getObject()).getLabel());
+		assertEquals("nested-egress-label",
+				((Literal) ((TripleTerm) ((TripleTerm) escaped.getObject()).getObject()).getObject()).getLabel());
 	}
 
 	private static ObservedStore seedNestedStore(File directory) {
@@ -1161,7 +1155,6 @@ class LmdbValueResolutionScopeTest {
 		} finally {
 			store.shutDown();
 		}
-
 		store.init();
 		// Post-ready work and index maintenance take dictionary readers in the background; settle them before
 		// capturing an absolute reader-slot baseline. This configuration starts no sketch rebuild.
@@ -1182,15 +1175,62 @@ class LmdbValueResolutionScopeTest {
 			}
 			assertEquals(2, deferred.size());
 			int beforeGetter = ordinaryCapacity(store.values.getTxnManager());
-			deferred.get(0).getID();
-			assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
-					"the transaction must retain its foreground dictionary reader after a cold getter");
-			deferred.get(1).getID();
-			assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
-					"successive dictionary getters must reuse the same ordinary reader");
+			// Foreground result calls share their parked reader while the transaction's scope is foreground
+			// (ValueStore.resolveValue consults the thread's active scope); outside it a cold read takes a short
+			// reader.
+			try (SailClosable foreground = transactionScope(reader).activateForeground()) {
+				deferred.get(0).getID();
+				assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
+						"the transaction must retain its foreground dictionary reader after a cold getter");
+				deferred.get(1).getID();
+				assertEquals(beforeGetter - 1, ordinaryCapacity(store.values.getTxnManager()),
+						"successive dictionary getters must reuse the same ordinary reader");
+			}
 			reader.rollback();
 			assertEquals(beforeGetter, ordinaryCapacity(store.values.getTxnManager()),
 					"transaction completion must return the resolution reader, preserving existing snapshot ownership");
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void lazyBNodeLabelSurvivesTheEndOfItsTransactionAndItsRetirement(@TempDir File dataDir) throws Exception {
+		SimpleValueFactory vf = SimpleValueFactory.getInstance();
+		ObservedStore store = new ObservedStore(dataDir);
+		store.init();
+		try {
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.addStatement(vf.createIRI("urn:scope:first"), vf.createIRI("urn:scope:predicate"),
+						vf.createBNode("first-dictionary-value"));
+				writer.commit();
+			}
+			store.values.clearCaches();
+			List<BNode> deferred = new ArrayList<>();
+			try (SailConnection reader = store.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				try (SailClosable activation = transactionScope(reader).activate()) {
+					long id = store.values.getId(vf.createBNode("first-dictionary-value"));
+					deferred.add((BNode) store.values.getLazyValue(id));
+				}
+				assertFalse(((LmdbValue) deferred.get(0)).isInitialized());
+				reader.rollback();
+			}
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.NONE);
+				writer.removeStatements(vf.createIRI("urn:scope:first"), vf.createIRI("urn:scope:predicate"), null);
+				writer.commit();
+			}
+			LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+			// A cold lazy value read after its transaction ended and after the commit that retired it is decoded
+			// from the dictionary through a short reader (or the retained epoch): it yields its label, no error.
+			try {
+				assertEquals("first-dictionary-value", deferred.get(0).getID());
+			} catch (SailException released) {
+				// Or a clean refusal when the retirement already released the value's dictionary epoch: never garbage.
+				assertTrue(released.getMessage().contains("no longer has a live owner"), released.getMessage());
+			}
 		} finally {
 			store.shutDown();
 		}
@@ -1391,9 +1431,7 @@ class LmdbValueResolutionScopeTest {
 					await(releaseNative);
 				}
 			};
-			Future<?> getter = workers.submit(() -> {
-				admitted.init();
-			});
+			Future<?> getter = workers.submit(() -> admitted.init());
 			assertTrue(insideNative.await(10, TimeUnit.SECONDS));
 			Future<?> close = workers.submit(scope::close);
 			try {
@@ -1464,8 +1502,7 @@ class LmdbValueResolutionScopeTest {
 			seed.begin(IsolationLevels.SNAPSHOT);
 			seed.addStatement(vf.createIRI("urn:old-result:subject"), vf.createIRI("urn:old-result:predicate"),
 					vf.createTripleTerm(vf.createIRI("urn:old-result:inner"),
-							vf.createIRI("urn:old-result:inner-predicate"),
-							vf.createBNode("old-result-child")));
+							vf.createIRI("urn:old-result:inner-predicate"), vf.createBNode("old-result-child")));
 			seed.commit();
 		} finally {
 			store.shutDown();
@@ -1477,13 +1514,18 @@ class LmdbValueResolutionScopeTest {
 					reader.begin(IsolationLevels.SNAPSHOT);
 				}
 				try (CloseableIteration<? extends Statement> old = reader.getStatements(null, null, null, false)) {
-					ValueResolutionScope original = standalone ? store.values.lastOpenedScope.get()
+					if (standalone) {
+						// A background dictionary read may finish while the caller's result is still open.
+						CompletableFuture.runAsync(store.values::openAndCloseValueResolutionScope).join();
+					}
+					ValueResolutionScope original = standalone ? store.values.takeLastOpenedScope()
 							: transactionScope(reader);
 					if (!standalone) {
 						reader.commit();
 					}
 					reader.begin(IsolationLevels.SNAPSHOT);
 					ValueResolutionScope next = transactionScope(reader);
+					store.values.clearLastOpenedScope();
 					assertTrue(original != next, "the old result must retain a distinct original scope");
 					assertEquals(standalone, original.isOpen());
 					int admissions = store.values.retainedAdmissions.get();
@@ -1555,6 +1597,7 @@ class LmdbValueResolutionScopeTest {
 
 	@FunctionalInterface
 	private interface ReadHook {
+
 		void read(long id) throws IOException;
 	}
 
@@ -1569,26 +1612,32 @@ class LmdbValueResolutionScopeTest {
 	}
 
 	private static final class HookValueStore extends ValueStore implements AutoCloseable {
+
 		private volatile boolean failScopeOpen;
+
 		private volatile Runnable beforeCommit;
-		private final AtomicReference<ValueResolutionScope> lastOpenedScope = new AtomicReference<>();
+
+		private final ThreadLocal<WeakReference<ValueResolutionScope>> lastOpenedScope = new ThreadLocal<>();
+
 		private final AtomicReference<ValueResolutionScope> lastRetainedScope = new AtomicReference<>();
+
 		private final AtomicInteger retainedDecodes = new AtomicInteger();
+
 		private final AtomicInteger retainedAdmissions = new AtomicInteger();
+
 		private final Set<TxnManager.Txn> retainedReaders = ConcurrentHashMap.newKeySet();
+
 		private volatile Runnable afterTransaction = () -> {
 		};
+
 		private volatile ReadHook hook = id -> {
 		};
+
 		private volatile ReadHook nativeHook = id -> {
 		};
 
 		private HookValueStore(File directory) throws IOException {
 			super(directory, new LmdbStoreConfig().setInlineLiterals(false));
-		}
-
-		private HookValueStore(File directory, StoreProperties properties, LmdbStoreConfig config) throws IOException {
-			super(directory, properties, config);
 		}
 
 		@Override
@@ -1597,8 +1646,29 @@ class LmdbValueResolutionScopeTest {
 				throw new SailException("injected value scope admission failure");
 			}
 			ValueResolutionScope scope = super.openValueResolutionScope();
-			lastOpenedScope.set(scope);
+			lastOpenedScope.set(new WeakReference<>(scope));
 			return scope;
+		}
+
+		private ValueResolutionScope takeLastOpenedScope() {
+			try {
+				WeakReference<ValueResolutionScope> reference = lastOpenedScope.get();
+				return reference == null ? null : reference.get();
+			} finally {
+				lastOpenedScope.remove();
+			}
+		}
+
+		private void clearLastOpenedScope() {
+			lastOpenedScope.remove();
+		}
+
+		private void openAndCloseValueResolutionScope() {
+			try {
+				openValueResolutionScope().close();
+			} finally {
+				clearLastOpenedScope();
+			}
 		}
 
 		@Override
@@ -1644,6 +1714,10 @@ class LmdbValueResolutionScopeTest {
 				completed.run();
 			}
 		}
+
+		private HookValueStore(File directory, StoreProperties properties, LmdbStoreConfig config) throws IOException {
+			super(directory, properties, config);
+		}
 	}
 
 	private static int ordinaryCapacity(TxnManager manager) throws ReflectiveOperationException {
@@ -1658,6 +1732,7 @@ class LmdbValueResolutionScopeTest {
 	}
 
 	private static final class ObservedStore extends LmdbStore {
+
 		private HookValueStore values;
 
 		private ObservedStore(File dataDir) {
@@ -1665,12 +1740,13 @@ class LmdbValueResolutionScopeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> values = new HookValueStore(valueDir, valueProperties,
 							valueConfig),
 					TripleStore::new);
 		}
 	}
+
 }

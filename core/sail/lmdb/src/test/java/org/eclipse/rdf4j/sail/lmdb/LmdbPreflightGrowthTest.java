@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -21,6 +22,8 @@ import java.io.File;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -35,10 +38,12 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.LegacyPreflightSailStore;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.StatementInput;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -302,6 +307,8 @@ class LmdbPreflightGrowthTest {
 				.setForceSync(false);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		store.init();
+		// The reader of the startup maintenance would disable the projection that this test limits.
+		awaitStartupMaintenance(store);
 		try (var connection = store.getConnection()) {
 			LmdbSailStore backing = store.getBackingStore();
 			ValueStore values = backing.valueStore();
@@ -434,6 +441,46 @@ class LmdbPreflightGrowthTest {
 			assertEquals(legacy, store.legacyEstimates.get() > 0, "the requested preflight protocol must really run");
 			assertEquals(2050, connection.size());
 		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * The startup qualification of the RDF term domains has scanned its snapshot and waits for the writer of the first
+	 * import. A waiting writer cannot observe the map, so the import must still grow it once, before its first write.
+	 */
+	@ParameterizedTest
+	@ValueSource(ints = { 4, 1024, 1 << 30 })
+	void queuedStartupMaintenanceKeepsTheForecastOfTheFirstImport(int operationSize, @TempDir File dataDir)
+			throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(1024L * 1024L)
+				.setValueDBSize(1024L * 1024L)
+				.setBulkOperationSize(operationSize)
+				.setForceSync(false);
+		StartupOverlap overlap = new StartupOverlap();
+		ProbeStore store = new ProbeStore(dataDir, config, false, overlap);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertTrue(overlap.scanned.await(30, TimeUnit.SECONDS), "the startup maintenance must have scanned");
+			IRI predicate = VF.createIRI("urn:preflight:predicate");
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			for (int row = 0; row < 2050; row++) {
+				connection.add(VF.createIRI("urn:preflight:row:" + row), predicate,
+						VF.createTripleTerm(predicate, predicate, VF.createLiteral("nested payload " + row)));
+			}
+			connection.commit();
+			assertTrue(overlap.waited, "the startup maintenance must have waited for the import");
+			assertTrue(store.preparedReservations.get() > 0, "the real fresh prepared native route must be used");
+			assertEquals(0, store.getBackingStore().growthMetricsSnapshot().statementReplays(),
+					"waiting maintenance must not disable the projected growth");
+			assertEquals(2050, connection.size());
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			assertFalse(store.getBackingStore().getTripleStore().hasDeferredRdfTermDomainStartup(),
+					"the maintenance must finish after the import");
+			assertEquals(2050, connection.size());
+		} finally {
+			overlap.writerAdmitted.countDown();
 			repository.shutDown();
 		}
 	}
@@ -671,11 +718,61 @@ class LmdbPreflightGrowthTest {
 		}
 	}
 
+	private static void awaitStartupMaintenance(LmdbStore store) {
+		try {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		} catch (IOException failure) {
+			throw new SailException(failure);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new SailException(interrupted);
+		}
+		assertFalse(store.getBackingStore().getTripleStore().hasDeferredRdfTermDomainStartup());
+	}
+
 	// Standalone certified prepares defer advisory work. An existing publication requires
 	// the ordinary preflight path, so exercise the estimator under that admission scope.
 	private static void prepareWithinPublication(ProbeStore store, SailRepositoryConnection writer) {
 		try (var publication = store.getBackingStore().beginPublication(writer.getSailConnection())) {
 			writer.prepare();
+		}
+	}
+
+	/** Parks the startup maintenance between its scan and its writer admission until an import owns the writer. */
+	private static final class StartupOverlap {
+		private static final String POST_READY = "LmdbStore-PostReady";
+		private final CountDownLatch scanned = new CountDownLatch(1);
+		private final CountDownLatch writerAdmitted = new CountDownLatch(1);
+		private volatile boolean scanComplete;
+		private volatile boolean waited;
+
+		private void afterScan() {
+			if (!scanComplete || writerAdmitted.getCount() == 0
+					|| !Thread.currentThread().getName().equals(POST_READY)) {
+				return;
+			}
+			scanned.countDown();
+			try {
+				writerAdmitted.await();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("startup maintenance was interrupted", interrupted);
+			}
+		}
+
+		/** Returns once the maintenance is blocked on the monitor of the writer authority, which the caller owns. */
+		private void awaitWaitingMaintenance() {
+			writerAdmitted.countDown();
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			while (!waited) {
+				assertTrue(System.nanoTime() < deadline, "the startup maintenance did not wait for the writer");
+				for (Thread thread : Thread.getAllStackTraces().keySet()) {
+					StackTraceElement[] stack = thread.getStackTrace();
+					waited |= thread.getName().equals(POST_READY) && stack.length > 0
+							&& stack[0].getClassName().equals(Object.class.getName())
+							&& stack[0].getMethodName().startsWith("wait");
+				}
+			}
 		}
 	}
 
@@ -690,14 +787,32 @@ class LmdbPreflightGrowthTest {
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
 		private final AtomicInteger legacyEstimates = new AtomicInteger();
 		private final boolean legacy;
+		private final StartupOverlap overlap;
 
 		private ProbeStore(File directory, LmdbStoreConfig config) {
 			this(directory, config, false);
 		}
 
 		private ProbeStore(File directory, LmdbStoreConfig config, boolean legacy) {
+			this(directory, config, legacy, null);
+		}
+
+		private ProbeStore(File directory, LmdbStoreConfig config, boolean legacy, StartupOverlap overlap) {
 			super(directory, config);
 			this.legacy = legacy;
+			this.overlap = overlap;
+		}
+
+		/**
+		 * A new store qualifies its RDF term domains after init(), with a reader and a native triple writer of its own.
+		 * The probes would count that writer, and its reader legitimately makes an import skip the projected growth.
+		 */
+		@Override
+		public void init() throws SailException {
+			super.init();
+			if (overlap == null) {
+				awaitStartupMaintenance(this);
+			}
 		}
 
 		@Override
@@ -707,9 +822,9 @@ class LmdbPreflightGrowthTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
 						@Override
 						long sampleWriteBytes(StatementInput input, int count, boolean fresh, int initialBatch)
@@ -748,6 +863,25 @@ class LmdbPreflightGrowthTest {
 						}
 					}, (dir, props, cfg, dictionary) -> new TripleStore(dir, props, cfg, dictionary) {
 						@Override
+						DeferredRdfTermDomainPlan scanDeferredRdfTermDomains(Txn triples,
+								ValueStore.ReadSnapshot snapshot) throws IOException {
+							DeferredRdfTermDomainPlan plan = super.scanDeferredRdfTermDomains(triples, snapshot);
+							if (overlap != null) {
+								overlap.scanComplete = true;
+							}
+							return plan;
+						}
+
+						@Override
+						long mapSizeBytes() {
+							// The maintenance reads the map size once its snapshot is closed, before it needs a writer.
+							if (overlap != null) {
+								overlap.afterScan();
+							}
+							return super.mapSizeBytes();
+						}
+
+						@Override
 						TxnReplayPolicy.Decision prepareReplayDecision() {
 							adaptiveDecisions.incrementAndGet();
 							return super.prepareReplayDecision();
@@ -764,7 +898,16 @@ class LmdbPreflightGrowthTest {
 							estimatedTripleRows.set(count);
 							return super.estimateWriteBytes(count, metadata);
 						}
-					});
+					}) {
+				@Override
+				FlushPublication beginPublication(Object owner, SailSource.FlushBatch batch) throws SailException {
+					FlushPublication publication = super.beginPublication(owner, batch);
+					if (overlap != null && !overlap.waited) {
+						overlap.awaitWaitingMaintenance();
+					}
+					return publication;
+				}
+			};
 		}
 	}
 
@@ -778,6 +921,7 @@ class LmdbPreflightGrowthTest {
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		awaitStartupMaintenance(store);
 		try {
 			IRI predicate = VF.createIRI("urn:test:p");
 			try (SailRepositoryConnection connection = repository.getConnection()) {

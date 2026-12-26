@@ -1,0 +1,1 @@
+[INFO] Compiling 877 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes

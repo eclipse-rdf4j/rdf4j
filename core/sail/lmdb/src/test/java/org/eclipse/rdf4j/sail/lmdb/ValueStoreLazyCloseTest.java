@@ -66,7 +66,7 @@ class ValueStoreLazyCloseTest {
 		TripleTerm partial;
 		TripleTerm retained;
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
-				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile())) {
 			var values = spill.valueStore();
 			values.startTransaction(true);
 			long id = values.storeValue(original);
@@ -97,7 +97,7 @@ class ValueStoreLazyCloseTest {
 		owner.init();
 		LmdbValue retained;
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
-				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile())) {
 			var values = spill.valueStore();
 			values.startTransaction(true);
 			long id = values.storeValue(vf.createLiteral("original"));
@@ -132,7 +132,7 @@ class ValueStoreLazyCloseTest {
 		var owner = new LmdbStore(root.resolve("owner").toFile(), new LmdbStoreConfig("spoc"));
 		owner.init();
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
-				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false)) {
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile())) {
 			var values = spill.valueStore();
 			values.startTransaction(true);
 			long committed = values.storeValue(vf.createLiteral("committed"));
@@ -224,10 +224,9 @@ class ValueStoreLazyCloseTest {
 				boolean spilled;
 
 				@Override
-				LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator)
-						throws IOException {
+				LmdbSailStore createOverflowStore(File directory) throws IOException {
 					spilled = true;
-					return super.createOverflowStore(directory, useSketchBasedJoinEstimator);
+					return super.createOverflowStore(directory);
 				}
 			};
 			store.init();

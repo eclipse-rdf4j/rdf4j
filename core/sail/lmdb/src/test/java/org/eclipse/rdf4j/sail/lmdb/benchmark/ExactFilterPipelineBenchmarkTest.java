@@ -19,7 +19,7 @@ class ExactFilterPipelineBenchmarkTest {
 
 	@Test
 	void candidateAndBaselinePipelinesReturnTheSameLowSelectivityCount() throws Exception {
-		for (int distinctValueCount : new int[] { 64, 65 }) {
+		for (int distinctValueCount : new int[] { 32, 64, 65 }) {
 			for (String mode : new String[] { "candidatePipeline", "baselinePipeline" }) {
 				ExactFilterPipelineBenchmark benchmark = new ExactFilterPipelineBenchmark();
 				benchmark.mode = mode;

@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -44,7 +45,9 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -118,6 +121,11 @@ class LmdbNativeKernelHashBuildQuoteTest {
 			}
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+		// The hash build is the side the planner prices smaller (512 against 8192 rows). The planned row counts come
+		// from the store's start-up statistics, which are published in the background after the load; a plan made
+		// before that carries a default estimate for the build pattern and can pick the 8192-row side to build.
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		assertThat(LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS)).isTrue();
 	}
 
 	@AfterEach

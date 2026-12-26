@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -118,14 +119,16 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 	private final FilterPlan[] filters;
 	private final ReadOnlyContext expectedInput;
 	private final QueryEvaluationStep fallback;
+	private final Runnable movedCohort;
 
 	private AdaptiveFilterEvaluationStep(TupleExpr root, Node body, FilterPlan[] filters,
-			ReadOnlyContext expectedInput, QueryEvaluationStep fallback) {
+			ReadOnlyContext expectedInput, QueryEvaluationStep fallback, Runnable movedCohort) {
 		this.root = root;
 		this.body = body;
 		this.filters = filters;
 		this.expectedInput = expectedInput;
 		this.fallback = fallback;
+		this.movedCohort = movedCohort;
 	}
 
 	/** Indexes the final algebra once. Queries without filters retain their ordinary runtime steps. */
@@ -148,6 +151,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 	public static boolean isPlanningContext(QueryEvaluationContext context) {
 		return context instanceof PlanningContext;
+	}
+
+	/** A proven movable filter keeps the ordinary gate contract unless a planner selected a specialized operator. */
+	public static boolean hasMovableFilter(QueryEvaluationContext context, Filter filter) {
+		return context instanceof PlanningContext planning && planning.islandRoots.containsKey(filter);
 	}
 
 	/** Whether the preparation scope contains a GRAPH and permits restricting its physical reads. */
@@ -196,9 +204,20 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 	/** Opts only the normal FilterIterator condition/frame contract into movable gates. */
 	public static QueryEvaluationStep filter(QueryEvaluationContext context, QueryEvaluationStep prepared) {
+		return filter(context, prepared, null);
+	}
+
+	/** Defers automatic specialization until final physical admission has either selected or declined movable gates. */
+	public static QueryEvaluationStep filter(QueryEvaluationContext context, QueryEvaluationStep prepared,
+			Supplier<QueryEvaluationStep> declinedFallback) {
 		return context instanceof PlanningContext planning && !planning.filters.isEmpty()
-				? new PhysicalOperator(Kind.FILTER, prepared, null)
+				? new PhysicalOperator(Kind.FILTER, prepared, null, null, declinedFallback)
 				: prepared;
+	}
+
+	/** Whether {@link #prepare} may prepare the expression as the root of a region of movable filters. */
+	public static boolean startsRegion(TupleExpr expression, QueryEvaluationContext context) {
+		return context instanceof PlanningContext planning && planning.regions.containsKey(expression);
 	}
 
 	/** Records the actual return after an extension's preparation or precompile interception. */
@@ -216,7 +235,9 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			return new PhysicalOperator(physical.kind, decorate(physical.step, decorator),
 					physical.rebind == null ? null
 							: (left, right) -> decorate(physical.rebind.apply(left, right), decorator),
-					physical.untrackedRebind);
+					physical.untrackedRebind,
+					physical.declinedFallback == null ? null
+							: () -> RestrictionCompiler.decorate(physical.declined(), decorator));
 		}
 		if (step instanceof RebindableQueryEvaluationStep rebindable) {
 			return rebindable.decorate(decorator);
@@ -240,19 +261,40 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private final QueryEvaluationStep step;
 		private final BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> rebind;
 		private final BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> untrackedRebind;
+		private final Supplier<QueryEvaluationStep> declinedFallback;
+		private QueryEvaluationStep resolvedFallback;
 
 		PhysicalOperator(Kind kind, QueryEvaluationStep step,
 				BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> rebind) {
-			this(kind, step, rebind, rebind);
+			this(kind, step, rebind, rebind, null);
 		}
 
 		PhysicalOperator(Kind kind, QueryEvaluationStep step,
 				BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> rebind,
 				BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> untrackedRebind) {
+			this(kind, step, rebind, untrackedRebind, null);
+		}
+
+		PhysicalOperator(Kind kind, QueryEvaluationStep step,
+				BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> rebind,
+				BiFunction<QueryEvaluationStep, QueryEvaluationStep, QueryEvaluationStep> untrackedRebind,
+				Supplier<QueryEvaluationStep> declinedFallback) {
 			this.kind = kind;
 			this.step = step;
 			this.rebind = rebind;
 			this.untrackedRebind = untrackedRebind;
+			this.declinedFallback = declinedFallback;
+		}
+
+		private QueryEvaluationStep declined() {
+			if (declinedFallback == null) {
+				return this;
+			}
+			if (resolvedFallback == null) {
+				QueryEvaluationStep specialized = declinedFallback.get();
+				resolvedFallback = specialized == null ? step : specialized;
+			}
+			return resolvedFallback;
 		}
 
 		@Override
@@ -287,9 +329,15 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		return RestrictionPlanProvider.find(fallback);
 	}
 
-	/** Null means that standard physical preparation must retain ownership of this operator. */
+	/**
+	 * Null means that standard physical preparation must retain ownership of this operator.
+	 *
+	 * @param movedCohort run by every evaluation of the region when its first input cohort begins with a filter away
+	 *                    from its original site; from then on the operators inside the region have not run as planned
+	 */
 	public static QueryEvaluationStep prepare(TupleExpr expression, DefaultEvaluationStrategy strategy,
-			QueryEvaluationContext context, EvaluationStatistics statistics, Supplier<QueryEvaluationStep> fallback) {
+			QueryEvaluationContext context, EvaluationStatistics statistics, Supplier<QueryEvaluationStep> fallback,
+			Runnable movedCohort) {
 		PlanningContext planning = (PlanningContext) context;
 		if (planning.analysis == null || planning.preparingStandard.contains(expression)) {
 			return null;
@@ -332,7 +380,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			}
 		}
 		if (positions.isEmpty()) {
-			return standard;
+			return declinedStandard(expression, standard, planning);
 		}
 		Set<TupleExpr> gateSites = Collections.newSetFromMap(new IdentityHashMap<>());
 		for (PlacementSource placements : positions.values()) {
@@ -365,19 +413,19 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				}
 			}
 			if (positions.isEmpty()) {
-				return standard;
+				return declinedStandard(expression, standard, planning);
 			}
 		}
 		Compiler compiler;
 		try {
 			compiler = new Compiler(strategy, planning, statistics, expression, anchor, positions, members);
 		} catch (ValueExprEvaluationException | UnregisteredFunctionException unavailableCondition) {
-			return standard;
+			return declinedStandard(expression, standard, planning);
 		}
 		Node body = compiler.compile(expression);
 		planning.compiledRegion = true;
 		return new AdaptiveFilterEvaluationStep(expression, body,
-				compiler.filters, planning.analysis.contextAt(expression), standard);
+				compiler.filters, planning.analysis.contextAt(expression), standard, movedCohort);
 	}
 
 	private static QueryEvaluationStep preparedPrefix(TupleExpr expression, PlanningContext planning,
@@ -389,7 +437,33 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			return operator.rebind.apply(precompileWithAdmittedInputs(strategy, union.getLeftArg(), context),
 					precompileWithAdmittedInputs(strategy, union.getRightArg(), context));
 		}
-		return standard == null ? precompileWithAdmittedInputs(strategy, expression, context) : standard;
+		return standard == null ? precompileWithAdmittedInputs(strategy, expression, context)
+				: declinedStandard(expression, standard, planning);
+	}
+
+	/**
+	 * Resolves fallback factories during preparation, while value capture, telemetry and feedback scopes are active.
+	 */
+	private static QueryEvaluationStep declinedStandard(TupleExpr expression, QueryEvaluationStep standard,
+			PlanningContext planning) {
+		if (!(standard instanceof PhysicalOperator operator)) {
+			return standard;
+		}
+		if (operator.kind == Kind.FILTER) {
+			return operator.declined();
+		}
+		if (operator.rebind != null && expression instanceof BinaryTupleOperator binary) {
+			QueryEvaluationStep left = planning.physicalSteps.get(binary.getLeftArg());
+			QueryEvaluationStep right = planning.physicalSteps.get(binary.getRightArg());
+			if (left != null && right != null) {
+				QueryEvaluationStep fallbackLeft = declinedStandard(binary.getLeftArg(), left, planning);
+				QueryEvaluationStep fallbackRight = declinedStandard(binary.getRightArg(), right, planning);
+				if (fallbackLeft != left || fallbackRight != right) {
+					return operator.rebind.apply(fallbackLeft, fallbackRight);
+				}
+			}
+		}
+		return standard;
 	}
 
 	@Override
@@ -415,7 +489,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		AdaptiveFilterPlacementController controller = new AdaptiveFilterPlacementController(candidates, filters.length,
 				execution.budget);
 		try {
-			RegionIteration region = new RegionIteration(controller, candidates, execution, root);
+			RegionIteration region = new RegionIteration(controller, candidates, execution, root, movedCohort);
 			region.open(body, bindings);
 			return region;
 		} catch (RuntimeException | Error failure) {
@@ -658,8 +732,9 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			if (rebuilt && expression != regionRoot
 					&& !(expression instanceof Filter filter && positions.containsKey(filter))) {
 				Node untracked = raw;
-				raw = (bindings, execution) -> strategy
-						.trackPreparedStep(expression, input -> untracked.open(input, execution))
+				Function<QueryEvaluationStep, QueryEvaluationStep> tracking = strategy
+						.preparedStepDecorator(expression);
+				raw = (bindings, execution) -> tracking.apply(input -> untracked.open(input, execution))
 						.evaluate(bindings);
 			}
 			if (expression instanceof Filter filter && positions.containsKey(filter) && expression != regionRoot
@@ -789,9 +864,9 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			return cuts.get(filter).get(selected).get(site);
 		}
 
-		void close() {
+		void close(FilterCondition.Evidence evidence) {
 			for (FilterCondition condition : outcomes) {
-				condition.close();
+				condition.close(evidence);
 			}
 		}
 	}
@@ -809,7 +884,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			execution.predicateEvaluations++;
 			FilterPlan plan = execution.candidates.filters[filter];
 			return execution.candidates.outcomes[filter].evaluate(plan.condition, plan.strategy, retain, row,
-					execution.controller.atOriginalPlacement());
+					execution.controller.observesOriginalPopulation());
 		}
 	}
 
@@ -914,10 +989,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		private final RegionIteration execution;
+		private boolean drained;
 
 		CohortBoundaryIteration(CloseableIteration<BindingSet> source, RegionIteration execution) {
 			this.source = source;
 			this.execution = execution;
+			execution.undrainedInputs++;
 		}
 
 		@Override
@@ -926,7 +1003,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				return false;
 			}
 			execution.completeCohort();
-			return source.hasNext();
+			boolean present = source.hasNext();
+			if (!present && !drained) {
+				drained = true;
+				execution.undrainedInputs--;
+			}
+			return present;
 		}
 
 		@Override
@@ -978,6 +1060,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private boolean cohortOpen;
 		/** Whether the open cohort's active time is being accumulated; decided when the cohort begins. */
 		private boolean cohortTimed;
+		/** Cohort inputs that were opened and have not reported their end. */
+		private int undrainedInputs;
+		private boolean bodyExhausted;
+		/** Null once it has been run. */
+		private Runnable movedCohort;
 
 		@Override
 		protected boolean forwardCancellation() {
@@ -994,7 +1081,8 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		private long sourceRows;
 
 		RegionIteration(AdaptiveFilterPlacementController controller, CandidateCatalog candidates, Execution query,
-				TupleExpr root) {
+				TupleExpr root, Runnable movedCohort) {
+			this.movedCohort = movedCohort;
 			this.controller = controller;
 			this.candidates = candidates;
 			this.query = query;
@@ -1021,6 +1109,10 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 		void beginCohort() {
 			controller.beginCohort();
+			if (movedCohort != null && controller.movedCohort()) {
+				movedCohort.run();
+				movedCohort = null;
+			}
 			if (trackOriginalOutputs && !controller.atOriginalPlacement()) {
 				for (int id = 0; id < candidates.filters.length; id++) {
 					Filter filter = candidates.filters[id].filter;
@@ -1091,7 +1183,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				segmentStarted = System.nanoTime();
 			}
 			try {
-				return body.hasNext() ? body.next() : null;
+				if (body.hasNext()) {
+					return body.next();
+				}
+				bodyExhausted = true;
+				return null;
 			} catch (RuntimeException | Error failure) {
 				controller.abort();
 				try {
@@ -1106,6 +1202,17 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			}
 		}
 
+		/** What this evaluation learned about its filters at their original sites. */
+		private FilterCondition.Evidence evidence() {
+			if (controller.decided()) {
+				return FilterCondition.Evidence.SAMPLE;
+			}
+			if (!bodyExhausted || undrainedInputs != 0) {
+				return FilterCondition.Evidence.NONE;
+			}
+			return controller.movedCohort() ? FilterCondition.Evidence.SAMPLE : FilterCondition.Evidence.WHOLE_INPUT;
+		}
+
 		@Override
 		protected void handleClose() {
 			controller.close();
@@ -1116,7 +1223,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 					remaining.close();
 				}
 			} finally {
-				candidates.close();
+				candidates.close(evidence());
 			}
 			if (root.isRuntimeTelemetryEnabled()) {
 				addMetric("adaptiveFilterCohortsActual", controller.completedCohorts());

@@ -83,12 +83,18 @@ public final class KernelCompilationTestSupport {
 	/** Exercises a particular legal hash recipe independently of the cost of its streaming alternative. */
 	static LmdbNativeKernelLowering.Lowered lowerHashRows(MultiJoinPlan join, RowState row, TupleExpr expression,
 			PatternPlan build) {
+		return lowerHashRows(join, row, expression, build, false);
+	}
+
+	/** As above; {@code preferScans} is the form for a store that serves no adjacency views. */
+	static LmdbNativeKernelLowering.Lowered lowerHashRows(MultiJoinPlan join, RowState row, TupleExpr expression,
+			PatternPlan build, boolean preferScans) {
 		assertEquals(2, join.children.length);
 		var probe = (PatternPlan) (join.children[0] == build ? join.children[1] : join.children[0]);
 		int[] keys = LmdbNativeAggregateCompiler.slotsOf(build.producedMask() & probe.producedMask());
 		var hash = new LmdbNativeHashJoin.KernelHashPlan(probe, build, keys, LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS,
 				build.estimateForBoundMask(row.boundMask(), row.source));
-		return LmdbNativeKernelLowering.lowerRows(join, row, expression, false, Set.of(), false, false,
+		return LmdbNativeKernelLowering.lowerRows(join, row, expression, preferScans, Set.of(), false, false,
 				LmdbNativeHashJoin.KernelSchedule.SERIAL, new AccessAssignment(List.of(), join, hash));
 	}
 

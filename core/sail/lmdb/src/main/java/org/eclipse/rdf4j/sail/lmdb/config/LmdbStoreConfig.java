@@ -17,12 +17,15 @@ import java.lang.foreign.ValueLayout;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.StringTokenizer;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
@@ -158,38 +161,6 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
 @ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled", description = "Enable sketch-based cardinality estimation.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
-				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorSubjectBucketCount", description = "Number of subject buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorPredicateBucketCount", description = "Number of predicate buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorObjectBucketCount", description = "Number of object buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorContextBucketCount", description = "Number of context buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorContextPairSketchesEnabled", description = "Include context-pair sketches in cardinality estimates.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
-				"\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorThrottleEveryN", description = "Throttle sketch sampling after this many statements; zero disables this count-based throttle.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
-				"\"1048576\"^^<http://www.w3.org/2001/XMLSchema#long>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorThrottleMillis", description = "Minimum delay between sketch sampling passes, in milliseconds; zero disables this time throttle.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
-				"\"2\"^^<http://www.w3.org/2001/XMLSchema#long>" }
-)
-@ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#optimizerSamplingEnabled", description = "Enable runtime sampling for query optimizer estimates.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
 				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
@@ -208,6 +179,68 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#backgroundRawSamplingMaxMillisPerCycle", description = "Maximum duration in milliseconds for each background raw-sampling cycle.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
 				"\"10\"^^<http://www.w3.org/2001/XMLSchema#long>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorEvidenceMode", description = "Whether planning may use what earlier queries learned: adaptive (default) uses measured filter and operator results, "
+				+ "snapshot-only ignores them.", examples = {
+						"\"adaptive\"", "\"snapshot-only\"" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierEstimatorMode", description = "Frontier statistics mode: authoritative (default) uses the statistics for query planning, shadow collects them without using them, "
+				+ "off disables them.", examples = {
+						"\"authoritative\"", "\"off\"" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierSynopsisBudgetBytes", description = "Disk space in bytes for Frontier statistics. Defaults to 536870912 (512 MiB); "
+				+ "values below 16777216 (16 MiB) disable the statistics and negative values are rejected.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
+						"\"536870912\"^^<http://www.w3.org/2001/XMLSchema#long>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierHeapBudgetBytes", description = "Heap space in bytes for Frontier statistics. Defaults to a quarter of the maximum heap; "
+				+ "values below 1024 disable the statistics and negative values are rejected.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
+						"\"268435456\"^^<http://www.w3.org/2001/XMLSchema#long>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierStatisticsMaxLagMillis", description = "Time in milliseconds that Frontier statistics may lag behind the store before their status reports them as too stale. "
+				+ "Defaults to 60000; negative values are rejected.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
+						"\"60000\"^^<http://www.w3.org/2001/XMLSchema#long>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierCacheEvidenceBudgetBytes", description = "Memory in bytes for the query plan caches and the evidence kept with cached plans. "
+				+ "Defaults to 67108864 (64 MiB); negative values are rejected.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
+						"\"67108864\"^^<http://www.w3.org/2001/XMLSchema#long>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierPlanCacheMaximumVariants", description = "Maximum number of plans cached for one query shape, from 1 to 16. Defaults to 4.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
+				"\"4\"^^<http://www.w3.org/2001/XMLSchema#int>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierPlanCacheRefreshThreads", description = "Number of threads that refresh cached plans in the background, from 1 to 16. Defaults to 1.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
+				"\"1\"^^<http://www.w3.org/2001/XMLSchema#int>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#frontierPlanCacheMaximumCanaryFraction", description = "Largest fraction of executions that may try an alternative cached plan, from 0.0 to 0.25. "
+				+ "Defaults to 0.01; zero disables such trials.", datatype = "http://www.w3.org/2001/XMLSchema#double", examples = {
+						"\"0.01\"^^<http://www.w3.org/2001/XMLSchema#double>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#retainCachedPlanDiagnostics", description = "Keep the planner diagnostics on cached plans for tools that read them directly. "
+				+ "Off by default, so that the cache holds more plans.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
+						"\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#predicateGuaranteeIndexEnabled", description = "Record what holds for all values of a predicate, such as their datatype, and use it for query planning. "
+				+ "Enabled by default.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
+						"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#predicateGuaranteeIndexAutoRebuild", description = "Rebuild missing or outdated predicate guarantees when the store starts. Enabled by default.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
+				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#predicateGuaranteeExcludedPredicates", description = "Predicate IRIs, separated by commas or whitespace, for which no predicate guarantees are recorded or used. "
+				+ "Angle brackets around an IRI are optional.", examples = {
+						"\"http://example.org/volatile\"" }
 )
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#mapGrowthReadDrainTimeoutMillis", description = "Maximum time in milliseconds to wait for active readers to drain during map growth.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
@@ -319,6 +352,24 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	public static final long OPTIMIZER_SAMPLING_MAX_MILLIS = 2L;
 
 	public static final int OPTIMIZER_SAMPLING_MAX_ROWS = 4096;
+
+	public static final boolean SKETCH_ESTIMATOR_ENABLED = false;
+
+	public static final FrontierEstimatorMode FRONTIER_ESTIMATOR_MODE = FrontierEstimatorMode.AUTHORITATIVE;
+
+	public static final long FRONTIER_SYNOPSIS_BUDGET_BYTES = 512L * 1024L * 1024L;
+
+	public static final long FRONTIER_HEAP_BUDGET_BYTES = Runtime.getRuntime().maxMemory() / 4L;
+
+	public static final long FRONTIER_STATISTICS_MAX_LAG_MILLIS = 60_000L;
+
+	public static final long FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES = 64L * 1024L * 1024L;
+
+	public static final int FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS = 4;
+
+	public static final int FRONTIER_PLAN_CACHE_REFRESH_THREADS = 1;
+
+	public static final double FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION = 0.01d;
 
 	public static final long BACKGROUND_RAW_SAMPLING_MAX_MILLIS_PER_CYCLE = 10L;
 
@@ -439,21 +490,27 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	private boolean orderedNumericIds = true;
 
-	private Boolean sketchEstimatorEnabled;
+	private String sketchEstimatorEvidenceMode = "adaptive";
 
-	private int sketchEstimatorSubjectBucketCount = -1;
+	private FrontierEstimatorMode frontierEstimatorMode = FRONTIER_ESTIMATOR_MODE;
 
-	private int sketchEstimatorPredicateBucketCount = -1;
+	private long frontierSynopsisBudgetBytes = FRONTIER_SYNOPSIS_BUDGET_BYTES;
 
-	private int sketchEstimatorObjectBucketCount = -1;
+	private long frontierHeapBudgetBytes = FRONTIER_HEAP_BUDGET_BYTES;
 
-	private int sketchEstimatorContextBucketCount = -1;
+	private boolean frontierHeapBudgetExplicitlyConfigured;
 
-	private boolean sketchEstimatorContextPairSketchesEnabled = false;
+	private long frontierStatisticsMaxLagMillis = FRONTIER_STATISTICS_MAX_LAG_MILLIS;
 
-	private long sketchEstimatorThrottleEveryN = SKETCH_ESTIMATOR_THROTTLE_EVERY_N;
+	private long frontierCacheEvidenceBudgetBytes = FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES;
 
-	private long sketchEstimatorThrottleMillis = SKETCH_ESTIMATOR_THROTTLE_MILLIS;
+	private int frontierPlanCacheMaximumVariants = FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS;
+
+	private int frontierPlanCacheRefreshThreads = FRONTIER_PLAN_CACHE_REFRESH_THREADS;
+
+	private double frontierPlanCacheMaximumCanaryFraction = FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION;
+
+	private boolean retainCachedPlanDiagnostics;
 
 	private boolean optimizerSamplingEnabled = true;
 
@@ -465,6 +522,11 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	private long backgroundRawSamplingMaxMillisPerCycle = BACKGROUND_RAW_SAMPLING_MAX_MILLIS_PER_CYCLE;
 
+	private boolean predicateGuaranteeIndexEnabled = true;
+
+	private boolean predicateGuaranteeIndexAutoRebuild = true;
+
+	private String predicateGuaranteeExcludedPredicates = "";
 	/**
 	 * The smallest explicit (non-AUTO) direct adjacency memory limit.
 	 */
@@ -915,84 +977,247 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Always returns {@code false}. */
+	@Deprecated(since = "6.2.0")
 	public Boolean getSketchEstimatorEnabled() {
-		return sketchEstimatorEnabled;
+		return Boolean.FALSE;
+	}
+
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
+	public LmdbStoreConfig setSketchEstimatorEnabled(Boolean sketchEstimatorEnabled) {
+		return this;
 	}
 
 	/**
-	 * Setting this to false also disables the lmdb optimizer pipeline. This is done on purpose and is not meant to just
-	 * be a side effect.
-	 *
-	 * @param sketchEstimatorEnabled
-	 * @return
+	 * @deprecated Retained for binary compatibility. Always returns {@code -1} (unset).
 	 */
-	public LmdbStoreConfig setSketchEstimatorEnabled(Boolean sketchEstimatorEnabled) {
-		this.sketchEstimatorEnabled = sketchEstimatorEnabled;
-		return this;
-	}
-
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public int getSketchEstimatorSubjectBucketCount() {
-		return sketchEstimatorSubjectBucketCount;
+		return -1;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public LmdbStoreConfig setSketchEstimatorSubjectBucketCount(int sketchEstimatorSubjectBucketCount) {
-		this.sketchEstimatorSubjectBucketCount = Math.max(4, sketchEstimatorSubjectBucketCount);
 		return this;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public int getSketchEstimatorPredicateBucketCount() {
-		return sketchEstimatorPredicateBucketCount;
+		return -1;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public LmdbStoreConfig setSketchEstimatorPredicateBucketCount(int sketchEstimatorPredicateBucketCount) {
-		this.sketchEstimatorPredicateBucketCount = Math.max(4, sketchEstimatorPredicateBucketCount);
 		return this;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public int getSketchEstimatorObjectBucketCount() {
-		return sketchEstimatorObjectBucketCount;
+		return -1;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public LmdbStoreConfig setSketchEstimatorObjectBucketCount(int sketchEstimatorObjectBucketCount) {
-		this.sketchEstimatorObjectBucketCount = Math.max(4, sketchEstimatorObjectBucketCount);
 		return this;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public int getSketchEstimatorContextBucketCount() {
-		return sketchEstimatorContextBucketCount;
+		return -1;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorSubjectBucketCount()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public LmdbStoreConfig setSketchEstimatorContextBucketCount(int sketchEstimatorContextBucketCount) {
-		this.sketchEstimatorContextBucketCount = Math.max(4, sketchEstimatorContextBucketCount);
 		return this;
 	}
 
+	/**
+	 * @deprecated Context-pair sketches were removed together with the per-column sketch estimator. Kept for binary
+	 *             compatibility, always returns {@code false}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public boolean getSketchEstimatorContextPairSketchesEnabled() {
-		return sketchEstimatorContextPairSketchesEnabled;
+		return false;
 	}
 
+	/**
+	 * @deprecated No-op kept for binary compatibility; see {@link #getSketchEstimatorContextPairSketchesEnabled()}.
+	 */
+	@Deprecated(since = "6.1.0", forRemoval = true)
 	public LmdbStoreConfig setSketchEstimatorContextPairSketchesEnabled(
 			boolean sketchEstimatorContextPairSketchesEnabled) {
-		this.sketchEstimatorContextPairSketchesEnabled = sketchEstimatorContextPairSketchesEnabled;
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Returns the historical default. */
+	@Deprecated(since = "6.2.0")
 	public long getSketchEstimatorThrottleEveryN() {
-		return sketchEstimatorThrottleEveryN;
+		return SKETCH_ESTIMATOR_THROTTLE_EVERY_N;
 	}
 
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
 	public LmdbStoreConfig setSketchEstimatorThrottleEveryN(long sketchEstimatorThrottleEveryN) {
-		this.sketchEstimatorThrottleEveryN = Math.max(0L, sketchEstimatorThrottleEveryN);
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Returns the historical default. */
+	@Deprecated(since = "6.2.0")
 	public long getSketchEstimatorThrottleMillis() {
-		return sketchEstimatorThrottleMillis;
+		return SKETCH_ESTIMATOR_THROTTLE_MILLIS;
 	}
 
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
 	public LmdbStoreConfig setSketchEstimatorThrottleMillis(long sketchEstimatorThrottleMillis) {
-		this.sketchEstimatorThrottleMillis = Math.max(0L, sketchEstimatorThrottleMillis);
 		return this;
+	}
+
+	/** Returns the evidence policy used by Frontier planning and runtime learning. */
+	public String getSketchEstimatorEvidenceMode() {
+		return sketchEstimatorEvidenceMode;
+	}
+
+	public LmdbStoreConfig setSketchEstimatorEvidenceMode(String sketchEstimatorEvidenceMode) {
+		this.sketchEstimatorEvidenceMode = normalizeSketchEstimatorEvidenceMode(sketchEstimatorEvidenceMode);
+		return this;
+	}
+
+	public FrontierEstimatorMode getFrontierEstimatorMode() {
+		return frontierEstimatorMode;
+	}
+
+	public LmdbStoreConfig setFrontierEstimatorMode(FrontierEstimatorMode frontierEstimatorMode) {
+		if (frontierEstimatorMode == null) {
+			throw new IllegalArgumentException("Frontier estimator mode is required");
+		}
+		this.frontierEstimatorMode = frontierEstimatorMode;
+		return this;
+	}
+
+	public long getFrontierSynopsisBudgetBytes() {
+		return frontierSynopsisBudgetBytes;
+	}
+
+	public LmdbStoreConfig setFrontierSynopsisBudgetBytes(long frontierSynopsisBudgetBytes) {
+		if (frontierSynopsisBudgetBytes < 0L) {
+			throw new IllegalArgumentException("Frontier synopsis budget must be nonnegative");
+		}
+		this.frontierSynopsisBudgetBytes = frontierSynopsisBudgetBytes;
+		return this;
+	}
+
+	public long getFrontierHeapBudgetBytes() {
+		return frontierHeapBudgetBytes;
+	}
+
+	public LmdbStoreConfig setFrontierHeapBudgetBytes(long frontierHeapBudgetBytes) {
+		if (frontierHeapBudgetBytes < 0L) {
+			throw new IllegalArgumentException("Frontier heap budget must be nonnegative");
+		}
+		this.frontierHeapBudgetBytes = frontierHeapBudgetBytes;
+		frontierHeapBudgetExplicitlyConfigured = true;
+		return this;
+	}
+
+	public long getFrontierStatisticsMaxLagMillis() {
+		return frontierStatisticsMaxLagMillis;
+	}
+
+	public LmdbStoreConfig setFrontierStatisticsMaxLagMillis(long frontierStatisticsMaxLagMillis) {
+		if (frontierStatisticsMaxLagMillis < 0L) {
+			throw new IllegalArgumentException("Frontier statistics maximum lag must be nonnegative");
+		}
+		this.frontierStatisticsMaxLagMillis = frontierStatisticsMaxLagMillis;
+		return this;
+	}
+
+	public long getFrontierCacheEvidenceBudgetBytes() {
+		return frontierCacheEvidenceBudgetBytes;
+	}
+
+	public LmdbStoreConfig setFrontierCacheEvidenceBudgetBytes(long evidenceBudgetBytes) {
+		if (evidenceBudgetBytes < 0L) {
+			throw new IllegalArgumentException("Frontier cache evidence budget must be nonnegative");
+		}
+		frontierCacheEvidenceBudgetBytes = evidenceBudgetBytes;
+		return this;
+	}
+
+	public int getFrontierPlanCacheMaximumVariants() {
+		return frontierPlanCacheMaximumVariants;
+	}
+
+	public LmdbStoreConfig setFrontierPlanCacheMaximumVariants(int maximumVariants) {
+		requirePlanCacheCount(maximumVariants, "Frontier plan-cache maximum variants");
+		frontierPlanCacheMaximumVariants = maximumVariants;
+		return this;
+	}
+
+	public int getFrontierPlanCacheRefreshThreads() {
+		return frontierPlanCacheRefreshThreads;
+	}
+
+	public LmdbStoreConfig setFrontierPlanCacheRefreshThreads(int refreshThreads) {
+		requirePlanCacheCount(refreshThreads, "Frontier plan-cache refresh threads");
+		frontierPlanCacheRefreshThreads = refreshThreads;
+		return this;
+	}
+
+	public double getFrontierPlanCacheMaximumCanaryFraction() {
+		return frontierPlanCacheMaximumCanaryFraction;
+	}
+
+	public LmdbStoreConfig setFrontierPlanCacheMaximumCanaryFraction(double canaryFraction) {
+		if (!Double.isFinite(canaryFraction) || canaryFraction < 0.0d || canaryFraction > 0.25d) {
+			throw new IllegalArgumentException("Frontier plan-cache canary fraction must be in [0, 0.25]");
+		}
+		frontierPlanCacheMaximumCanaryFraction = canaryFraction;
+		return this;
+	}
+
+	/**
+	 * Whether a plan served from the pipeline plan cache keeps its explanation diagnostics
+	 * ({@code optimizer.packedExplanation}, {@code optimizer.packedExplanationJson} and
+	 * {@code optimizer.cascadesTraceJson}). Off by default: the cache then retains a short placeholder instead, which
+	 * lets it hold more plans. EXPLAIN text and JSON never contain these diagnostics; only direct metric access on the
+	 * explained plan reads them, as plan-capture tooling does.
+	 */
+	public boolean getRetainCachedPlanDiagnostics() {
+		return retainCachedPlanDiagnostics;
+	}
+
+	public LmdbStoreConfig setRetainCachedPlanDiagnostics(boolean retainCachedPlanDiagnostics) {
+		this.retainCachedPlanDiagnostics = retainCachedPlanDiagnostics;
+		return this;
+	}
+
+	private static void requirePlanCacheCount(int value, String name) {
+		if (value < 1 || value > 16) {
+			throw new IllegalArgumentException(name + " must be in range 1..16");
+		}
 	}
 
 	public boolean getOptimizerSamplingEnabled() {
@@ -1038,6 +1263,54 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	public LmdbStoreConfig setBackgroundRawSamplingMaxMillisPerCycle(long backgroundRawSamplingMaxMillisPerCycle) {
 		this.backgroundRawSamplingMaxMillisPerCycle = Math.max(0L, backgroundRawSamplingMaxMillisPerCycle);
 		return this;
+	}
+
+	public boolean getPredicateGuaranteeIndexEnabled() {
+		return predicateGuaranteeIndexEnabled;
+	}
+
+	public LmdbStoreConfig setPredicateGuaranteeIndexEnabled(boolean predicateGuaranteeIndexEnabled) {
+		this.predicateGuaranteeIndexEnabled = predicateGuaranteeIndexEnabled;
+		return this;
+	}
+
+	public boolean getPredicateGuaranteeIndexAutoRebuild() {
+		return predicateGuaranteeIndexAutoRebuild;
+	}
+
+	public LmdbStoreConfig setPredicateGuaranteeIndexAutoRebuild(boolean predicateGuaranteeIndexAutoRebuild) {
+		this.predicateGuaranteeIndexAutoRebuild = predicateGuaranteeIndexAutoRebuild;
+		return this;
+	}
+
+	public String getPredicateGuaranteeExcludedPredicates() {
+		return predicateGuaranteeExcludedPredicates;
+	}
+
+	public LmdbStoreConfig setPredicateGuaranteeExcludedPredicates(String predicateGuaranteeExcludedPredicates) {
+		this.predicateGuaranteeExcludedPredicates = predicateGuaranteeExcludedPredicates == null
+				? ""
+				: predicateGuaranteeExcludedPredicates.trim();
+		return this;
+	}
+
+	public Set<String> getPredicateGuaranteeExcludedPredicateSet() {
+		if (predicateGuaranteeExcludedPredicates.isEmpty()) {
+			return Collections.emptySet();
+		}
+		Set<String> excludedPredicates = new LinkedHashSet<>();
+		StringTokenizer tokenizer = new StringTokenizer(predicateGuaranteeExcludedPredicates, ", \t\r\n");
+		while (tokenizer.hasMoreTokens()) {
+			String predicate = tokenizer.nextToken().trim();
+			if (predicate.length() > 1 && predicate.charAt(0) == '<'
+					&& predicate.charAt(predicate.length() - 1) == '>') {
+				predicate = predicate.substring(1, predicate.length() - 1);
+			}
+			if (!predicate.isEmpty()) {
+				excludedPredicates.add(predicate);
+			}
+		}
+		return Collections.unmodifiableSet(excludedPredicates);
 	}
 
 	@Experimental
@@ -1332,36 +1605,45 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		if (!orderedNumericIds) {
 			m.add(implNode, LmdbStoreSchema.ORDERED_NUMERIC_IDS, vf.createLiteral(false));
 		}
-		if (sketchEstimatorEnabled != null) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED, vf.createLiteral(sketchEstimatorEnabled));
+		if (!"adaptive".equals(sketchEstimatorEvidenceMode)) {
+			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_EVIDENCE_MODE,
+					vf.createLiteral(sketchEstimatorEvidenceMode));
 		}
-		if (sketchEstimatorSubjectBucketCount >= 0) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_SUBJECT_BUCKET_COUNT,
-					vf.createLiteral(sketchEstimatorSubjectBucketCount));
+		if (frontierEstimatorMode != FRONTIER_ESTIMATOR_MODE) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_ESTIMATOR_MODE,
+					vf.createLiteral(frontierEstimatorMode.getConfigValue()));
 		}
-		if (sketchEstimatorPredicateBucketCount >= 0) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_PREDICATE_BUCKET_COUNT,
-					vf.createLiteral(sketchEstimatorPredicateBucketCount));
+		if (frontierSynopsisBudgetBytes != FRONTIER_SYNOPSIS_BUDGET_BYTES) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_SYNOPSIS_BUDGET_BYTES,
+					vf.createLiteral(frontierSynopsisBudgetBytes));
 		}
-		if (sketchEstimatorObjectBucketCount >= 0) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_OBJECT_BUCKET_COUNT,
-					vf.createLiteral(sketchEstimatorObjectBucketCount));
+		if (frontierHeapBudgetExplicitlyConfigured) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_HEAP_BUDGET_BYTES,
+					vf.createLiteral(frontierHeapBudgetBytes));
 		}
-		if (sketchEstimatorContextBucketCount >= 0) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_BUCKET_COUNT,
-					vf.createLiteral(sketchEstimatorContextBucketCount));
+		if (frontierStatisticsMaxLagMillis != FRONTIER_STATISTICS_MAX_LAG_MILLIS) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_STATISTICS_MAX_LAG_MILLIS,
+					vf.createLiteral(frontierStatisticsMaxLagMillis));
 		}
-		if (sketchEstimatorContextPairSketchesEnabled) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_PAIR_SKETCHES_ENABLED,
-					vf.createLiteral(true));
+		if (frontierCacheEvidenceBudgetBytes != FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES,
+					vf.createLiteral(frontierCacheEvidenceBudgetBytes));
 		}
-		if (sketchEstimatorThrottleEveryN != SKETCH_ESTIMATOR_THROTTLE_EVERY_N) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N,
-					vf.createLiteral(sketchEstimatorThrottleEveryN));
+		if (frontierPlanCacheMaximumVariants != FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS,
+					vf.createLiteral(frontierPlanCacheMaximumVariants));
 		}
-		if (sketchEstimatorThrottleMillis != SKETCH_ESTIMATOR_THROTTLE_MILLIS) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS,
-					vf.createLiteral(sketchEstimatorThrottleMillis));
+		if (frontierPlanCacheRefreshThreads != FRONTIER_PLAN_CACHE_REFRESH_THREADS) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_REFRESH_THREADS,
+					vf.createLiteral(frontierPlanCacheRefreshThreads));
+		}
+		if (Double.compare(frontierPlanCacheMaximumCanaryFraction,
+				FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION) != 0) {
+			m.add(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION,
+					vf.createLiteral(frontierPlanCacheMaximumCanaryFraction));
+		}
+		if (retainCachedPlanDiagnostics) {
+			m.add(implNode, LmdbStoreSchema.RETAIN_CACHED_PLAN_DIAGNOSTICS, vf.createLiteral(true));
 		}
 		if (!optimizerSamplingEnabled) {
 			m.add(implNode, LmdbStoreSchema.OPTIMIZER_SAMPLING_ENABLED, vf.createLiteral(false));
@@ -1379,6 +1661,16 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		if (backgroundRawSamplingMaxMillisPerCycle != BACKGROUND_RAW_SAMPLING_MAX_MILLIS_PER_CYCLE) {
 			m.add(implNode, LmdbStoreSchema.BACKGROUND_RAW_SAMPLING_MAX_MILLIS_PER_CYCLE,
 					vf.createLiteral(backgroundRawSamplingMaxMillisPerCycle));
+		}
+		if (!predicateGuaranteeIndexEnabled) {
+			m.add(implNode, LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_ENABLED, vf.createLiteral(false));
+		}
+		if (!predicateGuaranteeIndexAutoRebuild) {
+			m.add(implNode, LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_AUTO_REBUILD, vf.createLiteral(false));
+		}
+		if (!predicateGuaranteeExcludedPredicates.isEmpty()) {
+			m.add(implNode, LmdbStoreSchema.PREDICATE_GUARANTEE_EXCLUDED_PREDICATES,
+					vf.createLiteral(predicateGuaranteeExcludedPredicates));
 		}
 		if (directAdjacencyMode != null) {
 			m.add(implNode, LmdbStoreSchema.DIRECT_ADJACENCY_MODE, vf.createLiteral(directAdjacencyMode.name()));
@@ -1662,54 +1954,103 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 						}
 					});
 
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED, null))
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_EVIDENCE_MODE, null))
+					.ifPresent(lit -> setSketchEstimatorEvidenceMode(lit.getLabel()));
+
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.FRONTIER_ESTIMATOR_MODE, null))
 					.ifPresent(lit -> {
 						try {
-							setSketchEstimatorEnabled(lit.booleanValue());
+							setFrontierEstimatorMode(FrontierEstimatorMode.fromConfigValue(lit.getLabel()));
 						} catch (IllegalArgumentException e) {
-							throw new SailConfigException(
-									"Boolean value required for " + LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED
-											+ " property, found " + lit);
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_ESTIMATOR_MODE, lit, e);
 						}
 					});
 
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_SUBJECT_BUCKET_COUNT, null))
-					.ifPresent(lit -> setSketchEstimatorSubjectBucketCount(parseInt(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_SUBJECT_BUCKET_COUNT)));
-
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_PREDICATE_BUCKET_COUNT,
-					null))
-					.ifPresent(lit -> setSketchEstimatorPredicateBucketCount(parseInt(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_PREDICATE_BUCKET_COUNT)));
-
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_OBJECT_BUCKET_COUNT, null))
-					.ifPresent(lit -> setSketchEstimatorObjectBucketCount(parseInt(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_OBJECT_BUCKET_COUNT)));
-
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_BUCKET_COUNT, null))
-					.ifPresent(lit -> setSketchEstimatorContextBucketCount(parseInt(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_BUCKET_COUNT)));
-
-			Models.objectLiteral(m.getStatements(implNode,
-					LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_PAIR_SKETCHES_ENABLED, null))
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.FRONTIER_SYNOPSIS_BUDGET_BYTES, null))
 					.ifPresent(lit -> {
 						try {
-							setSketchEstimatorContextPairSketchesEnabled(lit.booleanValue());
+							setFrontierSynopsisBudgetBytes(
+									parseLong(lit, LmdbStoreSchema.FRONTIER_SYNOPSIS_BUDGET_BYTES));
 						} catch (IllegalArgumentException e) {
-							throw new SailConfigException(
-									"Boolean value required for "
-											+ LmdbStoreSchema.SKETCH_ESTIMATOR_CONTEXT_PAIR_SKETCHES_ENABLED
-											+ " property, found " + lit);
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_SYNOPSIS_BUDGET_BYTES, lit, e);
 						}
 					});
 
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N, null))
-					.ifPresent(lit -> setSketchEstimatorThrottleEveryN(parseLong(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N)));
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.FRONTIER_HEAP_BUDGET_BYTES, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierHeapBudgetBytes(
+									parseLong(lit, LmdbStoreSchema.FRONTIER_HEAP_BUDGET_BYTES));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_HEAP_BUDGET_BYTES, lit, e);
+						}
+					});
 
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS, null))
-					.ifPresent(lit -> setSketchEstimatorThrottleMillis(parseLong(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS)));
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.FRONTIER_STATISTICS_MAX_LAG_MILLIS, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierStatisticsMaxLagMillis(
+									parseLong(lit, LmdbStoreSchema.FRONTIER_STATISTICS_MAX_LAG_MILLIS));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(
+									LmdbStoreSchema.FRONTIER_STATISTICS_MAX_LAG_MILLIS, lit, e);
+						}
+					});
+
+			Models.objectLiteral(
+					m.getStatements(implNode, LmdbStoreSchema.FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierCacheEvidenceBudgetBytes(
+									parseLong(lit, LmdbStoreSchema.FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_CACHE_EVIDENCE_BUDGET_BYTES, lit, e);
+						}
+					});
+
+			Models.objectLiteral(
+					m.getStatements(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierPlanCacheMaximumVariants(
+									parseInt(lit, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_VARIANTS, lit, e);
+						}
+					});
+
+			Models.objectLiteral(
+					m.getStatements(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_REFRESH_THREADS, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierPlanCacheRefreshThreads(
+									parseInt(lit, LmdbStoreSchema.FRONTIER_PLAN_CACHE_REFRESH_THREADS));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_PLAN_CACHE_REFRESH_THREADS, lit, e);
+						}
+					});
+
+			Models.objectLiteral(
+					m.getStatements(implNode, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION, null))
+					.ifPresent(lit -> {
+						try {
+							setFrontierPlanCacheMaximumCanaryFraction(
+									parseDouble(lit, LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION));
+						} catch (IllegalArgumentException e) {
+							throw invalidFrontierValue(LmdbStoreSchema.FRONTIER_PLAN_CACHE_MAXIMUM_CANARY_FRACTION,
+									lit, e);
+						}
+					});
+
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.RETAIN_CACHED_PLAN_DIAGNOSTICS, null))
+					.ifPresent(lit -> {
+						try {
+							setRetainCachedPlanDiagnostics(lit.booleanValue());
+						} catch (IllegalArgumentException e) {
+							throw new SailConfigException("Boolean value required for "
+									+ LmdbStoreSchema.RETAIN_CACHED_PLAN_DIAGNOSTICS + " property, found " + lit);
+						}
+					});
 
 			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.OPTIMIZER_SAMPLING_ENABLED, null))
 					.ifPresent(lit -> {
@@ -1746,6 +2087,34 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 					.ifPresent(lit -> setBackgroundRawSamplingMaxMillisPerCycle(parseLong(lit,
 							LmdbStoreSchema.BACKGROUND_RAW_SAMPLING_MAX_MILLIS_PER_CYCLE)));
 
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_ENABLED, null))
+					.ifPresent(lit -> {
+						try {
+							setPredicateGuaranteeIndexEnabled(lit.booleanValue());
+						} catch (IllegalArgumentException e) {
+							throw new SailConfigException(
+									"Boolean value required for "
+											+ LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_ENABLED
+											+ " property, found " + lit);
+						}
+					});
+
+			Models.objectLiteral(
+					m.getStatements(implNode, LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_AUTO_REBUILD, null))
+					.ifPresent(lit -> {
+						try {
+							setPredicateGuaranteeIndexAutoRebuild(lit.booleanValue());
+						} catch (IllegalArgumentException e) {
+							throw new SailConfigException(
+									"Boolean value required for "
+											+ LmdbStoreSchema.PREDICATE_GUARANTEE_INDEX_AUTO_REBUILD
+											+ " property, found " + lit);
+						}
+					});
+
+			Models.objectLiteral(m.getStatements(implNode,
+					LmdbStoreSchema.PREDICATE_GUARANTEE_EXCLUDED_PREDICATES, null))
+					.ifPresent(lit -> setPredicateGuaranteeExcludedPredicates(lit.getLabel()));
 			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.DIRECT_ADJACENCY_MODE, null))
 					.ifPresent(lit -> {
 						try {
@@ -1928,5 +2297,26 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		} catch (NumberFormatException e) {
 			throw new SailConfigException("Double value required for " + property + " property, found " + lit);
 		}
+	}
+
+	private static SailConfigException invalidFrontierValue(org.eclipse.rdf4j.model.IRI property,
+			org.eclipse.rdf4j.model.Literal literal, IllegalArgumentException cause) {
+		return new SailConfigException("Invalid value for " + property + " property, found " + literal, cause);
+	}
+
+	private static String normalizeSketchEstimatorEvidenceMode(String value) {
+		if (value == null) {
+			throw new SailConfigException("Sketch estimator evidence mode value required, found null");
+		}
+		String normalized = value.trim()
+				.replace("-", "")
+				.replace("_", "")
+				.toLowerCase(Locale.ROOT);
+		return switch (normalized) {
+		case "snapshotonly" -> "snapshot-only";
+		case "adaptive" -> "adaptive";
+		default -> throw new SailConfigException(
+				"Sketch estimator evidence mode value required: snapshot-only or adaptive; found " + value);
+		};
 	}
 }

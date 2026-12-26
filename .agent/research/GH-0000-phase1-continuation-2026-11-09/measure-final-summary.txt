@@ -1,0 +1,255 @@
+PART A — merged build (private copy trees/measure-r6 of the real tree at HEAD 4ab0c09438 + 154 modified files, copied
+2026-11-10 10:01:32-10:01:56, 24 s, load 9.4 -> 12.8; quick-installed into isolated Maven workspace "measure-r6",
+offline attempt failed on a missing maven-dependency-plugin 3.11.0, rerun once online: 1 min 36 s at load 13-16.5;
+classpath frozen to measure-final/lib-final + cp-final.txt by make_cp.py, all rdf4j entries mapped to that build).
+All runs on fresh APFS clones of measure-auto/stores/pristine (clone + learned-state deleted after each run).
+
+A1 planner, 182 theme queries, 1 planning per query per JVM. Default = auto / 512 search units; exact =
+-Drdf4j.optimizer.lmdb.cascades.mode=exact. Status/price/comparison/units from the capture runs (final-A, final-B:
+CascadesPlan capture shadow from measure-auto/harness/shadow-after1-src, which is byte-identical to the merged
+CascadesPlan apart from the one hook line). Times = per-query median of 3 runs without shadow; each merged run was
+paired with a concurrent run of the after-round-1 build (lib-after1) for the same mode, so both saw the same load.
+Load during A1: 18.6 - 67 (1-min avg).
+
+                                         before      after round 1     merged (this run)
+  default search COMPLETE                    28            135              135
+          BUDGET_EXHAUSTED (CANDIDATE_EVAL.) 148            40               41
+          FALLBACK (not Cascades)              6              7                6
+  unpriced selected plans (price UNAVAIL.)  139             11               12
+  comparison COMPLETE / UNAVAILABLE_COST  21/155         25/150           25/151
+  search units  min/median/max (n)      -           5/114/814 (175)   5/116.5/1161 (176)
+  provider work units min/median/max    -       69/1794/21592 (175)  69/1808/23393 (176)
+  exact: COMPLETE/RESOURCE_LIMIT/FALLBACK 155/21/6      155/21/6         155/21/6
+  exact comparison COMPLETE/UNAVAIL.       31/145         32/144           32/144
+  exact search units min/med/max            -          5/114/23245      5/114/23245
+  exact provider units min/med/max          -       69/1847.5/378645  69/1847.5/378645
+  default plan != exact plan (physical)   139            52               54
+  default join order != exact order       114            51               52
+  total cold planning ms default        13,896 (*)     37,494 (*)       47,797   [after1 same load: 46,795]
+  total cold planning ms exact          59,335 (*)     55,660 (*)       62,381   [after1 same load: 62,735]
+  per-query median ms default / exact    65.0/128.5(*)  139.8/120.9(*)  169.8/140.8 [after1 same load 172.3/143.4]
+  (*) earlier runs (00:47-00:57), different machine load; not comparable in absolute terms. The same-load pair is
+      the comparison: merged/after1 = 1.02 (default), 0.99 (exact); per-query ratio buckets (default) 0.8-1.25: 130,
+      0.5-0.8: 23, 1.25-2: 25, >2: 3, <0.5: 1 — i.e. noise-level differences at load 20-67.
+
+  merged vs after round 1, plan by plan: default plans identical for 181/182. The one change is SOCIAL_MEDIA q10:
+  FALLBACK (not Cascades) in after-round-1, now planned by Cascades (BUDGET_EXHAUSTED, unpriced, UNAVAILABLE_COST,
+  1161 search units) — it accounts for every count that moved (+1 BUDGET_EXHAUSTED, +1 unpriced, +1 UNAVAILABLE_COST,
+  -1 FALLBACK) and for the larger max search units. Search units equal per query on the other 175. Exact plans
+  identical for 181/182; LIBRARY q5 exact plan differs (both COMPLETE, priced, UNAVAILABLE_COST; 110 -> 106 units).
+  Default plans that differ from exact: 54 (52 + SOCIAL_MEDIA q10 + LIBRARY q5).
+  Slowest default plannings (median ms, merged / after1 same load): MEDICAL_RECORDS q3 3080/3209, LIBRARY q8
+  1714/1274, ADAPTIVE_FILTER_PLACEMENT q1 1243/920, MEDICAL_RECORDS q0 1116/935, SPARSE q6 1077/1356.
+
+A2 cache harness, default budget (64 MiB evidence -> 4 MiB pipeline), 182 queries x 3 plannings, no execution,
+benchmark planning config (ProbeConfigs.planConfig: snapshot-only evidence, native evaluation on), run alone at load
+26-31 (10:13:25-10:14:47).
+                                          base (r3 harness)   cache round 6     merged (this run)
+  pipeline hits by attempt                  {2:38, 3:174}     {2:47, 3:175}     {2:49, 3:175}
+  bypasses (no hit/flight/wait) by attempt  {1:10,2:1,3:1}    {1:27,2:1,3:1}    {1:22,2:1,3:1}
+    of which capacity (looked up, no flight)    {1:9}             {1:26}            {1:21}
+    never looked up (pipeline-ineligible)   {1:1,2:1,3:1}     {1:1,2:1,3:1}     {1:1,2:1,3:1}
+  flight owners by attempt              {1:172,2:143,3:7} {1:155,2:134,3:6} {1:160,2:132,3:6}
+  evictions (counter)                           168               150               150
+  publications                                  174               175               175
+  families resident at end                        6                25                25
+  modeled family size mean / median (KB)    1024.6/949.8      305.5/290.4      308.8/290.4 (range 65.6-1016.4)
+  queries whose plan differs across attempts      0                 0                 0
+  plannings with a wall-clock cut              0 (*)                0                 0
+  attempt-2 total planMillis                 26,101            12,828            25,914  (load-dependent)
+  attempt-3 total planMillis                  1,016               204               363
+  attempt-1 total planMillis                 36,798            21,356            41,534
+  second planning path by first comparison: COMPLETE -> PIPELINE 12 / FRESH 10 / PACKED 3;
+    UNAVAILABLE_COST -> PIPELINE 37 / FRESH 106 / PACKED 8; not Cascades -> UNOBSERVED 6 (r6: 12/9/4, 35/107/9, 6).
+  third planning: COMPLETE -> PIPELINE 24, FRESH 1; UNAVAILABLE_COST -> PIPELINE 151; UNOBSERVED 6 (same as r6).
+  (*) base probe predates the cut counter. Earlier 2-planning cache harness: before 18 second-planning
+      PIPELINE_CACHE hits (all COMPLETE), after round 1: 22.
+  Per planning, the merged run's path sequence is identical to cache round 5 (0 of 546 differ) and differs from the
+  cache-round-6 run in 16 of 546 plannings; the merged tree's LmdbPlanDecisionCache / LmdbPipelinePlanCache /
+  LmdbQueryOptimizerPipeline / LmdbCacheValueCopies are byte-identical to the round-6 implementer's tree, so the
+  r6 difference is run-to-run variation, not code.
+
+PART B — does the pipeline plan cache hit when queries are executed? (merged build)
+
+Harness (measure-final/probe-b-src/ExecCacheProbe.java, driver run_b.sh): fresh APFS clone of the pristine store per
+run; plannings through the same benchmark preparation path as the A2 harness (LmdbBenchmarkQueryPlan.openPreparation +
+optimize, no timeout property); an evaluation = the same preparation path (its planning is a cache lookup too, recorded
+as the "eval" planning) + precompile + transfer + drain under a 10 s TimeLimitIteration, then
+LmdbTestUtil.awaitBackgroundMaintenance(store, 600 s). Timed-out evaluations count as executed.
+Per planning the probe records the cache's own lookup decision, flight path, publication/refusal, and the planning
+context the cache keyed and checked (data / Frontier / LEO / learned-evidence revision, predicate-range version, filter
+read identity, exact key) through a measurement shadow of LmdbPipelinePlanCache (shadow-b-src, generated by
+make_shadow_b.py from the merged source: recording calls only). Plans' own metrics carry nothing on a miss: on a
+re-planned plan optimizer.pipelinePlanCacheHit=false is the only cache metric (lookup outcome / reason / authority are
+annotated on hits only), so every miss reason below is the cache's LookupDecision.reason() captured by the shadow.
+Shadow neutrality: the A2 sequence run with the shadow (recording on, A2's config) gave the same hits by attempt
+({2:49, 3:175}) and the same path in 536/546 plannings; two unshadowed runs differ in 0-16/546.
+LEO-revision components were read by the probe before/after each step (operator-feedback epoch, filter-selectivity
+revision, learned-filter revision, provider generation; plan-lifecycle revision separately: it is not part of the
+cache's LEO revision).
+
+Configuration. "Store default" = new LmdbStoreConfig("spoc,ospc,psoc,posc") (the pristine store's index layout) with
+1 GiB initial map sizes, everything else default: adaptive evidence, native evaluation OFF, direct adjacency and value
+overlay off, sketch off, Frontier AUTHORITATIVE, optimizer sampling cap 2 ms, 64 MiB evidence budget (4 MiB pipeline).
+This differs from A2's planning config (ProbeConfigs.planConfig: snapshot-only evidence, native evaluation ON,
+sampling cap 30 s). Measured before choosing (3-query smoke runs, then confirmed by the full B1 runs): with native
+evaluation ON (benchmark config, even with adaptive evidence) evaluations almost never publish runtime feedback (estimate
+trace on LIBRARY q8: the only runtime-feedback target resolved is the QueryRoot, rejected for contract epoch 0; full
+B1: 10 of 182 evaluations moved the LEO revision, 9 through the filter-selectivity revision, the operator-feedback
+epoch moved once); with native evaluation OFF it does (full B1: 119 of 182). So B was run in the store default
+(primary) and, as a contrast, B1 in the benchmark config with adaptive evidence ("bench-native").
+
+B1 — per query, emptied decision cache: plan1, plan2, evaluate (+settle), plan3, plan4.  182 queries:
+151 replay-only, 24 ranked, 6 unsupported (not Cascades: DATA_TRANSFORMATION q0/q2/q7, PHARMA q3, REAL_ESTATE q6,
+TRAIN q8), 1 never looked up (EXPLORATION q10, pipeline-ineligible). Kind = kind of the query's first computed decision.
+
+                                   store default (primary)              benchmark config, adaptive ("bench-native")
+  load (1-min, per row) min/med/max   14.1 / 42.0 / 66.3                     31.9 / 47.6 / 64.9
+  evaluations timed out (10 s)        67 / 182                               39 / 182
+  evaluation errors                   0                                      1 (PHARMA q9, see caveats)
+  evaluations that moved LEO          119 / 182                              10 / 182
+  hit rate plan2 (before execution)   111/182: ranked 22/24, replay-only 89/151   118/182: ranked 22/24, replay-only 96/151
+  hit rate of the eval's planning     131/182: ranked 22/24, replay-only 109/151  172/182: ranked 24/24, replay-only 148/151
+  hit rate plan3 (after execution)    57/182:  ranked 22/24, replay-only 35/151   165/182: ranked 24/24, replay-only 141/151
+  hit rate plan4                      150/182: ranked 23/24, replay-only 127/151  174/182: ranked 24/24, replay-only 150/151
+  plan3 hit | entry resident (plan2 hit):
+      ranked                          22/22 (19 confident, 3 served stale:    22/22
+                                      outside-stability-envelope + refresh)
+      replay-only                     33/89 (37%)                             88/96 (92%)
+  replay-only, plan2 hit, split by whether the evaluation moved LEO:
+      LEO moved  -> plan3              56/56 miss                              7/7 miss
+      LEO same   -> plan3              33/33 hit                               88/89 hit
+  replay-only, plan2 hit, completed vs timed-out evaluation:
+      completed  -> plan3              0/52 hit (52/52 moved LEO)              62/70 hit (7 moved LEO)
+      timed out  -> plan3              33/37 hit (4 moved LEO)                 26/26 hit (0 moved LEO)
+  plan3 misses (125 / 17), cache reason:
+      replay-only-not-identical        86 (evidence differs in globalEpoch+   10
+                                       leo+learnedCorrection+dependencies =
+                                       the LEO-derived fields; data/Frontier
+                                       never)
+      exact-alias-miss, never published 32 (wall-clock-cut / revision-moved     -
+                                       refusals of every earlier planning)
+      unsupported (EVERY_REPLAN)       6                                       6
+      no pipeline call                 1                                       1
+  re-plans after the query's entry had been published: 89 plannings, 67.1 s    12 plannings, 3.5 s
+      (median hit 1.7 / 2.3 ms -> saved by unconditional hits: 66.9 s / 3.4 s)
+  what moved across the evaluation (probe-read, before the eval's planning -> after settle):
+      leo + learnedEvidence 119, operator-feedback epoch 115, filter-selectivity revision 41, plan-lifecycle 77,
+      nothing 52; data, Frontier, predicate-range version, learned-filter revision, provider generation: never.
+      Bench-native: leo 10 (filter revision 9, feedback epoch 1), nothing 172.
+      Nothing moved between the end of an evaluation and the end of the settle wait in any of the 364 evaluations
+      (publication is synchronous; awaitBackgroundMaintenance returned in 61 / 72 ms in total).
+  cache-context revisions differing between plan2 and plan3 (what the cache itself keyed/checked): only
+      leoRevision + learnedEvidenceRevision (120 queries default, 15 bench-native); data, Frontier, predicate-range
+      version, filter read identity and exact key never differed.
+  Planning itself refuses publication (store default): plan1 owners 181 -> 60 wall-clock cut (2 ms sampling cap),
+      20 LEO moved during the planning; plan2 owners 70 -> 44 cut, 12 moved. Bench-native: 0 cuts, plan1 58 moved
+      during planning (planning-time filter-selectivity sampling moves the LEO revision on first sight).
+
+B2/B3 — one cache, store default config. P0 = plan all 182; E_r = evaluate all (each followed by settle), P_r = plan
+all, r = 1..7 (E1-P2 = B2, E3-P7 = B3). Two runs, concurrent: the default budget (4 MiB pipeline) and, to separate
+capacity from execution, the same config with a 4 GiB evidence budget (256 MiB pipeline; also enlarges the other
+planner caches). Load per round 15-76 (row medians); 58-68 evaluations of 182 time out in every E round.
+
+  hit rate per round (E_r = the planning inside each evaluation):
+                default budget (4 MiB)                large budget (256 MiB)
+     round   all     ranked  replay-only           all      ranked   replay-only
+     P0      0/182   0/24    0/151                 0/182    0/24     0/151
+     E1      0/182   0/24    0/151                 22/182   22/24    0/151
+     P1      0/182   0/24    0/151                 22/182   22/24    0/151
+     E2      0/182   0/24    0/151                 24/182   24/24    0/151
+     P2      0/182   0/24    0/151                 30/182   24/24    6/151
+     E3..E7  0/182 each                            25/182   24/24    1/151   (each round)
+     P3..P7  0/182 each                            30/182   24/24    6/151   (each round)
+     unsupported: 0/6 in every round of both runs.
+  dominant miss reasons:
+     default budget: P1 131 / E2 171 / P2..P7 175 per round "exact-alias-miss, family no longer resident" (evicted:
+       182 queries cycle through ~25 resident families; P0 also bypassed 154 first-sight plannings because a
+       non-repeat flight may only use free space), 6 per round never published (the unsupported ones / refusals),
+       1 no pipeline call. Every re-plan publishes again and evicts the oldest family (175 publications per round).
+     large budget: "replay-only-not-identical, evidence differs in globalEpoch+leo+learnedCorrection+dependencies"
+       90 (E1), 93 (P1), 137-138 (E2/P2), 144-150 per round from E3 on; "exact-alias-miss, never published" 69/66
+       in E1/P1 falling to 6 from E4 on (wall-clock-cut / revision-moved refusals early on, unsupported later);
+       no eviction misses at all.
+  which revision moves: only LEO (+ learned-evidence, derived from it). Per E round 119-128 of 182 evaluations moved
+     LEO (operator-feedback epoch 112-122, filter-selectivity revision 31-62), the same in E7 as in E2 — no
+     convergence. Plan rounds themselves stop moving LEO from P2 on (distinct LEO values seen inside a plan round:
+     P0 17 / 2, P1 5 / 7, P2..P7 1 / 1 in default / large budget). Data, Frontier, predicate-range version, filter
+     read identity, exact key: constant throughout.
+  the replay-only hits that do occur (large budget): P2..P7 always the same 6 (ANALYTICS q7/q8, EXPLORATION
+     q6/q7/q9/q11) = exactly the queries evaluated after the last LEO-moving evaluation of the round (position
+     155-159 of 182); E3..E7 always MEDICAL_RECORDS q0 = the first evaluation of the round, before any evaluation in
+     it moved LEO. Ranked hits: E rounds 166 served stale ("outside-stability-envelope", detached refresh SUBMITTED),
+     P rounds 106 "confident-within-stability-envelope" + 60 served stale.
+  per query, own evaluations that moved a revision before they stopped (E1..E7): 121 never stopped (moved in all 7),
+     49 / 52 never moved (their evaluations time out or publish nothing), 10 / 6 stopped after 1, the rest after 2-6
+     (large / default budget).
+  per query, first plan round from which every later plan round hit: default budget: never for all 182;
+     large budget: ranked 22 from P1, 2 from P2; replay-only 6 from P2, 145 never; unsupported never.
+  planning time spent on re-plans (every E1..P7 planning that missed; every query had been planned in P0):
+     default budget 2,548 plannings, 862.5 s (~858 s saved by unconditional 1.7 ms hits)
+     large budget   2,175 plannings, 812.1 s (809.9 s saved at its 1.0 ms median hit)
+     B1 (store default) 67.1 s / 66.9 s; B1 bench-native 3.5 s / 3.4 s.
+
+Side check, repository API vs benchmark preparation path (5 queries, store default; out-b/api-check.*): an ordinary
+TupleQuery.evaluate() never hit the entry the preparation path had just published (0/10 lookups, exact-alias-miss).
+Key differences recorded by the shadow: includeInferred=false differs in queryEvaluationMode / inferenceMode;
+includeInferred=true (the API default) additionally in the planning configuration / environment class. All B numbers
+use the preparation path for both "plan" and "evaluate", so plan and evaluation share one key.
+
+MEASURED vs INFERRED
+  Measured: everything in the tables (hits, cache reasons from the cache's own LookupDecision, flight outcomes,
+  revision values from the planning context and from the runtime before/after each step, timeouts, times, loads).
+  Inferred, not measured: (1) that the LEO movement cannot converge while queries complete — read from source:
+  LmdbOperatorFeedbackStats.publishInScope calls nextFeedbackEpoch() for every accepted runtime observation before
+  learning from it (line ~703), and LmdbEstimatorRuntime.leoRevision() mixes that epoch; the measurement only shows
+  no convergence within 7 rounds. (2) That native evaluation's silence is because it resolves no per-operator
+  feedback targets: seen in one estimate-trace run (LIBRARY q8), not checked per query. (3) Why the API path keys
+  differ in queryEvaluationMode — the values themselves were not recorded, only that the fields differ.
+
+CAVEATS
+  - Machine shared and heavily loaded throughout (1-min load 14-76; another agent was running tests). A1 timings are
+    only comparable within the concurrent merged/after1 pairs; earlier before/after1 totals were taken at other loads.
+  - Part B runs overlapped: B1-default, B23-default, B1-bench-native and B23-large-budget partly ran at the same
+    time (4 JVMs, -Xmx16G each). Timeouts (10 s) and the store-default 2 ms sampling cap (wall-clock cuts ->
+    THIS_PLANNING refusals) are load-sensitive; both shape the hit rates (a timed-out evaluation rarely publishes
+    feedback, a cut planning publishes nothing).
+  - Store default != the planning harness config: native evaluation off (operator feedback published), 2 ms sampling
+    cap, adaptive evidence. A2 and Part A use ProbeConfigs.planConfig (native on, snapshot-only, 30 s cap).
+  - B1 "fresh cache": the decision cache was emptied before each query by reflection, mirroring exactly what
+    LmdbPlanDecisionCache.close() clears (families, exact aliases, reverse-evidence index, recency, retained bytes,
+    doorkeeper) but leaving it open; counters were kept. The packed plan cache and all learned state were not reset
+    (LEO state accumulates across B1's queries in one JVM).
+  - Large-budget B2/B3 changes the evidence budget, which also sizes the packed plan cache, exact-surface cache and
+    filter-pass cache, not only the pipeline cache.
+  - "plan" and "evaluate" both use the benchmark preparation path (as A2). The repository API path keys a different
+    family (side check) — B does not describe API-only usage.
+  - One evaluation error: PHARMA q9 in the native-evaluation B1 run, a plan served from the pipeline cache failed in
+    native precompilation: IllegalStateException "slot layout is already frozen" (NativeSlotLayout.positionMasks <-
+    LmdbNativeAggregatePlanner.compileRowRoot <- ...compileNativeSubquery). Not seen in the store-default runs
+    (native off). Not investigated.
+  - Queries that cannot be planned by Cascades: 6 (FALLBACK, UnsupportedCascadesOperatorException for Filter /
+    QueryRoot): DATA_TRANSFORMATION q0, q2, q7, PHARMA q3, REAL_ESTATE q6, TRAIN q8. EXPLORATION q10 never reaches a
+    pipeline cache lookup. No planning errors or watchdog interrupts in any run.
+  - Part B used a measurement shadow of LmdbPipelinePlanCache (recording only) prepended to the classpath; Part A1
+    capture runs used the CascadesPlan capture shadow (timing runs had no shadow).
+  - The store under test was always a fresh APFS clone of measure-auto/stores/pristine, deleted after the run (no
+    learned-state sidecars survive; the pristine store has none). measure-final/stores and tmp are empty.
+
+FILES (measure-final/)
+  copy-time.txt, build-time.txt, build-install*.out          copy and build record
+  make_cp.py, cp-final.txt, cp-mapping-final.txt, lib-final/  frozen merged-build classpath
+  run_a.sh, run_part_a.sh, analyze_a.py                       Part A drivers / analysis
+  probe-src/ (r6 PlanBudgetProbe + ProbeConfigs), shadow-capture-src/ (CascadesPlan capture shadow)
+  a1-per-query.csv, a1-summary.json                           A1 per query (before / after1 / merged columns)
+  a2-final-cache.summary.txt, a2-final-cache.cuts.txt, a2-per-planning.csv, export_a2.py,
+  analyze_implcache.py, count_cuts.py                         A2
+  out-a/                                                      raw A runs (jsonl/log/load)
+  run_b.sh, make_shadow_b.py, shadow-b-src/ (LmdbPipelinePlanCache shadow + ProbeCacheTrace),
+  probe-b-src/ExecCacheProbe.java, analyze_b.py               Part B harness / analysis
+  B-default-b1-plannings.csv, B-default-b23-plannings.csv, B-default-b23-queries.csv,
+  B-default-bigbudget-b23-plannings.csv, B-default-bigbudget-b23-queries.csv, B-bench-native-b1-plannings.csv
+  b-default.analysis.txt, b-default-bigbudget.analysis.txt, b-bench-native.analysis.txt
+  out-b/                                                      raw B runs; also smoke-b1, diag-trace (feedback trace),
+                                                              diag-bench-nonative, diag-default, neutral-a2 (shadow
+                                                              neutrality), api-check (API-path side check)

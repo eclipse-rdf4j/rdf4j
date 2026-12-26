@@ -369,7 +369,7 @@ class LmdbFrozenReplayTest {
 	@Test
 	@Timeout(value = 10, unit = TimeUnit.SECONDS)
 	void shutdownWakesQueuedPublisherBeforeHeldPublicationCloses(@TempDir Path directory) throws Exception {
-		LmdbSailStore backing = new LmdbSailStore(directory.toFile(), new StoreProperties(), smallMapConfig(), false,
+		LmdbSailStore backing = new LmdbSailStore(directory.toFile(), new StoreProperties(), smallMapConfig(),
 				ValueStore::new, TripleStore::new);
 		Object owner = new Object();
 		var publication = backing.getExplicitSailSource().beginPublication(owner);
@@ -2529,6 +2529,9 @@ class LmdbFrozenReplayTest {
 
 		try {
 			repository.init();
+			// Startup maintenance (deferred RDF-term-domain publication) commits its own native generation; it must
+			// finish before the test pins the generation around the failed isolated commit.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			store.getBackingStore().enableMultiThreading = false;
 			store.probe.reset();
 			store.addSailChangedListener(event -> notifications.incrementAndGet());
@@ -3214,6 +3217,9 @@ class LmdbFrozenReplayTest {
 				try (RepositoryConnection initial = repository.getConnection()) {
 					initial.add(seed);
 				}
+				// Startup maintenance (deferred RDF-term-domain publication) starts its own TripleStore transaction;
+				// it must finish before the probe counts the producer's physical attempts.
+				LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 				store.getBackingStore().enableMultiThreading = true;
 				store.probe.reset();
 				long tripleMapBefore = store.probe.tripleStore.get().mapSizeBytes();
@@ -5403,11 +5409,29 @@ class LmdbFrozenReplayTest {
 			this.captureNativeAdmission = captureNativeAdmission;
 		}
 
+		/**
+		 * Every test counts native attempts from its own first fixture commit. A fresh store's post-ready maintenance
+		 * (deferred RDF-term-domain publication) also starts triple-store transactions, and republishes when a fixture
+		 * commit lands inside its window, so the store is handed to the test only after that work has settled.
+		 */
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		public void init() throws SailException {
+			super.init();
+			try {
+				LmdbTestUtil.awaitBackgroundMaintenance(this, 30, TimeUnit.SECONDS);
+			} catch (IOException failure) {
+				throw new SailException(failure);
+			} catch (InterruptedException failure) {
+				Thread.currentThread().interrupt();
+				throw new SailException(failure);
+			}
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			if (captureNativeAdmission) {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 								valueProperties, valueConfig, probe),
 						(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new CountingTripleStore(
@@ -5436,14 +5460,14 @@ class LmdbFrozenReplayTest {
 				};
 			}
 			if (asyncQueueCapacity != null) {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 								valueProperties, valueConfig, probe),
 						(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new CountingTripleStore(
 								tripleDirectory, tripleProperties, tripleConfig, valueStore, probe),
 						asyncQueueCapacity);
 			}
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 							valueProperties,
 							valueConfig, probe),

@@ -38,7 +38,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 	/**
 	 * Flag indicating whether this iteration has been closed.
 	 */
-	private boolean closed = false;
+	private volatile boolean closed = false;
 
 	/*--------------*
 	 * Constructors *
@@ -121,6 +121,9 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 
 					result = wrappedIter.next();
 				} catch (NoSuchElementException e) {
+					if (isClosed()) {
+						return;
+					}
 					closeWithSuppressed(e);
 					throw e;
 				}
@@ -129,7 +132,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 				if (accept(candidate)) {
 					nextElement = candidate;
 				}
-			} while (nextElement == null && wrappedIter.hasNext());
+			} while (nextElement == null && !isClosed() && wrappedIter.hasNext());
 
 		} finally {
 			if (isClosed()) {
@@ -193,7 +196,7 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 	 * first cleanup failure with later failures suppressed.
 	 */
 	@InternalUseOnly
-	protected final void closeWithSuppressed(Throwable primary) {
+	protected final synchronized void closeWithSuppressed(Throwable primary) {
 		if (closed) {
 			return;
 		}

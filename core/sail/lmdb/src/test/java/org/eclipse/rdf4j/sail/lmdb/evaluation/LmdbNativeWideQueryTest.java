@@ -62,6 +62,12 @@ public class LmdbNativeWideQueryTest {
 				conn.add(vf.createIRI(EX, "x" + i), vf.createIRI(EX, "q" + i), vf.createIRI(EX, "y" + i));
 				conn.add(vf.createIRI(EX, "y" + i), vf.createIRI(EX, "r" + i), vf.createLiteral(i));
 			}
+			// One resource carrying all 64 predicates: the wide-output queries bind every projected name through a
+			// required pattern, because a name that an OPTIONAL arm may leave unbound makes the projection a semantic
+			// boundary that the ordinary evaluator runs, and then no native slot capacity is ever consumed.
+			for (int i = 0; i < 64; i++) {
+				conn.add(vf.createIRI(EX, "wide"), vf.createIRI(EX, "p" + i), vf.createLiteral("w" + i));
+			}
 			conn.commit();
 		}
 	}
@@ -106,7 +112,43 @@ public class LmdbNativeWideQueryTest {
 		return query.append("}").toString();
 	}
 
-	/** 64 projected variables bound through OPTIONAL arms: genuinely wide output. */
+	/**
+	 * The same ~73 variables, one projected, as one plain basic graph pattern: every projected name is guaranteed and
+	 * its producer is a known BGP, so the projection boundary does not take the root (a FILTER, an OPTIONAL arm or any
+	 * other unproved shape makes it a semantic boundary and the demotion is then never reached) and the native row
+	 * compiler runs out of slots.
+	 */
+	private String internalHeavyBgpQuery() {
+		StringBuilder query = new StringBuilder("SELECT ?s WHERE { ");
+		for (int i = 0; i < GROUPS; i++) {
+			query.append("?s <")
+					.append(EX)
+					.append("p")
+					.append(i)
+					.append("> ?x")
+					.append(i)
+					.append(" . ?x")
+					.append(i)
+					.append(" <")
+					.append(EX)
+					.append("q")
+					.append(i)
+					.append("> ?y")
+					.append(i)
+					.append(" . ?y")
+					.append(i)
+					.append(" <")
+					.append(EX)
+					.append("r")
+					.append(i)
+					.append("> ?z")
+					.append(i)
+					.append(" . ");
+		}
+		return query.append("}").toString();
+	}
+
+	/** 64 projected variables bound through required patterns: genuinely wide output. */
 	private String genuinelyWideQuery() {
 		StringBuilder query = new StringBuilder("SELECT ?s");
 		for (int i = 0; i < 64; i++) {
@@ -114,7 +156,7 @@ public class LmdbNativeWideQueryTest {
 		}
 		query.append(" WHERE { ?s <").append(EX).append("p0> ?x0 ");
 		for (int i = 0; i < 64; i++) {
-			query.append("OPTIONAL { ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" } ");
+			query.append(". ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" ");
 		}
 		return query.append("}").toString();
 	}
@@ -127,14 +169,14 @@ public class LmdbNativeWideQueryTest {
 		}
 		query.append(" WHERE { ?s <").append(EX).append("p0> ?w0 ");
 		for (int i = 1; i < projectedNames - 1; i++) {
-			query.append("OPTIONAL { ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" } ");
+			query.append(". ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" ");
 		}
 		return query.append("}").toString();
 	}
 
 	@Test
 	public void internalHeavyQueryDemotesToNativeHybrid() {
-		String query = internalHeavyQuery();
+		String query = internalHeavyBgpQuery();
 		List<String> generic = genericRows(query);
 		assertThat(generic).hasSize(1);
 
@@ -152,10 +194,13 @@ public class LmdbNativeWideQueryTest {
 	public void internalHeavyQueryWithoutIslandsStaysHostedAndCorrect() {
 		String query = internalHeavyQuery();
 		withProperty(ISLANDS_FLAG, "false", () -> {
+			// The sealed proof refuses a root whose slots exceed the native budget (TOO_MANY_SLOTS); the projection
+			// boundary then runs the ordinary evaluator, which is the hosted floor (no hosted generic engine count).
+			assertThat(explain(query)).contains("nativeSealedProjectionRefusal=TOO_MANY_SLOTS");
 			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
 			List<String> hosted = rows(query);
 			assertThat(hosted).isEqualTo(genericRows(query));
-			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isEqualTo(1);
+			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore).isZero();
 		});
 	}
 

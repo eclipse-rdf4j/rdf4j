@@ -870,7 +870,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 		open(dataDir);
 		String query = "SELECT ?s ?p ?o ?label WHERE { "
 				+ "{ ?s a <" + NS + "SomeClass> . ?s ?p ?o } UNION "
-				+ "{ ?s a <" + NS + "SomeClass> . ?s ?p ?o . FILTER(?p = <" + NS + "common>) } "
+				+ "{ ?s a <" + NS + "SomeClass> . ?s ?p ?o . FILTER(?p != <" + NS + "absent>) } "
 				+ "BIND(STR(?p) AS ?label) }";
 		GenericPlanNode plan;
 		try (RepositoryConnection connection = repository.getConnection()) {

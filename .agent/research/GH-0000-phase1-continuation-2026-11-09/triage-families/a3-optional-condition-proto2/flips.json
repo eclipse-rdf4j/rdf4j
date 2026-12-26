@@ -1,0 +1,267 @@
+{
+ "g2r": [
+  [
+   [
+    "LmdbDeferredDelegateCloseTest",
+    "everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[8]"
+   ],
+   "[child transcript: 21:48:34,996 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6"
+  ],
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path)"
+   ],
+   "org.eclipse.rdf4j.sail.SailException: LMDB store transaction active"
+  ],
+  [
+   [
+    "LmdbGenericActualSourceFilterAdmissionTest",
+    "incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[2]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericActualSourceFilterAdmissionTest",
+    "sourceLessStatisticsCannotBorrowTheActualExplicitRead"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericPreboundLearnedFilterCompositionTest",
+    "incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[1]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericPreboundLearnedFilterCompositionTest",
+    "validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[4]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbNativeConcurrentComputedAggregateTest",
+    "concurrentEntryBoundComputedAggregatesRemainIndependentAndParallel"
+   ],
+   "org.eclipse.rdf4j.query.QueryEvaluationException: LMDB execution strategy 'irAggregateParallel' could not be forced at GROUP BY dispatch: it was offered and declined ('snapshot-unavailable')."
+  ],
+  [
+   [
+    "LmdbNativeKernelRowsPrimaryContractTest",
+    "actualLiveProbeDeadlineKeepsItsControlIdentityWhenCleanupSucceeds"
+   ],
+   "Expecting actual:"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[2]"
+   ],
+   "admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <2>"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[3]"
+   ],
+   "admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <3>"
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessDeclinesOldOwnerWithoutReplacingItsSnapshot(File)"
+   ],
+   "expected: <true> but was: <false>"
+  ]
+ ],
+ "r2g": [
+  [
+   [
+    "LmdbGenericFilterFactorReadContextTest",
+    "sameReadFactorCacheRetainsQualifiedEvidenceWithinOneOptimizationScope"
+   ],
+   "Multiple Failures (1 failure)"
+  ],
+  [
+   [
+    "LmdbGenericPreboundLearnedFilterCompositionTest",
+    "validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[1]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericPreboundLearnedFilterCompositionTest",
+    "validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[2]"
+   ],
+   "actual unmodified OFF source needs a FILTER-only contract"
+  ],
+  [
+   [
+    "LmdbInitialRunImportTest",
+    "namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport"
+   ],
+   "java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-rr2/tmp/ff-batch_03/org.eclipse.rd"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[1]"
+   ],
+   "admitting the peer row must not publish a native prefix yet ==> expected: <2> but was: <3>"
+  ],
+  [
+   [
+    "LmdbNoneStreamingIngestionTest",
+    "publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path)"
+   ],
+   "a public NONE capacity retry that terminates cannot be committed by a later call (1 failure)"
+  ],
+  [
+   [
+    "LmdbParallelPrefixRunGroupsTest",
+    "outDegreeCountsMatchOnLargerRandomDataset"
+   ],
+   "Expecting actual:"
+  ],
+  [
+   [
+    "LmdbParallelPrefixRunGroupsTest",
+    "skewedPredicateCountsSurviveRawBoundarySplits"
+   ],
+   "Expecting actual:"
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, File)[1]"
+   ],
+   "a stable current owner qualifies physical metadata ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbPredicateObjectDomainIndexTest",
+    "rebuildsBroadenedResourceGuaranteeOnRestartAfterPotentiallyRestoringDelete(File)"
+   ],
+   "Expected UNRESTRICTED to contain IRI ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbRetirementPairedReaderAdmissionTest",
+    "dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[2]"
+   ],
+   "Multiple Failures (1 failure)"
+  ],
+  [
+   [
+    "LmdbValueResolutionScopeTest",
+    "oldTransactionAndStandaloneResultsNeverAcquireTheNextTransactionsScope(File)"
+   ],
+   "expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[10]"
+   ],
+   "executed plan is a sealed projection: isURI(?w) || isBlank(?w) || ?w < ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[11]"
+   ],
+   "executed plan is a sealed projection: BOUND(?v) && ?w > ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[12]"
+   ],
+   "executed plan is a sealed projection: type error: ?w > ?v on strings ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[13]"
+   ],
+   "executed plan is a sealed projection: two chained conditioned OPTIONALs ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[14]"
+   ],
+   "executed plan is a sealed projection: projection subset s,w ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[1]"
+   ],
+   "executed plan is a sealed projection: ?w > ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[2]"
+   ],
+   "executed plan is a sealed projection: ?w = ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[3]"
+   ],
+   "executed plan is a sealed projection: ?w != ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[4]"
+   ],
+   "executed plan is a sealed projection: ?v = <const> (left names only) ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[5]"
+   ],
+   "executed plan is a sealed projection: sameTerm(?v, ?w) ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[6]"
+   ],
+   "executed plan is a sealed projection: !isLiteral(?w) || ?w > ?v ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[7]"
+   ],
+   "executed plan is a sealed projection: str(?w) = str(?v) ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[8]"
+   ],
+   "executed plan is a sealed projection: lang(?w) = en || ?v = <const> ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "NativeSealedOptionalConditionProjectionTest",
+    "admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[9]"
+   ],
+   "executed plan is a sealed projection: datatype(?w) = xsd:integer || ?w = ?v ==> expected: <true> but was: <false>"
+  ]
+ ],
+ "onlyq0": [],
+ "onlyq1": []
+}

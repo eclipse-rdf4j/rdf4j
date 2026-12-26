@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -54,6 +56,7 @@ public class LmdbNativeZeroLengthNodeIdsTest {
 	private static final String ENABLED = "rdf4j.lmdb.nativeZeroLengthNodeIds.enabled";
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String SYNOPSIS = "rdf4j.lmdb.directAdjacency.synopsis.enabled";
+	private static final Pattern SEALED_REFUSAL = Pattern.compile("nativeSealedProjectionRefusal=([^,)\\s]+)");
 	private static final String ABSENT_BODY = "?s <" + EX + "absent>? ?o";
 	private static final String PRESENT_BODY = "?s <" + EX + "p>? ?o";
 	private static final String ABSENT_COUNT = "SELECT (COUNT(*) AS ?n) WHERE { " + ABSENT_BODY + " }";
@@ -111,6 +114,28 @@ public class LmdbNativeZeroLengthNodeIdsTest {
 		assertThat(rows("SELECT DISTINCT ?s WHERE { " + PRESENT_BODY + " }", true, true, true)).hasSize(10);
 	}
 
+	/**
+	 * The full-row count over the zero-or-one wrapper is native only for an invocation without any binding: the
+	 * wrapper's DISTINCT compares whole rows, and only that invocation is covered by the proof that it observes no name
+	 * from outside. A sub-select that a join invokes with a row stays with the ordinary component. Every route counts
+	 * the same mappings.
+	 */
+	@Test
+	public void fullRowCountOverTheWrapperCountsTheSameMappingsWhenItsInvocationCarriesBindings() throws Exception {
+		openFixture(true, false);
+		String count = "{ SELECT (COUNT(DISTINCT *) AS ?n) WHERE { " + PRESENT_BODY + " } }";
+		for (String query : List.of(
+				"SELECT ?x ?n WHERE { VALUES ?x { <" + EX + "a> <" + EX + "b> } " + count + " }",
+				"SELECT ?x ?n WHERE { ?x <" + EX + "p> ?y " + count + " }")) {
+			assertParity(query, false, true);
+			assertThat(rows(query, true, true, true, "nestedLoop")).as("forced nested loop: " + query)
+					.containsExactlyInAnyOrderElementsOf(rows(query, false, false, true));
+			assertThat(rows(query, false, false, true)).as("one count per outer row: " + query)
+					.isNotEmpty()
+					.allSatisfy(row -> assertThat(((Literal) row.getValue("n")).longValue()).isEqualTo(11L));
+		}
+	}
+
 	@Test
 	public void aggregatesUseTheOperatorWithoutDependingOnOneCountShape() throws Exception {
 		openFixture(true, false);
@@ -126,13 +151,14 @@ public class LmdbNativeZeroLengthNodeIdsTest {
 	@Test
 	public void filtersAndSubqueriesConsumeOrdinaryRows() throws Exception {
 		openFixture(true, false);
-		for (String query : List.of(
-				"SELECT ?s ?o WHERE { " + PRESENT_BODY + " FILTER(isLiteral(?s)) }",
-				"SELECT ?s ?o WHERE { " + PRESENT_BODY + " FILTER(?s = ?o) }",
-				"SELECT ?s ?o WHERE { { SELECT ?s ?o WHERE { " + PRESENT_BODY + " } } }",
-				"SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s WHERE { " + PRESENT_BODY + " } } }")) {
-			assertParity(query, true, true);
-		}
+		// The optimizer places a FILTER between the DISTINCT and the projection of the zero-or-one wrapper; the sealed
+		// proof's sub-select rule walks through it (matrix rows "path: zero or one with a filter"), so the sealed
+		// plan consumes the node-domain rows like the unfiltered shape.
+		assertParity("SELECT ?s ?o WHERE { " + PRESENT_BODY + " FILTER(isLiteral(?s)) }", true, true);
+		assertParity("SELECT ?s ?o WHERE { " + PRESENT_BODY + " FILTER(?s = ?o) }", true, true);
+		assertParity("SELECT ?s ?o WHERE { { SELECT ?s ?o WHERE { " + PRESENT_BODY + " } } }", true, true);
+		assertParity("SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s WHERE { " + PRESENT_BODY + " } } }", true,
+				true);
 	}
 
 	@Test
@@ -432,6 +458,37 @@ public class LmdbNativeZeroLengthNodeIdsTest {
 					.isGreaterThan(before);
 			assertThat(ZeroLengthPathPlan.NODE_DOMAIN_ROWS.get()).as("actual node rows: " + query)
 					.isGreaterThan(rowsBefore);
+		}
+	}
+
+	/**
+	 * A shape the sealed projection proof refuses today: the projection boundary keeps the ordinary evaluator, which
+	 * enumerates the zero-length nodes itself, so every producer setting returns the same rows, the node-domain service
+	 * is never opened and the planned first refusal names the shape.
+	 */
+	private void assertBoundaryParity(String query, boolean includeInferred, String refusal) {
+		List<BindingSet> baseline = rows(query, true, false, includeInferred);
+		assertThat(rows(query, false, false, includeInferred)).as("generic baseline: " + query)
+				.containsExactlyInAnyOrderElementsOf(baseline);
+		assertThat(rows(query, true, true, includeInferred)).as("ID-node producer: " + query)
+				.containsExactlyInAnyOrderElementsOf(baseline);
+		assertThat(rows(query, true, null, includeInferred)).as("default ID-node producer: " + query)
+				.containsExactlyInAnyOrderElementsOf(baseline);
+		long before = ZeroLengthPathPlan.NODE_DOMAIN_OPENS.get();
+		assertThat(rows(query, true, true, includeInferred, "nestedLoop"))
+				.as("explicit generic node-domain consumer: " + query)
+				.containsExactlyInAnyOrderElementsOf(baseline);
+		assertThat(ZeroLengthPathPlan.NODE_DOMAIN_OPENS.get()).as("no node-domain service under the boundary: " + query)
+				.isEqualTo(before);
+		System.setProperty(NATIVE, "true");
+		System.setProperty(ENABLED, "true");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			prepared.setIncludeInferred(includeInferred);
+			Matcher first = SEALED_REFUSAL.matcher(prepared.explain(Explanation.Level.Telemetry).toString());
+			assertThat(first.find()).as("the boundary records a refusal: " + query).isTrue();
+			assertThat(first.group(1)).as("first sealed-projection refusal: " + query).isEqualTo(refusal);
 		}
 	}
 

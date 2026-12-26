@@ -1,0 +1,139 @@
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedPathProjectionTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedPathProjectionTest.java
+@@ -101,6 +101,8 @@
+ 				c.add(node(n), q, VF.createLiteral(n));
+ 			}
+ 			c.add(node(1), q, VF.createLiteral("one"));
++			c.add(node(2), q, node(5)); // q edges between nodes, for alternatives
++			c.add(node(0), q, node(6));
+ 			c.add(node(2), iri("p"), node(3), iri("g")); // a named-graph statement
+ 			c.add(node(3), iri("p"), node(4), iri("g"));
+ 			c.commit();
+@@ -137,16 +139,29 @@
+ 				Arguments.of("?s :p+ ?o", "SELECT ?s ?o WHERE { ?s :p+ ?o }"),
+ 				Arguments.of("<c> :p+ ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p+ ?o . ?o :q ?v }"),
+ 				Arguments.of("?s :q ?v . ?s :p+ ?o", "SELECT ?s ?v ?o WHERE { ?s :q ?v . ?s :p+ ?o }"),
+-				Arguments.of("<c> :p+ <d>", "SELECT * WHERE { :n0 :p+ :n4 }"));
++				Arguments.of("<c> :p+ <d>", "SELECT * WHERE { :n0 :p+ :n4 }"),
++				Arguments.of("<c> :p* ?o", "SELECT ?o WHERE { :n0 :p* ?o }"),
++				Arguments.of("?s :p* <c>", "SELECT ?s WHERE { ?s :p* :n4 }"),
++				Arguments.of("<c> :p* ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }"),
++				Arguments.of("<c> (:p|:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|:q)+ ?o }"),
++				Arguments.of("<c> (:p|:q)* ?o", "SELECT ?o WHERE { :n0 (:p|:q)* ?o }"),
++				Arguments.of("<c> (:p|:q)+ <d>", "SELECT * WHERE { :n0 (:p|:q)+ :n4 }"),
++				Arguments.of("<c> (:p|:q)+ ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }"),
++				Arguments.of("OPTIONAL ?s :p* <c>", "SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }"),
++				Arguments.of("<c> :p* ?o OPTIONAL ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }"));
+ 	}
+ 
+ 	static Stream<Arguments> refused() {
+ 		return Stream.of(
+-				Arguments.of("<c> :p* ?o", "SELECT ?o WHERE { :n0 :p* ?o }"),
+-				Arguments.of("?s :p* <c>", "SELECT ?s WHERE { ?s :p* :n4 }"),
+ 				Arguments.of("?s :p* ?o", "SELECT ?s ?o WHERE { ?s :p* ?o }"),
+-				Arguments.of("<c> :p* ?o . ?o :q ?v", "SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }"),
+-				Arguments.of("<c> (:p|:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|:q)+ ?o }"),
++				Arguments.of("<absent> :p* ?o", "SELECT ?o WHERE { :absent :p* ?o }"),
++				Arguments.of("?s :p* <absent>", "SELECT ?s WHERE { ?s :p* :absent }"),
++				Arguments.of("<n9> :p* ?o (stored only as an object)", "SELECT ?o WHERE { :n9 :p* ?o }"),
++				Arguments.of("<c> (:p|^:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }"),
++				Arguments.of("<c> (:p/:q)+ ?o", "SELECT ?o WHERE { :n0 (:p/:q)+ ?o }"),
++				Arguments.of("?s (:p|:q)+ <d>", "SELECT ?s WHERE { ?s (:p|:q)+ :n4 }"),
++				Arguments.of("<c> :p* <c>", "SELECT * WHERE { :n3 :p* :n3 }"),
++				Arguments.of("<c> :p? ?o", "SELECT ?o WHERE { :n0 :p? ?o }"),
+ 				Arguments.of("GRAPH <g>", "SELECT ?o WHERE { GRAPH :g { :n2 :p+ ?o } }"),
+ 				Arguments.of("GRAPH ?g", "SELECT ?g ?o WHERE { GRAPH ?g { :n2 :p+ ?o } }"),
+ 				Arguments.of("absent constant endpoint", "SELECT ?o WHERE { :absent :p+ ?o }"),
+@@ -154,6 +169,8 @@
+ 				Arguments.of("FROM", "SELECT ?o FROM :g WHERE { :n2 :p+ ?o }"),
+ 				Arguments.of("object-only join of path object with pattern object",
+ 						"SELECT ?o ?x WHERE { :n0 :p+ ?o . ?x :q ?o }"),
++				Arguments.of("zero-length path object joined on a pattern object only",
++						"SELECT ?o ?x WHERE { :n0 :p* ?o . ?x :q ?o }"),
+ 				Arguments.of("FROM NAMED", "SELECT ?o FROM NAMED :g WHERE { :n2 :p+ ?o }"));
+ 	}
+ 
+@@ -173,6 +190,8 @@
+ 	void refusedShapesKeepTheOrdinaryBagAndAreNotSealed(String label, String query) {
+ 		assertEquals(bag(query, false, null), bag(query, true, null), "native bag equals ordinary bag: " + label);
+ 		assertFalse(explain(query, null).contains("SealedProjection("), "not sealed: " + label);
++		assertEquals(rowsWithProvenance(repository, query, false), rowsWithProvenance(repository, query, true),
++				"row provenance: " + label);
+ 	}
+ 
+ 	@ParameterizedTest(name = "{0}")
+@@ -187,7 +206,9 @@
+ 	static Stream<Arguments> inputs() {
+ 		return Stream.of(
+ 				Arguments.of("object bound by input", "SELECT ?o WHERE { :n0 :p+ ?o }", "o", node(3)),
+-				Arguments.of("subject bound by input", "SELECT ?s WHERE { ?s :p+ :n4 }", "s", node(2)));
++				Arguments.of("subject bound by input", "SELECT ?s WHERE { ?s :p+ :n4 }", "s", node(2)),
++				Arguments.of("zero-length object bound by input", "SELECT ?o WHERE { :n0 :p* ?o }", "o", node(3)),
++				Arguments.of("alternative object bound by input", "SELECT ?o WHERE { :n0 (:p|:q)+ ?o }", "o", node(3)));
+ 	}
+ 
+ 	/** The reachable and the unreachable closed pair: same bag, same row provenance, one row against none. */
+@@ -205,7 +226,9 @@
+ 	static Stream<Arguments> closedPairs() {
+ 		return Stream.of(
+ 				Arguments.of("reachable <c> :p+ <d>", "SELECT * WHERE { :n0 :p+ :n4 }", 1),
+-				Arguments.of("unreachable <c> :p+ <d>", "SELECT * WHERE { :n4 :p+ :n0 }", 0));
++				Arguments.of("unreachable <c> :p+ <d>", "SELECT * WHERE { :n4 :p+ :n0 }", 0),
++				Arguments.of("reachable <c> :p* <d>", "SELECT * WHERE { :n0 :p* :n4 }", 1),
++				Arguments.of("unreachable <c> :p* <d>", "SELECT * WHERE { :n4 :p* :n0 }", 0));
+ 	}
+ 
+ 	/** Row provenance (tracked, requests, locals, parameters, graphs) of every sealed shape equals the ordinary one. */
+@@ -226,7 +249,8 @@
+ 				Arguments.of("two joined paths", "SELECT ?m ?o WHERE { :n0 :p+ ?m . ?m :p+ ?o }"),
+ 				Arguments.of("BIND over an endpoint", "SELECT ?o ?x WHERE { :n0 :p+ ?o BIND(?o AS ?x) }"),
+ 				Arguments.of("DISTINCT path", "SELECT DISTINCT ?o WHERE { :n0 :p+ ?o }"),
+-				Arguments.of("ORDER BY path", "SELECT ?o WHERE { :n0 :p+ ?o } ORDER BY ?o"));
++				Arguments.of("ORDER BY path", "SELECT ?o WHERE { :n0 :p+ ?o } ORDER BY ?o"),
++				Arguments.of("inverse alternatives <c> (^:p|^:q)+ ?o", "SELECT ?o WHERE { :n4 (^:p|^:q)+ ?o }"));
+ 	}
+ 
+ 	@ParameterizedTest(name = "{0}")
+@@ -238,7 +262,7 @@
+ 		boolean sealed = explain(query, null).contains("SealedProjection(");
+ 		System.out.println("A1SEALED route label=" + label + " sealed=" + sealed);
+ 		java.nio.file.Files.writeString(
+-				Path.of("/private/tmp/rdf4j-phase1-continue-20261109-2OK1vQjv/triage-families/a1/c-paths-proto2/sealed-report.tsv"),
++				Path.of("/private/tmp/rdf4j-phase1-continue-20261109-2OK1vQjv/triage-families/a1/c-paths-slice2/sealed-report.tsv"),
+ 				label + "\tsealed=" + sealed + "\n", java.nio.file.StandardOpenOption.CREATE,
+ 				java.nio.file.StandardOpenOption.APPEND);
+ 	}
+@@ -276,20 +300,30 @@
+ 				for (int i = 0; i < 100; i++) {
+ 					c.add(node(random.nextInt(nodes)), q, VF.createLiteral(random.nextInt(50)));
+ 				}
++				for (int i = 0; i < 60; i++) {
++					c.add(node(random.nextInt(nodes)), q, node(random.nextInt(nodes)));
++				}
+ 				c.commit();
+ 			}
+ 			java.util.ArrayList<String> queries = new java.util.ArrayList<>();
+-			for (int i = 0; i < 10; i++) {
++			for (int i = 0; i < 2; i++) {
+ 				queries.add("SELECT ?o WHERE { :n" + random.nextInt(nodes) + " :p+ ?o }");
+-			}
+-			for (int i = 0; i < 10; i++) {
+ 				queries.add("SELECT ?s WHERE { ?s :p+ :n" + random.nextInt(nodes) + " }");
++				queries.add("SELECT ?o WHERE { :n" + random.nextInt(nodes) + " :p* ?o }");
++				queries.add("SELECT ?s WHERE { ?s :p* :n" + random.nextInt(nodes) + " }");
++				queries.add("SELECT * WHERE { :n" + random.nextInt(nodes) + " :p* :n" + random.nextInt(nodes) + " }");
++				queries.add("SELECT ?o WHERE { :n" + random.nextInt(nodes) + " (:p|:q)+ ?o }");
++				queries.add("SELECT ?o WHERE { :n" + random.nextInt(nodes) + " (:p|:q)* ?o }");
+ 			}
+ 			queries.add("SELECT ?s ?o WHERE { ?s :p+ ?o }");
+ 			queries.add("SELECT ?o ?v WHERE { :n" + random.nextInt(nodes) + " :p+ ?o . ?o :q ?v }");
+ 			queries.add("SELECT ?s ?v ?o WHERE { ?s :q ?v . ?s :p+ ?o }");
++			queries.add("SELECT ?o ?v WHERE { :n" + random.nextInt(nodes) + " :p* ?o . ?o :q ?v }");
++			queries.add("SELECT ?o WHERE { :absent :p* ?o }");
+ 			for (String query : queries) {
+ 				assertEquals(bag(random_, query, false), bag(random_, query, true), "seed " + seed + ": " + query);
++				assertEquals(rowsWithProvenance(random_, query, false), rowsWithProvenance(random_, query, true),
++						"seed " + seed + " provenance: " + query);
+ 			}
+ 		} finally {
+ 			random_.shutDown();

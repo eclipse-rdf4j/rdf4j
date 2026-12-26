@@ -17,13 +17,17 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
+import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -31,12 +35,16 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.DelayedIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
+import org.eclipse.rdf4j.http.client.QueryCircuitBreaker;
+import org.eclipse.rdf4j.http.client.QueryCircuitBreakerHandle;
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -48,18 +56,25 @@ import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.CancellationPoints;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Semantic native solution-modifier pipeline for wrapper stacks that cannot be flattened into one slot-row root. Stages
@@ -75,6 +90,8 @@ final class NativeRootPipeline {
 	 * choice.
 	 */
 	static final long MAX_TOP_K_ROWS = 1L << 20;
+	/** Preparations of an argument whose ordinary operators every evaluation of a projection boundary shares. */
+	static final AtomicLong ORDINARY_PREPARATIONS = new AtomicLong();
 
 	private NativeRootPipeline() {
 	}
@@ -87,7 +104,8 @@ final class NativeRootPipeline {
 	}
 
 	static Compiled tryCompile(TupleExpr expr, QueryEvaluationContext context,
-			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped) {
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluationScoped,
+			boolean substitutedEntry) {
 		TupleExpr node = expr;
 		if (node instanceof QueryRoot) {
 			node = ((QueryRoot) node).getArg();
@@ -103,10 +121,10 @@ final class NativeRootPipeline {
 		if (wrappers.isEmpty()) {
 			return null;
 		}
-		Map<Order, OrderKey[]> compiledOrderKeys = new IdentityHashMap<>();
+		Map<Order, OrderSpec> compiledOrderKeys = new IdentityHashMap<>();
 		for (TupleExpr wrapper : wrappers) {
 			if (wrapper instanceof Order order) {
-				OrderKey[] keys = compileOrderKeys(order, strategy, context);
+				OrderSpec keys = compileOrderKeys(order, strategy, context);
 				if (keys == null) {
 					return null;
 				}
@@ -116,6 +134,7 @@ final class NativeRootPipeline {
 
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = rootEvaluationScoped;
+		planner.substitutedEntry = substitutedEntry;
 		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
 				: null;
 		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
@@ -124,12 +143,548 @@ final class NativeRootPipeline {
 			step = planner.compileMultiProjectionRoot(node);
 		}
 		if (step == null) {
+			planner = planner.forNextRootAttempt();
 			step = planner.compileRowRoot(node);
 		}
 		if (step == null || planner.slotNames.size() > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
 			return null;
 		}
 
+		return new Compiled(compose(step, wrappers, compiledOrderKeys, strategy, source, context), semanticAssignments);
+	}
+
+	/**
+	 * The source of one prepared step that can open a query evaluation. Each such step has its own entry: a step whose
+	 * enclosing evaluation belongs to the same query joins it, and an independent query run from a callback does not. A
+	 * source that already belongs to an evaluation has its caller and stays as it is.
+	 */
+	static NativeLmdbQuerySource invocationSource(NativeLmdbQuerySource source, LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context) {
+		return source instanceof SyntheticValueSource ? source
+				: new SyntheticValueSource(source, PlanValueCatalog.EMPTY, strategy.getQueryExecutionPolicy(), context);
+	}
+
+	/**
+	 * A projection with nullable/caller-recovered fields or duplicate targets must run before its observers. These
+	 * cases cannot be flattened into a slot-key DISTINCT/ORDER that observes earlier projection occurrences.
+	 */
+	static QueryEvaluationStep projectionBoundary(TupleExpr expression, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean substitutedEntry) {
+		// Aggregate roots already use the semantic typed Group -> Extension -> Projection stack, which carries
+		// exact invocation authority and lexical summaries without forcing RDF materialization.
+		if (LmdbNativeAggregateCompiler.hasGroupOnModifierSpine(expression)) {
+			return null;
+		}
+		TupleExpr node = expression instanceof QueryRoot root ? root.getArg() : expression;
+		List<TupleExpr> wrappers = new ArrayList<>();
+		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			if (node instanceof Slice slice && requiresEagerSliceInput(slice)) {
+				// An empty demand never opens the slice's input here; the ordinary slice still evaluates it.
+				return null;
+			}
+			wrappers.add(node);
+			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
+		}
+		if (!(node instanceof org.eclipse.rdf4j.query.algebra.Projection projection)
+				|| !needsSemanticProjection(projection)
+				|| !wrappers.isEmpty() && !enabled()) {
+			return null;
+		}
+		Map<Order, OrderSpec> keys = new IdentityHashMap<>();
+		boolean scopedKeys = false;
+		for (TupleExpr wrapper : wrappers) {
+			if (wrapper instanceof Order order) {
+				OrderSpec compiled = compileOrderKeys(order, strategy, context);
+				if (compiled == null) {
+					return null;
+				}
+				keys.put(order, compiled);
+				for (OrderElem element : order.getElements()) {
+					scopedKeys |= !GenericSubplanDescriptor.create(element.getExpr()).shareableAcrossEvaluations();
+				}
+			}
+		}
+		boolean substitutedOperand = substitutedEntry
+				&& NativeSubstitutedRowStep.containsSubSelect(projection.getArg());
+		LmdbNativeEvaluationStrategy view = strategy.exactOriginView(source);
+		BoundaryArgument argument = substitutedOperand ? null
+				: new BoundaryArgument(projection.getArg(), view, context, scopedKeys, strategy);
+		UnaryOperator<QueryEvaluationStep> project = input -> new NativeBindingSetProjectionStep(input, projection,
+				context);
+		// Null while the ordinary operators below the projection are not prepared: a sealed plan may run for good.
+		QueryEvaluationStep child = substitutedOperand ? substitutedArgument(projection, view, context, scopedKeys)
+				: argument.deferrable() ? null : argument.prepare();
+		QueryEvaluationStep result = null;
+		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
+		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning
+		// every row into a binding set for the sort stage. The ordinary component keeps the same modifiers.
+		// A sealed plan has no entry row, so an operand that reads the row of an enclosing EXISTS is never sealed.
+		int absorbable = substitutedOperand ? 0 : NativeSealedProjection.absorbableModifiers(wrappers, projection);
+		if (absorbable > 0 && strategy.stagesOnDisk() && !(absorbable == 2
+				&& boundedTopK((Slice) wrappers.get(wrappers.size() - 2)))) {
+			// the in-row sort of the sealed step is a heap buffer: an unbounded sort goes through the staged order
+			absorbable = 0;
+		}
+		if (absorbable > 0) {
+			List<TupleExpr> inner = wrappers.subList(wrappers.size() - absorbable, wrappers.size());
+			List<TupleExpr> outer = wrappers.subList(0, wrappers.size() - absorbable);
+			UnaryOperator<QueryEvaluationStep> operators = input -> compose(project.apply(input), inner, keys, strategy,
+					source, context, false);
+			QueryEvaluationStep ordered = NativeSealedProjection.tryCompileOrdered(expression, projection, context,
+					strategy, source, child != null ? operators.apply(child)
+							: new OrdinaryAlternative(() -> operators.apply(argument.prepareLate())),
+					inner);
+			if (ordered != null) {
+				if (child == null) {
+					argument.leaveToEvaluation();
+				}
+				result = outer.isEmpty() ? ordered : compose(ordered, outer, keys, strategy, source, context);
+			}
+		}
+		if (result == null) {
+			QueryEvaluationStep projected = child != null ? project.apply(child)
+					: new OrdinaryAlternative(() -> project.apply(argument.prepareLate()));
+			if (!substitutedOperand) {
+				projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
+						projected);
+			}
+			if (projected instanceof OrdinaryAlternative) {
+				// No sealed plan, so every evaluation runs the ordinary operators.
+				projected = project.apply(argument.prepare());
+			} else if (child == null) {
+				argument.leaveToEvaluation();
+			}
+			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy, source, context);
+		}
+		return new ProjectionBoundary(result, expression, invocationSource(source, strategy, context), strategy);
+	}
+
+	private static QueryEvaluationStep substitutedArgument(org.eclipse.rdf4j.query.algebra.Projection projection,
+			LmdbNativeEvaluationStrategy ordinary, QueryEvaluationContext context, boolean scopedKeys) {
+		return NativeSubstitutedRowStep.argumentOf(projection, ordinary, (argument, exposedNames) -> {
+			GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(argument, ordinary);
+			boolean shareable = descriptor.shareableAcrossEvaluations();
+			QueryEvaluationStep shared = shareable ? ordinary.precompileRuntimeSubtree(argument, context) : null;
+			return shareable && !scopedKeys ? shared
+					: new EvaluationScopedSubtree(shareable ? null : descriptor, shared, ordinary, context,
+							argument.getClass().getSimpleName(), null, null, exposedNames);
+		});
+	}
+
+	/** A disabled modifier pipeline must decline a fusion it cannot implement, then use its semantic native child. */
+	static boolean needsProjectionModifiers(TupleExpr expression) {
+		if (LmdbNativeAggregateCompiler.hasGroupOnModifierSpine(expression)) {
+			return false;
+		}
+		TupleExpr node = expression instanceof QueryRoot root ? root.getArg() : expression;
+		boolean modifiers = false;
+		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			modifiers = true;
+			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
+		}
+		return modifiers && node instanceof org.eclipse.rdf4j.query.algebra.Projection projection
+				&& needsSemanticProjection(projection);
+	}
+
+	static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection) {
+		if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+			return true;
+		}
+		var facts = org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis
+				.withBindingValues(projection.getArg(), org.eclipse.rdf4j.query.impl.EmptyBindingSet.getInstance())
+				.outputFacts(projection.getArg());
+		NativeBGPOrigin producer = NativeBGPOrigin.of(projection.getArg());
+		NativeProjectionAuthorityProof authority = producer == null
+				? NativeProjectionAuthorityProof.of(projection.getArg())
+				: null;
+		if (!facts.guaranteedOutputsKnown() || producer == null && authority == null) {
+			return true;
+		}
+		Set<String> guaranteed = producer != null ? producer.guaranteedOutputs : authority.guaranteedLocal;
+		java.util.HashSet<String> targets = new java.util.HashSet<>();
+		for (var element : projection.getProjectionElemList().getElements()) {
+			if (!targets.add(element.getProjectionAlias().orElse(element.getName()))
+					|| !facts.guaranteedOutputs().contains(element.getName())
+					|| !guaranteed.contains(element.getName())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The ordinary operators that a sealed plan keeps for an input it does not take. The first such input prepares
+	 * them; evaluations that arrive meanwhile wait for that preparation, and all later ones run the same step. A failed
+	 * preparation fails the evaluation that needed it and is not kept.
+	 */
+	static final class OrdinaryAlternative implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+		private Supplier<QueryEvaluationStep> preparation;
+		private volatile QueryEvaluationStep prepared;
+
+		OrdinaryAlternative(Supplier<QueryEvaluationStep> preparation) {
+			this.preparation = preparation;
+		}
+
+		private QueryEvaluationStep prepared() {
+			QueryEvaluationStep step = prepared;
+			if (step == null) {
+				synchronized (this) {
+					step = prepared;
+					if (step == null) {
+						step = preparation.get();
+						prepared = step;
+						preparation = null;
+					}
+				}
+			}
+			return step;
+		}
+
+		/**
+		 * An evaluation that was cancelled while it prepared the operators, or waited for them, ends here: unlike the
+		 * sealed plan, they need not look for a cancellation themselves.
+		 */
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			QueryEvaluationStep step = prepared;
+			if (step == null) {
+				step = prepared();
+				NativeCancellationToken.checkCurrent();
+				CancellationPoints.check(Thread.currentThread().isInterrupted());
+			}
+			return step.evaluate(bindings);
+		}
+
+		@Override
+		public void explainStrategies() {
+			LmdbNativeStrategyPreview.inspect(prepared());
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			QueryEvaluationStep step = prepared;
+			return step == null ? "OrdinaryAlternative(not prepared)"
+					: step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
+							: step.getClass().getSimpleName();
+		}
+	}
+
+	/** The argument of a projection boundary for the ordinary evaluator, prepared with the query or in evaluation. */
+	private static final class BoundaryArgument {
+		private final TupleExpr expression;
+		private final LmdbNativeEvaluationStrategy strategy;
+		private final QueryEvaluationContext context;
+		private final boolean scopedKeys;
+		private final LmdbNativeEvaluationStrategy owner;
+		private final GenericSubplanDescriptor descriptor;
+		/** The query's own argument, whose operators report the evaluation. */
+		private final TupleExpr measured;
+		/** Adds operators prepared by an evaluation to the measurements of the query; null if nothing measures them. */
+		private Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring;
+		/** The query's own argument may be prepared once; guarded by the alternative that prepares it. */
+		private boolean originalTaken;
+
+		/**
+		 * Share-safety is classified on the pinned snapshot, as for every other generic subtree: an unpinned call
+		 * outside a preparation phase is a conservative barrier, which would needlessly re-prepare share-safe calls.
+		 *
+		 * @param owner the strategy compiling the query, in whose compilation the argument's operators are measured
+		 */
+		BoundaryArgument(TupleExpr expression, LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext context,
+				boolean scopedKeys, LmdbNativeEvaluationStrategy owner) {
+			this.expression = expression;
+			this.strategy = strategy;
+			this.context = context;
+			this.scopedKeys = scopedKeys;
+			this.owner = owner;
+			this.descriptor = GenericSubplanDescriptor.create(expression, strategy);
+			this.measured = LmdbNativeExplain.copiedFrom(expression);
+		}
+
+		private boolean shareable() {
+			return descriptor.shareableAcrossEvaluations();
+		}
+
+		/**
+		 * Whether an evaluation can prepare the argument as the compilation of the query would. An argument that is not
+		 * share-safe has its own preparation per evaluation. A compilation with guarded graph selectors reads right
+		 * after it whether any unit of the query refused the guard, and one with semantic boundaries passes them on to
+		 * every unit; both hold on the compiling thread only.
+		 */
+		boolean deferrable() {
+			return shareable() && NativeContextSelection.guardedSelectors().isEmpty()
+					&& !NativeGraphFusion.compilesSemanticBoundaries();
+		}
+
+		/** Prepares the argument in the running compilation of the query. */
+		QueryEvaluationStep prepare() {
+			if (!shareable()) {
+				leaveToEvaluation();
+				return new EvaluationScopedSubtree(descriptor, null, strategy, context, nodeName(), measured,
+						measuring);
+			}
+			ORDINARY_PREPARATIONS.incrementAndGet();
+			return scoped(measured == expression ? strategy.precompileArgument(expression, context, owner)
+					: prepareOriginal(context));
+		}
+
+		/** Announces to the running compilation of the query that an evaluation may prepare the argument. */
+		void leaveToEvaluation() {
+			measuring = strategy.lateArgument(measured, owner);
+		}
+
+		/**
+		 * Prepares the share-safe argument for all evaluations, after the compilation of the query. The first
+		 * preparation uses the query's own operators, which report the evaluation, as {@link #prepare} does; without
+		 * measurements, and after a preparation that failed or came after the query published them, it uses a copy. The
+		 * value functions are those that were registered when the query was compiled.
+		 */
+		QueryEvaluationStep prepareLate() {
+			ORDINARY_PREPARATIONS.incrementAndGet();
+			// The compilation planned its restrictions in its own context, which has ended: this one plans its own.
+			var late = (EvaluationScopedQueryEvaluationContext) strategy.evaluationContext(context);
+			QueryEvaluationStep step = null;
+			if (!originalTaken) {
+				originalTaken = true;
+				if (descriptor.hasFunctionsOf(measured)) {
+					if (measuring != null) {
+						step = measuring.apply(() -> descriptor.prepareOriginal(measured, strategy,
+								() -> strategy.precompile(measured, late)));
+					}
+					if (step == null && LmdbNativeStrategyPreview.active()) {
+						// An explanation asks while the query is still being compiled, and reports the query's tree.
+						step = prepareOriginal(late);
+					}
+				}
+			}
+			return scoped(step != null ? step
+					: descriptor.precompileRuntimeSubtree(strategy, late.withEnclosingProjection(true)));
+		}
+
+		private QueryEvaluationStep prepareOriginal(QueryEvaluationContext preparation) {
+			return descriptor.prepareOriginal(measured, strategy,
+					() -> strategy.precompileArgument(measured, preparation, owner));
+		}
+
+		private QueryEvaluationStep scoped(QueryEvaluationStep step) {
+			return scopedKeys ? new EvaluationScopedSubtree(null, step, strategy, context, nodeName(), null, null)
+					: step;
+		}
+
+		private String nodeName() {
+			return expression.getClass().getSimpleName();
+		}
+	}
+
+	/**
+	 * The argument of a semantic projection boundary. A share-safe argument is prepared once for all evaluations. An
+	 * argument with query-scope state ({@code NOW()}, blank-node allocation) or non-repeatable evaluation must not be:
+	 * generic preparation folds {@code NOW()} and captures the blank-node scope of the context it is prepared against,
+	 * and a native evaluation owns its own query scope. It is therefore prepared on first use in each evaluation,
+	 * against that evaluation's shared generic context, the way {@link GenericEvalPlan} islands are, and shared by
+	 * every frame of that evaluation. Its rows carry that evaluation's context, so ORDER and TopK keys above the
+	 * argument evaluate in the scope the rows were produced in rather than in the compile-time one.
+	 */
+	private static final class EvaluationScopedSubtree implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+		/** Null when the argument itself is share-safe and only its ORDER keys need the evaluation's scope. */
+		private final GenericSubplanDescriptor descriptor;
+		private final QueryEvaluationStep shared;
+		private final LmdbNativeEvaluationStrategy strategy;
+		private final QueryEvaluationContext compileContext;
+		private final String nodeName;
+		/** The query's own argument and its place in the query's measurements; null if nothing measures it. */
+		private final TupleExpr measured;
+		private final Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring;
+		/** Names of the entry mapping that an enclosing EXISTS substitutes into the sub-selects of the argument. */
+		private final Set<String> exposedNames;
+
+		private EvaluationScopedSubtree(GenericSubplanDescriptor descriptor, QueryEvaluationStep shared,
+				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName,
+				TupleExpr measured, Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring) {
+			this(descriptor, shared, strategy, compileContext, nodeName, measured, measuring, Set.of());
+		}
+
+		private EvaluationScopedSubtree(GenericSubplanDescriptor descriptor, QueryEvaluationStep shared,
+				LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext compileContext, String nodeName,
+				TupleExpr measured, Function<Supplier<QueryEvaluationStep>, QueryEvaluationStep> measuring,
+				Set<String> exposedNames) {
+			this.descriptor = descriptor;
+			this.shared = shared;
+			this.strategy = strategy;
+			this.compileContext = compileContext;
+			this.nodeName = nodeName;
+			this.measured = measured;
+			this.measuring = measuring;
+			this.exposedNames = exposedNames;
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			SyntheticValueSource active = SyntheticValueSource.activeEvaluation();
+			NativeExecutionContext execution = active == null ? null : active.executionContext();
+			if (execution == null) {
+				// No native evaluation owns this call, so it is its own query scope: never the compile-time one.
+				return (shared != null ? shared
+						: prepareScoped((EvaluationScopedQueryEvaluationContext) EvaluationScopedQueryEvaluationContext
+								.create(compileContext, strategy)))
+										.evaluate(bindings);
+			}
+			QueryEvaluationStep step = shared != null ? shared
+					: execution.queryScopedGenericStep(descriptor,
+							() -> prepareMeasured(execution.genericContext(compileContext, strategy)));
+			// The boundary owns the context's lifetime; these rows only expose it to the keys that consume them.
+			return new NativeContextClosingIteration(step.evaluate(bindings), execution, false, active);
+		}
+
+		/** The first evaluation runs the query's own operators, which report it; later ones run copies. */
+		private QueryEvaluationStep prepareMeasured(EvaluationScopedQueryEvaluationContext scope) {
+			QueryEvaluationStep step = measuring == null || !descriptor.hasFunctionsOf(measured) ? null
+					: measuring.apply(() -> descriptor.prepareOriginal(measured, strategy,
+							() -> strategy.precompile(measured, scope)));
+			return step != null ? step : prepareScoped(scope);
+		}
+
+		/**
+		 * The pinned argument is detached from the projection it feeds. Its view says so: a projection inside the
+		 * argument is still a nested one, which keeps the bindings of its parent row.
+		 */
+		private QueryEvaluationStep prepareScoped(EvaluationScopedQueryEvaluationContext scope) {
+			return descriptor.precompileRuntimeSubtree(strategy, scope.withEnclosingProjection(true), exposedNames);
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			if (shared != null) {
+				return shared instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
+						: shared.getClass().getSimpleName();
+			}
+			return "EvaluationScopedSubtree(" + nodeName + ")";
+		}
+	}
+
+	/** The step a projection boundary runs under it, or null when the step is not a projection boundary. */
+	static QueryEvaluationStep projectionBoundaryArgument(QueryEvaluationStep step) {
+		return step instanceof ProjectionBoundary boundary ? boundary.arg() : null;
+	}
+
+	/**
+	 * The native row region of a projection boundary. The boundary owns the evaluation's fresh execution context; the
+	 * sealed row step runs in a child of it and appends no region of its own, so the boundary reserves the region on
+	 * its own context and offers it, during preparation only, to the one sealed row step it hosts. A step that does not
+	 * claim it (the semantic alternative runs) releases the reservation without an event.
+	 */
+	static final class BoundaryRow implements AutoCloseable {
+		private static final ThreadLocal<BoundaryRow> OFFERED = new ThreadLocal<>();
+		private final NativeExecutionContext root;
+		private final NativeExecutionObservation.RowRegion region;
+		private BoundaryRow previous;
+		private boolean claimed;
+
+		private BoundaryRow(NativeExecutionContext root, NativeExecutionObservation.RowRegion region) {
+			this.root = root;
+			this.region = region;
+		}
+
+		static BoundaryRow reserve(SyntheticValueSource evaluation) {
+			NativeExecutionObservation.Capture capture = NativeExecutionObservation.current();
+			if (capture == null || !capture.enabled() || SyntheticValueSource.inheritedEvaluation(evaluation)) {
+				return null;
+			}
+			NativeExecutionContext root = evaluation.executionContext();
+			NativeExecutionObservation.RowRegion region = capture.reserveRow(root.cancellation().evaluationId());
+			if (region == null) {
+				return null;
+			}
+			if (!root.observeRowSettlement(region)) {
+				region.discard();
+				return null;
+			}
+			return new BoundaryRow(root, region);
+		}
+
+		BoundaryRow offer() {
+			previous = OFFERED.get();
+			OFFERED.set(this);
+			return this;
+		}
+
+		/** The region for a sealed row step running in a child of {@code root}, at most once; otherwise null. */
+		static NativeExecutionObservation.RowRegion claim(NativeExecutionContext queryScopeOwner) {
+			BoundaryRow offered = OFFERED.get();
+			if (offered == null || offered.claimed || offered.root != queryScopeOwner) {
+				return null;
+			}
+			offered.claimed = true;
+			return offered.region;
+		}
+
+		@Override
+		public void close() {
+			if (previous == null) {
+				OFFERED.remove();
+			} else {
+				OFFERED.set(previous);
+			}
+			if (!claimed) {
+				region.discard();
+			}
+		}
+	}
+
+	private record ProjectionBoundary(QueryEvaluationStep arg, TupleExpr expression, NativeLmdbQuerySource source,
+			LmdbNativeEvaluationStrategy strategy) implements NativeResultStep, LmdbNativePhysicalPlan {
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			LmdbNativeExplain.recordExecutionPath(expression, "nativeProjectionBoundary");
+			LmdbNativeExplain.addRuntimeMetric(expression, "nativeInvocationsActual", 1L);
+			SyntheticValueSource evaluation = SyntheticValueSource.forInvocation(source,
+					strategy.getQueryExecutionPolicy(), bindings);
+			strategy.captureEvaluationValues(evaluation);
+			// The sealed row step this boundary hosts runs in a child of the boundary's own context, which is the
+			// fresh owner of the observed row region: reserve it here and hand it to that step while it is prepared.
+			BoundaryRow offer = BoundaryRow.reserve(evaluation);
+			// Ordinary semantic operators need not expose a native carrier. Own their complete native query scope
+			// around preparation and every advance, so native descendants share the actual frame/term authority and
+			// a cached consumer can retain it after producer EOF through the existing carrier protocol.
+			return NativeExecutionContextCarrier.evaluate(() -> {
+				if (offer == null) {
+					return arg.evaluate(bindings);
+				}
+				try (BoundaryRow ignored = offer.offer()) {
+					return arg.evaluate(bindings);
+				}
+			}, evaluation, !SyntheticValueSource.inheritedEvaluation(evaluation));
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			// Exact-origin preparation admits only full-RDF native leaves; all other argument operators stay in
+			// their ordinary value tier. Aggregate summary spines use the separate typed aggregate stack above.
+			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+		}
+
+		@Override
+		public void explainStrategies() {
+			LmdbNativeStrategyPreview.inspect(arg);
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			return arg instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
+					: arg.getClass().getSimpleName();
+		}
+	}
+
+	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
+			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy,
+			NativeLmdbQuerySource source, QueryEvaluationContext context) {
+		return compose(step, wrappers, compiledOrderKeys, strategy, source, context, true);
+	}
+
+	/** @param counted false for the ordinary alternative of a step that runs these modifiers itself */
+	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
+			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy,
+			NativeLmdbQuerySource source, QueryEvaluationContext context, boolean counted) {
 		StringBuilder stages = new StringBuilder();
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		boolean topK = false;
@@ -138,7 +693,7 @@ final class NativeRootPipeline {
 			String description;
 			if (wrapper instanceof Slice slice) {
 				QueryEvaluationStep ranked = boundedTopK(slice)
-						? sliceThroughProjection(step, slice, planner.invocationSource(PlanValueCatalog.EMPTY))
+						? sliceThroughProjection(step, slice, invocationSource(source, strategy, context))
 						: null;
 				if (ranked == null) {
 					step = new NativeSliceStep(step, slice.getOffset(), slice.getLimit());
@@ -149,7 +704,7 @@ final class NativeRootPipeline {
 							+ ")";
 					topK = true;
 				}
-			} else if (wrapper instanceof Order order && compiledOrderKeys.get(order).length == 0) {
+			} else if (wrapper instanceof Order order && compiledOrderKeys.get(order).keys().length == 0) {
 				description = "Order(constant keys)";
 			} else if (wrapper instanceof Order order && i > 0 && wrappers.get(i - 1) instanceof Slice slice
 					&& boundedTopK(slice)) {
@@ -158,21 +713,31 @@ final class NativeRootPipeline {
 				long retained = Math.max(0L, slice.getOffset()) + slice.getLimit();
 				step = new NativeTopKStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy(), Math.max(0L, slice.getOffset()), slice.getLimit(),
-						retained, planner.invocationSource(PlanValueCatalog.EMPTY)).withGroupedInput();
+						retained, invocationSource(source, strategy, context)).withGroupedInput();
 				description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
 						+ ", keys=" + order.getElements().size() + ")";
 				topK = true;
 				i--;
+			} else if (wrapper instanceof Order order && strategy.stagesOnDisk()) {
+				// A store with an iteration cache sync threshold stages a full sort in runs on disk and merges them,
+				// as the generic operator does; the native buffer below only exists for the unbounded heap.
+				OrderSpec spec = compiledOrderKeys.get(order);
+				step = strategy.diskStagedOrder(order, spec.context(), spec.stableKeys(), step);
+				description = "Order(keys=" + order.getElements().size() + ", staged)";
 			} else if (wrapper instanceof Order order) {
 				step = new NativeOrderStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy());
 				description = "Order(keys=" + order.getElements().size() + ")";
-			} else if (wrapper instanceof Distinct) {
-				step = new NativeDistinctStep(step);
+			} else if (wrapper instanceof Distinct distinct) {
+				if (step instanceof NativeDistinctConsumerAware aware) {
+					// The DISTINCT stays; the row step only learns that its duplicates are not observable.
+					step = aware.forDistinctConsumer();
+				}
+				step = new NativeDistinctStep(step, distinct.getArg(), strategy.getCollectionFactory());
 				description = "Distinct";
 			} else {
 				// Exact duplicate elimination is one legal REDUCED implementation.
-				step = new NativeDistinctStep(step);
+				step = new NativeDistinctStep(step, ((Reduced) wrapper).getArg(), strategy.getCollectionFactory());
 				description = "Reduced";
 			}
 			if (stages.length() > 0) {
@@ -180,14 +745,15 @@ final class NativeRootPipeline {
 			}
 			stages.insert(0, description);
 		}
-		LmdbNativeAggregateCompiler.PIPELINE_ROOTS.incrementAndGet();
-		if (topK) {
-			LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
+		if (counted) {
+			LmdbNativeAggregateCompiler.PIPELINE_ROOTS.incrementAndGet();
+			if (topK) {
+				LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
+			}
 		}
 		String innerPlan = step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: step.getClass().getSimpleName();
-		PipelineStep pipeline = new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");
-		return new Compiled(pipeline, semanticAssignments);
+		return new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");
 	}
 
 	private static QueryEvaluationStep sliceThroughProjection(QueryEvaluationStep input, Slice slice,
@@ -220,34 +786,37 @@ final class NativeRootPipeline {
 
 	static QueryEvaluationStep order(QueryEvaluationStep arg, Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
-		OrderKey[] keys = compileOrderKeys(order, strategy, context);
-		if (keys == null) {
-			return null;
-		}
-		return keys.length == 0 ? arg
+		OrderSpec keys = compileOrderKeys(order, strategy, context);
+		return keys == null ? null
 				: new NativeOrderStep(arg, keys, strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
 						strategy.getQueryExecutionPolicy());
 	}
 
-	private static OrderKey[] compileOrderKeys(Order order, LmdbNativeEvaluationStrategy strategy,
+	private static OrderSpec compileOrderKeys(Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
-		List<OrderKey> keys = new ArrayList<>(order.getElements().size());
-		for (OrderElem element : order.getElements()) {
+		OrderKey[] keys = new OrderKey[order.getElements().size()];
+		boolean stableKeys = true;
+		// Direct preparation compiles a copy whose functions are already pinned.
+		Order prepared = LmdbNativeExplain.logicalOrigin(order) instanceof Order origin
+				&& origin.getElements().size() == keys.length ? origin : order;
+		for (int i = 0; i < keys.length; i++) {
+			OrderElem element = order.getElements().get(i);
 			ValueExpr expression = element.getExpr();
-			if (expression instanceof ValueConstant) {
-				continue;
+			if (expression instanceof FunctionCall call
+					&& QueryEvaluationUtility.resolveFunction(call).orElse(null) instanceof OrderByHint hint) {
+				throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
 			}
-			if (expression instanceof FunctionCall functionCall) {
-				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
-				if (function instanceof OrderByHint hint) {
-					throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
-				}
-			}
+			// Use ordinary preparation's policy on the original node. Pinning an unpinned call here must not
+			// silently promote the selected volatile comparison boundary to the stable one.
+			stableKeys &= expression instanceof Var
+					|| QueryEvaluationUtility.isRepeatable(prepared.getElements().get(i).getExpr());
 			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
 			if (variable != null) {
-				keys.add(new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
-						element.isAscending(), variable, Set.of(variable), false));
+				keys[i] = new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
+						element.isAscending(), variable, Set.of(variable), false);
 			} else {
+				// A constant key stays a key: rows that tie on every key are ordered by their contents, exactly as
+				// ordinary ORDER orders them, so the sort is never a no-op.
 				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
 				ValueExpr pinned = descriptor.pinnedExpr();
 				Set<String> inputs = rankedScalarInputs(pinned);
@@ -256,10 +825,10 @@ final class NativeRootPipeline {
 						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
 				// Only a pinned builtin scalar proved safe to discard may be skipped when an earlier sort key
 				// decides the comparison. Volatile and extension callbacks still run once per input occurrence.
-				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned)));
+				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs, canDiscardScalar(pinned));
 			}
 		}
-		return keys.toArray(OrderKey[]::new);
+		return new OrderSpec(keys, strategy, context, stableKeys);
 	}
 
 	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
@@ -383,7 +952,7 @@ final class NativeRootPipeline {
 	/** ORDER BY fused with its bounded LIMIT: a heap of the retained rows replaces staging the complete input. */
 	private static final class NativeTopKStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
-		private final OrderKey[] keys;
+		private final OrderSpec keys;
 		private final boolean strict;
 		private final QueryExecutionPolicy policy;
 		private final long offset;
@@ -392,12 +961,12 @@ final class NativeRootPipeline {
 		private final NativeLmdbQuerySource source;
 		private final QueryEvaluationStep fused;
 
-		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
+		private NativeTopKStep(QueryEvaluationStep arg, OrderSpec keys, boolean strict, QueryExecutionPolicy policy,
 				long offset, long limit, long retained, NativeLmdbQuerySource source) {
 			this(arg, keys, strict, policy, offset, limit, retained, source, null);
 		}
 
-		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
+		private NativeTopKStep(QueryEvaluationStep arg, OrderSpec keys, boolean strict, QueryExecutionPolicy policy,
 				long offset, long limit, long retained, NativeLmdbQuerySource source, QueryEvaluationStep fused) {
 			this.arg = arg;
 			this.keys = keys;
@@ -411,20 +980,33 @@ final class NativeRootPipeline {
 		}
 
 		QueryEvaluationStep withGroupedInput() {
-			GroupRank order = GroupRank.create(keys);
+			GroupRank order = GroupRank.create(keys.keys(), contentTies());
 			QueryEvaluationStep fused = order == null ? null : groupedTopK(arg, order);
 			return fused == null ? this
 					: new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, source, fused);
 		}
 
+		/**
+		 * Rows that tie on every key are ordered by their contents, exactly as the staged sort orders them. A ranker
+		 * fed below this step applies the same order, so a bounded result is a prefix of the complete one.
+		 */
+		private NativeTopKSelection.ContentTies contentTies() {
+			var values = new ValueComparator(policy);
+			values.setStrict(strict);
+			return new NativeTopKSelection.ContentTies(UnaryOperator.identity(),
+					new OrderComparator(keys.strategy(), new Order(), values, keys.context()));
+		}
+
 		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, GroupRank order) {
 			if (child instanceof NativeBindingSetProjectionStep projection) {
+				GroupRank below = order.below(projection::orderInputRow);
 				return projection.rewriteOrderPreservingInput(order.inputs(),
-						candidate -> groupedTopK(candidate, order));
+						candidate -> groupedTopK(candidate, below));
 			}
 			if (child instanceof NativeBindingSetExtensionStep extension) {
+				GroupRank below = order.below(extension::orderInputRow);
 				return extension.rewriteOrderPreservingInput(order.inputs(),
-						candidate -> groupedTopK(candidate, order));
+						candidate -> groupedTopK(candidate, below));
 			}
 			if (child instanceof NativeHavingStep having) {
 				Set<String> inputs = having.rankedInputs();
@@ -441,9 +1023,8 @@ final class NativeRootPipeline {
 			if (order.variables() == null || !order.filters().isEmpty()) {
 				return ranked;
 			}
-			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict, first,
-					capacity,
-					ranked == null ? fallback : ranked);
+			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict,
+					order.ties(), first, capacity, ranked == null ? fallback : ranked);
 			return adjacency == null ? ranked : adjacency;
 		}
 
@@ -462,9 +1043,7 @@ final class NativeRootPipeline {
 		private CloseableIteration<BindingSet> evaluateStaged(BindingSet bindings) {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K over the staged input");
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
-			return new TopKIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate), policy,
-					offset, limit, retained);
+			return openOrder(arg, bindings, keys, strict, policy, offset, limit, Math.toIntExact(retained));
 		}
 
 		private CloseableIteration<BindingSet> evaluatePhysical(BindingSet bindings, NativeResultStep nativeStep) {
@@ -519,6 +1098,7 @@ final class NativeRootPipeline {
 							.anyMatch(column -> column.kind() != NativeResultCell.Kind.RDF_TERM)) {
 				return null;
 			}
+			OrderKey[] keys = this.keys.keys();
 			for (OrderKey key : keys) {
 				if (key.variable != null && evidence.column(key.variable) == null) {
 					return null;
@@ -533,7 +1113,7 @@ final class NativeRootPipeline {
 			comparator.setStrict(strict);
 			NativeResultTopK ranker = NativeResultTopK.tryCreate(evaluation, cancellation,
 					evaluation.executionContext().memoryLedger(), Math.toIntExact(retained), ascending, comparator,
-					"physical grouped TopK");
+					contentTies(), "physical grouped TopK");
 			if (ranker == null) {
 				return null;
 			}
@@ -582,14 +1162,14 @@ final class NativeRootPipeline {
 
 		@Override
 		public String nativePhysicalPlan() {
-			return "NativeTopK(offset=" + offset + ", limit=" + limit + ", keys=" + keys.length + ")";
+			return "NativeTopK(offset=" + offset + ", limit=" + limit + ", keys=" + keys.keys().length + ")";
 		}
 	}
 
 	/** ORDER and HAVING closures whose input names survive every intervening wrapper. */
 	record GroupRank(OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs, String[] inputs,
-			List<NativeHavingStep> filters) {
-		static GroupRank create(OrderKey[] keys) {
+			List<NativeHavingStep> filters, NativeTopKSelection.ContentTies ties) {
+		static GroupRank create(OrderKey[] keys, NativeTopKSelection.ContentTies ties) {
 			String[] variables = new String[keys.length];
 			boolean[] ascending = new boolean[keys.length];
 			Set<String> inputs = new HashSet<>();
@@ -605,7 +1185,12 @@ final class NativeRootPipeline {
 				bare &= key.variable() != null;
 			}
 			return new GroupRank(keys, bare ? variables : null, ascending, Set.copyOf(inputs),
-					inputs.toArray(String[]::new), List.of());
+					inputs.toArray(String[]::new), List.of(), ties);
+		}
+
+		/** The same ranking for rows read below a wrapper that maps each of its inputs to one output. */
+		GroupRank below(UnaryOperator<BindingSet> wrapper) {
+			return new GroupRank(keys, variables, ascending, keyInputs, inputs, filters, ties.below(wrapper));
 		}
 
 		GroupRank withHaving(NativeHavingStep having, Set<String> filterInputs) {
@@ -614,7 +1199,7 @@ final class NativeRootPipeline {
 			List<NativeHavingStep> predicates = new ArrayList<>(filters);
 			predicates.add(having);
 			return new GroupRank(keys, variables, ascending, keyInputs, required.toArray(String[]::new),
-					List.copyOf(predicates));
+					List.copyOf(predicates), ties);
 		}
 
 		QueryEvaluationStep withFilters(QueryEvaluationStep child) {
@@ -658,179 +1243,86 @@ final class NativeRootPipeline {
 	}
 
 	/**
-	 * One retained row with its order-key values evaluated once. Integer literals additionally carry their numeric
-	 * value so the dominant aggregate case (ORDER BY a COUNT) compares without reparsing labels; any other key pair
-	 * falls back to the exact {@link ValueComparator}.
+	 * One staged row with its order-key values evaluated once. A complete sort keeps nothing else: its sort is stable,
+	 * so it needs no arrival number. A secondary key that is safe to discard is evaluated by the first comparison that
+	 * reaches it, and at most once.
 	 */
-	private static final class TopKEntry {
+	private static class OrderEntry {
 		final BindingSet row;
-		final Value[] values;
-		final long[] integers;
-		final long integerMask;
-		final long sequence;
+		/** The value of a single order key, or an {@code Object[]} with one element for each of several keys. */
+		private final Object keys;
 
-		TopKEntry(BindingSet row, Value[] values, long sequence) {
+		OrderEntry(BindingSet row, Object keys) {
 			this.row = row;
-			this.values = values;
-			this.sequence = sequence;
-			long[] integers = null;
-			long mask = 0L;
-			for (int i = 0; i < values.length && i < Long.SIZE; i++) {
-				if (values[i] instanceof Literal literal
-						&& literal.getCoreDatatype() == CoreDatatype.XSD.INTEGER) {
-					String label = literal.getLabel();
-					if (label.length() <= 18) {
-						try {
-							long parsed = Long.parseLong(label);
-							if (integers == null) {
-								integers = new long[values.length];
-							}
-							integers[i] = parsed;
-							mask |= 1L << i;
-						} catch (NumberFormatException ignored) {
-							// not a plain integer label: the exact comparator decides
-						}
-					}
-				}
-			}
-			this.integers = integers;
-			this.integerMask = mask;
+			this.keys = keys;
+		}
+
+		final Object key(int index) {
+			return keys instanceof Object[] values ? values[index] : keys;
+		}
+
+		void resolveDeferredKey(int index, Value value) {
+			((Object[]) keys)[index] = value;
+		}
+
+		BlankNodeAllocationScope.SolutionSnapshot labels() {
+			return null;
 		}
 	}
 
-	private static final class TopKIteration extends DelayedIteration<BindingSet>
-			implements CooperativeCancellation, NativeExecutionContextCarrier {
-		private CloseableIteration<BindingSet> source;
-		private final OrderKey[] keys;
-		private final ValueComparator comparator;
-		private final NativeExecutionContext executionContext;
-		private final NativeExecutionContext.Lease lease;
-		private final long offset;
-		private final long limit;
-		private final int retained;
-		private volatile boolean cancellationRequested;
+	/**
+	 * An entry of a bounded selection, or of a row that carries blank node labels through the sort. For a bounded
+	 * selection, integer literals additionally carry their numeric value so the dominant aggregate case (ORDER BY a
+	 * COUNT) compares without reparsing labels; any other key pair falls back to the exact {@link ValueComparator}.
+	 */
+	private static final class RankedOrderEntry extends OrderEntry {
+		private final boolean integerKeys;
+		private final int keyCount;
+		long[] integers;
+		long integerMask;
+		final long sequence;
+		private final BlankNodeAllocationScope.SolutionSnapshot labels;
 
-		private TopKIteration(CloseableIteration<BindingSet> source, OrderKey[] keys, boolean strict,
-				NativeExecutionContext executionContext, QueryExecutionPolicy policy, long offset, long limit,
-				long retained) {
-			this.source = source;
-			this.keys = keys;
-			this.comparator = new ValueComparator(policy);
-			this.comparator.setStrict(strict);
-			this.executionContext = executionContext;
-			this.lease = NativeExecutionContextCarrier.retain(source);
-			this.offset = offset;
-			this.limit = limit;
-			this.retained = Math.toIntExact(retained);
+		RankedOrderEntry(BindingSet row, Object keys, int keyCount, long sequence,
+				BlankNodeAllocationScope.SolutionSnapshot labels, boolean integerKeys) {
+			super(row, keys);
+			this.keyCount = keyCount;
+			this.sequence = sequence;
+			this.labels = labels;
+			this.integerKeys = integerKeys;
+			for (int i = 0; integerKeys && i < keyCount && i < Long.SIZE; i++) {
+				captureInteger(i);
+			}
 		}
 
 		@Override
-		protected CloseableIteration<? extends BindingSet> createIteration() {
-			try {
-				if (retained == 0 || limit == 0L) {
-					return new CloseableIteratorIteration<>(List.<BindingSet>of().iterator());
-				}
-				// The heap head is the worst retained row: a candidate joins only when it sorts strictly before it,
-				// and later equal keys never displace an earlier row, so the retained set and its final order are
-				// exactly the first offset+limit rows of the stable complete sort.
-				Comparator<TopKEntry> order = this::compare;
-				PriorityQueue<TopKEntry> heap = new PriorityQueue<>(Math.min(retained, 1 << 16) + 1,
-						order.reversed());
-				long sequence = 0L;
-				while (!cancellationRequested && source.hasNext()) {
-					BindingSet row = source.next();
-					TopKEntry entry = new TopKEntry(row, keyValues(row), sequence++);
-					if (heap.size() < retained) {
-						heap.add(entry);
-					} else if (compare(entry, heap.peek()) < 0) {
-						heap.poll();
-						heap.add(entry);
+		void resolveDeferredKey(int index, Value value) {
+			super.resolveDeferredKey(index, value);
+			if (integerKeys && index < Long.SIZE) {
+				captureInteger(index);
+			}
+		}
+
+		@Override
+		BlankNodeAllocationScope.SolutionSnapshot labels() {
+			return labels;
+		}
+
+		private void captureInteger(int index) {
+			if (key(index) instanceof Literal literal && literal.getCoreDatatype() == CoreDatatype.XSD.INTEGER) {
+				String label = literal.getLabel();
+				if (label.length() <= 18) {
+					try {
+						long parsed = Long.parseLong(label);
+						if (integers == null) {
+							integers = new long[keyCount];
+						}
+						integers[index] = parsed;
+						integerMask |= 1L << index;
+					} catch (NumberFormatException ignored) {
+						// not a plain integer label: the exact comparator decides
 					}
 				}
-				if (cancellationRequested) {
-					return new CloseableIteratorIteration<>(List.<BindingSet>of().iterator());
-				}
-				List<TopKEntry> ordered = new ArrayList<>(heap);
-				ordered.sort(order);
-				List<BindingSet> rows = new ArrayList<>(
-						(int) Math.min(ordered.size(), Math.max(0L, ordered.size() - offset)));
-				for (int i = (int) Math.min(ordered.size(), offset); i < ordered.size(); i++) {
-					rows.add(ordered.get(i).row);
-				}
-				return new CloseableIteratorIteration<>(rows.iterator());
-			} finally {
-				try {
-					releaseSource();
-				} finally {
-					releaseLease();
-				}
-			}
-		}
-
-		private Value[] keyValues(BindingSet row) {
-			Value[] values = new Value[keys.length];
-			for (int i = 0; i < keys.length; i++) {
-				values[i] = keys[i].value(row, executionContext);
-			}
-			return values;
-		}
-
-		private int compare(TopKEntry left, TopKEntry right) {
-			if (cancellationRequested) {
-				return 0;
-			}
-			for (int i = 0; i < keys.length; i++) {
-				long bit = 1L << i;
-				int comparison = i < Long.SIZE && (left.integerMask & right.integerMask & bit) != 0L
-						? Long.compare(left.integers[i], right.integers[i])
-						: comparator.compare(left.values[i], right.values[i]);
-				if (comparison != 0) {
-					return keys[i].ascending() ? comparison : -comparison;
-				}
-			}
-			return Long.compare(left.sequence, right.sequence);
-		}
-
-		@Override
-		protected void handleClose() {
-			cancellationRequested = true;
-			try {
-				super.handleClose();
-			} finally {
-				try {
-					releaseSource();
-				} finally {
-					releaseLease();
-				}
-			}
-		}
-
-		@Override
-		public boolean requestCancellation() {
-			if (isClosed()) {
-				return false;
-			}
-			cancellationRequested = true;
-			CloseableIteration<BindingSet> current = source;
-			return current instanceof CooperativeCancellation cancellation && cancellation.requestCancellation();
-		}
-
-		@Override
-		public NativeExecutionContext executionContext() {
-			return executionContext;
-		}
-
-		private void releaseSource() {
-			CloseableIteration<BindingSet> current = source;
-			source = null;
-			if (current != null) {
-				current.close();
-			}
-		}
-
-		private void releaseLease() {
-			if (lease != null) {
-				lease.close();
 			}
 		}
 	}
@@ -987,10 +1479,16 @@ final class NativeRootPipeline {
 				}
 				boolean result = delegate.hasNext();
 				if (!result) {
+					if (lease != null) {
+						lease.exhausted();
+					}
 					close();
 				}
 				return result;
 			} catch (RuntimeException | Error e) {
+				if (lease != null) {
+					lease.failed();
+				}
 				try {
 					close();
 				} catch (RuntimeException | Error cleanup) {
@@ -1014,6 +1512,9 @@ final class NativeRootPipeline {
 				}
 				return result;
 			} catch (RuntimeException | Error e) {
+				if (lease != null) {
+					lease.failed();
+				}
 				try {
 					close();
 				} catch (RuntimeException | Error cleanup) {
@@ -1052,9 +1553,15 @@ final class NativeRootPipeline {
 
 	private static final class NativeDistinctStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
+		private final Set<String> producedNames;
+		private final Supplier<CollectionFactory> collectionFactory;
 
-		private NativeDistinctStep(QueryEvaluationStep arg) {
+		private NativeDistinctStep(QueryEvaluationStep arg, TupleExpr declaredArgument,
+				Supplier<CollectionFactory> collectionFactory) {
 			this.arg = arg;
+			this.collectionFactory = collectionFactory;
+			this.producedNames = Set.copyOf(TupleExprs.declaredOutputBindingNames(declaredArgument,
+					TupleExpr::getBindingNames));
 		}
 
 		@Override
@@ -1074,8 +1581,10 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
-			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
-			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate));
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings,
+					demand.ofDistinctRows());
+			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate), producedNames,
+					collectionFactory.get());
 		}
 
 		@Override
@@ -1085,7 +1594,7 @@ final class NativeRootPipeline {
 
 		@Override
 		public void explainStrategies(NativeRowDemand demand) {
-			LmdbNativeStrategyPreview.inspect(arg, demand);
+			LmdbNativeStrategyPreview.inspect(arg, demand.ofDistinctRows());
 		}
 
 		@Override
@@ -1097,16 +1606,46 @@ final class NativeRootPipeline {
 	private static final class DistinctIteration
 			implements CloseableIteration<BindingSet>, CooperativeCancellation, NativeExecutionContextCarrier {
 		private final CloseableIteration<BindingSet> delegate;
-		private final Set<BindingSet> seen = new HashSet<>();
+		/**
+		 * The seen rows live in the store's collection factory: on disk past its sync threshold, as generic DISTINCT.
+		 */
+		private final CollectionFactory collectionFactory;
+		private final Set<DistinctBindingSetKey> seen;
 		private final NativeExecutionContext executionContext;
 		private final NativeExecutionContext.Lease lease;
+		private final Set<String> producedNames;
 		private BindingSet next;
 		private boolean closed;
 
-		private DistinctIteration(CloseableIteration<BindingSet> delegate, NativeExecutionContext executionContext) {
+		private DistinctIteration(CloseableIteration<BindingSet> delegate, NativeExecutionContext executionContext,
+				Set<String> producedNames, CollectionFactory collectionFactory) {
 			this.delegate = delegate;
 			this.executionContext = executionContext;
-			this.lease = NativeExecutionContextCarrier.retain(delegate);
+			this.producedNames = producedNames;
+			this.collectionFactory = collectionFactory;
+			Set<DistinctBindingSetKey> created;
+			NativeExecutionContext.Lease retained = null;
+			try {
+				created = collectionFactory.createSet();
+				retained = NativeExecutionContextCarrier.retain(delegate);
+			} catch (RuntimeException | Error failure) {
+				closeFactory(collectionFactory, failure);
+				throw failure;
+			}
+			this.seen = created;
+			this.lease = retained;
+		}
+
+		private static void closeFactory(CollectionFactory factory, Throwable primary) {
+			try {
+				factory.close();
+			} catch (RuntimeException | Error cleanup) {
+				if (primary != null && cleanup != primary) {
+					primary.addSuppressed(cleanup);
+				} else if (primary == null) {
+					throw cleanup;
+				}
+			}
 		}
 
 		@Override
@@ -1117,7 +1656,7 @@ final class NativeRootPipeline {
 			try {
 				while (next == null && delegate.hasNext()) {
 					BindingSet candidate = delegate.next();
-					if (seen.add(candidate)) {
+					if (seen.add(new DistinctBindingSetKey(candidate))) {
 						next = candidate;
 					}
 				}
@@ -1126,6 +1665,9 @@ final class NativeRootPipeline {
 				}
 				return next != null;
 			} catch (RuntimeException | Error e) {
+				if (lease != null) {
+					lease.failed();
+				}
 				try {
 					close();
 				} catch (RuntimeException | Error cleanup) {
@@ -1144,7 +1686,17 @@ final class NativeRootPipeline {
 			}
 			BindingSet result = next;
 			next = null;
-			return result;
+			try {
+				// These solution modifiers own declared-output events, including absent OPTIONAL fields. Keep the
+				// selected row's mapping/authority and the carrier wrapper; empty declarations are a true no-op.
+				return producedNames.isEmpty() ? result : BindingSetOrigin.produced(result, producedNames);
+			} catch (RuntimeException | Error failure) {
+				if (lease != null) {
+					lease.failed();
+				}
+				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
+				throw new AssertionError("unreachable");
+			}
 		}
 
 		@Override
@@ -1157,8 +1709,15 @@ final class NativeRootPipeline {
 			if (!closed) {
 				closed = true;
 				next = null;
-				seen.clear();
-				NativeExecutionContextCarrier.closeWithLease(delegate, lease);
+				try {
+					seen.clear();
+				} finally {
+					try {
+						NativeExecutionContextCarrier.closeWithLease(delegate, lease);
+					} finally {
+						closeFactory(collectionFactory, null);
+					}
+				}
 			}
 		}
 
@@ -1176,11 +1735,11 @@ final class NativeRootPipeline {
 
 	private static final class NativeOrderStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
-		private final OrderKey[] keys;
+		private final OrderSpec keys;
 		private final boolean strict;
 		private final QueryExecutionPolicy policy;
 
-		private NativeOrderStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy) {
+		private NativeOrderStep(QueryEvaluationStep arg, OrderSpec keys, boolean strict, QueryExecutionPolicy policy) {
 			this.arg = arg;
 			this.keys = keys;
 			this.strict = strict;
@@ -1191,9 +1750,7 @@ final class NativeRootPipeline {
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch",
 					LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "Sort the complete staged input");
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
-			return new OrderIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate),
-					policy);
+			return openOrder(arg, bindings, keys, strict, policy, 0L, Long.MAX_VALUE, -1);
 		}
 
 		@Override
@@ -1205,7 +1762,201 @@ final class NativeRootPipeline {
 
 		@Override
 		public String nativePhysicalPlan() {
-			return "NativeOrder(keys=" + keys.length + ")";
+			return "NativeOrder(keys=" + keys.keys().length + ")";
+		}
+	}
+
+	/** Compile-time key evaluators and structural scope; no dynamic input or authority is retained here. */
+	private record OrderSpec(OrderKey[] keys, LmdbNativeEvaluationStrategy strategy,
+			QueryEvaluationContext context, boolean stableKeys) {
+	}
+
+	/** Captures cancellation authority without changing the child's scalar context or source facade. */
+	private static OrderIteration openOrder(QueryEvaluationStep arg, BindingSet bindings, OrderSpec keys,
+			boolean strict, QueryExecutionPolicy policy, long offset, long limit, int retained) {
+		SyntheticValueSource attached = SyntheticValueSource.activeEvaluation();
+		NativeExecutionContext cancellationOwner = attached == null ? null : attached.executionContext();
+		NativeExecutionContext.Lease cancellationLease = cancellationOwner == null ? null
+				: cancellationOwner.retainInternalLease();
+		CloseableIteration<BindingSet> source = null;
+		NativeExecutionContext.Lease lease = null;
+		try {
+			source = arg.evaluate(bindings);
+			NativeExecutionContext scalarOwner = NativeExecutionContextCarrier.contextOf(source);
+			lease = scalarOwner == null ? null : scalarOwner.retainLease();
+			return new OrderIteration(source, keys, strict, policy, scalarOwner, lease, cancellationOwner,
+					cancellationLease, offset, limit, retained);
+		} catch (RuntimeException | Error failure) {
+			Throwable outcome = KernelRuntime.closeResource(source == null ? null : source::close, failure);
+			outcome = KernelRuntime.closeResource(lease == null ? null : lease::close, outcome);
+			outcome = KernelRuntime.closeResource(cancellationLease == null ? null : cancellationLease::close, outcome);
+			NativeContextClosingIteration.throwFailure(outcome);
+			throw failure;
+		}
+	}
+
+	/**
+	 * A carrier-free invocation still has its executing thread and any admitted generic query scope. These are
+	 * cancellation authorities only: capturing them neither creates a native owner nor changes scalar context.
+	 * Ownership and interruption checks stay outside the ordinary comparator's exception boundary.
+	 */
+	private static final class GenericOrderCancellation {
+		private final QueryExecutionContext.ReplayContext replay = QueryExecutionContext.captureReplayContext();
+		private final QueryCircuitBreakerHandle handle = QueryExecutionContext.getHandle();
+
+		private void check() {
+			if (replay != null) {
+				replay.checkOwnership();
+			}
+			// A nested native cancellation scope is already attached authority, even without a result carrier.
+			NativeCancellationToken.checkCurrent();
+			if (handle != null && handle.isCancelRequested()) {
+				// Use the actual breaker for its owning exception and diagnostics. Cancellation already accepted
+				// by this handle remains terminal even if the breaker is disabled before this observation.
+				QueryCircuitBreaker.getInstance().checkpoint(handle, "ORDER");
+				throw new QueryInterruptedException(handle.getCancellationReason());
+			}
+			if (Thread.currentThread().isInterrupted()) {
+				throw new QueryInterruptedException("Query evaluation was interrupted");
+			}
+		}
+	}
+
+	/** One ORDER invocation's captured keys, exact payload tie comparator and producer occurrence state. */
+	private static final class OrderState {
+		private static final Logger LOGGER = LoggerFactory.getLogger(OrderComparator.class);
+		/** The place of a secondary key that no comparison has needed yet. */
+		private static final Object DEFERRED_KEY = new Object();
+		private final OrderSpec spec;
+		private final NativeExecutionContext executionContext;
+		private final ValueComparator values;
+		private final OrderComparator contents;
+		private final BlankNodeAllocationScope scope;
+		private final Object boundary = new Object();
+		/** A bounded selection compares arrival numbers and parsed integers; a complete sort is stable by itself. */
+		private final boolean boundedSelection;
+		private final Runnable checkpoint;
+		private boolean comparisonNeedsOwnerCheck;
+
+		OrderState(OrderSpec spec, boolean strict, QueryExecutionPolicy policy,
+				NativeExecutionContext executionContext, boolean boundedSelection, Runnable checkpoint) {
+			this.spec = spec;
+			this.executionContext = executionContext;
+			this.boundedSelection = boundedSelection;
+			this.checkpoint = checkpoint;
+			this.values = new ValueComparator(policy);
+			this.values.setStrict(strict);
+			QueryEvaluationContext context = executionContext == null ? spec.context()
+					: executionContext.genericContext(spec.context(), spec.strategy());
+			this.scope = context.getBlankNodeAllocationScope();
+			this.contents = new OrderComparator(spec.strategy(), new Order(), values, context);
+		}
+
+		OrderEntry capture(BindingSet row, long sequence) {
+			// Stable keys (variables and constants) allocate no blank node, and while the allocation scope tracks no
+			// solution occurrence this row has no labelled blank node to carry through the sort either.
+			if (spec.stableKeys() && !scope.tracksSolutions()) {
+				return entry(row, captureKeys(row), sequence, null);
+			}
+			try (var ignored = scope.visitSolutionOccurrence(row, boundary)) {
+				Object keys = captureKeys(row);
+				return entry(row, keys, sequence, scope.snapshotCurrentSolution());
+			}
+		}
+
+		private OrderEntry entry(BindingSet row, Object keys, long sequence,
+				BlankNodeAllocationScope.SolutionSnapshot labels) {
+			return boundedSelection || labels != null
+					? new RankedOrderEntry(row, keys, spec.keys().length, sequence, labels, boundedSelection)
+					: new OrderEntry(row, keys);
+		}
+
+		/** The only key's value, or the values of all keys in the form that {@link OrderEntry} keeps. */
+		private Object captureKeys(BindingSet row) {
+			if (spec.keys().length == 1) {
+				return captureKey(row, 0);
+			}
+			Object[] keys = new Object[spec.keys().length];
+			for (int i = 0; i < keys.length; i++) {
+				keys[i] = i > 0 && spec.keys()[i].discardableSecondary() ? DEFERRED_KEY : captureKey(row, i);
+			}
+			return keys;
+		}
+
+		private Value captureKey(BindingSet row, int index) {
+			checkpoint.run();
+			Value value = spec.keys()[index].value(row, executionContext);
+			checkpoint.run();
+			return value;
+		}
+
+		/** The input is still open while its rows are compared, and a deferred key has no query-fatal error. */
+		private Value key(OrderEntry entry, int index) {
+			Object key = entry.key(index);
+			if (key == DEFERRED_KEY) {
+				Value value = spec.keys()[index].value(entry.row, executionContext);
+				entry.resolveDeferredKey(index, value);
+				return value;
+			}
+			return (Value) key;
+		}
+
+		int compare(OrderEntry left, OrderEntry right) {
+			comparisonNeedsOwnerCheck = false;
+			int compared;
+			if (spec.stableKeys()) {
+				try {
+					compared = compareKeysAndContents(left, right);
+				} catch (QueryEvaluationException | IllegalArgumentException problem) {
+					// Match OrderComparator.compareSortKeys exactly: a failed explicit comparison is tied,
+					// without falling through to visible contents. Query/native controls outside these two
+					// classes propagate. Cancellation polling occurs only in the caller, outside this catch.
+					LOGGER.debug(problem.getMessage(), problem);
+					comparisonNeedsOwnerCheck = true;
+					compared = 0;
+				}
+			} else {
+				// Ordinary volatile ORDER propagates explicit-key comparison failures. Its payload tie alone
+				// delegates to OrderComparator. Key evaluation stays outside either comparison boundary.
+				compared = compareKeysAndContents(left, right);
+			}
+			return compared != 0 || !boundedSelection ? compared
+					: Long.compare(((RankedOrderEntry) left).sequence, ((RankedOrderEntry) right).sequence);
+		}
+
+		private int compareKeysAndContents(OrderEntry left, OrderEntry right) {
+			for (int i = 0; i < spec.keys().length; i++) {
+				int compared = compareKey(left, right, i);
+				if (compared != 0) {
+					return spec.keys()[i].ascending() ? compared : -compared;
+				}
+			}
+			comparisonNeedsOwnerCheck = true;
+			return contents.compare(left.row, right.row);
+		}
+
+		private int compareKey(OrderEntry left, OrderEntry right, int index) {
+			Value leftKey = key(left, index);
+			Value rightKey = key(right, index);
+			if (boundedSelection && index < Long.SIZE) {
+				RankedOrderEntry rankedLeft = (RankedOrderEntry) left;
+				RankedOrderEntry rankedRight = (RankedOrderEntry) right;
+				if ((rankedLeft.integerMask & rankedRight.integerMask & 1L << index) != 0L) {
+					return Long.compare(rankedLeft.integers[index], rankedRight.integers[index]);
+				}
+			}
+			return values.compare(leftKey, rightKey);
+		}
+
+		boolean comparisonNeedsOwnerCheck() {
+			return comparisonNeedsOwnerCheck;
+		}
+
+		void restore(OrderEntry entry) {
+			BlankNodeAllocationScope.SolutionSnapshot labels = entry.labels();
+			if (labels != null) {
+				scope.restoreSolution(entry.row, labels);
+			}
 		}
 	}
 
@@ -1224,183 +1975,475 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private static final class OrderIteration extends DelayedIteration<BindingSet>
-			implements CooperativeCancellation, NativeExecutionContextCarrier {
-		private static final Object DEFERRED_KEY = new Object();
+	/** A private operator-local stop; native/query controls never enter its handling boundary. */
+	private static final class OrderCancellation extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+		private static final OrderCancellation INSTANCE = new OrderCancellation();
 
-		private record OrderEntry(BindingSet row, Value key) {
+		private OrderCancellation() {
+			super(null, null, false, false);
 		}
+	}
 
-		private CloseableIteration<BindingSet> source;
-		private final OrderKey[] keys;
-		private final ValueComparator comparator;
+	/** One state owner for source callbacks, result publication and terminal resource retirement. */
+	private static final class OrderIteration
+			implements CloseableIteration<BindingSet>, CooperativeCancellation, NativeExecutionContextCarrier {
+		private final CloseableIteration<BindingSet> source;
+		/** Existing generic invocation authority; no native owner or scalar scope is created. */
+		private final GenericOrderCancellation genericCancellation;
+		private final OrderSpec keys;
+		private final boolean strict;
+		private final QueryExecutionPolicy policy;
 		private final NativeExecutionContext executionContext;
 		private final NativeExecutionContext.Lease lease;
+		private final NativeExecutionContext cancellationOwner;
+		private final NativeExecutionContext.Lease cancellationLease;
+		private final long offset;
+		private final long limit;
+		/** Negative means a full sort; otherwise this is the maximum retained heap size. */
+		private final int retained;
+		private volatile boolean closed;
 		private volatile boolean cancellationRequested;
+		/** The following lifecycle fields are guarded by this iteration, never by a superclass. */
+		private Thread advancingThread;
+		private Thread cancellationThread;
+		private boolean sourceCloseRequested;
+		private boolean sourceCloseStarted;
+		private boolean sourceCloseCompleted;
+		private Thread sourceClosingThread;
+		private boolean retirementStarted;
+		private boolean retirementCompleted;
+		private Thread retirementThread;
+		private Throwable cleanupFailure;
+		/** The staged entries fill the first {@code size} places; a published entry is dropped. */
+		private OrderEntry[] rows;
+		private int size;
+		private int index;
+		private OrderState order;
+		/** Actual source EOF, independent of an empty/short-circuited output. */
+		private boolean inputExhausted;
+		/** Single-consumer counters; local cancellation is checked independently at every boundary. */
+		private int ticks;
 
-		private OrderIteration(CloseableIteration<BindingSet> source, OrderKey[] keys, boolean strict,
-				NativeExecutionContext executionContext, QueryExecutionPolicy policy) {
+		private OrderIteration(CloseableIteration<BindingSet> source, OrderSpec keys, boolean strict,
+				QueryExecutionPolicy policy, NativeExecutionContext executionContext,
+				NativeExecutionContext.Lease lease, NativeExecutionContext cancellationOwner,
+				NativeExecutionContext.Lease cancellationLease, long offset, long limit, int retained) {
 			this.source = source;
 			this.keys = keys;
-			this.comparator = new ValueComparator(policy);
-			this.comparator.setStrict(strict);
+			this.strict = strict;
+			this.policy = policy;
 			this.executionContext = executionContext;
-			this.lease = NativeExecutionContextCarrier.retain(source);
+			this.lease = lease;
+			this.cancellationOwner = cancellationOwner;
+			this.cancellationLease = cancellationLease;
+			this.genericCancellation = executionContext == null && cancellationOwner == null
+					? new GenericOrderCancellation()
+					: null;
+			this.offset = offset;
+			this.limit = limit;
+			this.retained = retained;
 		}
 
 		@Override
-		protected CloseableIteration<? extends BindingSet> createIteration() {
+		public boolean hasNext() {
+			if (!beginAdvance()) {
+				return false;
+			}
+			Throwable primary = null;
+			boolean result = false;
 			try {
-				return sortCapturedRows();
-			} finally {
-				try {
-					releaseSource();
-				} finally {
-					releaseLease();
-				}
-			}
-		}
-
-		private CloseableIteration<BindingSet> sortCapturedRows() {
-			boolean singleKey = keys.length == 1;
-			Object[] entries = new Object[16];
-			int size = 0;
-			while (!cancellationRequested && source.hasNext()) {
-				BindingSet row = source.next();
-				Object entry = singleKey ? new OrderEntry(row, keys[0].value(row, executionContext)) : captureKeys(row);
-				if (size == entries.length) {
-					entries = Arrays.copyOf(entries, (int) Math.min(2L * size, Integer.MAX_VALUE));
-				}
-				entries[size++] = entry;
-			}
-			if (!cancellationRequested) {
-				Comparator<Object> ordering = singleKey
-						? (left, right) -> compareSingleKey((OrderEntry) left, (OrderEntry) right)
-						: (left, right) -> compareMultipleKeys((Object[]) left, (Object[]) right);
-				Arrays.sort(entries, 0, size, ordering);
-			}
-			if (cancellationRequested || size == 0) {
-				return new EmptyIteration<>();
-			}
-			// Replace the captured keys with their sorted rows in the same buffer.
-			for (int i = 0; i < size; i++) {
-				entries[i] = singleKey ? ((OrderEntry) entries[i]).row() : ((Object[]) entries[i])[0];
-			}
-			return iterateRows(entries, size);
-		}
-
-		private static CloseableIteration<BindingSet> iterateRows(Object[] rows, int size) {
-			return new CloseableIteratorIteration<>(new Iterator<>() {
-				private int index;
-				private boolean canRemove;
-
-				@Override
-				public boolean hasNext() {
-					return index < size;
-				}
-
-				@Override
-				public BindingSet next() {
-					if (!hasNext()) {
-						throw new NoSuchElementException();
+				checkpoint();
+				ensureMaterialized();
+				checkLocalStop();
+				synchronized (this) {
+					if (!closed && !cancellationRequested) {
+						result = index < size;
 					}
-					BindingSet row = (BindingSet) rows[index];
-					rows[index++] = null;
-					canRemove = true;
-					return row;
 				}
-
-				@Override
-				public void remove() {
-					if (!canRemove) {
-						throw new IllegalStateException();
+				if (!result) {
+					// Cancellation cannot turn staged output EOF into a successful input/result receipt.
+					checkOwner();
+					synchronized (this) {
+						if (!closed && !cancellationRequested && inputExhausted && lease != null) {
+							lease.exhausted();
+						}
+						closed = true;
+						sourceCloseRequested = true;
 					}
-					canRemove = false;
 				}
-			});
-		}
-
-		private Object[] captureKeys(BindingSet row) {
-			Object[] entry = new Object[keys.length + 1];
-			entry[0] = row;
-			for (int i = 0; i < keys.length; i++) {
-				entry[i + 1] = keys[i].discardableSecondary() && i > 0 ? DEFERRED_KEY
-						: keys[i].value(row, executionContext);
+			} catch (OrderCancellation stopped) {
+				stopAdvance();
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				failed();
+				stopAdvance();
 			}
-			return entry;
-		}
-
-		private int compareSingleKey(OrderEntry left, OrderEntry right) {
-			if (cancellationRequested) {
-				return 0;
+			Throwable outcome = finishAdvance(primary);
+			if (outcome != null) {
+				NativeContextClosingIteration.throwFailure(outcome);
 			}
-			int comparison = comparator.compare(left.key(), right.key());
-			return keys[0].ascending() ? comparison : -comparison;
-		}
-
-		private int compareMultipleKeys(Object[] left, Object[] right) {
-			if (cancellationRequested) {
-				return 0;
-			}
-			for (int i = 0; i < keys.length; i++) {
-				int comparison = comparator.compare(keyValue(left, i), keyValue(right, i));
-				if (comparison != 0) {
-					return keys[i].ascending() ? comparison : -comparison;
-				}
-			}
-			return 0;
-		}
-
-		private Value keyValue(Object[] entry, int index) {
-			Object value = entry[index + 1];
-			if (value == DEFERRED_KEY) {
-				value = keys[index].value((BindingSet) entry[0], executionContext);
-				entry[index + 1] = value;
-			}
-			return (Value) value;
+			return result && !closed && !cancellationRequested;
 		}
 
 		@Override
-		protected void handleClose() {
-			cancellationRequested = true;
+		public BindingSet next() {
+			if (!beginAdvance()) {
+				throw new NoSuchElementException();
+			}
+			Throwable primary = null;
+			BindingSet result = null;
+			boolean published = false;
 			try {
-				super.handleClose();
+				checkpoint();
+				ensureMaterialized();
+				OrderEntry entry;
+				synchronized (this) {
+					checkLocalStop();
+					entry = index < size ? rows[index] : null;
+				}
+				if (entry == null) {
+					checkOwner();
+					synchronized (this) {
+						if (!closed && !cancellationRequested && inputExhausted && lease != null) {
+							lease.exhausted();
+						}
+					}
+					stopAdvance();
+				} else {
+					order.restore(entry);
+					// Real row publication is a strong owner boundary even between sampled sort checkpoints.
+					checkOwner();
+					synchronized (this) {
+						checkLocalStop();
+						rows[index++] = null;
+						result = entry.row;
+						published = true;
+					}
+				}
+			} catch (OrderCancellation stopped) {
+				stopAdvance();
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				failed();
+				stopAdvance();
+			}
+			Throwable outcome = finishAdvance(primary);
+			if (outcome != null) {
+				NativeContextClosingIteration.throwFailure(outcome);
+			}
+			if (!published) {
+				throw new NoSuchElementException();
+			}
+			return result;
+		}
+
+		@Override
+		public void remove() {
+			throw new UnsupportedOperationException();
+		}
+
+		private synchronized boolean beginAdvance() {
+			if (closed) {
+				return false;
+			}
+			if (advancingThread != null) {
+				throw new IllegalStateException("ORDER iteration already has an active consumer");
+			}
+			advancingThread = Thread.currentThread();
+			return true;
+		}
+
+		private void ensureMaterialized() {
+			if (rows != null) {
+				return;
+			}
+			OrderEntry[] staged = new OrderEntry[0];
+			Throwable primary = null;
+			try {
+				checkpoint();
+				if (retained != 0 && limit != 0L) {
+					order = new OrderState(keys, strict, policy, executionContext, retained >= 0, this::checkpoint);
+					staged = retained < 0 ? fullSort() : topK();
+				}
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
 			} finally {
-				try {
-					releaseSource();
-				} finally {
-					releaseLease();
+				synchronized (this) {
+					sourceCloseRequested = true;
+				}
+				Throwable cleanup = drainCleanup();
+				Throwable outcome = mergeFailure(primary, cleanup);
+				if (outcome != null && outcome != primary) {
+					NativeContextClosingIteration.throwFailure(outcome);
 				}
 			}
+			checkOwner();
+			synchronized (this) {
+				checkLocalStop();
+				rows = staged;
+				index = (int) Math.min(size, offset);
+			}
+		}
+
+		private OrderEntry[] fullSort() {
+			OrderEntry[] staged = new OrderEntry[16];
+			int count = 0;
+			while (hasInput()) {
+				OrderEntry entry = order.capture(source.next(), count);
+				if (count == staged.length) {
+					staged = Arrays.copyOf(staged, (int) Math.min(2L * count, Integer.MAX_VALUE));
+				}
+				staged[count++] = entry;
+			}
+			Arrays.sort(staged, 0, count, this::compare);
+			size = count;
+			return staged;
+		}
+
+		private OrderEntry[] topK() {
+			Comparator<OrderEntry> ordering = this::compare;
+			PriorityQueue<OrderEntry> heap = new PriorityQueue<>(Math.min(retained, 1 << 16) + 1,
+					ordering.reversed());
+			long sequence = 0L;
+			while (hasInput()) {
+				OrderEntry entry = order.capture(source.next(), sequence++);
+				if (heap.size() < retained) {
+					heap.add(entry);
+				} else if (compare(entry, heap.peek()) < 0) {
+					heap.poll();
+					heap.add(entry);
+				}
+			}
+			OrderEntry[] staged = heap.toArray(new OrderEntry[0]);
+			Arrays.sort(staged, ordering);
+			size = staged.length;
+			return staged;
+		}
+
+		private boolean hasInput() {
+			checkpoint();
+			boolean result = source.hasNext();
+			checkpoint();
+			if (!result) {
+				inputExhausted = true;
+			}
+			return result;
+		}
+
+		private int compare(OrderEntry left, OrderEntry right) {
+			checkpoint();
+			int compared = order.compare(left, right);
+			checkLocalStop();
+			if (order.comparisonNeedsOwnerCheck()) {
+				// A caught explicit error or an owning payload tie can hide a QueryInterruptedException.
+				// Observe the real token after that boundary, outside either comparator's catch.
+				checkOwner();
+			}
+			return compared;
+		}
+
+		private void checkpoint() {
+			checkLocalStop();
+			int tick = ticks++;
+			if (genericCancellation != null && (tick & 1023) == 0) {
+				genericCancellation.check();
+			}
+			if (executionContext != null) {
+				executionContext.cancellation().poll(tick);
+			}
+			if (cancellationOwner != null && cancellationOwner != executionContext) {
+				cancellationOwner.cancellation().poll(tick);
+			}
+		}
+
+		private void checkLocalStop() {
+			if (closed || cancellationRequested) {
+				throw OrderCancellation.INSTANCE;
+			}
+		}
+
+		private void checkOwner() {
+			checkLocalStop();
+			if (genericCancellation != null) {
+				genericCancellation.check();
+			}
+			if (executionContext != null) {
+				executionContext.cancellation().check();
+			}
+			if (cancellationOwner != null && cancellationOwner != executionContext) {
+				cancellationOwner.cancellation().check();
+			}
+		}
+
+		private synchronized void stopAdvance() {
+			closed = true;
+			sourceCloseRequested = true;
+		}
+
+		private Throwable finishAdvance(Throwable primary) {
+			synchronized (this) {
+				advancingThread = null;
+				notifyAll();
+			}
+			// An admitted callback or concurrent cleanup can await this consumer's return. Help any
+			// immediately available cleanup, but leave pending settlement to its actual owning caller.
+			// Cleanup available at this boundary still joins this call's primary failure.
+			return mergeFailure(primary, drainCleanup());
 		}
 
 		@Override
 		public boolean requestCancellation() {
-			if (isClosed()) {
-				return false;
+			boolean forward;
+			synchronized (this) {
+				if (closed) {
+					return false;
+				}
+				if (cancellationRequested) {
+					return true;
+				}
+				cancellationRequested = true;
+				cancellationThread = Thread.currentThread();
+				forward = !sourceCloseStarted;
 			}
-			cancellationRequested = true;
-			CloseableIteration<BindingSet> current = source;
-			return current instanceof CooperativeCancellation cancellation && cancellation.requestCancellation();
+			Throwable primary = null;
+			try {
+				failed();
+				if (forward) {
+					CooperativeCancellation.forward(source);
+				}
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				stopAdvance();
+			} finally {
+				synchronized (this) {
+					cancellationThread = null;
+					notifyAll();
+				}
+			}
+			drainCleanup();
+			Throwable outcome = mergeFailure(primary, awaitRetirement());
+			if (outcome != null) {
+				NativeContextClosingIteration.throwFailure(outcome);
+			}
+			return true;
+		}
+
+		@Override
+		public void close() {
+			boolean observeFailure;
+			synchronized (this) {
+				observeFailure = !retirementCompleted;
+				closed = true;
+				sourceCloseRequested = true;
+			}
+			drainCleanup();
+			Throwable failure = awaitRetirement();
+			if (observeFailure && failure != null) {
+				NativeContextClosingIteration.throwFailure(failure);
+			}
+		}
+
+		/** Claims work under the monitor; all source/owner callbacks execute outside it. */
+		private Throwable drainCleanup() {
+			while (true) {
+				boolean closeSource;
+				Throwable prior;
+				synchronized (this) {
+					if (sourceCloseRequested && !sourceCloseStarted && cancellationThread == null) {
+						sourceCloseStarted = true;
+						sourceClosingThread = Thread.currentThread();
+						closeSource = true;
+						prior = null;
+					} else if (closed && sourceCloseCompleted && advancingThread == null
+							&& cancellationThread == null && !retirementStarted) {
+						retirementStarted = true;
+						retirementThread = Thread.currentThread();
+						closeSource = false;
+						prior = cleanupFailure;
+					} else {
+						return cleanupFailure;
+					}
+				}
+				Throwable failure = closeSource ? KernelRuntime.closeResource(source, null)
+						: KernelRuntime.closeResource(lease == null ? null : lease::close, prior);
+				if (!closeSource) {
+					failure = KernelRuntime.closeResource(cancellationLease == null ? null : cancellationLease::close,
+							failure);
+				}
+				if (failure != null) {
+					failed();
+				}
+				synchronized (this) {
+					cleanupFailure = failure;
+					if (closeSource) {
+						sourceCloseCompleted = true;
+						sourceClosingThread = null;
+					} else {
+						retirementCompleted = true;
+						retirementThread = null;
+						rows = null;
+						order = null;
+					}
+					notifyAll();
+				}
+			}
+		}
+
+		/** Reentrant semantic/cancellation/cleanup callbacks cannot wait for their own completion. */
+		private Throwable awaitRetirement() {
+			boolean interrupted = false;
+			try {
+				synchronized (this) {
+					if (!closed) {
+						return cleanupFailure;
+					}
+					Thread current = Thread.currentThread();
+					if (current == advancingThread || current == cancellationThread || current == sourceClosingThread
+							|| current == retirementThread
+							|| executionContext != null && executionContext.cancellationOwnerClosingOnCurrentThread()
+							|| cancellationOwner != null
+									&& cancellationOwner.cancellationOwnerClosingOnCurrentThread()) {
+						return cleanupFailure;
+					}
+					// Pending advances/cancellation callbacks own their own deferred completion. Close and
+					// cancellation must not wait for an evaluation callback which their caller may release.
+					if (!retirementStarted
+							&& (advancingThread != null || cancellationThread != null)) {
+						return cleanupFailure;
+					}
+					while (!retirementCompleted) {
+						try {
+							wait();
+						} catch (InterruptedException interruption) {
+							interrupted = true;
+						}
+					}
+					return cleanupFailure;
+				}
+			} finally {
+				if (interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+
+		private static Throwable mergeFailure(Throwable primary, Throwable cleanup) {
+			return cleanup == null || cleanup == primary ? primary
+					: KernelRuntime.closeResource(() -> NativeContextClosingIteration.throwFailure(cleanup), primary);
+		}
+
+		private void failed() {
+			if (lease != null) {
+				lease.failed();
+			}
 		}
 
 		@Override
 		public NativeExecutionContext executionContext() {
 			return executionContext;
 		}
-
-		private void releaseSource() {
-			CloseableIteration<BindingSet> current = source;
-			source = null;
-			if (current != null) {
-				current.close();
-			}
-		}
-
-		private void releaseLease() {
-			if (lease != null) {
-				lease.close();
-			}
-		}
 	}
+
 }

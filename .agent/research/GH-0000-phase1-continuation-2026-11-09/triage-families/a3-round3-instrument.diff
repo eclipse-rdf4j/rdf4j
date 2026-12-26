@@ -1,0 +1,47 @@
+189a190,202
+> 	private static String triageTest() {
+> 		return StackWalker.getInstance().walk(st -> st
+> 				.filter(f -> f.getClassName().endsWith("Test") || f.getClassName().contains("Test$"))
+> 				.map(f -> f.getClassName().substring(f.getClassName().lastIndexOf('.') + 1) + "#" + f.getMethodName())
+> 				.findFirst().orElse("?"));
+> 	}
+> 
+> 	private static boolean triage(String label, boolean result, org.eclipse.rdf4j.query.algebra.Projection p) {
+> 		System.err.println("TRIAGE-EXIT " + label + " | " + triageTest() + " | "
+> 				+ p.getProjectionElemList().getElements().stream().map(e -> e.getName()).toList());
+> 		return result;
+> 	}
+> 
+192c205
+< 			return true;
+---
+> 			return triage("E1-context-or-graph-param", true, projection);
+201,202c214,215
+< 		if (!facts.guaranteedOutputsKnown() || producer == null && authority == null) {
+< 			return true;
+---
+> 		if (!facts.guaranteedOutputsKnown()) {
+> 			return triage("E2a-guaranteed-outputs-unknown", true, projection);
+203a217,219
+> 		if (producer == null && authority == null) {
+> 			return triage("E2b-no-BGP-origin-no-authority-proof", true, projection);
+> 		}
+207,210c223,224
+< 			if (!targets.add(element.getProjectionAlias().orElse(element.getName()))
+< 					|| !facts.guaranteedOutputs().contains(element.getName())
+< 					|| !guaranteed.contains(element.getName())) {
+< 				return true;
+---
+> 			if (!targets.add(element.getProjectionAlias().orElse(element.getName()))) {
+> 				return triage("E3a-duplicate-target", true, projection);
+211a226,231
+> 			if (!facts.guaranteedOutputs().contains(element.getName())) {
+> 				return triage("E3b-not-guaranteed-by-binding-facts", true, projection);
+> 			}
+> 			if (!guaranteed.contains(element.getName())) {
+> 				return triage("E3c-not-guaranteed-by-origin/authority", true, projection);
+> 			}
+213c233
+< 		return false;
+---
+> 		return triage("FALSE-native-row-allowed", false, projection);

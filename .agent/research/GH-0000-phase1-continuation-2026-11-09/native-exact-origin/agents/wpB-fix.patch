@@ -1,0 +1,216 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateCompiler.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateCompiler.java
+index aaf15ff19f..c7f54632e4 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateCompiler.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateCompiler.java
+@@ -319,10 +319,13 @@ final class LmdbNativeAggregateCompiler {
+ 		NativeGraphFusion.Prepared physical = NativeGraphFusion.prepare(expr, context.getDataset(), strategy);
+ 		CompileResult result = NativeSubSelectScopeBoundaryStep.Templates.during(physical.expression(), strategy,
+ 				() -> strategy.withValuePositions(physical.positions(),
+-						() -> compilePhysical(physical.expression(), context, strategy, source, rootEvaluation,
+-								inheritedFrameInputNames, inheritedLateralFrameInputNames, finalTupleResult)));
++						() -> NativeContextSelection.withGuardedSelectors(physical.guardedSelectors(),
++								() -> compilePhysical(physical.expression(), context, strategy, source,
++										rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames,
++										finalTupleResult))));
+ 		if (result.step == null && physical.expression() != expr
+-				&& !NativeContextSelection.supports(physical.expression(), context)) {
++				&& !NativeContextSelection.withGuardedSelectors(physical.guardedSelectors(),
++						() -> NativeContextSelection.supports(physical.expression(), context))) {
+ 			return NativeGraphFusion.withSemanticBoundaries(
+ 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
+ 							inheritedLateralFrameInputNames, finalTupleResult));
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
+index b6b48bda70..b66c8c5a0e 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
+@@ -1077,52 +1077,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
+ 	}
+ 
+ 	void explainStrategies(RowState row) {
+-		if (requiresSerialDispatch()) {
+-			if (LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE.equals(forcedExecutionStrategy)
+-					&& LmdbNativePackedAlgebraAggregate.candidate(arg, row, aggregates)) {
+-				LmdbNativeStrategyPreview.direct("GROUP BY serial dispatch",
+-						LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
+-						"Composed packed bag algebra with one serial value authority", null);
+-				return;
+-			}
+-			boolean interpreted = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED.equals(forcedExecutionStrategy)
+-					|| !LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(forcedExecutionStrategy)
+-							&& !LmdbNativeJaninoCodegen.enabled();
+-			boolean available = interpreted ? LmdbNativeKernelInterpreter.enabled() : LmdbNativeJaninoCodegen.enabled();
+-			SlotPlan irInput = available && consumerInput == null
+-					? LmdbNativeNeutralRangeOrder.prepareAggregate(arg, row, row.boundMask(), aggregates)
+-					: arg;
+-			String kernel = LmdbNativeKernelExecution.aggregateRouteForExplanation(irInput, row, groupSlots, aggregates,
+-					havingCondition, interpreted, strictCompare, true);
+-			boolean requested = kernel != null && aggregateRouteMatchesForcedFamily(kernel, forcedExecutionStrategy);
+-			String fallback = LmdbNativeKernelLowering.preferWeightedComputedCount(arg, row, groupSlots, aggregates)
+-					? LmdbNativeAttemptMetrics.PATH_WILDCARD_PREDICATE_REDUCED
+-					: LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+-			LmdbNativeStrategyPreview.direct("GROUP BY serial dispatch",
+-					available && requested ? kernel : fallback,
+-					"Computed values, full-row DISTINCT or encounter order require one serial value authority",
+-					available && requested ? fallback : null);
+-		} else {
+-			evaluateArbitrated(row, LmdbNativeAttemptMetrics.direct(), arg);
+-		}
+-	}
+-
+-	/** Match a generic forced kernel family to the physical route discovered by lowering. */
+-	private static boolean aggregateRouteMatchesForcedFamily(String route, String forced) {
+-		if (forced == null || forced.equals(route)) {
+-			return true;
+-		}
+-		if (LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(forced)) {
+-			return LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD.equals(route)
+-					|| LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_NODE_DOMAIN_INTERSECTION.equals(route)
+-					|| LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX.equals(route);
+-		}
+-		if (LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED.equals(forced)) {
+-			return LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED.equals(route)
+-					|| LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_NODE_DOMAIN_INTERSECTION_INTERPRETED.equals(route)
+-					|| LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_INTERPRETED.equals(route);
+-		}
+-		return false;
++		evaluateArbitrated(row, LmdbNativeAttemptMetrics.direct(), arg);
+ 	}
+ 
+ 	String decisionPoint() {
+@@ -1142,75 +1097,6 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
+ 			selected.consumerRequest = null;
+ 			return selected.evaluateInitialized(row);
+ 		}
+-		if (requiresSerialDispatch()) {
+-			if (LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE.equals(forcedExecutionStrategy)) {
+-				try {
+-					List<BindingSet> packed = LmdbNativePackedFtree.tryEvaluateAggregateSerial(arg, row, groupSlots,
+-							aggregates, this, explainTarget);
+-					if (packed != null)
+-						return packed;
+-				} catch (IOException failure) {
+-					throw new QueryEvaluationException(failure);
+-				}
+-				throw new QueryEvaluationException("LMDB execution strategy '"
+-						+ forcedExecutionStrategy + "' could not bind the serial packed aggregate");
+-			}
+-			boolean forceInterpreted = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED
+-					.equals(forcedExecutionStrategy);
+-			boolean forceCompiled = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(forcedExecutionStrategy);
+-			if (forcedExecutionStrategy == null || forceInterpreted || forceCompiled) {
+-				boolean interpreted = forceInterpreted || !forceCompiled && !LmdbNativeJaninoCodegen.enabled();
+-				boolean available = interpreted ? LmdbNativeKernelInterpreter.enabled()
+-						: LmdbNativeJaninoCodegen.enabled();
+-				SlotPlan irInput = available && consumerInput == null
+-						? LmdbNativeNeutralRangeOrder.prepareAggregate(arg, row, row.boundMask(), aggregates)
+-						: arg;
+-				if (available) {
+-					String dispatchRoute = LmdbNativeKernelExecution.aggregateRouteForExplanation(irInput, row,
+-							groupSlots,
+-							aggregates, havingCondition, interpreted, strictCompare, true, explainTarget);
+-					if (dispatchRoute != null) {
+-						LmdbNativeDispatchLoop.logDirect(explainTarget, "GROUP BY serial dispatch",
+-								dispatchRoute,
+-								"One serial value authority is required");
+-					}
+-				}
+-				List<BindingSet> kernelRows = LmdbNativeKernelExecution.tryEvaluateAggregateSerial(irInput, row,
+-						groupSlots,
+-						aggregates, this, explainTarget, havingCondition, interpreted, true);
+-				if (kernelRows != null) {
+-					return kernelRows;
+-				}
+-				if (forcedExecutionStrategy != null) {
+-					throw new QueryEvaluationException("LMDB execution strategy '" + forcedExecutionStrategy
+-							+ "' could not bind the serial aggregate kernel");
+-				}
+-			}
+-			// Computed keys and full-row DISTINCT share one serial value authority. If the serial kernel cannot
+-			// bind its inputs, the ordinary AggState cursor retains the same authority and encounter order.
+-			LmdbNativeAttemptMetrics metrics = LmdbNativeAttemptMetrics.root(explainTarget);
+-			try {
+-				// Retain the same weighted physical producer when no serial IR kernel binds.
+-				// Runtime group IDs still belong to this evaluation's single value authority.
+-				List<BindingSet> results = null;
+-				if (LmdbNativeKernelLowering.preferWeightedComputedCount(arg, row, groupSlots, aggregates)) {
+-					LmdbNativeDispatchLoop.logDirect(explainTarget, "GROUP BY serial fallback",
+-							LmdbNativeAttemptMetrics.PATH_WILDCARD_PREDICATE_REDUCED,
+-							"Serial kernel could not bind; preserve the weighted computed COUNT producer");
+-					results = evaluateWildcardWeighted(row, aggContext, metrics);
+-				}
+-				if (results == null) {
+-					LmdbNativeDispatchLoop.logDirect(explainTarget, "GROUP BY serial dispatch",
+-							LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, "Serial kernel could not bind");
+-					results = evaluateSequential(row, aggContext, metrics);
+-				}
+-				metrics.commitToParent();
+-				return results;
+-			} catch (EncounterOrderFallback fallback) {
+-				throwRealFailureSuppressedBy(fallback);
+-				throw fallback;
+-			}
+-		}
+ 		NativeFilterLease filterLease = new NativeFilterLease(
+ 				filterAttempt == null ? NativeFilterLease.parentOf(row) : filterAttempt);
+ 		NativeGroupIteration speculative = withFilterAttempt(filterLease);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeContextSelection.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeContextSelection.java
+index f7115fcddb..1f6c4202a1 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeContextSelection.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeContextSelection.java
+@@ -12,6 +12,7 @@
+ package org.eclipse.rdf4j.sail.lmdb.evaluation;
+ 
+ import java.util.Set;
++import java.util.function.Supplier;
+ 
+ import org.eclipse.rdf4j.model.Resource;
+ import org.eclipse.rdf4j.query.Dataset;
+@@ -29,9 +30,38 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+ 
+ /** Proof that a selector can use the existing physical context-array grammar for every input row. */
+ final class NativeContextSelection {
++	/**
++	 * Selector variables of a fused GRAPH body whose compiled step is wrapped by {@link NativeGraphAliasGuardStep}:
++	 * an invocation binding of a default-graph alias is routed to the semantic alternative before the fused step
++	 * runs, so the physical grammar only ever sees ordinary resource ids for them.
++	 */
++	private static final ThreadLocal<Set<String>> GUARDED_SELECTORS = new ThreadLocal<>();
++
+ 	private NativeContextSelection() {
+ 	}
+ 
++	static <T> T withGuardedSelectors(Set<String> selectors, Supplier<T> compiler) {
++		if (selectors.isEmpty()) {
++			return compiler.get();
++		}
++		Set<String> previous = GUARDED_SELECTORS.get();
++		GUARDED_SELECTORS.set(selectors);
++		try {
++			return compiler.get();
++		} finally {
++			if (previous == null) {
++				GUARDED_SELECTORS.remove();
++			} else {
++				GUARDED_SELECTORS.set(previous);
++			}
++		}
++	}
++
++	private static boolean guardedSelector(Var operand) {
++		Set<String> guarded = GUARDED_SELECTORS.get();
++		return guarded != null && guarded.contains(operand.getName());
++	}
++
+ 	static boolean supports(TupleExpr expression, QueryEvaluationContext context) {
+ 		if (!hasCompleteGraphSets(context.getDataset())) {
+ 			return false;
+@@ -102,6 +132,9 @@ final class NativeContextSelection {
+ 		if (operand != null) {
+ 			// A runtime value needs RDF membership before normalization. An ordinary selected graph set proves
+ 			// that every admitted value is an unchanged resource ID; aliases/absence need a two-branch selector.
++			if (!path && !selected && guardedSelector(operand)) {
++				return true;
++			}
+ 			return selected && graphs.stream().allMatch(NativeContextSelection::ordinaryGraph);
+ 		}
+ 		if (!selected) {

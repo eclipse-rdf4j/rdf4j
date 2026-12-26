@@ -16,6 +16,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
@@ -102,6 +104,52 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public Object valueLookupScope() {
 		return sources.get(0).valueLookupScope();
+	}
+
+	@Override
+	public boolean tryRetainDictionaryTermMembership() {
+		NativeLmdbQuerySource lookupSource = sources.get(0);
+		// The lookup mapping belongs to the first source even when that source has no statement plane. Every active
+		// member must expose the same mapping before retention, and keep that mapping while retention is established.
+		Object lookupScope = lookupSource.valueLookupScope();
+		if (lookupScope == null) {
+			return false;
+		}
+		List<NativeLmdbQuerySource> members = new ArrayList<>(activeSources.size() + 1);
+		List<Object> scopes = new ArrayList<>(activeSources.size() + 1);
+		IdentityHashMap<NativeLmdbQuerySource, Boolean> seen = new IdentityHashMap<>();
+		members.add(lookupSource);
+		scopes.add(lookupScope);
+		seen.put(lookupSource, Boolean.TRUE);
+		for (NativeLmdbQuerySource source : activeSources) {
+			if (seen.put(source, Boolean.TRUE) != null) {
+				continue;
+			}
+			Object sourceScope = source.valueLookupScope();
+			if (sourceScope == null || sourceScope != lookupScope) {
+				return false;
+			}
+			members.add(source);
+			scopes.add(sourceScope);
+		}
+		// Reject a token that changed while the contributing sources were being inspected, before pinning any source.
+		for (int i = 0; i < members.size(); i++) {
+			if (members.get(i).valueLookupScope() != scopes.get(i)) {
+				return false;
+			}
+		}
+		for (NativeLmdbQuerySource member : members) {
+			if (!member.tryRetainDictionaryTermMembership()) {
+				return false;
+			}
+		}
+		// Retention must pin the exact mapping captured above, not a newer view acquired during a race.
+		for (int i = 0; i < members.size(); i++) {
+			if (members.get(i).valueLookupScope() != scopes.get(i)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	@Override
@@ -253,6 +301,42 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public RecordIterator statementsUsingIndex(StatementPattern pattern,
+			StatementOrder order, LmdbKeyRange range, boolean encounterOrder, long subj, long pred, long obj,
+			long context, AdjacencyAccessObserver observer) throws IOException {
+		return statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context, observer,
+				NativeLmdbQuerySource.captureCursorCancellation());
+	}
+
+	@Override
+	public RecordIterator statementsUsingIndex(StatementPattern pattern,
+			StatementOrder order, LmdbKeyRange range, boolean encounterOrder, long subj, long pred, long obj,
+			long context, AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+		NativeLmdbQuerySource active = onlyActiveSource();
+		if (active != null) {
+			return active.statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context,
+					observer, cancellation);
+		}
+		if (order == null) {
+			return new ConcatenatingRecordIterator(activeSources, subj, pred, obj, context, range, observer,
+					encounterOrder ? ConcatenatingRecordIterator.AccessMode.ENCOUNTER_ORDER
+							: ConcatenatingRecordIterator.AccessMode.ORDINARY,
+					pattern, cancellation);
+		}
+		List<RecordIterator> iterators = new ArrayList<>(activeSources.size());
+		try {
+			for (NativeLmdbQuerySource source : activeSources) {
+				iterators.add(source.statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj,
+						context, observer, cancellation));
+			}
+			return OrderedRecordIterator.merge(iterators, order);
+		} catch (IOException | RuntimeException | Error failure) {
+			closeIterators(iterators, failure);
+			throw failure;
+		}
+	}
+
+	@Override
 	public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range)
 			throws IOException {
 		return statements(subj, pred, obj, context, range, null);
@@ -312,16 +396,22 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
 			int targetPartitions) throws IOException {
+		return planRootScanPartitions(subj, pred, obj, context, targetPartitions, null);
+	}
+
+	@Override
+	public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
+			int targetPartitions, StatementPattern selected) throws IOException {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
-			return active.planRootScanPartitions(subj, pred, obj, context, targetPartitions);
+			return active.planRootScanPartitions(subj, pred, obj, context, targetPartitions, selected);
 		}
 		List<LmdbRootScanPartition> combined = new ArrayList<>();
 		for (int i = 0; i < activeSources.size(); i++) {
 			// each member gets the full target: over-partitioning is by design, the shared partition queue
 			// balances the actual work; a null member refuses partitioning for the whole composite
 			LmdbRootScanPartition[] memberPartitions = activeSources.get(i)
-					.planRootScanPartitions(subj, pred, obj, context, targetPartitions);
+					.planRootScanPartitions(subj, pred, obj, context, targetPartitions, selected);
 			if (memberPartitions == null) {
 				return null;
 			}
@@ -341,9 +431,23 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
 			LmdbRootScanPartition partition, CursorCancellation cancellation) throws IOException {
+		return partitionStatements(subj, pred, obj, context, partition, null, null, cancellation);
+	}
+
+	@Override
+	public RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition,
+			StatementPattern selected, AdjacencyAccessObserver observer) throws IOException {
+		return partitionStatements(subj, pred, obj, context, partition, selected, observer,
+				NativeLmdbQuerySource.captureCursorCancellation());
+	}
+
+	@Override
+	public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+			LmdbRootScanPartition partition, StatementPattern selected, AdjacencyAccessObserver observer,
+			CursorCancellation cancellation) throws IOException {
 		NativeLmdbQuerySource active = onlyActiveSource();
 		if (active != null) {
-			return active.partitionStatements(subj, pred, obj, context, partition, cancellation);
+			return active.partitionStatements(subj, pred, obj, context, partition, selected, observer, cancellation);
 		}
 		int member = partition.member();
 		if (member < 0 || member >= activeSources.size()) {
@@ -353,7 +457,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		// member ordinals are stable across same-snapshot siblings because parallel families are built in
 		// activeSources order; the member source planned its ranges under ordinal 0
 		return activeSources.get(member)
-				.partitionStatements(subj, pred, obj, context, partition.withMember(0), cancellation);
+				.partitionStatements(subj, pred, obj, context, partition.withMember(0), selected, observer,
+						cancellation);
 	}
 
 	@Override
@@ -426,6 +531,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		if (activeSources.isEmpty()) {
 			return null;
 		}
+		if (activeSources.size() == 1) {
+			var source = activeSources.getFirst();
+			return pinnedSweep ? source.pinnedLmdbSweepProfile() : source.indexAccessProfile();
+		}
+		List<IndexAccessProfile> components = new ArrayList<>(activeSources.size());
 		int[][] prefixes = null;
 		long entries = 0L;
 		int sources = 0;
@@ -438,6 +548,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			if (profile == null) {
 				return null;
 			}
+			components.add(profile);
 			entries = Long.MAX_VALUE - entries < profile.entries() ? Long.MAX_VALUE : entries + profile.entries();
 			sources = Math.addExact(sources, profile.sources());
 			adjacencyPossible |= profile.adjacencyPossible();
@@ -458,7 +569,18 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				}
 			}
 		}
-		return new IndexAccessProfile(entries, sources, prefixes, adjacencyPossible, predicates, outgoing, incoming);
+		return new IndexAccessProfile(entries, sources, prefixes, adjacencyPossible, predicates, outgoing, incoming,
+				(name, mask, order, range, encounterOrder) -> {
+					int common = mask;
+					for (var component : components) {
+						int actual = component.prefixMask(name, mask, order, range, encounterOrder);
+						if (actual < 0) {
+							return -1;
+						}
+						common &= actual;
+					}
+					return common;
+				});
 	}
 
 	private static long addAvailableWork(long left, long right) {
@@ -718,6 +840,42 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			}
 		}
 		return false;
+	}
+
+	@Override
+	public long retainedNodeDomainWork(boolean leftSubject, boolean rightSubject) {
+		NativeLmdbQuerySource source = onlyActiveSource();
+		return source == null ? -1L : source.retainedNodeDomainWork(leftSubject, rightSubject);
+	}
+
+	@Override
+	public PredicateDirectoryWork predicateDirectoryWork() {
+		NativeLmdbQuerySource source = onlyActiveSource();
+		return source == null ? null : source.predicateDirectoryWork();
+	}
+
+	@Override
+	public boolean mayHavePredicateKeyDirectory(long predicate, boolean bySubject) {
+		var source = onlyActiveSource();
+		return source != null && source.mayHavePredicateKeyDirectory(predicate, bySubject);
+	}
+
+	@Override
+	public OptionalLong flatPredicateKeyRuns(long predicate, boolean bySubject) {
+		NativeLmdbQuerySource source = onlyActiveSource();
+		return source == null ? OptionalLong.empty() : source.flatPredicateKeyRuns(predicate, bySubject);
+	}
+
+	@Override
+	public OptionalLong prefixRunOverlayRows(long predicate) {
+		var source = onlyActiveSource();
+		return source == null ? OptionalLong.empty() : source.prefixRunOverlayRows(predicate);
+	}
+
+	@Override
+	public double selectedStatementVisits(StatementPattern pattern, long subject, long predicate, long object) {
+		var source = onlyActiveSource();
+		return source == null ? Double.NaN : source.selectedStatementVisits(pattern, subject, predicate, object);
 	}
 
 	@Override
@@ -1185,6 +1343,18 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			return metric(Metric.FILTERED);
 		}
 
+		@Override
+		public long getDistinctCursorSkipSeekCountActual() {
+			long total = -1L;
+			for (LmdbPrefixRunCursor cursor : cursors) {
+				long value = cursor.getDistinctCursorSkipSeekCountActual();
+				if (value >= 0L) {
+					total = addSaturated(Math.max(0L, total), value);
+				}
+			}
+			return total;
+		}
+
 		private long metric(Metric metric) {
 			long total = 0L;
 			for (LmdbPrefixRunCursor cursor : cursors) {
@@ -1426,6 +1596,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public boolean tryRetainDictionaryTermMembership() {
+			return delegate.tryRetainDictionaryTermMembership();
+		}
+
+		@Override
 		public Value lazyValue(long id) throws QueryEvaluationException {
 			return delegate.lazyValue(id);
 		}
@@ -1545,6 +1720,22 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public RecordIterator statementsUsingIndex(StatementPattern pattern,
+				StatementOrder order, LmdbKeyRange range, boolean encounterOrder, long subj, long pred, long obj,
+				long context, AdjacencyAccessObserver observer) throws IOException {
+			return statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context, observer,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		@Override
+		public RecordIterator statementsUsingIndex(StatementPattern pattern,
+				StatementOrder order, LmdbKeyRange range, boolean encounterOrder, long subj, long pred, long obj,
+				long context, AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+			return delegate.statementsUsingIndex(pattern, order, range, encounterOrder, subj, pred, obj, context,
+					observer, cancellation);
+		}
+
+		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range)
 				throws IOException {
 			return delegate.statements(subj, pred, obj, context, range);
@@ -1636,6 +1827,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
+				int targetPartitions, StatementPattern selected) throws IOException {
+			return delegate.planRootScanPartitions(subj, pred, obj, context, targetPartitions, selected);
+		}
+
+		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context,
 				LmdbRootScanPartition partition) throws IOException {
 			return delegate.statements(subj, pred, obj, context, partition);
@@ -1645,6 +1842,19 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
 				LmdbRootScanPartition partition, CursorCancellation cancellation) throws IOException {
 			return delegate.partitionStatements(subj, pred, obj, context, partition, cancellation);
+		}
+
+		@Override
+		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition,
+				StatementPattern selected, AdjacencyAccessObserver observer) throws IOException {
+			return delegate.statements(subj, pred, obj, context, partition, selected, observer);
+		}
+
+		@Override
+		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+				LmdbRootScanPartition partition, StatementPattern selected, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation) throws IOException {
+			return delegate.partitionStatements(subj, pred, obj, context, partition, selected, observer, cancellation);
 		}
 
 		@Override
@@ -1741,8 +1951,38 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		public boolean mayHavePredicateKeyDirectory(long predicate, boolean bySubject) {
+			return delegate.mayHavePredicateKeyDirectory(predicate, bySubject);
+		}
+
+		@Override
+		public OptionalLong flatPredicateKeyRuns(long predicate, boolean bySubject) {
+			return delegate.flatPredicateKeyRuns(predicate, bySubject);
+		}
+
+		@Override
+		public OptionalLong prefixRunOverlayRows(long predicate) {
+			return delegate.prefixRunOverlayRows(predicate);
+		}
+
+		@Override
+		public double selectedStatementVisits(StatementPattern pattern, long subject, long predicate, long object) {
+			return delegate.selectedStatementVisits(pattern, subject, predicate, object);
+		}
+
+		@Override
 		public boolean mayHaveWildcardViews() {
 			return delegate.mayHaveWildcardViews();
+		}
+
+		@Override
+		public long retainedNodeDomainWork(boolean leftSubject, boolean rightSubject) {
+			return delegate.retainedNodeDomainWork(leftSubject, rightSubject);
+		}
+
+		@Override
+		public PredicateDirectoryWork predicateDirectoryWork() {
+			return delegate.predicateDirectoryWork();
 		}
 
 		@Override
@@ -1828,6 +2068,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public RecordIterator open(long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer) throws IOException {
+			return openRebound(null, subj, pred, obj, context, observer);
+		}
+
+		@Override
+		public RecordIterator openRebound(StatementPattern pattern, long subj, long pred, long obj, long context,
+				AdjacencyAccessObserver observer) throws IOException {
 			if (closed) {
 				throw new IOException("composite probe already closed");
 			}
@@ -1835,7 +2081,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			// domains are not offered because an LMDB member may keep inlined-object keys in a separate index.
 			domainPredicate = subj > 0 && obj <= 0 && pred > 0 ? pred : 0L;
 			try {
-				iterator.reset(subj, pred, obj, context, observer);
+				iterator.reset(subj, pred, obj, context, observer, pattern);
 			} catch (RuntimeException | Error e) {
 				fail(iterator, e);
 				throw e;
@@ -2175,6 +2421,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		private long obj;
 		private long context;
 		private AdjacencyAccessObserver observer;
+		private StatementPattern reboundPattern;
 		private int index;
 		private volatile RecordIterator current;
 		private long childGeneration;
@@ -2188,7 +2435,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			this.probes = probes;
 		}
 
-		private void reset(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer) {
+		private void reset(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				StatementPattern pattern) {
 			request.close();
 			RecordIterator previous = current;
 			current = null;
@@ -2200,6 +2448,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			this.obj = obj;
 			this.context = context;
 			this.observer = observer;
+			this.reboundPattern = pattern;
 			index = 0;
 			request.open();
 		}
@@ -2239,7 +2488,9 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				enterCancellation();
 				while (index < probes.length) {
 					if (current == null) {
-						RecordIterator child = probes[index].open(subj, pred, obj, context, observer);
+						RecordIterator child = reboundPattern == null
+								? probes[index].open(subj, pred, obj, context, observer)
+								: probes[index].openRebound(reboundPattern, subj, pred, obj, context, observer);
 						long selectedGeneration = child.cancellationGeneration();
 						if (childGeneration != selectedGeneration) {
 							// Seeing a newer generation must also reveal detachment of the previous child.
@@ -2316,6 +2567,8 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				return;
 			}
 			request.close();
+			reboundPattern = null;
+			observer = null;
 			RecordIterator iterator = current;
 			current = null;
 			if (iterator != null) {
@@ -2342,6 +2595,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		private final AdjacencyAccessObserver observer;
 		private final AccessMode accessMode;
 		private CursorCancellation cancellation;
+		private final StatementPattern selectedAccess;
 		private int index;
 		private volatile RecordIterator current;
 		private long childGeneration;
@@ -2350,6 +2604,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		private ConcatenatingRecordIterator(List<NativeLmdbQuerySource> sources, long subj, long pred, long obj,
 				long context, LmdbKeyRange range, AdjacencyAccessObserver observer, AccessMode accessMode,
 				CursorCancellation cancellation) {
+			this(sources, subj, pred, obj, context, range, observer, accessMode, null, cancellation);
+		}
+
+		private ConcatenatingRecordIterator(List<NativeLmdbQuerySource> sources, long subj, long pred, long obj,
+				long context, LmdbKeyRange range, AdjacencyAccessObserver observer, AccessMode accessMode,
+				StatementPattern selectedAccess, CursorCancellation cancellation) {
 			this.cancellation = cancellation == null ? null : cancellation.forWorker();
 			this.sources = sources;
 			this.subj = subj;
@@ -2359,6 +2619,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			this.range = range;
 			this.observer = observer;
 			this.accessMode = accessMode;
+			this.selectedAccess = selectedAccess;
 		}
 
 		@Override
@@ -2386,15 +2647,21 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 				while (index < sources.size()) {
 					if (current == null) {
 						NativeLmdbQuerySource source = sources.get(index);
-						RecordIterator child = range != null
-								? source.statements(subj, pred, obj, context, range, observer, cancellation)
-								: switch (accessMode) {
-								case ORDINARY -> source.statements(subj, pred, obj, context, observer, cancellation);
-								case ENCOUNTER_ORDER -> source.statementsInEncounterOrder(subj, pred, obj, context,
-										observer, cancellation);
-								case FORCED_LMDB ->
-									source.lmdbStatements(subj, pred, obj, context, observer, cancellation);
-								};
+						RecordIterator child = selectedAccess != null
+								? source.statementsUsingIndex(selectedAccess, null, range,
+										accessMode == AccessMode.ENCOUNTER_ORDER, subj, pred, obj, context, observer,
+										cancellation)
+								: range != null
+										? source.statements(subj, pred, obj, context, range, observer, cancellation)
+										: switch (accessMode) {
+										case ORDINARY ->
+											source.statements(subj, pred, obj, context, observer, cancellation);
+										case ENCOUNTER_ORDER ->
+											source.statementsInEncounterOrder(subj, pred, obj, context,
+													observer, cancellation);
+										case FORCED_LMDB ->
+											source.lmdbStatements(subj, pred, obj, context, observer, cancellation);
+										};
 						long selectedGeneration = child.cancellationGeneration();
 						if (childGeneration != selectedGeneration) {
 							CHILD_GENERATION.setRelease(this, selectedGeneration);

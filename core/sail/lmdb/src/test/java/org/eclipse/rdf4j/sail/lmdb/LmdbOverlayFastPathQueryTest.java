@@ -137,11 +137,11 @@ class LmdbOverlayFastPathQueryTest {
 	private LmdbInMemoryAdjacencyIndex originalBase;
 
 	@BeforeEach
-	void openRepository() throws IOException {
+	void openRepository() throws IOException, InterruptedException {
 		openRepository(true);
 	}
 
-	private void openRepository(boolean nodePredicateProjection) throws IOException {
+	private void openRepository(boolean nodePredicateProjection) throws IOException, InterruptedException {
 		setProperty(NATIVE, "true");
 		setProperty("rdf4j.lmdb.directAdjacency.synopsis.enabled", "true");
 		setProperty("rdf4j.lmdb.janinoCodegen.enabled", "false");
@@ -161,6 +161,11 @@ class LmdbOverlayFastPathQueryTest {
 				.setDirectAdjacencyMaxBytes(1L << 30));
 		repository = new SailRepository(sail);
 		repository.init();
+		// The LmdbStore-PostReady worker still derives the predicate/object RDF-term domains after init() returns. A
+		// domain it computes after the removals below is exact and proves FILTER(isLiteral(?o)) over <p> empty, so the
+		// optimizer folds the forced datatype shapes to an empty set (no candidate); a domain maintained by the commits
+		// is a superset. Let the worker finish so every run takes the same, incrementally maintained route.
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30, TimeUnit.SECONDS);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.begin();
 			for (int i = 0; i < CLEAN_ROOTS; i++) {

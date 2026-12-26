@@ -147,6 +147,8 @@ final class LmdbNativePhysicalAccessTrace {
 			case OptionalConditionCheckPlan join -> new SlotPlan[] { join.left, join.right };
 			case LateralPlan join -> new SlotPlan[] { join.left, join.right };
 			case MinusPlan minus -> new SlotPlan[] { minus.left, minus.right };
+			case MaterializedMinusPlan minus -> new SlotPlan[] { minus.left, minus.right };
+			case NativeValuesFoldPlan guard -> new SlotPlan[] { guard.folded, guard.original };
 			case UnionPlan union -> new SlotPlan[] { union.left, union.right };
 			case OrderedUnionPlan union -> new SlotPlan[] { union.left, union.right };
 			case MergeOrderedJoinPlan join -> new SlotPlan[] { join.join };
@@ -271,6 +273,14 @@ final class LmdbNativePhysicalAccessTrace {
 
 		void compileWait(long nanos) {
 			wait = nanos;
+		}
+
+		/** An attempt executes a private copy of an operator that borrows filters. The copy is the same occurrence. */
+		void borrowed(SlotPlan original, SlotPlan copy) {
+			List<Operator> matches = decision.occurrences.get(original);
+			if (matches != null) {
+				decision.occurrences.putIfAbsent(copy, matches);
+			}
 		}
 
 		/** A physical request can be replaced during lowering. Keep its occurrence independently of any constant. */

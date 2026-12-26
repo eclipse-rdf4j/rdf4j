@@ -56,11 +56,12 @@ public class LmdbAdjacencyDomainGroupTest {
 		}
 	}
 
-	@Test
-	public void highInDegreeFiltersAndCountsOscDomainRuns() throws Exception {
-		LmdbStore store = new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(true));
+	private IRI loadDomain(boolean experimental) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true);
+		config.setExperimentalQueryOptimizations(experimental);
+		LmdbStore store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		IRI high;
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -89,12 +90,59 @@ public class LmdbAdjacencyDomainGroupTest {
 		// Reopen so the completed LMDB snapshot is rebuilt as an immutable direct-adjacency base. A single live
 		// transaction is represented by an exact overlay and must deliberately decline base-only synopses.
 		repository.shutDown();
-		store = new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(true));
+		store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		repository.init();
 		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		return high;
+	}
+
+	@Test
+	public void pushedAndLogicalObjectFiltersKeepAutomaticPrefixGrouping() throws Exception {
+		IRI high = loadDomain(true);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			String query = HIGH_IN_DEGREE + " ORDER BY DESC(?inDegree) ?object";
+			List<BindingSet> rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).hasSize(1);
+			assertThat(rows.get(0).getValue("object")).isEqualTo(high);
+			assertThat(((Literal) rows.get(0).getValue("inDegree")).longValue()).isEqualTo(1200L);
+			String trace = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(trace).contains("optimizer.idFilter=object:IRI");
+			assertThat(trace).contains("nativeExecutionPath=prefixRunGroups");
+		}
+	}
+
+	@Test
+	public void prefixGroupingKeepsAdditionalPredicatesAtTheirRequiredGrain() throws Exception {
+		IRI high = loadDomain(true);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			String grouped = "SELECT ?object (COUNT(?s) AS ?count) WHERE { ?s ?p ?object . "
+					+ "FILTER(isIRI(?object)) ";
+			String prefixOnly = grouped + "FILTER(?object != <" + EX + "low>) "
+					+ "FILTER(?object != <" + EX + "absent>) } GROUP BY ?object";
+			SailTupleQuery prefix = (SailTupleQuery) connection.prepareTupleQuery(prefixOnly);
+			prefix.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
+			List<BindingSet> results = QueryResults.asList(prefix.evaluate());
+			assertThat(results).hasSize(1);
+			assertThat(results.get(0).getValue("object")).isEqualTo(high);
+			assertThat(((Literal) results.get(0).getValue("count")).longValue()).isEqualTo(1200);
+			assertThat(executionPath(prefixOnly)).isEqualTo(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
+
+			// One source per group must be removed before accumulating its multiplicity.
+			String perRow = grouped + "FILTER(?s != <" + EX + "high-source-0>) "
+					+ "FILTER(?s != <" + EX + "low-source-0>) } GROUP BY ?object ORDER BY ?object";
+			results = QueryResults.asList(connection.prepareTupleQuery(perRow).evaluate());
+			assertThat(results).extracting(row -> ((Literal) row.getValue("count")).longValue())
+					.containsExactly(1199L, 699L);
+			assertThat(KernelExecutionTestAccess.eligibleStrategies(
+					connection.prepareTupleQuery(perRow).explain(Explanation.Level.Optimized).toGenericPlanNode()))
+							.doesNotContain(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS);
+		}
+	}
+
+	@Test
+	public void highInDegreeFiltersAndCountsOscDomainRuns() throws Exception {
+		IRI high = loadDomain(false);
 
 		List<BindingSet> automatic;
 		try (SailRepositoryConnection connection = repository.getConnection()) {

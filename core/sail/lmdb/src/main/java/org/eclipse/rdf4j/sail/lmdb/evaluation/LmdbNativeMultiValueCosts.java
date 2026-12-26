@@ -25,7 +25,16 @@ final class LmdbNativeMultiValueCosts {
 	}
 
 	private static long fallbackMask(MultiValuePatternPlan plan) {
-		return plan.fallback.producedMask() | (plan.constrainedSlot < 0 ? 0L : 1L << plan.constrainedSlot);
+		return plan.fallback.producedMask() | plan.fallback.readOnlyMask()
+				| (plan.constrainedSlot < 0 ? 0L : 1L << plan.constrainedSlot);
+	}
+
+	/** Whether the open is certain to choose the fallback, however the hypothetical bindings turn out. */
+	private static boolean fallbackCertain(MultiValuePatternPlan plan, RowState row, long mask) {
+		long concrete = concreteMask(row, mask);
+		long inputs = fallbackMask(plan);
+		long decisive = plan.exactFilterRewrite ? 1L << plan.constrainedSlot : inputs;
+		return (mask & ~concrete & inputs) == 0L || (concrete & decisive) != 0L;
 	}
 
 	private static long concreteMask(RowState row, long mask) {
@@ -33,7 +42,7 @@ final class LmdbNativeMultiValueCosts {
 	}
 
 	private static int route(MultiValuePatternPlan plan, RowState row, long mask) {
-		if (plan.fallback != null && (mask & fallbackMask(plan)) != 0L) {
+		if (plan.fallback != null && plan.useMembership(row, mask, (mask & fallbackMask(plan)) != 0L)) {
 			return FALLBACK;
 		}
 		if (plan.constrainedSlot < 0 || (mask & 1L << plan.constrainedSlot) == 0L) {
@@ -43,12 +52,17 @@ final class LmdbNativeMultiValueCosts {
 			return MEAN;
 		}
 		long value = row.slots[plan.constrainedSlot];
+		int match = EMPTY;
 		for (int index = 0; index < plan.constants.length; index++) {
 			if (plan.constants[index] == value) {
-				return index;
+				if (match != EMPTY) {
+					// The cursor opens every occurrence of a repeated value, so one alternative is no upper bound.
+					return MEAN;
+				}
+				match = index;
 			}
 		}
-		return EMPTY;
+		return match;
 	}
 
 	private static FilterPlan fallback(MultiValuePatternPlan plan) {
@@ -78,7 +92,7 @@ final class LmdbNativeMultiValueCosts {
 		if (route >= 0) {
 			return LmdbNativeCostVectors.rowBounds(plan.alternatives[route], row, mask);
 		}
-		if (route == FALLBACK && (concreteMask(row, mask) & fallbackMask(plan)) != 0L) {
+		if (route == FALLBACK && fallbackCertain(plan, row, mask)) {
 			return new RowBounds(0D, LmdbNativeCostVectors.rowBounds(plan.fallback, row, mask).high());
 		}
 		double low = 0D;
@@ -120,6 +134,18 @@ final class LmdbNativeMultiValueCosts {
 		return total;
 	}
 
+	/**
+	 * The access a generated kernel runs. Lowering drives one probe per constant unless the plan prefers membership;
+	 * then it reads the original pattern once and tests every row it produces.
+	 */
+	static LmdbNativeCostVector kernel(MultiValuePatternPlan plan, RowState row, long mask) {
+		if (!plan.useMembership(row, mask, false)) {
+			return domain(plan, row, mask, Feature.GENERATED_ROW);
+		}
+		return LmdbNativeCostVectors.plan(plan.fallback, row, mask, Feature.GENERATED_ROW)
+				.plus(LmdbNativeCostVectors.perInputRow(Feature.MEMBERSHIP_TEST, 1D, plan.fallback, row, mask));
+	}
+
 	static LmdbNativeCostVector vector(MultiValuePatternPlan plan, RowState row, long mask, Feature rowFeature) {
 		int route = route(plan, row, mask);
 		if (route == EMPTY) {
@@ -134,7 +160,7 @@ final class LmdbNativeMultiValueCosts {
 		LmdbNativeCostVector expected = route == FALLBACK
 				? LmdbNativeCostVectors.plan(fallback(plan), row, mask, rowFeature)
 				: domain(plan, row, mask, rowFeature).scale(1D / Math.max(1, plan.alternatives.length));
-		if (route == FALLBACK && (concreteMask(row, mask) & fallbackMask(plan)) != 0L) {
+		if (route == FALLBACK && fallbackCertain(plan, row, mask)) {
 			return expected;
 		}
 		// A hypothetically bound slot can be UNDEF. Keep every unbound alternative in the possible-work
@@ -166,7 +192,7 @@ final class LmdbNativeMultiValueCosts {
 			return plan.alternatives[route].estimateWork(row, mask);
 		}
 		LmdbNativeWork preferred = route == FALLBACK ? fallback(plan).estimateWork(row, mask) : LmdbNativeWork.ZERO;
-		if (route == FALLBACK && (concreteMask(row, mask) & fallbackMask(plan)) != 0L) {
+		if (route == FALLBACK && fallbackCertain(plan, row, mask)) {
 			return preferred;
 		}
 		LmdbNativeWork all = LmdbNativeWork.ZERO;

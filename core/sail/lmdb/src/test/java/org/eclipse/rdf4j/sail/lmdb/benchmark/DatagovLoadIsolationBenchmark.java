@@ -201,7 +201,7 @@ public class DatagovLoadIsolationBenchmark {
 		if (!automaticEvaluationStrategy) {
 			config.setEvaluationStrategyFactoryClassName(DefaultEvaluationStrategyFactory.class.getName());
 		}
-		config.setSketchEstimatorEnabled(false);
+
 //		config.setNativeEvaluationEnabled(false);
 //		config.setDirectAdjacencyEnabled(false);
 		config.setValueOverlayEnabled(false);

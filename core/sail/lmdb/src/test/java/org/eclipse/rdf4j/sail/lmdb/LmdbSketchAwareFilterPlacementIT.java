@@ -21,11 +21,13 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.nio.file.Files;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
 import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator;
@@ -48,27 +50,37 @@ import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinOrderPlanner;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.benchmark.BenchmarkJoinEstimatorSupport;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.RetryingTest;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSketchAwareFilterPlacementIT {
 
@@ -83,6 +95,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	private static final IRI MEDICAL_HANDLED_BY = VF.createIRI(MEDICAL, "handledBy");
 	private static final IRI MEDICAL_RECORDED_ON = VF.createIRI(MEDICAL, "recordedOn");
 	private static final String MEDICAL_RECORDED_ON_FILTER = "recordedOn-filter";
+	private static final String MEDICAL_RECORDED_ON_LABEL = "recordedOn";
 	private static final String MEDICAL_HANDLED_BY_LABEL = "handledBy";
 	private static final String MEDICAL_TYPE_LABEL = "encounter-type";
 	private static final String GRID = "http://example.com/theme/grid/";
@@ -92,6 +105,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	private static final String GRID_SUBSTATION_NAME_FILTER = "substation-name-filter";
 	private static final String GRID_FEEDS_LABEL = "grid-feeds";
 	private static final String GRID_TRANSFORMER_TYPE_LABEL = "transformer-type";
+	/**
+	 * For tests that ask which of two costed alternatives is cheaper. The default AUTO search allows a short query
+	 * about 2 ms on the clock and can publish its first plan before the VALUES alternative has a price. With a fixed
+	 * price per unit of planning work the search does the same work on every machine.
+	 */
+	private static final String PLANNING_NANOS_PER_WORK_UNIT = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
+	private static final String CASCADES_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final int CRITERIA_RETRY_ATTEMPTS = 10;
 	private static final int TEST_RERUN_ATTEMPTS = 10;
 	private static final int FULL_ATTEMPTS_PER_INVOCATION = 1;
@@ -105,19 +125,36 @@ class LmdbSketchAwareFilterPlacementIT {
 	private @interface RetriedWithinTimeout {
 	}
 
+	// The query is expected to run in well under 1 ms, so AUTO stops at its minimum effort, before the VALUES
+	// alternative is chosen. The complete search shows which placement costs less.
+	// The mode is set here because @SetSystemProperty does not restore the old value after a retried or parameterized
+	// test, and every later test of this JVM would be planned with the complete search.
 	@RetriedWithinTimeout
-	@Disabled
-	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenSketchesReady(@TempDir File dataDir)
+	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady(@TempDir File dataDir)
 			throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
-				"optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenSketchesReady", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+		String previousMode = System.setProperty(CASCADES_MODE, "exact");
+		try {
+			assertBranchNameFilterOnLocalPattern(dataDir);
+		} finally {
+			if (previousMode == null) {
+				System.clearProperty(CASCADES_MODE);
+			} else {
+				System.setProperty(CASCADES_MODE, previousMode);
+			}
+		}
+	}
+
+	private static void assertBranchNameFilterOnLocalPattern(File dataDir) throws Exception {
+		runPlannerTest(dataDir,
+				"optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady", attemptDir -> {
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+						assertEquals(FrontierStatisticsAvailability.READY,
+								store.rebuildFrontierStatistics().availability());
 
 						String query = String.join("\n",
 								"PREFIX lib: <http://example.com/theme/library/>",
@@ -165,22 +202,18 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
-	void filterCardinalityUsesLocalFilterSelectivityWithoutSketchesReady(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
-				"filterCardinalityUsesLocalFilterSelectivityWithoutSketchesReady", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+	void filterCardinalityUsesLocalFilterSelectivityWithoutFrontierStatistics(@TempDir File dataDir) throws Exception {
+		runPlannerTest(dataDir,
+				"filterCardinalityUsesLocalFilterSelectivityWithoutFrontierStatistics", attemptDir -> {
+					LmdbStore store = new LmdbStore(attemptDir,
+							frontierConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
 
 						assertCriteriaEventually("local branch-name filter selectivity", () -> {
-							assertTrue(statistics.supportsFilterSelectivityCosting(),
-									"Expected LMDB to expose local filter selectivity costing before sketches are ready");
-
 							Filter filter = new Filter(
 									new StatementPattern(Var.of("branch"), Var.of("namePredicate", NAME),
 											Var.of("branchName")),
@@ -191,14 +224,20 @@ class LmdbSketchAwareFilterPlacementIT {
 											new Compare(Var.of("branchName"),
 													new ValueConstant(VF.createLiteral("Branch 1")),
 													Compare.CompareOp.EQ)));
-							double passRatio = statistics.estimateFilterPassRatio(filter);
-							double baseRows = statistics.getCardinality(filter.getArg());
-							double filteredRows = statistics.getCardinality(filter);
+							withAdmittedFilterStatistics(store, new QueryRoot(filter),
+									PlanningGraphDomain.defaultGraph(),
+									statistics -> {
+										assertTrue(statistics.supportsFilterSelectivityCosting(),
+												"Expected LMDB to expose local filter selectivity costing without a Frontier generation");
+										double passRatio = statistics.estimateFilterPassRatio(filter);
+										double baseRows = statistics.getCardinality(filter.getArg());
+										double filteredRows = statistics.getCardinality(filter);
 
-							assertTrue(passRatio > 0.0d && passRatio < 1.0d,
-									"Expected a selective pass ratio for the branch-name filter");
-							assertTrue(filteredRows < baseRows,
-									"Expected filter cardinality to honor local selectivity without requiring sketch-ready join estimation");
+										assertTrue(passRatio > 0.0d && passRatio < 1.0d,
+												"Expected a selective pass ratio for the branch-name filter");
+										assertTrue(filteredRows < baseRows,
+												"Expected filter cardinality to honor local selectivity without requiring mapped Frontier statistics");
+									});
 						});
 					} finally {
 						repository.shutDown();
@@ -207,24 +246,27 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
 	void learnedTemplateStatsApplyWhenExactFilterKeyMisses(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir, "learnedTemplateStatsApplyWhenExactFilterKeyMisses",
+		runPlannerTest(dataDir, "learnedTemplateStatsApplyWhenExactFilterKeyMisses",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+						// The store opens its statistics in the background and drops an observation made before that.
+						// It also drops one that meets the commit of an index worker.
+						LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
+						LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 
 						Filter observed = new Filter(
 								new StatementPattern(Var.of("branch"), Var.of("namePredicate", NAME),
 										Var.of("branchName")),
 								new Compare(Var.of("branchName"), new ValueConstant(VF.createLiteral("Branch 0")),
 										Compare.CompareOp.EQ));
-						statistics.recordFilterOutcome(observed, 1L, 99L);
+						withAdmittedFilterStatistics(store, new QueryRoot(observed), PlanningGraphDomain.defaultGraph(),
+								statistics -> statistics.recordFilterOutcome(observed, 1L, 99L));
 
 						assertCriteriaEventually("template learned selectivity", () -> {
 							Filter equivalentShape = new Filter(
@@ -232,13 +274,16 @@ class LmdbSketchAwareFilterPlacementIT {
 											Var.of("label")),
 									new Compare(Var.of("label"), new ValueConstant(VF.createLiteral("Branch 12")),
 											Compare.CompareOp.EQ));
-							EvaluationStatistics.FilterPassEstimate estimate = statistics
-									.estimateFilterPass(equivalentShape);
+							withAdmittedFilterStatistics(store, new QueryRoot(equivalentShape),
+									PlanningGraphDomain.defaultGraph(), statistics -> {
+										EvaluationStatistics.FilterPassEstimate estimate = statistics
+												.estimateFilterPass(equivalentShape);
 
-							assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_TEMPLATE,
-									estimate.getSource());
-							assertTrue(estimate.getPassRatio() > 0.0d && estimate.getPassRatio() < 0.05d,
-									"Expected template learned selectivity to generalize across variable names and constants");
+										assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_TEMPLATE,
+												estimate.getSource());
+										assertTrue(estimate.getPassRatio() > 0.0d && estimate.getPassRatio() < 0.05d,
+												"Expected template learned selectivity to generalize across variable names and constants");
+									});
 						});
 					} finally {
 						repository.shutDown();
@@ -246,17 +291,37 @@ class LmdbSketchAwareFilterPlacementIT {
 				});
 	}
 
+	private static void withAdmittedFilterStatistics(LmdbStore store, QueryRoot completeQuery,
+			PlanningGraphDomain sourceDomain, Consumer<EvaluationStatistics> assertion) {
+		// These complete fixture inputs read the explicitly identified source. Preserve their pre-rewrite shape for
+		// direct statistics assertions while preparing the same query under its actual paired dataset admission.
+		PlanningGraphDomains.capture(completeQuery, sourceDomain);
+		try (SailDataset dataset = store.getBackingStore()
+				.getExplicitSailSource()
+				.dataset(IsolationLevels.SNAPSHOT_READ)) {
+			var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
+			var statistics = store.getBackingStore().getEvaluationStatistics();
+			var strategy = new DefaultEvaluationStrategy(source, null, null);
+			strategy.setQueryExecutionPolicy(store.getQueryExecutionPolicy());
+			var pipeline = new LmdbQueryOptimizerPipeline(strategy, source, statistics);
+			pipeline.withPreparedQueryEntry(completeQuery.clone(), null, EmptyBindingSet.getInstance(),
+					(prepared, cascades) -> {
+						assertion.accept(statistics);
+						return null;
+					});
+		}
+	}
+
 	@RetriedWithinTimeout
-	@Disabled
 	void bindingWindowFilterKeepsIncomingValuesBindings(@TempDir File dataDir) throws Exception {
 		assertTestPassesWithinAttempts(dataDir, "bindingWindowFilterKeepsIncomingValuesBindings", attemptDir -> {
-			LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+			LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 
 			try {
 				loadFiniteChainData(repository);
-				store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 				String query = String.join("\n",
 						"PREFIX ex: <urn:test:>",
@@ -279,18 +344,110 @@ class LmdbSketchAwareFilterPlacementIT {
 		});
 	}
 
-	@RetriedWithinTimeout
-	@Disabled
+	@Test
+	@Timeout(45)
+	@SetSystemProperty(key = PLANNING_NANOS_PER_WORK_UNIT, value = "1000")
+	void finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix(@TempDir File dataDir) throws Exception {
+		runPlannerTest(dataDir, "finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix", attemptDir -> {
+			LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
+			SailRepository repository = new SailRepository(store);
+			repository.init();
+
+			try {
+				loadValuesLocalityData(repository);
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+
+				String query = String.join("\n",
+						"PREFIX ex: <urn:test:>",
+						"SELECT (COUNT(*) AS ?count) WHERE {",
+						"  VALUES ?v0 { " + iriList(0) + " }",
+						"  ?v0 ex:p0 ?tail0 .",
+						"  ?carrier1 ex:p1 ?v1 .",
+						"  FILTER (?v1 IN (" + commaIriList(1) + "))",
+						"}");
+				assertEquals(144L, evaluateCount(repository, query),
+						"Nonmatching p1 noise must preserve the twelve-by-twelve query result");
+				TupleExpr optimized;
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					optimized = (TupleExpr) connection.prepareTupleQuery(query)
+							.explain(Explanation.Level.Optimized)
+							.tupleExpr();
+				}
+
+				List<String> leaves = collectValuesLocalityLeaves(optimized);
+				int finiteAnchorIndex = leaves.indexOf(valuesLeaf("v1"));
+				int consumingPatternIndex = leaves.indexOf(patternLeaf("v1"));
+				assertTrue(finiteAnchorIndex >= 0,
+						"The finite ?v1 alternative must survive costing after the disconnected ?v0 prefix: "
+								+ leaves + "\n" + optimized);
+				assertEquals(finiteAnchorIndex + 1, consumingPatternIndex,
+						"The finite ?v1 anchor must remain adjacent to its consuming statement pattern: "
+								+ leaves + "\n" + optimized);
+			} finally {
+				repository.shutDown();
+			}
+		});
+	}
+
+	@Test
+	@Timeout(45)
+	@SetSystemProperty(key = PLANNING_NANOS_PER_WORK_UNIT, value = "1000")
+	void manyFiniteValuesAnchorsStayNearConsumingPattern(@TempDir File dataDir) throws Exception {
+		runPlannerTest(dataDir, "manyFiniteValuesAnchorsStayNearConsumingPattern", attemptDir -> {
+			LmdbStoreConfig config = frontierConfig()
+					.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
+			LmdbStore store = new LmdbStore(attemptDir, config);
+			SailRepository repository = new SailRepository(store);
+			repository.init();
+
+			try {
+				loadValuesLocalityData(repository);
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+				dirtyFrontierWithUnrelatedBatch(repository);
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+
+				String query = valuesLocalityQuery();
+				TupleExpr optimized;
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					optimized = (TupleExpr) connection.prepareTupleQuery(query)
+							.explain(Explanation.Level.Optimized)
+							.tupleExpr();
+				}
+
+				List<String> leaves = collectValuesLocalityLeaves(optimized);
+				for (int i = 0; i < 10; i++) {
+					String bindingName = "v" + i;
+					int valuesIndex = leaves.indexOf(valuesLeaf(bindingName));
+					int patternIndex = leaves.indexOf(patternLeaf(bindingName));
+					assertTrue(valuesIndex >= 0,
+							"Expected finite anchor for " + bindingName + " in " + leaves + "\n" + optimized);
+					assertTrue(patternIndex >= 0,
+							"Expected consuming pattern for " + bindingName + " in " + leaves + "\n" + optimized);
+					assertEquals(valuesIndex + 1, patternIndex,
+							"Finite anchor for " + bindingName + " should be immediately before its consuming "
+									+ "statement pattern, not hoisted into a VALUES prefix: " + leaves + "\n"
+									+ optimized);
+				}
+				assertTrue(initialValuesPrefixLength(leaves) < 10,
+						"Finite anchors should not all be placed at the top: " + leaves + "\n" + optimized);
+			} finally {
+				repository.shutDown();
+			}
+		});
+	}
+
+	@Test
 	void prefixConditionedLocalFilterFeedbackDoesNotPoisonUnconditionalStats(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
+		runPlannerTest(dataDir,
 				"prefixConditionedLocalFilterFeedbackDoesNotPoisonUnconditionalStats", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
 
 						Filter conditioned = new Filter(
 								new Join(bindingAssignment("authorName", "Author 1", "Author 2", "Author 3"),
@@ -323,18 +480,19 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
 	void nonLocalEqualityFilterReceivesHeuristicPassRatio(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir, "nonLocalEqualityFilterReceivesHeuristicPassRatio",
+		runPlannerTest(dataDir, "nonLocalEqualityFilterReceivesHeuristicPassRatio",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+						assertEquals(FrontierStatisticsAvailability.READY,
+								store.rebuildFrontierStatistics().availability());
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
 
 						StatementPattern left = new StatementPattern(Var.of("copy"), Var.of("locatedAt", LOCATED_AT),
 								Var.of("branch"));
@@ -357,17 +515,18 @@ class LmdbSketchAwareFilterPlacementIT {
 				});
 	}
 
-	@RetriedWithinTimeout
-	@Disabled
+	@Test
+	@Disabled("Fixed theme q3 plan-shape assertion is slow and pins one catalog query; replace with generated filter-scope invariant")
+	@Timeout(30)
 	void socialMediaQ3KeepsPairwiseInequalityOnBindingAssignmentWindow(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
+		runPlannerTest(dataDir,
 				"socialMediaQ3KeepsPairwiseInequalityOnBindingAssignmentWindow", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.SOCIAL_MEDIA);
+						loadThemeDataWithFrontier(repository, store, Theme.SOCIAL_MEDIA);
 						String query = ThemeQueryCatalog.queryFor(Theme.SOCIAL_MEDIA, 3);
 
 						assertCriteriaEventually("social q3 pairwise inequality placement", () -> {
@@ -389,67 +548,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
-	void deferredFilterUnlockAddsWorkAndShrinksRows(@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir, "deferredFilterUnlockAddsWorkAndShrinksRows", attemptDir -> {
-			LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
-			SailRepository repository = new SailRepository(store);
-			repository.init();
-
-			try {
-				loadLibraryData(repository);
-				store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
-
-				JoinOrderPlanner planner = (JoinOrderPlanner) store.getBackingStore().getEvaluationStatistics();
-				List<TupleExpr> factors = List.of(
-						new StatementPattern(Var.of("copy"), Var.of("typePredicate", RDF_TYPE),
-								Var.of("copyType", COPY)),
-						new StatementPattern(Var.of("copy"), Var.of("locatedAt", LOCATED_AT), Var.of("branch")));
-
-				assertCriteriaEventually("deferred filter unlock planning metrics", () -> {
-					JoinOrderPlanner.JoinOrderPlan withoutFilter = planner.planJoinOrderAttempt(factors, Set.of(),
-							JoinOrderPlanner.Algorithm.DYNAMIC_PROGRAMMING, List.of())
-							.getPlan()
-							.orElseThrow();
-					JoinOrderPlanner.JoinOrderPlan withFilter = planner.planJoinOrderAttempt(factors, Set.of(),
-							JoinOrderPlanner.Algorithm.DYNAMIC_PROGRAMMING,
-							List.of(new JoinOrderPlanner.FilterConstraint(Set.of("copy", "branch"), 0.25d,
-									JoinOrderPlanner.FILTER_COST_EXPENSIVE, "copy-branch-expensive")))
-							.getPlan()
-							.orElseThrow();
-
-					assertTrue(withFilter.getEstimatedFinalRows() < withoutFilter.getEstimatedFinalRows(),
-							"Expected unlocked deferred filter pass ratio to shrink final rows");
-					assertTrue(withFilter.getSteps()
-							.stream()
-							.anyMatch(step -> step.getStringMetrics()
-									.containsKey(TelemetryMetricNames.UNLOCKED_FILTERS)),
-							"Expected planner step diagnostics to show the deferred filter unlock");
-					assertTrue(withFilter.getSteps()
-							.stream()
-							.anyMatch(step -> step.getAppliedFilterIndexes().contains(0)),
-							"Expected LMDB access-metric enrichment to preserve deferred filter action indexes");
-					assertTrue(withFilter.getSteps()
-							.stream()
-							.filter(step -> step.getAppliedFilterIndexes().contains(0))
-							.anyMatch(step -> step.getStepWorkRows() > step.getDoubleMetrics()
-									.getOrDefault(TelemetryMetricNames.PLANNED_ACCESS_WORK_ROWS, 0.0d)),
-							"Expected expensive deferred filter evaluation to add step work");
-				});
-			} finally {
-				repository.shutDown();
-			}
-		});
-	}
-
-	@RetriedWithinTimeout
-	@Disabled
-	void optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutSketchesReady(
+	void optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutFrontierStatistics(
 			@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
-				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutSketchesReady",
+		runPlannerTest(dataDir,
+				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutFrontierStatistics",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir,
+							frontierConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
@@ -457,6 +562,7 @@ class LmdbSketchAwareFilterPlacementIT {
 						loadThemeData(repository, Theme.MEDICAL_RECORDS);
 						String query = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 2);
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
 
 						assertCriteriaEventually("medical q2 local filter costing support", () -> assertTrue(
 								statistics.supportsFilterSelectivityCosting(),
@@ -498,20 +604,20 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
 	void optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsInThemeDataset(
 			@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
+		runPlannerTest(dataDir,
 				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsInThemeDataset",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.MEDICAL_RECORDS);
+						loadThemeDataWithFrontier(repository, store, Theme.MEDICAL_RECORDS);
 						String query = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 2);
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
 
 						assertCriteriaEventually("medical q2 theme filter costing support", () -> assertTrue(
 								statistics.supportsFilterSelectivityCosting(),
@@ -534,14 +640,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
 	void backgroundRawSamplingMovesMedicalRecordedOnFilterBeforeOtherMandatoryPatternsWhenForegroundSamplingDisabled(
 			@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
+		runPlannerTest(dataDir,
 				"backgroundRawSamplingMovesMedicalRecordedOnFilterBeforeOtherMandatoryPatternsWhenForegroundSamplingDisabled",
 				attemptDir -> {
-					LmdbStoreConfig config = new LmdbStoreConfig()
-							.setSketchEstimatorEnabled(true)
+					LmdbStoreConfig config = frontierConfig()
+							.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 							.setOptimizerSamplingEnabled(false)
 							.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 					LmdbStore store = new LmdbStore(attemptDir, config);
@@ -550,8 +655,7 @@ class LmdbSketchAwareFilterPlacementIT {
 
 					try {
 						loadThemeData(repository, Theme.MEDICAL_RECORDS);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
-						String query = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 2);
+						String query = backgroundSampledRecordedOnQuery();
 
 						TupleExpr optimized = waitForRecordedOnBackgroundSample(repository, store, query);
 
@@ -574,40 +678,53 @@ class LmdbSketchAwareFilterPlacementIT {
 			sampledRequests[0] += store.getBackingStore().runBackgroundFilterSamplingCycle(5_000L);
 
 			TupleExpr latestOptimized;
+			String latestOptimizedText;
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation explanation = connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized);
 				latestOptimized = (TupleExpr) explanation.tupleExpr();
+				latestOptimizedText = explanation.toString();
 			}
 
 			Filter recordedOnFilter = findFirstRecordedOnFilter(latestOptimized);
+			Filter samplingFilter = recordedOnBackgroundSampleFilter();
+			// Store evidence answers only for an expression whose graph domain is known, as it is for every planned
+			// query: ask through the same admission as planning.
+			withAdmittedFilterStatistics(store, new QueryRoot(samplingFilter), PlanningGraphDomain.defaultGraph(),
+					statistics -> assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED,
+							statistics.estimateFilterPass(samplingFilter).getSource(),
+							"Expected background sampling to make the recordedOn range available to planning; "
+									+ "sampledRequests=" + sampledRequests[0]));
 			assertNotNull(recordedOnFilter,
-					"Expected sampled optimized plan to retain the recordedOn date constraint");
+					"Expected the non-finite recordedOn range to remain a local runtime filter\n"
+							+ latestOptimizedText);
 			assertEquals("sampled",
 					recordedOnFilter.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE),
-					"Expected optimized plan telemetry to show sampled background selectivity");
+					"Expected optimized plan telemetry to show sampled background selectivity\n"
+							+ latestOptimizedText);
 			assertTrue(sampledRequests[0] > 0,
-					"Expected background sampling to process the recordedOn IN-filter vote");
+					"Expected background sampling to process the recordedOn range-filter vote");
 			return latestOptimized;
 		});
 	}
 
-	private static LmdbStoreConfig sketchEnabledConfig() {
-		return new LmdbStoreConfig().setSketchEstimatorEnabled(true);
+	private static LmdbStoreConfig frontierConfig() {
+		LmdbStoreConfig config = new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		return config;
 	}
 
 	@RetriedWithinTimeout
-	@Disabled
 	void optimizedElectricalGridQ2MovesSubstationNameFilterBeforeTransformerScanInThemeDataset(
 			@TempDir File dataDir) throws Exception {
-		assertTestPassesWithinAttempts(dataDir,
+		runPlannerTest(dataDir,
 				"optimizedElectricalGridQ2MovesSubstationNameFilterBeforeTransformerScanInThemeDataset",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.ELECTRICAL_GRID);
+						loadThemeDataWithFrontier(repository, store, Theme.ELECTRICAL_GRID);
 						String query = ThemeQueryCatalog.queryFor(Theme.ELECTRICAL_GRID, 2);
 
 						try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -634,51 +751,13 @@ class LmdbSketchAwareFilterPlacementIT {
 				});
 	}
 
-	@RetriedWithinTimeout
-	@Disabled
-	void deferredFilterPlacementPreservesAcceptedFactorOrder() throws Exception {
-		assertTestPassesWithinAttempts("deferredFilterPlacementPreservesAcceptedFactorOrder", () -> {
-			StatementPattern forward = new StatementPattern(Var.of("anchor"),
-					Var.of("edge", VF.createIRI("urn:edge")), Var.of("right"));
-			StatementPattern reverse = new StatementPattern(Var.of("left"),
-					Var.of("edge", VF.createIRI("urn:edge")), Var.of("anchor"));
-			LmdbDeferredFilterPlacer placer = new LmdbDeferredFilterPlacer((tupleExpr, bound) -> tupleExpr,
-					Join::new, (root, filters, scope) -> root);
-
-			assertCriteriaEventually("accepted factor order", () -> {
-				TupleExpr root = placer.buildSegmentRoot(new ArrayDeque<>(List.of(forward, reverse)), List.of(),
-						Set.of("anchor"));
-
-				assertEquals(List.of(forward, reverse), collectJoinArgs(root));
-			});
-		});
+	private static void runPlannerTest(File dataDir, String testName, TestAttempt testAttempt)
+			throws Exception {
+		testAttempt.run(dataDir);
 	}
 
-	@RetriedWithinTimeout
-	@Disabled
-	void deferredFiniteBindingWindowKeepsModeSensitiveDurationFilter() throws Exception {
-		assertTestPassesWithinAttempts("deferredFiniteBindingWindowKeepsModeSensitiveDurationFilter", () -> {
-			BindingSetAssignment left = bindingAssignment("left", VF.createLiteral("P1D", XSD.DAYTIMEDURATION));
-			BindingSetAssignment right = bindingAssignment("right", VF.createLiteral("P1D", XSD.DURATION));
-			Compare condition = new Compare(Var.of("left"), Var.of("right"), Compare.CompareOp.EQ);
-			DeferredFilter filter = new DeferredFilter(condition, Set.of("left", "right"),
-					JoinOrderPlanner.FILTER_COST_CHEAP, 0, null, Set.of(),
-					new EvaluationStatistics.FilterPassEstimate(-1.0d,
-							EvaluationStatistics.FilterPassEstimate.Source.UNKNOWN));
-			LmdbDeferredFilterPlacer placer = new LmdbDeferredFilterPlacer((tupleExpr, bound) -> tupleExpr,
-					Join::new,
-					(root, filters, scope) -> new Filter(root, LmdbJoinPlanSupport.combinedCondition(filters.stream()
-							.map(deferredFilter -> deferredFilter.condition)
-							.toList())));
-
-			assertCriteriaEventually("mode-sensitive duration filter", () -> {
-				TupleExpr root = placer.buildSegmentRoot(new ArrayDeque<>(List.of(left, right)), List.of(filter),
-						Set.of());
-
-				assertTrue(containsFilter(root),
-						"Duration subtype equality depends on STANDARD query mode and must stay as a runtime filter");
-			});
-		});
+	private static void runPlannerTest(String testName, TestBody testBody) throws Exception {
+		testBody.run();
 	}
 
 	private static void assertTestPassesWithinAttempts(File dataDir, String testName, TestAttempt testAttempt)
@@ -723,35 +802,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	private static void assertCriteriaEventually(String criteria, CriteriaAssertion assertion) throws Exception {
-		awaitCriteria(criteria, () -> {
-			assertion.assertPasses();
-			return null;
-		});
-	}
-
-	private static <T> T awaitCriteria(String criteria, CriteriaProbe<T> probe) throws Exception {
-		Throwable lastFailure = null;
-		for (int attempt = 1; attempt <= CRITERIA_RETRY_ATTEMPTS; attempt++) {
-			try {
-				return probe.probe();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw e;
-			} catch (AssertionError | RuntimeException e) {
-				lastFailure = e;
-			} catch (Exception e) {
-				lastFailure = e;
-			}
-			if (attempt < CRITERIA_RETRY_ATTEMPTS) {
-				pauseBeforeRetry();
-			}
-		}
-		return failAfterRetries("Criteria \"" + criteria + "\" did not pass within "
-				+ CRITERIA_RETRY_ATTEMPTS + " attempts", lastFailure);
-	}
-
-	private static void pauseBeforeRetry() throws InterruptedException {
-		Thread.sleep(RETRY_PAUSE_MILLIS);
+		LmdbPlannerAwait.awaitPlannerAssertion(criteria, assertion::assertPasses);
 	}
 
 	private static <T> T failAfterRetries(String message, Throwable failure) throws Exception {
@@ -771,6 +822,12 @@ class LmdbSketchAwareFilterPlacementIT {
 			error.addSuppressed(failure);
 		}
 		throw error;
+	}
+
+	private static <T> T awaitCriteria(String criteria, CriteriaProbe<T> probe) throws Exception {
+		AtomicReference<T> result = new AtomicReference<>();
+		LmdbPlannerAwait.awaitPlannerAssertion(criteria, () -> result.set(probe.probe()));
+		return result.get();
 	}
 
 	@FunctionalInterface
@@ -798,17 +855,25 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	private static void assertRecordedOnMovesFirst(List<String> mandatoryLeafOrder, TupleExpr optimized) {
-		int recordedOnIndex = mandatoryLeafOrder.indexOf(MEDICAL_RECORDED_ON_FILTER);
+		int recordedOnIndex = recordedOnIndex(mandatoryLeafOrder);
 		int handledByIndex = mandatoryLeafOrder.indexOf(MEDICAL_HANDLED_BY_LABEL);
 		int typeIndex = mandatoryLeafOrder.indexOf(MEDICAL_TYPE_LABEL);
 
 		assertTrue(recordedOnIndex >= 0,
-				"Expected optimized q2 plan to keep the recordedOn filter attached to its local statement pattern");
+				"Expected optimized q2 plan to keep the recordedOn constraint explicit");
 		assertTrue(handledByIndex >= 0 && typeIndex >= 0,
 				"Expected optimized q2 plan to retain handledBy and rdf:type in the mandatory prefix");
 		assertTrue(recordedOnIndex < handledByIndex && recordedOnIndex < typeIndex,
-				"Expected optimized q2 plan to place recordedOn + date filter before handledBy and rdf:type once learned/sample selectivity is available: "
+				"Expected optimized q2 plan to prepare recordedOn before handledBy and rdf:type once learned/sample selectivity is available: "
 						+ mandatoryLeafOrder + "\n" + optimized);
+	}
+
+	private static int recordedOnIndex(List<String> mandatoryLeafOrder) {
+		int recordedOnFilterIndex = mandatoryLeafOrder.indexOf(MEDICAL_RECORDED_ON_FILTER);
+		if (recordedOnFilterIndex >= 0) {
+			return recordedOnFilterIndex;
+		}
+		return mandatoryLeafOrder.indexOf(MEDICAL_RECORDED_ON_LABEL);
 	}
 
 	private static void assertSubstationNameMovesFirst(List<String> mandatoryLeafOrder) {
@@ -927,6 +992,44 @@ class LmdbSketchAwareFilterPlacementIT {
 		}
 	}
 
+	private static void loadValuesLocalityData(SailRepository repository) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin(IsolationLevels.NONE);
+			for (int entityIndex = 0; entityIndex < 12; entityIndex++) {
+				for (int valueIndex = 0; valueIndex < 10; valueIndex++) {
+					if (valueIndex % 2 == 0) {
+						connection.add(valuesLocalityValue(valueIndex, entityIndex),
+								valuesLocalityPredicate(valueIndex),
+								VF.createIRI("urn:test:tail:" + valueIndex + ":" + entityIndex));
+					} else {
+						connection.add(VF.createIRI("urn:test:carrier:" + valueIndex + ":" + entityIndex),
+								valuesLocalityPredicate(valueIndex), valuesLocalityValue(valueIndex, entityIndex));
+					}
+				}
+			}
+			for (int valueIndex = 1; valueIndex < 10; valueIndex += 2) {
+				for (int noiseIndex = 0; noiseIndex < 256; noiseIndex++) {
+					connection.add(VF.createIRI("urn:test:noise-carrier:" + valueIndex + ":" + noiseIndex),
+							valuesLocalityPredicate(valueIndex),
+							VF.createIRI("urn:test:noise-value:" + valueIndex + ":" + noiseIndex));
+				}
+			}
+			connection.commit();
+		}
+	}
+
+	private static void dirtyFrontierWithUnrelatedBatch(SailRepository repository) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			connection.begin(IsolationLevels.NONE);
+			IRI predicate = VF.createIRI("urn:test:frontier-dirty");
+			for (int index = 0; index < 1_024; index++) {
+				connection.add(VF.createIRI("urn:test:frontier-dirty-subject:" + index), predicate,
+						VF.createIRI("urn:test:frontier-dirty-object:" + index));
+			}
+			connection.commit();
+		}
+	}
+
 	private static long evaluateCount(SailRepository repository, String query) {
 		try (SailRepositoryConnection connection = repository.getConnection();
 				TupleQueryResult result = connection.prepareTupleQuery(query).evaluate()) {
@@ -937,6 +1040,57 @@ class LmdbSketchAwareFilterPlacementIT {
 		}
 	}
 
+	private static String valuesLocalityQuery() {
+		return String.join("\n",
+				"PREFIX ex: <urn:test:>",
+				"SELECT (COUNT(*) AS ?count) WHERE {",
+				"  VALUES ?v0 { " + iriList(0) + " }",
+				"  ?v0 ex:p0 ?tail0 .",
+				"  ?carrier1 ex:p1 ?v1 .",
+				"  FILTER (?v1 IN (" + commaIriList(1) + "))",
+				"  VALUES ?v2 { " + iriList(2) + " }",
+				"  ?v2 ex:p2 ?tail2 .",
+				"  ?carrier3 ex:p3 ?v3 .",
+				"  FILTER (?v3 IN (" + commaIriList(3) + "))",
+				"  VALUES ?v4 { " + iriList(4) + " }",
+				"  ?v4 ex:p4 ?tail4 .",
+				"  ?carrier5 ex:p5 ?v5 .",
+				"  FILTER (?v5 IN (" + commaIriList(5) + "))",
+				"  VALUES ?v6 { " + iriList(6) + " }",
+				"  ?v6 ex:p6 ?tail6 .",
+				"  ?carrier7 ex:p7 ?v7 .",
+				"  FILTER (?v7 IN (" + commaIriList(7) + "))",
+				"  VALUES ?v8 { " + iriList(8) + " }",
+				"  ?v8 ex:p8 ?tail8 .",
+				"  ?carrier9 ex:p9 ?v9 .",
+				"  FILTER (?v9 IN (" + commaIriList(9) + "))",
+				"}");
+	}
+
+	private static String iriList(int valueIndex) {
+		List<String> values = new ArrayList<>(12);
+		for (int i = 0; i < 12; i++) {
+			values.add("<" + valuesLocalityValue(valueIndex, i) + ">");
+		}
+		return String.join(" ", values);
+	}
+
+	private static String commaIriList(int valueIndex) {
+		List<String> values = new ArrayList<>(12);
+		for (int i = 0; i < 12; i++) {
+			values.add("<" + valuesLocalityValue(valueIndex, i) + ">");
+		}
+		return String.join(", ", values);
+	}
+
+	private static IRI valuesLocalityValue(int valueIndex, int constantIndex) {
+		return VF.createIRI("urn:test:v" + valueIndex + "-" + constantIndex);
+	}
+
+	private static IRI valuesLocalityPredicate(int valueIndex) {
+		return VF.createIRI("urn:test:p" + valueIndex);
+	}
+
 	private static void loadThemeData(SailRepository repository, Theme theme) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			connection.begin(IsolationLevels.READ_COMMITTED);
@@ -945,7 +1099,7 @@ class LmdbSketchAwareFilterPlacementIT {
 		}
 	}
 
-	private static void loadThemeDataWithBulkEstimator(SailRepository repository, LmdbStore store, Theme theme)
+	private static void loadThemeDataWithFrontier(SailRepository repository, LmdbStore store, Theme theme)
 			throws Exception {
 		BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
 		loadThemeData(repository, theme);
@@ -987,6 +1141,15 @@ class LmdbSketchAwareFilterPlacementIT {
 		return operator;
 	}
 
+	private static ListMemberOperator listMember(String variable, Value... values) {
+		ListMemberOperator operator = new ListMemberOperator();
+		operator.addArgument(Var.of(variable));
+		for (Value value : values) {
+			operator.addArgument(new ValueConstant(value));
+		}
+		return operator;
+	}
+
 	private static List<String> collectMandatoryLeafOrder(TupleExpr optimized) {
 		ArrayList<String> leaves = new ArrayList<>();
 		TupleExpr mandatoryRoot = optimized;
@@ -1002,6 +1165,87 @@ class LmdbSketchAwareFilterPlacementIT {
 		List<TupleExpr> args = new ArrayList<>();
 		collectJoinArgs(tupleExpr, args);
 		return args;
+	}
+
+	private static List<String> collectValuesLocalityLeaves(TupleExpr tupleExpr) {
+		List<String> leaves = new ArrayList<>();
+		collectValuesLocalityLeaves(tupleExpr, leaves);
+		return leaves;
+	}
+
+	private static void collectValuesLocalityLeaves(TupleExpr tupleExpr, List<String> leaves) {
+		if (tupleExpr instanceof Join join) {
+			collectValuesLocalityLeaves(join.getLeftArg(), leaves);
+			collectValuesLocalityLeaves(join.getRightArg(), leaves);
+			return;
+		}
+		if (tupleExpr instanceof Filter filter) {
+			if (filter.getArg() instanceof BindingSetAssignment bindingSetAssignment) {
+				addValuesLocalityLeaf(bindingSetAssignment, leaves);
+				return;
+			}
+			collectValuesLocalityLeaves(filter.getArg(), leaves);
+			return;
+		}
+		if (tupleExpr instanceof BindingSetAssignment bindingSetAssignment) {
+			addValuesLocalityLeaf(bindingSetAssignment, leaves);
+			return;
+		}
+		if (tupleExpr instanceof StatementPattern statementPattern) {
+			String bindingName = valuesLocalityBindingName(statementPattern);
+			if (bindingName != null) {
+				leaves.add(patternLeaf(bindingName));
+			}
+			return;
+		}
+		if (tupleExpr instanceof UnaryTupleOperator unaryTupleOperator) {
+			collectValuesLocalityLeaves(unaryTupleOperator.getArg(), leaves);
+		}
+	}
+
+	private static String valuesLocalityBindingName(StatementPattern statementPattern) {
+		Var predicateVar = statementPattern.getPredicateVar();
+		if (predicateVar == null || !predicateVar.hasValue()) {
+			return null;
+		}
+		Value predicate = predicateVar.getValue();
+		for (int i = 0; i < 10; i++) {
+			if (valuesLocalityPredicate(i).equals(predicate)) {
+				Var localVar = i % 2 == 0 ? statementPattern.getSubjectVar() : statementPattern.getObjectVar();
+				String expectedName = "v" + i;
+				if (localVar != null && expectedName.equals(localVar.getName())) {
+					return expectedName;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static void addValuesLocalityLeaf(BindingSetAssignment bindingSetAssignment, List<String> leaves) {
+		for (String bindingName : bindingSetAssignment.getBindingNames()) {
+			if (bindingName.matches("v\\d+")) {
+				leaves.add(valuesLeaf(bindingName));
+			}
+		}
+	}
+
+	private static int initialValuesPrefixLength(List<String> leaves) {
+		int count = 0;
+		for (String leaf : leaves) {
+			if (!leaf.startsWith("values:")) {
+				return count;
+			}
+			count++;
+		}
+		return count;
+	}
+
+	private static String valuesLeaf(String bindingName) {
+		return "values:" + bindingName;
+	}
+
+	private static String patternLeaf(String bindingName) {
+		return "pattern:" + bindingName;
 	}
 
 	private static boolean containsFilter(TupleExpr tupleExpr) {
@@ -1036,6 +1280,9 @@ class LmdbSketchAwareFilterPlacementIT {
 			return;
 		}
 		if (tupleExpr instanceof BindingSetAssignment bindingSetAssignment) {
+			if (isMedicalRecordedOnValues(bindingSetAssignment)) {
+				leaves.add(MEDICAL_RECORDED_ON_FILTER);
+			}
 			if (isSubstationNameValues(bindingSetAssignment)) {
 				leaves.add(GRID_SUBSTATION_NAME_FILTER);
 			}
@@ -1061,6 +1308,26 @@ class LmdbSketchAwareFilterPlacementIT {
 				&& VarNameCollector.process(filter.getCondition()).contains("date");
 	}
 
+	private static String backgroundSampledRecordedOnQuery() {
+		return String.join("\n",
+				"PREFIX med: <http://example.com/theme/medical/>",
+				"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>",
+				"SELECT ?practitioner (COUNT(DISTINCT ?enc) AS ?encCount) WHERE {",
+				"  ?enc a med:Encounter ; med:handledBy ?practitioner ; med:recordedOn ?date .",
+				"  FILTER(?date < \"2024-03-01\"^^xsd:date)",
+				"  OPTIONAL { ?enc med:hasCondition ?cond . }",
+				"}",
+				"GROUP BY ?practitioner",
+				"HAVING(COUNT(?enc) > 0)");
+	}
+
+	private static Filter recordedOnBackgroundSampleFilter() {
+		return new Filter(
+				new StatementPattern(Var.of("enc"), Var.of("predicate", MEDICAL_RECORDED_ON), Var.of("date")),
+				new Compare(Var.of("date"), new ValueConstant(VF.createLiteral("2024-03-01", XSD.DATE)),
+						Compare.CompareOp.LT));
+	}
+
 	private static boolean isSubstationNameFilter(Filter filter) {
 		if (!VarNameCollector.process(filter.getCondition()).contains("name")) {
 			return false;
@@ -1070,6 +1337,11 @@ class LmdbSketchAwareFilterPlacementIT {
 		}
 		return filter.getArg() instanceof BindingSetAssignment bindingSetAssignment
 				&& bindingSetAssignment.getBindingNames().contains("name");
+	}
+
+	private static boolean isMedicalRecordedOnValues(BindingSetAssignment bindingSetAssignment) {
+		return bindingSetAssignment.getBindingNames().contains("date")
+				&& literalValues(bindingSetAssignment, "date").containsAll(List.of("2024-01-01", "2024-02-01"));
 	}
 
 	private static boolean isSubstationNameValues(BindingSetAssignment bindingSetAssignment) {
@@ -1083,6 +1355,9 @@ class LmdbSketchAwareFilterPlacementIT {
 			return null;
 		}
 		IRI predicate = (IRI) statementPattern.getPredicateVar().getValue();
+		if (MEDICAL_RECORDED_ON.equals(predicate)) {
+			return MEDICAL_RECORDED_ON_LABEL;
+		}
 		if (MEDICAL_HANDLED_BY.equals(predicate)) {
 			return MEDICAL_HANDLED_BY_LABEL;
 		}

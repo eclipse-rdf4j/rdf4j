@@ -32,6 +32,8 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private final NativeExecutionPhaseEvent.InputOwner inputPhases;
 	private final NativeResultRow.Schema schema;
 	private final int[] targets;
+	/** The origin facts of the projection's rows: the RDF route stamps them too, so both routes export the same. */
+	private final NativeRowProvenance provenance;
 	private final NativeLogicalResultTransferPlan.AliasProjection aliasProjection;
 	private final Set<String> observedColumns;
 	private final boolean selectedInput;
@@ -64,7 +66,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 		this.base = base;
 		this.context = context;
 		this.closeContext = closeContext;
-		this.lease = closeContext && context != null ? context.retainLease() : null;
+		this.lease = closeContext && context != null ? context.retainInternalLease() : null;
 		this.cancellation = NativeCancellationToken.forSource(source);
 		this.inputPhases = NativeExecutionPhaseEvent.inputOwner(cancellation);
 		this.remainingOffset = Math.max(0L, step.offset);
@@ -75,6 +77,8 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 			targets[index] = indices.computeIfAbsent(step.targetNames[index], ignored -> indices.size());
 		}
 		this.schema = new NativeResultRow.Schema(indices.keySet().toArray(String[]::new));
+		this.provenance = step.projectionOrigin == null ? NativeRowProvenance.EMPTY
+				: step.projectionOrigin.frame(NativeEntryBindings.snapshot(base));
 	}
 
 	@Override
@@ -244,7 +248,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 				cells[targets[index]] = cell;
 			}
 		}
-		return new NativeResultRow(schema, cells);
+		return new NativeResultRow(schema, cells, provenance);
 	}
 
 	@Override

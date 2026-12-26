@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterOptimizer;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -49,9 +51,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+// Pins the planner allowance to counted work so the asserted plan shape does not depend on machine load.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
 public class LmdbNativeQueryExplanationTest {
 	// This class asserts interpreted-strategy internals; the IR kernel rung must stay off so it cannot absorb the
 	// shapes first (plan: plans/lmdb-native-engine/20-kernel-lowering-row.md). Since the interpreted kernel tier
@@ -235,7 +242,17 @@ public class LmdbNativeQueryExplanationTest {
 			assertThat(json).as(text).contains("strategyDecisions", "capturedAtMillis");
 			// a decision record names only the strategies its own point asked; a nested GROUP BY decision appears
 			// when the subquery is dispatched, which the duplicate-insensitive OPTIONAL prune skips entirely
-			if (!body.startsWith("?s a ex:Item OPTIONAL")) {
+			if (body.startsWith("?s a ex:Item MINUS")) {
+				// A MINUS with a sub-select on its right side is sealed (NativeSealedProjection): the right side stays
+				// a
+				// native sub-select whose GROUP BY is enumerated from an adjacency prefix run (group keys without
+				// per-row aggregation). The earlier report read the pattern directly with no NativeGroup at all; the
+				// aggregation node is now part of the report, and the rows are what the ordinary evaluator returns.
+				assertThat(json).as(text)
+						.contains("Pattern(s=?s#", "p=?p#", "o=?o#", "NativeSubquery(", "NativeGroup(",
+								"adjacencyAggregate=true");
+				assertMinusRowsEqualOrdinary();
+			} else if (!body.startsWith("?s a ex:Item OPTIONAL")) {
 				assertThat(json).as(text).contains("GROUP BY");
 			}
 		}
@@ -299,24 +316,46 @@ public class LmdbNativeQueryExplanationTest {
 				.contains("ExactDomainDrive(slot=");
 	}
 
-	@Test
-	public void exactDomainDriveSurvivesMinus() {
+	@ParameterizedTest(name = "retain physical MINUS = {0}")
+	@ValueSource(booleans = { false, true })
+	public void exactDomainDriveSurvivesMinus(boolean physicalMinus) {
 		addItemNames();
+		if (physicalMinus) {
+			// Keep ordinary filter placement but isolate the physical MINUS from the logical NOT EXISTS rewrite.
+			store.getEvaluationStrategyFactory().setOptimizerPipeline(() -> List.of(new FilterOptimizer()));
+		}
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
 			conn.add(vf.createIRI(EX, "item1"), vf.createIRI(EX, "blocked"), vf.createIRI(EX, "reason1"));
+			// With only the four items, one scan of all items or of all names costs less than the domain's two lookups.
+			for (int i = 0; i < 100; i++) {
+				IRI other = vf.createIRI(EX, "other" + i);
+				conn.add(other, RDF.TYPE, vf.createIRI(EX, "Item"));
+				conn.add(other, vf.createIRI(EX, "name"), vf.createLiteral("Other " + i));
+			}
 		}
+		// The filter-only pipeline retains the statement order. Start its left input at the exact domain.
+		String left = physicalMinus ? "?s ex:name ?name ; a ex:Item" : "?s a ex:Item ; ex:name ?name";
 		String query = "PREFIX ex: <" + EX + ">\n"
-				+ "SELECT ?s WHERE { ?s a ex:Item ; ex:name ?name . "
+				+ "SELECT ?s WHERE { " + left + " . "
 				+ "MINUS { ?s ex:blocked ?reason ; ex:name ?name } "
 				+ "FILTER(?name = \"Item 1\" || ?name = \"Item 2\") }";
 
-		String rendered = explain(Explanation.Level.Optimized, query).toString();
-
-		assertThat(rendered)
-				.as("an exact domain above MINUS must still drive the left inverse access")
-				.contains("Minus(")
-				.contains("ExactDomainDrive(slot=");
+		String rendered = explain(Explanation.Level.Telemetry, query).toString();
+		if (physicalMinus) {
+			assertThat(planSection(rendered, "Minus(left=", ", right="))
+					.startsWith("MultiJoin(order=[ExactDomainDrive(slot=?name#");
+		}
+		assertThat(rendered).contains("ExactDomainDrive(slot=?name#")
+				.as("the selected access probes an exact object with the subject unbound")
+				.containsPattern("outcome: SELECTED\\R[^\\r\\n]*\\R"
+						+ "\\h+where: Pattern\\([^\\r\\n]*o=\\?name#\\d+=const\\([^\\r\\n]*\\R"
+						+ "\\h+requestedOrder:[^\\r\\n]*\\R\\h+subject: UNBOUND");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(QueryResults.asList(conn.prepareTupleQuery(query).evaluate()))
+					.extracting(row -> row.getValue("s"))
+					.containsExactly(conn.getValueFactory().createIRI(EX, "item2"));
+		}
 	}
 
 	@Test
@@ -329,9 +368,13 @@ public class LmdbNativeQueryExplanationTest {
 
 		String rendered = explain(Explanation.Level.Optimized, query).toString();
 
+		// The optimizer puts the two names in the place of the filter and marks them as exact values, so the native
+		// compiler folds them into the ?name pattern: one index probe per name leads the inner path, and no row is
+		// read before the domain.
 		assertThat(rendered)
 				.as("a null-rejected OPTIONAL join must become an inner path driven by the exact domain")
-				.contains("ExactDomainDrive(slot=")
+				.containsPattern("MultiJoin\\(order=\\[ExactDomainDrive\\(slot=\\?name#\\d+, arity=2, "
+						+ "access=per-value-index")
 				.doesNotContain("LeftJoin(");
 	}
 
@@ -410,9 +453,8 @@ public class LmdbNativeQueryExplanationTest {
 				.as(optimized.toString())
 				.isTrue();
 		assertThat(optimized.toString())
-				.contains("nativePhysicalPlan=NativeRows(")
-				.contains("MultiJoin(")
-				.contains("GeneralPathPlan");
+				.containsPattern("nativePhysicalPlan=SealedProjection\\(NativeRows\\(arg=Union\\("
+						+ "left=MultiJoin\\(.*, right=GeneralPathPlan\\)");
 
 		Explanation executed = explain(Explanation.Level.Executed, query);
 
@@ -586,15 +628,26 @@ public class LmdbNativeQueryExplanationTest {
 		String rendered = explain(Explanation.Level.Telemetry, query).toString();
 		String accesses = planSection(rendered, "    adjacencyAccess:\n", "    adjacencySIP:\n");
 
-		assertThat(accesses)
+		// The plan names an index for the root scan, so that index competes with the adjacency at its own price. A
+		// probe
+		// has no named index and goes to the adjacency directly.
+		assertThat(accessAttempts(accesses))
 				.as("the root and the four correlated direct probes are reported separately")
-				.contains("bindingValues: exact\nopens: 1")
-				.contains("bindingValues: representative (aggregated by bound/unbound shape)\nopens: 4")
-				.contains("outcome: CANDIDATE\nreason: CANDIDATE_ADJACENCY")
-				.contains("outcome: SELECTED\nreason: SELECTED_ADJACENCY")
-				.doesNotContain("outcome: INELIGIBLE", "source: LMDB");
-		assertThat(accesses.split("outcome: CANDIDATE", -1)).hasSize(3);
-		assertThat(accesses.split("outcome: SELECTED", -1)).hasSize(3);
+				.containsExactly(
+						"IN_MEMORY_ADJACENCY CANDIDATE_ADJACENCY subject=UNBOUND exact opens=1",
+						"LMDB CANDIDATE_LMDB subject=UNBOUND exact opens=1",
+						"LMDB OUTRANKED_LMDB subject=UNBOUND exact opens=1",
+						"IN_MEMORY_ADJACENCY SELECTED_ADJACENCY subject=UNBOUND exact opens=1",
+						"IN_MEMORY_ADJACENCY CANDIDATE_ADJACENCY subject=BOUND "
+								+ "representative (aggregated by bound/unbound shape) opens=4",
+						"IN_MEMORY_ADJACENCY SELECTED_ADJACENCY subject=BOUND "
+								+ "representative (aggregated by bound/unbound shape) opens=4");
+		assertThat(accesses)
+				.contains("reason: CANDIDATE_LMDB[index=posc,", "reason: OUTRANKED_LMDB[winner=ADJACENCY]")
+				.containsPattern("reason: CANDIDATE_ADJACENCY\\[variant=\\d+,direct=true\\]\nwhere: Pattern\\([^\n]*"
+						+ "o=\\?price#")
+				.contains("measurements:\nIN_MEMORY_ADJACENCY:\ncompleted: 5\n")
+				.doesNotContain("outcome: INELIGIBLE");
 	}
 
 	@Test
@@ -948,6 +1001,20 @@ public class LmdbNativeQueryExplanationTest {
 	}
 
 	@Test
+	public void telemetryExplanationCountsExactValuesProbedByTheAdjacencyAggregate() throws Exception {
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT (COUNT(*) AS ?count) WHERE { ?s a ex:Item . FILTER(?s IN (ex:item0, ex:item2)) }";
+
+		Explanation explanation = explain(Explanation.Level.Telemetry, query, "adjacencyAggregate");
+
+		assertThat(explanation.toString())
+				.contains("nativeExecutionPath=adjacencyAggregate")
+				.contains("nativeExactValuesProbesActual=2")
+				.contains("nativeExactValuesMatchedRowsActual=2");
+	}
+
+	@Test
 	public void exactValuesTelemetryExcludesMissingIdsBeforePhysicalProbing() {
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s WHERE { ?s a ex:Item . FILTER(?s IN (ex:item0, ex:missing)) }";
@@ -957,7 +1024,9 @@ public class LmdbNativeQueryExplanationTest {
 		assertThat(explanation.toString())
 				.contains("ExactDomainDrive(slot=")
 				.contains("arity=1")
-				.contains("nativeExactValuesProbesActual=2")
+				// the planner already intersects the finite domain with the stored items, so the absent id never
+				// reaches the probe stage: one physical probe, one match
+				.contains("nativeExactValuesProbesActual=1")
 				.contains("nativeExactValuesMatchedRowsActual=1");
 	}
 
@@ -989,6 +1058,32 @@ public class LmdbNativeQueryExplanationTest {
 		} finally {
 			restoreProperty(previous);
 		}
+	}
+
+	private void assertMinusRowsEqualOrdinary() {
+		String query = "PREFIX ex: <" + EX
+				+ "> SELECT DISTINCT ?s WHERE { ?s a ex:Item MINUS { SELECT ?s (COUNT(?o) AS ?n)"
+				+ " WHERE { ?s ?p ?o FILTER(?s = ex:item0) } GROUP BY ?s } }";
+		java.util.Set<String> nativeRows = subjects(query);
+		String previous = System.getProperty(NATIVE_FLAG);
+		System.setProperty(NATIVE_FLAG, "false");
+		try {
+			assertThat(subjects(query)).as("native rows equal the ordinary evaluator's").isEqualTo(nativeRows);
+		} finally {
+			restoreProperty(previous);
+		}
+		assertThat(nativeRows).hasSize(3);
+	}
+
+	private java.util.Set<String> subjects(String query) {
+		java.util.Set<String> result = new java.util.TreeSet<>();
+		try (SailRepositoryConnection conn = repository.getConnection();
+				var rows = conn.prepareTupleQuery(query).evaluate()) {
+			while (rows.hasNext()) {
+				result.add(rows.next().getValue("s").stringValue());
+			}
+		}
+		return result;
 	}
 
 	private Explanation explain(Explanation.Level level, String query) {
@@ -1059,6 +1154,18 @@ public class LmdbNativeQueryExplanationTest {
 				.anyMatch(child -> hasPlannedMetric(child, metricName, metricValue));
 	}
 
+	/** One line per reported access attempt: source, reason, whether the subject was bound, and the number of opens. */
+	private static List<String> accessAttempts(String accesses) {
+		return Pattern.compile("source: (\\w+)\noutcome: \\w+\nreason: (\\w+)[^\n]*\nwhere: [^\n]*\n"
+				+ "requestedOrder: [^\n]*\nsubject: (\\w+)[^\n]*\npredicate: [^\n]*\nobject: [^\n]*\n"
+				+ "context: [^\n]*\nbindingValues: ([^\n]*)\nopens: (\\d+)\n")
+				.matcher(accesses)
+				.results()
+				.map(match -> match.group(1) + ' ' + match.group(2) + " subject=" + match.group(3) + ' '
+						+ match.group(4) + " opens=" + match.group(5))
+				.toList();
+	}
+
 	private static String planSection(String rendered, String startMarker, String endMarker) {
 		int start = rendered.indexOf(startMarker);
 		assertThat(start).as("missing section %s in:%n%s", startMarker, rendered).isNotNegative();
@@ -1079,4 +1186,5 @@ public class LmdbNativeQueryExplanationTest {
 			System.setProperty(property, previous);
 		}
 	}
+
 }

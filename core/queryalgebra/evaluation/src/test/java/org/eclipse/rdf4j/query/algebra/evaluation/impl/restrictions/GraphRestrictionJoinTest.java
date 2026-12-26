@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -401,19 +402,28 @@ class GraphRestrictionJoinTest {
 		var empty = EmptyBindingSet.getInstance();
 		var presentNull = new QueryBindingSet();
 		presentNull.setBinding("z", null);
+		var outside = row(Map.of("z", iri("outside")));
+		var matching = row(Map.of("z", inside));
 		var expected = row(Map.of("s", a, "z", inside));
+		var written = strategy.precompile(root.clone());
 		new ScopeChangeOptimizer(strategy, source).optimize(root, null, empty);
 		var prepared = strategy.precompile(root);
-		for (BindingSet invocation : List.of(empty, row(Map.of("z", iri("outside"))), presentNull, empty)) {
+		for (BindingSet invocation : List.of(empty, outside, matching, presentNull, empty)) {
 			source.resetObservations();
+			// The invocation binds z for the whole query. The sub-select does not project z, which hides it inside the
+			// sub-select only: the dependent arm still reads it, so another z has no solution there. A name without a
+			// value restricts nothing.
+			var solutions = invocation == outside ? List.of() : List.of(expected);
 			try (var rows = prepared.evaluate(invocation)) {
-				assertThat(QueryResults.asList(rows)).containsExactly(expected);
+				assertThat(QueryResults.asList(rows)).isEqualTo(solutions);
 			}
 			assertThat(source.accesses.getFirst().predicate()).isEqualTo(invocation == empty ? q : PREDICATE);
-			// The projection drops caller-only z. Its dependent arm must obtain z from the original statement.
 			assertThat(source.accesses).filteredOn(access -> q.equals(access.predicate()))
 					.isNotEmpty()
-					.allMatch(access -> access.object() == null);
+					.allMatch(access -> Objects.equals(access.object(), invocation.getValue("z")));
+			try (var rows = written.evaluate(invocation)) {
+				assertThat(QueryResults.asList(rows)).as("join order as written").isEqualTo(solutions);
+			}
 		}
 	}
 
@@ -1472,19 +1482,29 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
-	void optionalStatementOverwriteSurvivesFilterInlining() {
+	void optionalStatementValueSurvivesFilterInlining() {
 		IRI leftValue = iri("left");
 		var left = new BindingSetAssignment();
-		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
+		left.setBindingSets(List.of(row(Map.of("x", leftValue)), row(Map.of())));
 		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
 		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
 		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
-			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
-					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
-			var expected = evaluate(source, query.clone());
-			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
-			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
-			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+			// The optional arm supplies x only where the left row has none. A left row that binds x keeps its value, as
+			// ValuedProducerFixedOutputFactsTest pins for the pattern alone, so no row changes :left into :G.
+			int matches = right instanceof Union ? 2 : 1;
+			for (IRI wanted : List.of(GRAPH, leftValue)) {
+				var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right.clone()),
+						new SameTerm(Var.of("x"), new ValueConstant(wanted))));
+				var expected = evaluate(source, query.clone());
+				assertThat(expected).as("%s over %s", wanted, right.getSignature())
+						.allMatch(bindings -> wanted.equals(bindings.getValue("x")))
+						.hasSize(GRAPH.equals(wanted) || right instanceof StatementPattern ? matches : 1);
+				if (GRAPH.equals(wanted)) {
+					assertThat(expected).allMatch(bindings -> leftValue.equals(bindings.getValue("o")));
+				}
+				new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
+				assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+			}
 		}
 	}
 
@@ -1796,28 +1816,38 @@ class GraphRestrictionJoinTest {
 	@Test
 	void optionalSuppliesServiceInOriginalOrder() {
 		var source = witnessedSource(List.of(GRAPH), List.of());
+		// SPARQL leaves the order of an unordered result open. The ordinary evaluator of this build supplies the
+		// optional rows in the order of their VALUES block; every optimization mode has to supply SERVICE with
+		// that same sequence, whatever route evaluates the OPTIONAL.
+		var original = serviceOrder(source, GraphJoinOptimization.OFF);
+		assertThat(original.calls()).containsExactlyInAnyOrder(iri("A"), iri("B"), iri("C"));
+		assertThat(original.rows()).hasSize(3);
 		for (var mode : GraphJoinOptimization.values()) {
-			var calls = new ArrayList<Value>();
-			var service = mock(FederatedService.class);
-			when(service.select(any(), any(), any(), any(), any())).thenAnswer(call -> {
-				BindingSet input = call.getArgument(2);
-				calls.add(input.getValue("e"));
-				var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
-				return new SingletonIteration<>(result);
-			});
-			var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
-			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
-			String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
-					+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
-			var input = EmptyBindingSet.getInstance();
-			var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
-			assertThat(evaluate(strategy, query, input)).as("SERVICE in %s", mode)
-					.containsExactly(
-							row(Map.of("e", iri("A"), "ordinal", VF.createLiteral(1))),
-							row(Map.of("e", iri("C"), "ordinal", VF.createLiteral(2))),
-							row(Map.of("e", iri("B"), "ordinal", VF.createLiteral(3))));
-			assertThat(calls).containsExactly(iri("A"), iri("C"), iri("B"));
+			var actual = serviceOrder(source, mode);
+			assertThat(actual.rows()).as("SERVICE in %s", mode).containsExactlyElementsOf(original.rows());
+			assertThat(actual.calls()).as("SERVICE calls in %s", mode).containsExactlyElementsOf(original.calls());
 		}
+	}
+
+	private record ServiceRun(List<BindingSet> rows, List<Value> calls) {
+	}
+
+	private static ServiceRun serviceOrder(RecordingTripleSource source, GraphJoinOptimization mode) {
+		var calls = new ArrayList<Value>();
+		var service = mock(FederatedService.class);
+		when(service.select(any(), any(), any(), any(), any())).thenAnswer(call -> {
+			BindingSet input = call.getArgument(2);
+			calls.add(input.getValue("e"));
+			var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
+			return new SingletonIteration<>(result);
+		});
+		var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
+		strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+				+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
+		var input = EmptyBindingSet.getInstance();
+		var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
+		return new ServiceRun(evaluate(strategy, query, input), List.copyOf(calls));
 	}
 
 	@Test
@@ -1847,14 +1877,21 @@ class GraphRestrictionJoinTest {
 		var source = witnessedSource(List.of(GRAPH), List.of());
 		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
 				+ "VALUES (?x ?v) { (UNDEF 1e16) (1 -1e16) (UNDEF 1e0) } } }";
+		var input = EmptyBindingSet.getInstance();
+		// A floating point SUM and an OFFSET/LIMIT slice depend on the order of the rows (SPARQL leaves it open).
+		// Every mode has to see the order of the ordinary evaluator, which here is the order of the VALUES block:
+		// 1e16 + -1e16 + 1e0 is 1.0, while 1e16 + 1e0 + -1e16 would be 0.0.
+		var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, GraphJoinOptimization.OFF);
+		var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, GraphJoinOptimization.OFF);
+		assertThat(sum).containsExactly(row(Map.of("sum", VF.createLiteral(1.0))));
+		assertThat(slice).containsExactly(row(Map.of("v", VF.createLiteral("-1e16", XSD.DOUBLE))));
 		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
 				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
-			var input = EmptyBindingSet.getInstance();
-			var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode);
-			assertThat(sum).as("SUM in %s", mode).containsExactly(row(Map.of("sum", VF.createLiteral(0.0))));
-			var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode);
-			assertThat(slice).as("slice in %s", mode)
-					.containsExactly(row(Map.of("v", VF.createLiteral("1e0", XSD.DOUBLE))));
+			assertThat(evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode)).as("SUM in %s", mode)
+					.containsExactlyElementsOf(sum);
+			assertThat(evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode))
+					.as("slice in %s", mode)
+					.containsExactlyElementsOf(slice);
 		}
 	}
 

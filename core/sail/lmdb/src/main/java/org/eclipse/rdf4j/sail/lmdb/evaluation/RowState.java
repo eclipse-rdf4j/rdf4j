@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -51,6 +52,29 @@ final class RowState implements LmdbNativeSlotReader {
 	final ExactValuesRuntimeMetrics exactValuesMetrics;
 	/** One outcome-only cancellation signal shared by every row, cursor, kernel, and worker in this evaluation. */
 	final NativeCancellationToken cancellation;
+	private IdentityHashMap<RecordingNativeBooleanFilter, Boolean> unqualifiedFilters;
+
+	void noteUnqualifiedFilter(RecordingNativeBooleanFilter filter) {
+		SyntheticValueSource scope = evaluationScope();
+		if (scope == null) {
+			return;
+		}
+		if (unqualifiedFilters == null) {
+			unqualifiedFilters = new IdentityHashMap<>();
+		}
+		if (unqualifiedFilters.put(filter, Boolean.TRUE) == null) {
+			NativeExecutionContext context = scope.executionContext().filterOutcomeOwner();
+			if (filter.attempt != null) {
+				filter.attempt.unqualified(filter, context);
+			} else {
+				NativeFilterLease.Outcome outcome = context.openFilterOutcome(filter);
+				if (outcome != null) {
+					outcome.terminal(0L, 0L, false);
+				}
+			}
+		}
+	}
+
 	final int[] trailSlots;
 	final long[] trailOldValues;
 	/** Summary cells are never encoded in the primitive RDF term-id lane. */
@@ -74,6 +98,12 @@ final class RowState implements LmdbNativeSlotReader {
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
 	boolean terminalKernelOutput;
+	/** Per-evaluation decisions for the at most sixteen bound statement-field shapes of each finite domain. */
+	IdentityHashMap<MultiValuePatternPlan, byte[]> finiteAccessChoices;
+	/** Snapshot-valid shape proof, shared by every bound open of the same statement leaf in this row traversal. */
+	IdentityHashMap<PatternPlan, LmdbNativeFactorAlgebra.FunctionalEndpoints> functionalLeaves;
+	/** Qualified two-scan offers for this invocation's full-bag batch consumers. */
+	IdentityHashMap<SlotPlan, LmdbComposedBatchProgram.BoundPair> independentBatchJoins;
 	int trailSize;
 	long boundMask;
 	/**
@@ -113,7 +143,7 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget),
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
 				NativeCancellationToken.forSource(source));
 	}
 
@@ -124,7 +154,8 @@ final class RowState implements LmdbNativeSlotReader {
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget,
 			NativeCancellationToken cancellation) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget), cancellation);
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
+				cancellation);
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base,
@@ -192,6 +223,9 @@ final class RowState implements LmdbNativeSlotReader {
 		this.demand = original.demand;
 		this.demandRowsConsumed = original.demandRowsConsumed;
 		this.terminalKernelOutput = original.terminalKernelOutput;
+		this.finiteAccessChoices = original.finiteAccessChoices;
+		this.functionalLeaves = original.functionalLeaves;
+		this.independentBatchJoins = original.independentBatchJoins;
 		this.trailSize = original.trailSize;
 		this.boundMask = original.boundMask;
 		this.lexicalInputMask = inputMask;
@@ -508,6 +542,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.demand = demand;
 		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
+		copy.independentBatchJoins = independentBatchJoins;
 		return copy;
 	}
 
@@ -520,7 +555,7 @@ final class RowState implements LmdbNativeSlotReader {
 		if (remaining <= 1L && demand.allowGroupPrefixTrial()) {
 			return NativeRowDemand.FIRST;
 		}
-		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial());
+		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial(), demand.distinctRows());
 	}
 
 	void consumedDemandRow() {
@@ -715,6 +750,49 @@ final class RowState implements LmdbNativeSlotReader {
 			return authority != null && authority.sameRdfTerm(slots[slot], id);
 		}
 		return false;
+	}
+
+	/** Semantic solution compatibility: a present-null mapping has no RDF value constraining a returned term. */
+	boolean bindReturnedTerm(int slot, long id) {
+		requireRdfTerm(slot);
+		if (slots[slot] != LmdbNativeAggregateCompiler.NULL_CONTEXT_ID
+				|| base.getValue(layout.slotName(slot)) != null) {
+			return bindOrCheckTerm(slot, id);
+		}
+		if (slots[slot] == id) {
+			return true;
+		}
+		// Only lexical solution writeback uses this protocol. Pattern/default-context lookup equality and ordinary
+		// bind remain unchanged. The prior null mapping is owned by this mark and is restored by rollback.
+		trailBinding(slot, id);
+		return true;
+	}
+
+	/** A null-valued returned mapping keeps every already-present value or bound summary. */
+	void bindReturnedNull(int slot) {
+		NativeResultCell cell = summaryCell(slot);
+		if (slots[slot] != UNKNOWN || cell != null && cell.state() == NativeResultCell.State.BOUND) {
+			return;
+		}
+		// An absent/error physical cell has no mapping-domain member. Clear that lane through the same trail,
+		// instead of asking it to impersonate RDF or losing its state when the child rolls back.
+		trailBinding(slot, LmdbNativeAggregateCompiler.NULL_CONTEXT_ID);
+	}
+
+	private void trailBinding(int slot, long id) {
+		boolean wasBound = (boundMask & (1L << slot)) != 0L;
+		trailSlots[trailSize] = slot;
+		trailOldValues[trailSize] = slots[slot];
+		if (trailOldCells != null) {
+			trailOldCells[trailSize] = summaryCell(slot);
+		}
+		trailSize++;
+		slots[slot] = id;
+		if (summaryCells != null) {
+			summaryCells[slot] = null;
+		}
+		boundMask |= 1L << slot;
+		view.slotReplaced(wasBound, true);
 	}
 
 	int mark() {
@@ -1028,8 +1106,10 @@ final class ExactValuesRuntimeMetrics {
 		this.target = target;
 	}
 
-	static ExactValuesRuntimeMetrics create(TupleExpr target) {
-		return target != null && target.isRuntimeTelemetryEnabled() ? new ExactValuesRuntimeMetrics(target) : null;
+	static ExactValuesRuntimeMetrics create(TupleExpr target, NativeSlotLayout layout) {
+		return target != null && target.isRuntimeTelemetryEnabled() && layout.mayEmitExactValuesProbes()
+				? new ExactValuesRuntimeMetrics(target)
+				: null;
 	}
 
 	void recordProbes(long count) {
@@ -1403,6 +1483,8 @@ final class CopyBinding {
 	 * context requests that any more.
 	 */
 	boolean setNullOnError = false;
+	/** Actual Extension assignment, rather than a synthetic compatibility copy. RDF-null is an expression error. */
+	boolean assignment;
 
 	CopyBinding(int targetSlot, int sourceSlot, long constant) {
 		this(targetSlot, sourceSlot, constant, null);
@@ -1501,6 +1583,7 @@ final class CopyBinding {
 	CopyBinding withComputed(LmdbNativeCompiledInlineId workerComputed) {
 		CopyBinding rebound = new CopyBinding(targetSlot, -1, UNKNOWN, workerComputed, generatedKeyProof);
 		rebound.setNullOnError = setNullOnError;
+		rebound.assignment = assignment;
 		return rebound;
 	}
 
@@ -1509,6 +1592,7 @@ final class CopyBinding {
 		CopyBinding rebound = new CopyBinding(targetSlot, workerComputedValue, encounterOrderReplaySafe,
 				generatedKeyProof);
 		rebound.setNullOnError = setNullOnError;
+		rebound.assignment = assignment;
 		return rebound;
 	}
 
@@ -1558,7 +1642,8 @@ final class CopyBinding {
 							row.positionMask(targetSlot), row)
 					: UNKNOWN;
 		}
-		return computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+		long value = computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+		return assignment && value == 0L ? UNKNOWN : value;
 	}
 
 	boolean mayReadDictionary() {

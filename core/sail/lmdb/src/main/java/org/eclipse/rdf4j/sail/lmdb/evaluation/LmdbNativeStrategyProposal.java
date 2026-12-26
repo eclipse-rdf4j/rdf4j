@@ -29,7 +29,19 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		T open() throws IOException;
 	}
 
+	@FunctionalInterface
+	interface AttemptOpener<T> {
+		T open(NativeFilterLease filters) throws IOException;
+	}
+
 	final Opener<T> opener;
+	private final AttemptOpener<T> attemptOpener;
+	private NativeFilterLease filterAttempt;
+	private boolean ownsFilterAttempt;
+	private NativeFilterLease filterParent;
+	/** A retryable opening failure awaits the decision owner's disposition. */
+	private Throwable pendingOpenFailure;
+
 	/**
 	 * Work paid before the first row can be emitted — a parallel group's worker startup, a hash join's build sweep.
 	 * Zero for strategies that stream from the first probe.
@@ -65,6 +77,13 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	/** The cost model arrived after an incomplete physical quote and replaces its counts. */
+	private boolean modelsIncompleteWork;
+	private SlotPlan deferredLexicalInput;
+	private boolean completeSourceForecast;
+	double selectedInputObjective = -1d;
+	private boolean scalarProjectedRows;
+	private NativeDistinctStrategy outerDistinct;
 	private boolean globalAggregateOutput;
 	private boolean unpricedSupplement;
 	private boolean workerStartupInWork;
@@ -75,8 +94,8 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 
 	/** Changes only the result carrier; the original opener, quote, dominance and unopened release remain owned. */
 	<R> LmdbNativeStrategyProposal<R> map(Function<? super T, ? extends R> mapper, String mappedTag) {
-		LmdbNativeStrategyProposal<R> result = new LmdbNativeStrategyProposal<>(() -> {
-			T value = open();
+		LmdbNativeStrategyProposal<R> result = new LmdbNativeStrategyProposal<>(filters -> {
+			T value = openInFilterAttempt(filters);
 			if (value == null) {
 				return null;
 			}
@@ -95,6 +114,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.modelsIncompleteWork = modelsIncompleteWork;
+		result.deferredLexicalInput = deferredLexicalInput;
+		result.completeSourceForecast = completeSourceForecast;
+		result.selectedInputObjective = selectedInputObjective;
+		result.scalarProjectedRows = scalarProjectedRows;
+		result.outerDistinct = outerDistinct;
 		result.globalAggregateOutput = globalAggregateOutput;
 		result.unpricedSupplement = unpricedSupplement;
 		result.workerStartupInWork = workerStartupInWork;
@@ -107,6 +132,50 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return result;
 	}
 
+	/** This root adapts each scalar producer row into one BindingSet, independently of its input batch width. */
+	LmdbNativeStrategyProposal<T> withScalarProjectedRows() {
+		scalarProjectedRows = true;
+		return this;
+	}
+
+	boolean hasScalarProjectedRows() {
+		return scalarProjectedRows;
+	}
+
+	LmdbNativeStrategyProposal<T> withOuterDistinct(NativeDistinctStrategy strategy) {
+		outerDistinct = strategy;
+		return this;
+	}
+
+	NativeDistinctStrategy outerDistinct() {
+		return outerDistinct;
+	}
+
+	/** The reducer opens and drains this independently planned subquery. Its own quote prices only consumption. */
+	LmdbNativeStrategyProposal<T> withDeferredLexicalInput(SlotPlan input) {
+		if (input instanceof NativeSubqueryPlan subquery && subquery.physicalInput() == null) {
+			deferredLexicalInput = input;
+		}
+		return this;
+	}
+
+	boolean consumesDeferredLexicalInput(SlotPlan input) {
+		return deferredLexicalInput != null && input == deferredLexicalInput;
+	}
+
+	/** A validated whole-producer expectation replaces the fallback scan; its interval remains advisory. */
+	LmdbNativeStrategyProposal<T> withCompleteSourceForecast(LmdbNativeCostQuote quote) {
+		completeSourceForecast = true;
+		return withCostQuote(quote);
+	}
+
+	LmdbNativeStrategyProposal<T> withSelectedInputObjective(double objective) {
+		// The separately priced producer accounts for the source scan omitted from this reducer's local quote.
+		completeSourceForecast = true;
+		selectedInputObjective = objective;
+		return this;
+	}
+
 	LmdbNativeStrategyProposal<T> withCompletion(LmdbNativeCandidate.Completion selected) {
 		completion = selected;
 		return this;
@@ -117,14 +186,21 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		return this;
 	}
 
-	/** Attaches a fallback feature-count quote for a proposal without an executable physical quote. */
+	/**
+	 * Attaches a fallback feature-count quote for a proposal without an executable physical quote. A model with
+	 * expected work that follows an incomplete physical quote becomes the price; the missing proof still removes its
+	 * ceiling.
+	 */
 	LmdbNativeStrategyProposal<T> withCostQuote(LmdbNativeCostQuote quote) {
 		this.costQuote = quote;
+		modelsIncompleteWork = quote != null && physicalQuote != null && !physicalQuote.workEvidence().isComplete()
+				&& quote != physicalQuote.quote() && quote.hasExpectedWork();
 		return this;
 	}
 
 	void withPartialCostQuote(LmdbNativeCostQuote quote) {
 		physicalQuote = null;
+		modelsIncompleteWork = false;
 		costQuote = quote;
 	}
 
@@ -289,6 +365,36 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	LmdbNativeStrategyProposal(Opener<T> opener, LmdbNativeWork work, LmdbNativeWork startupWork, double estRows,
 			String tag, Runnable releaseIfUnused) {
 		this.opener = opener;
+		this.attemptOpener = null;
+		this.work = work;
+		this.startupWork = startupWork == null ? LmdbNativeWork.ZERO : startupWork;
+		this.estRows = estRows;
+		this.tag = tag;
+		this.releaseIfUnused = releaseIfUnused;
+	}
+
+	LmdbNativeStrategyProposal(AttemptOpener<T> opener, double estCost, String tag) {
+		this(opener, LmdbNativeWork.exact(estCost), tag, () -> {
+		});
+	}
+
+	LmdbNativeStrategyProposal(AttemptOpener<T> opener, double estCost, String tag, Runnable releaseIfUnused) {
+		this(opener, LmdbNativeWork.exact(estCost), tag, releaseIfUnused);
+	}
+
+	LmdbNativeStrategyProposal(AttemptOpener<T> opener, LmdbNativeWork work, String tag, Runnable releaseIfUnused) {
+		this(opener, work, LmdbNativeWork.ZERO, Double.NaN, tag, releaseIfUnused, true);
+	}
+
+	LmdbNativeStrategyProposal(AttemptOpener<T> opener, LmdbNativeWork work, LmdbNativeWork startupWork,
+			double estRows, String tag, Runnable releaseIfUnused) {
+		this(opener, work, startupWork, estRows, tag, releaseIfUnused, true);
+	}
+
+	LmdbNativeStrategyProposal(AttemptOpener<T> opener, LmdbNativeWork work, LmdbNativeWork startupWork,
+			double estRows, String tag, Runnable releaseIfUnused, boolean probeable) {
+		this.opener = null;
+		this.attemptOpener = opener;
 		this.work = work;
 		this.startupWork = startupWork == null ? LmdbNativeWork.ZERO : startupWork;
 		this.estRows = estRows;
@@ -424,6 +530,55 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	}
 
 	synchronized T open() throws IOException {
+		return open(false);
+	}
+
+	/** Leaves a failed private opening intact for the dispatcher's shared retry or terminal cleanup decision. */
+	synchronized T openForDecision() throws IOException {
+		return open(true);
+	}
+
+	private T open(boolean deferFailure) throws IOException {
+		if (closed || opened) {
+			throw new IllegalStateException("strategy proposal already opened or closed");
+		}
+		if (attemptOpener == null) {
+			return openInFilterAttempt(null);
+		}
+		NativeFilterLease filters = new NativeFilterLease(filterParent);
+		filterAttempt = filters;
+		ownsFilterAttempt = true;
+		try {
+			return openInFilterAttempt(filters);
+		} catch (IOException | RuntimeException | Error failure) {
+			if (deferFailure) {
+				pendingOpenFailure = failure;
+				throw failure;
+			}
+			Throwable retained = KernelRuntime.closeResource(() -> filters.abort(failure), failure);
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
+			throw failure;
+		}
+	}
+
+	/** Whether an opened, unselected candidate still owns a filter attempt. */
+	synchronized boolean ownsUnselectedFilterAttempt() {
+		return ownsFilterAttempt && filterAttempt != null && !filterAttempt.isSelected();
+	}
+
+	/** Retires private work after a replacement opens or the caller takes over fallback responsibility. */
+	synchronized void discardUnselectedAttempt() {
+		try {
+			if (ownsUnselectedFilterAttempt()) {
+				filterAttempt.discard();
+			}
+		} finally {
+			pendingOpenFailure = null;
+		}
+	}
+
+	/** An adapter forwards its existing attempt; it does not allocate or own a second lease. */
+	synchronized T openInFilterAttempt(NativeFilterLease filters) throws IOException {
 		if (closed) {
 			throw new IllegalStateException("strategy proposal already closed");
 		}
@@ -431,6 +586,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			throw new IllegalStateException("strategy proposal already opened");
 		}
 		opened = true;
+		if (filterAttempt == null) {
+			filterAttempt = filters;
+		}
 		try {
 			if (parallelReservation != null && !parallelReservation.admit()) {
 				parallelReservation.close();
@@ -439,14 +597,16 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 			if (beforeOpen != null) {
 				beforeOpen.run();
 			}
-			T result = aggregateExecution == null ? opener.open() : aggregateExecution.open(opener);
+			Opener<T> selectedOpener = attemptOpener == null ? opener : () -> attemptOpener.open(filters);
+			T result = aggregateExecution == null ? selectedOpener.open() : aggregateExecution.open(selectedOpener);
 			if (result == null && parallelReservation != null) {
 				parallelReservation.close();
 			}
 			return result;
 		} catch (IOException | RuntimeException | Error failure) {
 			if (parallelReservation != null) {
-				parallelReservation.close();
+				Throwable retained = KernelRuntime.closeResource(parallelReservation, failure);
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
 			}
 			throw failure;
 		}
@@ -460,7 +620,33 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		beforeOpen = hook;
 	}
 
-	/** Releases admission reserved while costing a proposal that the dispatcher did not select. */
+	synchronized LmdbNativeStrategyProposal<T> filterParent(NativeFilterLease parent) {
+		if (opened || closed) {
+			throw new IllegalStateException("native filter parent must be bound before opening");
+		}
+		filterParent = parent;
+		return this;
+	}
+
+	/** Uses the dispatch site's parent unless the proposal already belongs to a nested owner. */
+	synchronized void defaultFilterParent(NativeFilterLease parent) {
+		if (filterParent == null) {
+			filterParent(parent);
+		}
+	}
+
+	synchronized NativeFilterLease filterAttempt() {
+		return filterAttempt;
+	}
+
+	void selected() {
+		NativeFilterLease filters = filterAttempt();
+		if (filters != null) {
+			filters.selected();
+		}
+	}
+
+	/** Unselected opens are discarded only after their cursor/materializer cleanup; old openers retain old behavior. */
 	@Override
 	public synchronized void close() {
 		if (closed) {
@@ -476,16 +662,24 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 				}
 			}
 		}
+		if (ownsFilterAttempt && filterAttempt != null && !filterAttempt.isSelected()) {
+			if (pendingOpenFailure == null) {
+				filterAttempt.discard();
+			} else {
+				filterAttempt.abort(pendingOpenFailure);
+			}
+		}
 	}
 
 	/** Bridges one proposal: its tag is the candidate id and its quotes become feature counts. */
 	static <T> LmdbNativeCandidate<T> candidate(LmdbNativeStrategyProposal<T> proposal) {
 		Ranking ranking = ranking(proposal);
-		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.of(proposal.tag, ranking.quote(),
+		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.<T>of(proposal.tag, ranking.quote(),
 				proposal::open, proposal::close)
 				.withPhysicalEvidence(ranking.evidence())
 				.withCompletion(proposal.completion)
-				.requiring(proposal.accesses.requirements());
+				.requiring(proposal.accesses.requirements())
+				.withProposal(proposal);
 		return proposal.dominates().isEmpty() ? candidate : candidate.dominating(proposal.dominates());
 	}
 
@@ -517,8 +711,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	}
 
 	private static LmdbNativeCostQuote price(LmdbNativeStrategyProposal<?> proposal, NativePhysicalWorkQuote physical) {
-		if (physical == null && proposal.costQuote() != null) {
-			return finishQuote(proposal, proposal.costQuote(), null);
+		if (physical == null && proposal.costQuote() != null
+				|| proposal.modelsIncompleteWork && !proposal.completeSourceForecast) {
+			return finishQuote(proposal, proposal.costQuote(), physical);
 		}
 		LmdbNativeCostQuote execution = physical == null ? proposal.executionWorkQuote() : physical.quote();
 		LmdbNativeCostVector streaming = execution.streaming();
@@ -620,12 +815,12 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 					|| drained.contains(output) && drained.counts().expected(output) == 0D) {
 				quote = quote.withProvenEmptyOutput();
 			}
-			if (!evidence.isComplete()) {
+			if (!evidence.isComplete() && !proposal.completeSourceForecast) {
 				LmdbNativeCostVector.Feature scan = LmdbNativeCostVector.Feature.SCANNED_ROW;
 				LmdbNativeCostVector streaming = quote.streaming();
-				if (!proposal.unpricedSupplement && proposal.costQuote() == physical.quote()
-						&& physical.quote().hasExpectedWork()) {
-					// The executable supplied the cost model. Its missing physical proof widens the bound only.
+				if (!proposal.unpricedSupplement && (proposal.modelsIncompleteWork
+						|| proposal.costQuote() == physical.quote() && physical.quote().hasExpectedWork())) {
+					// A cost model covers this work. The missing physical proof widens the bound only.
 					streaming = streaming.withUnboundedUpper(scan);
 				} else {
 					streaming = streaming.plus(LmdbNativeCostVector.bounds(scan, 0D, Double.NaN,

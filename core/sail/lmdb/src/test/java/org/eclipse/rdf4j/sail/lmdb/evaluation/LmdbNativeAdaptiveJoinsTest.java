@@ -25,7 +25,6 @@ import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLeapfrogJoin.LeapfrogCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLeapfrogJoin.LeapfrogPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.RootMorsels;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.RootPartition;
@@ -66,7 +65,7 @@ class LmdbNativeAdaptiveJoinsTest {
 	void packedTailBalancesAnAlmostEmptyFinalClaim() throws Exception {
 		int roots = 1025;
 		var scan = new ScanRootProducer(new long[roots], null, null, 0, roots);
-		var morsels = new RootMorsels(RootPartition.arrayRange(scan, 0, roots), 1024, false);
+		var morsels = new RootMorsels(RootPartition.arrayRange(null, scan, 0, roots), 1024, false);
 		List<Long> cuts = new ArrayList<>();
 		for (RootMorsels.Claim claim; (claim = morsels.claimWithOrdinal(null)) != null;) {
 			cuts.add(claim.from());
@@ -131,7 +130,7 @@ class LmdbNativeAdaptiveJoinsTest {
 			var plan = new LeapfrogPlan(edges);
 			var result = new ArrayList<Long>();
 			long runs = LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get();
-			try (var cursor = new LeapfrogCursor(plan, state)) {
+			try (var cursor = (FactorizedRowCursor) plan.open(state)) {
 				while (cursor.next()) {
 					assertThat(state.slots[0]).isEqualTo(1L);
 					assertThat(state.slots[2]).isEqualTo(state.slots[1] + 90L);

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.LEFTJOIN_REPLAY_ENABLED;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.LEFTJOIN_REPLAY_MATERIALIZATIONS;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
@@ -44,6 +45,9 @@ final class LeftJoinPlan implements SlotPlan {
 	final boolean lexicalHashKeys;
 	/** Optional variables removed from a non-well-designed OPTIONAL's dynamic entry frame. */
 	final int[] lexicalProblemSlots;
+	/** Evaluated on each compatible merged pair, outside independent right-operand materialization. */
+	final NativeBooleanFilter lexicalCondition;
+	final long lexicalConditionMask;
 
 	LeftJoinPlan(SlotPlan left, SlotPlan right) {
 		this(left, right, null, false, null);
@@ -59,12 +63,24 @@ final class LeftJoinPlan implements SlotPlan {
 
 	LeftJoinPlan(SlotPlan left, SlotPlan right, int[] lexicalSharedSlots, boolean lexicalHashKeys,
 			int[] lexicalProblemSlots) {
+		this(left, right, lexicalSharedSlots, lexicalHashKeys, lexicalProblemSlots, null, 0L);
+	}
+
+	LeftJoinPlan(SlotPlan left, SlotPlan right, int[] lexicalSharedSlots, boolean lexicalHashKeys,
+			int[] lexicalProblemSlots, NativeBooleanFilter lexicalCondition, long lexicalConditionMask) {
 		this.left = left;
 		this.right = right;
 		this.producedMask = left.producedMask() | right.producedMask();
 		this.lexicalSharedSlots = lexicalSharedSlots;
 		this.lexicalHashKeys = lexicalHashKeys;
 		this.lexicalProblemSlots = lexicalProblemSlots;
+		this.lexicalCondition = lexicalCondition;
+		this.lexicalConditionMask = lexicalConditionMask;
+	}
+
+	LeftJoinPlan withChildren(SlotPlan left, SlotPlan right) {
+		return new LeftJoinPlan(left, right, lexicalSharedSlots, lexicalHashKeys, lexicalProblemSlots,
+				lexicalCondition, lexicalConditionMask);
 	}
 
 	/** Dynamic problem bindings are hidden from the left arm, except explicit correlated scope inputs. */
@@ -172,8 +188,13 @@ final class LeftJoinPlan implements SlotPlan {
 			return new LexicalFrameLeftJoinCursor(left, right, lexicalProblemSlots, row);
 		}
 		if (lexicalSharedSlots != null) {
-			return new LexicalLeftJoinCursor(left, right, lexicalSharedSlots, row);
+			return new LexicalLeftJoinCursor(left, right, lexicalSharedSlots, lexicalCondition, row);
 		}
+		return openRows(left, row);
+	}
+
+	/** The row cursor of an OPTIONAL without a lexical boundary, over {@code left} opened as it opens itself. */
+	RowCursor openRows(SlotPlan left, RowState row) throws IOException {
 		JoinSweepEstimates estimates = JoinSweepEstimates.forPlans(left, right, row);
 		RowCursor leftCursor = left.open(row);
 		try {
@@ -410,9 +431,17 @@ final class LexicalLeftJoinCursor implements RowCursor {
 	private boolean closed;
 	private Throwable terminalFailure;
 	private int pollTick;
+	private final NativeBooleanFilter condition;
+	private final NativeScalarFilterAttempt scalarFilterAttempt;
+	private long scalarFilterCalls;
 
 	LexicalLeftJoinCursor(SlotPlan leftPlan, SlotPlan rightPlan, int[] sharedSlots, RowState row)
 			throws IOException {
+		this(leftPlan, rightPlan, sharedSlots, null, row);
+	}
+
+	LexicalLeftJoinCursor(SlotPlan leftPlan, SlotPlan rightPlan, int[] sharedSlots,
+			NativeBooleanFilter condition, RowState row) throws IOException {
 		this.row = row;
 		this.sharedSlots = sharedSlots;
 		NativeSubqueryPlan subquery = rightPlan instanceof NativeGraphPlan graph ? graph.replayPlan(row)
@@ -436,6 +465,8 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			closeSuppressing(rightRows, failure);
 			throw failure;
 		}
+		this.scalarFilterAttempt = row.scalarFilterAttempt;
+		this.condition = condition == null ? null : NativeFilterLease.openInput(condition, row, this);
 	}
 
 	private NativeResultReplay materializeRight(SlotPlan rightPlan) throws IOException {
@@ -466,10 +497,13 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					for (int i = 0; i < rightSlots.length; i++) {
 						int slot = rightSlots[i];
 						NativeResultCell summary = row.summaryCell(slot);
+						// An occupied null marker has no RDF term but is a member of the mapping domain.
 						cells[i] = summary != null ? summary
 								: row.slots[slot] == UNKNOWN
 										? NativeResultCell.unbound()
-										: NativeResultCell.term(term(row.slots[slot]));
+										: row.slots[slot] == NULL_CONTEXT_ID
+												? NativeResultCell.presentNull()
+												: NativeResultCell.term(term(row.slots[slot]));
 					}
 					materialized.append(new NativeResultRow(schema, cells));
 				}
@@ -502,8 +536,11 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					while ((values = right.next()) != null) {
 						check();
 						if (sharedKeyMatches(values) && bindRight(values)) {
-							matchedLeft = true;
-							return true;
+							if (acceptCondition()) {
+								matchedLeft = true;
+								return true;
+							}
+							releaseRight();
 						}
 					}
 					check();
@@ -517,6 +554,9 @@ final class LexicalLeftJoinCursor implements RowCursor {
 				boolean next = left.next();
 				check();
 				if (!next) {
+					if (condition != null && !row.cancellation.isCancellationRequested()) {
+						condition.inputExhausted();
+					}
 					close();
 					return false;
 				}
@@ -536,6 +576,26 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		LmdbNativeProbeDeadline.poll(++pollTick);
 	}
 
+	private boolean acceptCondition() {
+		if (condition == null) {
+			return true;
+		}
+		if (left instanceof FactorizedRowCursor factorized && factorized.multiplicity() != 1L) {
+			condition.incompleteInput();
+		}
+		RowCursor previous = row.expressionProducer;
+		row.expressionProducer = this;
+		try {
+			if (scalarFilterAttempt != null) {
+				scalarFilterCalls++;
+			}
+			// compileBoolean supplies SPARQL EBV/error rejection, as for the ordinary OPTIONAL arm.
+			return condition.accept(row);
+		} finally {
+			row.expressionProducer = previous;
+		}
+	}
+
 	private boolean sharedKeyMatches(NativeResultRow rightValues) {
 		for (int sharedSlot : sharedSlots) {
 			row.requireRdfTerm(sharedSlot);
@@ -546,6 +606,10 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			}
 			if (leftValue == UNKNOWN || rightValue.state() != NativeResultCell.State.BOUND) {
 				// an unbound shared attribute is compatible with every value on the other side
+				continue;
+			}
+			if (leftValue == NULL_CONTEXT_ID) {
+				// A null-valued mapping has no RDF value to conflict with; bindRight replaces it.
 				continue;
 			}
 			if (!term(leftValue).equals(rightValue.value())) {
@@ -571,12 +635,15 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		for (int i = 0; i < rightSlots.length; i++) {
 			int slot = rightSlots[i];
 			NativeResultCell value = values.cell(i);
+			// A right null is never installed: the ordinary merge omits a right-only null, and a left null is
+			// already present.
 			if (value.kind() == NativeResultCell.Kind.LEXICAL_SUMMARY) {
 				row.bindSummary(slot, value);
 			} else if (value.state() == NativeResultCell.State.BOUND) {
 				row.requireRdfTerm(slot);
-				if (row.slots[slot] != UNKNOWN) {
-					if (!term(row.slots[slot]).equals(value.value())) {
+				long current = row.slots[slot];
+				if (current != UNKNOWN && current != NULL_CONTEXT_ID) {
+					if (!term(current).equals(value.value())) {
 						row.rollback(mark);
 						activeMark = -1;
 						return false;
@@ -588,7 +655,13 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					if (id == UNKNOWN) {
 						throw new QueryEvaluationException("Replayed RDF term has no native term authority");
 					}
-					row.bind(slot, id);
+					if (current == UNKNOWN) {
+						row.bind(slot, id);
+					} else if (!row.bindReturnedTerm(slot, id)) {
+						row.rollback(mark);
+						activeMark = -1;
+						return false;
+					}
 				}
 			}
 		}
@@ -621,6 +694,17 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		right = null;
 		failure = KernelRuntime.closeResource(rightRows, failure);
 		failure = KernelRuntime.closeResource(left, failure);
+		if (condition != null) {
+			if (failure != null || terminalFailure != null) {
+				failure = KernelRuntime.closeResource(condition::incompleteInput, failure);
+			}
+			failure = KernelRuntime.closeResource(condition::close, failure);
+		}
+		if (scalarFilterAttempt != null && scalarFilterCalls != 0L) {
+			long calls = scalarFilterCalls;
+			failure = KernelRuntime.closeResource(() -> scalarFilterAttempt.record(calls), failure);
+			scalarFilterCalls = 0L;
+		}
 		if (failure != null) {
 			if (terminalFailure == null) {
 				terminalFailure = failure;
@@ -649,6 +733,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	boolean patternRightActive;
 	LmdbAdaptiveLongArray patternBatchMemory;
 	int patternBatchCapacityRows;
+	int patternPageRows;
 	int patternBatchRows;
 	int patternBatchPosition;
 	int patternScalarRows;
@@ -838,7 +923,11 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 			if (patternBatchMemory != null) {
 				long[] patternBatch = patternBatchMemory.values();
 				if (patternBatchPosition >= patternBatchRows) {
-					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
+					int previousRows = patternBatchRows;
+					patternBatchRows = patternCursor.fill(patternBatch, patternPageRows);
+					if (previousRows > 0 && patternBatchRows > 0) {
+						patternPageRows = JoinCursor.nextPatternPage(patternPageRows, patternBatchCapacityRows);
+					}
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
 						return false;
@@ -876,6 +965,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 		}
 		patternBatchMemory = memory;
 		patternBatchCapacityRows = rows;
+		patternPageRows = JoinCursor.firstPatternPage(row, rows);
 	}
 
 	private boolean bindPattern(long[] quad, int offset) {

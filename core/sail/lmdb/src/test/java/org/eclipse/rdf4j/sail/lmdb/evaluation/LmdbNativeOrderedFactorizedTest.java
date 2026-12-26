@@ -128,6 +128,7 @@ public class LmdbNativeOrderedFactorizedTest {
 
 		assertThat(NativeRowsStep.ORDERED_FACTORIZED_TOPK.get())
 				.as("ORDER BY + LIMIT over a factorized plan should keep a bounded heap of flat rows")
+				.withFailMessage(() -> sortExplanation(query))
 				.isGreaterThan(topKBefore);
 	}
 
@@ -426,6 +427,7 @@ public class LmdbNativeOrderedFactorizedTest {
 
 		assertThat(NativeRowsStep.ORDERED_FACTORIZED_TOPK.get())
 				.as("multiple projected enum branches should expand from the retained top-K slots")
+				.withFailMessage(() -> sortExplanation(query))
 				.isGreaterThan(topKBefore);
 	}
 
@@ -567,7 +569,8 @@ public class LmdbNativeOrderedFactorizedTest {
 	}
 
 	@Test
-	public void topKReplacementChurnKeepsFactorizedStrategyEngaged(@TempDir File churnDir) {
+	public void topKReplacementChurnKeepsFactorizedStrategyEngaged(@TempDir File churnDir,
+			org.junit.jupiter.api.TestReporter reporter) {
 		final int ranks = 512;
 		final int enumRows = 513;
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
@@ -610,6 +613,7 @@ public class LmdbNativeOrderedFactorizedTest {
 			}
 			long topKBefore = NativeRowsStep.ORDERED_FACTORIZED_TOPK.get();
 			long replacementsBefore = topKReplacements();
+			long headersBefore = NativeSortBuffer.TOP_K_CANDIDATES.get();
 			List<BindingSet> result;
 			try (SailRepositoryConnection conn = churn.getConnection()) {
 				SailTupleQuery forced = (SailTupleQuery) conn.prepareTupleQuery(query);
@@ -630,6 +634,17 @@ public class LmdbNativeOrderedFactorizedTest {
 			assertThat(topKReplacements())
 					.as("the committed K=1 attempt must report every improving row after the initial admission")
 					.isEqualTo(replacementsBefore + ranks - 1L);
+			long headers = NativeSortBuffer.TOP_K_CANDIDATES.get() - headersBefore;
+			long enumeratedBefore = NativeSortBuffer.TOP_K_CANDIDATES.get();
+			try (var conn = churn.getConnection()) {
+				var ordinary = (SailTupleQuery) conn.prepareTupleQuery(query);
+				ordinary.setForcedLmdbExecutionStrategy(LmdbNativeSortPlanning.TOP_K);
+				assertThat(canonicalize(QueryResults.asList(ordinary.evaluate()))).containsExactlyElementsOf(generic);
+			}
+			long expanded = NativeSortBuffer.TOP_K_CANDIDATES.get() - enumeratedBefore;
+			assertThat(headers).as("compressed prefixes submitted to the selected heap").isEqualTo(ranks);
+			assertThat(expanded).as("expanded rows submitted to the ordinary heap").isEqualTo((long) ranks * enumRows);
+			reporter.publishEntry("matched ordered heap inputs", "factorized=" + headers + ", ordinary=" + expanded);
 		} finally {
 			churn.shutDown();
 			if (previousParallel == null) {
@@ -652,6 +667,50 @@ public class LmdbNativeOrderedFactorizedTest {
 		assertThat(NativeRowsStep.ORDERED_FACTORIZED_SORTS.get())
 				.as("COUNT-branch multiplicity should ride the flat sort")
 				.isGreaterThan(sortsBefore);
+	}
+
+	@Test
+	void sealedOrderedPrefixInterleavesEqualKeysAcrossGraphExpansions() {
+		try (var connection = repository().getConnection()) {
+			var vf = connection.getValueFactory();
+			var rank = vf.createIRI(EX, "tieRank");
+			var candidate = vf.createIRI(EX, "tieComponent");
+			var graph = vf.createIRI(EX, "tieGraph");
+			connection.add(vf.createIRI(EX, "zSubject"), rank, vf.createLiteral(1));
+			connection.add(vf.createIRI(EX, "aSubject"), rank, vf.createLiteral(1));
+			for (String id : List.of("c", "a", "b")) {
+				connection.add(vf.createIRI(EX, id), candidate, vf.createIRI(EX, "part"), graph);
+			}
+			String sparql = "PREFIX ex: <" + EX + "> SELECT ?a ?s ?rank ?g WHERE { ?s ex:tieRank ?rank . "
+					+ "GRAPH ?g { ?a ex:tieComponent ex:part } } ORDER BY ?rank OFFSET 1 LIMIT 3";
+			List<String> expected = genericRows(sparql);
+			assertThat(expected).hasSize(3);
+			var forced = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+			forced.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K);
+			long runs = NativeRowsStep.ORDERED_FACTORIZED_TOPK.get();
+			assertThat(canonicalize(QueryResults.asList(forced.evaluate()))).containsExactlyElementsOf(expected);
+			assertThat(NativeRowsStep.ORDERED_FACTORIZED_TOPK.get()).isGreaterThan(runs);
+		}
+	}
+
+	@Test
+	void finiteWindowBeyondPackedHeapCapacityOffersCompleteFactorizedSort() {
+		String query = "PREFIX ex: <" + EX + "> SELECT ?s ?y WHERE { ?s ex:p1 ?x . ?x ex:p2 ?y . "
+				+ "?y ex:p3 ?z } ORDER BY ?y ?s OFFSET 3 LIMIT " + (Integer.MAX_VALUE - 4L);
+		List<String> expected = genericRows(query);
+		try (var connection = repository.getConnection()) {
+			var queryWithOrder = (SailTupleQuery) connection.prepareTupleQuery(query);
+			var offers = KernelExecutionTestAccess
+					.eligibleStrategies(queryWithOrder.explain(Explanation.Level.Optimized)
+							.toGenericPlanNode());
+			assertThat(offers).contains(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT)
+					.doesNotContain(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K);
+			queryWithOrder.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT);
+			long sorts = NativeRowsStep.ORDERED_FACTORIZED_SORTS.get();
+			assertThat(canonicalize(QueryResults.asList(queryWithOrder.evaluate())))
+					.containsExactlyElementsOf(expected);
+			assertThat(NativeRowsStep.ORDERED_FACTORIZED_SORTS.get()).isGreaterThan(sorts);
+		}
 	}
 
 	@Test
@@ -863,6 +922,12 @@ public class LmdbNativeOrderedFactorizedTest {
 						.isGreaterThanOrEqualTo(previousKey);
 			}
 			previousKey = key.toString();
+		}
+	}
+
+	private String sortExplanation(String query) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			return connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 		}
 	}
 

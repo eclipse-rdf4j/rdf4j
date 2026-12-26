@@ -1,0 +1,50 @@
+RED before the lazy top-K (NativeLazyTopK delegates to the heap), 2026-11-21
+Command: runtest.sh <repo> NativeLazyTopKTest
+Report: /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/build-main-tree/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports/org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest.txt
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest
+-------------------------------------------------------------------------------
+Tests run: 6, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.313 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest.inputSortedAgainstTheOrderDoesNotCompareValuesWhileReading -- Time elapsed: 0.008 s <<< FAILURE!
+java.lang.AssertionError: 
+[complete comparisons while reading 10,000 rows whose first key decides all but the last band] 
+Expecting actual:
+  86057L
+to be less than:
+  1000L 
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest.inputSortedAgainstTheOrderDoesNotCompareValuesWhileReading(NativeLazyTopKTest.java:194)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest.theTieOrderOfASingleKeyIsLeftToTheEndToo -- Time elapsed: 0.004 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting actual:
+  12652L
+to be less than:
+  1000L 
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest.theTieOrderOfASingleKeyIsLeftToTheEndToo(NativeLazyTopKTest.java:209)
+
+
+GREEN after the lazy top-K (2026-11-21)
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest
+-------------------------------------------------------------------------------
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.172 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLazyTopKTest
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLazyTopKQueryTest
+-------------------------------------------------------------------------------
+Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.651 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLazyTopKQueryTest
+
+Mutations (each alone, NativeLazyTopKTest + LmdbNativeLazyTopKQueryTest; all caught):
+MUTATION payload does not follow a moved row: Tests run: 16, Failures: 10, Errors: 0, Skipped: 0
+MUTATION a row that ties on the leading keys is rejected: Tests run: 16, Failures: 4, Errors: 0, Skipped: 0
+MUTATION the band is cut without the complete comparator: Tests run: 16, Failures: 13, Errors: 0, Skipped: 0
+MUTATION the K-th row is compared although its band was displaced: Tests run: 16, Failures: 0, Errors: 6, Skipped: 0
+MUTATION a band never gets more room: Tests run: 16, Failures: 1, Errors: 0, Skipped: 0
+MUTATION the final reduction keeps the whole band: Tests run: 16, Failures: 5, Errors: 0, Skipped: 0
+MUTATION the budget refusal is ignored for the index: Tests run: 16, Failures: 1, Errors: 0, Skipped: 0
+MUTATION the prefix does not shrink for a key that needs its value: Tests run: 6, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.212 s 
+
+Selection: 74 classes, 904 cases (ordered-sort, arbiter, adjacency): 1 green->red vs res_W6,
+LmdbNativeAliasJoinEncounterOrderTest.correlatedMemoAggregateStrategyDiagnosticIncludesForcedSerialIr,
+a known flake: red in 1 of 3 reruns alone (also seen red once on 2026-11-20 before this change).
+Selection 2: 28 classes, 663 cases (top-K, arbiter, probe-deadline users): 0 green->red.

@@ -1,0 +1,138 @@
+18:46:12,182 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+18:46:12,183 |-INFO in ch.qos.logback.classic.util.ContextInitializer@efde75f - No custom configurators were discovered as a service.
+18:46:12,183 |-INFO in ch.qos.logback.classic.util.ContextInitializer@efde75f - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:46:12,183 |-INFO in ch.qos.logback.classic.util.ContextInitializer@efde75f - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:46:12,184 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/upstream-main-merge-20261202/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+18:46:12,204 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+18:46:12,204 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+18:46:12,222 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+18:46:12,225 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@16ecee1 - No contradictions in caller extraction instruction were detected
+18:46:12,225 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+18:46:12,225 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+18:46:12,227 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+18:46:12,238 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+18:46:12,238 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+18:46:12,238 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+18:46:12,239 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+18:46:12,239 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+18:46:12,239 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@3b220bcb - End of configuration.
+18:46:12,240 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@2b95e48b - Registering current configuration as safe fallback point
+18:46:12,241 |-INFO in ch.qos.logback.classic.util.ContextInitializer@efde75f - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 57 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+PROBE MemoryStore QueryRoot Slice (limit=1) [[s=urn:s;predp=urn:p;t=urn:o;predsupplies=urn:supplies;extra=urn:o]]
+PROBE MemoryStore QueryRoot Join [[predp=urn:p;x=urn:o;s=urn:s;t=urn:o;predsupplies=urn:supplies]]
+PROBE parsed LIMIT MemoryStore [[s=urn:s;t=urn:o;extra=urn:o]]
+PROBE EBV MemoryStore RAND()<0 || "false" [[s=urn:s]]
+PROBE EBV MemoryStore RAND()<0 || 2 [[s=urn:s]]
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+PROBE LmdbStore QueryRoot Slice (limit=1) [[s=urn:s;predp=urn:p;t=urn:o]]
+PROBE LmdbStore QueryRoot Join []
+PROBE parsed LIMIT LmdbStore [[s=urn:s;t=urn:o;extra=urn:o]]
+PROBE EBV LmdbStore RAND()<0 || "false" []
+PROBE ERR EBV LmdbStore java.lang.IllegalArgumentException: malformed value
+java.lang.IllegalArgumentException: malformed value
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.lambda$value$0(AbstractLiteral.java:125)
+	at java.base/java.util.Optional.orElseThrow(Optional.java:407)
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.value(AbstractLiteral.java:125)
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.booleanValue(AbstractLiteral.java:135)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.booleanConstant(LmdbBoundSimplifierOptimizer.java:198)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.simplifyOr(LmdbBoundSimplifierOptimizer.java:180)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.simplify(LmdbBoundSimplifierOptimizer.java:114)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer$BoundSimplifierVisitor.meet(LmdbBoundSimplifierOptimizer.java:92)
+	at org.eclipse.rdf4j.query.algebra.Filter.visit(Filter.java:109)
+	at org.eclipse.rdf4j.query.algebra.UnaryTupleOperator.visitChildren(UnaryTupleOperator.java:72)
+	at org.eclipse.rdf4j.query.algebra.Projection.visitChildren(Projection.java:95)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetNode(AbstractQueryModelVisitor.java:629)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetUnaryTupleOperator(AbstractQueryModelVisitor.java:649)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meet(AbstractQueryModelVisitor.java:452)
+	at org.eclipse.rdf4j.query.algebra.Projection.visit(Projection.java:89)
+	at org.eclipse.rdf4j.query.algebra.UnaryTupleOperator.visitChildren(UnaryTupleOperator.java:72)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetNode(AbstractQueryModelVisitor.java:629)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meet(AbstractQueryModelVisitor.java:467)
+	at org.eclipse.rdf4j.query.algebra.QueryRoot.visit(QueryRoot.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.optimize(LmdbBoundSimplifierOptimizer.java:55)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.prepareRequestBoundInput(LmdbQueryOptimizerPipeline.java:457)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.lambda$computePlan$0(LmdbQueryOptimizerPipeline.java:360)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPlanningReadLog.recordSlice(LmdbPlanningReadLog.java:469)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.computePlan(LmdbQueryOptimizerPipeline.java:359)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.lambda$optimize$1(LmdbQueryOptimizerPipeline.java:218)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPipelinePlanCache.compute(LmdbPipelinePlanCache.java:504)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPipelinePlanCache.getOrComputePlan(LmdbPipelinePlanCache.java:324)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.optimize(LmdbQueryOptimizerPipeline.java:217)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy.lambda$optimize$0(LmdbEvaluationStrategy.java:148)
+	at org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy.optimizeWithBNodePreflight(DefaultEvaluationStrategy.java:621)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy.optimize(LmdbEvaluationStrategy.java:147)
+	at org.eclipse.rdf4j.sail.base.SailSourceConnection.evaluateInternal(SailSourceConnection.java:321)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openEvaluation(LmdbStoreConnection.java:1165)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.lambda$evaluateInternal$0(LmdbStoreConnection.java:1119)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openReplayPlan(LmdbStoreConnection.java:1599)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openReplayPlan(LmdbStoreConnection.java:1550)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.evaluateInternal(LmdbStoreConnection.java:1133)
+	at org.eclipse.rdf4j.sail.helpers.AbstractSailConnection.evaluate(AbstractSailConnection.java:884)
+	at org.eclipse.rdf4j.repository.sail.SailTupleQuery.evaluate(SailTupleQuery.java:66)
+	at AlgebraWitness.main(AlgebraWitness.java:33)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:583)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.execute(SourceLauncher.java:268)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.run(SourceLauncher.java:139)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.main(SourceLauncher.java:77)
+PROBE LmdbStore QueryRoot Slice (limit=1) [[predp=urn:p;t=urn:o;s=urn:s]]
+PROBE LmdbStore QueryRoot Join []
+PROBE parsed LIMIT LmdbStore [[s=urn:s;t=urn:o;extra=urn:o]]
+PROBE EBV LmdbStore RAND()<0 || "false" []
+PROBE ERR EBV LmdbStore java.lang.IllegalArgumentException: malformed value
+java.lang.IllegalArgumentException: malformed value
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.lambda$value$0(AbstractLiteral.java:125)
+	at java.base/java.util.Optional.orElseThrow(Optional.java:407)
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.value(AbstractLiteral.java:125)
+	at org.eclipse.rdf4j.model.base.AbstractLiteral.booleanValue(AbstractLiteral.java:135)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.booleanConstant(LmdbBoundSimplifierOptimizer.java:198)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.simplifyOr(LmdbBoundSimplifierOptimizer.java:180)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.simplify(LmdbBoundSimplifierOptimizer.java:114)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer$BoundSimplifierVisitor.meet(LmdbBoundSimplifierOptimizer.java:92)
+	at org.eclipse.rdf4j.query.algebra.Filter.visit(Filter.java:109)
+	at org.eclipse.rdf4j.query.algebra.UnaryTupleOperator.visitChildren(UnaryTupleOperator.java:72)
+	at org.eclipse.rdf4j.query.algebra.Projection.visitChildren(Projection.java:95)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetNode(AbstractQueryModelVisitor.java:629)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetUnaryTupleOperator(AbstractQueryModelVisitor.java:649)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meet(AbstractQueryModelVisitor.java:452)
+	at org.eclipse.rdf4j.query.algebra.Projection.visit(Projection.java:89)
+	at org.eclipse.rdf4j.query.algebra.UnaryTupleOperator.visitChildren(UnaryTupleOperator.java:72)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meetNode(AbstractQueryModelVisitor.java:629)
+	at org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor.meet(AbstractQueryModelVisitor.java:467)
+	at org.eclipse.rdf4j.query.algebra.QueryRoot.visit(QueryRoot.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbBoundSimplifierOptimizer.optimize(LmdbBoundSimplifierOptimizer.java:55)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.prepareRequestBoundInput(LmdbQueryOptimizerPipeline.java:457)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.lambda$computePlan$0(LmdbQueryOptimizerPipeline.java:360)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPlanningReadLog.recordSlice(LmdbPlanningReadLog.java:469)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.computePlan(LmdbQueryOptimizerPipeline.java:359)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.lambda$optimize$1(LmdbQueryOptimizerPipeline.java:218)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPipelinePlanCache.compute(LmdbPipelinePlanCache.java:504)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPipelinePlanCache.getOrComputePlan(LmdbPipelinePlanCache.java:324)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbQueryOptimizerPipeline.optimize(LmdbQueryOptimizerPipeline.java:217)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy.lambda$optimize$0(LmdbEvaluationStrategy.java:148)
+	at org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy.optimizeWithBNodePreflight(DefaultEvaluationStrategy.java:621)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy.optimize(LmdbEvaluationStrategy.java:147)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.lambda$optimize$1(LmdbNativeEvaluationStrategy.java:156)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.withValuePositions(LmdbNativeEvaluationStrategy.java:112)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.lambda$optimize$0(LmdbNativeEvaluationStrategy.java:156)
+	at org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.withPreparedQuerySafetySnapshot(QueryEvaluationUtility.java:351)
+	at org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy.withPreparedTupleExpr(DefaultEvaluationStrategy.java:507)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.optimize(LmdbNativeEvaluationStrategy.java:148)
+	at org.eclipse.rdf4j.sail.base.SailSourceConnection.evaluateInternal(SailSourceConnection.java:321)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openEvaluation(LmdbStoreConnection.java:1165)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.lambda$evaluateInternal$0(LmdbStoreConnection.java:1119)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openReplayPlan(LmdbStoreConnection.java:1599)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.openReplayPlan(LmdbStoreConnection.java:1550)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection.evaluateInternal(LmdbStoreConnection.java:1133)
+	at org.eclipse.rdf4j.sail.helpers.AbstractSailConnection.evaluate(AbstractSailConnection.java:884)
+	at org.eclipse.rdf4j.repository.sail.SailTupleQuery.evaluate(SailTupleQuery.java:66)
+	at AlgebraWitness.main(AlgebraWitness.java:33)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:104)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:583)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.execute(SourceLauncher.java:268)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.run(SourceLauncher.java:139)
+	at jdk.compiler/com.sun.tools.javac.launcher.SourceLauncher.main(SourceLauncher.java:77)

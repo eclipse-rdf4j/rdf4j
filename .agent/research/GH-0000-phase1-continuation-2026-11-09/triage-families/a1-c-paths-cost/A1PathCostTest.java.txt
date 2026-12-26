@@ -1,0 +1,144 @@
+package org.eclipse.rdf4j.sail.lmdb;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+class A1PathCostTest {
+	static final String EX = "http://example.com/";
+	static final String OUT = "/private/tmp/rdf4j-phase1-continue-20261109-2OK1vQjv/triage-families/a1/c-paths-cost/results.tsv";
+
+	@TempDir
+	File dir1;
+	@TempDir
+	File dir2;
+
+	static SailRepository open(File dir) {
+		SailRepository r = new SailRepository(new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true).setDirectAdjacencyEnabled(true)));
+		r.init();
+		return r;
+	}
+
+	/** Deterministic tree: node i's children get consecutive ids; fan-out varies 1..4 by id. Returns last node id. */
+	static int load(SailRepository repo, int edges, boolean withQ) throws Exception {
+		try (SailRepositoryConnection c = repo.getConnection()) {
+			ValueFactory vf = c.getValueFactory();
+			IRI p = vf.createIRI(EX, "p");
+			IRI q = vf.createIRI(EX, "q");
+			c.begin();
+			int next = 1;
+			int added = 0;
+			for (int parent = 0; added < edges; parent++) {
+				int fan = 1 + (int) ((parent * 2654435761L >>> 7) % 4);
+				for (int k = 0; k < fan && added < edges; k++) {
+					c.add(vf.createIRI(EX, "n" + parent), p, vf.createIRI(EX, "n" + next));
+					next++;
+					added++;
+				}
+				if (added % 50000 == 0) {
+					c.commit();
+					c.begin();
+				}
+			}
+			if (withQ) {
+				for (int n = 0; n < next; n += 10) {
+					c.add(vf.createIRI(EX, "n" + n), q, vf.createLiteral(n));
+				}
+			}
+			c.commit();
+			return next - 1;
+		}
+	}
+
+	@Test
+	@Timeout(value = 25, unit = TimeUnit.MINUTES)
+	void measure() throws Exception {
+		String state = System.getenv().getOrDefault("A1COST_STATE", "?");
+		String round = System.getenv().getOrDefault("A1COST_ROUND", "?");
+		SailRepository repo = open(dir1);
+		int last = load(repo, 200_000, true);
+		LmdbStore store = (LmdbStore) repo.getSail();
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
+		System.out.println("A1COST adjacencyReady=" + store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+		SailRepository small = open(dir2);
+		load(small, 20_000, false);
+		LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) small.getSail(), 60, TimeUnit.SECONDS);
+		((LmdbStore) small.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS);
+
+		String pre = "PREFIX : <" + EX + ">\n";
+		String[][] qs = {
+				{ "a", pre + "SELECT ?o { :n0 :p+ ?o }", "big" },
+				{ "b", pre + "SELECT ?s { ?s :p+ :n" + last + " }", "big" },
+				{ "c", pre + "SELECT (COUNT(*) AS ?c) { ?s :p+ ?o }", "small" },
+				{ "d", pre + "SELECT ?o ?v { :n0 :p* ?o . ?o :q ?v }", "big" },
+				{ "e", pre + "SELECT ?o { :n100 :p? ?o }", "big" },
+				{ "f", pre + "SELECT ?o { :n0 (:p|:q)+ ?o }", "big" } };
+		for (String[] q : qs) {
+			SailRepository r = q[2].equals("big") ? repo : small;
+			int warm = 3, timed = 7;
+			long first = -1;
+			int rows = -1;
+			List<Long> times = new ArrayList<>();
+			try (SailRepositoryConnection c = r.getConnection()) {
+				for (int i = 0; i < warm + timed; i++) {
+					long t0 = System.nanoTime();
+					int n = 0;
+					TupleQuery tq = c.prepareTupleQuery(q[1]);
+					try (TupleQueryResult res = tq.evaluate()) {
+						while (res.hasNext()) {
+							res.next();
+							n++;
+						}
+					}
+					long ms = (System.nanoTime() - t0) / 1_000_000;
+					if (i == 0) {
+						first = ms;
+						if (ms > 15_000) {
+							warm = 1;
+							timed = 3;
+						}
+					}
+					if (i >= warm) {
+						times.add(ms);
+					}
+					rows = n;
+					if (i + 1 >= warm + timed) {
+						break;
+					}
+				}
+				String explain = c.prepareTupleQuery(q[1]).explain(Explanation.Level.Telemetry).toString();
+				boolean boundary = explain.contains("DefaultEvaluationStrategy$$Lambda");
+				boolean nativePath = explain.contains("nativePath");
+				Path dump = Path.of(OUT).resolveSibling("explain-" + state + "-" + round + "-" + q[0] + ".txt");
+				Files.writeString(dump, explain);
+				times.sort(null);
+				String line = String.join("\t", "A1COST", state, round, q[0], "rows=" + rows,
+						"min=" + times.get(0), "med=" + times.get(times.size() / 2),
+						"max=" + times.get(times.size() - 1), "n=" + times.size(), "first=" + first,
+						"boundaryLambda=" + boundary, "nativePathMetrics=" + nativePath);
+				System.out.println(line);
+				Files.writeString(Path.of(OUT), line + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+			}
+		}
+		repo.shutDown();
+		small.shutDown();
+	}
+}

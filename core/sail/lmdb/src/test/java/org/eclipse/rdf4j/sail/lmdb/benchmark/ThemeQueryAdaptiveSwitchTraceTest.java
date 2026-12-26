@@ -91,7 +91,7 @@ public class ThemeQueryAdaptiveSwitchTraceTest {
 	private static void runPhase(String phase, File storeDirectory, String query, int iterations, long paceMillis)
 			throws Exception {
 		LmdbStoreConfig config = ConfigUtil.createConfig();
-		config.setSketchEstimatorEnabled(false);
+
 		SailRepository repository = new SailRepository(new LmdbStore(storeDirectory, config));
 		long startNanos = System.nanoTime();
 		int slowIterations = 0;

@@ -28,11 +28,14 @@ import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
 final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	static final int MAX_MEMO_ROWS = 1 << 14;
 	static final int MAX_SWEEP_KEY_SLOTS = 4;
+	/** The probe itself, its map and its live recording cursor. */
+	private static final long WINDOW_BYTES = 256L;
 	private static final List<long[]> TOO_LARGE = new ArrayList<>(0);
 
 	final SlotPlan right;
@@ -40,7 +43,8 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	final long entryBytes;
 	final long rowBytes;
 	private final LmdbQueryMemoryManager.QueryLedger ledger;
-	private LmdbQueryMemoryManager.Reservation memory;
+	/** One claim covers completed entries, the live recording and the sweep. Null while nothing is charged. */
+	private KernelRuntime.AggregateMemory memory;
 	/**
 	 * Plan-09 work item 5.3: when the left-side row estimate makes per-key fragment runs cost at least one key-unbound
 	 * sweep of the fragment, the fragment is executed ONCE with the correlated slots unbound and every probe (hit or
@@ -50,16 +54,31 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 	GroupKey sweepProbeKey;
 	HashMap<GroupKey, ArrayList<long[]>> sweptRows;
 	boolean sweepPending;
+	/** Set for a cost-admitted support window, which reports its hits and stops capturing after one refusal. */
+	private boolean window;
+	boolean windowBudgetRefused;
+	long windowHits;
 
-	private RightMemoProbe(SlotPlan right, int[] keySlots, int[] replaySlots, RowState row) {
+	RightMemoProbe(SlotPlan right, int[] keySlots, int[] replaySlots, RowState row) {
 		super(keySlots, TOO_LARGE);
 		this.right = right;
 		this.replaySlots = replaySlots;
 		ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 		// Include the copied key, hash entry and bucket, list and its initial backing array.
 		entryBytes = 224L + Long.BYTES * (long) keySlots.length;
-		// Allow for the row header and overlapping reference arrays during list growth.
-		rowBytes = 48L + Long.BYTES * (long) replaySlots.length;
+		// Allow for the row header, the final weight and overlapping reference arrays during list growth.
+		rowBytes = 48L + Long.BYTES * (replaySlots.length + 1L);
+	}
+
+	/** Reuses the ordinary memo engine; the window owner has already priced its observed key domain. */
+	static RightMemoProbe forWindow(SlotPlan right, int[] keySlots, RowState row) {
+		RightMemoProbe probe = new RightMemoProbe(right, keySlots, slotsOf(right.producedMask()), row);
+		if (!probe.reserve(WINDOW_BYTES)) {
+			probe.close();
+			return null;
+		}
+		probe.window = true;
+		return probe;
 	}
 
 	static RightMemoProbe tryCreate(SlotPlan right, long leftProducedMask, long readMask, RowState row,
@@ -188,9 +207,12 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 			return null;
 		}
 		if (cached != null) {
+			if (window) {
+				windowHits++;
+			}
 			return cached.isEmpty() ? EmptyCursor.INSTANCE : new MemoReplayCursor(row, replaySlots, cached);
 		}
-		if (!reserve(entryBytes)) {
+		if (windowBudgetRefused || !reserve(entryBytes)) {
 			return null;
 		}
 		try {
@@ -202,12 +224,16 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 		}
 	}
 
+	/** Optional state uses free memory only, so a refusal here never reclaims another operator's state. */
 	boolean reserve(long bytes) {
 		if (memory == null) {
-			memory = ledger.reserveIfAvailable(bytes);
-			return memory != null;
+			memory = KernelRuntime.AggregateMemory.forLedger(ledger, "optional-memo");
 		}
-		return memory.tryGrowIfAvailable(bytes);
+		boolean admitted = memory.tryReserveIfAvailable(bytes);
+		if (!admitted && window) {
+			windowBudgetRefused = true;
+		}
+		return admitted;
 	}
 
 	@Override
@@ -217,15 +243,16 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 
 	@Override
 	void registerEviction(LongSupplier discard) {
-		memory.evictCacheOnPressure(discard);
+		if (memory != null) {
+			memory.evictCacheOnPressure(discard);
+		}
 	}
 
+	/** A no-op once this probe or the query ledger has closed, because closing already released every byte. */
 	@Override
 	void releaseBytes(long bytes) {
-		memory.release(bytes);
-		if (memory.bytes() == 0L) {
-			memory.close();
-			memory = null;
+		if (memory != null) {
+			memory.release(bytes);
 		}
 	}
 
@@ -377,7 +404,7 @@ final class RightMemoProbe extends NativeOptionalReplayCache<List<long[]>> {
 }
 
 @Experimental
-final class MemoRecordingCursor implements RowCursor {
+final class MemoRecordingCursor implements FactorizedRowCursor {
 	final RowCursor delegate;
 	final RowState row;
 	final int[] replaySlots;
@@ -385,6 +412,9 @@ final class MemoRecordingCursor implements RowCursor {
 	final GroupKey key;
 	ArrayList<long[]> rows = new ArrayList<>();
 	boolean finished;
+	boolean closed;
+	long physicalWeight = 1L;
+	long repeat;
 
 	MemoRecordingCursor(RowCursor delegate, RowState row, int[] replaySlots,
 			RightMemoProbe cache, GroupKey key) {
@@ -397,7 +427,20 @@ final class MemoRecordingCursor implements RowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (closed || finished) {
+			return false;
+		}
+		if (repeat > 0L) {
+			repeat--;
+			return true;
+		}
 		if (delegate.next()) {
+			// Flattened/Projected transfer their remaining copies when multiplicity() is called. Read once.
+			physicalWeight = delegate instanceof FactorizedRowCursor weighted ? weighted.multiplicity() : 1L;
+			if (physicalWeight <= 0L) {
+				throw new IllegalStateException("invalid memoized row weight");
+			}
+			repeat = physicalWeight - 1L;
 			record();
 			return true;
 		}
@@ -419,11 +462,20 @@ final class MemoRecordingCursor implements RowCursor {
 			discard();
 			return;
 		}
-		long[] values = new long[replaySlots.length];
+		// The memo stores physical rows. Expanding or dropping their weights would change the result bag.
+		long[] values = new long[replaySlots.length + 1];
 		for (int i = 0; i < replaySlots.length; i++) {
 			values[i] = row.slots[replaySlots[i]];
 		}
+		values[replaySlots.length] = physicalWeight;
 		rows.add(values);
+	}
+
+	@Override
+	public long multiplicity() {
+		long remaining = repeat + 1L;
+		repeat = 0L;
+		return remaining;
 	}
 
 	void finish() {
@@ -440,6 +492,11 @@ final class MemoRecordingCursor implements RowCursor {
 
 	@Override
 	public void close() {
+		if (closed) {
+			return;
+		}
+		closed = true;
+		repeat = 0L;
 		try {
 			delegate.close();
 		} finally {
@@ -449,6 +506,7 @@ final class MemoRecordingCursor implements RowCursor {
 		}
 	}
 
+	/** Drops an incomplete recording, so a later probe of the same key can start a new one. */
 	private void discard() {
 		cache.releaseBytes(cache.entryBytes + cache.rowBytes * rows.size());
 		rows = null;
@@ -456,12 +514,13 @@ final class MemoRecordingCursor implements RowCursor {
 }
 
 @Experimental
-final class MemoReplayCursor implements RowCursor {
+final class MemoReplayCursor implements FactorizedRowCursor {
 	final RowState row;
 	final int[] replaySlots;
 	final List<long[]> rows;
 	int index;
 	int activeMark = -1;
+	long repeat;
 
 	MemoReplayCursor(RowState row, int[] replaySlots, List<long[]> rows) {
 		this.row = row;
@@ -471,17 +530,34 @@ final class MemoReplayCursor implements RowCursor {
 
 	@Override
 	public boolean next() {
+		if (repeat > 0L) {
+			repeat--;
+			return true;
+		}
 		release();
 		while (index < rows.size()) {
 			long[] values = rows.get(index++);
 			int mark = row.mark();
 			if (bind(values)) {
 				activeMark = mark;
+				// Legacy full sweeps contain unit rows; per-key recordings carry an explicit final weight.
+				long weight = values.length > replaySlots.length ? values[replaySlots.length] : 1L;
+				if (weight <= 0L) {
+					throw new IllegalStateException("invalid replayed row weight");
+				}
+				repeat = weight - 1L;
 				return true;
 			}
 			row.rollback(mark);
 		}
 		return false;
+	}
+
+	@Override
+	public long multiplicity() {
+		long remaining = repeat + 1L;
+		repeat = 0L;
+		return remaining;
 	}
 
 	boolean bind(long[] values) {
@@ -496,6 +572,7 @@ final class MemoReplayCursor implements RowCursor {
 
 	@Override
 	public void close() {
+		repeat = 0L;
 		release();
 		index = rows.size();
 	}

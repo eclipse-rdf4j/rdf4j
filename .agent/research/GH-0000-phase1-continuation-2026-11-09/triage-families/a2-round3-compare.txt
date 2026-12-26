@@ -1,0 +1,14 @@
+Candidate (a) final vs S0 (S0 = real tree + 'private static'->'static' on references(), behaviour-neutral, needed for the unit tests)
+Classes per batch: b01 80, b02 80 compared on both states; b03 80 run on S0 only; b04-b09 not run (715 selected, order in order.txt)
+
+batch b01 compared
+batch b02 compared
+{'unchanged-PASS/PASS': 3297, 'unchanged-FAIL/FAIL': 370, 'red->green': 2, 'green->red': 1, 'unchanged-SKIP/SKIP': 11}
+RED->GREEN
+  b01 LmdbNativeAggregateValuesCompilerTest#valuesReferenceAnalysisSkipsConstantVarSubclassesWithValues
+  b01 LmdbNativeLeapfrogJoinTest#parallelLeapfrogMatchesSerialResults
+GREEN->RED (unconfirmed)
+  b01 LmdbNativeFactorizedTailAggregationTest#groupSiteQuotesIncludeTheInputJoinAccessWork
+PRESENT IN ONE STATE ONLY
+
+Reruns (class alone, 2x per state) of the one green->red: LmdbNativeFactorizedTailAggregationTest#groupSiteQuotesIncludeTheInputJoinAccessWork and the red->green LeapfrogJoin: PASS in S0 x2 and S1 x2 -> not stable; stable green->red = 0

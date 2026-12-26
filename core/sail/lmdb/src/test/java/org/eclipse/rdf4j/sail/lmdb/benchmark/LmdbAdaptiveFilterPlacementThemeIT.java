@@ -28,7 +28,6 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -56,7 +55,7 @@ class LmdbAdaptiveFilterPlacementThemeIT {
 		// relocation telemetry specifications and normally outrank this tier when they can lower the whole root.
 		System.setProperty(JANINO_ENABLED_PROPERTY, Boolean.FALSE.toString());
 		System.setProperty(KERNEL_INTERPRETER_ENABLED_PROPERTY, Boolean.FALSE.toString());
-		LmdbStore store = new LmdbStore(dataDir.toFile(), ConfigUtil.createConfig().setSketchEstimatorEnabled(false));
+		LmdbStore store = new LmdbStore(dataDir.toFile(), ConfigUtil.createConfig());
 		SailRepository repository = new SailRepository(store);
 		try {
 			repository.init();
@@ -66,7 +65,7 @@ class LmdbAdaptiveFilterPlacementThemeIT {
 				connection.commit();
 			}
 			repository.shutDown();
-			store = new LmdbStore(dataDir.toFile(), ConfigUtil.createConfig().setSketchEstimatorEnabled(false));
+			store = new LmdbStore(dataDir.toFile(), ConfigUtil.createConfig());
 			repository = new SailRepository(store);
 			repository.init();
 			for (int queryIndex = 0; queryIndex < ThemeQueryCatalog.QUERY_COUNT; queryIndex++) {

@@ -35,6 +35,7 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 	private final StatementOrder order;
 	private int predicateOrdinal;
 	private volatile RecordIterator current;
+	private final LmdbSourceRowTotals finished = new LmdbSourceRowTotals();
 	private CursorCancellation cancellation;
 	private final RecordCursorCancellation request = RecordCursorCancellation.active();
 
@@ -56,6 +57,21 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 	@Override
 	public String getIndexName() {
 		return order == StatementOrder.P ? INDEX_NAME : "direct-adjacency";
+	}
+
+	@Override
+	public long getSourceRowsScannedActual() {
+		return finished.scannedWith(current);
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		return finished.matchedWith(current);
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		return finished.filteredWith(current);
 	}
 
 	@Override
@@ -83,6 +99,7 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 					}
 					RecordIterator exhausted = current;
 					current = null;
+					finished.add(exhausted);
 					exhausted.close();
 				}
 				if (predicateOrdinal >= predicates.size()) {
@@ -135,6 +152,7 @@ final class LmdbDirectAdjacencyPredicateSweepIterator implements RecordIterator 
 		current = null;
 		if (ownedCurrent != null) {
 			try {
+				finished.add(ownedCurrent);
 				ownedCurrent.close();
 			} catch (RuntimeException | Error problem) {
 				failure = problem;
