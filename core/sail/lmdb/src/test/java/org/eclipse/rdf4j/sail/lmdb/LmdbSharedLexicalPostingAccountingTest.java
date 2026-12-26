@@ -19,16 +19,26 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowConsumer;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbSharedLexicalPostingAccountingTest {
 	@ParameterizedTest
 	@CsvSource({ "0,false", "1,false", "0,true", "1,true" })
-	void correctedAndUnchangedPlanesOwnOnePostingIndex(int changed, boolean samePages) {
+	void correctedAndUnchangedPlanesOwnOnePostingIndex(int changed, boolean samePages, @TempDir Path root)
+			throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
 		var next = mock(LmdbInMemoryAdjacencyIndex.class);
@@ -78,10 +88,13 @@ class LmdbSharedLexicalPostingAccountingTest {
 				}
 				assertThat(pinned.bytes + folded.bytes).isEqualTo(account.totalChargedBytes());
 
+				verifySnapshot(pinned, -1, account, root);
 				folded.fold(next, previous, pinned, prefix, null);
 				assertThat(folded.plane(changed * 4 + 1).changes).isNotNull();
 				assertThat(folded.plane((1 - changed) * 4 + 1).characters).isSameAs(source.characters);
 			}
+			assertThat(folded.bytes).isEqualTo(account.totalChargedBytes());
+			verifySnapshot(folded, changed, account, root);
 			assertThat(folded.bytes).isEqualTo(account.totalChargedBytes());
 			try (var retained = LmdbPageSummaries.create(2, account)) {
 				retained.fold(next, next, folded, mock(LmdbAdjacencyOverlaySet.class), null);
@@ -89,5 +102,62 @@ class LmdbSharedLexicalPostingAccountingTest {
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void verifySnapshot(LmdbPageSummaries table, int changed, LmdbAdjacencyMemoryAccount account,
+			Path root) throws IOException {
+		var next = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		when(next.predicateCatalog()).thenReturn(catalog);
+		when(catalog.size()).thenReturn(2L);
+		var csf = mock(ImmutablePagedQuadCsfIndex.class);
+		when(next.csfBase()).thenReturn(csf);
+		for (int p = 0; p < 2; p++) {
+			var domain = mock(KeyDomain.class);
+			when(next.keyDomain(p, 1)).thenReturn(domain);
+			when(domain.pageCount()).thenReturn((long) table.plane(4 * p + 1).pages);
+			when(csf.quadCount(p, 1)).thenReturn(p == changed ? 1025L : 1024L);
+		}
+		var descriptor = new ByteArrayOutputStream();
+		Path payload = root.resolve("payload");
+		try (var nativeData = Files.newOutputStream(payload)) {
+			var out = new LmdbSnapshotOutput(descriptor, nativeData);
+			try (var writer = new LmdbSnapshotSection.Writer(out, account, 2)) {
+				out.postings = writer;
+				table.writeSnapshot(out);
+			}
+		}
+		for (int expected : new int[] { 2, 1 }) {
+			try (var data = FileChannel.open(payload)) {
+				var input = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
+				try (var reader = new LmdbSnapshotSection.Reader(input, account, expected)) {
+					input.postings = reader;
+					try (var decoded = LmdbPageSummaries.readSnapshot(input, next, account)) {
+						assertThat(input.read()).isEqualTo(-1);
+						assertThat(data.position()).isEqualTo(data.size());
+						if (changed < 0) {
+							var left = decoded.plane(1);
+							var right = decoded.plane(5);
+							assertThat(left == right).isEqualTo(table.plane(1) == table.plane(5));
+							assertThat(left.characters).isSameAs(right.characters);
+							assertThat(left.characters.hasTrigrams()).isEqualTo(expected == 2);
+							continue;
+						}
+						var adjusted = decoded.plane(4 * changed + 1);
+						var unchanged = decoded.plane(4 * (1 - changed) + 1);
+						assertThat(adjusted.characters).isNull();
+						assertThat(adjusted.changes).isNotNull();
+						assertThat(LmdbLexicalChanges.postings(adjusted)).isSameAs(unchanged.characters);
+						assertThat(unchanged.characters.covers(1024)).isTrue();
+						assertThat(unchanged.characters.hasTrigrams()).isEqualTo(expected == 2);
+						if (expected != 2) {
+							assertThat(unchanged.characters.candidates("helmet", false)).isNull();
+							assertThat(LmdbLexicalChanges.batches(adjusted, null, 0, "helmet", false, null)).isNull();
+							assertThat(LmdbLexicalChanges.profile(adjusted, 0, "helmet", false)).isNull();
+						}
+					}
+				}
+			}
+		}
 	}
 }

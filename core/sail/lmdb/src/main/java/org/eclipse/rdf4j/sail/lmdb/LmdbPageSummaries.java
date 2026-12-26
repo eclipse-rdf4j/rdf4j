@@ -163,15 +163,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// A posting owner can also lend its proof to another plane or a signed correction. The reader
+	// records both ends before publication, so independent repair never modifies a shared index.
+	private boolean independentPostingSlot(int slot) {
+		var plane = planes[slot];
+		return plane != null && plane.characters != null && plane.changes == null && plane.postingOrigin() < 0;
+	}
+
 	void writeRecovered(LmdbSnapshotOutput out) throws IOException {
 		boolean any = false;
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
-			if (p == null || p.characters == null || !p.characters.hasTrigrams()) {
+			if (!independentPostingSlot(slot) || !p.characters.hasTrigrams()) {
 				continue;
 			}
-			LmdbSnapshotCodec.check(p.changes == null && (p.postingOrigin() < 0 || p.postingOrigin() == slot));
 			out.writeInt(slot);
 			p.characters.writeRecovered(out);
 			any = true;
@@ -181,8 +187,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	boolean needsPostings() {
-		for (Plane source : planes) {
-			if (source != null && source.characters != null && source.characters.needsPostings()) {
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (independentPostingSlot(slot) && planes[slot].characters.needsPostings()) {
 				return true;
 			}
 		}
@@ -206,7 +212,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (source == null) {
 					continue;
 				}
-				if (source.characters == null || !source.characters.needsPostings()) {
+				if (!independentPostingSlot(slot) || !source.characters.needsPostings()) {
 					table.share(slot, source);
 					continue;
 				}
@@ -253,7 +259,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	// The declined parent reader excludes aliases and signed corrections. Keep the primary proofs on any failure.
+	// Stage independent owners only. Keep the primary proofs on any failure.
 	void readRecovered(LmdbSnapshotInput in) throws IOException {
 		long staging = 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, staging);
@@ -266,7 +272,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					LmdbSnapshotCodec.checkCancelled();
 					LmdbSnapshotCodec.check(slot > last && slot < planes.length);
 					var plane = planes[slot];
-					LmdbSnapshotCodec.check(plane != null && plane.changes == null && plane.characters != null);
+					LmdbSnapshotCodec.check(independentPostingSlot(slot));
 					plane.characters.verifyRecovered(in);
 					int at = slot;
 					in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
@@ -311,7 +317,6 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				long pages = base.keyDomain(slot / 4, slot % 4).pageCount();
 				if (origin != slot) {
-					LmdbSnapshotCodec.check(!in.declinePostings());
 					LmdbSnapshotCodec.check(origin >= 0 && origin < slot && origin % 4 == slot % 4
 							&& result.planes[origin] != null && result.planes[origin].pages == pages);
 					result.shareEquivalent(slot, origin);
@@ -399,14 +404,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return;
 		}
 		LmdbSnapshotCodec.check(source >= 0 && source <= slot && source % 4 == slot % 4);
-		LmdbSnapshotCodec.check(!in.declinePostings() || source == slot);
 		var original = source == slot ? null : planes[source];
 		LmdbSnapshotCodec.check(source == slot || original != null && LmdbLexicalChanges.postings(original) != null);
 		try (var index = source == slot ? LmdbCharacterSummary.readSnapshot(in, account)
 				: LmdbLexicalChanges.postings(original).retain()) {
 			long size;
 			if (in.readBoolean()) {
-				LmdbSnapshotCodec.check(!in.declinePostings());
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
 				size = p.changes.bytes();
 			} else {
@@ -417,6 +420,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			p.bytes += size;
 			if (source != slot) {
 				p.characterSource = source;
+				// Different page cuts can share the same weighted index. Mark the lender even
+				// if the borrower is a correction, whose own weight is deliberately unknown.
+				if (original.firstSlot < 0) {
+					original.firstSlot = source;
+				}
 			}
 			bytes += size - (source == slot ? 0 : index.bytes());
 		}
