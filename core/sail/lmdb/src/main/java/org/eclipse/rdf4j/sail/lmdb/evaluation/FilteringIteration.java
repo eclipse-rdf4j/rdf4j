@@ -2119,12 +2119,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			// Emission strategy, never a sort input (the ORDER BY materializer callers all carry orderSlots).
 			arbiter.offer(() -> proposePrefixRun(row));
 			if (!distinct && !correlatedEntry && direct == null && offset > 0 && limit > 0
-					&& !row.encounterOrderRequired && !row.directLmdbSweep && arg instanceof ExtensionPlan extension
-					&& extension.arg instanceof PatternPlan pattern && plainParallelPagePattern(pattern)
-					&& LmdbNativeKernelLowering.outputModsEnabled() && LmdbNativeKernelIr.resumableEnabled()
-					&& independentOutputBinds(extension)) {
-				arbiter.offer(() -> proposeSlicedBind(row, extension, false));
-				arbiter.offer(() -> proposeSlicedBind(row, extension, true));
+					&& !row.encounterOrderRequired && !row.directLmdbSweep && arg instanceof ExtensionPlan
+					&& LmdbNativeKernelLowering.outputModsEnabled() && LmdbNativeKernelIr.resumableEnabled()) {
+				var extension = independentOutputBinds();
+				if (extension != null) {
+					arbiter.offer(() -> proposeSlicedBind(row, extension, false));
+					arbiter.offer(() -> proposeSlicedBind(row, extension, true));
+				}
 			}
 		}
 		if (distinctPlan != null && distinct && orderSlots.length == 0
@@ -2647,24 +2648,44 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return NativeUnorderedInput.factorized(row, cursor, factorized, metrics);
 	}
 
-	private boolean independentOutputBinds(ExtensionPlan extension) {
+	private record SlicedExtension(PatternPlan input, LmdbNativeCostVector copies) {
+	}
+
+	/** Adjacent BIND clauses can wrap each other. Require every input to come from the underlying pattern. */
+	private SlicedExtension independentOutputBinds() {
 		long projected = 0L;
 		for (int slot : sourceSlots) {
 			projected |= 1L << slot;
 		}
-		for (var copy : extension.copies) {
-			if (copy.computed == null || !copy.encounterOrderReplaySafe || !copy.computed.workerBindable()
-					|| copy.computed.scalarPlan().effect() != EffectClass.PURE
-					|| Long.bitCount(copy.computed.requiredMask()) != 1
-					|| (copy.computed.requiredMask() & extension.arg.producedMask()) == 0L
-					|| (projected & (1L << copy.targetSlot)) == 0L) {
-				return false;
+		long required = 0L;
+		SlotPlan input = arg;
+		while (input instanceof ExtensionPlan extension) {
+			for (var copy : extension.copies) {
+				long target = 1L << copy.targetSlot;
+				if (copy.computed == null || !copy.encounterOrderReplaySafe || !copy.computed.workerBindable()
+						|| copy.computed.scalarPlan().effect() != EffectClass.PURE
+						|| Long.bitCount(copy.computed.requiredMask()) != 1 || (projected & target) == 0L
+						|| (extension.arg.producedMask() & target) != 0L) {
+					return null;
+				}
+				required |= copy.computed.requiredMask();
+				projected &= ~target;
 			}
+			input = extension.arg;
 		}
-		return extension.copies.length > 0;
+		if (!(input instanceof PatternPlan pattern) || !plainParallelPagePattern(pattern)
+				|| required == 0L || (required & ~pattern.producedMask()) != 0L) {
+			return null;
+		}
+		// Price every wrapper once for both tiers. Lowering still receives the original evaluation order.
+		var copies = LmdbNativeCostVector.zero();
+		for (SlotPlan plan = arg; plan instanceof ExtensionPlan extension; plan = extension.arg) {
+			copies = copies.plus(NativeScalarCosts.copies(extension.copies));
+		}
+		return new SlicedExtension(pattern, copies);
 	}
 
-	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeSlicedBind(RowState row, ExtensionPlan extension,
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeSlicedBind(RowState row, SlicedExtension extension,
 			boolean interpreted) {
 		if (interpreted ? !LmdbNativeKernelInterpreter.enabled() : !LmdbNativeKernelExecution.janinoAdmitted(arg)) {
 			return null;
@@ -2673,9 +2694,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				: LmdbNativeAttemptMetrics.PATH_IR_KERNEL;
 		// The arbiter already includes OFFSET in input demand. Keep the scan's original buffer and bounds.
 		// A fill can evaluate the entire visible window, even when the consumer stops after one row.
-		var input = cursorQuote(tag, row, null, true, extension.arg, null);
+		var input = cursorQuote(tag, row, null, true, extension.input, null);
 		double visible = Double.isFinite(input.outputRows()) ? Math.max(0D, input.outputRows() - offset) : limit;
-		var binds = LmdbNativeCostVectors.repeated(NativeScalarCosts.copies(extension.copies), Math.min(limit, visible),
+		var binds = LmdbNativeCostVectors.repeated(extension.copies, Math.min(limit, visible),
 				new LmdbNativeWork.RowBounds(0D, limit));
 		var quote = new LmdbNativeCostQuote(input.startup().plus(binds), input.streaming(), input.outputRows(),
 				false, false, input.chunked(), input.inputSpread(), input.outputProvenEmpty());
