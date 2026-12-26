@@ -9,6 +9,12 @@ The study separates traversal work from verification and physical page reads.
 The [precision and locality check](precision-locality.md) shows how dictionary
 placement can reverse which refinement saves more page visits per extra KiB.
 
+The [contextual postings comparison](contextual-postings.md) tests shared
+successor sets on 5,944 sampled terms. Sharing saved 6.44% of encoded space,
+but direct four-grams read fewer list bytes with the outer keys already decoded.
+At half the reference budget, one extra block on P214 accounted for all the
+candidate checks that sharing avoided.
+
 The [whole-subject sample tools](sample-cache/README.md) verify the nested 1% and 10% Truthy
 inputs. On APFS they can prepare a disposable copy of a matching pre-adjacency store for
 each trial. Use a fresh import when measuring the loader.
