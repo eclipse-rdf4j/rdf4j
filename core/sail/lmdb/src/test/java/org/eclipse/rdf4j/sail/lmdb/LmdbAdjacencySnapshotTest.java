@@ -539,6 +539,105 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
+	@Test
+	void foldedEarlierGraphKeepsPinnedContextsAndReplaysTheOriginalImage(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var s = vf.createIRI("urn:fold:s");
+		var early = vf.createIRI("urn:fold:early");
+		var late = vf.createIRI("urn:fold:late");
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var c = seed.getConnection()) {
+			// Allocate the object before it is used as a named graph.
+			c.add(s, RDF.VALUE, early);
+			c.add(s, RDF.VALUE, early, late);
+		} finally {
+			seed.shutDown();
+		}
+
+		var initial = new LmdbStore(directory, config(true));
+		var primer = new SailRepository(initial);
+		try {
+			primer.init();
+			ready(initial);
+			assertThat(
+					ApplierStepping.awaitCondition(() -> Files.isRegularFile(image(directory)), 10, TimeUnit.SECONDS))
+							.isTrue();
+		} finally {
+			primer.shutDown();
+		}
+		var metadata = directory.toPath().resolve("adjacency.snapshot.meta");
+		var original = fileIdentity(image(directory));
+		var descriptor = fileIdentity(metadata);
+		for (int pass = 0; pass < 3; pass++) {
+			var store = new LmdbStore(directory, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				direct = ready(store);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var backing = store.getBackingStore();
+				var values = backing.valueStore();
+				long older = values.getId(early);
+				long later = values.getId(late);
+				long predicate = values.getId(RDF.VALUE);
+				long subject = values.getId(s);
+				assertThat(Long.compareUnsigned(older, later)).isNegative();
+				if (pass == 0) {
+					try (var pin = direct.acquire(backing.getTripleStore().getDataRevision());
+							var old = direct.adjacency(pin, predicate, true, true)) {
+						assertThat(old).isNotNull();
+						assertThat(pin.base().contextCatalog().ordinalForRaw(older)).isNegative();
+						c.add(s, RDF.VALUE, early, early);
+						direct.awaitCommitCleanupForTest();
+						direct.consolidateNowForTest();
+						assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+						var folded = direct.applierStateForTest().base();
+						folded.awaitLexicalForTest();
+						assertThat(folded.lexicalPending()).isFalse();
+						assertThat(folded.coverage().isFull()).isTrue();
+						assertThat(folded.contextCatalog().ordinalForRaw(later)).isOne();
+						assertThat(folded.contextCatalog().ordinalForRaw(older)).isEqualTo(2);
+						var payload = new ByteArrayOutputStream();
+						try (var out = new LmdbSnapshotOutput(OutputStream.nullOutputStream(), payload)) {
+							assertThatThrownBy(() -> LmdbSnapshotCodec.write(folded, out))
+									.isInstanceOf(IOException.class);
+						}
+						assertThat(payload.size()).isZero();
+						long handle = old.find(subject);
+						assertThat(old.size(handle)).isEqualTo(2);
+						long[] contexts = new long[2];
+						assertThat(old.copyContexts(handle, 0, 2, contexts, 0)).isEqualTo(2);
+						assertThat(contexts).containsExactlyInAnyOrder(0L, later);
+					}
+				} else {
+					assertThat(direct.applierStateForTest().base().lexicalDiagnostics()).contains("restored+replay");
+				}
+				try (var fresh = direct.acquire(backing.getTripleStore().getDataRevision())) {
+					for (boolean outgoing : new boolean[] { true, false }) {
+						try (var row = direct.adjacency(fresh, predicate, outgoing, true)) {
+							assertThat(row).isNotNull();
+							long handle = row.find(outgoing ? subject : older);
+							assertThat(row.size(handle)).isEqualTo(3);
+							long[] contexts = new long[3];
+							assertThat(row.copyContexts(handle, 0, 3, contexts, 0)).isEqualTo(3);
+							assertThat(contexts).containsExactlyInAnyOrder(0L, later, older);
+						}
+					}
+				}
+				String query = "SELECT ?g WHERE { GRAPH ?g { <urn:fold:s> <" + RDF.VALUE + "> <urn:fold:early> } }";
+				try (var rows = c.prepareTupleQuery(query).evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("g"))).containsExactlyInAnyOrder(early, late);
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			assertThat(fileIdentity(image(directory))).isEqualTo(original);
+			assertThat(fileIdentity(metadata)).isEqualTo(descriptor);
+			assertThat(directory.toPath().resolve("adjacency.snapshot.redo")).hasSize(8 + 33);
+		}
+	}
+
 	private static void substitute(RepositoryConnection c, int from, int to) {
 		var vf = c.getValueFactory();
 		var s = vf.createIRI("urn:s:" + from);
