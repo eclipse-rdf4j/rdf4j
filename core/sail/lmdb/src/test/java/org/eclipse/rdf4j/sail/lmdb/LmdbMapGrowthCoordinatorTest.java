@@ -683,7 +683,8 @@ class LmdbMapGrowthCoordinatorTest {
 		// A standalone replay cannot take over another admitted writer's continuation. The async cleanup worker
 		// can acquire that ownership in an idle pass even after startup readiness and with no pending candidates.
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
-				.setMapGrowthReadDrainTimeoutMillis(100).setAsyncValueCleanup(false));
+				.setMapGrowthReadDrainTimeoutMillis(100)
+				.setAsyncValueCleanup(false));
 		store.init();
 		try {
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 10, TimeUnit.SECONDS);
