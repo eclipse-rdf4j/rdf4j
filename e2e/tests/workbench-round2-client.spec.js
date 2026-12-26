@@ -105,22 +105,27 @@ async function visibleRowsCovered(page) {
 	});
 }
 
+// A result of up to 1,000 rows (fewer when it has more than four columns) is drawn whole; these are about the window of
+// rows a longer one draws.
+const WINDOWED_ROWS = 2000;
+
 async function runLargeQuery(page, query) {
 	await setQueryEditor(page, query);
 	await page.locator('#exec').click();
 	await expect(page.locator('#query-results')).toHaveAttribute('aria-busy', 'false', { timeout: 30000 });
-	await expect(page.locator('#query-results .query-result-status')).toHaveText(/1,000 rows · complete/);
+	await expect(page.locator('#query-results .query-result-status'))
+		.toHaveText(new RegExp(`${WINDOWED_ROWS.toLocaleString('en-US')} rows · complete`));
 }
 
 // R1: the row-height estimate came from a cell that was never in the document (1px), and the window cap no longer
 // bounded the visible rows, so every render built about one row per pixel of viewport height.
 const FIFTEEN_COLUMNS = Array.from({ length: 15 }, (_, index) => `?c${index}`);
 for (const shape of [
-	{ name: 'three columns', query: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 1000' },
+	{ name: 'three columns', query: `SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT ${WINDOWED_ROWS}` },
 	{ name: 'fifteen columns', query: `SELECT ${FIFTEEN_COLUMNS.join(' ')} WHERE { ?s ?p ?o ${FIFTEEN_COLUMNS
-		.map((column, index) => `BIND(CONCAT(STR(?o), "-${index}") AS ${column})`).join(' ')} } LIMIT 1000` }
+		.map((column, index) => `BIND(CONCAT(STR(?o), "-${index}") AS ${column})`).join(' ')} } LIMIT ${WINDOWED_ROWS}` }
 ]) {
-	test(`a 1000-row result (${shape.name}) keeps a bounded row window through resize, Wrap and Full screen`, async ({ page }) => {
+	test(`a ${WINDOWED_ROWS}-row result (${shape.name}) keeps a bounded row window through resize, Wrap and Full screen`, async ({ page }) => {
 		await openQueryPage(page, REPOSITORY_ID, { viewport: { width: 1280, height: 1000 } });
 		await watchRenderedRows(page);
 		await runLargeQuery(page, shape.query);
@@ -162,7 +167,7 @@ for (const shape of [
 test('a very tall window shows every visible row and still bounds the rows rendered', async ({ page }) => {
 	await openQueryPage(page, REPOSITORY_ID, { viewport: { width: 1280, height: 3200 } });
 	await watchRenderedRows(page);
-	await runLargeQuery(page, 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 1000');
+	await runLargeQuery(page, `SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT ${WINDOWED_ROWS}`);
 	const rows = await takeRowPeak(page);
 	const coverage = await visibleRowsCovered(page);
 	expect(coverage.covered, JSON.stringify(coverage)).toBe(true);

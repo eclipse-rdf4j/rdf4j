@@ -5419,7 +5419,12 @@ namespace workbench {
         }
 
         function rowsText(count: number): string {
-            return formatCount(count) + (count === 1 ? ' row' : ' rows');
+            return countedText(count, 'row');
+        }
+
+        /** A count of what a layout shows a row as: "1 record", "5,000 statements". */
+        function countedText(count: number, noun: string): string {
+            return formatCount(count) + ' ' + noun + (count === 1 ? '' : 's');
         }
 
 
@@ -5773,6 +5778,108 @@ namespace workbench {
 
         function termText(term: RdfTerm, options?: RdfTermDisplayOptions): string {
             return formatRdfTerm(term, options).label;
+        }
+
+        /**
+         * The most rows a result table draws whole: as an ordinary table, which the browser selects, copies and
+         * searches as any other. Measured on 2026-12-16 with four columns (IRIs with their buttons, a long literal),
+         * 1,000 rows are drawn in about 150 ms in Chromium and Firefox and 270 ms in WebKit; 2,000 take WebKit more
+         * than half a second.
+         */
+        export const RESULT_PLAIN_ROWS = 1000;
+
+        /** The most cells of a table drawn whole: drawing costs by the cell, so a wide result has fewer rows. */
+        export const RESULT_PLAIN_CELLS = 4000;
+
+        /**
+         * The most rows of a result table that are copied at once: a clipboard of that size is slow to fill and slower
+         * to paste (as workbench.views.LIST_COPY_ROW_LIMIT).
+         */
+        export const RESULT_COPY_ROW_LIMIT = 100000;
+
+        /** How many rows are read at a time for a copy. */
+        var RESULT_TEXT_CHUNK = 5000;
+
+        /**
+         * How many rows a result table of `columns` columns draws whole; a longer one draws a window of its rows. Half
+         * as many as `records`: a record costs about twice what a table row does (1,000 of them take WebKit 550 ms).
+         */
+        export function resultPlainRows(columns: number, records?: boolean): number {
+            var rows = Math.min(RESULT_PLAIN_ROWS, Math.floor(RESULT_PLAIN_CELLS / Math.max(1, columns || 0)));
+            return records ? Math.floor(rows / 2) : rows;
+        }
+
+        /** How a result table's values are written as text: as its cells show them. */
+        export interface ResultTextOptions {
+            namespaces?: { prefix: string; name: string }[];
+            /** Whether the table shows datatype tags (it does when absent). */
+            showDatatypes?: boolean;
+            /** What an empty value says in the column of this index; "—" when absent or empty. */
+            unbound?: (column: number) => string;
+            /** For a file: every term in full, as N-Triples writes it, and nothing for an empty value. */
+            full?: boolean;
+        }
+
+        /**
+         * What a cell of a result table says, which is what a browser copies of it: the value as it is shown (an IRI
+         * with its prefix), then a language tag (@en), or ^^ and the datatype where the table shows a datatype tag.
+         */
+        export function resultCellText(storedTerm: any, options?: ResultTextOptions, column?: number): string {
+            var config = options || {};
+            var term = unpackTerm(storedTerm);
+            var display = formatRdfTerm(term, { namespaces: config.namespaces || [] });
+            if (config.full) {
+                return display.ntriples || '';
+            }
+            if (display.kind === 'unbound') {
+                return (config.unbound && config.unbound(column || 0)) || display.label;
+            }
+            return display.label + termTagText(display, term, config.showDatatypes !== false, config.namespaces || [], '^^');
+        }
+
+        /**
+         * The text of the tag after a literal: its language (and direction), or its datatype after `separator` when
+         * datatype tags are shown and the datatype has one; '' for a value without a tag.
+         */
+        function termTagText(display: FormattedRdfTerm, term: RdfTerm, showDatatypes: boolean,
+                namespaces: { prefix: string; name: string }[], separator: string): string {
+            if (display.kind !== 'literal') {
+                return '';
+            }
+            if (display.language) {
+                return '@' + display.language + (term && term.direction ? '--' + term.direction : '');
+            }
+            return showDatatypes && showsDatatypeTag(display) ? separator + abbreviatedIri(display.datatype, namespaces) : '';
+        }
+
+        /** Cells as one line of text: a tab between them, as a browser copies a table row. */
+        function resultLine(cells: string[]): string {
+            // A tab or a line break inside a cell would start another cell or another row.
+            return cells.map((cell: string) => String(cell).replace(/[\t\r\n]+/g, ' ')).join('\t') + '\n';
+        }
+
+        /** Rows of a result table as text: a line for each, a tab between its cells (see resultCellText). */
+        export function resultRowsText(rows: any[][], options?: ResultTextOptions): string {
+            return (rows || []).map((values: any[]) => resultLine((values || []).map((term: any, column: number) =>
+                resultCellText(term, options, column)))).join('');
+        }
+
+        /**
+         * Which rows a selection stands for in a table that draws only the rows from `rowStart` up to `rowEnd`, between
+         * two spacers that stand for the others. `top` and `bottom` say whether the selection holds the spacer above
+         * and the one below, `first` and `last` which drawn rows it reaches (null where it reaches none). Null when it
+         * holds no spacer: every row it has is on the page, and the browser copies them. (The rule of
+         * workbench.views.listCopySpan.)
+         */
+        export function resultCopySpan(drawn: { rowCount: number; rowStart: number; rowEnd: number; top: boolean;
+            bottom: boolean; first: number | null; last: number | null }): { start: number; end: number } | null {
+            if (!drawn.top && !drawn.bottom) {
+                return null;
+            }
+            var none = typeof drawn.first !== 'number' || typeof drawn.last !== 'number';
+            // A selection that ends in a spacer has the rows that spacer stands for.
+            return { start: drawn.top ? 0 : none ? drawn.rowEnd : drawn.first,
+                end: drawn.bottom ? drawn.rowCount : none ? drawn.rowStart : drawn.last + 1 };
         }
 
         /** Renders records as they arrive and keeps unlimited-result DOM bounded. */
@@ -6140,11 +6247,14 @@ namespace workbench {
                     statements: () => this.state.view === 'graph'
                 }, {
                     addToGraph: this.options.graphContext
-                        ? (term: RdfTerm) => addResourceToGraph(this.options.graphContext, term) : undefined,
+                        ? (term: RdfTerm, title?: string) => addResourceToGraph(this.options.graphContext, term, title)
+                        : undefined,
                     layout: initialLayout,
                     wrap: initialWrap,
                     showDatatypes: initialShowDatatypes,
                     maxDomRows: this.options.maxDomRows,
+                    // Where the result offers its download (the deployment can switch it off).
+                    copyLimitHint: () => this.downloadToggle && !this.downloadToggle.hidden ? 'Download has them all.' : '',
                     label: 'Query results',
                     elementId: (name: string) => this.elementId(name),
                     // Tuple results name their columns by variable, written as in the query: ?product (M4.3); statement
@@ -7238,7 +7348,8 @@ namespace workbench {
             private addResultsToGraph(): void {
                 var additions = (workbench as any).graphAdditions;
                 var query = this.graphQueryText();
-                if (!additions || !query || !additions.add(this.options.graphContext, { kind: 'query', query: query })) {
+                if (!additions || !query || !additions.addAndTell(this.options.graphContext, { kind: 'query', query: query },
+                        'the results of this query')) {
                     return;
                 }
                 this.addToGraphButton.classList.add('is-added');
@@ -7840,6 +7951,15 @@ namespace workbench {
             }
         }
 
+        /** The text of the rows a selection of a ResultTable stands for: null until `reading` has read them. */
+        interface ResultCopyText {
+            key: string;
+            text: string;
+            reading: Promise<string>;
+            /** A copy is waiting for these rows: they are read to the end even when the selection moves on. */
+            awaited: boolean;
+        }
+
         /** Where a ResultTable reads its rows: the Query page's row store, or the statements a page lists. */
         export interface ResultTableSource {
             /** How many rows there are. */
@@ -7869,14 +7989,17 @@ namespace workbench {
             wrap?: boolean;
             /** Show datatype tags; the show-datatypes cookie when absent. */
             showDatatypes?: boolean;
-            /** The most rows (or records) in the DOM at once. */
+            /**
+             * The most rows (or records) in the DOM at once: the size of the window of a table that draws only the rows
+             * near the scroll position, and, when an owner gives it, also the most rows a table draws whole (else
+             * resultPlainRows).
+             */
             maxDomRows?: number;
             /**
-             * Render every row of a table with no more than maxDomRows rows, so the browser can find their text and
-             * nothing moves while it scrolls (a page's short tables); longer tables window their rows as the Query
-             * page does.
+             * What to do instead of copying more rows than are copied at once (RESULT_COPY_ROW_LIMIT), said after "Too
+             * many rows to copy at once.": for example "Download has them all."; '' when there is nothing to offer.
              */
-            renderAllRows?: boolean;
+            copyLimitHint?: () => string;
             /** The table's accessible name. */
             label?: string;
             /** The id of one of the table's elements, from its base name; a unique id when absent. */
@@ -7901,7 +8024,7 @@ namespace workbench {
              * Adds an IRI to the repository's Graph page ("Add to graph" after each IRI); true when it was queued.
              * Absent where the Graph page is unavailable.
              */
-            addToGraph?: (term: RdfTerm) => boolean;
+            addToGraph?: (term: RdfTerm, title?: string) => boolean;
         }
 
         var resultTableSequence = 0;
@@ -7925,12 +8048,18 @@ namespace workbench {
                 && has(['target', 'o', 'object', 'to']);
         }
 
-        /** Queues a resource for the Graph page of `context` (workbench.graphAdditions); true when it was queued. */
-        export function addResourceToGraph(context: any, term: RdfTerm): boolean {
+        /**
+         * Queues a resource for the Graph page of `context` and says so in a notice that leads there
+         * (workbench.graphAdditions.addAndTell); true when it was queued. `title` names the resource in the notice.
+         */
+        export function addResourceToGraph(context: any, term: RdfTerm, title?: string): boolean {
             var additions = (workbench as any).graphAdditions;
             term = unpackTerm(term);
-            return Boolean(additions && term && (term.kind === 'iri' || (term.kind === 'bnode' && term.reference === true))
-                && additions.add(context, { kind: 'resource', term: exploreResource(term) }) > 0);
+            if (!additions || !term || !(term.kind === 'iri' || (term.kind === 'bnode' && term.reference === true))) {
+                return false;
+            }
+            var resource = exploreResource(term);
+            return additions.addAndTell(context, { kind: 'resource', term: resource }, title || resource) > 0;
         }
 
         /**
@@ -8015,6 +8144,10 @@ namespace workbench {
             private columnWidthGeneration = 0;
             private columnWidthPresentationSignature = '';
             private columnWidthAppliedWidth = -1;
+            /** The text of the rows a selection stands for, read when the selection changed (see copyTextOf). */
+            private copyText: ResultCopyText = null;
+            /** Counts what changes the text of rows that are already read: a layout, the tags, rows taken back. */
+            private copyRevision = 0;
 
             constructor(root: any, source: ResultTableSource, options?: ResultTableOptions) {
                 this.options = options || {};
@@ -8108,6 +8241,11 @@ namespace workbench {
                     this.listenWindow(pageView, 'resize', onPageResize, false);
                 }
                 this.installAutoLayoutObserver();
+                if (typeof this.document.addEventListener === 'function') {
+                    // Heard only while the table is on the page (see suspend).
+                    this.listenWindow(this.document, 'selectionchange', () => this.onSelectionChange(), false);
+                    this.listenWindow(this.document, 'copy', (event: any) => this.onCopy(event), false);
+                }
             }
 
             /**
@@ -8245,6 +8383,7 @@ namespace workbench {
                 this.disposers.forEach(dispose => dispose());
                 this.disposers = [];
                 this.windowListeners = [];
+                this.copyText = null;
             }
 
             private listenWindow(view: any, type: string, handler: any, options: any): void {
@@ -8253,9 +8392,15 @@ namespace workbench {
                 this.disposers.push(() => view.removeEventListener(type, handler, options));
             }
 
-            /** True for a short table whose owner asked for all of its rows (renderAllRows). */
+            /**
+             * True for a table of few enough rows to be drawn whole, as an ordinary table that the browser selects,
+             * copies and searches by itself (resultPlainRows, and an owner's maxDomRows).
+             */
             private rendersAllRows(): boolean {
-                return !!this.options.renderAllRows && this.source.rowCount() <= this.maxDomRows;
+                var plain = resultPlainRows(this.source.variables().length,
+                    this.root.getAttribute('data-effective-layout') === 'records');
+                return this.source.rowCount() <= (typeof this.options.maxDomRows === 'number'
+                    ? Math.min(plain, this.maxDomRows) : plain);
             }
 
             private isFullscreen(): boolean {
@@ -8637,8 +8782,10 @@ namespace workbench {
                     }
                 }
                 var copied = copyableTerm(term, display.label);
+                // The value and what follows it are wrapped in a span, not a block: a block inside a cell ends the line, and
+                // a browser would then copy each cell of a row on a line of its own.
                 if (display.exploreHref) {
-                    var resource = createElement(this.document, 'div', 'resource');
+                    var resource = createElement(this.document, 'span', 'resource');
                     // A literal with line breaks keeps them, in the cell's font, and wraps its long lines (C27).
                     var explore = createElement(this.document, 'a', display.preformatted ? 'rdf-preformatted' : '');
                     explore.setAttribute('href', display.exploreHref);
@@ -8665,10 +8812,10 @@ namespace workbench {
                         resource.appendChild(this.addToGraphButton(term, display.title));
                     }
                     target.appendChild(resource);
-                    this.appendTermTags(resource, display, term && term.direction, namespaces);
+                    this.appendTermTags(resource, display, term, namespaces);
                 } else if (copied) {
                     // A blank node without an Explore page can still be copied.
-                    var plain = createElement(this.document, 'div', 'resource');
+                    var plain = createElement(this.document, 'span', 'resource');
                     appendBreakableText(this.document, plain, display.label);
                     plain.appendChild(this.copyButton(display.kind, copied));
                     target.appendChild(plain);
@@ -8715,7 +8862,7 @@ namespace workbench {
                         event.preventDefault();
                         event.stopPropagation();
                     }
-                    if (this.options.addToGraph && this.options.addToGraph(term)) {
+                    if (this.options.addToGraph && this.options.addToGraph(term, title)) {
                         button.classList.add('is-added');
                         button.setAttribute('aria-label', title + ' is added to the graph');
                         button.setAttribute('title', 'Added to graph');
@@ -8724,22 +8871,25 @@ namespace workbench {
                 return button;
             }
 
-            /** A language badge, and a datatype tag unless the value is a string or a number (M4.3). */
-            private appendTermTags(target: any, display: FormattedRdfTerm, direction: string, namespaces: any) {
-                if (display.kind !== 'literal') {
+            /**
+             * A language badge, and a datatype tag unless the value is a string or a number (M4.3). Before a datatype
+             * tag stands a ^^ that takes no room (CSS), so that a copy reads 2026-12-16^^xsd:date and not the value and
+             * its datatype run together; what the page copies itself says the same (resultCellText).
+             */
+            private appendTermTags(target: any, display: FormattedRdfTerm, term: RdfTerm, namespaces: any) {
+                var text = termTagText(display, term, this.showDatatypes, namespaces || [], '');
+                if (!text) {
                     return;
                 }
-                if (display.language) {
-                    var language = createElement(this.document, 'span', 'rdf-language');
-                    language.textContent = '@' + display.language + (direction ? '--' + direction : '');
-                    target.appendChild(language);
-                    return;
+                if (!display.language) {
+                    var separator = createElement(this.document, 'span', 'rdf-tag-separator');
+                    separator.setAttribute('aria-hidden', 'true');
+                    separator.textContent = '^^';
+                    target.appendChild(separator);
                 }
-                if (this.showDatatypes && showsDatatypeTag(display)) {
-                    var datatype = createElement(this.document, 'span', 'rdf-datatype');
-                    datatype.textContent = abbreviatedIri(display.datatype, namespaces || []);
-                    target.appendChild(datatype);
-                }
+                var tag = createElement(this.document, 'span', display.language ? 'rdf-language' : 'rdf-datatype');
+                tag.textContent = text;
+                target.appendChild(tag);
             }
 
             private renderRecords(): Promise<void> {
@@ -9754,6 +9904,266 @@ namespace workbench {
                 this.recordNodes = {};
                 this.rowRenderGeneration++;
                 this.recordRenderGeneration++;
+                this.copyRevision++;
+            }
+
+            /**
+             * Copying. The table draws only the rows near the scroll position when it has many, so a selection that
+             * reaches further holds a spacer in place of the rows it stands for, and the browser would copy the drawn
+             * rows as though they were all of them. The copy of a selection that holds a spacer whole is therefore
+             * the table's: what the browser would copy before the rows and after them, with every row of the span
+             * between, as the layout shows them. A browser fills the clipboard only while it handles the copy, and
+             * without a clipboard to write to later (a page on plain HTTP has none) that is the only time: so the rows
+             * are read as text when the selection changes, to be at hand by then. Among drawn rows, and in a table drawn
+             * whole, the browser copies by itself. (As the lists of workbench.views.bindRowWindows.)
+             */
+            private pageSelection(): any {
+                var view = this.document.defaultView || (typeof window !== 'undefined' ? window : null);
+                return view && typeof view.getSelection === 'function' ? view.getSelection() : null;
+            }
+
+            /** The box of the rows as they are laid out now, its spacers and its drawn rows by row number. */
+            private drawnRows(): { parent: any; above: any; below: any; nodes: { [index: string]: any } } {
+                var records = this.inRecordBox(this.root.getAttribute('data-effective-layout'));
+                var parent = records ? this.records : this.tableBody;
+                var inPlace = (spacer: any) => spacer && spacer.parentNode === parent ? spacer : null;
+                return { parent: parent,
+                    above: inPlace(records ? this.recordTopSpacer : this.topSpacer),
+                    below: inPlace(records ? this.recordBottomSpacer : this.bottomSpacer),
+                    nodes: records ? this.recordNodes : this.rowNodes };
+            }
+
+            /**
+             * The rows a selection stands for when it holds a spacer whole, or null: a selection among the drawn rows,
+             * or one that only ends at a spacer (as selecting the last drawn row can), is the browser's to copy.
+             */
+            private copySpan(selection: any): { start: number; end: number } | null {
+                if (this.disposed || !this.active || !selection || selection.isCollapsed || !selection.rangeCount
+                        || typeof selection.containsNode !== 'function') {
+                    return null;
+                }
+                var drawn = this.drawnRows();
+                if (!drawn.above && !drawn.below) {
+                    // Every row is drawn.
+                    return null;
+                }
+                // A table that is not shown (its page is hidden) is in the document all the same, and so in a selection
+                // of everything.
+                var box = drawn.parent === this.records ? this.records : this.tableWrap;
+                if (typeof box.getClientRects === 'function' && !box.getClientRects().length) {
+                    return null;
+                }
+                var top = !!drawn.above && selection.containsNode(drawn.above, false);
+                var bottom = !!drawn.below && selection.containsNode(drawn.below, false);
+                if (!top && !bottom) {
+                    return null;
+                }
+                var rowStart = Infinity;
+                var rowEnd = -1;
+                var first: number = null;
+                var last: number = null;
+                Object.keys(drawn.nodes).forEach(key => {
+                    var index = Number(key);
+                    rowStart = Math.min(rowStart, index);
+                    rowEnd = Math.max(rowEnd, index + 1);
+                    if (selection.containsNode(drawn.nodes[key], true)) {
+                        first = first === null ? index : Math.min(first, index);
+                        last = last === null ? index : Math.max(last, index);
+                    }
+                });
+                if (rowEnd < 0) {
+                    return null;
+                }
+                return resultCopySpan({ rowCount: this.source.rowCount(), rowStart: rowStart, rowEnd: rowEnd,
+                    top: top, bottom: bottom, first: first, last: last });
+            }
+
+            /** Rows from row number `start` as text, as the layout shows them: what a browser copies of drawn rows. */
+            private rowsAsText(rows: any[][], start: number): string {
+                var layout = this.root.getAttribute('data-effective-layout');
+                if (layout === 'nquads') {
+                    return rows.map((values, index) => nquadsStatement(this.statementOf(values, start + index)) + '\n').join('');
+                }
+                var variables = this.source.variables();
+                var options = (rowIndex: number): ResultTextOptions => ({ namespaces: this.source.namespaces(rowIndex),
+                    showDatatypes: this.showDatatypes,
+                    unbound: (column: number) => this.options.unboundLabel
+                        ? this.options.unboundLabel(variables[column] || '') : '' });
+                if (layout === 'records') {
+                    // A record: its title, then a line for each name and each value.
+                    return rows.map((values, index) => 'Record ' + (start + index + 1) + '\n'
+                        + variables.map((name, column) => this.columnLabel(name) + '\n'
+                            + resultCellText(values[column], options(start + index), column) + '\n').join('')).join('');
+                }
+                return rows.map((values, index) => resultRowsText([values], options(start + index))).join('');
+            }
+
+            /**
+             * The rows from `start` up to `end` as text, read from the source a few thousand at a time, for as long as
+             * `wanted` says so: a selection that has moved on no longer waits for these rows.
+             */
+            private readRowsText(start: number, end: number, wanted: () => boolean): Promise<string> {
+                var parts: string[] = [];
+                var read = (from: number): Promise<string> => {
+                    if (!wanted()) {
+                        return Promise.reject(new Error('The selection changed.'));
+                    }
+                    if (from >= end) {
+                        return Promise.resolve(parts.join(''));
+                    }
+                    var count = Math.min(RESULT_TEXT_CHUNK, end - from);
+                    return this.source.read(from, count).then(rows => {
+                        parts.push(this.rowsAsText(rows, from));
+                        // A source that answers fewer rows than it said it has would never get to the end.
+                        return rows.length ? read(from + rows.length) : parts.join('');
+                    });
+                };
+                return Promise.resolve().then(() => read(Math.max(0, start)));
+            }
+
+            /** The text of a span of rows, read once for the same rows shown the same way. */
+            private copyTextOf(span: { start: number; end: number }): ResultCopyText {
+                var key = [span.start, span.end, this.source.rowCount(), this.copyRevision, this.showDatatypes,
+                    this.root.getAttribute('data-effective-layout'), this.headerSignature].join('|');
+                if (this.copyText && this.copyText.key === key) {
+                    return this.copyText;
+                }
+                var entry: ResultCopyText = { key: key, text: null, reading: null, awaited: false };
+                this.copyText = entry;
+                entry.reading = this.readRowsText(span.start, span.end,
+                    () => !this.disposed && (entry.awaited || this.copyText === entry)).then(text => {
+                    entry.text = text;
+                    return text;
+                });
+                // Whoever copies hears of a failed read; nobody may ask for rows that were only made ready.
+                entry.reading.then(null, (): void => undefined);
+                return entry;
+            }
+
+            /**
+             * What the browser would copy of the selection before the rows and after them (the page above the table and
+             * its heading, the page below): the selection is put on each part in turn and read, since only a selection
+             * says its text as it is copied, and then put back as it was.
+             */
+            private aroundRows(selection: any): { before: string; after: string } {
+                var around = { before: '', after: '' };
+                var parent = this.drawnRows().parent;
+                var edges = parent.children || [];
+                if (typeof this.document.createRange !== 'function' || !edges.length
+                        || typeof selection.getRangeAt !== 'function' || typeof selection.setBaseAndExtent !== 'function') {
+                    return around;
+                }
+                var selected = selection.getRangeAt(0);
+                var held = { anchor: selection.anchorNode, anchorOffset: selection.anchorOffset,
+                    focus: selection.focusNode, focusOffset: selection.focusOffset };
+                var textOf = (range: any): string => {
+                    if (range.collapsed) {
+                        return '';
+                    }
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    return String(selection.toString());
+                };
+                try {
+                    var before = this.document.createRange();
+                    before.setStart(selected.startContainer, selected.startOffset);
+                    // An end before the start leaves nothing: the selection starts among the rows.
+                    before.setEndBefore(edges[0]);
+                    var after = this.document.createRange();
+                    after.setEnd(selected.endContainer, selected.endOffset);
+                    after.setStartAfter(edges[edges.length - 1]);
+                    // The rows start on a line of their own, wherever the browser ends the text before them.
+                    around.before = textOf(before).replace(/[^\n]$/, '$&\n');
+                    around.after = textOf(after);
+                } finally {
+                    selection.setBaseAndExtent(held.anchor, held.anchorOffset, held.focus, held.focusOffset);
+                }
+                return around;
+            }
+
+            /** Says what became of a copy, in the page's notice (workbench.toast): seen, and announced. */
+            private sayOfCopy(message: string): void {
+                var toast = (workbench as any).toast;
+                if (toast && typeof toast.show === 'function') {
+                    toast.show({ message: message, timeout: 6000 });
+                }
+            }
+
+            /** What the layout shows a row as, for a notice of a copy: a row, a record or a statement. */
+            private copiedNoun(): string {
+                var layout = this.root.getAttribute('data-effective-layout');
+                return layout === 'records' ? 'record' : layout === 'nquads' ? 'statement' : 'row';
+            }
+
+            private onSelectionChange(): void {
+                var span = this.copySpan(this.pageSelection());
+                if (span && span.end - span.start <= RESULT_COPY_ROW_LIMIT) {
+                    this.copyTextOf(span);
+                } else {
+                    // The rows of a selection that is gone are not kept.
+                    this.copyText = null;
+                }
+            }
+
+            private onCopy(event: any): void {
+                var target = event && event.target;
+                // Text selected in a field is the field's to copy, whatever is selected on the page; and one table
+                // takes a copy over (no page shows two long ones at once).
+                if (this.disposed || !event || event.defaultPrevented
+                        || /^(?:INPUT|TEXTAREA|SELECT)$/.test(String(target && target.tagName || '').toUpperCase())
+                        || (target && target.isContentEditable)) {
+                    return;
+                }
+                var selection = this.pageSelection();
+                var span = this.copySpan(selection);
+                if (!span) {
+                    return;
+                }
+                // From here the browser would copy the drawn rows as though they were all of them.
+                event.preventDefault();
+                var count = span.end - span.start;
+                // The layout of the copy: the notices that come after it name what was copied.
+                var noun = this.copiedNoun();
+                var counted = countedText(count, noun);
+                if (count > RESULT_COPY_ROW_LIMIT) {
+                    var hint = this.options.copyLimitHint ? this.options.copyLimitHint() : '';
+                    this.sayOfCopy('Too many ' + noun + 's to copy at once.' + (hint ? ' ' + hint : ''));
+                    return;
+                }
+                var entry = this.copyTextOf(span);
+                var around = this.aroundRows(selection);
+                var whole = (text: string): string => around.before + text + around.after;
+                if (entry.text !== null && event.clipboardData && typeof event.clipboardData.setData === 'function') {
+                    event.clipboardData.setData('text/plain', whole(entry.text));
+                    this.sayOfCopy('Copied ' + counted + '.');
+                    return;
+                }
+                this.sayOfCopy('Reading ' + counted + '…');
+                entry.awaited = true;
+                entry.reading.then(text => {
+                    if (this.disposed) {
+                        return undefined;
+                    }
+                    var view = this.document.defaultView || (typeof window !== 'undefined' ? window : null);
+                    var host = (view && view.navigator) || (typeof navigator !== 'undefined' ? navigator : null);
+                    var clipboard = host && host.clipboard;
+                    var written: Promise<void> = clipboard && typeof clipboard.writeText === 'function'
+                        ? clipboard.writeText(whole(text)) : Promise.reject();
+                    return written.then(() => {
+                        if (!this.disposed) {
+                            this.sayOfCopy('Copied ' + counted + '.');
+                        }
+                    }, () => {
+                        // No clipboard to write to after the copy, or it refused: the next copy has the rows at hand.
+                        if (!this.disposed) {
+                            this.sayOfCopy('The ' + noun + 's are ready. Copy again.');
+                        }
+                    });
+                }, () => {
+                    if (!this.disposed) {
+                        this.sayOfCopy('Could not read the ' + noun + 's.');
+                    }
+                });
             }
         }
 

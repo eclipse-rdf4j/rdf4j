@@ -127,20 +127,88 @@ test('forgetting a deleted repository removes what every user kept for it, and o
         'its saved results are given up, also one no tab names any more');
 });
 
-test('a repository a user no longer sees is forgotten for that user only', () => {
-    const { workspace: shared } = sandboxed();
+/** Query tabs as the Query page stores them: a query, and the saved result of its last run. */
+function tabsState(query, storeId) {
+    return JSON.stringify({ version: 1, activeId: 'a', tabs: [{ id: 'a', title: 'People', saved: false, query,
+        queryLn: 'SPARQL', dirty: true, lastRun: storeId ? { status: 'done', saved: { storeId } } : null }] });
+}
+const graphScope = (user, repository) => JSON.stringify(['repository-v3', '/wb', SERVER, user, repository]);
+const DAY = 24 * 60 * 60 * 1000;
+
+test('a deleted repository is set aside under an archive id: its queries, pages and choices, not its results', () => {
+    const { workspace: shared, discarded } = sandboxed();
     const tabs = (user, repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user, repository]);
-    const local = mapStorage({ [tabs('ada', 'a')]: '{}', [tabs('ada', 'b')]: '{}', [tabs('bob', 'b')]: '{}',
-        [tabs('ada', 'c')]: '{}' });
-    const session = mapStorage();
-    assert.deepEqual(Array.from(shared.forgetMissingRepositories(SERVER, 'ada', ['a', 'c'], local, session)), ['b']);
-    assert.deepEqual([...local.values.keys()].sort(), [tabs('ada', 'a'), tabs('ada', 'c'), tabs('bob', 'b')].sort());
+    const pages = (user, repository) => shared.WORKSPACE_PREFIX + JSON.stringify([SERVER, user, repository]);
+    const profiles = (user, repository) => 'graph-field-label-profiles-v1:' + graphScope(user, repository);
+    const draft = (repository) => 'workbench:update-draft:' + encodeURIComponent(SERVER) + ':'
+        + encodeURIComponent(repository);
+    const page = JSON.stringify({ lastView: 'graph', at: 1,
+        pages: { graph: { url: '/wb/repositories/gone/graph', scrollY: 0, form: [], extra: null, at: 1 } } });
+    const local = mapStorage({
+        [tabs('', 'gone')]: tabsState('SELECT * { ?s ?p ?o }', 'rows-1'), [tabs('ada', 'gone')]: tabsState('ASK {}', 'rows-2'),
+        [tabs('', 'kept')]: tabsState('ASK {}', 'rows-3'), [pages('', 'gone')]: page,
+        [profiles('', 'gone')]: '{"people":true}', [profiles('', 'kept')]: '{"people":false}',
+        ['rdf4j-workbench-graph-additions:' + graphScope('', 'gone')]: '[]',
+        [draft('gone')]: 'INSERT DATA {}'
+    });
+    const session = mapStorage({ [tabs('', 'gone')]: tabsState('SELECT ?latest { ?latest ?p ?o }', 'rows-4'),
+        ['workbench:explored:' + encodeURIComponent(SERVER + ':s') + ':gone']: '?resource=x' });
+    const archive = shared.archiveId('gone', 1000);
+    assert.deepEqual({ ...shared.archivedRepository(archive) }, { repositoryId: 'gone', at: 1000 });
+    assert.equal(shared.archivedRepository('gone'), null);
+
+    assert.equal(shared.retireRepository(SERVER, 'gone', undefined, local, session, 1000), archive);
+
+    assert.deepEqual([...local.values.keys()].sort(), [
+        tabs('', archive), tabs('ada', archive), tabs('', 'kept'), pages('', archive), profiles('', archive),
+        profiles('', 'kept'), draft(archive)
+    ].sort());
+    assert.deepEqual([...session.values.keys()], [], 'nothing of it stays in this page\'s own storage');
+    const kept = JSON.parse(local.getItem(tabs('', archive)));
+    assert.deepEqual(kept.tabs.map((tab) => [tab.query, tab.title, tab.lastRun]),
+        [['SELECT ?latest { ?latest ?p ?o }', 'People', null]], 'this page\'s copy of the tabs, their text only');
+    assert.equal(local.getItem(pages('', archive)), page);
+    assert.equal(local.getItem(profiles('', archive)), '{"people":true}');
+    assert.equal(local.getItem(draft(archive)), 'INSERT DATA {}');
+    assert.deepEqual(discarded.sort(), ['rows-1', 'rows-2', 'rows-4'], 'its saved results are given up');
+
+    // Set aside again (a page of it that was still open wrote its state, or a repository of the same name was
+    // deleted): one archive, with the later state and what only the earlier one had.
+    local.setItem(tabs('', 'gone'), tabsState('ASK { ?again ?p ?o }'));
+    const later = shared.retireRepository(SERVER, 'gone', undefined, local, session, 5000);
+    assert.deepEqual([...local.values.keys()].sort(), [
+        tabs('', later), tabs('ada', later), tabs('', 'kept'), pages('', later), profiles('', later),
+        profiles('', 'kept'), draft(later)
+    ].sort());
+    assert.equal(JSON.parse(local.getItem(tabs('', later))).tabs[0].query, 'ASK { ?again ?p ?o }');
+    assert.equal(JSON.parse(local.getItem(tabs('ada', later))).tabs[0].query, 'ASK {}');
+    assert.equal(local.getItem(pages('', later)), page);
+    assert.equal(shared.retireRepository(SERVER, 'never-used', undefined, local, session, 6000), '',
+        'a repository this browser keeps nothing for leaves no archive');
 });
 
-test('a deletion started here is forgotten once the Repositories list confirms it', async () => {
+test('a repository a user no longer sees is set aside for that user only, and kept for 30 days', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (user, repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user, repository]);
+    const old = shared.archiveId('old', 1000);
+    const local = mapStorage({ [tabs('ada', 'a')]: tabsState('ASK {}'), [tabs('ada', 'b')]: tabsState('ASK {}'),
+        [tabs('bob', 'b')]: tabsState('ASK {}'), [tabs('ada', 'c')]: tabsState('ASK {}'),
+        [tabs('ada', old)]: tabsState('ASK {}') });
+    const session = mapStorage();
+    const now = 1000 + 29 * DAY;
+    assert.deepEqual(Array.from(shared.retireMissingRepositories(SERVER, 'ada', ['a', 'c'], local, session, now)), ['b']);
+    assert.deepEqual([...local.values.keys()].sort(), [tabs('ada', 'a'), tabs('ada', 'c'), tabs('bob', 'b'),
+        tabs('ada', shared.archiveId('b', now)), tabs('ada', old)].sort(), 'an archive is not a missing repository');
+    assert.deepEqual(Array.from(shared.retireMissingRepositories(SERVER, 'ada', ['a', 'c'], local, session,
+        1000 + 31 * DAY)), []);
+    assert.ok(!local.values.has(tabs('ada', old)), 'an archive older than 30 days goes');
+    assert.ok(local.values.has(tabs('ada', shared.archiveId('b', now))));
+});
+
+test('a deletion started here sets the repository aside once the Repositories list confirms it', async () => {
     const { workspace: shared } = sandboxed();
     const tabs = shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, '', 'gone']);
-    const local = mapStorage({ [tabs]: '{}' });
+    const local = mapStorage({ [tabs]: tabsState('ASK {}') });
     const session = mapStorage();
     const list = { viewId: 'repositories', vars: ['id'], rowCount: 0, rowStore: { read: async () => [] },
         metadata: { 'server-identity': SERVER + ':s', 'server-user': '' } };
@@ -153,7 +221,189 @@ test('a deletion started here is forgotten once the Repositories list confirms i
     shared.deletionStarted(SERVER + ':s', 'gone', '', session);
     assert.equal(await shared.deletionDone(list, session, local), 'gone');
     assert.ok(!local.values.has(tabs));
+    const sources = shared.stateSources(SERVER, '', 'new', local, session);
+    assert.deepEqual(Array.from(sources, (source) => source.repositoryId), ['gone']);
+    assert.ok(sources[0].deletedAt > 0 && local.values.has(shared.QUERY_TABS_PREFIX
+        + JSON.stringify([SERVER, '', sources[0].id])), 'its queries are kept, as a deleted repository\'s');
     assert.equal(await shared.deletionDone(list, session, local), '', 'once only');
+});
+
+test('a Repositories list that is shown sets aside what is kept for the repositories it no longer has', async () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (user, repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user, repository]);
+    const local = mapStorage({ [tabs('', 'here')]: tabsState('ASK {}'), [tabs('', 'gone')]: tabsState('ASK {}'),
+        [tabs('ada', 'gone')]: tabsState('ASK {}') });
+    const session = mapStorage();
+    const id = (value) => ({ kind: 'literal', value });
+    const list = { viewId: 'repositories', vars: ['id', 'description'], rowCount: 1,
+        rowStore: { read: async () => [[id('here'), id('Here')]] },
+        metadata: { 'server-identity': SERVER + ':s', 'server-user': '' } };
+    assert.deepEqual(Array.from(await shared.repositoriesListed({ ...list, viewId: 'summary' }, local, session)), []);
+    assert.deepEqual(Array.from(await shared.repositoriesListed({ ...list, error: { message: 'Unauthorized' } }, local,
+        session)), [], 'a list that failed to load says nothing');
+    assert.deepEqual(Array.from(await shared.repositoriesListed({ ...list, rowCount: 2 }, local, session)), [],
+        'nor does an incomplete one');
+    assert.ok(local.values.has(tabs('', 'gone')));
+    assert.deepEqual(Array.from(await shared.repositoriesListed(list, local, session)), ['gone']);
+    assert.ok(!local.values.has(tabs('', 'gone')) && local.values.has(tabs('', 'here')));
+    assert.ok(local.values.has(tabs('ada', 'gone')), 'another user may still see it');
+    assert.deepEqual(Array.from(shared.stateSources(SERVER, '', 'new', local, session), (source) =>
+        [source.repositoryId, source.deletedAt !== null]), [['gone', true], ['here', false]]);
+});
+
+test('state can be copied from deleted repositories first, the latest first, then from the others', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (user, repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user, repository]);
+    const pages = (user, repository) => shared.WORKSPACE_PREFIX + JSON.stringify([SERVER, user, repository]);
+    const page = (repository) => JSON.stringify({ lastView: 'types', at: 1, pages: { types: {
+        url: '/wb/repositories/' + repository + '/types', scrollY: 0, form: [], extra: null, at: 1 } } });
+    const local = mapStorage({
+        [tabs('', shared.archiveId('first', 1000))]: tabsState('ASK {}'),
+        [pages('', shared.archiveId('second', 2000))]: page('second'),
+        [tabs('', 'zeta')]: tabsState('ASK {}'), [pages('', 'alpha')]: page('alpha'),
+        [tabs('', 'target')]: tabsState('ASK {}'), [tabs('', 'empty')]: tabsState('  '),
+        [tabs('ada', 'hers')]: tabsState('ASK {}'), [tabs('', 'broken')]: '{broken'
+    });
+    const sources = shared.stateSources(SERVER, '', 'target', local, mapStorage());
+    assert.deepEqual(Array.from(sources, (source) => [source.repositoryId, source.deletedAt]),
+        [['second', 2000], ['first', 1000], ['alpha', null], ['zeta', null]]);
+    assert.equal(sources[0].id, shared.archiveId('second', 2000));
+    assert.equal(sources[2].id, 'alpha');
+});
+
+test('copying state brings the queries, the pages with their addresses, the choices and the draft', () => {
+    const { workspace: shared, discarded } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    const pages = (repository) => shared.WORKSPACE_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    const profiles = (repository) => 'graph-field-label-profiles-v1:' + graphScope('ada', repository);
+    const draft = (repository) => 'workbench:update-draft:' + encodeURIComponent(SERVER) + ':'
+        + encodeURIComponent(repository);
+    const local = mapStorage({
+        [tabs('my repo')]: tabsState('SELECT * { ?s ?p ?o }', 'rows-1'),
+        [pages('my repo')]: JSON.stringify({ lastView: 'explore', at: 1, pages: {
+            explore: { url: '/wb/repositories/my%20repo/explore?resource=%3Curn%3Aa%3E', scrollY: 40, form: [], extra: null,
+                at: 1 },
+            graph: { url: '/wb/repositories/my%20repo/graph', scrollY: 0, form: [], extra: { view: 'cards' }, at: 1 } } }),
+        [profiles('my repo')]: '{"people":true}', [draft('my repo')]: 'INSERT DATA {}',
+        [tabs('new')]: tabsState('ASK { ?old ?p ?o }', 'rows-7'), [profiles('new')]: '{"people":false}'
+    });
+    const session = mapStorage();
+    const from = { digest: SERVER, user: 'ada', repositoryId: 'my repo' };
+    const to = { digest: SERVER, user: 'ada', repositoryId: 'new' };
+
+    shared.copyRepositoryState(from, to, local, session);
+
+    const copied = JSON.parse(local.getItem(tabs('new')));
+    assert.deepEqual(copied.tabs.map((tab) => [tab.query, tab.lastRun]), [['SELECT * { ?s ?p ?o }', null]]);
+    assert.deepEqual(JSON.parse(session.getItem(tabs('new'))), copied, 'this page reads the copied tabs too');
+    assert.deepEqual(discarded, ['rows-7'], 'the saved results of the tabs replaced are given up');
+    const workspace = shared.readWorkspace(to, local);
+    assert.equal(workspace.lastView, 'explore');
+    assert.equal(workspace.pages.explore.url, '/wb/repositories/new/explore?resource=%3Curn%3Aa%3E');
+    assert.equal(workspace.pages.explore.scrollY, 40);
+    assert.deepEqual({ ...workspace.pages.graph.extra }, { view: 'cards' });
+    assert.equal(local.getItem(profiles('new')), '{"people":true}');
+    assert.equal(local.getItem(draft('new')), 'INSERT DATA {}');
+    assert.ok(local.values.has(tabs('my repo')) && local.values.has(pages('my repo')), 'the source keeps its own');
+
+    // From a deleted repository: the addresses are those of the repository it was.
+    const archive = shared.retireRepository(SERVER, 'my repo', 'ada', local, session, 1000);
+    const other = { digest: SERVER, user: 'ada', repositoryId: 'other' };
+    shared.copyRepositoryState({ digest: SERVER, user: 'ada', repositoryId: archive }, other, local, session);
+    assert.equal(shared.readWorkspace(other, local).pages.graph.url, '/wb/repositories/other/graph');
+    assert.equal(JSON.parse(local.getItem(tabs('other'))).tabs[0].query, 'SELECT * { ?s ?p ?o }');
+    assert.equal(local.getItem(profiles('other')), '{"people":true}');
+});
+
+test('copying from a repository without queries leaves the target one empty tab in place of its own', () => {
+    const { workspace: shared, discarded } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    const pages = (repository) => shared.WORKSPACE_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    // The source was only looked at: it has a page that was left, and no query.
+    const local = mapStorage({
+        [pages('seen')]: JSON.stringify({ lastView: 'graph', at: 1, pages: {
+            graph: { url: '/wb/repositories/seen/graph', scrollY: 0, form: [], extra: null, at: 1 } } }),
+        [tabs('new')]: tabsState('ASK { ?old ?p ?o }', 'rows-7')
+    });
+    const session = mapStorage();
+
+    shared.copyRepositoryState({ digest: SERVER, user: 'ada', repositoryId: 'seen' },
+        { digest: SERVER, user: 'ada', repositoryId: 'new' }, local, session);
+
+    const copied = JSON.parse(local.getItem(tabs('new')));
+    assert.deepEqual(copied.tabs.map((tab) => [tab.query, tab.lastRun]), [['', null]]);
+    assert.deepEqual(JSON.parse(session.getItem(tabs('new'))), copied);
+    assert.deepEqual(discarded, ['rows-7'], 'the saved results of the tabs replaced are given up');
+    assert.equal(shared.readWorkspace({ digest: SERVER, user: 'ada', repositoryId: 'new' }, local).pages.graph.url,
+        '/wb/repositories/new/graph');
+});
+
+test('what was added to a repository\'s graph before goes with the rest: set aside, copied, and not left behind', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, 'ada', repository]);
+    // What "Add to graph" suggests as "Added before" (graph-explorer, add-suggestions.ts).
+    const history = (repository) => 'rdf4j-workbench-graph-add-history:' + graphScope('ada', repository);
+    const local = mapStorage({ [tabs('gone')]: tabsState('ASK {}'), [history('gone')]: '["ex:ada"]',
+        [history('kept')]: '["ex:grace"]' });
+    const session = mapStorage();
+
+    const archive = shared.retireRepository(SERVER, 'gone', 'ada', local, session, 1000);
+    assert.equal(local.getItem(history('gone')), null, 'a repository of that name starts without it');
+    assert.equal(local.getItem(history(archive)), '["ex:ada"]');
+    assert.equal(local.getItem(history('kept')), '["ex:grace"]');
+
+    shared.copyRepositoryState({ digest: SERVER, user: 'ada', repositoryId: archive },
+        { digest: SERVER, user: 'ada', repositoryId: 'new' }, local, session);
+    assert.equal(local.getItem(history('new')), '["ex:ada"]');
+
+    shared.forgetRepository(SERVER, archive, 'ada', local, session);
+    assert.equal(local.getItem(history(archive)), null, 'the archive takes it along when it goes');
+    assert.equal(local.getItem(history('new')), '["ex:ada"]');
+});
+
+test('a repository opened for the first time is offered a deleted repository\'s state until that is answered', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (repository) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, '', repository]);
+    const scope = (repository) => ({ digest: SERVER, user: '', repositoryId: repository });
+    const local = mapStorage({ [tabs('used')]: tabsState('ASK {}'), [tabs('other')]: tabsState('ASK {}') });
+    const session = mapStorage();
+    assert.deepEqual(Array.from(shared.copyOffer(scope('new'), local, session)), [], 'nothing was deleted');
+
+    shared.retireRepository(SERVER, 'other', undefined, local, session, 1000);
+    assert.deepEqual(Array.from(shared.copyOffer(scope('used'), local, session)), [],
+        'a repository with state of its own is not new');
+    assert.deepEqual(Array.from(shared.copyOffer(scope('new'), local, session), (source) => source.repositoryId),
+        ['other', 'used'], 'the deleted repository first');
+    local.setItem(tabs('new'), tabsState('ASK { ?typed ?since ?then }'));
+    assert.equal(shared.copyOffer(scope('new'), local, session).length, 2, 'still offered after it was used');
+    shared.answerOffer(scope('new'), local);
+    assert.deepEqual(Array.from(shared.copyOffer(scope('new'), local, session)), [], 'answered: not offered again');
+    assert.deepEqual(Array.from(shared.copyOffer(scope('used'), local, session)), [], 'and never for the one in use');
+
+    // Deleted and created again under the same name: it is new again.
+    shared.retireRepository(SERVER, 'new', undefined, local, session, 2000);
+    assert.deepEqual(Array.from(shared.copyOffer(scope('new'), local, session), (source) => [source.repositoryId,
+        source.deletedAt]), [['new', 2000], ['other', 1000], ['used', null]]);
+});
+
+test('the repository list is asked for an offer only when it could show a repository with state to be gone', () => {
+    const { workspace: shared } = sandboxed();
+    const tabs = (repository, user) => shared.QUERY_TABS_PREFIX + JSON.stringify([SERVER, user || '', repository]);
+    const scope = (repository) => ({ digest: SERVER, user: '', repositoryId: repository });
+    const session = mapStorage();
+    assert.equal(shared.listMayOffer(scope('new'), mapStorage(), session), false, 'this browser keeps nothing');
+    assert.equal(shared.listMayOffer(scope('new'), mapStorage({ [tabs('other', 'ada')]: tabsState('ASK {}') }),
+        session), false, 'another user\'s state is not offered');
+
+    const local = mapStorage({ [tabs('other')]: tabsState('ASK {}') });
+    assert.equal(shared.listMayOffer(scope('new'), local, session), true, 'the other repository may be gone');
+    assert.equal(shared.listMayOffer(scope('other'), local, session), false, 'a repository with state is not new');
+    shared.answerOffer(scope('new'), local);
+    assert.equal(shared.listMayOffer(scope('new'), local, session), false, 'an answered offer is not made again');
+
+    // What is already set aside is offered without the list (copyOffer).
+    shared.retireRepository(SERVER, 'other', undefined, local, session, 1000);
+    assert.equal(shared.listMayOffer(scope('later'), local, session), false, 'no other repository is left to check');
 });
 
 test('a page of a repository is remembered with what was typed, short values only, and read back', () => {

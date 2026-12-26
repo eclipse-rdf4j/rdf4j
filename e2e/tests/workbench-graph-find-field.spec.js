@@ -28,39 +28,34 @@ test.beforeEach(async ({ page }) => {
     await page.addScriptTag({path:path.join(output,'fixture.js')});
 });
 
-test('large and unknown repositories require the separate action, never bare Enter', async ({ page }) => {
+// The repository search is an index lookup of the exact label, so Enter starts it whatever the repository's size.
+test('Enter searches the repository when no loaded node matches', async ({ page }) => {
     const input = page.getByRole('combobox');
     await input.fill('Bob');
     await expect(page.getByText('No matches in the loaded graph')).toBeVisible();
-    await input.press('Enter');
-    await expect(page.locator('output')).toHaveText('[]');
-    await expect(page.getByText('No matches in the loaded graph')).toBeVisible();
-    await page.getByRole('button', {name:'Search entire repository',exact:true}).click();
-    await expect(page.locator('output')).toHaveText('["search:Bob"]');
-    await page.getByRole('button', {name:'Unknown',exact:true}).click();
-    await input.fill('Carol');
-    await expect(page.getByText('No matches in the loaded graph')).toBeVisible();
+    await expect(page.getByText(/may take time|statements|size is unknown/i)).toHaveCount(0);
     await input.press('Enter');
     await expect(page.locator('output')).toHaveText('["search:Bob"]');
+    await expect(page.getByRole('button', {name:'Search entire repository',exact:true})).not.toBeVisible();
 });
 
-test('local matches stay instant and small stores retain Enter fallback', async ({ page }) => {
+test('local matches stay instant and win over the repository on Enter', async ({ page }) => {
     const input = page.getByRole('combobox');
     await input.fill('Alice');
     await expect(page.getByRole('option', {name: /Alice/})).toBeVisible();
     await input.press('Enter');
     await expect(page.locator('output')).toHaveText('["reveal:urn:alice"]');
-    await page.getByRole('button', {name:'Small',exact:true}).click();
     await input.fill('Bob');
     await expect(page.getByText('No matches in the loaded graph')).toBeVisible();
     await input.press('Enter');
     await expect(page.locator('output')).toHaveText('["reveal:urn:alice","search:Bob"]');
 });
 
-test('exact IRI lookup remains explicit and keyboard accessible on large repositories', async ({ page }) => {
+test('exact IRI lookup and the repository action are keyboard accessible', async ({ page }) => {
     const input = page.getByRole('combobox');
     await input.fill('https://example.org/bob');
     await expect(page.getByText('No matches in the loaded graph')).toBeVisible();
+    await expect(page.getByRole('button', {name:'Load this resource',exact:true})).toBeVisible();
     await input.press('Enter');
     await expect(page.locator('output')).toHaveText('["search:https://example.org/bob"]');
     await input.fill('Carol');

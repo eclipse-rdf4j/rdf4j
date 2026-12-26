@@ -163,8 +163,9 @@ test('Types show a dash when counting timed out or failed', async () => {
 test('a scroll made while the list rows are being bound moves the row window without another scroll', async () => {
     const { workbench, window } = loadWorkbench();
     workbench.app.loadModel = () => new Promise(() => {});
+    // Long enough to draw only the rows near the scroll position: a list of up to 10,000 rows is drawn whole.
     const model = listModel('contexts', ['context'],
-        Array.from({ length: 400 }, (_unused, index) => [iri('urn:ex:g' + index)]));
+        Array.from({ length: 12000 }, (_unused, index) => [iri('urn:ex:g' + index)]));
     const page = harness(window, model);
     let top = 0;
     page.geometry.getBoundingClientRect = () => ({ top, height: model.rowCount * 44 });
@@ -183,7 +184,7 @@ test('a scroll made while the list rows are being bound moves the row window wit
     await settle();
 
     assert.ok(page.listeners.has('scroll'), 'the window follows later scrolling');
-    assert.ok(model.rowStart > 300, `the row window shows the scrolled-to rows, not those from ${model.rowStart}`);
+    assert.ok(model.rowStart > 11000, `the row window shows the scrolled-to rows, not those from ${model.rowStart}`);
     dispose();
 });
 

@@ -47,13 +47,18 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.repository.http.HTTPRepository;
+import org.eclipse.rdf4j.rio.ParserConfig;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParserRegistry;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.UnsupportedRDFormatException;
+import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.eclipse.rdf4j.rio.helpers.RDFInputDecompressionLimitException;
 import org.eclipse.rdf4j.rio.helpers.RDFInputDispatcher;
+import org.eclipse.rdf4j.rio.helpers.XMLParserSettings;
+import org.eclipse.rdf4j.rio.ntriples.NTriplesParserSettings;
 import org.eclipse.rdf4j.workbench.base.TransformationServlet;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
@@ -87,6 +92,10 @@ public class AddServlet extends TransformationServlet {
 	private static final String ISOLATION_LEVEL_OPTION = "isolation-level-option";
 	private static final String ISOLATION_LEVEL_OPTION_LABEL = "isolation-level-option-label";
 	private static final String ISOLATION_LEVEL_PARAM = Protocol.TRANSACTION_SETTINGS_PREFIX + IsolationLevel.NAME;
+	private static final String ACCEPT_INVALID_IRIS = "accept-invalid-iris";
+	private static final String ACCEPT_INVALID_RDFXML = "accept-invalid-rdfxml";
+	private static final String SKIP_INVALID_LINES = "skip-invalid-lines";
+	private static final String KEEP_BLANK_NODE_IDS = "keep-blank-node-ids";
 
 	private final Logger logger = LoggerFactory.getLogger(AddServlet.class);
 	private String allowedUrlOrigins;
@@ -182,6 +191,7 @@ public class AddServlet extends TransformationServlet {
 			String baseURI = req.getParameter("baseURI");
 			String contentType = req.getParameter("Content-Type");
 			TransactionSetting isolationLevel = parseIsolationLevel(req);
+			ParserConfig parserSettings = parserSettings(req);
 			Resource[] contexts = req.isParameterPresent(CONTEXT) ? new Resource[] { req.getResource(CONTEXT) }
 					: new Resource[0];
 			boolean urlPresent = req.isParameterPresent(URL);
@@ -190,12 +200,13 @@ public class AddServlet extends TransformationServlet {
 				throw new BadRequestException("Choose one import source");
 			}
 			if (serverFilePresent) {
-				addServerFile(req.getParameter(SERVER_FILE), baseURI, contentType, isolationLevel, contexts);
+				addServerFile(req.getParameter(SERVER_FILE), baseURI, contentType, isolationLevel, parserSettings,
+						contexts);
 			} else if (urlPresent) {
-				add(req.getUrl(URL), baseURI, contentType, isolationLevel, contexts);
+				add(req.getUrl(URL), baseURI, contentType, isolationLevel, parserSettings, contexts);
 			} else {
 				add(req.getContentParameter(), baseURI, contentType, req.getContentFileName(), isolationLevel,
-						contexts);
+						parserSettings, contexts);
 			}
 			writeDone(req, resp, "summary");
 		} catch (BadRequestException exc) {
@@ -205,13 +216,20 @@ public class AddServlet extends TransformationServlet {
 			}
 			TupleResultBuilder builder = getTupleResultBuilder(req, resp, resp.getOutputStream());
 			builder.start("error-message", "baseURI", CONTEXT, "Content-Type", ISOLATION_LEVEL_PARAM,
-					ISOLATION_LEVEL_OPTION, ISOLATION_LEVEL_OPTION_LABEL, SERVER_FILE_OPTION);
+					ISOLATION_LEVEL_OPTION, ISOLATION_LEVEL_OPTION_LABEL, SERVER_FILE_OPTION, ACCEPT_INVALID_IRIS,
+					ACCEPT_INVALID_RDFXML, SKIP_INVALID_LINES, KEEP_BLANK_NODE_IDS);
 			builder.link(List.of(INFO));
 			String baseURI = req.getParameter("baseURI");
 			String context = req.getParameter(CONTEXT);
 			String contentType = req.getParameter("Content-Type");
 			String isolationLevel = req.getParameter(ISOLATION_LEVEL_PARAM);
 			builder.result(exc.getMessage(), baseURI, context, contentType, isolationLevel, null, null, null);
+			for (String option : List.of(ACCEPT_INVALID_IRIS, ACCEPT_INVALID_RDFXML, SKIP_INVALID_LINES,
+					KEEP_BLANK_NODE_IDS)) {
+				if (isChosen(req, option)) {
+					builder.namedResult(option, "true");
+				}
+			}
 			for (String option : determineIsolationLevels()) {
 				String optionLabel = isolationLevelLabel(option);
 				String selectedIsolation = option.equals(isolationLevel) ? isolationLevel : null;
@@ -224,8 +242,35 @@ public class AddServlet extends TransformationServlet {
 		}
 	}
 
+	/** What the page changes in the way the data is parsed; nothing is set unless the page asks for it. */
+	private static ParserConfig parserSettings(WorkbenchRequest req) {
+		ParserConfig settings = new ParserConfig();
+		if (isChosen(req, ACCEPT_INVALID_IRIS)) {
+			settings.set(BasicParserSettings.VERIFY_URI_SYNTAX, false);
+		}
+		if (isChosen(req, ACCEPT_INVALID_RDFXML)) {
+			settings.set(XMLParserSettings.FAIL_ON_DUPLICATE_RDF_ID, false);
+			settings.set(XMLParserSettings.FAIL_ON_INVALID_NCNAME, false);
+			settings.set(XMLParserSettings.FAIL_ON_INVALID_QNAME, false);
+			settings.set(XMLParserSettings.FAIL_ON_NON_STANDARD_ATTRIBUTES, false);
+		}
+		if (isChosen(req, SKIP_INVALID_LINES)) {
+			settings.set(NTriplesParserSettings.FAIL_ON_INVALID_LINES, false);
+		}
+		if (isChosen(req, KEEP_BLANK_NODE_IDS)) {
+			settings.set(BasicParserSettings.PRESERVE_BNODE_IDS, true);
+		}
+		return settings;
+	}
+
+	/** Whether the page's checkbox of that name was on. */
+	private static boolean isChosen(WorkbenchRequest req, String name) {
+		return "true".equals(req.getParameter(name));
+	}
+
 	private void addServerFile(String name, String baseURI, String contentType, TransactionSetting isolationLevel,
-			Resource... contexts) throws BadRequestException, RepositoryException, IOException {
+			ParserConfig parserSettings, Resource... contexts)
+			throws BadRequestException, RepositoryException, IOException {
 		Path file = selectedServerFile(name);
 		BasicFileAttributes attributes;
 		try {
@@ -248,7 +293,7 @@ public class AddServlet extends TransformationServlet {
 		}
 		try (InputStream stream = new BoundedSourceInputStream(source, maxFileBytes)) {
 			try {
-				add(stream, baseURI, contentType, name, isolationLevel, contexts);
+				add(stream, baseURI, contentType, name, isolationLevel, parserSettings, contexts);
 			} catch (BadRequestException | IOException | RepositoryException e) {
 				if (sourceTooLarge(e) != null) {
 					throw new BadRequestException("Server file exceeds " + maxFileBytes + " bytes", e);
@@ -310,7 +355,7 @@ public class AddServlet extends TransformationServlet {
 	}
 
 	private void add(InputStream stream, String baseURI, String contentType, String contentFileName,
-			TransactionSetting isolationLevel, Resource... context)
+			TransactionSetting isolationLevel, ParserConfig parserSettings, Resource... context)
 			throws BadRequestException, RepositoryException, IOException {
 		if (contentType == null) {
 			throw new BadRequestException("No Content-Type provided");
@@ -327,7 +372,8 @@ public class AddServlet extends TransformationServlet {
 			boolean transactionStarted = beginTransaction(con, isolationLevel);
 			try {
 				new RDFInputDispatcher(con.getParserConfig()).dispatch(stream, contentFileName, fallbackFormat,
-						(input, sourceName, format) -> con.add(input, baseURI, format, context));
+						(input, sourceName, format) -> HTTPRepository.add(con, parserSettings, input, baseURI, format,
+								context));
 				commitIfNeeded(con, transactionStarted);
 			} catch (UnsupportedRDFormatException exc) {
 				rollbackIfNeeded(con, transactionStarted);
@@ -357,7 +403,7 @@ public class AddServlet extends TransformationServlet {
 	}
 
 	private void add(URL url, String baseURI, String contentType, TransactionSetting isolationLevel,
-			Resource... context)
+			ParserConfig parserSettings, Resource... context)
 			throws BadRequestException, RepositoryException, IOException {
 		if (contentType == null) {
 			throw new BadRequestException("No Content-Type provided");
@@ -394,7 +440,8 @@ public class AddServlet extends TransformationServlet {
 					}
 				}
 				try {
-					add(stream, effectiveBaseURI, effectiveContentType, sourceName, isolationLevel, context);
+					add(stream, effectiveBaseURI, effectiveContentType, sourceName, isolationLevel, parserSettings,
+							context);
 				} catch (BadRequestException | IOException | RepositoryException exc) {
 					if (sourceTooLarge(exc) != null) {
 						throw new BadRequestException("URL source exceeds " + maxUrlBytes + " bytes", exc);

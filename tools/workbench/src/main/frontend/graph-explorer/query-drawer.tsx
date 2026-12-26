@@ -77,7 +77,7 @@ export function QueryDrawer({
             </p>
             <p>
               Running a query replaces the graph with the statements it returns; Undo brings the previous graph back.
-              To add to the graph instead, use Expand or Find.
+              To add to the graph instead, use Add, Expand or Find.
             </p>
           </HelpTip>
         </div>

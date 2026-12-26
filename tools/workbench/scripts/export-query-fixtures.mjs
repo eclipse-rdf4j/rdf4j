@@ -36,6 +36,18 @@ import {
   expandQuery,
   linkCountQuery,
   entitySearchQuery,
+  labelMatchQuery,
+  labelPartsQuery,
+  labelRuleQuery,
+  boundLabelRuleQuery,
+  classesQuery,
+  classPredicatesQuery,
+  resourcePreviewQuery,
+  statementCheckQuery,
+  presenceQuery,
+  glimpseQuery,
+  mentionsQuery,
+  pointersQuery,
   seedQuery,
   statementsQuery,
   predicateCensusQuery,
@@ -46,6 +58,7 @@ import {
 } from "../src/main/frontend/graph-explorer/rdf-vocabulary.ts";
 import { exactMatchQuery } from "../src/main/frontend/graph-explorer/facet-queries.ts";
 
+const RDFS_LABEL_IRI = "http://www.w3.org/2000/01/rdf-schema#label";
 const MENTIONS = { subject: "<urn:ex:six>", predicate: "<urn:ex:mentions>", object: "<urn:ex:seven>" };
 
 /** name, generated query, expected row count against the fixture data of GraphExplorerQueryTest. */
@@ -97,8 +110,76 @@ export function queryFixtures() {
     ["links-triple-terms", linkCountQuery(["urn:ex:claim", "urn:ex:alice"], 1000, "default"), 2],
     ["links-named", linkCountQuery(["urn:ex:one"], 1000, "urn:ex:graph"), 1],
     ["predicate-usage-named", predicateUsageQuery("urn:ex:relation", 10000, "urn:ex:graph"), 1],
-    ["search", entitySearchQuery("Second resource", [...LABEL_PROPERTIES], "default", true), 3],
-    ["search-partial", entitySearchQuery("RESOURCE", [...LABEL_PROPERTIES], "default", true), 6],
+    // The label search asks for the label as a term: ex:two has three statements, and nothing has this label in
+    // another case, as a part of its label, or in a language that was not asked for.
+    ["search", entitySearchQuery("Second resource", [...LABEL_PROPERTIES], ["en"], "default"), 3],
+    ["search-other-case", entitySearchQuery("second resource", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-part", entitySearchQuery("Second", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-other-language", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["search-language-range", entitySearchQuery("er knyttet til", [...LABEL_PROPERTIES], ["nb-no"], "default"), 2],
+    ["search-property", entitySearchQuery("First resource", ["urn:ex:labelCode"], ["en"], "default"), 6],
+    // In a named graph: ex:named has two statements there, and ex:two's label is not in that graph.
+    ["search-named", entitySearchQuery("Named resource", [], ["en"], "urn:ex:graph"), 2],
+    ["search-named-elsewhere", entitySearchQuery("Second resource", [], ["en"], "urn:ex:graph"), 0],
+    // What "Add to graph" looks up while a label or a name is typed: the resources that have exactly the label, and
+    // the first statements about a resource. Both run unasked, so both are index lookups of a few rows.
+    ["label-match", labelMatchQuery("Second resource", [...LABEL_PROPERTIES], ["en"], "default"), 1],
+    ["label-match-other-case", labelMatchQuery("second resource", [...LABEL_PROPERTIES], ["en"], "default"), 0],
+    ["label-match-named", labelMatchQuery("Named resource", [], ["en"], "urn:ex:graph"), 1],
+    ["resource-preview", resourcePreviewQuery("urn:ex:two", "default"), 3],
+    ["resource-preview-unknown", resourcePreviewQuery("urn:ex:nobody", "default"), 0],
+    ["resource-preview-named", resourcePreviewQuery("urn:ex:named", "urn:ex:graph"), 2],
+    // Label rules (label-rules.ts): the parts of a format, and a rule's own pattern, for the resources they name.
+    ["label-parts", labelPartsQuery(["urn:ex:one", "urn:ex:two"],
+      ["urn:ex:labelCode", "http://www.w3.org/2004/02/skos/core#prefLabel"], "default"), 2],
+    ["label-parts-named", labelPartsQuery(["urn:ex:named", "urn:ex:one"], [RDFS_LABEL_IRI], "urn:ex:graph"), 1],
+    ["label-rule", labelRuleQuery(["urn:ex:one", "urn:ex:two"],
+      '?resource ex:labelCode ?code . BIND(CONCAT("Code: ", STR(?code)) AS ?label) # the code, said',
+      { ex: "urn:ex:" }, "default"), 1],
+    ["label-rule-named", labelRuleQuery(["urn:ex:named", "urn:ex:one"], "?resource rdfs:label ?label",
+      { rdfs: "http://www.w3.org/2000/01/rdf-schema#" }, "urn:ex:graph"), 1],
+    // A rule's pattern as it is asked for resources that are IRIs: nothing names them, ?resource is bound to each in
+    // turn (GraphServlet), so a subquery that aggregates starts from the resource as well. Unbound, as the fixtures
+    // are counted, the patterns answer for every resource: ex:one has a code, ex:named a label in its graph.
+    ["label-rule-bound", boundLabelRuleQuery('?resource ex:labelCode ?code . BIND(CONCAT("Code: ", STR(?code)) AS ?label)',
+      { ex: "urn:ex:" }, "default"), 1],
+    ["label-rule-bound-named", boundLabelRuleQuery("?resource rdfs:label ?label",
+      { rdfs: "http://www.w3.org/2000/01/rdf-schema#" }, "urn:ex:graph"), 1],
+    ["label-rule-bound-aggregate", boundLabelRuleQuery(
+      "{ SELECT ?resource (MAX(?tag) AS ?label) WHERE { ?resource ex:tag ?tag } GROUP BY ?resource }", { ex: "urn:ex:" }, "default"), 1],
+    // What the form of "Label rules" suggests (rule-suggestions.ts): the classes that have instances (ex:Thing and
+    // rdf:Statement; none in the named graph), and the predicates of a class's instances, or of any resource, each
+    // with whether a value of it is a literal (ex:Thing: ex:relation, rdf:type, ex:labelCode and skos:prefLabel).
+    ["rule-classes", classesQuery("default"), 2],
+    ["rule-classes-named", classesQuery("urn:ex:graph"), 0],
+    ["rule-class-predicates", classPredicatesQuery("urn:ex:Thing", "default"), 4],
+    ["rule-class-predicates-named", classPredicatesQuery("urn:ex:Thing", "urn:ex:graph"), 0],
+    ["rule-predicates", classPredicatesQuery(undefined, "default"), 28],
+    ["rule-predicates-named", classPredicatesQuery(undefined, "urn:ex:graph"), 3],
+    // "Add to graph" asks which statements of pasted RDF the repository has (add-document.ts): one that is in two
+    // graphs, one with a literal, and one the repository does not have.
+    ["statement-check", statementCheckQuery([
+      ["<urn:ex:dup>", "<urn:ex:dupOf>", "<urn:ex:dupTarget>"],
+      ["<urn:ex:named>", `<${RDFS_LABEL_IRI}>`, '"Named resource"@en'],
+      ["<urn:ex:named>", "<urn:ex:relation>", "<urn:ex:nobody>"],
+    ], "default"), 2],
+    ["statement-check-named", statementCheckQuery([
+      ["<urn:ex:named>", "<urn:ex:relation>", "<urn:ex:one>"],
+      ["<urn:ex:named>", "<urn:ex:relation>", "<urn:ex:nobody>"],
+    ], "urn:ex:graph"), 1],
+    // "Add to graph" asks which blank nodes of pasted RDF the repository has by their IDs (blank-matches.ts), and what
+    // those are. IRIs stand in for the IDs here: ex:one is a subject, ex:seven only a value, and nothing is said of
+    // ex:nobody. In urn:ex:graph ex:named is a subject and ex:one a value.
+    ["presence", presenceQuery(["urn:ex:one", "urn:ex:seven", "urn:ex:nobody"], "default"), 2],
+    ["presence-named", presenceQuery(["urn:ex:named", "urn:ex:one", "urn:ex:two"], "urn:ex:graph"), 2],
+    ["glimpse", glimpseQuery(["urn:ex:one", "urn:ex:hub"], "default", 6), 12],
+    ["glimpse-named", glimpseQuery(["urn:ex:named", "urn:ex:two"], "urn:ex:graph", 6), 2],
+    ["mentions", mentionsQuery("urn:ex:one", "default", 13), 2],
+    ["mentions-named", mentionsQuery("urn:ex:one", "urn:ex:graph", 13), 1],
+    // What points at each of several nodes, the first statement only: ex:one and ex:seven have one, ex:nobody none. In
+    // urn:ex:graph ex:named points at ex:one and nothing points at ex:named.
+    ["pointers", pointersQuery(["urn:ex:one", "urn:ex:seven", "urn:ex:nobody"], "default", 1), 2],
+    ["pointers-named", pointersQuery(["urn:ex:named", "urn:ex:one"], "urn:ex:graph", 2), 1],
     ["seed", seedQuery(["urn:ex:named"], "urn:ex:graph", true), 2],
     ["statement-annotations", statementAnnotationsQuery(MENTIONS, "default", true), 4],
     ["statement-annotations-classic", statementAnnotationsQuery(MENTIONS, "default", false), 1],

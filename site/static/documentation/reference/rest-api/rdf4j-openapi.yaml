@@ -35,6 +35,40 @@ tags:
     description: Protocol verification
 
 components:
+  parameters:
+    ParserSettings:
+      name: parserSettings
+      in: query
+      required: false
+      description: |
+        Changes how the uploaded RDF data is parsed, for this request only. Each setting is a parameter of its own, named `parser-setting__` followed by the key of the setting, with the value `true` or `false`; any other setting or value is refused with HTTP 400. Requires protocol version 13; earlier servers ignore these parameters.
+      style: form
+      explode: true
+      schema:
+        type: object
+        additionalProperties: false
+        properties:
+          parser-setting__org.eclipse.rdf4j.rio.verify_uri_syntax:
+            type: boolean
+            description: Set to false to accept IRIs with illegal characters.
+          parser-setting__org.eclipse.rdf4j.rio.preserve_bnode_ids:
+            type: boolean
+            description: Set to true to keep the blank node IDs in the data. A blank node is then the same node as one with that ID already in the repository.
+          parser-setting__org.eclipse.rdf4j.rio.ntriples.fail_on_invalid_lines:
+            type: boolean
+            description: Set to false to skip invalid lines in N-Triples and N-Quads data.
+          parser-setting__org.eclipse.rdf4j.rio.fail_on_duplicate_rdf_id:
+            type: boolean
+            description: Set to false to accept an rdf:ID that is used more than once in RDF/XML data.
+          parser-setting__org.eclipse.rdf4j.rio.fail_on_invalid_ncname:
+            type: boolean
+            description: Set to false to accept invalid names in rdf:ID and similar attributes in RDF/XML data.
+          parser-setting__org.eclipse.rdf4j.rio.fail_on_invalid_qname:
+            type: boolean
+            description: Set to false to accept property elements without a namespace in RDF/XML data.
+          parser-setting__org.eclipse.rdf4j.rio.fail_on_non_standard_attributes:
+            type: boolean
+            description: Set to false to accept attributes that the RDF/XML specification does not define.
   requestBodies:
     RdfData:
       description: RDF data payload
@@ -807,6 +841,7 @@ paths:
           description: Specifies the base URI to resolve any relative URIs found in uploaded data against
           schema:
             type: string
+        - $ref: "#/components/parameters/ParserSettings"
       requestBody:
         description: RDF data to be added, replacing any existing data.
         required: true
@@ -833,6 +868,7 @@ paths:
           description: Specifies the base URI to resolve any relative URIs found in uploaded data against.
           schema:
             type: string
+        - $ref: "#/components/parameters/ParserSettings"
       requestBody:
         content:
           application/x-www-form-urlencoded:
@@ -1335,6 +1371,7 @@ paths:
           description: UPDATE, DELETE, and ADD actions only. Specifies a base URI to be used for executing the operation.
           schema:
             type: string
+        - $ref: "#/components/parameters/ParserSettings"
         - name: using-graph-uri
           in: query
           required: false

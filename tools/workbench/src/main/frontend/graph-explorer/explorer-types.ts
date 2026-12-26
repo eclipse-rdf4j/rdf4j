@@ -89,6 +89,11 @@ export type LoadBatch = {
   loadedAt: string;
   limit: number | null;
   complete: boolean;
+  /**
+   * Its statements are on the graph without being in the repository: "Add to graph" showed them from pasted RDF
+   * (local-statements.ts). They are drawn dashed.
+   */
+  local?: true;
 };
 
 export type NamedGroup = {

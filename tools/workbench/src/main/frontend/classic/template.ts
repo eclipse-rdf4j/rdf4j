@@ -556,14 +556,16 @@ namespace workbench {
     }
 
     /**
-     * A short notice at the bottom of the page that something happened, with an optional action (Undo): one at a
-     * time, announced politely, gone after a while unless the pointer or focus is on it, or when Close is pressed.
+     * A short notice at the bottom of the page that something happened, with an optional action (Undo, or a link to
+     * where the result is): one at a time, announced politely, gone after a while unless the pointer or focus is on it, or when Close is pressed.
      */
     export namespace toast {
         export interface ToastOptions {
             message: string;
             actionLabel?: string;
             onAction?: () => void;
+            /** Where the action leads, when it is a place to go to rather than something to do: it is a link then. */
+            actionHref?: string;
             /** Milliseconds before it goes (default 10 s); 0 keeps it until it is closed. */
             timeout?: number;
         }
@@ -621,7 +623,20 @@ namespace workbench {
                     timer = setTimeout(close, wait);
                 }
             };
-            if (options.actionLabel && options.onAction) {
+            if (options.actionLabel && options.actionHref) {
+                // A link, so that it opens in another tab or window as any link does; following it closes the notice.
+                var link = doc.createElement('a');
+                link.className = 'workbench-toast__action';
+                link.setAttribute('href', options.actionHref);
+                link.textContent = options.actionLabel;
+                link.addEventListener('click', function() {
+                    close();
+                    if (options.onAction) {
+                        options.onAction();
+                    }
+                });
+                element.appendChild(link);
+            } else if (options.actionLabel && options.onAction) {
                 var action = button(doc, 'workbench-toast__action', options.actionLabel);
                 action.addEventListener('click', function() {
                     close();

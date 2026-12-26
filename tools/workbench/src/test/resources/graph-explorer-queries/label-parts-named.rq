@@ -1,0 +1,3 @@
+SELECT ?resource ?p ?o WHERE {
+ GRAPH <urn:ex:graph> { VALUES ?resource { <urn:ex:named> <urn:ex:one> } VALUES ?p { <http://www.w3.org/2000/01/rdf-schema#label> } ?resource ?p ?o . }
+} LIMIT 4096

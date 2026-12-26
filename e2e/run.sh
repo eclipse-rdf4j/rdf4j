@@ -183,6 +183,9 @@ start_docker_tomcat() {
   echo "Building Docker/Tomcat RDF4J image"
   (cd "$DOCKER_DIR" && APP_SERVER=tomcat ./build.sh)
 
+  # The specs run without the OpenTelemetry agent the image bundles, so check first that the server answers with it.
+  APP_SERVER=tomcat "${E2E_DIR}/run-docker-opentelemetry-agent.sh"
+
   # Specs that serve an endpoint to the server (a SPARQL endpoint behind a SPARQLRepository, a stand-in RDF4J
   # Server) need the address at which the server reaches this host: inside the container 127.0.0.1 is the container
   # itself. docker-compose.e2e.yml names this host host.docker.internal also on Linux.

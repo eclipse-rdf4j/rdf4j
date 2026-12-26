@@ -68,6 +68,9 @@ test('on a narrow screen a type\'s buttons stay beside its name in the record ca
 	const cell = page.locator('#types-results td[data-label="Type"]')
 		.filter({ has: page.getByRole('link', { name: 'bsbm:Product', exact: true }) });
 	await expect(cell).toBeVisible({ timeout: 15000 });
+	// The list is drawn whole in name order and again in count order when the counts arrive, in the same elements: a
+	// name measured before that would be another type's by the time its buttons are measured.
+	await expect(page.locator('#types-results .workbench-count-cell[aria-busy="true"]')).toHaveCount(0);
 	const name = await cell.locator('a').first().boundingBox();
 	for (const selector of ['.resource-copy', '.workbench-add-to-graph']) {
 		const button = await cell.locator(selector).boundingBox();

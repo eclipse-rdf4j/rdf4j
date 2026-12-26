@@ -2112,6 +2112,55 @@ body.workbench-body .workbench-popover__footer a:hover {
 	text-decoration: none;
 }
 
+/* "Copy state from…" in the repository switcher: a button that reads as the links beside it. */
+body.workbench-body .workbench-popover__footer button {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	padding: 8px 10px;
+	border: 0;
+	border-radius: var(--workbench-control-radius);
+	background: none;
+	color: var(--workbench-ink);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+body.workbench-body .workbench-popover__footer button:hover {
+	background: var(--workbench-inset);
+}
+
+/* The bar above a page that offers to copy another repository's state into the repository shown. */
+body.workbench-body .workbench-statebar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 10px;
+	margin: 0 0 12px;
+	padding: 8px 12px;
+	border: 1px solid var(--workbench-soft-rule);
+	border-radius: var(--workbench-control-radius);
+	background: var(--workbench-inset);
+	color: var(--workbench-ink);
+}
+
+body.workbench-body .workbench-statebar label {
+	margin: 0;
+	font-weight: 500;
+}
+
+body.workbench-body .workbench-statebar select {
+	max-width: 22rem;
+}
+
+body.workbench-body .workbench-statebar__dismiss {
+	margin-left: auto;
+	font-size: 1.25rem;
+	line-height: 1;
+}
+
 @media (max-width: 900px) {
 	body.workbench-body #workbench-contextbar.workbench-contextbar {
 		gap: 8px;
@@ -3375,6 +3424,12 @@ body.workbench-body .workbench-check {
 	font-weight: 400;
 }
 
+/* Checks that belong together stand under each other; their row height keeps them apart. */
+body.workbench-body .workbench-check-group {
+	display: grid;
+	align-content: start;
+}
+
 /* The labeled body owns the standard row; native check/radio glyphs remain
  * compact and centered within it, including beside inputs and action buttons. */
 body.workbench-body :is(.workbench-page-surface, .query-result-embedded) :is(.query-option, .workbench-check, .query-result-check, .workbench-choice),
@@ -3919,6 +3974,32 @@ body.workbench-body .workbench-browse-card__count {
 	font-variant-numeric: tabular-nums;
 	line-height: 1.5;
 	text-align: center;
+}
+
+/* What became of copying the list ("Copied 12,000 rows."): a note that hangs under the end of the header, over the
+ * table, so that the header keeps its line; it goes after a moment. */
+body.workbench-body .workbench-browse-card__header:has(.workbench-browse-card__note) {
+	position: relative;
+}
+
+body.workbench-body .workbench-browse-card__note {
+	position: absolute;
+	top: calc(100% + 4px);
+	right: 0;
+	z-index: 5;
+	max-width: 100%;
+	padding: 4px 10px;
+	border: 1px solid var(--workbench-soft-rule);
+	border-radius: var(--workbench-radius);
+	background: var(--workbench-surface);
+	box-shadow: 0 6px 16px rgba(15, 23, 42, .12);
+	color: var(--workbench-ink);
+	font-size: 12px;
+	pointer-events: none;
+}
+
+body.workbench-body .workbench-browse-card__note:empty {
+	display: none;
 }
 
 body.workbench-body .workbench-browse-card__filter {
@@ -4704,6 +4785,7 @@ body.workbench-body .workbench-page-surface :is(.resource-add-to-graph, .workben
 
 body.workbench-body .workbench-page-surface :is(.resource, td, .workbench-copyable):hover > :is(.resource-add-to-graph, .workbench-add-to-graph, .resource-copy),
 body.workbench-body .workbench-page-surface td:hover > .workbench-copyable > :is(.resource-add-to-graph, .workbench-add-to-graph, .resource-copy),
+body.workbench-body .workbench-page-surface :is(td, dd):hover > .resource > :is(.resource-add-to-graph, .workbench-add-to-graph, .resource-copy),
 body.workbench-body .workbench-page-surface :is(.resource-add-to-graph, .workbench-add-to-graph, .resource-copy):focus-visible,
 body.workbench-body .workbench-page-surface :is(.resource-add-to-graph, .workbench-add-to-graph).is-added,
 body.workbench-body .workbench-page-surface .resource-copy[aria-label="Copied"] {
@@ -6002,7 +6084,7 @@ body.workbench-body .workbench-dialog__choice-detail {
 	font-size: 13px;
 }
 
-/* A notice that something happened, with Undo (toast.show). */
+/* A notice that something happened, with Undo or a link to where the result is (toast.show). */
 body.workbench-body .workbench-toast-region {
 	position: fixed;
 	right: 24px;
@@ -6043,6 +6125,8 @@ body.workbench-body .workbench-toast__action {
 	color: var(--workbench-teal);
 	font: inherit;
 	font-weight: 600;
+	text-decoration: none;
+	white-space: nowrap;
 	cursor: pointer;
 }
 

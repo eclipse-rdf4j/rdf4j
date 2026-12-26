@@ -128,6 +128,9 @@ class WorkbenchDeploymentDescriptorTest {
 
 		assertThat(classes.get(patterns.get("/fallback-namespaces")))
 				.isEqualTo("org.eclipse.rdf4j.workbench.proxy.config.WorkbenchFallbackNamespacesServlet");
+		// So are the label profiles of the Graph page.
+		assertThat(classes.get(patterns.get("/label-profiles")))
+				.isEqualTo("org.eclipse.rdf4j.workbench.proxy.config.WorkbenchLabelProfilesServlet");
 	}
 
 	private static final String ENTRY = "/scripts/graph-explorer/graph-explorer.mjs";

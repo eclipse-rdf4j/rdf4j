@@ -19,7 +19,7 @@ const {
     waitForRoute
 } = require('./workbench-test-helpers.js');
 
-// What the Graph page draws with Values on: label values that repeat a card's title are not drawn again, and the type
+// What the Graph page draws with Values on: every value, a label that repeats its card's title too, and the type
 // links of a class with many instances stay collapsed until one of its cards is pointed at.
 const REPOSITORY_ID = uniqueRepositoryId('graph-layout');
 const PEOPLE = Array.from({ length: 7 }, (_, i) => `Person ${i + 1}`);
@@ -63,16 +63,18 @@ async function openWithValues(page) {
     return explorer;
 }
 
-test('with Values on, a label value is not drawn again next to the card it titles', async ({ page }) => {
+test('with Values on, a label value is drawn like any other value, next to the card it titles', async ({ page }) => {
     const explorer = await openWithValues(page);
     await expect(explorer.locator('.graph-node.literal', { hasText: '26' })).toBeAttached();
-    await expect(explorer.locator('.graph-node.literal', { hasText: 'Person 3' })).toHaveCount(0);
-    await expect(explorer.locator('.graph-node.literal')).toHaveCount(7);
+    await expect(explorer.locator('.graph-node.literal', { hasText: 'Person 3' })).toHaveCount(1);
+    // Seven ages, seven names and the name of the class.
+    await expect(explorer.locator('.graph-node.literal')).toHaveCount(15);
 });
 
 test('the type links of a class with many instances appear only for the card pointed at', async ({ page }) => {
     const explorer = await openWithValues(page);
-    await expect(explorer.locator('g.edge title', { hasText: '→ Human' })).toHaveCount(0);
+    // (The class's own label is a value now, with a link of its own: only the type links are meant.)
+    await expect(explorer.locator('g.edge title', { hasText: 'type → Human' })).toHaveCount(0);
     await expect(explorer.locator('.class-link')).toHaveCount(0);
     await node(explorer, 'Person 3').hover();
     await expect(explorer.locator('.class-link')).toHaveCount(1);

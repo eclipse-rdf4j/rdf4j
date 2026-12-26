@@ -13,7 +13,11 @@
 package org.eclipse.rdf4j.workbench.commands;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -25,10 +29,16 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
@@ -53,6 +63,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
@@ -388,6 +399,154 @@ class GraphServletTest {
 		assertThat(JSON_MAPPER.readTree(response.getContentAsString()).path("results").path("bindings")).hasSize(2);
 	}
 
+	private static final String LAST_ALIAS = "SELECT ?resource ?label WHERE { { SELECT ?resource (MAX(?alias) AS ?label) "
+			+ "WHERE { ?resource <urn:test:alias> ?alias } GROUP BY ?resource } }";
+
+	/** Ada has two aliases, Grace and Alan one each; the servlet takes queries as long as {@link #LAST_ALIAS}. */
+	private void addAliases() throws Exception {
+		ValueFactory factory = repository.getValueFactory();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(factory.createIRI("urn:test:ada"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Ada"));
+			connection.add(factory.createIRI("urn:test:ada"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Countess"));
+			connection.add(factory.createIRI("urn:test:grace"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Amazing Grace"));
+			connection.add(factory.createIRI("urn:test:alan"), factory.createIRI("urn:test:alias"),
+					factory.createLiteral("Prof"));
+		}
+		servlet.destroy();
+		servlet = newServlet("graph-max-query-length", "2000");
+	}
+
+	private static List<String> resourceLabels(JsonNode json) {
+		List<String> rows = new ArrayList<>();
+		json.path("results")
+				.path("bindings")
+				.forEach(row -> rows.add(row.path("resource").path("value").asText() + " "
+						+ row.path("label").path("value").asText()));
+		return rows;
+	}
+
+	@Test
+	void aQueryRunsOnceForEveryValueItsVariableIsBoundTo() throws Exception {
+		// A label rule's pattern is asked for the resources shown, one at a time: the page gives them as the values
+		// of ?resource, as the RDF4J protocol writes a binding, and the answers follow one another.
+		addAliases();
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		request.addParameter("$resource", "<urn:test:ada>", "<urn:test:nobody>", "<urn:test:grace>");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		assertThat(response.getStatus()).isEqualTo(200);
+		JsonNode json = JSON_MAPPER.readTree(response.getContentAsString());
+		assertThat(json.path("head").path("vars")).extracting(JsonNode::asText).containsExactly("resource", "label");
+		assertThat(resourceLabels(json)).containsExactly("urn:test:ada Countess", "urn:test:grace Amazing Grace");
+		assertThat(json.path("rdf4j:truncated").asBoolean()).isFalse();
+	}
+
+	@Test
+	void theRowLimitCountsTheRowsOfEveryValueOfABinding() throws Exception {
+		addAliases();
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		request.addParameter("$resource", "<urn:test:ada>", "<urn:test:grace>");
+		request.setParameter("row-limit", "1");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		JsonNode json = JSON_MAPPER.readTree(response.getContentAsString());
+		assertThat(resourceLabels(json)).containsExactly("urn:test:ada Countess");
+		assertThat(json.path("rdf4j:truncated").asBoolean()).isTrue();
+	}
+
+	@Test
+	void aBindingIsOneVariableWithIrisForASelectQuery() throws Exception {
+		addAliases();
+		// A value is an IRI in angle brackets.
+		for (String value : List.of("urn:test:ada", "\"Ada\"", "<not an iri>", "")) {
+			MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+			request.addParameter("$resource", value);
+			MockHttpServletResponse response = new MockHttpServletResponse();
+			servlet.service(request, response);
+			assertThat(response.getStatus()).as(value).isEqualTo(400);
+			assertThat(response.getContentAsString()).as(value).contains("resource");
+		}
+		// One variable is bound, and it has a name a query can hold.
+		MockHttpServletRequest two = sparqlPost(LAST_ALIAS);
+		two.addParameter("$resource", "<urn:test:ada>");
+		two.addParameter("$alias", "<urn:test:x>");
+		MockHttpServletResponse refused = new MockHttpServletResponse();
+		servlet.service(two, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+		MockHttpServletRequest odd = sparqlPost(LAST_ALIAS);
+		odd.addParameter("$re source", "<urn:test:ada>");
+		refused = new MockHttpServletResponse();
+		servlet.service(odd, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+		// Statements are not asked for one resource at a time.
+		MockHttpServletRequest construct = sparqlPost("CONSTRUCT { ?resource ?p ?o } WHERE { ?resource ?p ?o }");
+		construct.addParameter("$resource", "<urn:test:ada>");
+		refused = new MockHttpServletResponse();
+		servlet.service(construct, refused);
+		assertThat(refused.getStatus()).isEqualTo(400);
+	}
+
+	@Test
+	void aBindingTakesNoMoreValuesThanThePageAsksAboutAtOnce() throws Exception {
+		// Each value is an evaluation of its own: a request does not start more of them than the page ever asks for.
+		// The page asks about fifty resources at a time (rdf-explorer.ts); the servlet takes a hundred.
+		addAliases();
+		assertThat(GraphServlet.MAX_BINDING_VALUES).isEqualTo(100);
+		MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+		for (int i = 0; i <= GraphServlet.MAX_BINDING_VALUES; i++) {
+			request.addParameter("$resource", "<urn:test:person" + i + ">");
+		}
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		servlet.service(request, response);
+
+		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getContentAsString()).contains("resource").contains("100");
+	}
+
+	@Test
+	void theValuesOfABindingShareTheTimeOneQueryGets() throws Exception {
+		// Every value is an evaluation of its own, and together they get the time one query gets: a pattern that is
+		// slow for each resource does not keep the Workbench busy for as many timeouts as there are resources.
+		AtomicLong now = new AtomicLong();
+		TupleQuery query = mock(TupleQuery.class);
+		when(query.evaluate()).thenAnswer(invocation -> {
+			now.addAndGet(TimeUnit.SECONDS.toNanos(25));
+			return new IteratingTupleQueryResult(List.of("resource", "label"), List.<BindingSet>of());
+		});
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		when(connection.getValueFactory()).thenReturn(SimpleValueFactory.getInstance());
+		when(connection.prepareTupleQuery(QueryLanguage.SPARQL, LAST_ALIAS)).thenReturn(query);
+		Repository slow = mock(Repository.class);
+		when(slow.getConnection()).thenReturn(connection);
+		GraphServlet bounded = newServlet(slow, "graph-max-query-length", "2000");
+		bounded.nanoTime = now::get;
+		try {
+			MockHttpServletRequest request = sparqlPost(LAST_ALIAS);
+			request.addParameter("$resource", "<urn:test:a>", "<urn:test:b>", "<urn:test:c>", "<urn:test:d>");
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			bounded.service(request, response);
+
+			// Sixty seconds in all (graph-max-query-timeout): three evaluations of 25 seconds use them up, each
+			// with what was left when it started, and the fourth is not started.
+			assertThat(response.getStatus()).isEqualTo(408);
+			verify(query, times(3)).evaluate();
+			ArgumentCaptor<Integer> seconds = ArgumentCaptor.forClass(Integer.class);
+			verify(query, atLeastOnce()).setMaxExecutionTime(seconds.capture());
+			assertThat(seconds.getAllValues()).endsWith(60, 35, 10);
+		} finally {
+			bounded.destroy();
+		}
+	}
+
 	@Test
 	void configuredRowCeilingCannotBeRaisedByTheBrowser() throws Exception {
 		servlet.destroy();
@@ -526,12 +685,130 @@ class GraphServletTest {
 				.containsExactly("head", "view", "vars", "links", "rows", "end");
 		assertThat(records.get(1).path("id").asText()).isEqualTo("graph");
 		assertThat(records.get(2).toString()).contains("\"id\"", "\"readable\"", "\"writeable\"",
-				"\"max-query-length\"", "\"max-result-rows\"");
+				"\"max-query-length\"", "\"max-result-rows\"", "\"can-add\"", "\"show-missing-statements\"",
+				"\"upload-missing-statements\"");
 		assertThat(records.get(3).path("values")).extracting(JsonNode::asText).containsExactly("info");
 		JsonNode rows = records.get(4).path("values");
 		assertThat(rows).hasSize(1);
 		String row = rows.get(0).toString();
 		assertThat(row).contains("repo-1").contains("true").contains("false").contains("120").contains("5000");
+	}
+
+	/** The page model's can-add: whether the explorer may offer to upload pasted RDF. */
+	private boolean canAdd(boolean writable) throws Exception {
+		return pageFlag("can-add", writable);
+	}
+
+	/**
+	 * A true or false of the page model, as a fresh servlet for a repository that can or cannot be written to says it.
+	 */
+	private boolean pageFlag(String column, boolean writable) throws Exception {
+		servlet.destroy();
+		servlet = newServlet(repository);
+		RepositoryInfo info = new RepositoryInfo();
+		info.setId("repo-1");
+		info.setReadable(true);
+		info.setWritable(writable);
+		servlet.setRepositoryInfo(info);
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/graph");
+		request.addHeader("Accept", WorkbenchPageProtocol.ACCEPT);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		servlet.service(request, response);
+		assertThat(response.getStatus()).isEqualTo(200);
+		List<JsonNode> records = response.getContentAsString().lines().map(JSON_MAPPER::readTree).toList();
+		List<String> vars = new ArrayList<>();
+		records.get(2).path("values").forEach(name -> vars.add(name.asText()));
+		assertThat(vars).as("the page model's columns").contains(column);
+		JsonNode cell = records.get(4).path("values").get(0).get(vars.indexOf(column));
+		return Boolean.parseBoolean(cell.path("value").asText());
+	}
+
+	/** The packaged Workbench defaults, with the Graph page's upload switched on where {@code uploading} says so. */
+	private static Properties packagedPolicy(boolean uploading) throws Exception {
+		Properties properties = new Properties();
+		try (InputStream input = GraphServletTest.class
+				.getResourceAsStream("/org/eclipse/rdf4j/common/app/config/defaults/workbench.properties")) {
+			assertThat(input).as("packaged Workbench defaults").isNotNull();
+			properties.load(input);
+		}
+		if (uploading) {
+			properties.setProperty("graph.feature.upload-missing-statements.enabled", "true");
+		}
+		return properties;
+	}
+
+	private void usePolicy(Properties properties) {
+		servletContext.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(properties, Set.of()));
+	}
+
+	@Test
+	void pageDataSaysWhetherRdfMayBeAdded() throws Exception {
+		// The explorer uploads pasted RDF through the Add RDF page's servlet: only where the deployment has switched
+		// that on, only to a writable repository, and only where the deployment has not hidden that page.
+		assertThat(canAdd(true)).as("a writable repository, with no policy").isFalse();
+		usePolicy(packagedPolicy(false));
+		assertThat(canAdd(true)).as("a writable repository, by the packaged policy").isFalse();
+
+		Properties uploading = packagedPolicy(true);
+		usePolicy(uploading);
+		assertThat(canAdd(false)).as("a read-only repository, with the upload switched on").isFalse();
+		assertThat(canAdd(true)).as("a writable repository, with the upload switched on").isTrue();
+		uploading.setProperty("menu.item.add.visible", "false");
+		usePolicy(uploading);
+		assertThat(canAdd(true)).as("Add RDF is hidden").isFalse();
+	}
+
+	@Test
+	void pageDataSaysWhatMayBecomeOfStatementsTheRepositoryLacks() throws Exception {
+		// "Add to graph" may show pasted statements that the repository does not have; a deployment switches that
+		// off in workbench.properties. Uploading them writes to the repository: it is off until a deployment
+		// switches it on. The page is told both, and offers what there is.
+		String show = "show-missing-statements";
+		String upload = "upload-missing-statements";
+		assertThat(pageFlag(show, true)).as("shown, with no policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("not uploaded, with no policy").isFalse();
+
+		usePolicy(packagedPolicy(false));
+		assertThat(pageFlag(show, true)).as("shown, by the packaged policy").isTrue();
+		assertThat(pageFlag(upload, true)).as("not uploaded, by the packaged policy").isFalse();
+		assertThat(canAdd(true)).as("so nothing can be uploaded from the Graph page").isFalse();
+
+		Properties properties = packagedPolicy(true);
+		usePolicy(properties);
+		assertThat(pageFlag(show, true)).as("showing has its own switch").isTrue();
+		assertThat(pageFlag(upload, true)).as("uploading is switched on").isTrue();
+		assertThat(canAdd(true)).as("uploading is switched on").isTrue();
+		// The switch is the deployment's, whatever the repository: a read-only one says so by writeable and can-add.
+		assertThat(pageFlag(upload, false)).as("the upload switch, for a read-only repository").isTrue();
+		assertThat(canAdd(false)).as("a read-only repository").isFalse();
+
+		properties.setProperty("graph.feature.show-missing-statements.enabled", "false");
+		usePolicy(properties);
+		assertThat(pageFlag(show, true)).as("showing is switched off").isFalse();
+		assertThat(pageFlag(upload, true)).as("uploading has its own switch").isTrue();
+		assertThat(canAdd(true)).as("uploading has its own switch").isTrue();
+	}
+
+	@Test
+	void pageDataNeverCountsTheRepository() throws Exception {
+		// The explorer's label search is an index lookup, so nothing asks the page how large the repository is: the
+		// page model is answered without a connection, also for the retired search-size request.
+		Repository unopened = mock(Repository.class);
+		servlet.destroy();
+		servlet = newServlet(unopened);
+		for (String parameter : new String[] { "unrelated", "search-size" }) {
+			MockHttpServletRequest request = new MockHttpServletRequest("GET", "/graph");
+			request.addHeader("Accept", WorkbenchPageProtocol.ACCEPT);
+			request.setParameter(parameter, "true");
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			servlet.service(request, response);
+
+			assertThat(response.getStatus()).as(parameter).isEqualTo(200);
+			assertThat(response.getContentType()).as(parameter).isEqualTo(WorkbenchPageProtocol.CONTENT_TYPE);
+		}
+		verify(unopened, never()).getConnection();
 	}
 
 	@Test

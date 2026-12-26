@@ -14,9 +14,12 @@ package org.eclipse.rdf4j.workbench.util;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.federated.util.Vocabulary;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.impl.SimpleNamespace;
@@ -98,6 +101,16 @@ public final class WorkbenchDefaultNamespaces {
 
 	private static final List<Namespace> FALLBACK = buildFallback();
 
+	/**
+	 * The prefixes the Graph page shortens IRIs with and reads a typed name with whatever a repository defines
+	 * (graph-terms.ts, KNOWN_PREFIXES), beyond rdf, rdfs and xsd.
+	 */
+	private static final List<Namespace> GRAPH_PAGE = List.of(
+			new SimpleNamespace("wdt", "http://www.wikidata.org/prop/direct/"),
+			new SimpleNamespace("p", "http://www.wikidata.org/prop/"),
+			new SimpleNamespace("wd", "http://www.wikidata.org/entity/"),
+			new SimpleNamespace("schema", "http://schema.org/"));
+
 	private WorkbenchDefaultNamespaces() {
 	}
 
@@ -114,6 +127,30 @@ public final class WorkbenchDefaultNamespaces {
 	 */
 	public static List<Namespace> fallback() {
 		return FALLBACK;
+	}
+
+	/**
+	 * What a prefix stands for on the Graph page where no repository says: the deployment's fallback list, the prefixes
+	 * the page knows by itself, rdf, rdfs, xsd and owl, and the namespaces the deployment configures, each overriding
+	 * the ones before. Pasted RDF and the classes of label profiles are read with them, so that a name means there what
+	 * it means where it is typed on the page.
+	 *
+	 * @param fallback   the deployment's fallback namespaces by prefix; null for the bundled list
+	 * @param configured the namespaces the deployment configures, by prefix
+	 * @return a new map of namespace IRIs by prefix
+	 */
+	@InternalUseOnly
+	public static Map<String, String> forGraphPage(Map<String, String> fallback, Map<String, String> configured) {
+		Map<String, String> byPrefix = new LinkedHashMap<>();
+		if (fallback == null) {
+			FALLBACK.forEach(namespace -> byPrefix.put(namespace.getPrefix(), namespace.getName()));
+		} else {
+			byPrefix.putAll(fallback);
+		}
+		GRAPH_PAGE.forEach(namespace -> byPrefix.put(namespace.getPrefix(), namespace.getName()));
+		NAMESPACES.forEach(namespace -> byPrefix.put(namespace.getPrefix(), namespace.getName()));
+		byPrefix.putAll(configured);
+		return byPrefix;
 	}
 
 	// the legacy openrdf config schemas are deprecated for removal, but their prefixes still occur in stored configs

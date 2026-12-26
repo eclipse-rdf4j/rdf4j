@@ -13,13 +13,14 @@
 /**
  * Stroke icons in the Workbench's style: 24px paths drawn with currentColor at 1.75px (the workbench-action-icon
  * rule in styles/workbench-refresh.css sizes and strokes them). Where the Workbench has an icon for the same meaning
- * (query, chevron, close, search, settings, explore, copy, execute, help) the path is the Workbench's own
+ * (query, chevron, close, search, settings, explore, copy, execute, edit, help, warning) the path is the Workbench's own
  * (actionIconCatalog in classic/workbenchViews.ts).
  */
 const ICON_PATHS = {
   query: "m5 7 5 5-5 5M13 17h6",
   undo: "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
   redo: "m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13",
+  add: "M12 5v14M5 12h14",
   "zoom-in": "M12 5v14M5 12h14",
   "zoom-out": "M5 12h14",
   fit: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M9 9h6v6H9z",
@@ -40,12 +41,15 @@ const ICON_PATHS = {
   copy: "M8 8h11v12H8zM6 16H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h8.5A1.5 1.5 0 0 1 15 5v1",
   clear: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm-3 5 6 6m0-6-6 6",
   delete: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5",
+  edit: "m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20Zm10-13 3 3",
   values: "M10 7H6v5h4v1a3 3 0 0 1-3 3M19 7h-4v5h4v1a3 3 0 0 1-3 3",
   expand: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17ZM12 8.5v7M8.5 12h7",
   pin: "M9 4h6l-1 6 3 3H7l3-3-1-6ZM12 13v7",
+  done: "m5.5 12.5 4.5 4.5 8.5-10",
   statement: "M4 12h12m-4-4 4 4-4 4M20 6v12",
   hide: "M4 4l16 16M10.6 6.1A9 9 0 0 1 12 6c5 0 9 6 9 6a16 16 0 0 1-2.7 3.2M6.6 7.6C4.4 9.2 3 12 3 12s4 6 9 6a8.6 8.6 0 0 0 4.3-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2",
   help: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM9.6 9.6a2.4 2.4 0 1 1 3.4 2.2c-.6.3-1 .8-1 1.5v.3M12 16.5h.01",
+  warning: "M12 4 2.8 20h18.4L12 4Zm0 6v4.5m0 2.5h.01",
 } as const;
 
 export type IconName = keyof typeof ICON_PATHS;

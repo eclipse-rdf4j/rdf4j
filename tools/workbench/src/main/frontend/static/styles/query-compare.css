@@ -89,6 +89,12 @@ body.query-compare-mode #content {
     transition: margin-left var(--workbench-motion-layout) var(--workbench-motion-ease);
 }
 
+/* Two queries side by side have the window: the mode lifts the Workbench's content width (workbench-refresh.css), so
+   the page ends a gutter from each edge. */
+body.workbench-body.query-compare-mode #workbench-page-surface {
+    max-width: none;
+}
+
 body.query-compare-mode #title_heading,
 body.query-compare-mode .query-form {
     transform: translateX(0);

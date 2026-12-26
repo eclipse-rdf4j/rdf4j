@@ -346,7 +346,10 @@ namespace workbench {
                 section.countStatus = 'loading';
                 section.countError = '';
                 notify();
-                const scopes = roleSections.indexOf(key) >= 0 && key !== 'graph' ? ['default', 'named'] : [null];
+                // A physical store counts a role in every graph at once. Any other repository counts its default
+                // graph and its named graphs apart, and the two counts add up to the rows of the section.
+                const scopes = roleSections.indexOf(key) >= 0 && key !== 'graph' && options.graphMode !== 'physical'
+                    ? ['default', 'named'] : [null];
                 return Promise.all(scopes.map((scope: string) => request(key, 'count', undefined, scope, undefined,
                     () => generation === section.countGeneration)
                     .then((answer: any) => {
@@ -560,6 +563,7 @@ namespace workbench {
                 context.basePath || '', context.repositoryId || '']);
             const controller = createSectionController({ url, repositoryScope, languages,
                 resolvedResource: model.metadata['explore-resource'],
+                graphMode: model.metadata['explore-graph-mode'],
                 serverIdentity: context.serverIdentity,
                 onChange: () => (workbench as any).views.renderExploreSections(outlet, model, context, route.runtime) });
             model.exploreController = controller;

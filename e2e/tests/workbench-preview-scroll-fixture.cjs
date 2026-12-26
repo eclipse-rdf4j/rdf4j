@@ -121,6 +121,40 @@ function graphsModel(count) {
 
 const graphsModels = new Map();
 
+/** How many statements the explored resource is the predicate of: the number its IRI ends with (urn:fixture:predicate:250). */
+function exploredStatements(url) {
+    const found = /^<urn:fixture:predicate:(\d+)>$/.exec(url.searchParams.get('resource') || '');
+    return found ? Math.min(1000000, Number(found[1])) : 0;
+}
+
+/**
+ * The Explore page of a resource that is the predicate of some statements and nothing else: the page itself, and the
+ * rows and the count of each of its sections, which the page asks for one by one (section, kind).
+ */
+function exploreModel(url) {
+    const section = url.searchParams.get('section');
+    const count = exploredStatements(url);
+    if (!section) {
+        const resource = url.searchParams.get('resource') || '';
+        return pageData('explore', [], [], resource ? { resource, 'explore-resource': resource } : {});
+    }
+    const statements = section === 'predicate' ? count : 0;
+    if (url.searchParams.get('kind') === 'count') {
+        // The statements are in the default graph.
+        return pageData('explore', [], [],
+            { 'explore-count': String(url.searchParams.get('scope') === 'named' ? 0 : statements) });
+    }
+    const role = ['outgoing', 'incoming', 'predicate', 'graph'].includes(section);
+    const rows = [];
+    for (let index = 0; index < statements; index++) {
+        const number = String(index).padStart(7, '0');
+        rows.push([{ kind: 'iri', value: 'urn:fixture:s:' + number },
+            { kind: 'iri', value: 'urn:fixture:predicate:' + count },
+            { kind: 'literal', value: 'Value ' + number, datatype: 'http://www.w3.org/2001/XMLSchema#string' }, null]);
+    }
+    return pageData('explore', role ? ['subject', 'predicate', 'object', 'context'] : ['value'], rows);
+}
+
 function responseModel(viewId, url) {
     if (viewId === 'contexts' && url.searchParams.get('counts') === 'true') {
         // The statement counts never arrive: each graph shows a dash.
@@ -132,6 +166,9 @@ function responseModel(viewId, url) {
             graphsModels.set(count, graphsModel(count));
         }
         return graphsModels.get(count);
+    }
+    if (viewId === 'explore') {
+        return exploreModel(url);
     }
     if (viewId === 'repositories') {
         return pageData('repositories', ['id', 'description', 'location', 'readable', 'writeable'], repositoryRows);
@@ -160,7 +197,8 @@ function createServer() {
 <ul><li><a href="${basePath}/repositories/a/repositories">Repository list</a></li>
 <li><a href="${basePath}/repositories/a/export">Export preview</a></li>
 <li><a href="${basePath}/repositories/a/remove">Remove preview</a></li>
-<li><a href="${basePath}/repositories/a/contexts?fixture-graphs=1000000">A million named graphs</a></li></ul>
+<li><a href="${basePath}/repositories/a/contexts?fixture-graphs=1000000">A million named graphs</a></li>
+<li><a href="${basePath}/repositories/a/explore?resource=%3Curn%3Afixture%3Apredicate%3A250%3E">Explore a predicate of 250 statements</a></li></ul>
 <p>Serves the repository's actual Workbench JavaScript and CSS assets.</p>`);
             return;
         }
@@ -186,12 +224,19 @@ function createServer() {
         }
         if (url.pathname.startsWith(`${basePath}/repositories/a/`)) {
             const viewId = url.pathname.split('/').pop();
+            if (viewId === 'explore' && url.searchParams.get('section') === 'visibility') {
+                // Which of the sections of values (types, sub classes, …) the resource has: none.
+                response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+                response.end('{}');
+                return;
+            }
             if (!String(request.headers.accept || '').includes('application/vnd.rdf4j.workbench+ndjson')) {
                 response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
                 response.end(shell(viewId));
                 return;
             }
-            if (viewId !== 'repositories' && viewId !== 'export' && viewId !== 'remove' && viewId !== 'contexts') {
+            if (viewId !== 'repositories' && viewId !== 'export' && viewId !== 'remove' && viewId !== 'contexts'
+                    && viewId !== 'explore') {
                 response.writeHead(404).end();
                 return;
             }

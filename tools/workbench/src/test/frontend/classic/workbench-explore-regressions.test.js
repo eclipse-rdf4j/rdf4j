@@ -403,8 +403,10 @@ test('Explore role tables render only their bounded current section page', async
     const host = page.host('explore-outgoing');
     const rendered = host.querySelectorAll('tr').filter(row => row.getAttribute('data-workbench-row-index') !== null
         && row.getAttribute('data-workbench-row-index') !== undefined);
-    assert.ok(rendered.length > 0 && rendered.length < 100,
-        'the statement table materializes only its visible viewport from the current section page');
+    // A page of a section is short enough to be drawn whole, so that the browser selects, copies and finds in it
+    // (workbench-result-table-copy.test.js); the rows of the section's other pages are not drawn.
+    assert.equal(rendered.length, 100,
+        'the statement table draws the current section page, and no row of another page');
     assert.equal(rendered[0].getAttribute('data-workbench-row-index'), '100');
     assert.match(rendered[0].textContent, /100/,
         'the first displayed object comes from the current section page');

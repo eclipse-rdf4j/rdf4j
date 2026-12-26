@@ -1,0 +1,3 @@
+SELECT ?s ?p WHERE {
+ VALUES ?o { <urn:ex:one> } ?s ?p ?o .
+} LIMIT 13

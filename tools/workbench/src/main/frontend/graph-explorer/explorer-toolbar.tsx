@@ -43,6 +43,8 @@ export type ToolbarMenuRefs = {
 };
 
 export type ExplorerToolbarProps = {
+  /** Opens "Add to graph" (add-dialog.tsx). */
+  onAdd: () => void;
   queryPanelOpen: boolean;
   onToggleQueryPanel: () => void;
   viewMode: ViewMode;
@@ -89,7 +91,7 @@ function closeOnChoice(event: MouseEvent<HTMLDivElement>) {
 }
 
 /**
- * The explorer's one-row toolbar: query editor, the View menu, history, what the graph shows, layout, tools, full
+ * The explorer's one-row toolbar: add to graph, query editor, the View menu, history, what the graph shows, layout, tools, full
  * screen. In its compact form (a phone) history, the Values and Labels switches and full screen are rows of the Tools
  * menu.
  */
@@ -137,6 +139,18 @@ export function ExplorerToolbar(props: ExplorerToolbarProps) {
   }, []);
   return (
     <div className="graph-toolbar" ref={toolbarRef} data-fit="labels">
+      <button
+        className="workbench-action workbench-action--primary add-to-graph"
+        type="button"
+        aria-label="Add to graph"
+        aria-haspopup="dialog"
+        aria-keyshortcuts="A"
+        title="Add anything to the graph: an IRI, a prefixed name, a list, RDF, a query (A)"
+        onClick={props.onAdd}
+      >
+        <Icon name="add" />
+        <span className="toolbar-label">Add</span>
+      </button>
       <button
         className="workbench-action workbench-action--secondary"
         type="button"

@@ -81,6 +81,7 @@
   --graph-explorer-canvas-label: #1c2b33;
   --graph-explorer-canvas-edge-label: #4e6670;
   --graph-explorer-canvas-selection: #c48a12;
+  --graph-explorer-canvas-local: #8a5a00;
   /* SVG graph */
   /* Opaque (mixed with the graph panel, not transparent): a translucent line would show through its arrowhead. */
   --graph-explorer-edge: color-mix(in srgb, var(--workbench-muted) 50%, var(--panel));
@@ -133,6 +134,7 @@ html[data-theme="dark"] .graph-explorer {
   --graph-explorer-canvas-label: #e3eeeb;
   --graph-explorer-canvas-edge-label: #b6cbd0;
   --graph-explorer-canvas-selection: #ffcf7d;
+  --graph-explorer-canvas-local: #f3c969;
   --graph-explorer-node-shadow: #000000;
   --graph-explorer-node-shadow-opacity: 0.35;
 }
@@ -448,6 +450,125 @@ html[data-theme="dark"] .graph-explorer {
 
 .graph-explorer #graph-explorer-app .label-preferences-body > .workbench-action {
   justify-self: start;
+}
+
+/* Label rules: a rule's problem takes the line under it; the form stacks class, format or query, and its buttons. */
+/* A rule is read whole: it wraps instead of ending in an ellipsis like the predicates above. */
+.graph-explorer #graph-explorer-app .label-preferences .label-rules li span {
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-rule-problem {
+  grid-column: 1 / -1;
+}
+
+/* A rule has a fourth control, to change it; the one open in the form is marked. */
+.graph-explorer #graph-explorer-app .label-preferences .label-rules li {
+  grid-template-columns: minmax(0, 1fr) repeat(4, 28px);
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-rules li.is-editing span {
+  font-weight: 600;
+}
+
+.graph-explorer #graph-explorer-app .label-rule-form {
+  display: grid;
+  gap: 6px;
+}
+
+.graph-explorer #graph-explorer-app .label-rule-form :is(input, textarea) {
+  width: 100%;
+  min-width: 0;
+}
+
+.graph-explorer #graph-explorer-app .label-rule-form textarea {
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* What can be typed in a field of the form is suggested in a list under it (suggest-input.tsx). */
+.graph-explorer #graph-explorer-app .rule-suggest {
+  position: relative;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 4px);
+  left: 0;
+  width: 100%;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--panel);
+  box-shadow: var(--popover-shadow);
+  list-style: none;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: calc(var(--control-radius) - 2px);
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li.is-active {
+  background: var(--selected);
+}
+
+/* A term is read whole; its label follows it. */
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li span {
+  overflow: visible;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions li small {
+  margin-left: auto;
+  font-size: 12px;
+  text-align: right;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .rule-suggestions-status {
+  padding: 8px;
+  font-size: 12px;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-profiles {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-profiles li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding-left: 0;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-profiles label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.graph-explorer #graph-explorer-app .label-preferences .label-profiles li span {
+  white-space: normal;
 }
 
 .graph-explorer #graph-explorer-app .preference-error {
@@ -1095,6 +1216,49 @@ html[data-theme="dark"] .graph-explorer {
   text-overflow: ellipsis;
 }
 
+/*
+ * What can be done about the status, right after its sentence: the sentence gives way when the line is short of room,
+ * and what follows keeps to the right. The mark is how the canvas draws what the action is about.
+ */
+.graph-explorer #graph-explorer-app .status-line:has(~ .status-action) {
+  flex: 0 1 auto;
+}
+
+.graph-explorer #graph-explorer-app .status-mark {
+  flex: none;
+}
+
+.graph-explorer #graph-explorer-app .status-mark--local {
+  width: 16px;
+  height: 10px;
+  border: 1.5px dashed var(--sand);
+  border-radius: 3px;
+}
+
+.graph-explorer #graph-explorer-app .status-action {
+  flex: none;
+  height: 22px;
+  min-height: 22px;
+  margin: 0 auto 0 0;
+  padding: 0 8px;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  cursor: pointer;
+}
+
+.graph-explorer #graph-explorer-app .status-action:hover {
+  background: var(--panel-strong);
+}
+
+.graph-explorer #graph-explorer-app .status-action:focus-visible {
+  outline: 2px solid var(--workbench-focus);
+  outline-offset: 1px;
+}
+
 .graph-explorer #graph-explorer-app :is(.graph-stats, .legend) {
   display: inline-flex;
   flex: 0 0 auto;
@@ -1736,6 +1900,11 @@ html[data-theme="dark"] .graph-explorer {
   color: var(--muted);
 }
 
+/* What can be done with the statement's predicate. */
+.graph-explorer #graph-explorer-app .statement-details-actions {
+  margin: 6px 14px 4px;
+}
+
 .graph-explorer #graph-explorer-app :is(.statement-details-description, .statement-details-note) {
   margin: 4px 14px 2px;
   font-size: 13px;
@@ -2194,6 +2363,13 @@ html[data-theme="dark"] .graph-explorer {
 
 .graph-explorer #graph-explorer-app .provenance-list dt {
   color: var(--muted);
+}
+
+.graph-explorer #graph-explorer-app .provenance-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-soft);
 }
 
 .graph-explorer #graph-explorer-app .provenance-list pre {
@@ -2963,6 +3139,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 .graph-explorer .graph-canvas.webgl-active .edge.collection-via-link path,
 .graph-explorer .graph-canvas.webgl-active .edge.collection-row-edge path,
 .graph-explorer .graph-canvas.webgl-active .edge.is-self-loop path,
+.graph-explorer .graph-canvas.webgl-active .edge.is-local path,
 .graph-explorer .graph-canvas.webgl-active.has-active .edge.touches-active path,
 .graph-explorer .graph-canvas.webgl-active.has-selection .edge.touches-selection path,
 .graph-explorer .graph-canvas.webgl-active .edge.is-on-path path,
@@ -2981,6 +3158,19 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   stroke-width: 1.25px;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+/*
+ * A statement that is on the graph without being in the repository (local-statements.ts): dashed, in the colour of a
+ * caution. The states below (active, selected, on a path) keep their colour; the dashes stay.
+ */
+.graph-explorer .edge.is-local {
+  color: var(--sand);
+}
+
+.graph-explorer .graph-canvas .edge.is-local path {
+  stroke-dasharray: 6 4;
+  stroke-linecap: butt;
 }
 
 .graph-explorer .edge rect,
@@ -3066,6 +3256,13 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   stroke: var(--node-color, var(--line));
   stroke-width: 1.2px;
   transition: fill 150ms ease, stroke 150ms ease, stroke-width 150ms ease;
+}
+
+/* A node that only such statements hold: its outline is theirs. The states below keep their colour and width. */
+.graph-explorer .graph-node.is-local > rect {
+  stroke: var(--sand);
+  stroke-width: 1.5px;
+  stroke-dasharray: 6 4;
 }
 
 .graph-explorer .graph-node:hover rect,
@@ -3330,7 +3527,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   display: none;
 }
 
-.graph-explorer #graph-explorer-app .graph-toolbar[data-fit="icons"] .workbench-action--secondary {
+.graph-explorer #graph-explorer-app .graph-toolbar[data-fit="icons"] :is(.workbench-action--secondary, .add-to-graph) {
   padding-inline: 10px;
 }
 
@@ -3364,13 +3561,29 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   display: none;
 }
 
-.graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] :is(.toolbar-menu > summary, .view-menu > summary, .workbench-action--secondary) {
+.graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] :is(.toolbar-menu > summary, .view-menu > summary, .workbench-action--secondary, .add-to-graph) {
   padding-inline: 8px;
 }
 
 /* Help keeps the width of its neighbours rather than the Workbench's touch width for icon buttons. */
 .graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] .help-tip-button {
   width: var(--control-height);
+}
+
+/* The narrowest phones (a 320px screen leaves the panel under 300px): the compact form closes up to stay one row. */
+@container graph-panel (max-width: 350px) {
+  .graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
+  .graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] .toolbar-actions {
+    gap: 2px;
+  }
+
+  .graph-explorer #graph-explorer-app .graph-toolbar[data-fit="compact"] :is(.toolbar-menu > summary, .view-menu > summary, .workbench-action--secondary, .add-to-graph) {
+    padding-inline: 6px;
+  }
 }
 
 @container graph-panel (max-width: 640px) {
@@ -3744,8 +3957,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   padding: 0;
   list-style: none;
 }
-.graph-explorer #graph-explorer-app .graph-find-empty,
-.graph-explorer #graph-explorer-app .graph-find-hint {
+.graph-explorer #graph-explorer-app .graph-find-empty {
   margin: 6px 8px;
   color: var(--muted);
   font-size: 12px;

@@ -78,3 +78,20 @@ test('the explanation times sit in the panel top padding, above the toolbar', ()
     assert.match(rule[1], /margin:\s*-14px 0 var\(--workbench-control-gap, 8px\);/,
         'the row moves 14px up into the padding under the tabs, so the panel has less empty space');
 });
+
+test('compare mode lifts the content width so that two queries have the window', () => {
+    const css = fs.readFileSync(
+        path.resolve(__dirname, '..', '..', '..', 'main/frontend/static/styles/query-compare.css'),
+        'utf8'
+    );
+    const shell = fs.readFileSync(
+        path.resolve(__dirname, '..', '..', '..', 'main/frontend/static/styles/workbench-refresh.css'),
+        'utf8'
+    );
+    // The shell caps every page at one content width; the rule that lifts it names the mode too, so it wins whichever
+    // stylesheet comes last.
+    assert.match(shell, /body\.workbench-body #workbench-page-surface\s*\{\s*max-width:\s*var\(--workbench-content-max, 1200px\);/);
+    const lifted = css.match(/body\.workbench-body\.query-compare-mode #workbench-page-surface\s*\{([^}]*)\}/);
+    assert.ok(lifted, 'Expected compare mode to restyle the page surface');
+    assert.match(lifted[1], /max-width:\s*none;/);
+});

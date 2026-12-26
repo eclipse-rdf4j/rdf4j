@@ -1,0 +1,5 @@
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?resource ?label WHERE {
+ GRAPH <urn:ex:graph> { ?resource rdfs:label ?label
+ }
+} LIMIT 4096
