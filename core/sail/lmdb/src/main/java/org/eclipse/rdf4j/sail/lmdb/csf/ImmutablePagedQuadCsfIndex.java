@@ -937,11 +937,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		if (cursor.trackSinglePageContextMiss) {
 			cursor.singlePageContextMiss = false;
 		}
-		if (shards == null) {
-			if (!cursor.covers(this, partition, rawRowId) && !directory.bind(this, partition, rawRowId, cursor)) {
+		if (cursor.covers(this, partition, rawRowId)) {
+			if (rawContext >= 0 && cursor.commonContext >= 0 && cursor.commonContext != rawContext
+					&& (rawRowId != cursor.pageLastRow && !cursor.trackSinglePageContextMiss
+							|| !continuationMayContainContext(cursor.globalPage, rawRowId, rawContext,
+									cancellationPoll, cursor))) {
 				return 0;
 			}
-		} else if (!cursor.covers(this, partition, rawRowId)) {
+		} else if (shards == null) {
+			if (!directory.bind(this, partition, rawRowId, cursor, rawContext, cancellationPoll)) {
+				return 0;
+			}
+		} else {
 			int count = partitionShardCounts[partition];
 			if (count == 0) {
 				return 0;
@@ -957,17 +964,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				return 0;
 			}
 			int globalPage = Math.addExact(firstPage(floor), localPage);
-			long address = shard.validatedPageAddress(localPage);
-			if (cursor.owner != this || cursor.globalPage != globalPage) {
-				// Retain the page header even on a graph miss so the next probe can reuse its row bounds.
-				cursor.pageChanged(this, partition, globalPage, address, shard, localPage);
-			}
-		}
-		if (rawContext >= 0 && cursor.commonContext >= 0 && cursor.commonContext != rawContext) {
-			// Only the last row can continue onto a page with a different graph.
-			if (rawRowId != cursor.pageLastRow && !cursor.trackSinglePageContextMiss
-					|| !continuationMayContainContext(cursor.globalPage, rawRowId, rawContext,
-							cancellationPoll, cursor)) {
+			if (!bindLookupPage(partition, rawRowId, cursor, rawContext, cancellationPoll, shard, localPage,
+					globalPage)) {
 				return 0;
 			}
 		}
@@ -976,6 +974,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return 0;
 		}
 		return packLocalReference(cursor.globalPage, localRow);
+	}
+
+	boolean bindLookupPage(int partition, long row, LookupCursor cursor, long context, Runnable poll,
+			CsfShard shard, int localPage, int globalPage) {
+		// A disjoint head needs no payload unless the same row continues in a possible graph.
+		if (context >= 0 && !shard.pageMayContainContext(localPage, context)
+				&& !continuationMayContainContext(globalPage, row, context, poll, cursor)) {
+			return false;
+		}
+		if (cursor.owner != this || cursor.globalPage != globalPage) {
+			cursor.pageChanged(this, partition, globalPage, shard.validatedPageAddress(localPage), shard, localPage);
+		}
+		return true;
 	}
 
 	// Membership already proved the exact head, including interior roots. A mixed page still requires
@@ -6337,9 +6348,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if ((shard.summaryInt(localPage, 0) & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE) != 0) {
 				return rank + (long) row * shard.summaryInt(localPage, CsfShard.MIN_ROW_DEGREE);
 			}
-			CompactCsfPageReader page = new CompactCsfPageReader();
-			shard.page(localPage, page);
-			return rank + page.quadsBeforeRow(row);
+			return rank + CompactCsfPageReader.trustedQuadsBeforeRow(shard.validatedPageAddress(localPage), row);
 		}
 
 		public long lowerBoundOrdinal(long key) {
@@ -6894,11 +6903,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (from == to) {
 				return 0L;
 			}
-			if ((current.summaryInt(page, 0) & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
+			int flags = current.summaryInt(page, 0);
+			if ((flags & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
 				return -1L;
 			}
-			ensurePayloadBound();
-			return (to == rows ? fibers() : rowFiberStart(to)) - rowFiberStart(from);
+			if ((flags & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE) != 0) {
+				return (long) (to - from) * current.summaryInt(page, CsfShard.MIN_ROW_DEGREE);
+			}
+			if (from == 0 && to == rows) {
+				return quads();
+			}
+			long header = current.validatedPageAddress(page);
+			long end = to == rows ? quads() : trustedQuadsBeforeRow(header, to);
+			return from == 0 ? end : end - trustedQuadsBeforeRow(header, from);
 		}
 
 		public long rootQuadCount(int rowIndex) {

@@ -299,7 +299,7 @@ final class CsfShardDirectory {
 
 	/** Bind the containing page in one descent. An overlapping first fence belongs to the earlier head. */
 	boolean bind(ImmutablePagedQuadCsfIndex owner, int partition, long key,
-			ImmutablePagedQuadCsfIndex.LookupCursor cursor) {
+			ImmutablePagedQuadCsfIndex.LookupCursor cursor, long context, Runnable poll) {
 		int firstPage = 0;
 		for (CsfShardDirectory node = this; node != EMPTY;) {
 			CsfShard shard = node.shard;
@@ -315,9 +315,8 @@ final class CsfShardDirectory {
 				if (local < 0) {
 					return false;
 				}
-				cursor.pageChanged(owner, partition, firstPage + node.left.pages + local,
-						shard.validatedPageAddress(local), shard, local);
-				return true;
+				return owner.bindLookupPage(partition, key, cursor, context, poll, shard, local,
+						firstPage + node.left.pages + local);
 			}
 		}
 		return false;

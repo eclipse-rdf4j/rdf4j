@@ -37,7 +37,7 @@ class CsfNegativePageAccessTest {
 			assertThat(gap).isLessThan(next);
 			if (tree) {
 				var directory = CsfShardDirectory.build(new CsfShard[] { shard }, new int[] { 1 }, null);
-				assertThat(directory.bind(index, 0, gap, cursor)).isFalse();
+				assertThat(directory.bind(index, 0, gap, cursor, -1L, null)).isFalse();
 			} else {
 				assertThat(index.findLocalReference(0, 0, gap, cursor)).isZero();
 			}
