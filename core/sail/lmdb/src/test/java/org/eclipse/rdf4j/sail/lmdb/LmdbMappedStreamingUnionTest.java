@@ -54,6 +54,61 @@ class LmdbMappedStreamingUnionTest {
 	}
 
 	@Test
+	void boundedRareUnionAvoidsScanningForAnAbsentIntersection(@TempDir File directory) throws Exception {
+		var labels = IntStream.range(0, 12288).mapToObj(i -> switch (i) {
+		case 4097 -> VF.createLiteral("outside-qzx");
+		case 4098 -> VF.createLiteral("outside-uvw");
+		default -> label(i);
+		}).toList();
+		new MappedPostingFixture(labels.size(), 0, 16, 4096, 0).seed(directory, labels::get);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var reader = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var base = direct.publishedStateForTest().base();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
+			long predicate = backing.valueStore().getId(VF.createIRI("urn:label"));
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.characters.profile("xyz", false).maximumIds()).isEqualTo(5300);
+			for (String marker : List.of("qzx", "uvw", "def")) {
+				assertThat(plane.characters.profile(marker, false).maximumIds()).as(marker).isOne();
+			}
+			for (String narrow : List.of(either("qzx", "uvw"), either("def", "uvw"))) {
+				for (String filter : List.of(narrow + " && " + RIGHT, RIGHT + " && " + narrow)) {
+					var query = (SailTupleQuery) reader.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + filter + ") } LIMIT 1");
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate()) {
+						if (narrow.contains("def")) {
+							var row = rows.next();
+							assertThat(row.getValue("s")).isEqualTo(VF.createIRI("urn:item"));
+							assertThat(row.getValue("o")).isEqualTo(label(8100));
+						}
+						assertThat(rows.hasNext()).isFalse();
+					}
+					var plan = query.explain(Explanation.Level.Telemetry);
+					var root = plan.toGenericPlanNode();
+					assertThat(plan.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+					assertThat(work(root, "lexicalCandidateScansActual")).isOne();
+					assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(2);
+					assertThat(work(root, "lexicalBatchAttemptsActual")).isZero();
+					assertThat(work(root, "lexicalIntersectionInputIdsActual")).isZero();
+					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 2L);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void smallLimitReadsOnlyThePrefixOfTheCompleteGroup(@TempDir File directory) throws Exception {
 		var labels = IntStream.range(0, 12288).mapToObj(LmdbMappedStreamingUnionTest::label).toList();
 		new MappedPostingFixture(labels.size(), 0, 16, 4096, 0).seed(directory, labels::get);

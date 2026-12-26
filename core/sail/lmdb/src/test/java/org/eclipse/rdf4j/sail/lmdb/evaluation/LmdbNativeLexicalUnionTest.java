@@ -693,6 +693,63 @@ final class LmdbNativeLexicalUnionTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "cost", "stream", "budget", "ordered", "stale", "cancel" })
+	void boundedArrayDriverRequiresCheapCompleteInputs(String reason) throws Exception {
+		var original = start();
+		var plan = NativeScalarPlan.create(new Or(contains("unknown"), contains("unavailable")), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var other = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+		var both = new BooleanCombinationFilter(original.filter(), other, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		row.demand = NativeRowDemand.FIRST;
+		when(metadata.lexicalPostings(11, "helmet", false)).thenReturn(new LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(metadata.lexicalPostings(11, "widget", false)).thenReturn(new LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(view.lexicalCandidates("helmet", false)).thenReturn(new long[] { 32 });
+		if (reason.equals("cost")) {
+			when(metadata.lexicalPostings(11, "widget", false))
+					.thenReturn(new LexicalPostingProfile(900, 0, 900, 9000, 0));
+		} else if (reason.equals("stream")) {
+			stream("widget", 1, batch -> {
+				throw new AssertionError("never drain a correction stream for the first row");
+			});
+		} else if (reason.equals("stale") || reason.equals("cancel")) {
+			when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+				if (reason.equals("cancel")) {
+					row.cancellation.requestCancellation();
+				}
+				return null;
+			});
+		}
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (reason.equals("budget")) {
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+			}
+			if (reason.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			} else {
+				var input = reason.equals("ordered") ? row.forCostingEncounterOrder() : row;
+				assertThat(LmdbNativePageFilterCursor.open(driver, input)).isNull();
+			}
+			if (reason.equals("stale") || reason.equals("cancel")) {
+				verify(view).lexicalCandidates("widget", false);
+				verify(view).close();
+				verify(probe).close();
+			} else {
+				verify(source, never()).newProbe(any());
+			}
+			verify(view, never()).find(anyLong());
+			assertThat(tested).isEmpty();
+			assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "cancel", "budget", "ordered", "dense", "widePrefix", "first" })
 	void boundedNestedUnionChecksBothOpensWithoutReadingPastDemand(String reason) throws Exception {
 		var original = start();

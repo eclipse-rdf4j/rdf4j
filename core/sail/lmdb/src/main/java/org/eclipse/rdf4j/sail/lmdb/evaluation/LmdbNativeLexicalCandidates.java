@@ -2509,10 +2509,19 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private static Union combine(Union a, Union b, RowState row, long predicate, NativeBooleanFilter filter) {
-			// Keep the existing bounded-array policy under LIMIT. Never feed a large
-			// stream into the two-array intersection or pre-drain it for a first row.
+			// A short request can miss every row. Use just one complete array group when
+			// even sorting and verifying its entire ceiling costs less than an open.
 			if (row.remainingDemand().bounded() && (a != null && !a.streaming() || b != null && !b.streaming())) {
-				return null;
+				var prior = LmdbNativeStaticPrior.DEFAULT;
+				double extra = prior.expected(NativeScalarCosts.additionalFilter(filter));
+				double left = boundedPrice(a, extra);
+				double right = boundedPrice(b, extra);
+				long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+				double scan = objects * (prior.coefficient(Feature.INTERPRETED_ROW) + extra);
+				if (!(Math.min(left, right) < Math.min(prior.coefficient(Feature.OPEN), scan))) {
+					return null;
+				}
+				return left <= right ? a : b;
 			}
 			if (a != null && a.streaming() && !a.worthStreaming(row, predicate, filter)) {
 				a = null;
@@ -2570,6 +2579,16 @@ final class LmdbNativeLexicalCandidates {
 			return left + right + merge - avoided < Math.min(left, right)
 					? new Union(driver.left, driver.right, driver.third, other)
 					: driver;
+		}
+
+		private static double boundedPrice(Union group, double extra) {
+			// A corrected stream can require a full walk before its first result.
+			if (group == null || group.streaming() || !smallPosting(group.left.profile)
+					|| !smallPosting(group.right.profile)
+					|| group.third != null && !smallPosting(group.third.profile)) {
+				return Double.POSITIVE_INFINITY;
+			}
+			return Anchors.price(group.profile(), extra, false);
 		}
 
 		private boolean worthStreaming(RowState row, long predicate, NativeBooleanFilter filter) {
