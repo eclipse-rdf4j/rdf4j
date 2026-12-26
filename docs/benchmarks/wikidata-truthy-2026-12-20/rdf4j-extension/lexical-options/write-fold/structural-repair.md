@@ -1,6 +1,6 @@
 # Recovering lexical summaries from structural Truthy checkpoints
 
-Four fresh JVMs restored the structural index and node projection without visiting the statement store for a pass-three rebuild. Each then populated all eligible lexical pages from the mapped adjacency and the value dictionary. The checkpoint intentionally contained no lexical data. The second open repeated the repair, which makes this a test of recovery from a structural image. Reusing newly repaired postings on the next open needs a separate test.
+Four fresh JVMs restored the structural index and node projection without visiting the statement store for a pass-three rebuild. Each then populated all eligible lexical pages from the mapped adjacency and the value dictionary. The checkpoint intentionally contained no lexical data. The second open repeated the repair, which makes this a test of recovery from a structural image. The [posting repair exercise](posting-repair.md) checks a later revision that saves and reuses the repaired postings.
 
 ## What was measured
 
