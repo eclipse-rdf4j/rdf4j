@@ -1140,7 +1140,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	public final void addStatement(Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		OperationThread mutation = beginMutation();
 		try {
-			if (statementsRemoved) {
+			if (statementsRemoved && flushesOnDirectionSwitch()) {
 				flushPendingUpdates();
 			}
 			addStatement(null, subj, pred, obj, contexts);
@@ -1157,7 +1157,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 			throws SailException {
 		OperationThread mutation = beginMutation();
 		try {
-			if (statementsRemoved) {
+			if (statementsRemoved && flushesOnDirectionSwitch()) {
 				flushPendingUpdates();
 			}
 			long added;
@@ -1183,7 +1183,7 @@ public abstract class AbstractSailConnection implements SailConnection {
 	public final void removeStatements(Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		OperationThread mutation = beginMutation();
 		try {
-			if (pendingAdds()) {
+			if (pendingAdds() && flushesOnDirectionSwitch()) {
 				flushPendingUpdates();
 			}
 			removeStatement(null, subj, pred, obj, contexts);
@@ -1490,6 +1490,21 @@ public abstract class AbstractSailConnection implements SailConnection {
 
 	protected boolean pendingAdds() {
 		return statementsAdded;
+	}
+
+	/**
+	 * Whether {@link #addStatement(Resource, IRI, Value, Resource...)}, {@link #addStatements(Iterable, Resource...)}
+	 * and {@link #removeStatements(Resource, IRI, Value, Resource...)} flush the pending changes when a transaction
+	 * switches between adding and removing statements. A subclass may return {@code false} only if a removal issued
+	 * without an update context also removes matching statements that the same transaction added and has not yet
+	 * flushed, and if an addition after a removal needs no flush. Reads, {@code clear}, {@code prepare} and
+	 * {@code commit} flush regardless.
+	 *
+	 * @return {@code true} to flush on every switch of direction (the default)
+	 */
+	@InternalUseOnly
+	protected boolean flushesOnDirectionSwitch() {
+		return true;
 	}
 
 	protected void setStatementsAdded() {

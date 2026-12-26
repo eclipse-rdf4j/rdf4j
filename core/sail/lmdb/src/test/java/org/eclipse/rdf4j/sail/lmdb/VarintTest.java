@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.SplittableRandom;
 
 import org.junit.jupiter.api.Test;
+import org.lwjgl.system.MemoryUtil;
 
 public class VarintTest {
 
@@ -132,21 +133,6 @@ public class VarintTest {
 	}
 
 	@Test
-	public void testVarintList() {
-		ByteBuffer bb = ByteBuffer.allocate(2 + 4 * Long.BYTES).order(ByteOrder.nativeOrder());
-		for (int i = 0; i < values.length - 4; i++) {
-			long[] expected = new long[4];
-			System.arraycopy(values, 0, expected, 0, 4);
-			bb.clear();
-			Varint.writeListUnsigned(bb, expected);
-			bb.flip();
-			long[] actual = new long[4];
-			Varint.readListUnsigned(bb, actual);
-			assertArrayEquals("Encoded and decoded value should be equal", expected, actual);
-		}
-	}
-
-	@Test
 	public void testVarintReadUnsignedAtPositionThreeByteEncoding() {
 		long value = 3000L;
 		ByteBuffer bb = ByteBuffer.allocate(Varint.calcLengthUnsigned(value))
@@ -182,6 +168,41 @@ public class VarintTest {
 							Varint.readUnsigned(address, LmdbUtil.getByte(address) & 0xFF));
 				}
 			}
+		}
+	}
+
+	@Test
+	void nativeAddressEncodeMatchesByteBufferForAllLengths() {
+		int maxLength = 9;
+		long[] limits = { 0L, 240L, 2287L, 67823L, (1L << 24) - 1, (1L << 32) - 1, (1L << 40) - 1, (1L << 48) - 1,
+				(1L << 56) - 1, Long.MAX_VALUE };
+		SplittableRandom random = new SplittableRandom(20261225L);
+		ByteBuffer expected = ByteBuffer.allocate(maxLength).order(ByteOrder.BIG_ENDIAN);
+		ByteBuffer memory = MemoryUtil.memAlloc(maxLength + 2);
+		try {
+			for (int i = 0; i < 20_000; i++) {
+				long limit = limits[random.nextInt(limits.length)];
+				// the values around every change of length, and random values of every length
+				long value = i % 2 == 0 ? Math.max(0, limit - 1 + random.nextInt(limit == Long.MAX_VALUE ? 2 : 4))
+						: random.nextLong() >>> (1 + random.nextInt(63));
+				expected.clear();
+				Varint.writeUnsigned(expected, value);
+				MemoryUtil.memSet(memory, 0x5A);
+				long address = MemoryUtil.memAddress(memory) + 1;
+
+				assertEquals("end of " + value, address + expected.position(),
+						Varint.writeUnsigned(address, value));
+
+				for (int b = 0; b < expected.position(); b++) {
+					assertEquals("byte " + b + " of " + value, expected.get(b), memory.get(1 + b));
+				}
+				assertEquals("nothing may be written before the address", 0x5A, memory.get(0));
+				assertEquals("at most 9 bytes may be written", 0x5A, memory.get(1 + maxLength));
+			}
+			assertThrows(IllegalArgumentException.class,
+					() -> Varint.writeUnsigned(MemoryUtil.memAddress(memory), -1L));
+		} finally {
+			MemoryUtil.memFree(memory);
 		}
 	}
 

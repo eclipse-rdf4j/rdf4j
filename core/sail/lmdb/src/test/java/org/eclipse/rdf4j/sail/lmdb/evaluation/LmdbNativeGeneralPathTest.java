@@ -424,6 +424,34 @@ public class LmdbNativeGeneralPathTest {
 	}
 
 	/** Compound sequence under *: zero-length identities compose with the compound closure. */
+	/**
+	 * A join binding restricts the start variable to the graph's nodes. Neither a term the store has no id for nor a
+	 * stored term that occurs in no statement has a zero-length identity.
+	 */
+	@Test
+	public void compoundSequenceStarFromJoinBoundNonNodesHasNoIdentity() {
+		ValueFactory vf = repository.getValueFactory();
+		IRI orphan = vf.createIRI(EX, "orphan");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			conn.add(orphan, vf.createIRI(EX, "p"), orphan);
+			conn.remove(orphan, vf.createIRI(EX, "p"), orphan);
+		}
+		for (String path : List.of("(<" + EX + "p>/<" + EX + "q>)*", "<" + EX + "p>*")) {
+			String query = "SELECT ?s ?o WHERE { VALUES ?s { <" + EX + "a> <" + EX + "missing> <" + orphan + "> } ?s "
+					+ path + " ?o }";
+			List<BindingSet> generic = genericRows(query);
+			assertThat(generic).as(query)
+					.extracting(row -> row.getValue("s").stringValue())
+					.containsOnly(EX + "a");
+			if (path.startsWith("(")) {
+				assertNativeRowsMatch(query, generic);
+			} else {
+				assertThat(rows(query)).as("native vs generic for:\n" + query)
+						.containsExactlyInAnyOrderElementsOf(generic);
+			}
+		}
+	}
+
 	@Test
 	public void compoundSequenceStarFromConstant() {
 		assertSameAsGenericAndNative(

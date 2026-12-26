@@ -35,10 +35,12 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
  * Semantics mirror the generic PathIteration: endpoint pairs are deduplicated (walk semantics — cycles emit the
  * identity pair at length ≥ 1); {@code minLength = m} seeds the reachable set with the endpoints of exact-{@code m}
  * walks (level-set composition) and then expands by plain reachability, which covers every walk of length ≥ m; with
- * {@code minLength = 0} the identity pair is emitted without consulting the store (bound endpoints) or from the scoped
- * statement-node enumeration (both free — never the whole dictionary). Evaluation is eager per open: the full pair set
- * materializes before the first row is emitted (recorded: no early-LIMIT laziness in v1). Graph-variable scoping is
- * declined at compile time — constant or absent graph scope only.
+ * {@code minLength = 0} the identity pair of a query-term constant or true substitution is emitted without consulting
+ * the store, an ordinary runtime-bound endpoint must occur as a subject or object in the active graph scope (as in
+ * {@link ZeroLengthPathPlan}), and both-free identities come from the scoped statement-node enumeration (never the
+ * whole dictionary). Evaluation is eager per open: the full pair set materializes before the first row is emitted
+ * (recorded: no early-LIMIT laziness in v1). Graph-variable scoping is declined at compile time — constant or absent
+ * graph scope only.
  */
 @Experimental
 final class GeneralPathPlan implements SlotPlan {
@@ -69,6 +71,10 @@ final class GeneralPathPlan implements SlotPlan {
 	final int ctxSlot;
 	/** Fixed value of a named graph variable, or {@link #UNKNOWN} when it is not value-constrained. */
 	final long ctxConst;
+	/** Whether the subject endpoint is a true substitution, whose identity needs no graph-node membership. */
+	final boolean subjectSubstitution;
+	/** Whether the object endpoint is a true substitution, whose identity needs no graph-node membership. */
+	final boolean objectSubstitution;
 	private final long producedMask;
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
@@ -84,6 +90,13 @@ final class GeneralPathPlan implements SlotPlan {
 
 	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
 			long objConst, long minLength, long[] ctxIds, int ctxSlot, long ctxConst) {
+		this(step, stepSubjSlot, stepObjSlot, subjSlot, subjConst, objSlot, objConst, minLength, ctxIds, ctxSlot,
+				ctxConst, false, false);
+	}
+
+	GeneralPathPlan(SlotPlan step, int stepSubjSlot, int stepObjSlot, int subjSlot, long subjConst, int objSlot,
+			long objConst, long minLength, long[] ctxIds, int ctxSlot, long ctxConst, boolean subjectSubstitution,
+			boolean objectSubstitution) {
 		this.step = step;
 		this.stepSubjSlot = stepSubjSlot;
 		this.stepObjSlot = stepObjSlot;
@@ -95,6 +108,8 @@ final class GeneralPathPlan implements SlotPlan {
 		this.ctxIds = ctxIds;
 		this.ctxSlot = ctxSlot;
 		this.ctxConst = ctxConst;
+		this.subjectSubstitution = subjectSubstitution;
+		this.objectSubstitution = objectSubstitution;
 		long mask = 0L;
 		if (subjSlot >= 0) {
 			mask |= 1L << subjSlot;
@@ -167,6 +182,16 @@ final class GeneralPathPlan implements SlotPlan {
 	private static boolean fixedValueCompatible(RowState row, long bound, long fixed, int slot) {
 		return bound == UNKNOWN || fixed == UNKNOWN
 				|| ZeroLengthPathPlan.sameTerm(row, bound, row.positionMask(slot), fixed, 0);
+	}
+
+	/**
+	 * Whether a zero-length identity of the bound endpoints must be a graph node: ordinary Join bindings restrict a
+	 * variable domain, they do not turn variables into query constants.
+	 */
+	boolean identityRequiresNodeMembership(boolean subjectBound, boolean objectBound) {
+		return subjConst == UNKNOWN && objConst == UNKNOWN
+				&& !(subjectSubstitution && subjectBound)
+				&& !(objectSubstitution && objectBound);
 	}
 
 	@Override
@@ -280,33 +305,45 @@ final class GeneralPathEvaluation {
 		if (subj != UNKNOWN) {
 			LongHashSet reached = reachableFrom(subj, true);
 			if (obj != UNKNOWN) {
-				boolean identity = plan.minLength == 0L && ZeroLengthPathPlan.sameTerm(row, subj,
-						row.positionMask(plan.subjSlot), obj, row.positionMask(plan.objSlot));
-				if (identity || reached.contains(obj)) {
+				if (reached.contains(obj) || plan.minLength == 0L
+						&& ZeroLengthPathPlan.sameTerm(row, subj, row.positionMask(plan.subjSlot), obj,
+								row.positionMask(plan.objSlot))
+						&& identityAdmitted(subj, true, true)) {
 					addPair(subj, obj);
 				}
 			} else {
-				if (plan.minLength == 0L) {
+				boolean identity = plan.minLength == 0L && identityAdmitted(subj, true, false);
+				if (identity) {
 					addPair(subj, subj);
 				}
-				emitReached(subj, reached, true);
+				emitReached(subj, reached, true, identity);
 			}
 		} else if (obj != UNKNOWN) {
-			if (plan.minLength == 0L) {
+			boolean identity = plan.minLength == 0L && identityAdmitted(obj, false, true);
+			if (identity) {
 				addPair(obj, obj);
 			}
-			emitReached(obj, reachableFrom(obj, false), false);
+			emitReached(obj, reachableFrom(obj, false), false, identity);
 		} else {
 			evaluateBothFree();
 		}
 		return Arrays.copyOf(pairs, pairCount * 2);
 	}
 
-	private void emitReached(long origin, LongHashSet reached, boolean forward) {
+	/** A bound endpoint's zero-length identity: store-free for terms, scoped graph-node membership otherwise. */
+	private boolean identityAdmitted(long identity, boolean subjectBound, boolean objectBound) throws IOException {
+		if (!plan.identityRequiresNodeMembership(subjectBound, objectBound)) {
+			return true;
+		}
+		int mask = row.positionMask(plan.subjSlot) | row.positionMask(plan.objSlot);
+		return ZeroLengthPathPlan.isGraphNode(row, identity, mask, identityContexts());
+	}
+
+	private void emitReached(long origin, LongHashSet reached, boolean forward, boolean identityEmitted) {
 		long[] nodes = reached.values();
 		for (long node : nodes) {
-			if (plan.minLength == 0L && node == origin) {
-				continue; // the identity pair was already emitted store-free
+			if (identityEmitted && node == origin) {
+				continue; // the identity pair was already emitted
 			}
 			if (forward) {
 				addPair(origin, node);

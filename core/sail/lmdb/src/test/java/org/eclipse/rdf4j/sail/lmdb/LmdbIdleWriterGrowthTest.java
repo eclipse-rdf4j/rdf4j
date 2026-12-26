@@ -317,7 +317,7 @@ class LmdbIdleWriterGrowthTest {
 			idle.begin(IsolationLevels.SNAPSHOT_READ);
 			assertTrue(((InferencerConnection) idle).addInferredStatement(RDF.TYPE, RDF.TYPE, RDF.PROPERTY));
 			publisher.begin(IsolationLevels.SNAPSHOT_READ);
-			for (int i = 0; i < 20_000; i++) {
+			for (int i = 0; i < 40_000; i++) {
 				publisher.addStatement(VF.createIRI("urn:publisher:" + i), RDFS.LABEL, VF.createLiteral("value " + i));
 			}
 			publisher.prepare();
@@ -336,7 +336,7 @@ class LmdbIdleWriterGrowthTest {
 			}
 			assertTrue(backing.getTripleStore().mapSizeBytes() > 1 << 20);
 			idle.commit();
-			assertEquals(20_000, idle.size());
+			assertEquals(40_000, idle.size());
 			assertTrue(idle.hasStatement(RDF.TYPE, RDF.TYPE, RDF.PROPERTY, true));
 		} finally {
 			store.shutDown();

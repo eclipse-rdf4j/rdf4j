@@ -125,6 +125,10 @@ final class PathPlan implements SlotPlan {
 	final int objSlot;
 	final long objConst;
 	final boolean zeroLength;
+	/** Whether the subject endpoint is a true substitution, whose identity needs no graph-node membership. */
+	final boolean subjectSubstitution;
+	/** Whether the object endpoint is a true substitution, whose identity needs no graph-node membership. */
+	final boolean objectSubstitution;
 	final double staticEstimate;
 	final long producedMask;
 
@@ -136,6 +140,11 @@ final class PathPlan implements SlotPlan {
 
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
 			boolean zeroLength) {
+		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, false, false);
+	}
+
+	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
+			boolean zeroLength, boolean subjectSubstitution, boolean objectSubstitution) {
 		if (steps.length == 0) {
 			throw new IllegalArgumentException("native path requires at least one step");
 		}
@@ -148,6 +157,8 @@ final class PathPlan implements SlotPlan {
 		this.objSlot = objSlot;
 		this.objConst = objConst;
 		this.zeroLength = zeroLength;
+		this.subjectSubstitution = subjectSubstitution;
+		this.objectSubstitution = objectSubstitution;
 		double estimate = 0D;
 		for (PathStep alternative : steps) {
 			if (!Double.isFinite(alternative.staticEstimate)) {
@@ -278,8 +289,26 @@ final class PathPlan implements SlotPlan {
 			// Zero is the row tier's occupied-but-unbound assignment-error marker, never an RDF path endpoint.
 			return EmptyCursor.INSTANCE;
 		}
+		if (!identityAdmitted(row, start, target)) {
+			// A bound endpoint that is no node of the scope has no edges either: its identity was its only row.
+			return EmptyCursor.INSTANCE;
+		}
 		NativeExecutionPhaseEvent.activateInput("scan", row.cancellation);
 		return new PathCursor(this, row, start, target, probe, memo, targets);
+	}
+
+	/**
+	 * Whether the zero-length identity of a bound endpoint may be emitted: query-term constants and true substitution
+	 * are store-free, while an ordinary Join binding only restricts a variable to the nodes of the active graph scope.
+	 */
+	private boolean identityAdmitted(RowState row, long start, long target) throws IOException {
+		if (!zeroLength || start == UNKNOWN && target == UNKNOWN || subjConst != UNKNOWN || objConst != UNKNOWN
+				|| subjectSubstitution && start != UNKNOWN || objectSubstitution && target != UNKNOWN) {
+			return true;
+		}
+		long[] scope = ctx.isConstant() ? new long[] { ctx.constant } : contexts.ids;
+		return ZeroLengthPathPlan.isGraphNode(row, start != UNKNOWN ? start : target,
+				row.positionMask(subjSlot) | row.positionMask(objSlot), scope);
 	}
 
 	static long endpointId(int slot, long constant, RowState row) {
