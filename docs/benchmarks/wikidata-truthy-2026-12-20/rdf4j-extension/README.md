@@ -1,5 +1,10 @@
 # RDF4J extension
 
+The [two checkpoint starts on f66eceaff4](checkpoint-f66eceaf/README.md) include
+the original 105 queries and all 18 extension queries. The separate
+[multilingual substring panel](contains/README.md) tests Unicode coverage,
+case handling, punctuation and known misses on Wikidata labels and identifiers.
+
 The [cold checkpoint benchmark](cold-105.md) measures all 105 upstream queries
 after a verified eviction and restart, with three more full passes for comparison.
 It includes [per-query timings and digests](cold-105.tsv) and a
