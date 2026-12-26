@@ -19,6 +19,8 @@ import java.util.List;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -33,6 +35,8 @@ final class LmdbNativeLexicalTopK {
 	private final boolean bySubject;
 	private final boolean iri;
 	private final int rootSlot;
+	private final long predicateId;
+	private PageCandidates candidates;
 	private final LmdbNativeTopKExpression expression;
 	private final LmdbNativeTopKJoin join;
 	private final NativeBooleanFilter filter;
@@ -58,6 +62,7 @@ final class LmdbNativeLexicalTopK {
 			LmdbNativeTopKExpression expression, LmdbNativeTopKJoin join, FilterPlan condition, boolean bySubject,
 			boolean iri) {
 		this.step = step;
+		predicateId = driver.p.constant;
 		this.row = row;
 		this.codec = row.source.nativeValueCodec();
 		this.values = values;
@@ -160,11 +165,19 @@ final class LmdbNativeLexicalTopK {
 			try (var sort = step.querySort(row, packed.length, comparator, capacity, metrics)) {
 				boolean reorder = join != null && !iri && expression == null && filter == null
 						&& view.lexicalPageCount() == view.pageCount();
-				try (var memory = reorder ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserveIfAvailable(PageOrder.BYTES) : null) {
+				var group = filter != null && !iri && view.lexicalPageCount() == view.pageCount()
+						? Union.forRanking(filter, rootSlot, row, predicateId)
+						: null;
+				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var memory = reorder ? ledger.reserveIfAvailable(PageOrder.BYTES) : null;
+						var mask = group == null ? null
+								: ledger.reserveIfAvailable(PageCandidates.UNION_BYTES)) {
+					candidates = mask == null ? null : group.pageMask(view, row);
 					if (!visit(view, capacity, sort, dependent, memory == null ? null : new PageOrder())) {
 						return null;
 					}
+				} finally {
+					candidates = null;
 				}
 				try (var sorted = sort.sortedRows()) {
 					var result = step.projectSortedRows(sorted, step.sortLayout, capacity, values, step.distinct,
@@ -408,8 +421,18 @@ final class LmdbNativeLexicalTopK {
 	private void collect(AdjacencyPageCursor pages, NativeSpillSort sort, NativeProbe dependent, boolean all)
 			throws IOException {
 		boolean rootOnly = join == null && neighborIndex < 0 && !step.distinct;
-		for (int i = 0; i < pages.rowCount(); i++) {
+		int count = pages.rowCount();
+		long[] mask = all || candidates == null ? null : candidates.select(pages, count);
+		for (int i = 0; i < count; i++) {
 			row.cancellation.check();
+			if (mask != null) {
+				long remaining = mask[i >>> 6] & (-1L << i);
+				if (remaining == 0) {
+					i |= 63;
+					continue;
+				}
+				i = (i & ~63) + Long.numberOfTrailingZeros(remaining);
+			}
 			long root = pages.rowAt(i);
 			long weight = rootOnly || !all ? pages.rowQuadCount(i) : 0L;
 			if (!all && !accepts(root, weight)) {

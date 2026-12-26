@@ -639,6 +639,7 @@ final class LmdbNativeLexicalCandidates {
 		private static final int CAPACITY = 4 * LIMIT;
 		static final long BYTES = WORKSPACE_BYTES + (long) CAPACITY * Long.BYTES + 512;
 		static final long WINDOW_BYTES = 256;
+		static final long UNION_BYTES = Union.BYTES + WINDOW_BYTES;
 		private final long charge;
 		private final long[] ids;
 		private final long[] mask = new long[16];
@@ -649,6 +650,18 @@ final class LmdbNativeLexicalCandidates {
 		private PageCandidates() {
 			charge = BYTES;
 			ids = new long[CAPACITY];
+		}
+
+		// The union owns this array. Page fences use unsigned IDs, unlike the signed
+		// order used to deduplicate the two lists. Keep every mask in page order.
+		private PageCandidates(Union.SmallUnion group) {
+			charge = UNION_BYTES;
+			ids = group.ids();
+			size = group.size();
+			for (int i = 0; i < size; i++) {
+				ids[i] ^= Long.MIN_VALUE;
+			}
+			Arrays.sort(ids, 0, size);
 		}
 
 		private PageCandidates(PageCandidates loaded) {
@@ -2589,6 +2602,32 @@ final class LmdbNativeLexicalCandidates {
 				return Double.POSITIVE_INFINITY;
 			}
 			return Anchors.price(group.profile(), extra, false);
+		}
+
+		// The ranking cursor must preserve the page traversal, even across equal keys.
+		// Only pay for one cheap, complete array group. Never buffer its streamed peer.
+		static Union forRanking(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
+			if (!Start.conjunction(filter)) {
+				return null;
+			}
+			var group = union(filter, slot, row, predicate);
+			if (group == null || group.peer != null || group.streaming()) {
+				return null;
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double extra = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			return boundedPrice(group, extra) < prior.coefficient(Feature.OPEN) ? group : null;
+		}
+
+		PageCandidates pageMask(NativeAdjacency view, RowState row) {
+			var group = smallUnion(view, row);
+			if (group == null) {
+				return null;
+			}
+			var result = new PageCandidates(group);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", group.size());
+			return result;
 		}
 
 		private boolean worthStreaming(RowState row, long predicate, NativeBooleanFilter filter) {
