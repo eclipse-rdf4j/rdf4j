@@ -2204,6 +2204,21 @@ final class LmdbNativeLexicalCandidates {
 		return plan == null ? null : unionArm(plan.expression(), plan, slot);
 	}
 
+	private enum UnionUse {
+		STANDALONE,
+		CONJUNCT,
+		DUAL,
+		DUAL_PAIR;
+
+		private boolean canExtend() {
+			return this == CONJUNCT || this == DUAL;
+		}
+
+		private boolean allowCorrections() {
+			return this == DUAL || this == DUAL_PAIR;
+		}
+	}
+
 	// Only a direct conjunct is necessary. Preserve the full OR, including when the
 	// optimizer split the conjunction into two separately compiled filters.
 	private static Union requiredUnion(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
@@ -2212,24 +2227,52 @@ final class LmdbNativeLexicalCandidates {
 			expression = fragment.exactFilter();
 		}
 		if (expression instanceof BooleanCombinationFilter both && both.conjunction) {
-			var left = union(both.left, slot, row, predicate, true);
-			return left != null ? left : union(both.right, slot, row, predicate, true);
+			var left = union(both.left, slot, row, predicate, UnionUse.CONJUNCT);
+			return left != null ? left : union(both.right, slot, row, predicate, UnionUse.CONJUNCT);
 		}
 		var plan = scalarPlan(expression, slot);
 		if (plan == null || !(plan.expression() instanceof And and)) {
 			return null;
 		}
 		var either = and.getLeftArg() instanceof Or ? and.getLeftArg() : and.getRightArg();
-		return either instanceof Or or ? union(filter, slot, row, predicate, plan, or, true) : null;
+		return either instanceof Or or ? union(filter, slot, row, predicate, plan, or, UnionUse.CONJUNCT) : null;
 	}
 
 	// Neither side is a necessary condition by itself. Keep this separate from the
 	// single-anchor API so that no other consumer can accidentally use just one arm.
 	static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate) {
-		return union(filter, slot, row, predicate, false);
+		if (!Start.conjunction(filter)) {
+			return union(filter, slot, row, predicate, UnionUse.STANDALONE);
+		}
+		var proof = filter.capabilities();
+		if (proof.effects() != EffectClass.PURE || !proof.replaySafe() || proof.correlationReads() != 1L << slot
+				|| row.remainingDemand().bounded() || row.encounterOrderRequired) {
+			return null;
+		}
+		// Both disjunctions are necessary. An incomplete one cannot prune any IDs,
+		// but never invalidates the other. Keep the full filter as the residual.
+		var root = LmdbNativeStructuralPlan.inspect(filter);
+		if (root instanceof FragmentTruthFilter fragment) {
+			root = fragment.exactFilter();
+		}
+		Union first;
+		Union second;
+		if (root instanceof BooleanCombinationFilter both && both.conjunction) {
+			first = union(both.left, slot, row, predicate, UnionUse.DUAL);
+			second = union(both.right, slot, row, predicate, UnionUse.DUAL);
+		} else {
+			var plan = scalarPlan(root, slot);
+			if (plan == null || !(plan.expression() instanceof And and)
+					|| !(and.getLeftArg() instanceof Or left) || !(and.getRightArg() instanceof Or right)) {
+				return null;
+			}
+			first = union(filter, slot, row, predicate, plan, left, UnionUse.DUAL);
+			second = union(filter, slot, row, predicate, plan, right, UnionUse.DUAL);
+		}
+		return Union.combine(first, second, row, predicate, filter);
 	}
 
-	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate, boolean conjunct) {
+	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate, UnionUse use) {
 		var expression = LmdbNativeStructuralPlan.inspect(filter);
 		if (expression instanceof FragmentTruthFilter fragment) {
 			expression = fragment.exactFilter();
@@ -2237,35 +2280,37 @@ final class LmdbNativeLexicalCandidates {
 		if (expression instanceof BooleanCombinationFilter both && !both.conjunction) {
 			var left = unionArm(both.left, slot);
 			var right = unionArm(both.right, slot);
-			if (conjunct && ((left == null) != (right == null))) {
-				var pair = union(left == null ? both.left : both.right, slot, row, predicate);
-				return extend(filter, slot, row, predicate, pair, left == null ? right : left);
+			if (use.canExtend() && ((left == null) != (right == null))) {
+				var pair = union(left == null ? both.left : both.right, slot, row, predicate,
+						use == UnionUse.DUAL ? UnionUse.DUAL_PAIR : UnionUse.STANDALONE);
+				return extend(filter, slot, row, predicate, pair, left == null ? right : left, use.allowCorrections());
 			}
-			return union(filter, slot, row, predicate, left, right);
+			return union(filter, slot, row, predicate, left, right, use.allowCorrections());
 		}
 		var plan = scalarPlan(expression, slot);
 		return plan != null && plan.expression() instanceof Or or
-				? union(filter, slot, row, predicate, plan, or, conjunct)
+				? union(filter, slot, row, predicate, plan, or, use)
 				: null;
 	}
 
 	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate,
-			NativeScalarPlan plan, Or or, boolean conjunct) {
+			NativeScalarPlan plan, Or or, UnionUse use) {
 		var nested = or.getLeftArg() instanceof Or ? or.getLeftArg() : or.getRightArg();
-		if (conjunct && nested instanceof Or inner) {
+		if (use.canExtend() && nested instanceof Or inner) {
 			var pair = union(filter, slot, row, predicate, unionArm(inner.getLeftArg(), plan, slot),
-					unionArm(inner.getRightArg(), plan, slot));
+					unionArm(inner.getRightArg(), plan, slot), use.allowCorrections());
 			var leaf = inner == or.getLeftArg() ? or.getRightArg() : or.getLeftArg();
-			return extend(filter, slot, row, predicate, pair, unionArm(leaf, plan, slot));
+			return extend(filter, slot, row, predicate, pair, unionArm(leaf, plan, slot),
+					use.allowCorrections());
 		}
 		return union(filter, slot, row, predicate, unionArm(or.getLeftArg(), plan, slot),
-				unionArm(or.getRightArg(), plan, slot));
+				unionArm(or.getRightArg(), plan, slot), use.allowCorrections());
 	}
 
 	// Only extend a mandatory conjunct, never the standalone or streaming driver. All three
 	// lists together must fit the same bounded scratch as a pair. A missing arm invalidates all.
 	private static Union extend(NativeBooleanFilter filter, int slot, RowState row, long predicate, Union pair,
-			Recipe third) {
+			Recipe third, boolean boundedStreams) {
 		var proof = filter.capabilities();
 		if (pair == null || pair.streaming() || third == null || proof.effects() != EffectClass.PURE
 				|| proof.correlationReads() != 1L << slot || !proof.replaySafe()) {
@@ -2276,15 +2321,16 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 		var profile = metadata.lexicalPostings(predicate, third.needle(), third.mode() == CaseMode.LOWER);
-		if (!Union.valid(profile) || !smallPosting(profile)
+		if (!Union.valid(profile) || !boundedStreams && !smallPosting(profile)
+				|| profile.maximumIds() > LIMIT
 				|| pair.left.profile.maximumIds() + pair.right.profile.maximumIds() + profile.maximumIds() > LIMIT) {
 			return null;
 		}
-		return new Union(pair.left, pair.right, new Posting(third, profile));
+		return new Union(pair.left, pair.right, new Posting(third, profile), null);
 	}
 
 	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate, Recipe left,
-			Recipe right) {
+			Recipe right, boolean boundedStreams) {
 		var proof = filter.capabilities();
 		if (left == null || right == null || proof.effects() != EffectClass.PURE
 				|| proof.correlationReads() != 1L << slot || !proof.replaySafe()) {
@@ -2299,7 +2345,7 @@ final class LmdbNativeLexicalCandidates {
 		if (!Union.valid(first) || !Union.valid(second) || first.maximumIds() > Long.MAX_VALUE - second.maximumIds()) {
 			return null;
 		}
-		if (first.minimumReads() == 0 && second.minimumReads() == 0) {
+		if (boundedStreams || first.minimumReads() == 0 && second.minimumReads() == 0) {
 			return first.maximumIds() + second.maximumIds() > LIMIT ? null
 					: new Union(new Posting(left, first), new Posting(right, second));
 		}
@@ -2314,9 +2360,38 @@ final class LmdbNativeLexicalCandidates {
 		return first.maximumIds() <= second.maximumIds() ? new Union(a, b) : new Union(b, a);
 	}
 
-	record Union(Posting left, Posting right, Posting third) {
+	record Union(Posting left, Posting right, Posting third, Union peer) {
 		private Union(Posting left, Posting right) {
-			this(left, right, null);
+			this(left, right, null, null);
+		}
+
+		private static Union combine(Union a, Union b, RowState row, long predicate, NativeBooleanFilter filter) {
+			if (a == null) {
+				return b;
+			}
+			if (b == null) {
+				return a;
+			}
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double extra = prior.expected(NativeScalarCosts.additionalFilter(filter));
+			var first = a.profile();
+			var second = b.profile();
+			double left = Anchors.price(first, extra, false);
+			double right = Anchors.price(second, extra, false);
+			var driver = left <= right ? a : b;
+			var other = left <= right ? b : a;
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			if (objects <= Math.max(first.maximumIds(), second.maximumIds())) {
+				return driver;
+			}
+			// Price independent overlap only. Actual IDs come from two complete sorted arrays.
+			double overlap = (double) first.maximumIds() * second.maximumIds() / objects;
+			double avoided = (first.maximumIds() + second.maximumIds() - overlap)
+					* (prior.coefficient(Feature.ADJACENCY_PROBE) + prior.coefficient(Feature.INTERPRETED_ROW) + extra);
+			double merge = (first.maximumIds() + second.maximumIds()) * prior.coefficient(Feature.MEMBERSHIP_TEST);
+			return left + right + merge - avoided < Math.min(left, right)
+					? new Union(driver.left, driver.right, driver.third, other)
+					: driver;
 		}
 
 		// Keep an owned copy while opening each remaining posting.
@@ -2331,7 +2406,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean streaming() {
-			return right.profile.minimumReads() > 0;
+			return right.profile.maximumIds() > LIMIT;
 		}
 
 		long bytes() {
@@ -2346,8 +2421,9 @@ final class LmdbNativeLexicalCandidates {
 			var second = right.profile;
 			if (third != null) {
 				var extra = third.profile;
-				second = new LexicalPostingProfile(second.maximumIds() + extra.maximumIds(), 0,
-						second.smallListEntries() + extra.smallListEntries(),
+				second = new LexicalPostingProfile(second.maximumIds() + extra.maximumIds(),
+						saturatingAdd(second.minimumReads(), extra.minimumReads()),
+						saturatingAdd(second.smallListEntries(), extra.smallListEntries()),
 						saturatingAdd(second.sortUnits(), extra.sortUnits()),
 						saturatingAdd(second.searchSteps(), extra.searchSteps()), false);
 			}
@@ -2359,10 +2435,23 @@ final class LmdbNativeLexicalCandidates {
 					: second.maximumIds() > Long.MAX_VALUE / depth
 							? Long.MAX_VALUE
 							: depth * second.maximumIds();
-			return new LexicalPostingProfile(ids, saturatingAdd(first.minimumReads(), second.minimumReads()),
-					saturatingAdd(retained, saturatingAdd(first.smallListEntries(), second.smallListEntries())),
-					saturatingAdd(sort, saturatingAdd(first.sortUnits(), second.sortUnits())),
-					saturatingAdd(searches, saturatingAdd(first.searchSteps(), second.searchSteps())), false);
+			long reads = saturatingAdd(first.minimumReads(), second.minimumReads());
+			long entries = saturatingAdd(retained, saturatingAdd(first.smallListEntries(), second.smallListEntries()));
+			long sorts = saturatingAdd(sort, saturatingAdd(first.sortUnits(), second.sortUnits()));
+			long steps = saturatingAdd(searches, saturatingAdd(first.searchSteps(), second.searchSteps()));
+			// A bounded correction stream is fully drained during startup.
+			if (!streaming()) {
+				entries = saturatingAdd(entries, reads);
+				reads = 0;
+			}
+			if (peer == null) {
+				return new LexicalPostingProfile(ids, reads, entries, sorts, steps, false);
+			}
+			var other = peer.profile();
+			// Either side can decline at runtime. Charge the larger ceiling, never estimated overlap.
+			return new LexicalPostingProfile(Math.max(ids, other.maximumIds()), 0,
+					saturatingAdd(entries, other.smallListEntries()), saturatingAdd(sorts, other.sortUnits()),
+					saturatingAdd(ids + other.maximumIds(), saturatingAdd(steps, other.searchSteps())), false);
 		}
 
 		LmdbNativeLexicalCandidates resolve(NativeAdjacency view, RowState row) {
@@ -2370,10 +2459,44 @@ final class LmdbNativeLexicalCandidates {
 				return resolveStreaming(view, row);
 			}
 			var merged = smallUnion(view, row);
+			if (peer != null) {
+				try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(BYTES)) {
+					if (scratch != null) {
+						var other = peer.smallUnion(view, row);
+						if (other != null) {
+							merged = merged == null ? other : merged.intersect(other, row);
+						}
+					}
+				}
+			}
 			return merged == null ? null : resolveHandles(view, row, merged.ids(), merged.size(), LIMIT, false);
 		}
 
 		private record SmallUnion(long[] ids, int size) {
+			private SmallUnion intersect(SmallUnion other, RowState row) {
+				// Both private copies were sorted by Arrays.sort using signed comparisons.
+				int kept = 0;
+				int j = 0;
+				for (int i = 0, steps = 0; i < size && j < other.size;) {
+					row.cancellation.poll(steps++);
+					int order = Long.compare(ids[i], other.ids[j]);
+					if (order == 0) {
+						ids[kept++] = ids[i];
+					}
+					if (order <= 0) {
+						i++;
+					}
+					if (order >= 0) {
+						j++;
+					}
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual",
+						size + other.size);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionPrunedIdsActual",
+						size - kept);
+				return new SmallUnion(ids, kept);
+			}
 		}
 
 		private LmdbNativeLexicalCandidates tryResolve(NativeAdjacency view, RowState row) {
@@ -2386,26 +2509,46 @@ final class LmdbNativeLexicalCandidates {
 		private SmallUnion smallUnion(NativeAdjacency view, RowState row) {
 			var cancellation = row.cursorCancellation();
 			cancellation.checkpointNow();
-			var first = view.lexicalCandidates(left.recipe.needle(), left.recipe.mode() == CaseMode.LOWER);
-			if (first == null || first.length > left.profile.maximumIds()) {
+			// Providers may reuse their buffers. Own each arm before opening the next.
+			int capacity = (int) (left.profile.maximumIds() + right.profile.maximumIds()
+					+ (third == null ? 0 : third.profile.maximumIds()));
+			long[] ids = new long[capacity];
+			long[] batch = null;
+			int count = 0;
+			for (int i = 0; i < (third == null ? 2 : 3); i++) {
+				var arm = i == 0 ? left : i == 1 ? right : third;
 				cancellation.checkpointNow();
-				return null;
-			}
-			// Providers do not promise sorted results or independent backing storage.
-			int capacity = first.length + (int) right.profile.maximumIds()
-					+ (third == null ? 0 : (int) third.profile.maximumIds());
-			long[] ids = Arrays.copyOf(first, capacity);
-			int count = first.length;
-			for (int i = 1; i < (third == null ? 2 : 3); i++) {
-				var arm = i == 1 ? right : third;
+				if (arm.profile.minimumReads() == 0) {
+					var list = view.lexicalCandidates(arm.recipe.needle(), arm.recipe.mode() == CaseMode.LOWER);
+					cancellation.checkpointNow();
+					if (list == null || list.length > arm.profile.maximumIds()) {
+						return null;
+					}
+					System.arraycopy(list, 0, ids, count, list.length);
+					count += list.length;
+					continue;
+				}
+				// A small corrected posting emits changed IDs first, then the remaining base.
+				// Every part must fit its own ceiling and reach EOF before it can reject an ID.
+				var stream = openBatches(view, arm.recipe, row);
 				cancellation.checkpointNow();
-				var list = view.lexicalCandidates(arm.recipe.needle(), arm.recipe.mode() == CaseMode.LOWER);
-				cancellation.checkpointNow();
-				if (list == null || list.length > arm.profile.maximumIds()) {
+				if (stream == null) {
 					return null;
 				}
-				System.arraycopy(list, 0, ids, count, list.length);
-				count += list.length;
+				if (batch == null) {
+					batch = new long[LIMIT];
+				}
+				long end = count + arm.profile.maximumIds();
+				int n;
+				while ((n = stream.applyAsInt(batch)) != 0) {
+					cancellation.checkpointNow();
+					if (n < 0 || n > end - count) {
+						return null;
+					}
+					System.arraycopy(batch, 0, ids, count, n);
+					count += n;
+				}
+				cancellation.checkpointNow();
 			}
 			Arrays.sort(ids, 0, count);
 			int distinct = 0;

@@ -551,6 +551,55 @@ final class LmdbNativeLexicalUnionTest {
 		verify(source, never()).newProbe(any());
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "overrun", "negative", "cancel" })
+	void neverRejectFromAPartiallyCollectedMandatoryUnion(String reason) throws Exception {
+		var original = start();
+		var plan = NativeScalarPlan.create(new Or(contains("quartz"), contains("jacket")), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var other = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.TRUE, plan);
+		var both = new BooleanCombinationFilter(original.filter(), other, true);
+		var driver = new LmdbNativeLexicalCandidates.Start(original.labels(), both, 2L, null,
+				LmdbNativeLexicalCandidates.Probe.NONE);
+		var pulls = new AtomicInteger();
+		stream("quartz", 1, batch -> {
+			batch[0] = 32;
+			if (pulls.getAndIncrement() == 0) {
+				return 1;
+			}
+			if (reason.equals("cancel")) {
+				row.cancellation.requestCancellation();
+				return 0;
+			}
+			return reason.equals("negative") ? -1 : 1;
+		});
+		when(metadata.lexicalPostings(11, "jacket", false)).thenReturn(new LexicalPostingProfile(1, 0, 1, 0, 0));
+		when(view.lexicalCandidates("jacket", false)).thenReturn(new long[] { 32 });
+		// Even a two-ID preferred input must allow all six from the complete fallback.
+		assertThat(driver.offer(row).ids()).isEqualTo(6);
+		if (reason.equals("cancel")) {
+			assertThatThrownBy(() -> LmdbNativePageFilterCursor.open(driver, row))
+					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+							signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+			verify(view, never()).find(anyLong());
+			assertThat(tested).isEmpty();
+		} else {
+			var subjects = new ArrayList<Long>();
+			try (var cursor = LmdbNativePageFilterCursor.open(driver, row)) {
+				while (cursor.next()) {
+					subjects.add(row.slots[0]);
+				}
+			}
+			assertThat(subjects).containsExactlyInAnyOrder(132L, 132L, 133L, 135L);
+			assertThat(tested).containsExactlyInAnyOrder(32L, 33L, 34L, 35L);
+		}
+		assertThat(pulls.get()).isEqualTo(2);
+		verify(view, never()).lexicalCandidates("jacket", false);
+		verify(view).close();
+		verify(probe).close();
+		assertThat(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).usedBytes()).isZero();
+	}
+
 	@Test
 	void secondPostingMayReuseTheSameArray() throws Exception {
 		var start = start();
