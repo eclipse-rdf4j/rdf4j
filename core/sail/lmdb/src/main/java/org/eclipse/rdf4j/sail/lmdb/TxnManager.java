@@ -1318,6 +1318,13 @@ final class TxnManager {
 		private static final int MAX_DBI = 54;
 		/** Enough for the indexes and subjects a star join alternates between. */
 		private static final int MAX_PARKED_STATES = 4;
+		/** After this many lookups that found no shared chunk, retained iterators pause sharing them. */
+		private static final int SHARED_CHUNK_MAX_MISSES = 32;
+		/** A lookup that finds one makes up for this many that do not: it saves more than each of them costs. */
+		private static final int SHARED_CHUNK_HIT_CREDIT = 4;
+		/** The lookups to pause for; doubled up to the maximum each time that sharing then still does not help. */
+		private static final int SHARED_CHUNK_MIN_PAUSE = 256;
+		private static final int SHARED_CHUNK_MAX_PAUSE = 8192;
 
 		private final boolean poolCursors = true;
 		private final long[][] cursorPool;
@@ -1631,19 +1638,28 @@ final class TxnManager {
 		 */
 		private final LmdbRecordIterator.State[] parkedStates = new LmdbRecordIterator.State[MAX_PARKED_STATES];
 		private int parkedStateCount;
+		private int sharedChunkMisses;
+		private int sharedChunkPause;
+		private int nextSharedChunkPause = SHARED_CHUNK_MIN_PAUSE;
 
 		/**
 		 * Returns a state for a record iterator over {@code dbi} that starts at {@code target}: a parked one whose
-		 * chunk covers the target if there is one, otherwise one that needs a cursor. Caller holds this reader's
-		 * monitor.
+		 * chunk covers the target if there is one, otherwise one that has to look it up and may need a cursor. Caller
+		 * holds this reader's monitor.
 		 */
 		LmdbRecordIterator.State takeState(int dbi, long[] target) {
-			for (int i = parkedStateCount - 1; i >= 0; i--) {
-				if (parkedStates[i].covers(dbi, version, target)) {
-					return removeParkedState(i);
-				}
-			}
+			LmdbRecordIterator.State covering = takeCoveringState(dbi, target);
+			return covering != null ? covering : takeUncoveredState(dbi);
+		}
+
+		/** Like {@link #takeState} if no parked chunk covers the target. Caller holds this reader's monitor. */
+		LmdbRecordIterator.State takeUncoveredState(int dbi) {
 			if (parkedStateCount == MAX_PARKED_STATES) {
+				for (int i = 0; i < parkedStateCount; i++) {
+					if (parkedStates[i].isParkable(version) && parkedStates[i].dbi() == dbi) {
+						return removeParkedState(i); // its cursor can move to the target
+					}
+				}
 				LmdbRecordIterator.State state = removeParkedState(0);
 				returnCursor(state.dbi(), state.takeCursor());
 				return state;
@@ -1652,15 +1668,66 @@ final class TxnManager {
 		}
 
 		/**
-		 * Keeps the state of a finished record iterator, including its cursor, for {@link #takeState}. Caller holds
-		 * this reader's monitor.
+		 * Returns the parked state whose chunk covers the target, or {@code null}. Caller holds this reader's monitor.
+		 */
+		LmdbRecordIterator.State takeCoveringState(int dbi, long[] target) {
+			for (int i = parkedStateCount - 1; i >= 0; i--) {
+				if (parkedStates[i].covers(dbi, version, target)) {
+					return removeParkedState(i);
+				}
+			}
+			return null;
+		}
+
+		/**
+		 * False while sharing chunks is not worth its overhead for retained iterators, as they gained too little from
+		 * it lately. They decide this together, since one iterator can only find the chunks that another one parks.
+		 */
+		boolean sharesChunks() {
+			return sharedChunkPause == 0;
+		}
+
+		/** Counts a lookup of a retained iterator whose own chunk did not help or that did not look for others. */
+		void countSharedChunkLookup(boolean found) {
+			if (sharedChunkPause > 0) {
+				sharedChunkPause--;
+			} else if (found) {
+				sharedChunkMisses = Math.max(0, sharedChunkMisses - SHARED_CHUNK_HIT_CREDIT);
+				if (sharedChunkMisses == 0) {
+					nextSharedChunkPause = SHARED_CHUNK_MIN_PAUSE;
+				}
+			} else if (++sharedChunkMisses == SHARED_CHUNK_MAX_MISSES) {
+				// The rows of a join can change, so try again later, but give up sooner then.
+				sharedChunkMisses = SHARED_CHUNK_MAX_MISSES / 2;
+				sharedChunkPause = nextSharedChunkPause;
+				nextSharedChunkPause = Math.min(nextSharedChunkPause * 2, SHARED_CHUNK_MAX_PAUSE);
+			}
+		}
+
+		/** Returns {@code state} if it is parked, otherwise {@code null}. Caller holds this reader's monitor. */
+		LmdbRecordIterator.State takeParkedState(LmdbRecordIterator.State state) {
+			for (int i = parkedStateCount - 1; i >= 0; i--) {
+				if (parkedStates[i] == state) {
+					return removeParkedState(i);
+				}
+			}
+			return null;
+		}
+
+		/**
+		 * Keeps the state of a finished record iterator, including its cursor, for {@link #takeState}. It replaces the
+		 * least recently used one if there are too many. Caller holds this reader's monitor.
 		 *
 		 * @return {@code false} if the state is of no use to later lookups; it then still belongs to the caller
 		 */
 		boolean parkState(LmdbRecordIterator.State state) {
-			if (!owned || closed || idle || !active || parkedStateCount == MAX_PARKED_STATES
-					|| !state.isParkable(version)) {
+			if (!owned || closed || idle || !active || !state.isParkable(version)) {
 				return false;
+			}
+			if (parkedStateCount == MAX_PARKED_STATES) {
+				LmdbRecordIterator.State oldest = removeParkedState(0);
+				returnCursor(oldest.dbi(), oldest.takeCursor());
+				valuePool.free(oldest);
 			}
 			parkedStates[parkedStateCount++] = state;
 			return true;

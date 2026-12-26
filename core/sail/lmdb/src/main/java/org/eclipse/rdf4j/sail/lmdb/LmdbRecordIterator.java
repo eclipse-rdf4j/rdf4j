@@ -189,7 +189,12 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 
 	TripleIndex index;
 	private boolean useIndex;
-	private final State state;
+	// Null while a finished retained iterator has left it to the transaction for other lookups, see closeUnderReadLock.
+	private State state;
+	// The state left to the transaction. Only a hint: others may have taken it, or even returned it with another chunk.
+	private State parkedState;
+	// The row handed out by next(). A retained iterator has its own, as callers may use the row after it is closed.
+	private final long[] quad;
 	private final Txn txnRef;
 	private final StampedLongAdderLockManager txnLockManager;
 	private final long txnLease;
@@ -276,6 +281,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				this.txnLease = txnRef.lease();
 				index.getMinEntry(startTuple, bound(subj), bound(pred), bound(obj), boundContext(context));
 				this.state = txnRef.takeState(index.getDB(explicit), startTuple);
+				this.quad = retainOnClose ? new long[4] : state.quad;
 				try {
 					initialize(index, indexScore, subj, pred, obj, context, explicit, range);
 					state.txn = txnRef.get();
@@ -370,10 +376,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		this.range = range;
 		state.indexScore = indexScore;
 		state.dbi = index.getDB(explicit);
-		state.quad[0] = subj;
-		state.quad[1] = pred;
-		state.quad[2] = obj;
-		state.quad[3] = context;
+		quad[0] = subj;
+		quad[1] = pred;
+		quad[2] = obj;
+		quad[3] = context;
 		index.toEntry(state.patternTuple, subj, pred, obj, context);
 		for (int i = 0; i < 4; i++) {
 			long value = state.patternTuple[i];
@@ -512,8 +518,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				int rows = 0;
 				int nextCheckpoint = interval;
 				while (rows < maxRows) {
-					long[] quad = nextUnderReadLock();
-					if (quad == null) {
+					long[] row = nextUnderReadLock();
+					if (row == null) {
 						break;
 					}
 					if (buffer != null) {
@@ -521,7 +527,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 							buffer = stagingBatch(maxRows);
 							stagedCapacity = maxRows;
 						}
-						System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
+						System.arraycopy(row, 0, buffer, (rowOffset + rows) * 4, 4);
 					}
 					rows++;
 					if (checkpoint != null && rows == nextCheckpoint && rows < maxRows) {
@@ -552,8 +558,8 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			// Chunk buffers point into the old map. Renew and reconstruct the decoder from the last delivered tuple,
 			// not from its anchor key: a chunk can contain both the checkpoint and its inclusive successor.
 			if (positioned) {
-				index.toEntry(startTuple, state.quad[0], state.quad[1], state.quad[2], state.quad[3]);
-				resumeExclusive = state.quad.clone();
+				index.toEntry(startTuple, quad[0], quad[1], quad[2], quad[3]);
+				resumeExclusive = quad.clone();
 			}
 			state.chunkReusable = false;
 			state.txn = txnRef.get();
@@ -613,15 +619,15 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				continue;
 			}
 			consecutiveFiltered = 0;
-			index.entryToQuad(current, state.quad);
-			if (resumeExclusive != null && Arrays.equals(state.quad, resumeExclusive)) {
+			index.entryToQuad(current, quad);
+			if (resumeExclusive != null && Arrays.equals(quad, resumeExclusive)) {
 				resumeExclusive = null;
 				preserveFiltered(current);
 				continue;
 			}
 			resumeExclusive = null;
 			// Bounds apply to decoded tuples, never just chunk anchors: a partition boundary can split a chunk.
-			if (range != null && !range.includes(state.quad)) {
+			if (range != null && !range.includes(quad)) {
 				sourceRowsFilteredActual++;
 				preserveFiltered(current);
 				if (range.highKeyExclusive() != null
@@ -632,7 +638,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			}
 			sourceRowsMatchedActual++;
 			fetchNext = true;
-			return state.quad;
+			return quad;
 		}
 		finish();
 		return null;
@@ -839,9 +845,13 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				}
 				closed = true;
 				cancellationState &= ~STATE_MASK;
-				finishCurrent();
-				flush();
-				if (state.dbi != index.getDB(explicit)) {
+				int dbi = index.getDB(explicit);
+				if (state != null) {
+					finishCurrent();
+					flush();
+				}
+				selectState(index, dbi, subj, pred, obj, context);
+				if (state.dbi != dbi) {
 					releaseCursor(txnRef, state);
 				}
 				initialize(index, indexScore, subj, pred, obj, context, explicit, null);
@@ -856,6 +866,38 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 		} finally {
 			txnLockManager.unlockRead(stamp);
 		}
+	}
+
+	/**
+	 * Chooses the state for the next lookup in {@code dbi}: the own one, or a parked one if only that one's chunk holds
+	 * the first row at or above the start tuple.
+	 */
+	private void selectState(TripleIndex index, int dbi, long subj, long pred, long obj, long context) {
+		if (state != null && !txnRef.sharesChunks()) {
+			txnRef.countSharedChunkLookup(false);
+			return;
+		}
+		index.getMinEntry(startTuple, bound(subj), bound(pred), bound(obj), boundContext(context));
+		if (state == null) {
+			// Prefer the own state even if its chunk is of no use: its cursor is probably close to the target.
+			state = txnRef.takeParkedState(parkedState);
+			parkedState = null;
+		}
+		if (state != null && state.covers(dbi, txnRef.version(), startTuple)) {
+			return;
+		}
+		State covering = txnRef.takeCoveringState(dbi, startTuple);
+		txnRef.countSharedChunkLookup(covering != null);
+		if (covering != null) {
+			State previous = state;
+			state = covering;
+			if (previous != null) {
+				releaseState(txnRef, previous);
+			}
+		} else if (state == null) {
+			state = txnRef.takeUncoveredState(dbi);
+		}
+		state.txnRef = txnRef;
 	}
 
 	@Override
@@ -924,6 +966,10 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 				cancellationState &= ~STATE_MASK;
 				if (!retainOnClose) {
 					freeResources();
+				} else if (txnRef.sharesChunks() && txnRef.parkState(state)) {
+					// Several joins often look up the same rows in turn, so do not keep the chunk from the others.
+					parkedState = state;
+					state = null;
 				}
 			}
 		}
@@ -967,7 +1013,9 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			return;
 		}
 		resourcesFreed = true;
-		releaseState(txnRef, state);
+		if (state != null) {
+			releaseState(txnRef, state);
+		}
 	}
 
 	private static void releaseState(Txn txnRef, State state) {
@@ -996,7 +1044,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 			synchronized (txnRef) {
 				if (!disposed) {
 					try {
-						if (state.chunkOutput != null) {
+						if (state != null && state.chunkOutput != null) {
 							validateSnapshot();
 						}
 						closeUnderReadLock();
@@ -1069,7 +1117,7 @@ class LmdbRecordIterator implements RecordIterator.Retainable<TripleIndex> {
 					state.chunkOutput = state.chunkOutputCached;
 					state.chunkInput.rewind();
 					long[] entry = new long[4];
-					index.toEntry(entry, state.quad[0], state.quad[1], state.quad[2], state.quad[3]);
+					index.toEntry(entry, quad[0], quad[1], quad[2], quad[3]);
 					state.chunkInput.seek(entry, state.chunkOutput::addTuple);
 					state.chunkInput.next();
 				}

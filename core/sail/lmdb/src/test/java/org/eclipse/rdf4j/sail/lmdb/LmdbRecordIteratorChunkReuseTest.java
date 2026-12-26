@@ -64,11 +64,7 @@ class LmdbRecordIteratorChunkReuseTest {
 			add(7, predicate, 100 + predicate, 0);
 		}
 		tripleStore.commit();
-		TripleIndex spoc = tripleStore.getIndexes()
-				.stream()
-				.filter(index -> index.toString().equals("spoc"))
-				.findFirst()
-				.orElseThrow();
+		TripleIndex spoc = spoc();
 		int dbi = spoc.getDB(true);
 
 		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
@@ -207,6 +203,337 @@ class LmdbRecordIteratorChunkReuseTest {
 		assertThat(found[1]).as("present").isGreaterThan(2_000);
 	}
 
+	private TripleIndex spoc() {
+		return tripleStore.getIndexes()
+				.stream()
+				.filter(index -> index.toString().equals("spoc"))
+				.findFirst()
+				.orElseThrow();
+	}
+
+	/**
+	 * Stores the even objects up to 200 for each subject, so that every subject has chunks of its own. A lookup of an
+	 * odd object finds no row, but always ends on a chunk that later lookups can use.
+	 */
+	private void addSubjectsWithSeparateChunks(int subjects) throws Exception {
+		tripleStore.startTransaction();
+		for (int subject = 1; subject <= subjects; subject++) {
+			for (int object = 2; object <= 200; object += 2) {
+				add(subject, 1, object, 0);
+			}
+		}
+		tripleStore.commit();
+	}
+
+	private LmdbRecordIterator retained(Txn txn, long... pattern) throws Exception {
+		TripleIndex spoc = spoc();
+		return new LmdbRecordIterator(spoc, spoc.getPatternScore(pattern[0], pattern[1], pattern[2], pattern[3]),
+				pattern[0], pattern[1], pattern[2], pattern[3], true, txn, null, null, true);
+	}
+
+	private void reset(LmdbRecordIterator iterator, long... pattern) throws Exception {
+		TripleIndex spoc = spoc();
+		iterator.reset(spoc, spoc.getPatternScore(pattern[0], pattern[1], pattern[2], pattern[3]), pattern[0],
+				pattern[1], pattern[2], pattern[3], true);
+	}
+
+	@Test
+	void retainedIteratorsShareTheChunksTheyFinishedOn() throws Exception {
+		addSubjectsWithSeparateChunks(3);
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator first = retained(txn, 1, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 1, 1, 101, 0)).as("in use").isFalse();
+			assertThat(first.next()).isNull();
+			assertThat(isCovered(txn, dbi, 1, 1, 101, 0)).as("exhausted").isTrue();
+
+			LmdbRecordIterator second = retained(txn, 1, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 1, 1, 101, 0)).as("taken over").isFalse();
+			assertThat(second.next()).isNull();
+
+			// the first one gave its chunk away and continues with whatever it is reset to
+			reset(first, 2, 1, -1, -1);
+			assertThat(first.next()).containsExactly(2, 1, 2, 0);
+			first.close();
+			assertThat(isCovered(txn, dbi, 2, 1, 0, 0)).as("closed before its last row").isTrue();
+			reset(second, 1, 1, 100, -1);
+			assertThat(second.next()).containsExactly(1, 1, 100, 0);
+			first.dispose();
+			second.dispose();
+			second.dispose();
+		}
+	}
+
+	@Test
+	void resetSwapsTheOwnChunkForTheOneThatHoldsTheTarget() throws Exception {
+		addSubjectsWithSeparateChunks(3);
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator iterator = retained(txn, 1, 1, -1, -1);
+			assertThat(iterator.next()).containsExactly(1, 1, 2, 0);
+			assertRows(txn, 3, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 3, 1, 101, 0)).isTrue();
+
+			// without close: the iterator still has its cursor on the chunk of subject 1
+			reset(iterator, 3, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 3, 1, 101, 0)).as("now used by the iterator").isFalse();
+			assertThat(isCovered(txn, dbi, 1, 1, 0, 0)).as("left for others").isTrue();
+			assertThat(iterator.next()).isNull();
+			iterator.dispose();
+		}
+	}
+
+	@Test
+	void mostRecentChunksStayParked() throws Exception {
+		addSubjectsWithSeparateChunks(8);
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator[] iterators = new LmdbRecordIterator[8];
+			for (int i = 0; i < iterators.length; i++) {
+				iterators[i] = retained(txn, i + 1, 1, 101, -1);
+			}
+			for (LmdbRecordIterator iterator : iterators) {
+				assertThat(iterator.next()).isNull();
+			}
+			for (int subject = 8; subject > 4; subject--) {
+				assertThat(isCovered(txn, dbi, subject, 1, 101, 0)).as("subject " + subject).isTrue();
+			}
+			for (LmdbRecordIterator iterator : iterators) {
+				iterator.dispose();
+			}
+		}
+	}
+
+	/** Joins over unrelated rows should not pay for sharing, but it has to start again once the rows allow it. */
+	@Test
+	void chunksAreSharedOnlyWhileThatHelps() throws Exception {
+		addSubjectsWithSeparateChunks(8);
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator iterator = retained(txn, 1, 1, 101, -1);
+			assertThat(iterator.next()).isNull();
+			int shared = 0;
+			int kept = 0;
+			boolean resumed = false;
+			for (int lookup = 1; lookup <= 1000; lookup++) {
+				long subject = 1 + lookup % 8;
+				reset(iterator, subject, 1, 101, -1);
+				assertThat(iterator.next()).isNull();
+				if (isCovered(txn, dbi, subject, 1, 101, 0)) {
+					shared++;
+					resumed |= kept > 0;
+				} else {
+					kept++;
+				}
+			}
+			// each attempt that fails is followed by a longer pause
+			assertThat(shared).as("lookups that left their chunk to others").isBetween(20, 75);
+			assertThat(resumed).isTrue();
+
+			// two iterators that look up the same rows in turn find each other's chunks again
+			LmdbRecordIterator other = retained(txn, 1, 1, 101, -1);
+			int found = 0;
+			for (int lookup = 1; lookup <= 2000; lookup++) {
+				long subject = 1 + lookup % 8;
+				reset(iterator, subject, 1, 101, -1);
+				assertThat(iterator.next()).isNull();
+				if (lookup > 1000 && isCovered(txn, dbi, subject, 1, 101, 0)) {
+					found++;
+				}
+				reset(other, subject, 1, 102, -1);
+				assertThat(other.next()).containsExactly(subject, 1, 102, 0);
+				other.close();
+			}
+			assertThat(found).isEqualTo(1000);
+			iterator.dispose();
+			other.dispose();
+		}
+	}
+
+	/** A shared chunk now and then saves less than the lookups that look for one in vain cost. */
+	@Test
+	void chunksAreNotSharedForRareHits() throws Exception {
+		addSubjectsWithSeparateChunks(64); // so many that parked chunks are rarely needed again
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator iterator = retained(txn, 1, 1, 101, -1);
+			LmdbRecordIterator other = retained(txn, 1, 1, 101, -1);
+			assertThat(iterator.next()).isNull();
+			assertThat(other.next()).isNull();
+			int shared = 0;
+			for (int lookup = 1; lookup <= 2000; lookup++) {
+				long subject = 1 + lookup % 64;
+				if (lookup % 16 == 0) {
+					reset(other, subject, 1, 101, -1);
+					assertThat(other.next()).isNull();
+				}
+				reset(iterator, subject, 1, 101, -1);
+				assertThat(iterator.next()).isNull();
+				if (isCovered(txn, dbi, subject, 1, 101, 0)) {
+					shared++;
+				}
+			}
+			assertThat(shared).as("lookups that left their chunk to others").isBetween(20, 400);
+			iterator.dispose();
+			other.dispose();
+		}
+	}
+
+	/** Joins keep the row of a retained iterator while they run other lookups. */
+	@Test
+	void rowOfAClosedRetainedIteratorIsNotOverwritten() throws Exception {
+		addSubjectsWithSeparateChunks(3);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator iterator = retained(txn, 1, 1, -1, -1);
+			long[] row = iterator.next();
+			iterator.close();
+			assertRows(txn, 1, 1, -1, -1);
+			assertRows(txn, 2, 1, -1, -1);
+			assertThat(row).containsExactly(1, 1, 2, 0);
+			iterator.dispose();
+		}
+	}
+
+	@Test
+	void swappedChunkOfAnOldSnapshotIsNotUsedAgain() throws Exception {
+		addSubjectsWithSeparateChunks(3);
+		int dbi = spoc().getDB(true);
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbRecordIterator iterator = retained(txn, 1, 1, -1, -1);
+			assertThat(iterator.next()).containsExactly(1, 1, 2, 0);
+
+			// moves the reader to a new snapshot in which subject 1 starts with other rows
+			tripleStore.startTransaction();
+			for (int object = 1; object <= 199; object += 2) {
+				add(1, 1, object, 0);
+			}
+			tripleStore.commit();
+			assertRows(txn, 3, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 3, 1, 101, 0)).isTrue();
+
+			reset(iterator, 3, 1, 101, -1);
+			assertThat(isCovered(txn, dbi, 1, 1, 2, 0)).as("chunk of the old snapshot").isFalse();
+			for (int i = 0; i < 3; i++) {
+				assertRows(txn, 1, 1, -1, -1);
+				assertRows(txn, 2, 1, -1, -1);
+			}
+			assertThat(iterator.next()).isNull();
+			iterator.dispose();
+		}
+	}
+
+	@Test
+	void retainedIteratorCanBeDisposedAfterItsTransaction() throws Exception {
+		addSubjectsWithSeparateChunks(2);
+		for (int round = 0; round < 20; round++) {
+			LmdbRecordIterator iterator;
+			try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+				iterator = retained(txn, 1, 1, 101, -1);
+				assertThat(iterator.next()).isNull();
+			}
+			iterator.dispose();
+			try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+				assertRows(txn, 1, 1, -1, -1);
+				assertRows(txn, 2, 1, -1, -1);
+			}
+		}
+	}
+
+	/**
+	 * Several joins at once: retained iterators are reset, closed early, used up and disposed in any order, next to
+	 * ordinary iterators and existence checks, while commits move the reader to new snapshots.
+	 */
+	@Test
+	void interleavedRetainedIteratorsReturnTheRowsOfTheModel() throws Exception {
+		SplittableRandom random = new SplittableRandom(6367);
+		fill(random, 4000);
+		int checkedRows = 0;
+		int resets = 0;
+		int resumed = 0;
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			RetainedScan[] scans = new RetainedScan[7];
+			long[] recent = { 1, 1, 1, 0 };
+			for (int step = 0; step < 80_000; step++) {
+				int slot = random.nextInt(scans.length);
+				RetainedScan scan = scans[slot];
+				int action = random.nextInt(100);
+				if (scan == null) {
+					recent = randomPattern(random, recent);
+					scans[slot] = new RetainedScan(txn, recent);
+				} else if (action < 25 || scan.finished) {
+					// often without close, as after a probe that needed only its first row
+					if (action % 2 == 0) {
+						scan.iterator.close();
+					}
+					recent = randomPattern(random, recent);
+					scan.reset(txn, recent, random.nextInt(8) != 0);
+					resets++;
+				} else if (action == 25) {
+					scan.iterator.dispose();
+					scans[slot] = null;
+				} else if (action < 30) {
+					scan.iterator.close();
+					scan.finished = true;
+				} else if (action < 35) {
+					recent = randomPattern(random, recent);
+					if (recent[0] != -1 || recent[1] != -1 || recent[2] != -1) {
+						assertRows(txn, recent);
+					}
+				} else if (action == 35 && step % 8 == 0) {
+					tripleStore.startTransaction();
+					for (int i = 0; i < 5; i++) {
+						addRandom(random);
+					}
+					tripleStore.commit();
+					for (RetainedScan open : scans) {
+						if (open != null && !open.finished) {
+							open.continueInNewSnapshot();
+							resumed++;
+						}
+					}
+				} else {
+					scan.step();
+					checkedRows++;
+				}
+			}
+			for (RetainedScan scan : scans) {
+				if (scan != null) {
+					scan.iterator.dispose();
+				}
+			}
+		}
+		assertThat(checkedRows).isGreaterThan(20_000);
+		assertThat(resets).isGreaterThan(10_000);
+		assertThat(resumed).isGreaterThan(100);
+	}
+
+	@Test
+	void retainedIteratorsOfAWriterSeeItsChanges() throws Exception {
+		addSubjectsWithSeparateChunks(3);
+		tripleStore.startTransaction();
+		Txn writer = tripleStore.getTxnManager().createTxn(tripleStore.writeTxn);
+		LmdbRecordIterator first = retained(writer, 1, 1, 101, -1);
+		LmdbRecordIterator second = retained(writer, 1, 1, 102, -1);
+		assertThat(first.next()).isNull();
+		assertThat(second.next()).containsExactly(1, 1, 102, 0);
+		second.close();
+		tripleStore.storeTriple(1, 1, 101, 0, true);
+		reset(first, 1, 1, 101, -1);
+		assertThat(first.next()).containsExactly(1, 1, 101, 0);
+		first.remove();
+		first.close();
+		reset(second, 1, 1, 101, -1);
+		assertThat(second.next()).isNull();
+		reset(first, 1, 1, 102, -1);
+		assertThat(first.next()).containsExactly(1, 1, 102, 0);
+		first.dispose();
+		second.dispose();
+		tripleStore.commit();
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			assertRows(txn, 1, 1, -1, -1);
+		}
+	}
+
 	private void assertExistence(Txn txn, SplittableRandom random, TreeSet<long[]> expected, int[] found)
 			throws Exception {
 		long[] pattern = { 1, 1, 1, 0 };
@@ -339,6 +666,63 @@ class LmdbRecordIteratorChunkReuseTest {
 				long[] row = rows.get(position);
 				assertThat(iterator.seekForward(row[0], row[1], row[2], row[3])).isTrue();
 			}
+		}
+	}
+
+	private final class RetainedScan {
+
+		private final RecordIterator.Retainable<IndexResolutionPlan> iterator;
+		private long[] pattern;
+		private boolean explicit;
+		private List<long[]> rows;
+		private int position;
+		private boolean finished;
+		private long[] last;
+		private long[] lastCopy;
+
+		RetainedScan(Txn txn, long[] pattern) throws Exception {
+			iterator = tripleStore.getTriplesRetained(txn, pattern[0], pattern[1], pattern[2], pattern[3], true);
+			start(pattern, true);
+		}
+
+		void reset(Txn txn, long[] pattern, boolean explicit) throws Exception {
+			tripleStore.resetTriples(txn, iterator, pattern[0], pattern[1], pattern[2], pattern[3], explicit);
+			start(pattern, explicit);
+		}
+
+		private void start(long[] pattern, boolean explicit) {
+			this.pattern = pattern;
+			this.explicit = explicit;
+			rows = explicit ? matching(model, pattern, iterator.getIndexName()) : List.of(); // nothing is inferred
+			position = 0;
+			finished = false;
+			last = null;
+		}
+
+		/** The scan goes on after its last row, but with the rows that are stored now. */
+		void continueInNewSnapshot() {
+			if (!explicit) {
+				return;
+			}
+			long[] previous = position == 0 ? null : rows.get(position - 1);
+			rows = matching(model, pattern, iterator.getIndexName());
+			position = previous == null ? 0 : rows.indexOf(previous) + 1;
+		}
+
+		void step() {
+			if (last != null) {
+				assertThat(last).as("other iterators leave the row alone").containsExactly(lastCopy);
+			}
+			long[] row = iterator.next();
+			if (position == rows.size()) {
+				assertThat(row).as(Arrays.toString(pattern)).isNull();
+				finished = true;
+				last = null;
+				return;
+			}
+			assertThat(row).as(Arrays.toString(pattern)).containsExactly(rows.get(position++));
+			last = row;
+			lastCopy = row.clone();
 		}
 	}
 }
