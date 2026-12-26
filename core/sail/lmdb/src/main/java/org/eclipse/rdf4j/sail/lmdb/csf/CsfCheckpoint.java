@@ -253,9 +253,12 @@ final class CsfCheckpoint {
 				byte[] expected = new byte[32];
 				descriptor.readFully(expected);
 				long metadata = 512L + size * CsfShard.MODELED_JAVA_BYTES;
+				// Reserve before opening the read-only extent. Mixed headers and accelerators page out
+				// with their neighbours. Only a separately protected prefix needs full native funding.
+				// No bytes are exposed until the entire extent passes verification.
 				var reservation = direct && budget instanceof RoutingBudget routing
-						? routing.reserveRouting(bytes, metadata)
-						: reserve(bytes, metadata);
+						? routing.reserveMappedRouting(bytes, metadata, bytes - prefix)
+						: reserve(budget.mappedPageCharge(bytes), metadata);
 				LmdbSnapshotInput.requireCsfMemory(reservation != null);
 				try (var region = new Region(reservation)) {
 					MemorySegment extent = region.verified(channel, bytes, expected, digest, descriptor);

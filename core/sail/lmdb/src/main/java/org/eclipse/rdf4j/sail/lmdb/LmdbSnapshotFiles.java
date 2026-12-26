@@ -302,6 +302,10 @@ final class LmdbSnapshotFiles {
 				.sorted()
 				.toList()) {
 			String value = properties.getProperty(key, "");
+			// Re-admit the same verified bytes under the reader's budget. Page charging never changes the codec.
+			if (key.equals(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)) {
+				continue;
+			}
 			// The supplementary window vocabulary only affects the independently framed postings.
 			if (key.equals(LmdbTrigramIndex.UNICODE_POSTINGS)) {
 				continue;

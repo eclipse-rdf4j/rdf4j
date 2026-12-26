@@ -43,7 +43,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 		BEST_EFFORT
 	}
 
-	record Usage(long mapped, long active, long retained, long guaranteed, long bestEffort, long pending,
+	record Usage(long mapped, long charged, long active, long retained, long guaranteed, long bestEffort, long pending,
 			long refused, long lockCalls, long unlockCalls, long unlockFailures) {
 	}
 
@@ -73,6 +73,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 	private final Locks locks;
 	private boolean retired;
 	private long mapped;
+	private long charged;
 	private long guaranteed;
 	private long bestEffort;
 	private long pending;
@@ -110,17 +111,36 @@ final class LmdbRoutingResidency implements RoutingBudget {
 
 	@Override
 	public ProtectedReservation reserveRouting(long nativeBytes, long modeledJavaBytes) {
-		// The original whole-span ticket also pays for the protected prefix and any failed unlock.
+		// Newly written projection files may still be dirty. Keep their whole span charged.
 		return track(permanent.reserve(nativeBytes, Math.addExact(TICKET_BYTES, modeledJavaBytes)), nativeBytes);
+	}
+
+	@Override
+	public long mappedPageCharge(long pageableBytes) {
+		return permanent.mappedPageCharge(pageableBytes);
+	}
+
+	@Override
+	public ProtectedReservation reserveMappedRouting(long nativeBytes, long modeledJavaBytes, long pageableBytes) {
+		if (pageableBytes < 0 || pageableBytes > nativeBytes) {
+			throw new IllegalArgumentException("Invalid pageable body size");
+		}
+		long billed = nativeBytes - pageableBytes + permanent.mappedPageCharge(pageableBytes);
+		return track(permanent.reserve(billed, Math.addExact(TICKET_BYTES, modeledJavaBytes)), nativeBytes, billed);
 	}
 
 	// The slab's lexical ticket includes its aligned native bytes and the lock descriptor.
 	ProtectedReservation track(MemoryReservation charge, long nativeBytes) {
+		return track(charge, nativeBytes, nativeBytes);
+	}
+
+	private ProtectedReservation track(MemoryReservation charge, long nativeBytes, long billed) {
 		try {
-			var result = new Extent(charge, nativeBytes);
+			var result = new Extent(charge, nativeBytes, billed);
 			synchronized (this) {
 				checkAccepting();
 				mapped = Math.addExact(mapped, nativeBytes);
+				charged += billed;
 			}
 			return result;
 		} catch (RuntimeException | Error problem) {
@@ -135,7 +155,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 
 	synchronized Usage usage() {
 		long coverage = guaranteed + bestEffort;
-		return new Usage(mapped, retired ? 0 : coverage, retired ? coverage : 0, guaranteed, bestEffort,
+		return new Usage(mapped, charged, retired ? 0 : coverage, retired ? coverage : 0, guaranteed, bestEffort,
 				pending, refused, lockCalls, unlockCalls, unlockFailures);
 	}
 
@@ -148,6 +168,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 	private final class Extent implements ProtectedReservation {
 		private final MemoryReservation charge;
 		private final long size;
+		private final long billed;
 		private MemorySegment prefix;
 		private long attempted;
 		private long unsettled;
@@ -156,7 +177,8 @@ final class LmdbRoutingResidency implements RoutingBudget {
 		private boolean releasing;
 		private boolean closed;
 
-		private Extent(MemoryReservation charge, long size) {
+		private Extent(MemoryReservation charge, long size, long billed) {
+			this.billed = billed;
 			this.charge = charge;
 			this.size = size;
 		}
@@ -168,7 +190,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 			}
 			long length = route.byteSize();
 			if (!route.isMapped() || !route.isReadOnly() || !route.scope().isAlive() || length <= 0
-					|| length > size || route.address() % PAGE != 0 || length % PAGE != 0) {
+					|| length > billed || route.address() % PAGE != 0 || length % PAGE != 0) {
 				throw new IOException("Unaligned routing extent");
 			}
 			prefix = route;
@@ -280,6 +302,7 @@ final class LmdbRoutingResidency implements RoutingBudget {
 				closed = true;
 				synchronized (LmdbRoutingResidency.this) {
 					mapped -= size;
+					charged -= billed;
 					pending -= unsettled;
 				}
 				charge.close();

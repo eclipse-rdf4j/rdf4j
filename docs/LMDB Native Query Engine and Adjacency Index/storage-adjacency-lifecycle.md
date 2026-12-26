@@ -180,6 +180,19 @@ The node-to-predicate projection is an optional capability attached to the base,
 
 The adjacency byte limit covers allocations charged through `LmdbAdjacencyMemoryAccount`; it is not a process-RSS, JVM-heap, or OS-resident-page limit. Reservations happen before tracked native arena growth. The ledger distinguishes base, delta, pending and retained-snapshot data, build counters/output, preparation/consolidation output, Java metadata, node-predicate native/Java memory, label synopsis, and domain synopsis. Its `highWaterBytes` and refusal counters describe that ledger only. Unmodeled heap objects, JVM overhead, temporary Java arrays, unrelated query state, LMDB mappings, and the operating system's page cache are different resources and may coexist with it.
 
+Set `-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent=25` on the server JVM to charge 25% of eligible
+read-only checkpoint pages against the adjacency budget. This is the default. For example, 20 GiB of eligible
+pages costs 5 GiB of budget. Use `100` for full accounting. The store captures the setting when it creates its
+memory account. Changing it on restart preserves checkpoint compatibility and can change which index components fit.
+
+The reader reserves the configured fraction for clean, read-only adjacency and node-to-predicate mappings.
+It verifies each extent before use. Embedded headers and lookup tables can page out with the data.
+Separately protected routing pages, other metadata allocations, lexical postings and new write buffers
+retain their full charge. Leave room for the OS to read the checkpoint during verification.
+Readers sharing an extent retain its charge until the last reader releases it. The OS reclaims clean pages
+as needed. A smaller charge can allow more postings to fit, but may increase page faults when queries reuse
+evicted data. All mapped bytes may still be resident at once.
+
 `directAdjacencyMaxBytes=0` means AUTO: at store construction, the source asks HotSpot's extended `OperatingSystemMXBean` for the container-aware total-memory limit and resolves exactly half, rounded down to an eight-byte boundary. A positive explicit value is used verbatim and must be at least 256 MiB. If the extended bean is unavailable, AUTO resolves to zero and the non-disabled derived index is refused; the LMDB store remains usable. Positive explicit cap bypasses AUTO and is not clamped to detected memory, so operators own that headroom decision. An effective cap below 256 MiB refuses the accelerator. The source computes an 86% `steadyLimitBytes` value, but the pinned store/account allocation path does not consume it as an admission limit; do not document it as a second active cap. The actual memory-account reservation uses `effectiveMaxBytes`.
 
 Writer admission is bounded during build/catch-up, active asynchronous apply and consolidation. `directAdjacencyBacklogMaxBytes=0` resolves to `clamp(effectiveMaxBytes / 100, 8 MiB, 2 GiB)`. While the applier is consuming, admission uses `AdjacencyCommitLog.unappliedBytes()`, the logical bytes of confirmed, sealed rows still awaiting release. A build hold may extend that interval. A table of pending keys shared by multiple views is charged once for its allocated array capacity. After the log drops its reference, any surviving table counts against the memory cap under `RETAINED_PENDING_KEYS` until its final owner closes. Those keys do not add to the writer backlog.
@@ -197,6 +210,7 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `directAdjacencyCoverage` | `FULL` | `SELECTED` requires at least one predicate IRI; `FULL` requires no selected predicate list. |
 | `directAdjacencyBuildOnStart` | true when enabled unless explicitly false | Schedules the background build at store open; it does not mean the populated store is ready synchronously. The flag is suppressed when adjacency is disabled. |
 | `directAdjacencyMaxBytes` | `0` / AUTO | Explicit positive bytes must be at least 256 MiB. |
+| `rdf4j.lmdb.directAdjacency.mappedPageChargePercent` | `25` | Integer from 1 to 100 inclusive. Applies to unprotected, read-only checkpoint adjacency mappings. |
 | `directAdjacencyBacklogMaxBytes` | `0` / AUTO | Positive bytes or derived 1% cap with 8 MiB–2 GiB bounds. |
 | `rdf4j.lmdb.directAdjacency.commitMaxBytes` | 8–64 MiB formula | Per admitted connection capture budget; explicit positive bytes cannot exceed absolute ceiling. |
 | `.sealWarnMillis` | 1,000 ms | Positive elapsed-time threshold for commit sealing diagnostics. |

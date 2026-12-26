@@ -69,6 +69,9 @@ final class LmdbAdjacencyMemoryAccount {
 		LEXICAL_SEARCH
 	}
 
+	static final String MAPPED_PAGE_CHARGE_PERCENT = "rdf4j.lmdb.directAdjacency.mappedPageChargePercent";
+
+	private final int mappedPageChargePercent;
 	private final long maxBytes;
 	private final LmdbAdjacencyMemoryAccount parent;
 	private long mappingHeadroom;
@@ -479,9 +482,35 @@ final class LmdbAdjacencyMemoryAccount {
 		if (maxBytes < 0) {
 			throw new IllegalArgumentException("maxBytes must not be negative: " + maxBytes);
 		}
+		this.mappedPageChargePercent = parent == null ? mappedPageChargePercent() : parent.mappedPageChargePercent;
 		this.maxBytes = maxBytes;
 		this.parent = parent;
 		this.repositoryId = repositoryId;
+	}
+
+	private static int mappedPageChargePercent() {
+		String configured = System.getProperty(MAPPED_PAGE_CHARGE_PERCENT);
+		if (configured == null) {
+			return 25;
+		}
+		try {
+			int percent = Integer.parseInt(configured.trim());
+			if (percent >= 1 && percent <= 100) {
+				return percent;
+			}
+		} catch (NumberFormatException invalid) {
+			throw new IllegalArgumentException(MAPPED_PAGE_CHARGE_PERCENT + " must be an integer from 1 to 100",
+					invalid);
+		}
+		throw new IllegalArgumentException(MAPPED_PAGE_CHARGE_PERCENT + " must be an integer from 1 to 100");
+	}
+
+	/** Charge by complete extent, rounding up without multiplying the entire span. This does not limit OS caching. */
+	long mappedPageCharge(long bytes) {
+		if (bytes < 0) {
+			throw new IllegalArgumentException("Negative mapped page size");
+		}
+		return bytes / 100 * mappedPageChargePercent + Math.ceilDiv(bytes % 100 * mappedPageChargePercent, 100L);
 	}
 
 	/** A bounded owner whose allocations are also charged to this repository's account. */

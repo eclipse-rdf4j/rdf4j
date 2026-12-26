@@ -97,6 +97,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	@FunctionalInterface
 	public interface MemoryBudget {
 		MemoryReservation reserve(long nativeBytes, long modeledJavaBytes);
+
+		/** Price the unprotected part of a read-only checkpoint mapping subject to verification. */
+		@InternalUseOnly
+		default long mappedPageCharge(long pageableBytes) {
+			return pageableBytes;
+		}
 	}
 
 	/** Internal bridge between the store's placement policy and the verified checkpoint reader. */
@@ -105,9 +111,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		Path projectionDirectory(long bytes) throws IOException;
 
 		ProtectedReservation reserveRouting(long nativeBytes, long modeledJavaBytes);
+
+		/** Keep charging the full mapped span unless the reservation can track the separate prefix and body. */
+		@InternalUseOnly
+		default ProtectedReservation reserveMappedRouting(long nativeBytes, long modeledJavaBytes, long pageableBytes) {
+			return reserveRouting(nativeBytes, modeledJavaBytes);
+		}
 	}
 
-	/** Charged for the whole extent. Unlock the prefix before unmapping and settle the charge after unmapping. */
+	/** The entire prefix stays charged. Unlock it before unmapping and settle the charge after unmapping. */
 	@InternalUseOnly
 	public interface ProtectedReservation extends MemoryReservation {
 		void protect(MemorySegment alignedPrefix) throws IOException;
@@ -2490,7 +2502,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		return readSnapshot(input, budget, false);
 	}
 
-	/** Read one independently authenticated image with the complete region charged through the last release. */
+	/** Read an independently authenticated image with each reservation held through the last release. */
 	@InternalUseOnly
 	public static ImmutablePagedQuadCsfIndex readRoutingSnapshot(LmdbSnapshotInput input, MemoryBudget budget)
 			throws IOException {

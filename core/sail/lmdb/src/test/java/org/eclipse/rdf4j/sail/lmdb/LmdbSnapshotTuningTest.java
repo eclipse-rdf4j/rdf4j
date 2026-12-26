@@ -44,6 +44,28 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @ClearSystemProperty(key = "rdf4j.lmdb.adjacency.futureSetting")
 class LmdbSnapshotTuningTest {
 	private static final String WORKERS = "rdf4j.lmdb.adjacency.lexicalWorkers";
+	private static final String MAPPED_CHARGE = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ClearSystemProperty(key = MAPPED_CHARGE)
+	@ClearSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.splitRouting")
+	void changingMappedPageChargeReusesTheSameImage(boolean split, @TempDir File directory) throws Exception {
+		System.setProperty("rdf4j.lmdb.directAdjacency.snapshot.splitRouting", Boolean.toString(split));
+		seed(directory);
+		var payload = directory.toPath().resolve("adjacency.snapshot");
+		var meta = directory.toPath().resolve("adjacency.snapshot.meta");
+		var key = LmdbSnapshotFileKey.read(payload);
+		var descriptor = Files.readAllBytes(meta);
+		for (String percent : new String[] { "100", "1", "25" }) {
+			System.setProperty(MAPPED_CHARGE, percent);
+			open(directory, true, false);
+		}
+		System.clearProperty(MAPPED_CHARGE);
+		open(directory, true, false);
+		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(key);
+		assertThat(Files.readAllBytes(meta)).isEqualTo(descriptor);
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

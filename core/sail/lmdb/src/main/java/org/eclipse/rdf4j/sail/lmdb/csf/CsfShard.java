@@ -526,6 +526,8 @@ final class CsfShard {
 					&& (removed & 7) == 0 && bytes >= prefix && bytes <= NativeSlabAllocator.MAX_PAGE_BYTES
 					&& CsfPayloadLocator.payloadBase(header) + prefix == spans.body.address() + body
 					&& (removed == 0 || domain != null));
+			int lookup = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+			CsfCheckpoint.check(lookup == 0 || lookup >= prefix && lookup < bytes);
 			next += prefix - removed;
 			body += LeBytes.align8(bytes) - prefix;
 			saved += removed;

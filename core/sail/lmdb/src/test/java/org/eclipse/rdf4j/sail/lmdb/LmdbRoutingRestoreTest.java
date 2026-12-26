@@ -38,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
@@ -58,6 +59,31 @@ class LmdbRoutingRestoreTest {
 				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
 				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMaxBytes(maxBytes));
+	}
+
+	@Test
+	@ClearSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)
+	void splitRestoreChargesOnlyOneQuarterOfThePageableBodyByDefault() throws Exception {
+		checkpoint(true);
+		var sail = store(true);
+		var repo = new SailRepository(sail);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = sail.getBackingStore().directAdjacencyStore();
+			var policy = new LmdbSnapshotRouting(Mode.AUTOMATIC, null);
+			direct.snapshotRouting(policy);
+			assertThat(direct.buildNowForTest()).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			oracle(c);
+			var projection = policy.latest().projection().usage();
+			assertThat(projection.active()).isPositive().isLessThan(projection.mapped());
+			long body = projection.mapped() - projection.active();
+			assertThat(direct.memoryAccount().chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE))
+					.isEqualTo(projection.active() + Math.ceilDiv(body, 4));
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
 	private void seed() {
@@ -470,7 +496,9 @@ class LmdbRoutingRestoreTest {
 		}
 		assertThat(direct.applierStateForTest().base().nodePredicateIndexOrNull().nativeBytes())
 				.isEqualTo(direct.memoryAccount().chargedBytes(MemoryKind.NODE_PREDICATE_NATIVE) - pinnedProjection)
-				.isEqualTo(restored.projection().usage().mapped());
+				.isEqualTo(restored.projection().usage().charged());
+		var projection = restored.projection().usage();
+		assertThat(projection.charged()).isBetween(projection.guaranteed(), projection.mapped());
 	}
 
 	@Test

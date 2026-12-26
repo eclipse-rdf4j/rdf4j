@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 
 class LmdbSnapshotCsfTest {
 
@@ -97,8 +98,14 @@ class LmdbSnapshotCsfTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
-	void sharedShardsKeepTheMappedExtentChargedAfterClosingTheBase(@TempDir Path directory) throws IOException {
+	@ParameterizedTest
+	@ValueSource(ints = { 25, 100 })
+	@ClearSystemProperty(key = LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT)
+	void sharedShardsKeepTheMappedExtentChargedAfterClosingTheBase(int percent, @TempDir Path directory)
+			throws IOException {
+		if (percent != 25) {
+			System.setProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, Integer.toString(percent));
+		}
 		var changes = new LmdbAdjacencyMemoryAccount(32L << 20);
 		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(changes);
 		Path payload = directory.resolve("data");
@@ -109,13 +116,14 @@ class LmdbSnapshotCsfTest {
 		assertThat(changes.totalChargedBytes()).isZero();
 
 		var mapped = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long expected = Files.size(payload) * percent / 100;
 		ImmutablePagedQuadCsfIndex survivor;
 		try (var base = restore(descriptor, payload, LmdbAdjacencyCsfMemoryBudget.incremental(mapped))) {
-			assertThat(mapped.chargedBytes(MemoryKind.BASE)).isEqualTo(Files.size(payload)).isPositive();
+			assertThat(mapped.chargedBytes(MemoryKind.BASE)).isEqualTo(expected).isPositive();
 			survivor = base.rewrite(1, new Delete(), budget).index();
 		}
 		try (survivor) {
-			assertThat(mapped.chargedBytes(MemoryKind.BASE)).isEqualTo(Files.size(payload));
+			assertThat(mapped.chargedBytes(MemoryKind.BASE)).isEqualTo(expected);
 			checkRows(survivor);
 		}
 		assertThat(mapped.totalChargedBytes()).isZero();

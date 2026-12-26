@@ -206,6 +206,11 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		}
 
 		@Override
+		public long mappedPageCharge(long pageableBytes) {
+			return incremental.mappedPageCharge(pageableBytes);
+		}
+
+		@Override
 		public synchronized MemoryReservation reserve(long nativeBytes, long javaBytes) {
 			// Serialize admission with lexical reclaim, never the actual encoding or native copy.
 			beforeReservation.accept(Math.addExact(nativeBytes, javaBytes));
