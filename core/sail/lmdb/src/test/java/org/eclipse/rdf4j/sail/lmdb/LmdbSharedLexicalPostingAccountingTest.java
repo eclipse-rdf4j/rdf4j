@@ -141,11 +141,14 @@ class LmdbSharedLexicalPostingAccountingTest {
 							assertThat(left == right).isEqualTo(table.plane(1) == table.plane(5));
 							assertThat(left.characters).isSameAs(right.characters);
 							assertThat(left.characters.hasTrigrams()).isEqualTo(expected == 2);
+							assertThat(decoded.needsPostings()).isEqualTo(expected != 2);
 							continue;
 						}
 						var adjusted = decoded.plane(4 * changed + 1);
 						var unchanged = decoded.plane(4 * (1 - changed) + 1);
 						assertThat(adjusted.characters).isNull();
+						assertThat(unchanged.characters.needsPostings()).isFalse();
+						assertThat(decoded.needsPostings()).isFalse();
 						assertThat(adjusted.changes).isNotNull();
 						assertThat(LmdbLexicalChanges.postings(adjusted)).isSameAs(unchanged.characters);
 						assertThat(unchanged.characters.covers(1024)).isTrue();
