@@ -71,14 +71,17 @@ class LmdbProjectedLexicalSummaryTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
 				// 32 x 16 scalars twice, plus 32 x 15 once. The projected subject is not a distinctness key.
-				assertThat(generic(connection, SUM)).isEqualTo(1504L);
-				long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
-				assertThat(sum(connection, SUM)).isEqualTo(1504L);
-				long reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - before;
-				String plan = connection.prepareTupleQuery(SUM).explain(Explanation.Level.Telemetry).toString();
-				assertThat(reads).as("native dictionary payloads%n%s", plan).isZero();
-				assertThat(plan).contains("nativeExecutionPath=adjacencyLexicalLength")
-						.containsPattern("(lexicalLengthPagesActual|predicateLengthSumsActual)=[1-9]");
+				checkTotal(connection, SUM);
+				String raw = "?s <urn:label> ?raw";
+				String nested = SUM.replace(PATTERN, "{ SELECT (?raw AS ?label) WHERE { " + raw + " } }");
+				checkTotal(connection, nested);
+				checkTotal(connection, SUM.replace(PATTERN, "{ SELECT ?label WHERE { " + PATTERN + " } }"));
+				checkFallback(connection, nested.replace("SELECT (?raw", "SELECT DISTINCT (?raw"), 992L);
+				checkFallback(connection, nested.replace(raw, raw + " . ?s <urn:label> ?other"), 2528L);
+				checkFallback(connection, nested.replace(raw,
+						"VALUES ?s { <urn:s10> <urn:absent> } OPTIONAL { " + raw + " }"), 32L);
+				checkFallback(connection, nested.replace("(?raw AS", "(IF(LANG(?raw) = 'en', ?raw, ?missing) AS"),
+						1024L);
 
 				// The same object domain can give a different bag, distinct RDF terms or distinct scalar values.
 				checkFallback(connection, SUM.replace("SELECT ?label", "SELECT DISTINCT ?label"), 992L);
@@ -104,6 +107,17 @@ class LmdbProjectedLexicalSummaryTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static void checkTotal(SailRepositoryConnection connection, String query) {
+		assertThat(generic(connection, query)).isEqualTo(1504L);
+		long before = LmdbNativeValueCodec.ZERO_COPY_READS.get();
+		assertThat(sum(connection, query)).isEqualTo(1504L);
+		long reads = LmdbNativeValueCodec.ZERO_COPY_READS.get() - before;
+		String plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+		assertThat(reads).as("native dictionary payloads%n%s", plan).isZero();
+		assertThat(plan).contains("nativeExecutionPath=adjacencyLexicalLength")
+				.containsPattern("(lexicalLengthPagesActual|predicateLengthSumsActual)=[1-9]");
 	}
 
 	private static void checkFallback(SailRepositoryConnection connection, String query, long expected) {

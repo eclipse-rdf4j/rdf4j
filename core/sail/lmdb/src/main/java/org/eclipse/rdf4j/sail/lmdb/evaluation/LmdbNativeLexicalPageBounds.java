@@ -124,27 +124,6 @@ final class LmdbNativeLexicalPageBounds {
 		}
 	}
 
-	// Each fresh identity assignment preserves every occurrence of the same object, including
-	// repeated subjects and graph contexts. Neither a subset nor a matching value domain suffices.
-	private static PatternPlan wholeObjectOwner(SlotPlan input, int slot, RowState row) {
-		while (input instanceof ExtensionPlan extension && extension.copies.length == 1) {
-			var alias = extension.copies[0];
-			if (alias.targetSlot != slot || alias.sourceSlot < 0 || alias.termChecked
-					|| alias.computed != null || alias.computedValue != null || alias.semanticValue != null
-					|| alias.setNullOnError || !alias.encounterOrderReplaySafe
-					|| (extension.arg.producedMask() & (1L << slot)) != 0) {
-				return null;
-			}
-			slot = alias.sourceSlot;
-			input = extension.arg;
-		}
-		if (input instanceof NativeSubqueryPlan subquery) {
-			return subquery.wholeObjectPopulation(row, slot);
-		}
-		return input instanceof PatternPlan pattern && pattern.o.slot == slot
-				&& LmdbNativeValueRunExtrema.unrestricted(pattern) ? pattern : null;
-	}
-
 	static ExtensionTotal extensionTotal(ExtensionPlan input, AggregateSpec[] aggregates, RowState row)
 			throws IOException {
 		if (aggregates.length != 1 || aggregates[0].distinct
@@ -160,7 +139,7 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		int slot = Long.numberOfTrailingZeros(scalar.dependencyMask());
-		var pattern = wholeObjectOwner(input.arg, slot, row);
+		var pattern = NativeSubqueryPlan.wholeObjectPopulation(input.arg, slot, row);
 		if (pattern == null) {
 			return null;
 		}

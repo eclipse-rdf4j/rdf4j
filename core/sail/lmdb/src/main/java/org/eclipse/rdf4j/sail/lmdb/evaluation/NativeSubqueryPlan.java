@@ -223,37 +223,62 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return discardable && independentOfOuterRow() && workerBindable();
 	}
 
-	private NativeRowsStep plainPatternProjection(RowState row) {
-		if (!independentJoinOperand() || !(step instanceof NativeRowsStep rows)
-				|| !(rows.arg instanceof PatternPlan pattern) || rows.distinct || rows.snapshotRows
+	private NativeRowsStep plainProjection(RowState row, QueryEvaluationStep prepared) {
+		if (!independentJoinOperand() || !(prepared instanceof NativeRowsStep rows)
+				|| rows.distinct || rows.snapshotRows
 				|| rows.orderSlots.length != 0 || rows.offset != 0L || rows.limit >= 0L
 				|| rows.sourceSlots.length != outSlots.length || rows.optionalOnlyNames.length != 0
-				|| statementSource(rows.source) != statementSource(row.source)
-				|| !portablePatternTerms(pattern, rows.source)) {
+				|| statementSource(rows.source) != statementSource(row.source)) {
 			return null;
 		}
 		return rows;
 	}
 
 	/**
-	 * Projecting only the object keeps every occurrence even when multiple subjects or contexts yield the same result.
-	 * The child pattern identifies the population only. Its slots belong to a different layout.
+	 * Trace a single projected object through fresh identity assignments and independent projections. Each preserves
+	 * occurrences, including repeated subjects and graph contexts. Child slots are local to their layout.
 	 */
-	PatternPlan wholeObjectPopulation(RowState row, int slot) {
-		NativeRowsStep rows = plainPatternProjection(row);
-		if (rows == null || rows.prefixRunPlan != null || outSlots.length != 1 || outSlots[0] != slot
-				|| !outNames[0].equals(rows.targetNames[0])
+	static PatternPlan wholeObjectPopulation(SlotPlan input, int slot, RowState row) {
+		NativeLmdbQuerySource owner = null;
+		while (!(input instanceof PatternPlan)) {
+			if (input instanceof ExtensionPlan extension && extension.copies.length == 1) {
+				var alias = extension.copies[0];
+				if (alias.targetSlot != slot || alias.sourceSlot < 0 || alias.termChecked
+						|| alias.computed != null || alias.computedValue != null || alias.semanticValue != null
+						|| alias.setNullOnError || !alias.encounterOrderReplaySafe
+						|| (extension.arg.producedMask() & (1L << slot)) != 0) {
+					return null;
+				}
+				slot = alias.sourceSlot;
+				input = extension.arg;
+			} else if (input instanceof NativeSubqueryPlan subquery) {
+				var rows = subquery.objectProjection(row, slot);
+				if (rows == null) {
+					return null;
+				}
+				owner = rows.source;
+				slot = rows.sourceSlots[0];
+				input = rows.arg;
+			} else {
+				return null;
+			}
+		}
+		PatternPlan pattern = (PatternPlan) input;
+		return pattern.o.slot == slot && LmdbNativeValueRunExtrema.unrestricted(pattern)
+				&& (owner == null || portablePatternTerms(pattern, owner)) ? pattern : null;
+	}
+
+	private NativeRowsStep objectProjection(RowState row, int slot) {
+		NativeExecutionContext execution = executionContextOrNull(row);
+		if (execution == null || !execution.queryBase().isEmpty() || outSlots.length != 1 || outSlots[0] != slot
 				|| physicalBindings != null && !physicalBindings.isEmpty()) {
 			return null;
 		}
-		NativeExecutionContext execution = executionContextOrNull(row);
-		if (execution == null || !execution.queryBase().isEmpty()) {
-			return null;
-		}
-		PatternPlan pattern = (PatternPlan) rows.arg;
-		return rows.sourceSlots[0] == pattern.o.slot && LmdbNativeValueRunExtrema.unrestricted(pattern)
-				? pattern
-				: null;
+		// With no query or inherited inputs, the assignment guard cannot dispatch to the generic body.
+		QueryEvaluationStep prepared = step instanceof NativeBindingAssignmentGuardStep guard
+				&& !guard.occupied(execution.queryBase()) ? guard.compiledNativeStep() : step;
+		var rows = plainProjection(row, prepared);
+		return rows != null && rows.prefixRunPlan == null && outNames[0].equals(rows.targetNames[0]) ? rows : null;
 	}
 
 	/**
@@ -261,11 +286,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 	 * cardinality or order the rows before selecting a slice. Slot positions stay private to each layout.
 	 */
 	PatternPlan compatiblePatternProbe(RowState row) {
-		NativeRowsStep rows = plainPatternProjection(row);
-		if (rows == null) {
+		NativeRowsStep rows = plainProjection(row, step);
+		if (rows == null || !(rows.arg instanceof PatternPlan pattern) || !portablePatternTerms(pattern, rows.source)) {
 			return null;
 		}
-		PatternPlan pattern = (PatternPlan) rows.arg;
 		NativeExecutionContext execution = executionContextOrNull(row);
 		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
 		int[] remap = new int[rows.layout.slotNames().length];
