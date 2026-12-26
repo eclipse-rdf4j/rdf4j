@@ -1533,6 +1533,9 @@ final class LmdbNativeKernelEmitter {
 						.append("    private int cap;\n")
 						.append("    private boolean full;\n")
 						.append("    private boolean done;\n");
+				if (kernel.slicedBind != null) {
+					source.append("    private long slicedValue;\n    private boolean slicedPending;\n");
+				}
 				if (kernel.terminal.mods.offset != 0 || kernel.terminal.mods.limit >= 0) {
 					source.append("    private long streamSkipped;\n    private long streamReturned;\n");
 				}
@@ -2678,6 +2681,8 @@ final class LmdbNativeKernelEmitter {
 						.append(stride)
 						.append(" > rowBuffer.length) throw new IllegalArgumentException(\"row buffer too small\");\n")
 						.append(kernel.terminal.mods.limit == 0 ? "        done = true; if (done) return 0;\n" : "")
+						// A resumed fill can copy a cached result without another producer or evaluator poll.
+						.append("        KernelRuntime.checkCancelled(cancel);\n")
 						.append("        sink = rowBuffer;\n")
 						.append("        cap = maxRows;\n")
 						.append("        sinkRows = 0;\n")
@@ -2870,6 +2875,19 @@ final class LmdbNativeKernelEmitter {
 					source.append("        if (streamReturned >= ")
 							.append(emit.mods.limit)
 							.append("L) { done = full = true; return; }\n");
+				}
+				BindHook bind = kernel.slicedBind;
+				if (bind != null) {
+					source.append("        if (slicedPending) {\n")
+							.append("            workCounters.recordBind();\n")
+							.append("            slicedValue = hooks.computeBind(")
+							.append(bind.bindId)
+							.append(", slicedValue, -1L);\n")
+							.append("            slicedPending = false;\n")
+							.append("        }\n")
+							.append("        v")
+							.append(bind.dstCol)
+							.append(" = slicedValue;\n");
 				}
 				source.append("        int base = sinkRows * ").append(stride).append(";\n");
 				for (int i = 0; i < emit.cols.length; i++) {
@@ -11071,6 +11089,16 @@ final class LmdbNativeKernelEmitter {
 						.append(next(nextTemplate, indent));
 			} else if (node instanceof BindHook) {
 				BindHook bind = (BindHook) node;
+				if (bind == kernel.slicedBind) {
+					body.append(indent)
+							.append("slicedValue = ")
+							.append(bind.args[0].token())
+							.append(";\n")
+							.append(indent)
+							.append("slicedPending = true;\n")
+							.append(next(nextTemplate, indent));
+					return;
+				}
 				if (bind.args.length > 2) {
 					for (int i = 0; i < bind.args.length; i++) {
 						body.append(indent)

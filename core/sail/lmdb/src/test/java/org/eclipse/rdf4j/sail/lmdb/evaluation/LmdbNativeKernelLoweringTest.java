@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
@@ -66,6 +67,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.StrLen;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -84,8 +87,11 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
@@ -2985,6 +2991,200 @@ class LmdbNativeKernelLoweringTest {
 				new AtomicInteger());
 		assertEquals(List.of("[10, 100, 100]", "[10, 100, 100]", "[10, 101, 101]",
 				"[20, 200, 200]", "[20, 200, 200]"), rows);
+	}
+
+	@Test
+	void pureOutputBindResolvesOnlyAfterOffset() throws Exception {
+		Map<String, String> sources = new HashMap<>();
+		for (boolean generated : List.of(false, true)) {
+			// The first two rows are the same (10,100) pair. Neither occurrence survives OFFSET.
+			var opaque = slicedBindReads(sources, generated, false, false, "urn:");
+			var first = slicedBindReads(sources, generated, true, false, "urn:");
+			var rebound = slicedBindReads(sources, generated, true, false, "urn:second:");
+			assertTrue(opaque.contains(100L), "a closure without a purity proof stays at its original site");
+			assertEquals(List.of(101L, 200L), first, "materialized IDs in encounter order, generated=" + generated);
+			assertEquals(first, rebound, "reusing a shape must not reuse its prior source or values");
+			assertEquals(List.of(101L), slicedBindReads(sources, generated, true, true, "urn:cancel:"));
+		}
+	}
+
+	private static List<Long> slicedBindReads(Map<String, String> sources, boolean generated, boolean pure,
+			boolean cancel, String prefix) throws Exception {
+		return slicedBindReads(sources, generated, pure, cancel, prefix, 2);
+	}
+
+	@Test
+	void cancellationPrecedesResumedCachedBindCopy() throws Exception {
+		Map<String, String> sources = new HashMap<>();
+		for (boolean generated : List.of(false, true)) {
+			// OFFSET leaves both copies of (20, 200). The second fill cannot rely on a new evaluator poll.
+			assertEquals(List.of(200L),
+					slicedBindReads(sources, generated, true, true, "urn:cancel:", 3));
+		}
+	}
+
+	@Test
+	void pureOutputBindClipsWithinDuplicateRuns() throws Exception {
+		Map<String, String> sources = new HashMap<>();
+		for (boolean generated : List.of(false, true)) {
+			assertEquals(List.of(100L, 101L), slicedBindReads(sources, generated, true, false, "urn:", 1));
+			assertEquals(List.of(200L), slicedBindReads(sources, generated, true, false, "urn:", 3));
+			assertEquals(List.of(200L), slicedBindReads(sources, generated, true, false, "urn:", 4));
+			assertEquals(List.of(), slicedBindReads(sources, generated, true, false, "urn:", 5));
+		}
+	}
+
+	private static List<Long> slicedBindReads(Map<String, String> sources, boolean generated, boolean pure,
+			boolean cancel, String prefix, int offset) throws Exception {
+		var reads = new ArrayList<Long>();
+		var source = new StubSource() {
+			@Override
+			public Value lazyValue(long id) {
+				reads.add(id);
+				return SimpleValueFactory.getInstance().createIRI(prefix + "x".repeat(Math.toIntExact(id)));
+			}
+		};
+		var cancellation = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var template = pureComputedInlineId(1);
+		var computed = new LmdbNativeCompiledInlineId(2L, true, input -> {
+			// Poll at this evaluator boundary even for a run shorter than the generated loop poll stride.
+			KernelRuntime.checkCancelled(cancellation);
+			String text = source.lazyValue(input.id(1)).stringValue();
+			return ValueIds.createId(ValueIds.T_INTEGER, 2L * text.codePointCount(0, text.length()));
+		}, pure ? template.scalarPlan() : null);
+		var plan = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1)),
+				new CopyBinding[] { CopyBinding.computed(2, computed) });
+		var row = freshRow(source);
+		assertTrue(LmdbNativeKernelExecution.canSinkSlice(plan, row.boundMask(), new int[0], 2, offset));
+		var lowered = LmdbNativeKernelLowering.lowerOrderedRows(plan, row, false, new int[0], new boolean[0],
+				2, offset, false);
+		assertNotNull(lowered);
+		assertTrue(lowered.kernel.resumable, lowered.kernel.shapeKey());
+		if (generated) {
+			String code = LmdbNativeKernelEmitter.emit(lowered.kernel);
+			String key = lowered.kernel.shapeKey();
+			assertEquals(code, sources.computeIfAbsent(key, ignored -> code), "same cache key, different code");
+		}
+		var execution = generated ? KernelCompilationTestSupport.compile(lowered.kernel)
+				: LmdbNativeKernelInterpreter.forRows(lowered.kernel);
+		assertNotNull(execution);
+		var hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+		try {
+			var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+			execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+					new long[0], new long[0][], hooks).withCancellation(cancellation));
+			assertTrue(reads.isEmpty());
+			long[] output = new long[lowered.kernel.stride()];
+			long[] ids = { 100, 100, 101, 200, 200 };
+			for (int i = offset; i < Math.min(offset + 2, ids.length); i++) {
+				assertEquals(1, execution.fill(output, 1));
+				long id = ids[i];
+				assertArrayEquals(new long[] { id == 200 ? 20 : 10, id,
+						ValueIds.createId(ValueIds.T_INTEGER, 2L * (prefix.length() + id)) }, output);
+				if (cancel) {
+					cancellation.cancel();
+					assertThrows(KernelCancelledException.class, () -> execution.fill(output, 1));
+					break;
+				}
+			}
+			if (!cancel) {
+				assertEquals(0, execution.fill(output, 1));
+			}
+		} finally {
+			execution.close();
+			hooks.closeFilters();
+		}
+		return reads;
+	}
+
+	@Test
+	void slicedBindKeepsRepeatedUnboundRowsAndEvaluatesDistinctBeforeOffset() throws Exception {
+		for (boolean generated : List.of(false, true)) {
+			verifySlicedLength(generated, false);
+			verifySlicedLength(generated, true);
+		}
+	}
+
+	private static void verifySlicedLength(boolean generated, boolean distinct) throws Exception {
+		// The two distinct string literals have equal lengths. STRLEN on the final IRI is an error.
+		var factory = SimpleValueFactory.getInstance();
+		List<Long> reads = new ArrayList<>();
+		var source = new StubSource() {
+			@Override
+			public Value lazyValue(long id) {
+				reads.add(id);
+				return switch (Math.toIntExact(id)) {
+				case 100 -> factory.createLiteral("abc");
+				case 101 -> factory.createLiteral("xyz");
+				case 200 -> factory.createIRI("urn:not-a-string");
+				default -> throw new AssertionError(id);
+				};
+			}
+
+			@Override
+			public LmdbNativeValueCodec nativeValueCodec() {
+				return new LmdbNativeValueCodec(null);
+			}
+		};
+		var template = LmdbNativeExpressionCompiler.compileInlineId(
+				new FunctionCall(FN.STRING_LENGTH.stringValue(), new Var("b")), source, name -> 1, false);
+		assertNotNull(template);
+		var length = new StrLen();
+		var computed = new LmdbNativeCompiledInlineId(2L, true, input -> {
+			long id = input.id(1);
+			try {
+				long n = length.evaluate(factory, source.lazyValue(id)).longValue();
+				return ValueIds.createId(ValueIds.T_INTEGER, 2L * n);
+			} catch (ValueExprEvaluationException error) {
+				assertEquals(200L, id);
+				return LmdbNativeAggregateCompiler.UNKNOWN;
+			}
+		}, template.scalarPlan());
+		var plan = new ExtensionPlan(pattern(Term.slot(0), Term.slot(1)),
+				new CopyBinding[] { CopyBinding.computed(2, computed) });
+		var row = freshRow(source);
+		var lowered = distinct ? LmdbNativeKernelLowering.lowerDistinctRows(plan, row, null, false, new int[] { 2 })
+				: LmdbNativeKernelLowering.lowerOrderedRows(plan, row, false, new int[0], new boolean[0], 3, 2, false);
+		assertNotNull(lowered);
+		var emit = (LmdbNativeKernelIr.Emit) lowered.kernel.terminal;
+		assertEquals(distinct, emit.distinct);
+		// DISTINCT has a separate lowering. Put the slice on its terminal to exercise the physical ordering.
+		var kernel = distinct ? new LmdbNativeKernelIr.Kernel(lowered.kernel.columnCount, lowered.kernel.pipeline,
+				emit.withMods(new LmdbNativeKernelIr.OutputMods(null, null, false, 3, 1))) : lowered.kernel;
+		kernel = kernel.withTelemetry(LmdbNativeKernelIr.Kernel.TelemetryMode.FULL);
+		assertTrue(kernel.resumable, kernel.shapeKey());
+		assertEquals(distinct, kernel.slicedBind == null, kernel.shapeKey());
+		var execution = generated ? KernelCompilationTestSupport.compile(kernel)
+				: LmdbNativeKernelInterpreter.forRows(kernel);
+		assertNotNull(execution);
+		var hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
+		try {
+			var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
+			execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
+					new long[0], new long[0][], hooks));
+			assertTrue(reads.isEmpty());
+			long[] output = new long[kernel.stride()];
+			long unbound = LmdbNativeAggregateCompiler.UNKNOWN;
+			if (distinct) {
+				// [3, 3, 3, unbound, unbound] becomes [3, unbound] before skipping the first result.
+				assertEquals(1, execution.fill(output, 1));
+				assertArrayEquals(new long[] { unbound }, output);
+			} else {
+				assertEquals(1, execution.fill(output, 1));
+				assertArrayEquals(new long[] { 10, 101, ValueIds.createId(ValueIds.T_INTEGER, 6L) }, output);
+				for (int copy = 0; copy < 2; copy++) {
+					Arrays.fill(output, 42L);
+					assertEquals(1, execution.fill(output, 1));
+					assertArrayEquals(new long[] { 20, 200, unbound }, output);
+				}
+			}
+			assertEquals(0, execution.fill(output, 1));
+			assertEquals(distinct ? List.of(100L, 101L, 200L) : List.of(101L, 200L), reads);
+			assertEquals(reads.size(), execution.workCounters().bindEvaluations());
+		} finally {
+			execution.close();
+			hooks.closeFilters();
+		}
 	}
 
 	private static LmdbNativeCompiledInlineId countedPureComputedInlineId(int sourceSlot, AtomicInteger evaluations) {

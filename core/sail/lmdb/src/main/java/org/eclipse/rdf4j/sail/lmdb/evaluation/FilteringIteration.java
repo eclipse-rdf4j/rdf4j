@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelExecution.Terminal
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 final class FilteringIteration
@@ -2117,6 +2118,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (orderSlots.length == 0) {
 			// Emission strategy, never a sort input (the ORDER BY materializer callers all carry orderSlots).
 			arbiter.offer(() -> proposePrefixRun(row));
+			if (!distinct && !correlatedEntry && direct == null && offset > 0 && limit > 0
+					&& !row.encounterOrderRequired && !row.directLmdbSweep && arg instanceof ExtensionPlan extension
+					&& extension.arg instanceof PatternPlan pattern && plainParallelPagePattern(pattern)
+					&& extension.copies.length == 1 && LmdbNativeKernelLowering.outputModsEnabled()
+					&& LmdbNativeKernelIr.resumableEnabled()) {
+				var copy = extension.copies[0];
+				if (copy.computed != null && copy.encounterOrderReplaySafe && copy.computed.workerBindable()
+						&& copy.computed.scalarPlan().effect() == EffectClass.PURE
+						&& Long.bitCount(copy.computed.requiredMask()) == 1
+						&& Arrays.stream(sourceSlots).anyMatch(slot -> slot == copy.targetSlot)) {
+					arbiter.offer(() -> proposeSlicedBind(row, extension, false));
+					arbiter.offer(() -> proposeSlicedBind(row, extension, true));
+				}
+			}
 		}
 		if (distinctPlan != null && distinct && orderSlots.length == 0
 				&& distinctPlan.strategy != NativeDistinctStrategy.GLOBAL_HASH) {
@@ -2636,6 +2651,32 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			metrics.deferStrategy(originalExpr, factorized.describeEngagement());
 		}
 		return NativeUnorderedInput.factorized(row, cursor, factorized, metrics);
+	}
+
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeSlicedBind(RowState row, ExtensionPlan extension,
+			boolean interpreted) {
+		if (interpreted ? !LmdbNativeKernelInterpreter.enabled() : !LmdbNativeKernelExecution.janinoAdmitted(arg)) {
+			return null;
+		}
+		String tag = interpreted ? LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED
+				: LmdbNativeAttemptMetrics.PATH_IR_KERNEL;
+		// The arbiter already includes OFFSET in input demand. Keep the scan's original buffer and bounds.
+		// A fill can evaluate the entire visible window, even when the consumer stops after one row.
+		var input = cursorQuote(tag, row, null, true, extension.arg, null);
+		double visible = Double.isFinite(input.outputRows()) ? Math.max(0D, input.outputRows() - offset) : limit;
+		var binds = LmdbNativeCostVectors.repeated(NativeScalarCosts.copies(extension.copies), Math.min(limit, visible),
+				new LmdbNativeWork.RowBounds(0D, limit));
+		var quote = new LmdbNativeCostQuote(input.startup().plus(binds), input.streaming(), input.outputRows(),
+				false, false, input.chunked(), input.inputSpread(), input.outputProvenEmpty());
+		return inputProposal(() -> {
+			var cursor = LmdbNativeKernelExecution.tryOpenSlicedBind(arg, row, originalExpr, orderSlots,
+					orderAscending, limit, offset, strictCompare, interpreted);
+			var selected = acceptKernel(row, cursor);
+			if (selected != null) {
+				selected.offsetHandled = true;
+			}
+			return selected;
+		}, tag, arg.estimateWork(row, row.boundMask()), input.outputRows()).withCostQuote(quote);
 	}
 
 	private NativeUnorderedInput acceptKernel(RowState row, RowCursor cursor) {
@@ -3979,6 +4020,7 @@ final class NativeUnorderedInput implements AutoCloseable {
 	}
 
 	DedupMode dedupMode = DedupMode.HASH;
+	boolean offsetHandled;
 
 	private NativeUnorderedInput(RowState row) {
 		this.row = row;
@@ -4728,6 +4770,9 @@ final class NativeRowsIteration
 		// arbiter. The selected cursor determines whether it already handles DISTINCT or can certify a contiguous
 		// partition key. A proof from another candidate cannot authorize eviction on this cursor.
 		unorderedInput = step.openUnorderedInput(row, step.distinct ? distinctPlan : null);
+		if (unorderedInput.offsetHandled) {
+			remainingOffset = 0L;
+		}
 		distinctHandledByCursor = unorderedInput.dedupMode == NativeUnorderedInput.DedupMode.HANDLED;
 		if (step.distinct && !distinctHandledByCursor) {
 			NativeTupleDistinctPlan selectedPlan = unorderedInput.dedupMode == NativeUnorderedInput.DedupMode.ORDERED

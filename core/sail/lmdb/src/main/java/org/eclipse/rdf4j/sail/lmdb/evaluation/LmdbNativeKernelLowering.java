@@ -3518,7 +3518,9 @@ final class LmdbNativeKernelLowering {
 			bindHooks.add(new LmdbNativeKernelBindings.BindHook(copy, argSlots));
 			boolean effectful = scalarPlan == null || !scalarCanReuseAcrossSolutions(scalarPlan)
 					|| !copy.encounterOrderReplaySafe;
-			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful));
+			// Only a pure, worker-bindable inline expression reads registers without solution or interning state.
+			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful,
+					bindHooks.getLast().registerInput));
 			rememberReusableScalar(copy, scalarPlan, args, target);
 			BIND_HOOK_LOWERINGS.incrementAndGet();
 			return true;

@@ -3044,6 +3044,7 @@ final class LmdbNativeKernelIr {
 		final Operand[] args;
 		final int dstCol;
 		final boolean effectful;
+		final boolean pureInline;
 
 		BindHook(int bindId, Operand[] args, int dstCol) {
 			// A closure without an explicit scalar-effect proof may capture mutable or source-bound state. Keep it
@@ -3053,6 +3054,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		BindHook(int bindId, Operand[] args, int dstCol, boolean effectful) {
+			this(bindId, args, dstCol, effectful, false);
+		}
+
+		BindHook(int bindId, Operand[] args, int dstCol, boolean effectful, boolean pureInline) {
+			this.pureInline = pureInline;
 			if (args.length > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
 				throw new IllegalArgumentException("bind arguments exceed the native slot limit");
 			}
@@ -3912,7 +3918,30 @@ final class LmdbNativeKernelIr {
 		 * intermediate one first.
 		 */
 		final boolean resumable;
+		final BindHook slicedBind;
 		private final String shapeKey;
+
+		/** Only the row sink observes this register. The producer still controls the bind activation grain. */
+		private BindHook slicedOutputBind() {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null
+					|| emit.mods.offset == 0 || pipeline.size() != 2
+					|| !(pipeline.getFirst() instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.ctxActive()
+					|| keys.sipDriven || keys.valueCol < 0 || !(pipeline.getLast() instanceof BindHook bind)
+					|| bind.effectful || !bind.pureInline || bind.args.length != 1 || bind.args[0].kind != Operand.COL
+					|| bind.dstCol == keys.keyCol || bind.dstCol == keys.valueCol) {
+				return null;
+			}
+			int input = bind.args[0].index;
+			if (input != keys.keyCol && input != keys.valueCol) {
+				return null;
+			}
+			for (int col : emit.cols) {
+				if (col == bind.dstCol) {
+					return bind;
+				}
+			}
+			return null;
+		}
 
 		private static boolean boundedGroupShape(Terminal terminal, AggregateStateMode mode, boolean boundedOrder) {
 			if (terminal instanceof Emit rows) {
@@ -4166,7 +4195,11 @@ final class LmdbNativeKernelIr {
 					? -1
 					: vectorTail;
 			this.joinedCount = joinedCount(this);
+			this.slicedBind = slicedOutputBind();
 			StringBuilder key = new StringBuilder("ir1:");
+			if (slicedBind != null) {
+				key.append("sliceBind1;");
+			}
 			producerSchedules.key(key);
 			if (wildcardMultiplicityTail != null) {
 				key.append("wm1;");

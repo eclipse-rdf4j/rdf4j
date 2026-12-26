@@ -1586,6 +1586,7 @@ final class LmdbNativeKernelExecution {
 		final long offset;
 		final boolean strictCompare;
 		final Boolean wildcardFamily;
+		final boolean requireSlicedBind;
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare) {
 			this(orderSlots, ascending, limit, offset, strictCompare, null);
@@ -1593,6 +1594,12 @@ final class LmdbNativeKernelExecution {
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
 				Boolean wildcardFamily) {
+			this(orderSlots, ascending, limit, offset, strictCompare, wildcardFamily, false);
+		}
+
+		private OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
+				Boolean wildcardFamily, boolean requireSlicedBind) {
+			this.requireSlicedBind = requireSlicedBind;
 			this.orderSlots = orderSlots;
 			this.ascending = ascending;
 			this.limit = limit;
@@ -1612,6 +1619,14 @@ final class LmdbNativeKernelExecution {
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare) throws IOException {
 		return tryOpenOrderedRows(arg, row, originalExpr, orderSlots, orderAscending, limit, offset, strictCompare,
 				ParallelExecution.PREFER, KernelTier.AUTO, null);
+	}
+
+	static RowCursor tryOpenSlicedBind(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
+			boolean[] ascending, long limit, long offset, boolean strictCompare, boolean interpreted)
+			throws IOException {
+		var mods = new OrderedMods(orderSlots, ascending, limit, offset, strictCompare, false, true);
+		return openWithFusedRuntime(arg, row, () -> tryOpenRows(arg, row, originalExpr, false, null,
+				mods, ParallelExecution.DISABLE, interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, null));
 	}
 
 	/** Ordered candidates pin their quoted tier, physical family, and serial worker ownership. */
@@ -1944,6 +1959,10 @@ final class LmdbNativeKernelExecution {
 					row.runtimePlan.janinoDeclined("IR_LOWERING_DECLINED[preferScans=" + preferScans
 							+ "; see nativeStrategyDeclines for the lowering gate]");
 				}
+				return null;
+			}
+			// A scan fallback or an eager hook cannot deliver the quoted clipped work. Decline before binding.
+			if (ordered != null && ordered.requireSlicedBind && semantic.kernel.slicedBind == null) {
 				return null;
 			}
 			if (!suppressHash && !hashBuildPrefixReplaySafe(semantic.kernel)) {
@@ -2283,7 +2302,8 @@ final class LmdbNativeKernelExecution {
 			}
 			OPENED.incrementAndGet();
 			if (row.runtimePlan != null) {
-				activateKernel(row, arg, lowered, ordered == null ? route : route + "TopK", pathTag);
+				activateKernel(row, arg, lowered, ordered == null || ordered.requireSlicedBind ? route : route + "TopK",
+						pathTag);
 			}
 
 			KernelRowCursor cursor = new KernelRowCursor(kernel, lowered.kernel, probe, scanner, hooks, views, row,

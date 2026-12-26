@@ -404,6 +404,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		this.factorCandidates = 0L;
 		this.factorRejected = 0L;
 		this.pullAccepted = 0L;
+		this.slicedPending = false;
 		this.pullDone = false;
 		this.hooks = context.hooks;
 		this.keyHooks = hooks == null ? null : hooks.keySemantics();
@@ -691,6 +692,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 	private PullPipeline pullRows;
 	private LmdbNativeDirectKernelRows directRows;
 	private long pullAccepted;
+	private long slicedValue;
+	private boolean slicedPending;
 	private int pullRemaining;
 	private boolean pullDone;
 
@@ -791,6 +794,15 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			if (pullRows.outputVector != null) {
 				count = pullRows.outputVector.writeSelected(target, count, maximum);
 				continue;
+			}
+			BindHook bind = kernel.slicedBind;
+			if (bind != null && pullAccepted >= emit.mods.offset) {
+				if (slicedPending) {
+					workCounters.recordBind();
+					slicedValue = hooks.computeBind(bind.bindId, slicedValue, -1L);
+					slicedPending = false;
+				}
+				v[bind.dstCol] = slicedValue;
 			}
 			if (!prepareEmitRow())
 				continue;
@@ -3304,6 +3316,14 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 		}
 		if (node instanceof BindHook) {
 			BindHook bind = (BindHook) node;
+			if (bind == kernel.slicedBind) {
+				// A fiber may straddle OFFSET. Keep its input until the first surviving copy, then its result.
+				return () -> {
+					slicedValue = read(bind.args[0]);
+					slicedPending = true;
+					return next.run();
+				};
+			}
 			if (bind.args.length > 2) {
 				return () -> {
 					for (int i = 0; i < bind.args.length; i++) {
