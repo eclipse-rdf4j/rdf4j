@@ -223,11 +223,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return discardable && independentOfOuterRow() && workerBindable();
 	}
 
-	/**
-	 * A projection of all variable positions of one local pattern is its own compatible probe. The body must not change
-	 * cardinality or order the rows before selecting a slice. Slot positions stay private to each layout.
-	 */
-	PatternPlan compatiblePatternProbe(RowState row) {
+	private NativeRowsStep plainPatternProjection(RowState row) {
 		if (!independentJoinOperand() || !(step instanceof NativeRowsStep rows)
 				|| !(rows.arg instanceof PatternPlan pattern) || rows.distinct || rows.snapshotRows
 				|| rows.orderSlots.length != 0 || rows.offset != 0L || rows.limit >= 0L
@@ -236,6 +232,40 @@ final class NativeSubqueryPlan implements SlotPlan {
 				|| !portablePatternTerms(pattern, rows.source)) {
 			return null;
 		}
+		return rows;
+	}
+
+	/**
+	 * Projecting only the object keeps every occurrence even when multiple subjects or contexts yield the same result.
+	 * The child pattern identifies the population only. Its slots belong to a different layout.
+	 */
+	PatternPlan wholeObjectPopulation(RowState row, int slot) {
+		NativeRowsStep rows = plainPatternProjection(row);
+		if (rows == null || rows.prefixRunPlan != null || outSlots.length != 1 || outSlots[0] != slot
+				|| !outNames[0].equals(rows.targetNames[0])
+				|| physicalBindings != null && !physicalBindings.isEmpty()) {
+			return null;
+		}
+		NativeExecutionContext execution = executionContextOrNull(row);
+		if (execution == null || !execution.queryBase().isEmpty()) {
+			return null;
+		}
+		PatternPlan pattern = (PatternPlan) rows.arg;
+		return rows.sourceSlots[0] == pattern.o.slot && LmdbNativeValueRunExtrema.unrestricted(pattern)
+				? pattern
+				: null;
+	}
+
+	/**
+	 * A projection of all variable positions of one local pattern is its own compatible probe. The body must not change
+	 * cardinality or order the rows before selecting a slice. Slot positions stay private to each layout.
+	 */
+	PatternPlan compatiblePatternProbe(RowState row) {
+		NativeRowsStep rows = plainPatternProjection(row);
+		if (rows == null) {
+			return null;
+		}
+		PatternPlan pattern = (PatternPlan) rows.arg;
 		NativeExecutionContext execution = executionContextOrNull(row);
 		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
 		int[] remap = new int[rows.layout.slotNames().length];

@@ -111,12 +111,22 @@ final class LmdbNativeLexicalPageBounds {
 
 	// A cached total is usable only for a complete, unrestricted domain. Filtered, partial and disjoint
 	// worker domains may still reduce individual pages via the shared kernel page program.
-	record ExtensionTotal(BigInteger value, String path) {
+	record ExtensionTotal(BigInteger value, String path, LmdbNativeCostQuote quote) {
+		private ExtensionTotal(BigInteger value, String path) {
+			this(value, path, null);
+		}
+
+		private static ExtensionTotal lexical(BigInteger value, String path) {
+			// A successful whole-predicate lookup reads one metadata entry, just like a predicate count.
+			var seek = LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, 1D);
+			var quote = new LmdbNativeCostQuote(seek, LmdbNativeCostVector.zero(), 1D, true, true);
+			return new ExtensionTotal(value, path, quote);
+		}
 	}
 
 	// Each fresh identity assignment preserves every occurrence of the same object, including
 	// repeated subjects and graph contexts. Neither a subset nor a matching value domain suffices.
-	private static PatternPlan wholeObjectOwner(SlotPlan input, int slot) {
+	private static PatternPlan wholeObjectOwner(SlotPlan input, int slot, RowState row) {
 		while (input instanceof ExtensionPlan extension && extension.copies.length == 1) {
 			var alias = extension.copies[0];
 			if (alias.targetSlot != slot || alias.sourceSlot < 0 || alias.termChecked
@@ -127,6 +137,9 @@ final class LmdbNativeLexicalPageBounds {
 			}
 			slot = alias.sourceSlot;
 			input = extension.arg;
+		}
+		if (input instanceof NativeSubqueryPlan subquery) {
+			return subquery.wholeObjectPopulation(row, slot);
 		}
 		return input instanceof PatternPlan pattern && pattern.o.slot == slot
 				&& LmdbNativeValueRunExtrema.unrestricted(pattern) ? pattern : null;
@@ -147,7 +160,7 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		int slot = Long.numberOfTrailingZeros(scalar.dependencyMask());
-		var pattern = wholeObjectOwner(input.arg, slot);
+		var pattern = wholeObjectOwner(input.arg, slot, row);
 		if (pattern == null) {
 			return null;
 		}
@@ -187,7 +200,7 @@ final class LmdbNativeLexicalPageBounds {
 						return null;
 					}
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterSumsActual", 1);
-					return new ExtensionTotal(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
+					return ExtensionTotal.lexical(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
 				}
 				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
 				long total = view == null ? -1 : view.lexicalLengthSum(-1);
@@ -202,7 +215,7 @@ final class LmdbNativeLexicalPageBounds {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateLengthSumsActual", 1);
 					}
 				}
-				return new ExtensionTotal(BigInteger.valueOf(total), "adjacencyLexicalLength");
+				return ExtensionTotal.lexical(BigInteger.valueOf(total), "adjacencyLexicalLength");
 			}
 		}
 	}

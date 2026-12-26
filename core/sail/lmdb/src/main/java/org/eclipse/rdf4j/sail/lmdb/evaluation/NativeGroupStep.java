@@ -1688,8 +1688,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 									: null;
 			if (total != null) {
 				String tag = extensionTotal == null ? LmdbNativeStructuralCount.SERIAL : extensionTotal.path();
-				arbiter.offer(tag, () -> estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,
-						LmdbNativeWork.ZERO));
+				arbiter.offer(tag, () -> {
+					var proposal = estimatedProposal(() -> structuralResult(total, row, metrics, tag), tag,
+							LmdbNativeWork.ZERO);
+					var quote = extensionTotal == null ? null : extensionTotal.quote();
+					return quote == null ? proposal : proposal.withProducerWork(quote, quote);
+				});
 				return;
 			}
 		}
