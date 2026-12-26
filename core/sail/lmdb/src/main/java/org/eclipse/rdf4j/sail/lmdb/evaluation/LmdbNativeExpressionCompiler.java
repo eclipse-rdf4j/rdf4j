@@ -248,8 +248,7 @@ public final class LmdbNativeExpressionCompiler {
 		boolean left = and.getLeftArg() instanceof FunctionCall;
 		ValueExpr search = left ? and.getLeftArg() : and.getRightArg();
 		ValueExpr language = left ? and.getRightArg() : and.getLeftArg();
-		if (!(language instanceof Compare || language instanceof LangMatches)
-				|| !(search instanceof FunctionCall call) || call.getArgs().size() != 2
+		if (!(search instanceof FunctionCall call) || call.getArgs().size() != 2
 				|| !FN.CONTAINS.stringValue().equals(call.getURI()) || LmdbNativeFunctionLibrary.entry(call) == null) {
 			return null;
 		}

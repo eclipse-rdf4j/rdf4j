@@ -93,12 +93,21 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 		// A join can accept a row on this evidence alone. A required language inside
 		// a conjunction would only prove rejection, so match the whole filter here.
-		if (canProbe(pattern, filter, row)
-				&& LmdbNativePagePredicate.languages(filter,
-						pattern.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
+		if (!canProbe(pattern, filter, row)) {
+			return null;
+		}
+		var languages = LmdbNativePagePredicate.languages(filter, pattern.o.slot);
+		if (languages instanceof LmdbNativePagePredicate.TagEquality equality) {
 			long key = LmdbNativePagePredicate.Language.membershipKey(equality.tag(), row);
 			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
 				return MaskTree.leaf(key);
+			}
+		} else if (languages instanceof LmdbNativePagePredicate.TagUnion union) {
+			long left = LmdbNativePagePredicate.Language.membershipKey(union.left().tag(), row);
+			long right = LmdbNativePagePredicate.Language.membershipKey(union.right().tag(), row);
+			if (left != 0 && right != 0) {
+				var tree = new MaskTree(0, MaskTree.leaf(left), MaskTree.leaf(right), 2, true, "(x|x)");
+				return tree.promising(row.source, pattern.p.constant) ? tree : null;
 			}
 		}
 		return null;

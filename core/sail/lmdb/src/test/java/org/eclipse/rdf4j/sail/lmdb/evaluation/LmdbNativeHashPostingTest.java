@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -83,7 +85,8 @@ class LmdbNativeHashPostingTest {
 				connection.begin();
 				for (int i = 0; i < 12288; i++) {
 					var item = vf.createIRI("urn:i" + i);
-					var value = vf.createLiteral("Item " + i, i % 128 == 127 ? "fr" : "en");
+					String tag = i % 128 == 127 ? "fr" : i % 128 == 63 ? "de" : i == 42 ? "de-at" : "en";
+					var value = vf.createLiteral("Item " + i, tag);
 					connection.add(item, label, value);
 					if (i < 8192) {
 						connection.add(item, member, company);
@@ -130,6 +133,45 @@ class LmdbNativeHashPostingTest {
 					.doesNotContain("lexicalMembershipMissesActual=", "lexicalCandidateScansActual=")
 					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 			assertThat(budget.usedBytes()).isZero();
+
+			// Train the second equality independently of the complete disjunction.
+			String german = query.replace("'fr'", "'de'");
+			var germanRows = reference(generic, german);
+			assertThat(germanRows).hasSize(64);
+			var second = (SailTupleQuery) actual.prepareTupleQuery(
+					"SELECT ?item ?label WHERE { " + body.replace("'fr'", "'de'") + " }");
+			second.setLmdbResultCacheRequested(false);
+			second.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = second.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(96);
+			}
+			assertThat(second.explain(Explanation.Level.Telemetry).toString())
+					.contains("direction=object-to-subject")
+					.containsPattern("lexicalMembershipPagesActual=[1-9]");
+			assertThat(verifyHash(actual, german, germanRows))
+					.containsPattern("lexicalMembershipProbesActual=[1-9]")
+					.containsPattern("lexicalMembershipRowsActual=[1-9]")
+					.doesNotContain("lexicalMembershipMissesActual=", "lexicalCandidateScansActual=")
+					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+
+			// LANGMATCHES also accepts de-at. Neither exact mask can stand in for the range.
+			String mixed = query.replace("'fr'", "'fr' || LANGMATCHES(LANG(?label), 'de')");
+			var mixedRows = reference(generic, mixed);
+			assertThat(mixedRows).hasSize(132);
+			assertThat(mixedRows).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i42")).hasSize(1);
+			assertThat(verifyHash(actual, mixed, mixedRows)).doesNotContain("lexicalMembershipRowsActual=");
+			assertThat(budget.usedBytes()).isZero();
+
+			String union = query.replace("'fr'", "'fr' || LANG(?label) = 'de'");
+			var unionRows = reference(generic, union);
+			assertThat(unionRows).hasSize(131);
+			assertThat(unionRows).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
+			assertThat(verifyHash(actual, union, unionRows))
+					.containsPattern("lexicalMembershipProbesActual=[1-9]")
+					.containsPattern("lexicalMembershipRowsActual=[1-9]")
+					.doesNotContain("lexicalMembershipMissesActual=", "lexicalCandidateScansActual=")
+					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+			assertThat(budget.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repository.shutDown();
@@ -144,10 +186,46 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, value = "false")
 	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
 	void learnedPositionsScreenHashBatchesAfterTheJoin(@TempDir File directory) {
-		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+		checkLearnedPositions(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootScan.enabled", value = "false")
+	@SetSystemProperty(key = NativeBatch.ROWS_PROPERTY, value = "2048")
+	void learnedPositionsScreenMergedObjectKeys(@TempDir File directory) {
+		checkLearnedPositions(directory, true);
+	}
+
+	private static String verifyMerge(SailRepositoryConnection actual, String text, List<BindingSet> expected) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setForcedLmdbExecutionStrategy("batch");
+		long builds = LmdbNativeHashJoin.BUILDS.get();
+		long joins = LmdbNativeMergeJoin.JOINS.get();
+		long batches = LmdbNativeMergeJoin.BATCHES.get();
+		try (var rows = query.evaluate()) {
+			assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		assertThat(LmdbNativeMergeJoin.JOINS.get()).isGreaterThan(joins);
+		assertThat(LmdbNativeMergeJoin.BATCHES.get()).isGreaterThan(batches + 1);
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(builds);
+		String work = query.explain(Explanation.Level.Telemetry).toString();
+		assertThat(work).contains("nativeExecutionPath=batch,");
+		return work;
+	}
+
+	private static void checkLearnedPositions(File directory, boolean merge) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(256L << 20));
+				.setDirectAdjacencyMaxBytes(256L << 20);
+		if (merge) {
+			// POSC orders both merge inputs. The probes keep their independent predicate-local ranks.
+			config.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.SELECTED);
+			config.setDirectAdjacencyPredicates(List.of(Values.iri("urn:label"), Values.iri("urn:mirror")));
+		}
+		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
 		var previous = LmdbNativeHashJoin.queryMemoryOverride;
@@ -193,6 +271,33 @@ class LmdbNativeHashPostingTest {
 			}
 			assertThat(seed.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
 
+			String shared = "SELECT ?item ?other ?label WHERE { ?other <urn:mirror> ?label . " + body + " }";
+			String reversed = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
+					+ "?other <urn:mirror> ?label FILTER(CONTAINS(STR(?label),'가붷')) }";
+			var joined = reference(generic, shared);
+			assertThat(joined).hasSize(67);
+			assertThat(joined).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
+			if (merge) {
+				var tiny = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+				LmdbNativeHashJoin.queryMemoryOverride = tiny;
+				assertThat(verifyMerge(actual, shared, joined))
+						.doesNotContain("lexicalMembershipProbesActual=", "lexicalMembershipRowsActual=");
+				assertThat(tiny.usedBytes()).isZero();
+				var funded = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+				LmdbNativeHashJoin.queryMemoryOverride = funded;
+				for (String text : List.of(shared, reversed)) {
+					String telemetry = verifyMerge(actual, text, joined);
+					assertThat(funded.usedBytes()).isZero();
+					assertThat(telemetry).as(text)
+							.containsPattern("lexicalMembershipProbesActual=[1-9]")
+							.containsPattern("lexicalMembershipRowsActual=[1-9]")
+							.doesNotContain("lexicalMembershipMissesActual=", "lexicalPostingFiltersActual=",
+									"lexicalCandidateScansActual=")
+							.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+				}
+				return;
+			}
+
 			String query = "SELECT ?item ?label WHERE { ?item <urn:member> <urn:company> . " + body + " }";
 			var expected = reference(generic, query);
 			assertThat(expected).hasSize(67);
@@ -207,12 +312,6 @@ class LmdbNativeHashPostingTest {
 					.doesNotContain("lexicalCandidateScansActual=")
 					.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
 
-			String shared = "SELECT ?item ?other ?label WHERE { ?other <urn:mirror> ?label . " + body + " }";
-			String reversed = "SELECT ?item ?other ?label WHERE { ?item <urn:label> ?label . "
-					+ "?other <urn:mirror> ?label FILTER(CONTAINS(STR(?label),'가붷')) }";
-			var joined = reference(generic, shared);
-			assertThat(joined).hasSize(67);
-			assertThat(joined).filteredOn(row -> row.getValue("item").stringValue().equals("urn:i127")).hasSize(4);
 			for (String text : List.of(shared, reversed)) {
 				assertThat(verifyHash(actual, text, joined)).as(text)
 						.containsPattern("lexicalMembershipProbesActual=[1-9]")

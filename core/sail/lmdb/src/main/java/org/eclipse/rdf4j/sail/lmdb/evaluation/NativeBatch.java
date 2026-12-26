@@ -469,14 +469,33 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 		return arg;
 	}
 
-	// A preceding key filter can thin or fully reject hash batches. Price against the first
+	// Keep the filter after both mandatory producers. A learned truth mask is local to
+	// one object domain, even when both sides bind the same ID at different ranks.
+	static BatchCursor wrapSharedKey(BatchCursor arg, MaskedFilter[] filters, RowState row,
+			long keys, PatternPlan left, PatternPlan right) {
+		if (filters.length == 1 && !row.encounterOrderRequired && !row.hashedExpressionDomains
+				&& !row.remainingDemand().bounded() && LmdbNativeStructuralPlan.cleanInput(row)) {
+			var key = filters[0];
+			int slot = Long.numberOfTrailingZeros(key.mask);
+			if (Long.bitCount(key.mask) == 1 && (key.mask & keys) != 0 && left.o.slot == slot
+					&& right.o.slot == slot && key.filter.capabilities().replaySafe()
+					&& key.filter.capabilities().correlationReads() == key.mask
+					&& key.filter.batchReadMask() == key.mask) {
+				return new FilterBatchCursor(arg, key.filter, row, key.mask, left, right);
+			}
+		}
+		return wrapAll(arg, filters, row);
+	}
+
+	// A preceding key filter can thin or fully reject batches. Price against the first
 	// nonempty surviving selection and never start a posting on a hash fallback.
-	private boolean activeHashJoin() {
+	private boolean activeJoin() {
 		BatchCursor input = arg;
 		while (input instanceof FilterBatchCursor preceding) {
 			input = preceding.arg;
 		}
-		return input instanceof HashJoinBatchCursor hash && hash.fallback == null;
+		return input instanceof MergeJoinBatchCursor
+				|| input instanceof HashJoinBatchCursor hash && hash.fallback == null;
 	}
 
 	@Override
@@ -488,7 +507,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// a fully-rejecting filter spins over batches without returning; tick 0 forces a real deadline check
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
-			boolean first = observedRows == 0 && labels != null && activeHashJoin();
+			boolean first = observedRows == 0 && labels != null && activeJoin();
 			observedRows += batch.selectedCount;
 			if (first) {
 				membership = LmdbNativeLexicalCandidates.MembershipFilter.open(labels, filter, row, batch);

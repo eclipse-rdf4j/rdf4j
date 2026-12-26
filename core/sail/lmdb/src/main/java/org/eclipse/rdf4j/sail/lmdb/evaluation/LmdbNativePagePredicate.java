@@ -281,7 +281,17 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	private static Predicate<String> combineTags(Predicate<String> left, Predicate<String> right, boolean and) {
+		if (!and && left instanceof TagEquality first && right instanceof TagEquality second) {
+			return new TagUnion(first, second);
+		}
 		return left == null || right == null ? null : and ? left.and(right) : left.or(right);
+	}
+
+	record TagUnion(TagEquality left, TagEquality right) implements Predicate<String> {
+		@Override
+		public boolean test(String value) {
+			return left.test(value) || right.test(value);
+		}
 	}
 
 	// A complete predicate histogram can represent tags outside the compact page alphabet.
