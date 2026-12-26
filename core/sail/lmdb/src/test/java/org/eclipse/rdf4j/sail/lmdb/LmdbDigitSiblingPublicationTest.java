@@ -416,6 +416,7 @@ class LmdbDigitSiblingPublicationTest {
 					assertSubjects(writer, CATALOGUE, "-8888-", List.of("urn:s:1", "urn:s:2"));
 					assertSubjects(writer, CATALOGUE, "-7773x", List.of("urn:iri:miss"));
 					assertMixedSubjects(reader, true);
+					checkRefusedPrefix(store, writer, reader, initial + 3, catalogue, id, other, iriHit, iriMiss);
 				} finally {
 					reader.rollback();
 				}
@@ -430,6 +431,63 @@ class LmdbDigitSiblingPublicationTest {
 			assertCorrection(view, catalogue, "-7773x", 2, iriHit, iriMiss, id, other);
 		}
 		assertMixedSubjects(writer, true);
+	}
+
+	private static void checkRefusedPrefix(LmdbStore store, SailRepositoryConnection writer,
+			SailRepositoryConnection reader, long start, long catalogue, long recycled, long other,
+			long iriHit, long iriMiss) throws Exception {
+		var direct = store.getBackingStore().directAdjacencyStore();
+		var account = direct.memoryAccount();
+		var vf = writer.getValueFactory();
+		var predicate = vf.createIRI(CATALOGUE);
+		try (var pin = direct.acquire(start); var old = direct.adjacency(pin, catalogue, false, true)) {
+			// Consume only the corrections. The retained base still contains the former meaning of recycled.
+			var cursor = old.lexicalCandidateBatches("-7773x", true, null);
+			assertThat(cursor).isNotNull();
+			long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+			assertThat(cursor.applyAsInt(ids)).isEqualTo(3);
+			assertThat(new long[] { ids[0], ids[1], ids[2] }).containsExactlyInAnyOrder(iriHit, iriMiss, recycled);
+
+			// A novel ID needs a larger correction set. The suffix only reweights the recycled ID.
+			writer.add(vf.createIRI("urn:s:3"), predicate, vf.createLiteral("id-8888-lag"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			writer.add(vf.createIRI("urn:s:4"), predicate, vf.createLiteral("id-8888-real"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+			long refusals = account.searchBudgetRefusals();
+			try {
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+				direct.consolidatePrefixNowForTest(1);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertThat(account.searchBudgetRefusals()).isGreaterThan(refusals);
+			try (var head = direct.acquire(start + 2); var current = direct.adjacency(head, catalogue, false, true)) {
+				assertThat(head.state().baseRevision()).isEqualTo(start + 1);
+				assertThat(head.state().appliedRevision()).isEqualTo(start + 2);
+				assertThat(head.state().overlays().generationCount()).isOne();
+				assertThat(head.base().summaries().incomingFoldReads).isZero();
+				var plane = head.base().eager(head.base().bindPredicate(catalogue), INCOMING);
+				assertThat(plane.changes).isNull();
+				assertThat(current.lexicalCandidates("-8888-", true)).isNull();
+				assertThat(current.lexicalCandidateBatches("-8888-", true, null)).isNull();
+			}
+			for (boolean finish : List.of(false, true)) {
+				if (finish) {
+					direct.consolidateNowForTest();
+					assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
+					assertThat(direct.publishedStateForTest().overlays()).isNull();
+				}
+				assertSubjects(writer, CATALOGUE, "-8888-", List.of("urn:s:1", "urn:s:2", "urn:s:3", "urn:s:4"));
+				assertSubjects(writer, CATALOGUE, "-8888-lag", List.of("urn:s:3"));
+				assertSubjects(writer, CATALOGUE, "-7773x", List.of("urn:iri:miss"));
+				assertMixedSubjects(reader, true);
+			}
+			assertThat(cursor.applyAsInt(ids)).isOne();
+			assertThat(ids[0]).isEqualTo(other);
+			assertThat(cursor.applyAsInt(ids)).isZero();
+			assertThat(old.size(old.find(recycled))).isEqualTo(2);
+		}
 	}
 
 	// Check the funded access path independently of query strategy pricing.
