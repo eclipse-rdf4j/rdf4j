@@ -182,6 +182,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private volatile boolean committersWaitWhilePaused;
 	private volatile CompletableFuture<Void> startupScheduling;
 	private final LmdbAdjacencyCheckpoint checkpoint;
+	// Read-only performance runs must decline missing or incompatible images before scanning either plane.
+	private final boolean requireRestore = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore");
 	private byte[] closedCheckpoint;
 	private volatile boolean closed;
 	private boolean stopped;
@@ -1489,11 +1491,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
 							+ "snapshotRevision={}, {}", account.repositoryId(), baseRevision,
 							account.memoryUsageSummary());
+					boolean restoreOnly = restoreOnly();
 					index = checkpoint == null ? null
-							: checkpoint.restore(sourceFamily, coverage, baseArenaRegionBytes, this::replayCheckpoint);
+							: checkpoint.restore(sourceFamily, coverage, baseArenaRegionBytes, restoreOnly,
+									this::replayCheckpoint);
 					if (index == null) {
-						if (checkpoint != null && checkpoint.mandatory()) {
-							throw new LmdbAdjacencyBuildUnavailableException("Required routing image unavailable");
+						if (restoreOnly) {
+							if (requireRestore) {
+								logger.warn("Required LMDB adjacency checkpoint unavailable for {}",
+										account.repositoryId());
+							}
+							throw new LmdbAdjacencyBuildUnavailableException(requireRestore
+									? "Required adjacency checkpoint unavailable"
+									: "Required routing image unavailable");
 						}
 						index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 								workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
@@ -2011,7 +2021,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 		@Override
 		public boolean restoreOnly() {
-			return checkpoint != null && checkpoint.mandatory();
+			return requireRestore || checkpoint != null && checkpoint.mandatory();
 		}
 
 		@Override

@@ -138,7 +138,7 @@ final class LmdbAdjacencyCheckpoint {
 
 	/** Invoked on the build worker after pinning both the data revision and the native transaction family. */
 	LmdbInMemoryAdjacencyIndex restore(LmdbAdjacencyBuildTxnFamily source, LmdbAdjacencyCoverage coverage,
-			long regionBytes, Replay replay) throws IOException {
+			long regionBytes, boolean restoreOnly, Replay replay) throws IOException {
 		synchronized (this) {
 			if (startupSeal != StartupSeal.UNUSED || stopping || source.snapshotRevision() != 0
 					|| !coverage.isFull() || journal != null) {
@@ -283,7 +283,7 @@ final class LmdbAdjacencyCheckpoint {
 			}
 			if (rejected instanceof LmdbSnapshotCodec.AdmissionRefusedException
 					|| rejected instanceof LmdbAdjacencyMemoryRefusedException
-					|| rejected instanceof LmdbRoutingResidency.Refused || mandatory()) {
+					|| rejected instanceof LmdbRoutingResidency.Refused || restoreOnly) {
 				synchronized (this) {
 					// Do not replace a potentially much better image with a pressure-limited build.
 					// Preserve only its old seal. Reopening still checks all bytes, including unread ones.
@@ -291,10 +291,13 @@ final class LmdbAdjacencyCheckpoint {
 						startupSeal = StartupSeal.DEFERRED;
 					}
 				}
-				logger.info(mandatory()
-						? "Required LMDB routing restore unavailable for {} after {} ms: phase={}, {}"
-						: "Deferring LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",
-						account.repositoryId(), elapsed(start), work.phase, rejected.toString());
+				String message = restoreOnly
+						? "Deferring required LMDB checkpoint for {} after {} ms: phase={}, {}"
+						: "Deferring LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}";
+				if (mandatory()) {
+					message = "Required LMDB routing restore unavailable for {} after {} ms: phase={}, {}";
+				}
+				logger.info(message, account.repositoryId(), elapsed(start), work.phase, rejected.toString());
 				return null;
 			}
 			logger.info("Discarding LMDB adjacency checkpoint for {} and rebuilding after {} ms: phase={}, {}",

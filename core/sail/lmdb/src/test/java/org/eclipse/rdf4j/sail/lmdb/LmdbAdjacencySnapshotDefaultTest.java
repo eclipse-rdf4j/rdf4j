@@ -43,6 +43,8 @@ import ch.qos.logback.core.read.ListAppender;
 class LmdbAdjacencySnapshotDefaultTest {
 
 	private static final String ENABLED = "rdf4j.lmdb.directAdjacency.snapshot.enabled";
+	private static final String REQUIRE_RESTORE = "rdf4j.lmdb.directAdjacency.snapshot.requireRestore";
+	private static final String OTHER_LAYOUT = "rdf4j.lmdb.adjacency.futureSetting";
 	private static final String WARN_FREE = "rdf4j.query.breaker.warn.free.mb";
 
 	@Test
@@ -52,6 +54,93 @@ class LmdbAdjacencySnapshotDefaultTest {
 		checkOpen(directory, 6, true);
 		assertImage(directory);
 		checkOpen(directory, 0, false);
+	}
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	@ClearSystemProperty(key = REQUIRE_RESTORE)
+	@ClearSystemProperty(key = OTHER_LAYOUT)
+	void requiredRestoreDeclinesIncompatibleImageWithoutScanningOrLosingIt(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		Path payload = directory.toPath().resolve("adjacency.snapshot");
+		Path metadata = directory.toPath().resolve("adjacency.snapshot.meta");
+		var imageKey = LmdbSnapshotFileKey.read(payload);
+		var descriptorKey = LmdbSnapshotFileKey.read(metadata);
+		System.setProperty(REQUIRE_RESTORE, "true");
+		System.setProperty(OTHER_LAYOUT, "changed");
+		try {
+			checkUnavailable(directory);
+		} finally {
+			System.clearProperty(OTHER_LAYOUT);
+		}
+		assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(imageKey);
+		assertThat(LmdbSnapshotFileKey.read(metadata)).isEqualTo(descriptorKey);
+		checkOpen(directory, 0, false);
+	}
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	@SetSystemProperty(key = REQUIRE_RESTORE, value = "true")
+	void requiredRestoreNeverBuildsOnMissingOrDisabledCheckpoint(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkUnavailable(directory);
+		assertNoImage(directory);
+		System.setProperty(ENABLED, "false");
+		checkUnavailable(directory);
+		assertNoImage(directory);
+	}
+
+	@Test
+	@ClearSystemProperty(key = ENABLED)
+	@ClearSystemProperty(key = REQUIRE_RESTORE)
+	@ClearSystemProperty(key = OTHER_LAYOUT)
+	void writesAfterRequiredRestoreMissCannotCertifyTheOldBase(@TempDir File directory) throws Exception {
+		seed(directory);
+		checkOpen(directory, 6, true);
+		System.setProperty(REQUIRE_RESTORE, "true");
+		System.setProperty(OTHER_LAYOUT, "changed");
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isFalse();
+			connection.add(RDF.NIL, RDF.TYPE, RDF.SEQ, RDF.ALT);
+			assertThat(connection.size(RDF.ALT)).isEqualTo(3);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		} finally {
+			repository.shutDown();
+			System.clearProperty(OTHER_LAYOUT);
+		}
+		// The native identities are unchanged, but the revision that sealed the original image is obsolete.
+		var reopened = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var after = new SailRepository(reopened);
+		try (var connection = after.getConnection()) {
+			var direct = reopened.getBackingStore().directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isFalse();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(connection.size(RDF.ALT)).isEqualTo(3);
+			assertThat(connection.hasStatement(RDF.NIL, RDF.TYPE, RDF.SEQ, false, RDF.ALT)).isTrue();
+		} finally {
+			after.shutDown();
+		}
+	}
+
+	private static void checkUnavailable(File directory) throws Exception {
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repository = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repository.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			boolean ready = direct.buildNowForTest();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).as("no incoming or outgoing scan").isZero();
+			assertThat(ready).isFalse();
+			assertThat(direct.snapshotMetrics().buildsStarted).isOne();
+			assertThat(connection.size(RDF.ALT)).isEqualTo(2);
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
 	@Test
