@@ -176,6 +176,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				long pages = base.keyDomain(slot / 4, slot % 4).pageCount();
 				if (origin != slot) {
+					LmdbSnapshotCodec.check(!in.declinePostings());
 					LmdbSnapshotCodec.check(origin >= 0 && origin < slot && origin % 4 == slot % 4
 							&& result.planes[origin] != null && result.planes[origin].pages == pages);
 					result.shareEquivalent(slot, origin);
@@ -263,12 +264,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return;
 		}
 		LmdbSnapshotCodec.check(source >= 0 && source <= slot && source % 4 == slot % 4);
+		LmdbSnapshotCodec.check(!in.declinePostings() || source == slot);
 		var original = source == slot ? null : planes[source];
 		LmdbSnapshotCodec.check(source == slot || original != null && LmdbLexicalChanges.postings(original) != null);
 		try (var index = source == slot ? LmdbCharacterSummary.readSnapshot(in, account)
 				: LmdbLexicalChanges.postings(original).retain()) {
 			long size;
 			if (in.readBoolean()) {
+				LmdbSnapshotCodec.check(!in.declinePostings());
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index);
 				size = p.changes.bytes();
 			} else {

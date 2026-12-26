@@ -936,32 +936,42 @@ class LmdbAdjacencySnapshotTest {
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		Path copy = Files.createDirectory(directory.toPath().resolve("independent"));
+		var projection = LmdbNodePredicateOptions.ALL_PLANES;
+		LmdbSnapshotFiles.Configuration configuration;
 		byte[] digest;
 		try {
 			repo.init();
 			var base = ready(store).applierStateForTest().base();
 			var budget = new LmdbAdjacencyMemoryAccount(256L << 20);
-			digest = new LmdbSnapshotFiles(copy, budget).save(base, new byte[32]);
+			configuration = LmdbSnapshotFiles.configuration(store.getBackingStore().valueStore().cleanupStoreIdentity(),
+					projection);
+			var writer = new LmdbSnapshotFiles(directory.toPath(), budget).bindFiles(configuration);
+			digest = new LmdbSnapshotFiles(copy, budget).save(base, writer.scoped());
 			assertThat(budget.totalChargedBytes()).isZero();
 		} finally {
 			repo.shutDown();
 		}
 		var probe = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var files = new LmdbSnapshotFiles(copy, probe);
-		try (var loaded = files.load(digest, new byte[32], 0, LmdbAdjacencyCoverage.full(), 1L << 20,
-				LmdbNodePredicateOptions.ALL_PLANES)) {
+		var current = new LmdbSnapshotFiles(directory.toPath(), probe).bindFiles(configuration);
+		try (var loaded = files.load(digest, current, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+				projection, new LmdbSnapshotFiles.Work())) {
 			assertThat(loaded.csfBase().totalQuadCount(0)).isEqualTo(12291);
 		}
 		assertThat(probe.totalChargedBytes()).isZero();
 		assertThat(probe.highWaterBytes()).isGreaterThan(6L << 20);
 		var tight = new LmdbAdjacencyMemoryAccount(probe.highWaterBytes() - 1);
 		var attempt = new LmdbSnapshotFiles(copy, tight);
+		// Rebind to the same native pair. An opaque fingerprint would decline a new limit before decoding.
+		var reduced = new LmdbSnapshotFiles(directory.toPath(), tight).bindFiles(configuration);
+		var work = new LmdbSnapshotFiles.Work();
 		assertThatThrownBy(() -> {
-			try (var loaded = attempt.load(digest, new byte[32], 0, LmdbAdjacencyCoverage.full(), 1L << 20,
-					LmdbNodePredicateOptions.ALL_PLANES)) {
+			try (var loaded = attempt.load(digest, reduced, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					projection, work)) {
 				throw new AssertionError("insufficient budget was accepted");
 			}
 		}).isInstanceOfAny(IOException.class, LmdbAdjacencyMemoryRefusedException.class);
+		assertThat(work.phase).isEqualTo("decode");
 		assertThat(tight.refusedCount()).isPositive();
 		assertThat(tight.totalChargedBytes()).isZero();
 	}

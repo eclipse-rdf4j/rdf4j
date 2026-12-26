@@ -70,7 +70,11 @@ final class LmdbCharacterSummary implements AutoCloseable {
 		}
 		out.writeBoolean(trigrams != null);
 		if (trigrams != null) {
-			trigrams.writeSnapshot(out);
+			if (out.postings == null) {
+				trigrams.writeSnapshot(out);
+			} else {
+				out.postings.write(trigrams::writeSnapshot);
+			}
 		}
 	}
 
@@ -89,7 +93,13 @@ final class LmdbCharacterSummary implements AutoCloseable {
 				result.sums[i] = in.readLong();
 			}
 			if (in.readBoolean()) {
-				result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
+				if (in.postings == null) {
+					result.trigrams = LmdbTrigramIndex.readSnapshot(in, account);
+				} else if (in.declinePostings()) {
+					in.postings.skip();
+				} else {
+					in.postings.read(section -> result.trigrams = LmdbTrigramIndex.readSnapshot(section, account));
+				}
 			}
 			return result;
 		} catch (IOException | RuntimeException | Error failure) {

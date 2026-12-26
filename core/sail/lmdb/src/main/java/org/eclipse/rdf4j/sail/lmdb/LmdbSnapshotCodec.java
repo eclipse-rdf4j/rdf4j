@@ -65,7 +65,15 @@ final class LmdbSnapshotCodec {
 	}
 
 	// A live allocation refusal says nothing about the validity of the sealed image.
-	static final class LexicalHeapRefusedException extends IOException {
+	static class AdmissionRefusedException extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		private AdmissionRefusedException(String message) {
+			super(message);
+		}
+	}
+
+	static final class LexicalHeapRefusedException extends AdmissionRefusedException {
 		private static final long serialVersionUID = 1L;
 
 		private LexicalHeapRefusedException() {
@@ -87,7 +95,7 @@ final class LmdbSnapshotCodec {
 		check(size >= 0 && (kind == MemoryKind.BASE || LmdbAdjacencyMemoryAccount.fitsHeap(size)));
 		var result = account.tryCharge(kind, size);
 		if (result == null) {
-			throw new IOException("insufficient adjacency budget to load checkpoint");
+			throw new AdmissionRefusedException("insufficient adjacency budget to load checkpoint");
 		}
 		return result;
 	}

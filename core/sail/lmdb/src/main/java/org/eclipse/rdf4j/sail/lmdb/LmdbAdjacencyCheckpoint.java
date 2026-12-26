@@ -113,6 +113,7 @@ final class LmdbAdjacencyCheckpoint {
 			var digest = Arrays.copyOf(seal, 32);
 			files.loadJournal(Arrays.copyOfRange(seal, 32, 64), suffix);
 			int replayBytes = suffix.size();
+			work.hasReplay = replayBytes > 0;
 			long imageStart = System.nanoTime();
 			index = files.load(digest, configuration, 0, coverage, regionBytes, projection, work);
 			long imageNanos = System.nanoTime() - imageStart;
@@ -208,7 +209,8 @@ final class LmdbAdjacencyCheckpoint {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new IOException("Interrupted while restoring LMDB adjacency checkpoint", rejected);
 			}
-			if (rejected instanceof LmdbSnapshotCodec.LexicalHeapRefusedException) {
+			if (rejected instanceof LmdbSnapshotCodec.AdmissionRefusedException
+					|| rejected instanceof LmdbAdjacencyMemoryRefusedException) {
 				synchronized (this) {
 					// Do not replace a potentially much better image with a pressure-limited build.
 					// Preserve only its old seal. Reopening still checks all bytes, including unread ones.

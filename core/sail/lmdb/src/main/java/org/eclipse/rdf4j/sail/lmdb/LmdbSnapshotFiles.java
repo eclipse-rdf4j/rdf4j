@@ -48,7 +48,10 @@ final class LmdbSnapshotFiles {
 	private static final int HASH = 32;
 	private static final int MAX_HASH_BYTES = 4 << 20;
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
-	private static final int FORMAT = 3;
+	private static final int LEGACY_FORMAT = 3;
+	private static final int FORMAT = 4;
+	// Change only when the posting codec changes independently of its enclosing section or facts.
+	private static final int POSTING_VERSION = 1;
 	private static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.
@@ -124,9 +127,10 @@ final class LmdbSnapshotFiles {
 				LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb")).toString(),
 				LmdbSnapshotFileKey.read(root.resolve("values/data.mdb")).toString() };
 		byte[] scoped = bind(configuration.scoped(), inputs);
-		return new Configuration(scoped, configuration.legacy() == configuration.scoped()
+		byte[] legacy = configuration.legacy() == configuration.scoped()
 				? scoped
-				: bind(configuration.legacy(), inputs));
+				: bind(configuration.legacy(), inputs);
+		return new Configuration(scoped, legacy, new WriterBinding(configuration.scoped(), inputs));
 	}
 
 	private static byte[] bind(byte[] configuration, String[] inputs) {
@@ -183,9 +187,29 @@ final class LmdbSnapshotFiles {
 
 	// Only scoped is written. Older format-3 descriptors with an explicit worker count can still match
 	// the exact original fingerprint. Neither candidate replaces the native seal or live admission.
-	record Configuration(byte[] scoped, byte[] legacy) {
-		private boolean accepts(byte[] stored) {
-			return MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
+	private record WriterBinding(byte[] scoped, String[] inputs) {
+		byte[] atLimit(long writerMaxBytes) {
+			// Only the authenticated writer's original setting is substituted, solely for comparison.
+			// The live account, heap, reserve, projection and file identities never come from the image.
+			String[] original = inputs.clone();
+			original[0] = Long.toString(writerMaxBytes);
+			return bind(scoped, original);
+		}
+	}
+
+	record Configuration(byte[] scoped, byte[] legacy, WriterBinding writer) {
+		private Configuration(byte[] scoped, byte[] legacy) {
+			this(scoped, legacy, null);
+		}
+
+		private boolean accepts(byte[] stored, long writerMaxBytes, long liveMaxBytes) {
+			if (writerMaxBytes == liveMaxBytes) {
+				return MessageDigest.isEqual(stored, scoped) || MessageDigest.isEqual(stored, legacy);
+			}
+			// More headroom must permit a fresh build to recover coverage the smaller writer omitted.
+			// Format 3 and opaque low-level fingerprints have no independently verifiable budget.
+			return writer != null && writerMaxBytes > liveMaxBytes
+					&& MessageDigest.isEqual(stored, writer.atLimit(writerMaxBytes));
 		}
 	}
 
@@ -243,6 +267,7 @@ final class LmdbSnapshotFiles {
 	// Private to one attempt. Lengths include framing and alignment, independent of OS cache hits.
 	static final class Work {
 		String phase = "journal";
+		boolean hasReplay;
 		long descriptorBytes;
 		long payloadBytes;
 	}
@@ -266,8 +291,12 @@ final class LmdbSnapshotFiles {
 				var output = new LmdbSnapshotOutput(frames, buffer);
 				output.writeLong(Role.DESCRIPTOR.marker);
 				output.writeInt(FORMAT);
+				output.writeLong(account.maxBytes());
 				output.write(configuration);
-				LmdbSnapshotCodec.write(base, output);
+				try (var postings = new LmdbSnapshotSection.Writer(output, account, POSTING_VERSION)) {
+					output.postings = postings;
+					LmdbSnapshotCodec.write(base, output);
+				}
 				digest = frames.finish();
 				buffer.flush();
 				data.force(true);
@@ -313,11 +342,14 @@ final class LmdbSnapshotFiles {
 				work.phase = "descriptor";
 				var frames = new FrameReader(meta, expected);
 				var input = new LmdbSnapshotInput(frames, data);
-				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker && input.readInt() == FORMAT);
+				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker);
+				int format = input.readInt();
+				LmdbSnapshotCodec.check(format == FORMAT || format == LEGACY_FORMAT);
+				long writerMaxBytes = format == FORMAT ? input.readLong() : account.maxBytes();
 				var stored = input.readNBytes(HASH);
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
-				LmdbSnapshotCodec.check(configuration.accepts(stored));
+				LmdbSnapshotCodec.check(configuration.accepts(stored, writerMaxBytes, account.maxBytes()));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
 				var padding = ByteBuffer.allocate(HEADER - Long.BYTES);
@@ -326,7 +358,13 @@ final class LmdbSnapshotFiles {
 					LmdbSnapshotCodec.check(value == 0);
 				}
 				work.phase = "decode";
-				result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
+				try (var postings = format == FORMAT
+						? new LmdbSnapshotSection.Reader(input, account, POSTING_VERSION)
+						: null) {
+					input.postings = postings;
+					LmdbSnapshotCodec.check(!input.declinePostings() || !work.hasReplay);
+					result = LmdbSnapshotCodec.read(input, revision, coverage, account, regionBytes, projection);
+				}
 				// The codec requires exact EOF on both streams, including the authenticated frame directory.
 				work.descriptorBytes = frames.size;
 				work.payloadBytes = data.position();

@@ -20,6 +20,9 @@ import java.util.Arrays;
 
 /** Immutable lexical slabs share the same payload file as the primary and projection CSF. */
 final class LmdbSnapshotOutput extends DataOutputStream {
+	LmdbSnapshotSection.Writer postings;
+	MessageDigest sectionDigest;
+	private long sectionBytes;
 	private final OutputStream payload;
 	private final MessageDigest digest = LmdbSnapshotCodec.sha256();
 	private final byte[] scratch = new byte[65536];
@@ -41,9 +44,19 @@ final class LmdbSnapshotOutput extends DataOutputStream {
 			int count = (int) Math.min(scratch.length, data.byteSize() - i);
 			MemorySegment.copy(data, i, target, 0, count);
 			digest.update(scratch, 0, count);
+			if (sectionDigest != null) {
+				sectionDigest.update(scratch, 0, count);
+			}
 			payload.write(scratch, 0, count);
 			bytes = Math.addExact(bytes, count);
 		}
+	}
+
+	void finishSection(LmdbSnapshotOutput target) throws IOException {
+		LmdbSnapshotCodec.check(bytes == 0);
+		target.writeLong(sectionBytes);
+		target.write(sectionDigest.digest());
+		sectionBytes = 0;
 	}
 
 	void finishExtent() throws IOException {
@@ -51,6 +64,10 @@ final class LmdbSnapshotOutput extends DataOutputStream {
 		Arrays.fill(scratch, 0, pad, (byte) 0);
 		payload.write(scratch, 0, pad);
 		digest.update(scratch, 0, pad);
+		if (sectionDigest != null) {
+			sectionDigest.update(scratch, 0, pad);
+			sectionBytes = Math.addExact(sectionBytes, (long) bytes + pad);
+		}
 		writeInt(bytes);
 		write(digest.digest());
 		bytes = 0;

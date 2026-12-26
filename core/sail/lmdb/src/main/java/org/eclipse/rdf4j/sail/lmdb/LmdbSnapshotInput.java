@@ -27,6 +27,13 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
  */
 @InternalUseOnly
 public final class LmdbSnapshotInput extends DataInputStream {
+	LmdbSnapshotSection.Reader postings;
+
+	boolean declinePostings() {
+		return postings != null && !postings.supported();
+	}
+
+	MessageDigest sectionDigest;
 	private final FileChannel payload;
 
 	LmdbSnapshotInput(InputStream verified, FileChannel payload) {
@@ -41,6 +48,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	}
 
 	MemorySegment map(Arena arena, int size) throws IOException {
+		LmdbSnapshotCodec.checkCancelled();
 		LmdbSnapshotCodec.check(size > 0 && size == readInt());
 		byte[] expected = new byte[32];
 		readFully(expected);
@@ -48,15 +56,19 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		int length = LmdbSnapshotCodec.aligned(size);
 		LmdbSnapshotCodec.check(length <= payload.size() - offset);
 		var extent = payload.map(FileChannel.MapMode.READ_ONLY, offset, length, arena);
-		payload.position(offset + length);
 		var digest = LmdbSnapshotCodec.sha256();
 		for (int i = 0; i < length; i += 1 << 20) {
 			LmdbSnapshotCodec.checkCancelled();
 			var chunk = extent.asSlice(i, Math.min(1 << 20, length - i));
 			chunk.load();
 			digest.update(chunk.asByteBuffer());
+			if (sectionDigest != null) {
+				sectionDigest.update(chunk.asByteBuffer());
+			}
 		}
 		LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
+		LmdbSnapshotCodec.checkCancelled();
+		payload.position(offset + length);
 		return extent.asSlice(0, size);
 	}
 
