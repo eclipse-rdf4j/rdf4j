@@ -22,6 +22,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -82,6 +83,41 @@ class LmdbSharedPostingRepairTest {
 		assertEquals(replacement, LmdbSnapshotFileKey.read(side));
 		assertEquals(key, LmdbSnapshotFileKey.read(main));
 		assertEquals(info, LmdbSnapshotFileKey.read(descriptor));
+	}
+
+	@Test
+	void splitsOneLargeOwnerAtLogicalRootBoundaries() throws Exception {
+		seed();
+		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * (N + 3), 4);
+		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		int limit = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
+		var started = new CountDownLatch(Math.min(2, limit));
+		var release = new CountDownLatch(1);
+		var store = LmdbRestoredLexicalBuildTest.gated(dir, LmdbPostingSectionTest.config(true), started, release);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			try {
+				assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertTrue(started.await(10, TimeUnit.SECONDS), "split a single shared posting owner");
+				assertEquals(2L * (N + 3), connection.size());
+			} finally {
+				release.countDown();
+			}
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			assertTrue(base.lexicalDiagnostics().contains("postingRepairKeys=" + (N + 2) + ","),
+					base.lexicalDiagnostics());
+			var side = dir.toPath().resolve("adjacency.snapshot.postings");
+			assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(side), 30, TimeUnit.SECONDS));
+		} finally {
+			release.countDown();
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		verify(false);
 	}
 
 	private record Footprint(long pageBytes, long ownerBytes) {

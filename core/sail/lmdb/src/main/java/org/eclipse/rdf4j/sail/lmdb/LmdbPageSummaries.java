@@ -22,7 +22,6 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -197,15 +196,34 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Repair against the exact restored geometry. Keep the published planes intact while old readers or a fold
 	// may still be borrowing them. Only the incoming object IDs of the originally indexed predicates are read.
-	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbLexicalAccumulator worker,
-			BooleanSupplier current) throws IOException {
+	boolean recoverPostings(LmdbInMemoryAdjacencyIndex base, LmdbPostingRepair repair) throws IOException {
 		var table = create(base.predicateCatalog().size(), account);
 		if (table == null) {
 			return false;
 		}
 		boolean published = false;
 		try {
-			long[] scratch = new long[IRI_WORDS];
+			// Allocate only the original owners. Borrowers may have different page boundaries.
+			for (int slot = 0; slot < planes.length; slot++) {
+				if (!postingOwner(slot) || !planes[slot].characters.needsPostings()) {
+					continue;
+				}
+				var source = planes[slot];
+				if (LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.known != source.pages || !repair.current()) {
+					return false;
+				}
+				var target = table.allocate(slot, source.pages);
+				if (target == null) {
+					return false;
+				}
+				target.characters = source.characters.copyForPostingRepair(account);
+				if (target.characters == null || !repair.add(base.keyDomain(slot / 4, slot % 4), target.characters)) {
+					return false;
+				}
+			}
+			if (!repair.finish()) {
+				return false;
+			}
 			boolean recovered = false;
 			for (int slot = 0; slot < planes.length; slot++) {
 				Plane source = planes[slot];
@@ -220,12 +238,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 					table.shareEquivalent(slot, source.firstSlot);
 					continue;
 				}
-				if (table.mustStop(worker) || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
-						|| source.known != source.pages || !current.getAsBoolean()) {
+				if (table.refused || LmdbAdjacencyPlane.isOutgoing(slot % 4) || source.changes != null
+						|| source.known != source.pages || !repair.current()) {
 					return false;
 				}
 				var domain = base.keyDomain(slot / 4, slot % 4);
-				var target = table.allocate(slot, source.pages);
+				var target = source.sharesCharacters() ? table.allocate(slot, source.pages) : table.planes[slot];
 				if (target == null) {
 					return false;
 				}
@@ -239,8 +257,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 					target.retainCharacters(table.planes[owner], owner);
 				} else {
-					target.characters = source.characters.rebuildPostings(account, domain, worker);
-					if (target.characters == null) {
+					if (target.characters == null || !target.characters.hasTrigrams()) {
 						return false;
 					}
 					retained = target.characters.bytes();
@@ -254,13 +271,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				target.bytes += retained;
 				table.bytes += retained;
-				table.new Merger(target, domain, worker, scratch).copy(source, 0, 0, source.pages);
-				if (table.mustStop(worker) || target.known != source.known || target.runPages != source.runPages) {
+				// Identity copy of complete pages never needs a dictionary reader or gap scratch.
+				table.new Merger(target, domain, null, null).copy(source, 0, 0, source.pages);
+				if (table.refused || target.known != source.known || target.runPages != source.runPages) {
 					return false;
 				}
 				recovered = true;
 			}
-			if (!recovered || table.mustStop(worker) || base.summaries() != this || !current.getAsBoolean()) {
+			if (!recovered || table.refused || base.summaries() != this || !repair.current()) {
 				return false;
 			}
 			table.replaced = this;

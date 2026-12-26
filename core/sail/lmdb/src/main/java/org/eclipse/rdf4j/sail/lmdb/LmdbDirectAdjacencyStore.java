@@ -2160,20 +2160,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 							return status;
 						}
 					}
+					if (repairPostings) {
+						String status = LmdbPostingRepair.rebuild(base, snapshot, account,
+								() -> log.headRevision() == revision && checkpoint.needsPostings(base));
+						if (status != null) {
+							return status;
+						}
+						continue;
+					}
 					try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS,
 							LmdbLexicalAccumulator.WORKER_BYTES + 1024);
 							var worker = scratch == null ? null : snapshot.openWorker(thread::isInterrupted)) {
 						if (worker != null) {
-							if (repairPostings) {
-								boolean ready = base.summaries()
-										.recoverPostings(base, worker,
-												() -> log.headRevision() == revision && checkpoint.needsPostings(base));
-								long keys = worker.dictionaryReads() + worker.inlineReads() + worker.repeats();
-								return (ready ? "ready" : "partial") + ", postingRepairKeys=" + keys
-										+ ", postingRepairReads=" + worker.dictionaryReads()
-										+ ", postingRepairSeeks=" + worker.seeks()
-										+ ", postingRepairAdvances=" + worker.advances();
-							}
 							base.completeSummaries(worker, account);
 							if (!worker.unavailable()) {
 								return base.lacksSummaries() ? "partial" : "ready";

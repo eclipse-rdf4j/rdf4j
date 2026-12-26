@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -166,6 +167,44 @@ class LmdbAliasPostingRecoveryTest {
 		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
 	}
 
+	@Test
+	void repairsIndependentOwnersConcurrentlyWithoutDuplicatingAliases() throws Exception {
+		writeEarlierPostings();
+		System.setProperty("rdf4j.lmdb.adjacency.lexicalWorkers", "2");
+		int limit = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
+		var started = new CountDownLatch(Math.min(2, limit));
+		var release = new CountDownLatch(1);
+		var store = LmdbRestoredLexicalBuildTest.gated(dir, config(true), started, release);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			try {
+				assertTrue(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertTrue(started.await(10, TimeUnit.SECONDS), "one live reader per independent posting owner");
+				assertEquals(4L * N + 4, c.size());
+			} finally {
+				release.countDown();
+			}
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertTrue(base.lexicalDiagnostics().contains("postingRepairKeys=" + (2L * N) + ","),
+					base.lexicalDiagnostics());
+			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
+			var values = store.getBackingStore().valueStore();
+			assertSame(incoming(base, values, "urn:label").characters, incoming(base, values, "urn:alias").characters);
+			assertTrue(incoming(base, values, "urn:independent").characters.hasTrigrams());
+			assertAnswers(c, OLD);
+			var side = dir.toPath().resolve("adjacency.snapshot.postings");
+			assertTrue(ApplierStepping.awaitCondition(() -> Files.isRegularFile(side), 30, TimeUnit.SECONDS));
+		} finally {
+			release.countDown();
+			repo.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+		openShared(false);
+	}
+
 	private void openShared(boolean recycle) throws Exception {
 		var store = new LmdbStore(dir, config(true));
 		var repo = new SailRepository(store);
@@ -244,6 +283,10 @@ class LmdbAliasPostingRecoveryTest {
 	}
 
 	private static void assertAnswers(RepositoryConnection c) {
+		assertAnswers(c, NEW);
+	}
+
+	private static void assertAnswers(RepositoryConnection c, String present) {
 		assertEquals(4L * N + 4, c.size());
 		try (var r = c
 				.prepareTupleQuery(
@@ -257,7 +300,7 @@ class LmdbAliasPostingRecoveryTest {
 				String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + iri + "> ?v FILTER(CONTAINS(STR(?v), '" + needle
 						+ "')) }";
 				try (var r = c.prepareTupleQuery(query).evaluate()) {
-					assertEquals(needle.equals(OLD) ? "0" : "1", r.next().getValue("n").stringValue());
+					assertEquals(needle.equals(present) ? "1" : "0", r.next().getValue("n").stringValue());
 					assertFalse(r.hasNext());
 				}
 			}
