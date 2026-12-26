@@ -386,23 +386,45 @@ public final class LmdbNativeExpressionCompiler {
 		if (store == null || store.getFormat() == null || store.getFormat().isLegacy()) {
 			return null;
 		}
-		var constant = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(
-				reverse ? math.getLeftArg() : math.getRightArg());
-		if (constant == null || constant.bitLength() > 62) {
+		ValueExpr term = reverse ? math.getLeftArg() : math.getRightArg();
+		BigInteger coefficient;
+		int scale;
+		if (LmdbNativeScalarExpressionCompiler.constantOperand(term) instanceof Literal literal
+				&& literal.getCoreDatatype() == CoreDatatype.XSD.DECIMAL) {
+			if (QueryOperands.validatedNumericOperand(literal, CoreDatatype.XSD.DECIMAL) == null) {
+				return null;
+			}
+			try {
+				var decimal = QueryOperands.decimalValue(literal);
+				// The compact decimal encoding supports scales 0..4. Preserve trailing zeros, even at zero.
+				scale = decimal.scale();
+				if (scale < 0 || scale > 4) {
+					return null;
+				}
+				coefficient = decimal.unscaledValue();
+			} catch (NumberFormatException malformed) {
+				return null;
+			}
+		} else {
+			scale = AggState.INTEGER_SCALE;
+			coefficient = LmdbNativeScalarExpressionCompiler.exactIntegerConstant(term);
+		}
+		if (coefficient == null || coefficient.bitLength() > 62) {
 			return null;
 		}
-		long addend = constant.longValueExact();
+		long addend = coefficient.longValueExact();
+		long factor = scale <= 0 ? 1L : BigInteger.TEN.pow(scale).longValueExact();
 		boolean ordered = store.getFormat().usesOrderedNumericIds();
-		// Integer promotion is exact and both endpoints of the sum must fit the store's contiguous inline range.
-		if (Values.packCompactExact(addend, AggState.INTEGER_SCALE, ordered) == 0L
-				|| Values.packCompactExact(addend + Integer.MAX_VALUE, AggState.INTEGER_SCALE, ordered) == 0L) {
+		// The largest scaled length is below 2^45. Check both endpoints against the continuous inline range.
+		if (Values.packCompactExact(addend, scale, ordered) == 0L
+				|| Values.packCompactExact(addend + Integer.MAX_VALUE * factor, scale, ordered) == 0L) {
 			return null;
 		}
 		CompiledLength length = compileLength(call);
 		return length == null ? null : new LmdbNativeCompiledInlineId(length.requiredMask(), true, row -> {
 			long count = length.evaluator().eval(row, Long.MAX_VALUE);
 			return count < 0 ? NativeLmdbQuerySource.UNKNOWN_ID
-					: Values.packCompactExact(count + addend, AggState.INTEGER_SCALE, ordered);
+					: Values.packCompactExact(count * factor + addend, scale, ordered);
 		}, plan);
 	}
 

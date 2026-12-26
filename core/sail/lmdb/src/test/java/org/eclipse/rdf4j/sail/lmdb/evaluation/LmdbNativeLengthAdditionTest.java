@@ -16,6 +16,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -71,22 +72,49 @@ class LmdbNativeLengthAdditionTest {
 						assertThat(compiled).isNull();
 						continue;
 					}
-					assertThat(compiled).isNotNull();
-					var worker = compiled.bindForWorker(new NativeScalarPlan.WorkerContext(source,
-							source.nativeValueCodec(), null));
-					assertThat(worker).isNotNull();
-					long input = store.getFormat().tryInline(vf.createLiteral("abc"));
-					long expected = store.getFormat()
-							.tryInline(vf.createLiteral(Long.toString(increment + 3), XSD.INTEGER));
-					assertThat(expected).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
-					LmdbNativeSlotReader reader = slot -> input;
-					assertThat(compiled.id(reader)).isEqualTo(expected);
-					assertThat(worker.id(reader)).isEqualTo(expected);
+					checkPackedSum(source, store, compiled,
+							vf.createLiteral(Long.toString(increment + 3), XSD.INTEGER));
+				}
+				long minimum = -(1L << 47);
+				long lastSafe = (1L << 47) - 1L - Integer.MAX_VALUE * 10_000L;
+				for (long coefficient : List.of(minimum - 1L, minimum, lastSafe, lastSafe + 1L)) {
+					var value = BigDecimal.valueOf(coefficient, 4);
+					var length = new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(Var.of("value")));
+					var constant = new ValueConstant(vf.createLiteral(value));
+					var sum = new MathExpr(constant, length, MathExpr.MathOp.PLUS);
+					var compiled = LmdbNativeExpressionCompiler.compileInlineId(sum, source, name -> 0, true);
+					if (!config.getInlineLiterals() || coefficient < minimum || coefficient > lastSafe) {
+						assertThat(compiled).isNull();
+						continue;
+					}
+					checkPackedSum(source, store, compiled,
+							vf.createLiteral(value.add(BigDecimal.valueOf(3))));
+				}
+				for (var literal : List.of(vf.createLiteral("1.00000", XSD.DECIMAL),
+						vf.createLiteral("invalid", XSD.DECIMAL), vf.createLiteral(-0.0d))) {
+					var length = new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(Var.of("value")));
+					var sum = new MathExpr(length, new ValueConstant(literal), MathExpr.MathOp.PLUS);
+					assertThat(LmdbNativeExpressionCompiler.compileInlineId(sum, source, name -> 0, true)).isNull();
 				}
 			} finally {
 				store.close();
 			}
 		}
+	}
+
+	private static void checkPackedSum(NativeLmdbQuerySource source, ValueStore store,
+			LmdbNativeCompiledInlineId compiled,
+			Literal result) {
+		assertThat(compiled).isNotNull();
+		var worker = compiled
+				.bindForWorker(new NativeScalarPlan.WorkerContext(source, source.nativeValueCodec(), null));
+		assertThat(worker).isNotNull();
+		long input = store.getFormat().tryInline(SimpleValueFactory.getInstance().createLiteral("abc"));
+		long expected = store.getFormat().tryInline(result);
+		assertThat(expected).isNotEqualTo(NativeLmdbQuerySource.UNKNOWN_ID);
+		LmdbNativeSlotReader reader = slot -> input;
+		assertThat(compiled.id(reader)).isEqualTo(expected);
+		assertThat(worker.id(reader)).isEqualTo(expected);
 	}
 
 	@Test
@@ -129,8 +157,10 @@ class LmdbNativeLengthAdditionTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (var predicate : List.of(label, blank)) {
-				for (long increment : List.of(1L, (long) Integer.MAX_VALUE, LAST_SAFE, MINIMUM)) {
-					String expression = increment == 1L ? "STRLEN(STR(?o)) + 1" : increment + " + STRLEN(STR(?o))";
+				for (String increment : List.of("1.2500", "-8.00", "-0.000", "1", "2147483647",
+						Long.toString(LAST_SAFE), Long.toString(MINIMUM))) {
+					String expression = increment.startsWith("1") ? "STRLEN(STR(?o)) + " + increment
+							: increment + " + STRLEN(STR(?o))";
 					String query = "SELECT (" + expression + " AS ?n) WHERE { ?s <" + predicate.stringValue()
 							+ "> ?o } OFFSET 95 LIMIT 4";
 					var prepared = (SailTupleQuery) actual.prepareTupleQuery(query);
@@ -141,8 +171,9 @@ class LmdbNativeLengthAdditionTest {
 							if (predicate.equals(blank)) {
 								assertThat(binding.hasBinding("n")).isFalse();
 							} else {
-								assertThat(binding.getValue("n")).isEqualTo(vf.createLiteral(
-										Long.toString(increment + 8), XSD.INTEGER));
+								var sum = new BigDecimal(increment).add(BigDecimal.valueOf(8));
+								assertThat(binding.getValue("n")).isEqualTo(vf.createLiteral(sum.toPlainString(),
+										increment.contains(".") ? XSD.DECIMAL : XSD.INTEGER));
 							}
 						});
 						assertThat(QueryResults.asList(result)).containsExactlyElementsOf(expected);
@@ -157,7 +188,7 @@ class LmdbNativeLengthAdditionTest {
 				}
 			}
 			for (String constant : List.of(Long.toString(LAST_SAFE + 1), Long.toString(MAXIMUM - 7),
-					"9223372036854775807", "1.25")) {
+					"9223372036854775807", "1.25", "1.25000", "14073748835.5320")) {
 				String query = "SELECT (STRLEN(STR(?o)) + " + constant
 						+ " AS ?n) WHERE { ?s <urn:label> ?o } OFFSET 127 LIMIT 4";
 				try (var rows = generic.prepareTupleQuery(query).evaluate();
@@ -166,6 +197,25 @@ class LmdbNativeLengthAdditionTest {
 					assertThat(expected).hasSize(1);
 					assertThat(((Literal) expected.getFirst().getValue("n")).getDatatype())
 							.isEqualTo(constant.contains(".") ? XSD.DECIMAL : XSD.INTEGER);
+					assertThat(QueryResults.asList(result)).containsExactlyElementsOf(expected);
+				}
+			}
+			for (String constant : List.of("-8.00", "1.2500")) {
+				String spelling = constant.equals("-8.00") ? "0.00" : "9.2500";
+				String shorter = constant.equals("-8.00") ? "0.0" : "9.25";
+				String query = "SELECT ?n (STR(?n) AS ?text) (sameTerm(?n, " + spelling + ") AS ?same) "
+						+ "(sameTerm(?n, " + shorter + ") AS ?other) (COUNT(*) AS ?count) WHERE { "
+						+ "{ SELECT (" + constant + " + STRLEN(STR(?o)) AS ?n) WHERE { ?s <urn:label> ?o } "
+						+ "OFFSET 95 LIMIT 4 } } GROUP BY ?n";
+				try (var rows = generic.prepareTupleQuery(query).evaluate();
+						var result = actual.prepareTupleQuery(query).evaluate()) {
+					var expected = QueryResults.asList(rows);
+					assertThat(expected).hasSize(1);
+					var row = expected.getFirst();
+					assertThat(row.getValue("text").stringValue()).isEqualTo(spelling);
+					assertThat(row.getValue("same")).isEqualTo(vf.createLiteral(true));
+					assertThat(row.getValue("other")).isEqualTo(vf.createLiteral(false));
+					assertThat(row.getValue("count").stringValue()).isEqualTo("4");
 					assertThat(QueryResults.asList(result)).containsExactlyElementsOf(expected);
 				}
 			}
