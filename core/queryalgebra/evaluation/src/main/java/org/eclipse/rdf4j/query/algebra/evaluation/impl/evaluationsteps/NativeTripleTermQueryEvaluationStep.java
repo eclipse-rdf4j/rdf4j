@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -22,6 +23,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -34,6 +36,7 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 	private final Var objVar;
 	private final Var subjVar;
 	private final NativeTripleTermSource tripleSource;
+	private final Runnable validateStatementTerm;
 	private final QueryEvaluationContext context;
 	/** A variable used for two components matches only triple terms in which these are equal. */
 	private final boolean predicateIsSubject;
@@ -47,6 +50,9 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		this.objVar = objVar;
 		this.subjVar = subjVar;
 		this.tripleSource = tripleSource;
+		this.validateStatementTerm = tripleSource instanceof NativeTripleTermSource.StatementObjectTerms source
+				? source.statementObjectTermValidator()
+				: null;
 		this.context = context;
 		this.predicateIsSubject = isSameVariable(predVar, subjVar);
 		this.objectIsSubject = isSameVariable(objVar, subjVar);
@@ -57,38 +63,31 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		return one.getName() != null && one.getName().equals(other.getName());
 	}
 
+	QueryEvaluationStep withStatementObject(StatementPatternQueryEvaluationStep scan, StatementPattern statement) {
+		// A matching variable name alone cannot establish that the prepared scan read this source.
+		if (extVar == null || extVar.hasValue() || extVar.getName() == null
+				|| validateStatementTerm == null
+				|| !scan.producesObject(statement, tripleSource, extVar.getName())) {
+			return null;
+		}
+		return bindings -> evaluate(bindings, true);
+	}
+
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, false);
+	}
+
+	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, boolean witnessed) {
 		final Value subjValue = StrictEvaluationStrategy.getVarValue(subjVar, bindings);
 		final Value predValue = StrictEvaluationStrategy.getVarValue(predVar, bindings);
 		final Value objValue = StrictEvaluationStrategy.getVarValue(objVar, bindings);
 		final Value extValue = StrictEvaluationStrategy.getVarValue(extVar, bindings);
 
-		// RDF 1.2 ReifiedTripleRef evaluation (extends TripleRef):
-		// ReifiedTripleRef = TripleRef + reification statement lookup
-		//
-		// case1: when we have a binding for extVar (can be Resource reifier or TripleTerm value)
-		// case2: when extVar is unbound - need to find all matching patterns
-		//
-		// This handles the complete ReifiedTriple pattern which includes:
-		// - Base TripleRef functionality: Direct triple term lookup <<( s p o )>>
-		// - Additional reification lookup: Find reifiers that reify the triple term
-		// and their associated rdf:reifies statements
-		//
-		// Process:
-		// 1. Look up triple terms matching the s/p/o pattern from tripleSource
-		// 2. Filter based on bound variables (subjVar, predVar, objVar, extVar)
-		// 3. For each matching triple term:
-		// - Bind the component variables (s, p, o)
-		// - Bind extVar to either the TripleTerm or associated reifier Resource
-		// 4. Generate bindings for both:
-		// - Direct triple term references
-		// - Reification statements (reifier rdf:reifies tripleTerm)
-		//
-		// The extVar can be bound to:
-		// - TripleTerm values: For direct triple term object/subject usage
-		// - Resource reifiers: For reification statement patterns
-		if (extValue != null && !(extValue instanceof Resource) && !(extValue instanceof TripleTerm)) {
+		// Evaluates a TripleRef or a ReifiedTripleRef. extVar stands for the triple term itself. The rdf:reifies
+		// statement that links a reifier to the triple term is a separate statement pattern, so no reifier is
+		// looked up here. Nothing can match if extVar is already bound to a value that is not a triple term.
+		if (extValue != null && !(extValue instanceof TripleTerm) && !(extValue instanceof Resource)) {
 			return EMPTY_ITERATION;
 		}
 
@@ -97,29 +96,35 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 			return EMPTY_ITERATION;
 		}
 
-		// in case the
-		CloseableIteration<? extends TripleTerm> sourceIter = tripleSource
-				.getTripleTerms((Resource) subjValue, (IRI) predValue, objValue);
+		CloseableIteration<? extends TripleTerm> sourceIter;
+		if (extValue != null) {
+			// The known triple term names the one entry that can match, so the others need not be enumerated.
+			boolean matches = extValue instanceof TripleTerm term
+					&& matchesComponents(term, subjValue, predValue, objValue);
+			if ((witnessed || !matches) && validateStatementTerm != null) {
+				// Even a rejected resource used to open the term cursor, which can trigger snapshot replay.
+				validateStatementTerm.run();
+			}
+			if (!matches) {
+				return EMPTY_ITERATION;
+			}
+			TripleTerm known = (TripleTerm) extValue;
+			if (witnessed) {
+				// The statement scan of this source just produced the term as its object.
+				return new SingletonIteration<>(
+						bindComponents(bindings, known, subjValue, predValue, objValue, extValue));
+			}
+			sourceIter = tripleSource.getTripleTerms(known.getSubject(), known.getPredicate(), known.getObject());
+		} else {
+			sourceIter = tripleSource.getTripleTerms((Resource) subjValue, (IRI) predValue, objValue);
+		}
 
 		FilterIteration<TripleTerm> filterIter = new FilterIteration<>(
 				sourceIter) {
 			@Override
 			protected boolean accept(TripleTerm triple) throws QueryEvaluationException {
-				if (subjValue != null && !subjValue.equals(triple.getSubject())) {
-					return false;
-				}
-				if (predValue != null && !predValue.equals(triple.getPredicate())) {
-					return false;
-				}
-				if (objValue != null && !objValue.equals(triple.getObject())) {
-					return false;
-				}
-				if (predicateIsSubject && !triple.getPredicate().equals(triple.getSubject())
-						|| objectIsSubject && !triple.getObject().equals(triple.getSubject())
-						|| objectIsPredicate && !triple.getObject().equals(triple.getPredicate())) {
-					return false;
-				}
-				return extValue == null || extValue.equals(triple);
+				return (extValue == null || extValue.equals(triple))
+						&& matchesComponents(triple, subjValue, predValue, objValue);
 			}
 
 			@Override
@@ -131,25 +136,37 @@ public class NativeTripleTermQueryEvaluationStep implements QueryEvaluationStep 
 		return new ConvertingIteration<>(filterIter) {
 			@Override
 			protected BindingSet convert(TripleTerm tripleTerm) throws QueryEvaluationException {
-				MutableBindingSet result = context.createBindingSet(bindings);
-				if (subjValue == null) {
-					result.addBinding(subjVar.getName(), tripleTerm.getSubject());
-				}
-				// A value on a Var constrains that occurrence without adding a binding to the row.
-				if (predValue == null && (!predicateIsSubject || subjValue != null)) {
-					result.addBinding(predVar.getName(), tripleTerm.getPredicate());
-				}
-				if (objValue == null && (!objectIsSubject || subjValue != null)
-						&& (!objectIsPredicate || predValue != null)) {
-					result.addBinding(objVar.getName(), tripleTerm.getObject());
-				}
-				// add the extVar binding if we do not have a value bound.
-				if (extValue == null) {
-					result.addBinding(extVar.getName(), tripleTerm);
-				}
-				return result;
+				return bindComponents(bindings, tripleTerm, subjValue, predValue, objValue, extValue);
 			}
 		};
 
+	}
+
+	private boolean matchesComponents(TripleTerm term, Value subject, Value predicate, Value object) {
+		return (subject == null || subject.equals(term.getSubject()))
+				&& (predicate == null || predicate.equals(term.getPredicate()))
+				&& (object == null || object.equals(term.getObject()))
+				&& (!predicateIsSubject || term.getPredicate().equals(term.getSubject()))
+				&& (!objectIsSubject || term.getObject().equals(term.getSubject()))
+				&& (!objectIsPredicate || term.getObject().equals(term.getPredicate()));
+	}
+
+	private BindingSet bindComponents(BindingSet bindings, TripleTerm term, Value subject, Value predicate,
+			Value object, Value expression) {
+		MutableBindingSet result = context.createBindingSet(bindings);
+		if (subject == null) {
+			result.addBinding(subjVar.getName(), term.getSubject());
+		}
+		// A value on a Var constrains that occurrence without adding a binding to the row.
+		if (predicate == null && (!predicateIsSubject || subject != null)) {
+			result.addBinding(predVar.getName(), term.getPredicate());
+		}
+		if (object == null && (!objectIsSubject || subject != null) && (!objectIsPredicate || predicate != null)) {
+			result.addBinding(objVar.getName(), term.getObject());
+		}
+		if (expression == null) {
+			result.addBinding(extVar.getName(), term);
+		}
+		return result;
 	}
 }

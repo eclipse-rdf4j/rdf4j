@@ -11668,6 +11668,51 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/**
+	 * Tests an upper bound on matching terms without applying residual filters. A small index slice proves there are
+	 * few matches. A larger slice is inconclusive and must not be scanned during planning.
+	 */
+	boolean mayHaveManyTripleTerms(Resource subject, IRI predicate, Value object, int limit) throws IOException {
+		long subjectId = subject == null ? LmdbValue.UNKNOWN_ID : getId(subject, ValuePosition.SUBJECT);
+		long predicateId = predicate == null ? LmdbValue.UNKNOWN_ID : getId(predicate, ValuePosition.PREDICATE);
+		boolean legacyObject = getFormat().isLegacy() && LegacySemanticScope.containsLanguage(object);
+		long objectId = object == null || legacyObject ? LmdbValue.UNKNOWN_ID : getId(object, ValuePosition.OBJECT);
+		if (subject != null && subjectId == LmdbValue.UNKNOWN_ID
+				|| predicate != null && predicateId == LmdbValue.UNKNOWN_ID
+				|| object != null && !legacyObject && objectId == LmdbValue.UNKNOWN_ID) {
+			return false;
+		}
+		return readTransaction(env, (stack, txn) -> {
+			TripleIndex index = TripleIndex.getBestIndex(termIndexesForTransaction(mdb_txn_id(txn)), subjectId,
+					predicateId, objectId, LmdbValue.UNKNOWN_ID);
+			int prefixLength = index.getPatternScore(subjectId, predicateId, objectId, LmdbValue.UNKNOWN_ID);
+			if (prefixLength == 0) {
+				return storedTripleTermCount(stack, txn) > limit;
+			}
+			long prefixSubject = LmdbValue.UNKNOWN_ID;
+			long prefixPredicate = LmdbValue.UNKNOWN_ID;
+			long prefixObject = LmdbValue.UNKNOWN_ID;
+			char[] fields = index.getFieldSeq();
+			for (int i = 0; i < prefixLength; i++) {
+				switch (fields[i]) {
+				case 's' -> prefixSubject = subjectId;
+				case 'p' -> prefixPredicate = predicateId;
+				case 'o' -> prefixObject = objectId;
+				default -> throw new IllegalStateException("Unexpected triple-term index field " + fields[i]);
+				}
+			}
+			try (RecordIterator records = new LmdbRecordIterator(index, true, prefixSubject, prefixPredicate,
+					prefixObject, LmdbValue.UNKNOWN_ID, true, txnManager.createTxn(txn))) {
+				for (int i = 0; i <= limit; i++) {
+					if (records.next() == null) {
+						return false;
+					}
+				}
+				return true;
+			}
+		});
+	}
+
 	public RecordIterator getTripleTerms(long subj, long pred, long obj) throws IOException {
 		// This iterator fixes its index generation for its lifetime. A resettable reader could move past the
 		// generation's retirement watermark while still retaining its old index handle.

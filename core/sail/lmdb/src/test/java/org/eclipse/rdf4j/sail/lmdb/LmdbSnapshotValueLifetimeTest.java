@@ -80,6 +80,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
@@ -1509,10 +1510,21 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 	}
 
-	@Test
+	private enum FirstObject {
+		MATCH,
+		OTHER_PREDICATE,
+		IRI,
+		LITERAL
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, MATCH", "false, OTHER_PREDICATE", "false, IRI",
+			"true, MATCH", "true, OTHER_PREDICATE", "true, IRI", "true, LITERAL" })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void firstTermQueryAfterDictionaryGrowthReplaysCompleteUnobservedSnapshot(@TempDir File dataDir) throws Exception {
+	void firstTermQueryAfterDictionaryGrowthReplaysCompleteUnobservedSnapshot(boolean nativeEvaluation,
+			FirstObject firstObject, @TempDir File dataDir) throws Exception {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEvaluation)
 				.setForceSync(true)
 				.setTripleDBSize(64L * 1024 * 1024)
 				.setValueDBSize(1024L * 1024)
@@ -1520,8 +1532,14 @@ class LmdbSnapshotValueLifetimeTest {
 				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		IRI claims = VF.createIRI("urn:late-term:claims");
-		TripleTerm first = VF.createTripleTerm(VF.createIRI("urn:late-term:first"), PREDICATE,
+		IRI firstSubject = VF.createIRI("urn:late-term:first");
+		Value first = switch (firstObject) {
+		case MATCH -> VF.createTripleTerm(firstSubject, PREDICATE, VF.createLiteral("first"));
+		case OTHER_PREDICATE -> VF.createTripleTerm(firstSubject, VF.createIRI("urn:late-term:other"),
 				VF.createLiteral("first"));
+		case IRI -> firstSubject;
+		case LITERAL -> VF.createLiteral("first");
+		};
 		TripleTerm second = VF.createTripleTerm(VF.createIRI("urn:late-term:second"), PREDICATE,
 				VF.createLiteral("second"));
 		repository.init();
@@ -1557,7 +1575,9 @@ class LmdbSnapshotValueLifetimeTest {
 							subjects.add(result.next().getValue("s"));
 						}
 					}
-					assertEquals(Set.of(first.getSubject(), second.getSubject()), subjects,
+					Set<Value> expected = firstObject == FirstObject.MATCH ? Set.of(firstSubject, second.getSubject())
+							: Set.of(second.getSubject());
+					assertEquals(expected, subjects,
 							"a late dictionary term conflict must replay the complete query and its TripleStore snapshot");
 					assertTrue(store.getBackingStore().growthMetricsSnapshot().replayAccepted() > 0);
 					Set<Value> owners = new HashSet<>();

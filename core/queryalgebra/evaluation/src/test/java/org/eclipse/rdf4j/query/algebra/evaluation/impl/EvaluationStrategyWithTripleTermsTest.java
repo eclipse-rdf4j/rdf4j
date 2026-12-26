@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -23,7 +24,10 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -34,6 +38,8 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
@@ -41,8 +47,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.NativeTripleTermQueryEvaluationStep;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -347,7 +355,7 @@ public class EvaluationStrategyWithTripleTermsTest {
 	 */
 	private TripleSource createSource(boolean nativeSupport) {
 		if (nativeSupport) {
-			return new NativeTripleTermSource() {
+			class Source implements NativeTripleTermSource, NativeTripleTermSource.StatementObjectTerms {
 
 				@Override
 				public ValueFactory getValueFactory() {
@@ -367,7 +375,8 @@ public class EvaluationStrategyWithTripleTermsTest {
 						throws QueryEvaluationException {
 					return baseSource.getTripleTerms(subj, pred, obj);
 				}
-			};
+			}
+			return new Source();
 		} else {
 			return new TripleSource() {
 				@Override
@@ -539,6 +548,174 @@ public class EvaluationStrategyWithTripleTermsTest {
 				assertThat(expected).containsAll(received);
 			}
 		}
+	}
+
+	@Test
+	void statementObjectSuppliesItsTripleTermWithoutASecondLookup() {
+		TripleTerm term = triples.get(vf.createIRI("urn:2"));
+		IRI claim = vf.createIRI("urn:claim");
+		IRI says = vf.createIRI("urn:says");
+		List<Statement> statements = List.of(vf.createStatement(claim, says, term),
+				vf.createStatement(claim, says, vf.createLiteral("ordinary object")));
+		List<TripleTerm> lookups = new ArrayList<>();
+		baseSource = new CommonBaseSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new CloseableIteratorIteration<>(
+						statements.stream()
+								.filter(statement -> obj == null || obj.equals(statement.getObject()))
+								.iterator());
+			}
+
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				lookups.add(term);
+				return super.getTripleTerms(subj, pred, obj);
+			}
+		};
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says", says),
+				tripleRefNode.getExprVar().clone()), tripleRefNode);
+		QueryEvaluationStep step = new StrictEvaluationStrategy(createSource(true), null).precompile(join);
+		QueryBindingSet expected = (QueryBindingSet) fromTriple(term);
+		expected.addBinding("claim", claim);
+		expected.addBinding("says", says);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).containsExactly(expected);
+		assertThat(lookups).isEmpty();
+
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), term))).containsExactly(expected);
+		assertThat(lookups).as("an input binding keeps the source's term representation").containsExactly(term);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void statementObjectChecksRepeatedComponentsWithoutASecondLookup(boolean valuedSubject) {
+		IRI x = vf.createIRI("urn:x");
+		IRI p = vf.createIRI("urn:p");
+		IRI claim = vf.createIRI("urn:claim");
+		IRI says = vf.createIRI("urn:says");
+		TripleTerm match = vf.createTripleTerm(x, p, x);
+		List<Statement> statements = List.of(vf.createStatement(claim, says, match),
+				vf.createStatement(claim, says, vf.createTripleTerm(x, p, vf.createIRI("urn:y"))));
+		baseSource = new CommonBaseSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new CloseableIteratorIteration<>(statements.iterator());
+			}
+
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				throw new AssertionError("The statement already supplied the triple term");
+			}
+		};
+		TripleRef ref = new TripleRef(Var.of("x", valuedSubject ? x : null), Var.of("p"), Var.of("x"), Var.of("t"));
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says"), Var.of("t")), ref);
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(createSource(true), null).precompile(join);
+		QueryBindingSet expected = new QueryBindingSet();
+		expected.addBinding("claim", claim);
+		expected.addBinding("says", says);
+		expected.addBinding("t", match);
+		expected.addBinding("x", x);
+		expected.addBinding("p", p);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).containsExactly(expected);
+	}
+
+	@Test
+	void boundTripleTermIsLookedUpByItsComponents() {
+		List<List<Value>> lookups = new ArrayList<>();
+		baseSource = new CommonBaseSource() {
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				lookups.add(Arrays.asList(subj, pred, obj));
+				return super.getTripleTerms(subj, pred, obj);
+			}
+		};
+		QueryEvaluationStep step = new StrictEvaluationStrategy(createSource(true), null).precompile(tripleRefNode);
+		TripleTerm term = triples.get(vf.createIRI("urn:2"));
+		TripleTerm unknown = vf.createTripleTerm(term.getSubject(), term.getPredicate(), vf.createLiteral("other"));
+
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), term))).containsExactly(fromTriple(term));
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), unknown))).isEmpty();
+		assertThat(lookups).containsExactly(List.of(term.getSubject(), term.getPredicate(), term.getObject()),
+				List.of(unknown.getSubject(), unknown.getPredicate(), unknown.getObject()));
+
+		lookups.clear();
+		assertThat(rows(step, createWithVarValue(tripleRefNode.getExprVar(), term.getSubject()))).isEmpty();
+		QueryBindingSet otherSubject = (QueryBindingSet) createWithVarValue(tripleRefNode.getExprVar(), term);
+		otherSubject.addBinding("s", vf.createIRI("urn:a:1"));
+		assertThat(rows(step, otherSubject)).isEmpty();
+		assertThat(lookups).as("nothing in the store can match").isEmpty();
+	}
+
+	@Test
+	void statementObjectDoesNotBypassSourceMembershipChecks() {
+		IRI says = vf.createIRI("urn:says");
+		TripleTerm term = triples.get(vf.createIRI("urn:2"));
+		List<TripleTerm> lookups = new ArrayList<>();
+		class Source extends EmptyTripleSource implements NativeTripleTermSource {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new SingletonIteration<>(vf.createStatement(vf.createIRI("urn:claim"), says, term));
+			}
+
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				lookups.add(vf.createTripleTerm(subj, pred, obj));
+				return new EmptyIteration<>();
+			}
+		}
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says", says),
+				tripleRefNode.getExprVar().clone()), tripleRefNode);
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(new Source(), null).precompile(join);
+		assertThat(rows(step, EmptyBindingSet.getInstance())).isEmpty();
+		assertThat(lookups).containsExactly(term);
+	}
+
+	@ParameterizedTest(name = "differentSource={0}")
+	@ValueSource(booleans = { false, true })
+	void statementObjectCannotBypassPreparedTripleTermStep(boolean differentSource) {
+		IRI says = vf.createIRI("urn:says");
+		Statement statement = vf.createStatement(vf.createIRI("urn:claim"), says, triples.get(vf.createIRI("urn:2")));
+		baseSource = new CommonBaseSource() {
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) {
+				return new SingletonIteration<>(statement);
+			}
+		};
+		NativeTripleTermSource source = (NativeTripleTermSource) createSource(true);
+		List<TripleTerm> lookups = new ArrayList<>();
+		class OtherSource extends EmptyTripleSource
+				implements NativeTripleTermSource, NativeTripleTermSource.StatementObjectTerms {
+			@Override
+			public CloseableIteration<? extends TripleTerm> getTripleTerms(Resource subj, IRI pred, Value obj) {
+				lookups.add(vf.createTripleTerm(subj, pred, obj));
+				return new EmptyIteration<>();
+			}
+		}
+		EvaluationStrategy strategy = new DefaultEvaluationStrategy(source, null) {
+			@Override
+			protected QueryEvaluationStep prepare(TripleRef ref, QueryEvaluationContext context) {
+				if (differentSource) {
+					return new NativeTripleTermQueryEvaluationStep(ref.getSubjectVar(), ref.getPredicateVar(),
+							ref.getObjectVar(), ref.getExprVar(), new OtherSource(), context);
+				}
+				return new NativeTripleTermQueryEvaluationStep(ref.getSubjectVar(), ref.getPredicateVar(),
+						ref.getObjectVar(), ref.getExprVar(), source, context) {
+					@Override
+					public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+						lookups.add((TripleTerm) bindings.getValue(ref.getExprVar().getName()));
+						return new EmptyIteration<>();
+					}
+				};
+			}
+		};
+		Join join = new Join(new StatementPattern(Var.of("claim"), Var.of("says", says),
+				tripleRefNode.getExprVar().clone()), tripleRefNode);
+		assertThat(rows(strategy.precompile(join), EmptyBindingSet.getInstance())).isEmpty();
+		assertThat(lookups).containsExactly((TripleTerm) statement.getObject());
 	}
 
 	@ParameterizedTest(name = "nativeSupport={0}")

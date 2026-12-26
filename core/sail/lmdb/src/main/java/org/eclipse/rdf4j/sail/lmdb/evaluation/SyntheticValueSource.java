@@ -618,6 +618,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public void requireTripleTermSnapshot() {
+		delegate.requireTripleTermSnapshot();
+	}
+
+	@Override
 	public RecordIterator tripleTerms(long subj, long pred, long obj) throws IOException {
 		return tripleTerms(subj, pred, obj, null);
 	}
