@@ -73,7 +73,8 @@ class LmdbNativePrefixExistenceCancellationTest {
 					synchronized (txn) {
 						worker.start();
 						assertTrue(started.await(5, TimeUnit.SECONDS));
-						// Stop only after hasTriples has passed its initial checkpoint and reached generation admission.
+						// Stop only after hasTriples has passed its initial checkpoint and reached generation
+						// admission.
 						long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 						while (!blockedSelectingGeneration(worker) && System.nanoTime() < deadline) {
 							Thread.sleep(1);

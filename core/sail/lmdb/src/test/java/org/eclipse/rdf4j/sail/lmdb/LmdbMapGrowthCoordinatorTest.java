@@ -680,11 +680,13 @@ class LmdbMapGrowthCoordinatorTest {
 
 	@Test
 	void standaloneReplayReportsOpenAfterLastRelease(@TempDir Path dataDir) throws Exception {
-		LmdbStore store = newStore(dataDir, 100);
+		// A standalone replay cannot take over another admitted writer's continuation. The async cleanup worker
+		// can acquire that ownership in an idle pass even after startup readiness and with no pending candidates.
+		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setMapGrowthReadDrainTimeoutMillis(100).setAsyncValueCleanup(false));
 		store.init();
 		try {
-			// A standalone replay cannot take over a startup maintenance writer's continuation.
-			LmdbTestUtil.awaitPostReadyInitialization(store, 10, TimeUnit.SECONDS);
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 10, TimeUnit.SECONDS);
 			assertTrue(store.awaitIndexRebuild(10, TimeUnit.SECONDS));
 			LmdbSailStore backing = store.getBackingStore();
 			Object owner = new Object();
