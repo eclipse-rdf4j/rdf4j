@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -156,12 +157,21 @@ class LmdbNativeAdjacencyTopKTest {
 
 	@Test
 	void physicalGroupResultsFeedTheSameRankingWithoutAdjacency() throws IOException {
-		verifyPhysicalTopK(false);
+		verifyPhysicalTopK(false, false);
 	}
 
 	@Test
 	void computedGroupOrderUsesHiddenKeyAndDoesNotSpill() throws IOException {
-		verifyPhysicalTopK(true);
+		verifyPhysicalTopK(true, false);
+	}
+
+	/**
+	 * The store commits in the background after a load. When two of these commits land between the start of a query and
+	 * its first estimate, both meta pages of LMDB are newer than the snapshot of the query.
+	 */
+	@Test
+	void computedGroupOrderKeepsItsPriceWhenLaterCommitsReplaceTheMetaPagesOfItsSnapshot() throws IOException {
+		verifyPhysicalTopK(true, true);
 	}
 
 	@Test
@@ -268,7 +278,7 @@ class LmdbNativeAdjacencyTopKTest {
 		}
 	}
 
-	private void verifyPhysicalTopK(boolean computed) throws IOException {
+	private void verifyPhysicalTopK(boolean computed, boolean laterCommits) throws IOException {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false));
@@ -288,6 +298,15 @@ class LmdbNativeAdjacencyTopKTest {
 			String query = "SELECT (?s AS ?resource) (COUNT(DISTINCT ?v) AS ?count) (SAMPLE(?v) AS ?sample) "
 					+ "WHERE { ?s <urn:top-k:value> ?v } GROUP BY ?s ORDER BY DESC(?sample)"
 					+ (computed ? " ASC(STR(?s))" : " ASC(?resource)");
+			if (laterCommits) {
+				connection.begin(IsolationLevels.SNAPSHOT);
+				assertThat(connection.hasStatement(null, predicate, null, false)).isTrue();
+				for (int commit = 0; commit < 2; commit++) {
+					try (var other = repository.getConnection()) {
+						other.setNamespace("later" + commit, "urn:top-k:later:" + commit);
+					}
+				}
+			}
 			List<BindingSet> complete = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
 			assertThat(complete).hasSize(1024);
 			System.setProperty(property, "16384");

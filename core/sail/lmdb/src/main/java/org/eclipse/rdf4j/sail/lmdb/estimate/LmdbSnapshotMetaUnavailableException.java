@@ -18,8 +18,9 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 /**
  * Both LMDB meta pages describe commits that are newer than the requested read transaction. LMDB keeps only two meta
  * pages, so this is the normal outcome for a reader that stays open while two later transactions commit. The snapshot
- * itself remains readable through LMDB cursors; only page access from its meta page is gone. Every other failure to
- * resolve a meta page is reported as a plain {@link IOException}.
+ * itself remains readable through LMDB cursors; only page access from its meta page is gone. A reader that kept its
+ * page with {@link LmdbPageCardinalityEstimator#snapshotMeta(long)} does not get here. Every other failure to resolve a
+ * meta page is reported as a plain {@link IOException}.
  */
 @InternalUseOnly
 public final class LmdbSnapshotMetaUnavailableException extends IOException {

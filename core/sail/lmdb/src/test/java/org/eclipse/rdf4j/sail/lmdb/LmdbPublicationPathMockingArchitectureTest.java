@@ -62,9 +62,9 @@ class LmdbPublicationPathMockingArchitectureTest {
 	/**
 	 * Classes that a native operator calls once per row and whose allocation a test measures
 	 * ({@code LmdbNativeRootPipelineTest#variableOnlyFullSortKeepsAllocationGrowthWithinCompactBufferBudget}): a full
-	 * sort asks the scope for each row whether it tracks solution occurrences.
+	 * sort asks the scope for each row whether it tracks solution occurrences, and polls the cancellation token.
 	 */
-	static final List<String> ROW_PATH_TYPES = List.of("BlankNodeAllocationScope");
+	static final List<String> ROW_PATH_TYPES = List.of("BlankNodeAllocationScope", "NativeCancellationToken");
 
 	private static final String MOCKING_CALL = "(?<![\\w$])(?:Mockito\\s*\\.\\s*)?(?:mock|spy|mockStatic|mockConstruction"
 			+ "|mockConstructionWithAnswer)\\s*\\(";
@@ -104,6 +104,7 @@ class LmdbPublicationPathMockingArchitectureTest {
 		assertDetected("void test(@Mock RuntimeFeedbackTarget target) {}");
 		assertDetected("FrontierLearningModel model = spy(new FrontierLearningModel());");
 		assertDetected("var allocation = spy(new BlankNodeAllocationScope());");
+		assertDetected("var owner = spy(new NativeCancellationToken());");
 		assertDetected("var accumulator = (RuntimeFeedbackAccumulator) spy(accumulator());");
 		assertDetected("try (var mocked = mockConstruction(PlanLifecycleStore.class)) {}");
 		assertDetected("List<InvocationAggregateView> views = List.of(mock(InvocationAggregateView.class));");

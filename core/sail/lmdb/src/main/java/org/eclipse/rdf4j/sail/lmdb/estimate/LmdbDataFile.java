@@ -171,6 +171,15 @@ final class LmdbDataFile implements Closeable {
 	}
 
 	/**
+	 * Reads the meta page that the commit of exactly {@code txnId} wrote, or returns null when it is damaged or already
+	 * replaced. LMDB writes the meta page of a commit to the page with the parity of its transaction ID.
+	 */
+	LmdbMeta readMetaOfCommit(long txnId) throws IOException {
+		LmdbMeta meta = readMetaPage((int) (txnId & 1L));
+		return meta != null && meta.txnId() == txnId ? meta : null;
+	}
+
+	/**
 	 * Reads and validates a page belonging to {@code meta}. The native mapping is the zero-copy fast path; positional
 	 * file IO is retained for tests and as a safe fallback when the mapping captured with the snapshot is unavailable.
 	 */

@@ -19,8 +19,12 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
-/** Evaluation-scoped cancellation state. Cancellation is an outcome signal; the outer timeout owns its exception. */
-final class NativeCancellationToken implements KernelCancellation.QueryCancellation {
+/**
+ * Evaluation-scoped cancellation state. Cancellation is an outcome signal; the outer timeout owns its exception. Not
+ * final, so that a test can observe the polls with a subclass: a Mockito spy would instrument this class, which is
+ * polled for each row, for the rest of the JVM.
+ */
+class NativeCancellationToken implements KernelCancellation.QueryCancellation {
 	static final int POLL_INTERVAL = 1_024;
 	private static final AtomicLong NEXT_EVALUATION_ID = new AtomicLong();
 	private static final ThreadLocal<NativeCancellationToken> CURRENT = new ThreadLocal<>();

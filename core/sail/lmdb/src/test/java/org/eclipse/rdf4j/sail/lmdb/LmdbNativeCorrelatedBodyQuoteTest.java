@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,7 +62,14 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(LmdbStoreConfig.DIRECT_ADJACENCY_MIN_EXPLICIT_BYTES));
+				.setDirectAdjacencyMaxBytes(LmdbStoreConfig.DIRECT_ADJACENCY_MIN_EXPLICIT_BYTES)
+				// The planner chooses between the correlated body and a hash join. The estimate it has for the filter
+				// of
+				// the body decides: a random sample of 256 rows chose the hash join in about one run of four, and so do
+				// the Frontier statistics that are built in the background. Without both the body stays correlated.
+				.setOptimizerSamplingEnabled(false)
+				.setBackgroundRawSamplingEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 		repository = new SailRepository(store);
 		repository.init();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -171,6 +179,7 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			plan = conn.prepareTupleQuery(ROWS_MINUS).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		}
 		assertThat(plan.toString()).contains("adjacencyAccess:\n      used: true");
+		assertThat(plan.toString()).as("the MINUS body stays correlated").doesNotContain("materialized-hash");
 		Map<String, Map<String, Double>> features = NativeProposalFeatures.offering(plan, "nestedLoop");
 		Map<String, Double> costs = NativeProposalFeatures.costs(plan, "nestedLoop");
 		Map<String, Double> sequential = features.get("nestedLoop");
@@ -196,6 +205,7 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			plan = conn.prepareTupleQuery(COUNT_MINUS).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		}
 		assertThat(plan.toString()).contains("adjacencyAccess:\n      used: true");
+		assertThat(plan.toString()).as("the MINUS body stays correlated").doesNotContain("materialized-hash");
 		Map<String, Map<String, Double>> features = NativeProposalFeatures.offering(plan, "nestedLoop");
 		Map<String, Double> costs = NativeProposalFeatures.costs(plan, "nestedLoop");
 		System.out.println("CORRELATED-COUNT " + plan.toString().replace('\n', ' ').substring(0, 1500));

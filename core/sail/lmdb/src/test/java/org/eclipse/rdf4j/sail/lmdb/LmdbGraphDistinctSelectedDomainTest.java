@@ -610,30 +610,48 @@ class LmdbGraphDistinctSelectedDomainTest {
 	}
 
 	/**
-	 * LMDB keeps two meta pages, so a snapshot has no page metadata left after two later commits. The query must then
-	 * use its ordinary route on the same snapshot, not fail.
+	 * LMDB keeps two meta pages, so a snapshot has no page metadata in the file after two later commits. When the
+	 * snapshot did not keep its page either, the query must use its ordinary route on the same snapshot, not fail.
 	 */
 	@Test
 	void snapshotOlderThanBothMetaPagesUsesTheOrdinaryRoute(@TempDir File dataDir) throws Exception {
 		try (Fixture fixture = new Fixture(dataDir)) {
 			fixture.loadRepeatedNamedGraphs();
+			fixture.store.getBackingStore().getTripleStore().getTxnManager().setSnapshotMetaReader(null);
 			Map<BindingSet, Integer> expected = fixture.directRows(fixture.memory, EmptyBindingSet.getInstance());
-			try (PreparedGraph prepared = new PreparedGraph(fixture, DISTINCT, source -> {
-				// The snapshot is open and planning has not read its metadata yet.
-				long pinned = lastTransactionId(fixture.store);
-				for (int commit = 0; commit < 2; commit++) {
-					fixture.nativeConnection.add(VF.createIRI("urn:selected:later:" + commit),
-							VF.createIRI("urn:selected:p:later"), VF.createIRI("urn:selected:o:later"), G1);
-				}
-				assertTrue(lastTransactionId(fixture.store) >= pinned + 2,
-						"both meta pages must be newer than the snapshot");
-				return source;
-			})) {
+			try (PreparedGraph prepared = prepareBehindTwoCommits(fixture)) {
 				assertEquals(expected, prepared.rows(EmptyBindingSet.getInstance()));
 				assertFalse("selected".equals(prepared.pattern.getStringMetricPlanned(GRAPH_SKIP_DECISION)),
 						"without page metadata the physical access has no price and must not be selected");
 			}
 		}
+	}
+
+	/** A pinned snapshot keeps its meta page, so later commits change neither its rows nor its physical access. */
+	@Test
+	void snapshotOlderThanBothMetaPagesKeepsItsPhysicalAccess(@TempDir File dataDir) throws Exception {
+		try (Fixture fixture = new Fixture(dataDir)) {
+			fixture.loadRepeatedNamedGraphs();
+			Map<BindingSet, Integer> expected = fixture.directRows(fixture.memory, EmptyBindingSet.getInstance());
+			try (PreparedGraph prepared = prepareBehindTwoCommits(fixture)) {
+				assertEquals(expected, prepared.rows(EmptyBindingSet.getInstance()));
+				assertSelectedGraphAccess(prepared.pattern);
+			}
+		}
+	}
+
+	private static PreparedGraph prepareBehindTwoCommits(Fixture fixture) throws Exception {
+		return new PreparedGraph(fixture, DISTINCT, source -> {
+			// The snapshot is open and planning has not read its metadata yet.
+			long pinned = lastTransactionId(fixture.store);
+			for (int commit = 0; commit < 2; commit++) {
+				fixture.nativeConnection.add(VF.createIRI("urn:selected:later:" + commit),
+						VF.createIRI("urn:selected:p:later"), VF.createIRI("urn:selected:o:later"), G1);
+			}
+			assertTrue(lastTransactionId(fixture.store) >= pinned + 2,
+					"both meta pages must be newer than the snapshot");
+			return source;
+		});
 	}
 
 	private static long lastTransactionId(LmdbStore store) {

@@ -42,12 +42,14 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.SnapshotMeta;
 import org.eclipse.rdf4j.sail.lmdb.util.MpmcRingBuffer;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -141,6 +143,30 @@ final class TxnManager {
 	private volatile boolean managerClosed;
 	private volatile Runnable readerRetirementListener;
 	private volatile Consumer<Txn> admissionObserverForTest;
+
+	/** Reads the meta page of a snapshot that starts; null when nobody reads the pages of this environment. */
+	private volatile LongFunction<SnapshotMeta> snapshotMetaReader;
+
+	/**
+	 * From now on each transaction that is pinned to a data revision keeps the meta page of its snapshot. LMDB replaces
+	 * the page two commits later, and a pinned transaction can outlive these commits. Transactions that are reset by a
+	 * commit do not need it.
+	 */
+	void setSnapshotMetaReader(LongFunction<SnapshotMeta> reader) {
+		snapshotMetaReader = reader;
+	}
+
+	/** The meta page that an open transaction keeps for this native transaction ID, or null. */
+	SnapshotMeta keptSnapshotMeta(long nativeTransactionId) {
+		for (Txn reader : open) {
+			SnapshotMeta kept = reader.snapshotMeta;
+			if (kept != null && !reader.closed && !reader.idle && reader.active
+					&& reader.nativeTransactionId == nativeTransactionId) {
+				return kept;
+			}
+		}
+		return null;
+	}
 
 	/** Listener must only signal its maintenance worker; native work belongs outside the notification. */
 	void setReaderRetirementListener(Runnable listener) {
@@ -1594,6 +1620,8 @@ final class TxnManager {
 		private volatile boolean snapshotInvalidated;
 		private volatile LmdbSailStore.MapResizeKind snapshotInvalidationKind;
 		private volatile boolean snapshotBound;
+		/** Meta page of the snapshot {@link #nativeTransactionId}; null when it was not read or could not be read. */
+		private volatile SnapshotMeta snapshotMeta;
 
 		private record ValueLookupScope(Object readerView, Object dictionaryGeneration) {
 		}
@@ -1868,6 +1896,12 @@ final class TxnManager {
 				throw new IllegalStateException("Cannot pin a closed or idle read transaction");
 			}
 			snapshotRevision = revision;
+			LongFunction<SnapshotMeta> reader = snapshotMetaReader;
+			if (reader != null && snapshotMeta == null) {
+				// Callers pin inside the native read interval that started the snapshot, so no commit of this store
+				// can have replaced the page yet.
+				snapshotMeta = reader.apply(nativeTransactionId);
+			}
 			snapshotBound = true;
 			snapshotInvalidated = false;
 			snapshotInvalidationKind = null;
@@ -2064,6 +2098,7 @@ final class TxnManager {
 		private void activate(boolean waitForNativeReader) throws IOException {
 			if (!active && !closed) {
 				renewReadTxn(txn, waitForNativeReader);
+				snapshotMeta = null;
 				nativeTransactionId = mdb_txn_id(txn);
 				active = true;
 				deactivationAdvancedVersion = false;

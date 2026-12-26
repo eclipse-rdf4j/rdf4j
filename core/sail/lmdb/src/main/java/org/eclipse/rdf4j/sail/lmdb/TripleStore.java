@@ -1038,6 +1038,10 @@ class TripleStore implements Closeable {
 					: config.getNativeEvaluationEnabled()
 							? new LmdbPageCardinalityEstimator(dataMdbFile, env, mainDbi)
 							: null;
+			if (exactIndexReader != null) {
+				txnManager.setSnapshotMetaReader(exactIndexReader::snapshotMeta);
+				exactIndexReader.setKeptSnapshotMetas(txnManager::keptSnapshotMeta);
+			}
 		} catch (IOException | RuntimeException | Error failure) {
 			cleanupAfterInitializationFailure(failure);
 			throw failure;

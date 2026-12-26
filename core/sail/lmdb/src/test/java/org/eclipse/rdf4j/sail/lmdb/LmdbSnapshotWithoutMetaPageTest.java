@@ -36,8 +36,10 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 /**
- * LMDB keeps two meta pages. A reader that stays open while two later transactions commit has no meta page any more,
- * which is not a failure: page access is skipped and nothing is reported. A damaged meta page is a failure and is
+ * LMDB keeps two meta pages. A reader that stays open while two later transactions commit has no meta page any more.
+ * The store keeps the page of a snapshot from the moment the snapshot gets its data revision, see
+ * {@link LmdbSnapshotKeepsMetaPageTest}. Here the revision is set only after the commits, so there was nothing left to
+ * keep. That is not a failure: page access is skipped and nothing is reported. A damaged meta page is a failure and is
  * reported.
  */
 class LmdbSnapshotWithoutMetaPageTest {
@@ -63,7 +65,10 @@ class LmdbSnapshotWithoutMetaPageTest {
 		store.storeTriple(6, 2, 3, 4, true);
 		store.commit();
 
-		pinned = store.getTxnManager().createReadTxnPinned(store::getDataRevision);
+		long revision = store.getDataRevision();
+		try (TxnManager.ReaderReservation reservation = store.getTxnManager().reserveReadTxn(false)) {
+			pinned = reservation.start();
+		}
 		// Nothing may read the page metadata of the snapshot before the commits: the estimator would remember it.
 		for (int commit = 0; commit < 2; commit++) {
 			store.startTransaction();
@@ -74,6 +79,7 @@ class LmdbSnapshotWithoutMetaPageTest {
 			assertTrue(current.nativeTransactionId() >= pinned.nativeTransactionId() + 2,
 					"both meta pages must be newer than the snapshot");
 		}
+		pinned.setSnapshotRevision(revision);
 
 		previousLevel = logger.getLevel();
 		logger.setLevel(Level.WARN);
