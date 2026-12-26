@@ -181,6 +181,14 @@ class LmdbPostingSectionTest {
 				int count = stream.applyAsInt(ids);
 				assertTrue(count > 0 && Arrays.stream(ids, 0, count).anyMatch(x -> x == hit));
 				assertEquals(0, stream.applyAsInt(ids));
+				if (LmdbTrigramIndex.unicodeEnabled()) {
+					long spaced = dict.getId(c.getValueFactory().createLiteral("東 京!", "ja"));
+					var mixed = facts.candidateBatches("東 京", false, null);
+					assertNotNull(mixed);
+					int size = mixed.applyAsInt(ids);
+					assertTrue(size > 0 && Arrays.stream(ids, 0, size).anyMatch(x -> x == spaced));
+					assertEquals(0, mixed.applyAsInt(ids));
+				}
 			} else {
 				assertNull(facts.candidateBatches("東京", false, null));
 			}
@@ -825,6 +833,23 @@ class LmdbPostingSectionTest {
 		open(true, true);
 		System.setProperty("rdf4j.lmdb.adjacency.futureLexicalTable", "2");
 		open(true, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "false")
+	void unicodeWindowsUpgradeOnlyThePostingsAndRestoreThemOnTheSecondOpen() throws Exception {
+		seed();
+		open(true, true);
+		var root = dir.toPath();
+		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
+		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
+		System.setProperty("rdf4j.lmdb.adjacency.unicodePostings", "true");
+		repairDeclinedPostings();
+		var postings = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
+		open(false, true);
+		assertEquals(postings, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
+		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
 	}
 
 	@Test

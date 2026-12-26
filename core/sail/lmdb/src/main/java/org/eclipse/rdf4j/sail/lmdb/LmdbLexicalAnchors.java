@@ -92,29 +92,33 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private int gapCount;
 
 	LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account) {
-		this(account, null);
+		this(account, null, false);
 	}
 
 	// Ordinary anchors are covered by the trigram directory. The optional owner
 	// needs its own reservation for the map, writer, reference count and header.
-	static LmdbLexicalAnchors mixedRegions(LmdbAdjacencyMemoryAccount account) {
-		var charge = LmdbTrigramIndex.reserve(account, 768);
+	static LmdbLexicalAnchors regions(LmdbAdjacencyMemoryAccount account, boolean unicode) {
+		var charge = LmdbTrigramIndex.reserve(account, unicode ? 800 : 768);
 		if (charge == null) {
 			return null;
 		}
 		try {
-			return new LmdbLexicalAnchors(account, charge);
+			return new LmdbLexicalAnchors(account, charge, unicode);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
 		}
 	}
 
-	private LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account, Charge regionOwner) {
+	private LmdbLexicalAnchors(LmdbAdjacencyMemoryAccount account, Charge regionOwner, boolean unicode) {
 		this.account = account;
 		this.regionOwner = regionOwner;
 		successorBits = regionOwner == null ? Successors.configuredBits() : 0;
-		writer = new Windows(regionOwner != null);
+		writer = new Windows(regionOwner != null, unicode);
+	}
+
+	boolean unicode() {
+		return writer.scalars != null;
 	}
 
 	// Only narrow the set, including when a worker collected no admitted features.
@@ -391,6 +395,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	private static final class Windows {
 		private final boolean mixed;
+		private final LmdbUnicodeWindows scalars;
 		private boolean sampled;
 		private int run;
 		private int han;
@@ -399,13 +404,17 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private long wide;
 		private int extra;
 
-		Windows(boolean mixed) {
+		Windows(boolean mixed, boolean unicode) {
 			this.mixed = mixed;
+			scalars = unicode ? new LmdbUnicodeWindows() : null;
 		}
 
 		void reset() {
 			run = han = 0;
 			letters = window = wide = 0;
+			if (scalars != null) {
+				scalars.reset();
+			}
 		}
 
 		int takeExtra() {
@@ -419,6 +428,34 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			sampled = false;
 			extra = -1;
 			int c = Character.toLowerCase(cp);
+			if (scalars != null) {
+				// A raw match also satisfies this weaker condition. For whole-string lowercase,
+				// unify final sigma with sigma. The caller declines expanding locale cases and
+				// needles depending on the extra combining dot emitted by U+0130.
+				c = c == 0x3c2 ? 0x3c3 : c;
+				if (!scalars.advance(c)) {
+					return -1;
+				}
+				window = (window << 1 | (c < 128 ? 1 : 0)) & 7;
+				letters = (letters << 1 | (Character.isLetter(c) ? 1 : 0)) & 7;
+				long gram = scalars.gram(3);
+				if (gram < 0) {
+					return -1;
+				}
+				// A narrow five-letter sample routinely misses every window in a short identifier.
+				// Prefer nonletter runs and changes of alphabet obscured by an ASCII wildcard.
+				// This decision must depend only on the three transformed scalars. In particular,
+				// it cannot depend on the length, neighbours or spelling of the containing value.
+				boolean priority = letters == 0 && (window == 0 || window == 7)
+						|| letters == 7 && (window == 3 || window == 5 || window == 6);
+				if (!priority && letters == 7 && window == 7 && coverage < ALL) {
+					// Ordinary ASCII anchors already handle these windows.
+					return -1;
+				}
+				// Sample whole features with bits independent of the posting bucket.
+				long hash = mix(gram);
+				return priority || (hash >>> 48) < coverage ? (int) hash << SHIFT : -1;
+			}
 			if (mixed) {
 				// Retain uncovered scalar triples, including supplementary symbols,
 				// combining marks and mixed scripts. ASCII separators delimit runs.
@@ -494,6 +531,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		for (int i = 0; i < units;) {
 			int cp = Character.codePointAt(text, i, units);
 			i += Character.charCount(cp);
+			if (unicode() && cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) {
+				discard();
+				return;
+			}
 			for (int key = writer.advance(cp, coverage); key != -1; key = writer.takeExtra()) {
 				int context = successorBits != 0 && writer.sampled && i < units
 						? Successors.code(Character.codePointAt(text, i, units))
@@ -1420,7 +1461,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (missing || coverage == 0) {
 			return null;
 		}
-		var reader = new Windows(regionOwner != null);
+		var reader = new Windows(regionOwner != null, unicode());
 		int[] keys = new int[4];
 		int count = 0;
 		int partial = -1;
@@ -1431,6 +1472,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 			int cp = needle.codePointAt(i);
 			i += Character.charCount(cp);
+			if (unicode() && cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) {
+				return null;
+			}
 			for (int key = reader.advance(cp, coverage); key != -1; key = reader.takeExtra()) {
 				int frequency = frequency(key);
 				if (frequency >= SATURATED) {

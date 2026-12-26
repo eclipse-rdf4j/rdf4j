@@ -63,6 +63,7 @@ final class LmdbSnapshotFiles {
 	// Change only when the posting codec changes independently of its enclosing section or facts.
 	private static final int LEGACY_POSTING_VERSION = 1;
 	private static final int POSTING_VERSION = 2;
+	private static final int UNICODE_POSTING_VERSION = 3;
 	static final int HEADER = 16 << 10;
 
 	// Independent binary markers identify files the repository may replace, even across format changes.
@@ -301,6 +302,10 @@ final class LmdbSnapshotFiles {
 				.sorted()
 				.toList()) {
 			String value = properties.getProperty(key, "");
+			// The supplementary window vocabulary only affects the independently framed postings.
+			if (key.equals(LmdbTrigramIndex.UNICODE_POSTINGS)) {
+				continue;
+			}
 			add(legacy, key);
 			add(legacy, value);
 			if (key.equals("rdf4j.lmdb.adjacency.lexicalWorkers") && positiveWorkers(value)) {
@@ -395,7 +400,7 @@ final class LmdbSnapshotFiles {
 				output.write(configuration);
 				boolean stamped = work.stamped || metadata == Role.POSTING_META;
 				try (var postings = new LmdbSnapshotSection.Writer(output, account,
-						stamped ? POSTING_VERSION : LEGACY_POSTING_VERSION)) {
+						stamped ? postingVersion() : LEGACY_POSTING_VERSION)) {
 					if (stamped) {
 						output.write(PostingSemantics.STAMP);
 					}
@@ -670,7 +675,11 @@ final class LmdbSnapshotFiles {
 		}
 		byte[] stored = new byte[HASH];
 		input.readFully(stored);
-		return version == POSTING_VERSION && MessageDigest.isEqual(stored, PostingSemantics.STAMP);
+		return version == postingVersion() && MessageDigest.isEqual(stored, PostingSemantics.STAMP);
+	}
+
+	private static int postingVersion() {
+		return LmdbTrigramIndex.unicodeEnabled() ? UNICODE_POSTING_VERSION : POSTING_VERSION;
 	}
 
 	// Initialize only on an actual stamped write or decode. LmdbLexicalAnchors and LmdbTrigramIndex

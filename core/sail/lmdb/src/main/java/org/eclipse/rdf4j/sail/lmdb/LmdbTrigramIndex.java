@@ -234,16 +234,26 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// On large multilingual predicates supplemental windows saturate the shared
 		// directory. Allow at most 128 input keys per bucket on average at build time.
 		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
-		if (index != null && !index.outsideLetters && extra.length == 0 && sampling.anchors() > 0
-				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions")) {
+		boolean unicode = unicodeEnabled();
+		if (index != null && sampling.anchors() > 0 && (unicode || !index.outsideLetters && extra.length == 0
+				&& Boolean.getBoolean("rdf4j.lmdb.adjacency.mixedLexicalRegions"))) {
 			try {
-				index.mixedRegions = LmdbLexicalAnchors.mixedRegions(account);
+				index.mixedRegions = LmdbLexicalAnchors.regions(account, unicode);
+				if (unicode && index.mixedRegions != null) {
+					index.mixedRegions.restrict(sampling.anchors());
+				}
 			} catch (RuntimeException | Error failure) {
 				index.close();
 				throw failure;
 			}
 		}
 		return allowDigits ? enableDigits(index, keys) : index;
+	}
+
+	static final String UNICODE_POSTINGS = "rdf4j.lmdb.adjacency.unicodePostings";
+
+	static boolean unicodeEnabled() {
+		return Boolean.getBoolean(UNICODE_POSTINGS);
 	}
 
 	static boolean digitsEnabled() {
@@ -1476,7 +1486,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Only transfer exclusive, complete worker histories. A borrowed fold or
 		// missing participant cannot supply a negative, even for a previously empty range.
 		if (mixedRegions != null) {
-			if (consume && part.mixedRegions != null) {
+			if (consume && part.mixedRegions != null && mixedRegions.unicode() == part.mixedRegions.unicode()) {
 				mixedRegions.absorbWorker(part.mixedRegions);
 			} else {
 				discardMixedRegions();
@@ -1590,7 +1600,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 		anchors.writeSnapshot(out);
-		out.writeBoolean(mixedRegions != null);
+		// Preserve the original 0/1 bytes. The Unicode posting section has its own version.
+		out.writeByte(mixedRegions == null ? 0 : mixedRegions.unicode() ? 2 : 1);
 		if (mixedRegions != null) {
 			mixedRegions.writeSnapshot(out);
 		}
@@ -1628,8 +1639,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			LmdbSnapshotCodec.check(result.batchLimit > 0 && result.batchLimit <= MAX_BATCHES);
 			result.readBlocks(in);
 			result.anchors.readSnapshot(in);
-			if (in.readBoolean()) {
-				result.mixedRegions = LmdbLexicalAnchors.mixedRegions(account);
+			int regions = in.readUnsignedByte();
+			if (regions != 0) {
+				LmdbSnapshotCodec.check(regions == 1 || regions == 2);
+				result.mixedRegions = LmdbLexicalAnchors.regions(account, regions == 2);
 				LmdbSnapshotCodec.admit(result.mixedRegions != null);
 				result.mixedRegions.readSnapshot(in);
 			}
