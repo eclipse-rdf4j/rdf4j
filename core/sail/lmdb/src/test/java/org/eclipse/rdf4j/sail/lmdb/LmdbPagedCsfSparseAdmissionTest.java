@@ -86,6 +86,76 @@ class LmdbPagedCsfSparseAdmissionTest {
 		}
 	}
 
+	@Test
+	void cheaperSubjectScansMustNotCrowdOutOrderedWorkers(@TempDir File directory) throws IOException {
+		// 120 interleaved predicates exceed the whole-plane break-even. Seven of the eight short
+		// runs have a witnessed successor. This lowers a general worker from ~27.1 to ~25.8 MiB.
+		// At a 105 MiB soft allowance, four general workers leave less than one ordered worker
+		// (~5.3 MiB). Three general workers still leave room for all four ordered workers.
+		assertPairedClaims(directory, 1050L << 20, "spoc", "spoc", "spoc", "posc", "posc", "posc", "posc");
+	}
+
+	@Test
+	void equalPairedThroughputKeepsMoreFlexibleWorkers(@TempDir File directory) throws IOException {
+		// Four general and two ordered workers can scan the same six equal shares as three
+		// general and four ordered workers, with one more worker able to handle SPOC skew.
+		assertPairedClaims(directory, 1160L << 20, "spoc", "spoc", "spoc", "spoc", "posc", "posc");
+	}
+
+	private static void assertPairedClaims(File directory, long limit, String... firstOrders) throws IOException {
+		int workers = 7;
+		int heavy = 120;
+		int rows = 384;
+		long statements = ((long) heavy * rows + PREDICATES - heavy) * CONTEXTS.length;
+		var account = new LmdbAdjacencyMemoryAccount(limit);
+		var metrics = new LmdbAdjacencyMetrics();
+		try (var store = new ObservedStore(directory, metrics)) {
+			store.startTransaction();
+			for (int p = 1; p <= PREDICATES; p++) {
+				for (int row = 0; row < (p <= heavy ? rows : 1); row++) {
+					for (long context : CONTEXTS) {
+						store.storeTriple(subject(row), uri(p), object(row), context, true);
+					}
+				}
+			}
+			store.commit();
+
+			try (var family = new LmdbAdjacencyBuildTxnFamily(store, workers);
+					var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, workers, metrics, LmdbNodePredicateOptions.DISABLED)) {
+				assertThat(family.workerScannerCount()).isEqualTo(workers);
+				assertThat(family.primary().completePredicateRuns(true))
+						.isEqualTo(new AdjacencySourceScanner.CompletePredicateRuns(7, 21L));
+				assertThat(index.statementCount()).isEqualTo(statements);
+				for (int plane = 0; plane < 2; plane++) {
+					for (int p = 1; p <= PREDICATES; p++) {
+						int count = p <= heavy ? rows : 1;
+						var stats = index.planeStatistics();
+						assertThat(stats.keyCount(uri(p), plane)).isEqualTo(count);
+						assertThat(stats.quadCount(uri(p), plane)).isEqualTo((long) count * CONTEXTS.length);
+						assertThat(stats.exactDegreeSquareSum(uri(p), plane))
+								.hasValue((long) count * CONTEXTS.length * CONTEXTS.length);
+						for (int row = 0; row < count; row++) {
+							if (plane == 0) {
+								assertRun(index, plane, uri(p), subject(row), object(row));
+							} else {
+								assertRun(index, plane, uri(p), object(row), subject(row));
+							}
+						}
+					}
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(limit);
+			var snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+			assertThat(snapshot.pass3SourceVisits).isEqualTo(2 * statements);
+			assertThat(snapshot.buildScratchHighWaterBytes).isLessThanOrEqualTo(limit / 10);
+			assertThat(snapshot.lastBuildThreads).as("first range orders %s", store.firstOrders.values())
+					.isEqualTo(firstOrders.length);
+			assertThat(store.firstOrders.values()).containsExactlyInAnyOrder(firstOrders);
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void skippedRunsCannotBorrowRareCountsFromTheOppositeStatementSet(boolean denseExplicit, @TempDir File directory)
@@ -228,10 +298,28 @@ class LmdbPagedCsfSparseAdmissionTest {
 	private static final class ObservedStore extends TripleStore {
 		private final Thread planner = Thread.currentThread();
 		private final Map<Thread, String> firstOrders = new ConcurrentHashMap<>();
-		private final CountDownLatch firstClaims = new CountDownLatch(WORKERS);
+		private final LmdbAdjacencyMetrics metrics;
+		private CountDownLatch firstClaims;
 
 		private ObservedStore(File directory) throws IOException {
+			this(directory, null);
+		}
+
+		private ObservedStore(File directory, LmdbAdjacencyMetrics metrics) throws IOException {
 			super(directory, new LmdbStoreConfig("spoc,posc").setTripleDBSize(64L << 20), null);
+			this.metrics = metrics;
+		}
+
+		private synchronized CountDownLatch initialClaims() {
+			if (firstClaims == null) {
+				// The builder publishes its effective width before starting any scanner. Wait only for
+				// admitted workers so an undersized cohort fails the width assertion without a timeout.
+				int width = metrics == null ? WORKERS
+						: Math.toIntExact(metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+								0).lastBuildThreads);
+				firstClaims = new CountDownLatch(width);
+			}
+			return firstClaims;
 		}
 
 		@Override
@@ -239,14 +327,15 @@ class LmdbPagedCsfSparseAdmissionTest {
 				boolean explicit,
 				LmdbKeyRange range) throws IOException {
 			// Observe claims before opening cursors. Without a lexical snapshot the queue starts with SPOC.
-			// Wait for all four first claims, including any POSC-only workers, before allowing a second claim.
+			// Wait for all first claims, including any POSC-only workers, before allowing a second claim.
 			Thread worker = Thread.currentThread();
 			if (worker != planner && explicit && pred == -1
 					&& (range.lowKey() != null || range.highKeyExclusive() != null)
 					&& firstOrders.putIfAbsent(worker, range.indexFieldSeq()) == null) {
-				firstClaims.countDown();
+				CountDownLatch claims = initialClaims();
+				claims.countDown();
 				try {
-					if (!firstClaims.await(30, TimeUnit.SECONDS)) {
+					if (!claims.await(30, TimeUnit.SECONDS)) {
 						throw new IOException("missing initial scan claim among " + firstOrders.values());
 					}
 				} catch (InterruptedException interrupted) {

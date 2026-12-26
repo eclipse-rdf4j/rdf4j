@@ -776,37 +776,72 @@ final class LmdbPagedCsfBaseBuilder {
 		long minimumStage = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
 		long minimumSeal = ImmutablePagedQuadCsfIndex.modeledStreamingSealBytes(MIN_STAGING_BYTES);
 		long temporaryAllowance = available / 10;
-		long scratchBytes = sharedScratch;
+		long orderedWorkerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + orderedCost + extraWorkerBytes;
+		boolean paired = orderedRanges > 0 && orderedRanges < costs.length
+				&& hasPairedScans(scanPlan, sourceFamily);
+		long generalBytes = sharedScratch;
+		long scratchBytes = 0;
 		int limit = Math.min(workerCount, costs.length);
+		int generalWorkers = 0;
+		int bestScore = 0;
 		workerCount = 0;
-		while (workerCount < limit) {
-			long workerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + costs[costs.length - 1 - workerCount]
-					+ (workerCount == 0 ? 0 : extraWorkerBytes);
+		for (int general = 1; general <= limit; general++) {
+			long workerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + costs[costs.length - general]
+					+ (general == 1 ? 0 : extraWorkerBytes);
 			// The first worker may exceed the soft allowance, never the hard seal limit.
-			if (workerBytes > available - scratchBytes - (workerCount + 1L) * minimumSeal
-					|| workerCount > 0 && workerBytes > temporaryAllowance - scratchBytes) {
+			if (workerBytes > available - generalBytes - general * minimumSeal
+					|| general > 1 && workerBytes > temporaryAllowance - generalBytes) {
 				break;
 			}
-			scratchBytes += workerBytes;
-			workerCount++;
+			generalBytes += workerBytes;
+			// Additional workers can only claim predicate-first ranges. Reserve their maximum
+			// cost, including a private fanout column and room to seal every active worker.
+			long spare = Math.min(Math.max(0, temporaryAllowance - generalBytes) / orderedWorkerBytes,
+					(available - generalBytes - general * minimumSeal) / (orderedWorkerBytes + minimumSeal));
+			int ordered = (int) Math.min(Math.min(limit - general, orderedRanges), spare);
+			int width = general + ordered;
+			// Paired scans read each quad twice. Only general workers can do the interleaved
+			// half. Prefer greater useful concurrency, keeping more flexible workers on ties.
+			int score = paired ? general + Math.min(general, ordered) : general;
+			if (score >= bestScore) {
+				bestScore = score;
+				generalWorkers = general;
+				workerCount = width;
+				scratchBytes = generalBytes + ordered * orderedWorkerBytes;
+			}
 		}
 		if (workerCount == 0) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
-		// Keep every general worker. Additional workers can only take predicate-first
-		// ranges, so reserve their maximum cost, including the private fanout column.
-		int generalWorkers = workerCount;
-		long orderedWorkerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + orderedCost + extraWorkerBytes;
-		while (workerCount < limit && workerCount - generalWorkers < orderedRanges
-				&& orderedWorkerBytes <= temporaryAllowance - scratchBytes
-				&& orderedWorkerBytes <= available - scratchBytes - (workerCount + 1L) * minimumSeal) {
-			scratchBytes += orderedWorkerBytes;
-			workerCount++;
-		}
 		return new StreamingWorkspace(workerCount, generalWorkers, sharedScratch, scratchBytes,
 				Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
+	}
+
+	private static boolean hasPairedScans(ScanPlan plan, AdjacencySourceFamily source) {
+		int ordered = 0;
+		int oppositeOrdered = 0;
+		int interleaved = 0;
+		for (ScanRange range : plan.ranges) {
+			if (range.sourceRange == null || !range.coverage.isFull()) {
+				return false;
+			}
+			int plane = range.plane;
+			int opposite = LmdbAdjacencyPlane.of(!LmdbAdjacencyPlane.isOutgoing(plane),
+					LmdbAdjacencyPlane.isExplicit(plane));
+			long count = source.planeStatementCount(plane);
+			if (count <= 0 || count != source.planeStatementCount(opposite)) {
+				return false;
+			}
+			if (range.predicateFirst()) {
+				ordered |= 1 << plane;
+				oppositeOrdered |= 1 << opposite;
+			} else {
+				interleaved |= 1 << plane;
+			}
+		}
+		return (ordered & interleaved) == 0 && oppositeOrdered == interleaved;
 	}
 
 	private static final class StagingPool implements StreamingStagePolicy {
