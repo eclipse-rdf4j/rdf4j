@@ -1073,6 +1073,9 @@ class LmdbLexicalAccumulatorTest {
 			try {
 				second.add(1L << 42, frequent, 5);
 				discarded.add(9, frequent, 5);
+				assertEquals(1, anchorLayout(discarded).refusedBuckets);
+				// Another distinct refusal would need a bitmap, which cannot be funded here.
+				discarded.add(265, filler, 5);
 			} finally {
 				account.clearRefusalForTest();
 			}
@@ -1857,7 +1860,30 @@ class LmdbLexicalAccumulatorTest {
 				assertEquals(blocks.events, mixed.featureEvents);
 				assertEquals(1, mixed.residualGroups());
 				assertTrue(mixed.residualEvents() > 0);
-				assertSuccessorIds(delta, "helmet", 265, 521, 777);
+				var telemetry = new LmdbPostingTelemetry();
+				var report = new SingletonSet();
+				report.setRuntimeTelemetryEnabled(true);
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+					telemetry.report(report);
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+					// Planning may open a second cursor without consuming any postings.
+					assertNotNull(delta.candidates("helmet", null));
+					telemetry.report(report);
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingPackedWitnessesActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingNativeWitnessesActual"));
+					assertEquals(-1L, report.getLongMetricActual("lexicalMixedPostingResidualWitnessesActual"));
+					assertSuccessorIds(delta, "helmet", 265, 521, 777);
+				}
+				telemetry.report(report);
+				assertEquals(1L, report.getLongMetricActual("lexicalMixedPostingCursorsActual"));
+				assertEquals(1L, report.getLongMetricActual("lexicalMixedPostingUnpricedCursorsActual"));
+				assertEquals(3L, report.getLongMetricActual("lexicalMixedPostingIdsActual"));
+				assertEquals(-1L, report.getLongMetricActual("lexicalFeaturePostingCursorsActual"));
+				// Packed IDs 265 and 521 and residual ID 777 contribute before union and intersection.
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingPackedWitnessesActual") > 0);
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingNativeWitnessesActual") > 0);
+				assertTrue(report.getLongMetricActual("lexicalMixedPostingResidualWitnessesActual") > 0);
 				assertSuccessorIds(delta, "helmer", 9, 521);
 				assertSuccessorIds(worker, "helmet", 265, 521);
 			}

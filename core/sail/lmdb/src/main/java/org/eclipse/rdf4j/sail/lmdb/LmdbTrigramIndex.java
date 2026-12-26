@@ -505,6 +505,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// Only reclaim this writer's provisional storage. A sealed directory can belong to a
+	// prior generation even after its reader count falls back to one. Clearing the width
+	// also prevents a later worker merge from restoring an incomplete digit stream.
+	boolean reclaimProvisionalDigits() {
+		if (digits == null ? digitSample == null : !digits.privateWriter()) {
+			return false;
+		}
+		discardDigits();
+		return true;
+	}
+
 	private void discardDigits() {
 		digitWidth = 0;
 		sampleRemaining = 0;
@@ -562,12 +573,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		if (recordId && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
-			anchors.add(id, text, units);
+			anchors.add(id, text, units, this);
 		}
 		// A new meaning for a reused ID needs its own entry. Old entries can only
 		// add residual checks. A multiplicity-only change does not add membership.
 		if (mixedRegions != null && recordId && units >= 3) {
-			mixedRegions.add(id, text, units);
+			mixedRegions.add(id, text, units, this);
 		}
 		if (++stamp == 0) {
 			for (int b = 0; b < blocks.length; b++) {
@@ -864,7 +875,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private boolean tryMixedRegion(String needle) {
-		return mixedRegions != null && needle.length() <= 6 && needle.codePointCount(0, needle.length()) == 3;
+		if (mixedRegions == null || needle.length() < 3 || needle.length() > 8) {
+			return false;
+		}
+		// Four consecutive letters supply two necessary triples. Their intersection still
+		// requires exact verification. Never intercept a four-digit fallback here.
+		int letters = 0;
+		for (int i = 0; i < needle.length();) {
+			int cp = needle.codePointAt(i);
+			if (++letters > 4 || !LmdbLexicalAnchors.mixedLetter(Character.toLowerCase(cp))) {
+				return false;
+			}
+			i += Character.charCount(cp);
+		}
+		return letters >= 3;
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
@@ -1207,7 +1231,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 						&& saturation.exceeded(index - foldedBase, limit)) {
 					block.invalidate(slot);
 				} else {
-					block.record(slot, id, limit);
+					block.record(slot, id, limit, saturation, index - foldedBase);
 				}
 			}
 			return;
@@ -1587,13 +1611,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return true;
 		}
 
-		private void append(int slot, long id, int batches) {
+		private void append(int slot, long id, int batches, Saturation shared, int position) {
 			Posting old = postings[slot];
 			int size = old == null ? LIMIT : old.size;
 			if (old != null && old.ids[size - 1] == id) {
 				return;
 			}
 			if (old == null || old.owner != owner || size == old.ids.length) {
+				// A peer can cross the limit before our next 256-root credit. Check only
+				// before allocating and never credit this root a second time.
+				if (shared != null && shared.saturated(position, batches)) {
+					invalidate(slot);
+					return;
+				}
 				int capacity = old == null || size == old.ids.length ? size * 2 : old.ids.length;
 				// A trimmed tail need not have a power-of-two capacity.
 				boolean seal = size == POSTING_LIMIT;
@@ -1618,6 +1648,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Saturation forfeits the list, never the count. Deletions can leave stale candidates.
 		// Consumers must confirm visibility before reading a label and use its current run size.
 		void record(int slot, long id, int batches) {
+			record(slot, id, batches, null, 0);
+		}
+
+		private void record(int slot, long id, int batches, Saturation shared, int position) {
 			int size = sizes[slot];
 			if (size < 0) {
 				return;
@@ -1629,7 +1663,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			if (size == LIMIT && id != 0 && batches > 0) {
-				append(slot, id, batches);
+				append(slot, id, batches, shared, position);
 			} else if (size == LIMIT || id == 0 || !writableIds()) {
 				invalidate(slot);
 			} else {

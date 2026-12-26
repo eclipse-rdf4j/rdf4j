@@ -24,12 +24,29 @@ final class LmdbPostingTelemetry {
 	private final Map<String, Counts> families = new HashMap<>();
 
 	static ToIntFunction<long[]> observe(String family, ToIntFunction<long[]> source) {
+		return observe(family, source, null);
+	}
+
+	// One cursor's accepted physical entries before deduplication, intersection and exact verification.
+	// Native entries are a subset of packed entries. No allocation or shared updates on ordinary reads.
+	static final class Witnesses {
+		long packed;
+		long nativePacked;
+		long residual;
+	}
+
+	static Witnesses mixedWitnesses() {
+		return LmdbRuntimeProperties.active().postingTelemetry == null ? null : new Witnesses();
+	}
+
+	static ToIntFunction<long[]> observe(String family, ToIntFunction<long[]> source, Witnesses witnesses) {
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		if (telemetry == null) {
 			return source;
 		}
 		var counts = telemetry.counts(family);
-		return source instanceof LexicalPostingBatches priced ? new Priced(priced, counts) : new Cursor(source, counts);
+		return source instanceof LexicalPostingBatches priced ? new Priced(priced, counts)
+				: new Cursor(source, counts, witnesses);
 	}
 
 	private synchronized Counts counts(String family) {
@@ -45,8 +62,11 @@ final class LmdbPostingTelemetry {
 		private long ids;
 		private long unpriced;
 		private long visits;
+		private long packed;
+		private long nativePacked;
+		private long residual;
 
-		synchronized void pulled(int size, boolean first, boolean priced) {
+		synchronized void pulled(int size, boolean first, boolean priced, Witnesses witnesses) {
 			if (first) {
 				cursors++;
 				if (!priced) {
@@ -54,6 +74,12 @@ final class LmdbPostingTelemetry {
 				}
 			}
 			ids += size;
+			if (witnesses != null) {
+				packed += witnesses.packed;
+				nativePacked += witnesses.nativePacked;
+				residual += witnesses.residual;
+				witnesses.packed = witnesses.nativePacked = witnesses.residual = 0;
+			}
 		}
 
 		synchronized void visited() {
@@ -71,25 +97,36 @@ final class LmdbPostingTelemetry {
 			if (visits > 0) {
 				target.setLongMetricActual(prefix + "DriverVisitsActual", visits);
 			}
+			if (packed > 0) {
+				target.setLongMetricActual(prefix + "PackedWitnessesActual", packed);
+			}
+			if (nativePacked > 0) {
+				target.setLongMetricActual(prefix + "NativeWitnessesActual", nativePacked);
+			}
+			if (residual > 0) {
+				target.setLongMetricActual(prefix + "ResidualWitnessesActual", residual);
+			}
 		}
 	}
 
 	// A planner may open and price several cursors without ever pulling any of them.
 	private static class Cursor implements ToIntFunction<long[]> {
 		private final ToIntFunction<long[]> source;
+		private final Witnesses witnesses;
 		final Counts counts;
 		private boolean first = true;
 
-		Cursor(ToIntFunction<long[]> source, Counts counts) {
+		Cursor(ToIntFunction<long[]> source, Counts counts, Witnesses witnesses) {
 			this.source = source;
 			this.counts = counts;
+			this.witnesses = witnesses;
 		}
 
 		@Override
 		public final int applyAsInt(long[] batch) {
 			int size = source.applyAsInt(batch);
-			if (batch.length > 0 && (size > 0 || first && size == 0)) {
-				counts.pulled(size, first, source instanceof LexicalPostingBatches);
+			if (batch.length > 0 && size >= 0 && (size > 0 || first || witnesses != null)) {
+				counts.pulled(size, first, source instanceof LexicalPostingBatches, witnesses);
 				first = false;
 			}
 			return size;
@@ -100,7 +137,7 @@ final class LmdbPostingTelemetry {
 		private final LexicalPostingBatches priced;
 
 		private Priced(LexicalPostingBatches priced, Counts counts) {
-			super(priced, counts);
+			super(priced, counts, null);
 			this.priced = priced;
 		}
 

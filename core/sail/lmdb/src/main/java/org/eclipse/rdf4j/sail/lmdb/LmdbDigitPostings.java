@@ -311,6 +311,10 @@ final class LmdbDigitPostings implements AutoCloseable {
 		return owners == 1;
 	}
 
+	synchronized boolean privateWriter() {
+		return owners == 1 && end != null && next == null;
+	}
+
 	void absorb(LmdbDigitPostings other) {
 		// A prepublished worker can still contribute small lists. Its overflow no longer has a
 		// recoverable writer head, and its sealed reader cannot certify the combined snapshot.

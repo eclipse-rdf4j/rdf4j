@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,10 +22,12 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.DefaultLocale;
@@ -95,17 +98,7 @@ class LmdbMixedLexicalRegionsTest {
 			add(index, id(3), NEEDLE);
 			// Populate enough supplemental slots to amortize transposition while leaving
 			// the ordinary Han pairs in one small, unpriced segment.
-			var filler = new StringBuilder();
-			for (int i = 0; i < 1024; i++) {
-				filler.append((char) ('а' + (i >>> 8)))
-						.append((char) ('а' + ((i >>> 4) & 15)))
-						.append((char) ('а' + (i & 15)))
-						.append('!');
-			}
-			char[] text = filler.toString().toCharArray();
-			for (int group = 1; group <= 960; group++) {
-				index.add(id(group << 14), text, text.length, 1);
-			}
+			fillForTransposition(index);
 			publish(index);
 			assertNotNull(index.profile(NEEDLE, true), "supplemental regions must actually be packed");
 			var layout = new LmdbLexicalAnchors.Layout();
@@ -122,6 +115,86 @@ class LmdbMixedLexicalRegionsTest {
 			assertEquals(index.bytes(), account.totalChargedBytes());
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = OPTION, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void packedCyrillicWindowsIntersectBeforeCheckingContiguity() {
+		long cap = 32L << 20;
+		var account = new LmdbAdjacencyMemoryAccount(cap);
+		try (var index = index(account, GATE + 1)) {
+			for (int i = 1; i <= 4097; i++) {
+				add(index, id(i), "sXr");
+			}
+			add(index, SURROUND, "SØR");
+			for (int i = 4099; i < 4099 + 4097; i++) {
+				add(index, id(i), NEEDLE);
+			}
+			String needle = "пюка";
+			long hit = id(8196);
+			long separated = id(8197);
+			var labels = Map.of(hit, "ПЮКА", separated, "пюк!юка", id(8198), "юка");
+			labels.forEach((key, text) -> add(index, key, text));
+			// Four Deseret letters fill eight UTF-16 units. The writer sees uppercase scalars.
+			String supplementary = "𐐀𐐁𐐂𐐃";
+			add(index, id(8199), supplementary);
+			fillForTransposition(index);
+			publish(index);
+			assertSurround(index);
+			assertNotNull(index.profile(NEEDLE, true), "the first window is already packed");
+			assertNull(index.candidates(needle, true));
+			var profile = index.profile(needle, true);
+			assertNotNull(profile, "price both overlapping Cyrillic windows");
+			assertEquals(3, profile.maximumIds(), "the shorter list also contains the suffix-only ID");
+			assertTrue(profile.minimumReads() > 0);
+			var stream = assertInstanceOf(LexicalPostingBatches.class, index.candidateBatches(needle, true, null));
+			assertEquals(profile.minimumReads(), stream.minimumPostingReads());
+			long[] batch = new long[4096];
+			var candidates = new HashSet<Long>();
+			var matches = new HashSet<Long>();
+			for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+				assertTrue(n > 0 && n <= batch.length);
+				for (int i = 0; i < n; i++) {
+					assertTrue(candidates.add(batch[i]), "duplicate candidate");
+					String text = labels.get(batch[i]);
+					assertNotNull(text, "prefix-only ID escaped intersection");
+					if (text.toLowerCase(Locale.ROOT).contains(needle)) {
+						matches.add(batch[i]);
+					}
+				}
+			}
+			assertEquals(Set.of(hit, separated), candidates);
+			assertEquals(Set.of(hit), matches);
+			String folded = supplementary.toLowerCase(Locale.ROOT);
+			var supplementaryProfile = index.profile(folded, true);
+			assertNotNull(supplementaryProfile);
+			var supplementaryStream = assertInstanceOf(LexicalPostingBatches.class,
+					index.candidateBatches(folded, true, null));
+			assertEquals(supplementaryProfile.minimumReads(), supplementaryStream.minimumPostingReads());
+			assertEquals(1, supplementaryStream.applyAsInt(batch));
+			assertEquals(id(8199), batch[0]);
+			assertEquals(0, supplementaryStream.applyAsInt(batch));
+			assertEquals(index.bytes(), account.totalChargedBytes());
+			assertEquals(0, account.searchBudgetRefusals());
+			assertTrue(account.highWaterBytes() <= cap);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static void fillForTransposition(LmdbTrigramIndex index) {
+		var filler = new StringBuilder();
+		for (int i = 0; i < 1024; i++) {
+			filler.append((char) ('а' + (i >>> 8)))
+					.append((char) ('а' + ((i >>> 4) & 15)))
+					.append((char) ('а' + (i & 15)))
+					.append('!');
+		}
+		char[] text = filler.toString().toCharArray();
+		for (int group = 1; group <= 960; group++) {
+			index.add(id(group << 14), text, text.length, 1);
+		}
 	}
 
 	@Test

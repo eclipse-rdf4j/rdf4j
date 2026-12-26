@@ -26,6 +26,7 @@ import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.SlabCharge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPostingTelemetry.Witnesses;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -370,6 +371,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
+	static boolean mixedLetter(int folded) {
+		return folded >= 128 && Character.isLetter(folded);
+	}
+
 	private static final class Windows {
 		private final boolean mixed;
 		private boolean sampled;
@@ -401,7 +406,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			extra = -1;
 			int c = Character.toLowerCase(cp);
 			if (mixed) {
-				if (c < 128 || !Character.isLetter(c)) {
+				if (!mixedLetter(c)) {
 					run = 0;
 					return -1;
 				}
@@ -449,6 +454,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	void add(long id, char[] text, int units) {
+		add(id, text, units, null);
+	}
+
+	void add(long id, char[] text, int units, LmdbTrigramIndex owner) {
 		if (missing || units < 2 || coverage == 0) {
 			return;
 		}
@@ -492,9 +501,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				if (segment == null || segment.sealed || segment.size == segment.ids.length) {
 					Segment grown = admitGrowth() ? grow(base, segment) : null;
+					// Retry the same unrecorded event before a refusal becomes permanent.
+					if (grown == null && owner != null && owner.reclaimProvisionalDigits()) {
+						grown = admitGrowth() ? grow(base, segment) : null;
+					}
 					if (grown == null) {
 						allocationRefused = true;
-						if ((tracking != null || !groups.isEmpty() || runs != null) && refuse(bucket)) {
+						// A writer can record one missing fingerprint inline even before its first group.
+						if (refuse(bucket)) {
 							continue;
 						}
 						discard();
@@ -1239,8 +1253,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (runs != null && runs.next == null && groups.isEmpty()) {
 			return LmdbPostingTelemetry.observe("Feature", new PackedMatches(runs.first, keys, checkpoint));
 		}
+		var witnesses = runs == null ? null : LmdbPostingTelemetry.mixedWitnesses();
 		return LmdbPostingTelemetry.observe(runs == null ? "Segment" : "Mixed",
-				new Matches(groups.entrySet().iterator(), keys, checkpoint));
+				new Matches(groups.entrySet().iterator(), keys, checkpoint, witnesses), witnesses);
 	}
 
 	// Only a single fully transposed run partitions IDs into disjoint blocks. Frequency
@@ -1612,7 +1627,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
 
-		boolean collect(int key, long[] bits) {
+		boolean collect(int key, long[] bits, Witnesses witnesses) {
 			boolean accepted = false;
 			int required = key & MASK;
 			key &= ~MASK;
@@ -1640,6 +1655,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				if ((offset & ~MASK) == 0) {
 					if (required == 0 || successors == null || successors.allows(i, required)) {
 						bits[offset >>> 6] |= 1L << offset;
+						if (witnesses != null) {
+							witnesses.residual++;
+						}
 						accepted = true;
 					}
 				} else if (sealed) {
@@ -1704,7 +1722,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return true;
 		}
 
-		boolean collect(long target, long[] bits, Runnable checkpoint) {
+		boolean collect(long target, long[] bits, Runnable checkpoint, Witnesses witnesses) {
 			if (!seek(target, checkpoint)) {
 				return false;
 			}
@@ -1719,6 +1737,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				if (required == 0 || block.successors == null || block.successors.allows(at, required)) {
 					int offset = block.read(at) & MASK;
 					bits[offset >>> 6] |= 1L << offset;
+					if (witnesses != null) {
+						witnesses.packed++;
+						if (block.nativeOffsets != null) {
+							witnesses.nativePacked++;
+						}
+					}
 				}
 				at++;
 			}
@@ -1946,6 +1970,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	private final class Matches extends PinnedMatches {
+		private final Witnesses witnesses;
 		private final Iterator<Map.Entry<Long, Segment>> groups;
 		private final Probe[] probes;
 		private Map.Entry<Long, Segment> pending;
@@ -1956,7 +1981,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private int word = bits.length;
 		private long base;
 
-		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint) {
+		Matches(Iterator<Map.Entry<Long, Segment>> groups, int[] keys, Runnable checkpoint, Witnesses witnesses) {
+			this.witnesses = witnesses;
 			this.groups = groups;
 			probes = runs == null ? null : new Probe[keys.length];
 			for (var run = runs; run != null; run = run.next) {
@@ -2002,7 +2028,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 						boolean possible = probes != null;
 						// Union worker and delta witnesses before intersecting features.
 						for (var probe = probes == null ? null : probes[i]; probe != null; probe = probe.next) {
-							if (!probe.collect(base, target, checkpoint)) {
+							if (!probe.collect(base, target, checkpoint, witnesses)) {
 								return -1;
 							}
 						}
@@ -2012,7 +2038,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 							} else if (Thread.currentThread().isInterrupted()) {
 								return -1;
 							}
-							possible |= part.collect(keys[i], target);
+							possible |= part.collect(keys[i], target, witnesses);
 						}
 						if (i == 0 && !possible) {
 							word = bits.length;

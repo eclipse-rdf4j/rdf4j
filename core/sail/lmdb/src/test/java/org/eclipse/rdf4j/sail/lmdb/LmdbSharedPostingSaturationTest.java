@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSharedPostingSaturationTest {
@@ -445,6 +446,78 @@ class LmdbSharedPostingSaturationTest {
 			assertNull(merged.candidates("abc", false));
 			assertNull(merged.candidateBatches("abc", false, null));
 			assertEquals(0, account.searchBudgetRefusals());
+			assertEquals(0, account.searchHeapRefusals());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@ParameterizedTest
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.mixedLexicalRegions", value = "false")
+	@ValueSource(ints = { 0, 3840, 4096, 4352 })
+	void saturatedPeerPreventsFirstPrivateExpansion(int peerIds) {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int coverage = LmdbLexicalAnchors.ALL / 16;
+		try (var shared = LmdbTrigramIndex.Saturation.create(account, SLOT, null);
+				var local = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var first = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false);
+				var second = LmdbTrigramIndex.create(account, coverage, 10_000_000, alphabet, false)) {
+			assertNotNull(shared);
+			assertNotNull(local);
+			assertNotNull(first);
+			assertNotNull(second);
+			if (peerIds > 0) {
+				local.shareSaturation(shared);
+				first.shareSaturation(shared);
+				second.shareSaturation(shared);
+			}
+			char[] label = "abc".toCharArray();
+			for (int i = 1; i <= 4; i++) {
+				local.adjust(i, label, 3, 2, true, true);
+			}
+			// The first peer contributes 15 credits. The second can reach 16 or cross to 17.
+			for (int i = 1; i <= peerIds; i++) {
+				(i <= 3840 ? first : second).adjust(5L + i, label, 3, 3, true, true);
+			}
+			boolean saturated = peerIds > 4096;
+			if (saturated) {
+				assertNull(second.candidates("abc", false));
+				account.refuseKindForTest(MemoryKind.LEXICAL_SEARCH);
+			}
+			try {
+				// No pause, seal or local credit between the peer's update and the fifth ID.
+				local.adjust(5, label, 3, 2, true, true);
+				assertEquals(0, account.searchBudgetRefusals());
+			} finally {
+				account.clearRefusalForTest();
+			}
+			for (String needle : new String[] { "abc", "ab.", "a.c", ".bc" }) {
+				if (saturated) {
+					assertNull(local.candidates(needle, false), needle);
+				} else {
+					assertArrayEquals(new long[] { 1, 2, 3, 4, 5 }, local.candidates(needle, false), needle);
+				}
+			}
+			assertEquals(10, local.count(ABC));
+			local.sealWorker();
+			if (peerIds > 0) {
+				first.sealWorker();
+				second.sealWorker();
+				local.absorbWorker(first);
+				local.absorbWorker(second);
+			}
+			long total = 10L + 3L * peerIds;
+			assertEquals(total, local.count(ABC));
+			assertEquals(total, local.count(0x5000_0000_0061_6263L));
+			// At exactly 16 peer credits the five uncredited local IDs overflow only on merge.
+			if (peerIds + 5 > 4096) {
+				assertNull(local.candidates("abc", false));
+				assertNull(local.candidateBatches("abc", false, null));
+			} else {
+				long[] expected = new long[peerIds + 5];
+				Arrays.setAll(expected, i -> i + 1L);
+				assertArrayEquals(expected, local.candidates("abc", false));
+			}
 			assertEquals(0, account.searchHeapRefusals());
 		}
 		assertEquals(0, account.totalChargedBytes());

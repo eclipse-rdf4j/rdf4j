@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -30,6 +31,52 @@ class LmdbLexicalAnchorRefusalTest {
 	@Test
 	void firstGrowthRefusalPreservesBothWorkersCompleteKeys() {
 		verifyRefusal(false);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "1, true", "1, false", "11, true", "11, false" })
+	void emptyWritersFirstRefusalPreservesUnrelatedAnchors(int writers, boolean incumbentFirst) {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var incumbent = new LmdbLexicalAnchors(account);
+				var late = new LmdbLexicalAnchors(account)) {
+			add(incumbent, 0, "hello");
+			add(incumbent, 1, "quiet");
+			add(incumbent, 2, "ocean");
+			incumbent.sealWorker();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertNotNull(hold);
+				// Every late writer loses its first group, all for the same fingerprint.
+				for (int i = 0; i < writers; i++) {
+					try (var worker = new LmdbLexicalAnchors(account)) {
+						add(worker, 3 + i, "quiet");
+						worker.sealWorker();
+						late.absorbWorker(worker);
+					}
+				}
+				assertEquals(writers, account.searchBudgetRefusals());
+				var merged = incumbentFirst ? incumbent : late;
+				merged.absorbWorker(incumbentFirst ? late : incumbent);
+				assertOnly(merged, "hello", 0);
+				assertOnly(merged, "ocean", 2);
+				assertRefused(merged, "quiet");
+				var layout = new LmdbLexicalAnchors.Layout();
+				merged.recordLayout(layout);
+				assertEquals(1, layout.refusedBuckets);
+				assertEquals(0, layout.discardedBuckets);
+
+				// A second distinct hole requires a bitmap that cannot fit at the ceiling.
+				try (var other = new LmdbLexicalAnchors(account)) {
+					add(other, 3 + writers, "ocean");
+					other.sealWorker();
+					merged.absorbWorker(other);
+					assertNull(merged.candidates("hello", null));
+					assertNull(merged.candidates("ocean", null));
+					assertNull(merged.candidates("quiet", null));
+				}
+			}
+		}
+		assertTrue(account.highWaterBytes() <= account.maxBytes());
+		assertEquals(0, account.totalChargedBytes());
 	}
 
 	@Test

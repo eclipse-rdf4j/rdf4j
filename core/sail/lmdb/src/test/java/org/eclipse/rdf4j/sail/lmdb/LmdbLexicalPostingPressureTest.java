@@ -27,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -68,10 +70,104 @@ class LmdbLexicalPostingPressureTest {
 
 	@Test
 	@RestoreSystemProperties
+	void digitPrefixCannotDisplaceLaterTextInTheSamePredicate() throws Exception {
+		// Distinct numeric terms qualify during the first sample. Every subsequent root is a Han pair.
+		int prefix = 10_000;
+		var text = build(LIMIT, false, 1, false, prefix);
+		var both = build(LIMIT, true, 1, false, prefix);
+		assertThat(text.events).isEqualTo(KEYS - prefix);
+		assertThat(text.hit).isTrue();
+		assertThat(text.digitHits).isEqualTo(-1);
+		assertThat(both.events).isEqualTo(text.events);
+		assertThat(both.hit).isTrue();
+		assertThat(both.digitHits).isOne();
+		assertThat(both.peak).isGreaterThan(text.peak);
+
+		long room = text.peak + (both.peak - text.peak) / 2;
+		var baseline = build(room, false, 1, false, prefix);
+		var competing = build(room, true, 1, false, prefix);
+		assertThat(baseline.hit).isTrue();
+		assertThat(baseline.events).isEqualTo(text.events);
+		assertThat(baseline.incomplete).isZero();
+		assertThat(baseline.refused).isZero();
+		assertThat(competing.hit).as("room %s, off %s, on %s", room, baseline, competing).isTrue();
+		assertThat(competing.events).isEqualTo(baseline.events);
+		assertThat(competing.incomplete).isZero();
+		assertThat(competing.digitHits).isEqualTo(-1);
+	}
+
+	@Test
+	@RestoreSystemProperties
 	void standaloneDigitsRemainEligibleUnderPartialSampling() throws Exception {
 		var standalone = build(2L << 20, true, 1);
 		assertThat(standalone.digitHits).isEqualTo(27);
 		assertThat(standalone.refused).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void fundedPeerCannotRestoreReclaimedDigitCoverage(boolean fundedFirst) {
+		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var funded = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 4, alphabet, true);
+				var pressured = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 4, alphabet, true)) {
+			assertThat(funded).isNotNull();
+			assertThat(pressured).isNotNull();
+			funded.add(literal(0), "1234".toCharArray(), 4, 1);
+			pressured.add(literal(1), "5678".toCharArray(), 4, 1);
+			assertThat(pressured.candidates("5678", false)).containsExactly(literal(1));
+			char[] pair = "倀一".toCharArray();
+			funded.add(literal(2), pair, pair.length, 1);
+			funded.sealWorker();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes())) {
+				assertThat(hold).isNotNull();
+				pressured.add(literal(3), pair, pair.length, 1);
+				assertThat(pressured.collectingDigits()).isFalse();
+				assertThat(funded.candidates("1234", false)).containsExactly(literal(0));
+			}
+			pressured.sealWorker();
+			var merged = fundedFirst ? funded : pressured;
+			merged.absorbWorker(fundedFirst ? pressured : funded);
+			merged.finishPublication();
+			// A partial directory would return a false empty result for the lost worker's key.
+			for (String needle : new String[] { "1234", "5678", "9999" }) {
+				assertThat(merged.candidates(needle, false)).as(needle).isNull();
+				assertThat(merged.candidateBatches(needle, false, null)).as(needle).isNull();
+			}
+			var cursor = merged.candidateBatches("倀一", false, null);
+			assertThat(cursor).isNotNull();
+			long[] ids = new long[2];
+			assertThat(cursor.applyAsInt(ids)).isEqualTo(2);
+			assertThat(ids).containsExactlyInAnyOrder(literal(2), literal(3));
+			assertThat(cursor.applyAsInt(ids)).isZero();
+		}
+		assertThat(account.highWaterBytes()).isLessThanOrEqualTo(LIMIT);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.digitPostings", value = "true")
+	void sealedDigitsStayProtectedAcrossSharedOwnership() {
+		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+		try (var original = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 1,
+				LmdbTrigramIndex.Alphabet.of(""), true)) {
+			assertThat(original).isNotNull();
+			original.add(literal(0), "1234".toCharArray(), 4, 1);
+			original.finishPublication();
+			assertThat(original.reclaimProvisionalDigits()).isFalse();
+			try (var fold = original.emptyForFold(account)) {
+				assertThat(fold).isNotNull();
+				fold.retainReweightedDigits(original);
+				assertThat(fold.reclaimProvisionalDigits()).isFalse();
+				assertThat(original.reclaimProvisionalDigits()).isFalse();
+				assertThat(fold.candidates("1234", false)).containsExactly(literal(0));
+			}
+			assertThat(original.reclaimProvisionalDigits()).isFalse();
+			assertThat(original.candidates("1234", false)).containsExactly(literal(0));
+			assertThat(account.totalChargedBytes()).isEqualTo(original.bytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -169,6 +265,11 @@ class LmdbLexicalPostingPressureTest {
 	}
 
 	private static Result build(long room, boolean digits, int predicates, boolean folded) throws Exception {
+		return build(room, digits, predicates, folded, 0);
+	}
+
+	private static Result build(long room, boolean digits, int predicates, boolean folded, int prefix)
+			throws Exception {
 		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits));
 		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
@@ -187,7 +288,7 @@ class LmdbLexicalPostingPressureTest {
 			if (folded) {
 				populateFolded(current.get());
 			} else {
-				populate(predicate, current.get());
+				populate(predicate, current.get(), prefix);
 			}
 			return true;
 		});
@@ -215,9 +316,13 @@ class LmdbLexicalPostingPressureTest {
 			if (predicates > 1) {
 				assertThat(summaries[1].covers(KEYS + 1)).isTrue();
 				summaries[1].recordAnchorLayout(layout);
+			} else if (prefix != 0) {
+				summaries[0].recordAnchorLayout(layout);
 			}
 			long[] ids = summaries[0].candidates("1234", false);
-			result = new Result(layout.events, layout.incompleteBuckets(), predicates > 1 && containsLast(summaries[1]),
+			boolean hit = prefix != 0 ? containsLast(summaries[0], literal(KEYS - 1))
+					: predicates > 1 && containsLast(summaries[1], literal(2 * KEYS));
+			result = new Result(layout.events, layout.incompleteBuckets(), hit,
 					ids == null ? -1 : ids.length, account.searchBudgetRefusals(),
 					account.highWaterBytes() - (LIMIT - room));
 			assertThat(account.searchHeapRefusals()).isZero();
@@ -231,10 +336,13 @@ class LmdbLexicalPostingPressureTest {
 		return result;
 	}
 
-	private static void populate(int predicate, LmdbCharacterSummary summary) {
+	private static void populate(int predicate, LmdbCharacterSummary summary, int prefix) {
 		char[] value = new char[predicate == 0 ? 4 : 2];
 		for (int i = 0; i < KEYS + predicate; i++) {
-			if (predicate == 0) {
+			if (prefix != 0 && i == prefix) {
+				value = new char[2];
+			}
+			if (value.length == 4) {
 				int number = i;
 				for (int j = value.length - 1; j >= 0; j--) {
 					value[j] = (char) ('0' + number % 10);
@@ -242,15 +350,16 @@ class LmdbLexicalPostingPressureTest {
 				}
 			} else {
 				// Han pairs use anchors independently of the five-letter sampling threshold.
-				value[0] = (char) ('一' + i / 512);
-				value[1] = (char) ('一' + i % 512);
+				int pair = prefix == 0 ? i : i + 1;
+				value[0] = (char) ('一' + pair / 512);
+				value[1] = (char) ('一' + pair % 512);
 			}
 			summary.add(ValueIds.createId(ValueIds.T_LITERAL, predicate * KEYS + i + 1), value,
 					value.length, value.length, 1);
 		}
 	}
 
-	private static boolean containsLast(LmdbCharacterSummary summary) {
+	private static boolean containsLast(LmdbCharacterSummary summary, long expected) {
 		var cursor = summary.candidateBatches("倀一", false, () -> {
 		});
 		if (cursor == null) {
@@ -260,7 +369,7 @@ class LmdbLexicalPostingPressureTest {
 		int count;
 		while ((count = cursor.applyAsInt(batch)) > 0) {
 			for (int i = 0; i < count; i++) {
-				if (batch[i] == ValueIds.createId(ValueIds.T_LITERAL, 2 * KEYS + 1)) {
+				if (batch[i] == expected) {
 					return true;
 				}
 			}
