@@ -111,13 +111,28 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	static int workerLimit() {
-		int requested = Math.max(0, Integer.getInteger("rdf4j.lmdb.adjacency.lexicalWorkers", 4));
+		return workerLimit(4);
+	}
+
+	// A restored base has no concurrent structural producers. Keep the foreground CPU reserve
+	// and let reader availability, scratch admission and the work itself bound the repair.
+	static int repairWorkerLimit() {
+		return workerLimit(Integer.MAX_VALUE);
+	}
+
+	private static int workerLimit(int defaultWorkers) {
+		int requested = Math.max(0, Integer.getInteger("rdf4j.lmdb.adjacency.lexicalWorkers", defaultWorkers));
 		return Math.min(requested,
 				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
 	}
 
 	LmdbLexicalBuildCoordinator(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
 			int workers, int ranges, int predicates, long start) {
+		this(snapshot, account, workers, ranges, predicates, start, workerLimit());
+	}
+
+	private LmdbLexicalBuildCoordinator(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
+			int workers, int ranges, int predicates, long start, int requestedWorkers) {
 		this.snapshot = snapshot;
 		this.account = account;
 		initialSearchHeapRefusals = account.searchHeapRefusals();
@@ -125,7 +140,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		runsBudget = new LmdbLexicalRuns.Budget(account);
 		this.workers = workers;
 		this.start = start;
-		requestedWorkers = workerLimit();
+		this.requestedWorkers = requestedWorkers;
 		limit = Math.min(requestedWorkers, Math.max(1, workers - 1));
 		scratch = 1024L + LmdbLexicalRuns.Budget.DIRECTORY_BYTES + ranges * 128L + predicates * 32L
 				+ limit * LmdbLexicalAccumulator.WORKER_BYTES;
@@ -160,7 +175,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		var index = base.csfBase();
 		int predicates = index.predicateCount();
 		try (var job = new LmdbLexicalBuildCoordinator(snapshot, account, 1, LmdbAdjacencyPlane.PLANE_COUNT,
-				predicates, System.nanoTime())) {
+				predicates, System.nanoTime(), repairWorkerLimit())) {
 			if (!job.enabled()) {
 				return null;
 			}
@@ -1070,6 +1085,18 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			minimumPostingKeys = priorityMinimum;
 			keys = priorityKeys;
 		}
+		return fundedSampling(keys, sampleBytes);
+	}
+
+	// Recovery has already selected the owners. Forecast once for their combined key count,
+	// before the workers can consume each other's headroom. Allocation is still charged normally.
+	static Sampling repairSampling(LmdbAdjacencyMemoryAccount account, long keys) {
+		long available = searchHeadroom(account.availableBytes(), account.searchForecastHeap(),
+				account.lexicalPublicationBytes());
+		return fundedSampling(keys, available / 2);
+	}
+
+	private static Sampling fundedSampling(long keys, long sampleBytes) {
 		int coverage = keys == 0 ? 0
 				: (int) Math.min(LmdbLexicalAnchors.ALL,
 						(double) sampleBytes / keys / 64 * LmdbLexicalAnchors.ALL);

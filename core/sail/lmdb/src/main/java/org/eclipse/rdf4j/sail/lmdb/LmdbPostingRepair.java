@@ -16,11 +16,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,8 +34,9 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbPostingRepair {
 	private static final Logger logger = LoggerFactory.getLogger(LmdbPostingRepair.class);
-	private static final int MIN_SLICE_KEYS = 1 << 17;
-	private static final long LANE_BYTES = LmdbLexicalAccumulator.WORKER_BYTES + 1024;
+	static final int MIN_SLICE_KEYS = 1 << 17;
+	private static final int BATCH = 256;
+	private static final long LANE_BYTES = LmdbLexicalAccumulator.WORKER_BYTES + 1024 + 32 + 2L * BATCH * Long.BYTES;
 
 	private final ValueStore.LexicalBuildSnapshot snapshot;
 	private final LmdbAdjacencyMemoryAccount account;
@@ -41,28 +44,52 @@ final class LmdbPostingRepair {
 	private final BooleanSupplier current;
 	private final Thread coordinator = Thread.currentThread();
 	private final int capacity;
+	private final Sampling sampling;
 	private final List<Owner> owners = new ArrayList<>();
 	private final long interval = Long.getLong("rdf4j.lmdb.adjacency.lexicalProgressValues", 10_000_000L);
 	private long next = interval;
 	private long processed;
 	private volatile boolean cancelled;
+	private ExecutorService pool;
 	private int peak;
+	private int splitOwners;
+	private long largestKeys;
+	private int largestReaders;
 	private long keys;
 	private long reads;
 	private long seeks;
 	private long advances;
+	private int resumed;
+
+	record Demand(long keys, int lanes) {
+	}
 
 	static String rebuild(LmdbInMemoryAdjacencyIndex base, ValueStore.LexicalBuildSnapshot snapshot,
 			LmdbAdjacencyMemoryAccount account, BooleanSupplier current) throws IOException {
-		int limit = Math.min(LmdbLexicalBuildCoordinator.workerLimit(), snapshot.availableWorkers());
+		var summaries = base.summaries();
+		var demand = summaries.postingRepairDemand(base);
+		int limit = Math.min(demand.lanes(),
+				Math.min(LmdbLexicalBuildCoordinator.repairWorkerLimit(), snapshot.availableWorkers()));
 		for (int width = limit; width > 0; width--) {
 			try (var scratch = account.tryReserveLexicalScratch(width * LANE_BYTES)) {
 				if (scratch != null) {
-					var repair = new LmdbPostingRepair(snapshot, account, current, width);
-					boolean ready = base.summaries().recoverPostings(base, repair);
+					var sampling = LmdbLexicalBuildCoordinator.repairSampling(account, demand.keys());
+					var repair = new LmdbPostingRepair(snapshot, account, current, width, sampling);
+					boolean ready;
+					try {
+						ready = summaries.recoverPostings(base, repair);
+					} finally {
+						repair.closePool();
+					}
 					return (ready ? "ready" : "partial") + ", postingRepairKeys=" + repair.keys
 							+ ", postingRepairReads=" + repair.reads + ", postingRepairSeeks=" + repair.seeks
-							+ ", postingRepairAdvances=" + repair.advances + ", postingRepairWorkers=" + repair.peak;
+							+ ", postingRepairAdvances=" + repair.advances + ", postingRepairWorkers=" + repair.peak
+							+ ", postingRepairSplitOwners=" + repair.splitOwners
+							+ ", postingRepairLargestKeys=" + repair.largestKeys
+							+ ", postingRepairLargestReaders=" + repair.largestReaders
+							+ ", postingRepairAnchorCoverage=" + sampling.anchors()
+							+ ", postingRepairFoldedCoverage=" + sampling.folded()
+							+ (repair.resumed == 0 ? "" : ", postingRepairResumed=" + repair.resumed);
 				}
 			}
 		}
@@ -70,11 +97,12 @@ final class LmdbPostingRepair {
 	}
 
 	private LmdbPostingRepair(ValueStore.LexicalBuildSnapshot snapshot, LmdbAdjacencyMemoryAccount account,
-			BooleanSupplier current, int capacity) {
+			BooleanSupplier current, int capacity, Sampling sampling) {
 		this.snapshot = snapshot;
 		this.account = account;
 		this.current = current;
 		this.capacity = capacity;
+		this.sampling = sampling;
 	}
 
 	boolean current() {
@@ -90,18 +118,19 @@ final class LmdbPostingRepair {
 		if (owners.isEmpty()) {
 			return true;
 		}
-		if (!current()) {
-			return false;
-		}
-		int lanes = Math.min(capacity, snapshot.availableWorkers());
-		if (lanes == 0) {
-			return false;
-		}
-		for (int from = 0; from < owners.size(); from += lanes) {
-			var batch = owners.subList(from, Math.min(owners.size(), from + lanes));
-			if (!run(batch, lanes)) {
+		for (int from = 0; from < owners.size();) {
+			if (!current()) {
 				return false;
 			}
+			int lanes = Math.min(capacity, snapshot.availableWorkers());
+			if (lanes == 0) {
+				return false;
+			}
+			int end = Owner.batchEnd(owners, from, lanes);
+			if (!run(owners.subList(from, end), lanes)) {
+				return false;
+			}
+			from = end;
 		}
 		owners.clear();
 		return true;
@@ -142,6 +171,18 @@ final class LmdbPostingRepair {
 				return false;
 			}
 			for (var part : parts) {
+				// All peers have relinquished their dictionary leases. Try only the unread suffix
+				// once, serially, without waiting behind a queued ordinary reader.
+				if (part.resume >= 0) {
+					if (!current() || snapshot.availableWorkers() == 0) {
+						return false;
+					}
+					resumed++;
+					part.call();
+					if (!current()) {
+						return false;
+					}
+				}
 				if (!part.owner.accept(part)) {
 					return false;
 				}
@@ -154,6 +195,13 @@ final class LmdbPostingRepair {
 				if (!owner.target.hasTrigrams()) {
 					return false;
 				}
+				if (owner.count > 1) {
+					splitOwners++;
+				}
+				if (owner.keys > largestKeys) {
+					largestKeys = owner.keys;
+					largestReaders = owner.count;
+				}
 			}
 			return true;
 		} finally {
@@ -165,12 +213,23 @@ final class LmdbPostingRepair {
 		}
 	}
 
+	private void closePool() {
+		if (pool != null) {
+			pool.close();
+			pool = null;
+		}
+	}
+
 	private void collect(List<Part> parts) throws IOException {
-		// invokeAll cancels unfinished tasks on interruption. close joins even cancelled tasks before
-		// we can release their private output, dictionary generation, or the borrowed CSF.
-		try (var pool = Executors.newFixedThreadPool(parts.size(),
-				Thread.ofPlatform().daemon().name("lmdb-posting-repair-", 0).factory())) {
-			for (var task : pool.invokeAll(parts)) {
+		if (pool == null) {
+			pool = Executors.newFixedThreadPool(capacity,
+					Thread.ofPlatform().daemon().name("lmdb-posting-repair-", 0).factory());
+		}
+		boolean joined = false;
+		try {
+			var tasks = pool.invokeAll(parts);
+			joined = true;
+			for (var task : tasks) {
 				task.get();
 			}
 		} catch (InterruptedException interrupted) {
@@ -182,6 +241,11 @@ final class LmdbPostingRepair {
 			case RuntimeException runtime -> throw runtime;
 			case Error error -> throw error;
 			default -> throw new IOException(failure.getCause());
+			}
+		} finally {
+			// Interrupted invokeAll cancels tasks but need not join them. Do that before run releases their output.
+			if (!joined) {
+				closePool();
 			}
 		}
 	}
@@ -209,6 +273,27 @@ final class LmdbPostingRepair {
 			keys = domain.keyCount();
 		}
 
+		// Preserve discovery order. A dominant owner gets its own wave only if it can use at least two
+		// readers and each neighboring wave costs less than a quarter of its unsplit key count.
+		static int batchEnd(List<Owner> owners, int from, int lanes) {
+			int end = Math.min(owners.size(), from + lanes);
+			int largest = from;
+			long second = 0;
+			for (int i = from + 1; i < end; i++) {
+				if (owners.get(i).keys > owners.get(largest).keys) {
+					second = owners.get(largest).keys;
+					largest = i;
+				} else {
+					second = Math.max(second, owners.get(i).keys);
+				}
+			}
+			long keys = owners.get(largest).keys;
+			if (keys / 2 >= MIN_SLICE_KEYS && second < keys / 4) {
+				return largest == from ? from + 1 : largest;
+			}
+			return end;
+		}
+
 		boolean accept(Part part) {
 			if (part.postings == null || part.weight > Long.MAX_VALUE - weight
 					|| part.length > Long.MAX_VALUE - length) {
@@ -227,6 +312,7 @@ final class LmdbPostingRepair {
 		final Owner owner;
 		final long from;
 		final long to;
+		long resume = -1;
 		LmdbTrigramIndex postings;
 		long weight;
 		long length;
@@ -239,6 +325,7 @@ final class LmdbPostingRepair {
 
 		@Override
 		public Void call() throws IOException {
+			boolean continuing = resume >= 0;
 			boolean complete = false;
 			try (var reader = snapshot.openWorker(() -> cancelled || coordinator.isInterrupted())) {
 				if (reader != null) {
@@ -247,6 +334,9 @@ final class LmdbPostingRepair {
 					} finally {
 						synchronized (LmdbPostingRepair.this) {
 							keys += reader.dictionaryReads() + reader.inlineReads() + reader.repeats();
+							if (!continuing && resume >= 0) {
+								keys--; // The refused lookup counts as an attempt, never as a consumed key.
+							}
 							reads += reader.dictionaryReads();
 							seeks += reader.seeks();
 							advances += reader.advances();
@@ -254,7 +344,7 @@ final class LmdbPostingRepair {
 					}
 				}
 			} finally {
-				if (!complete) {
+				if (!complete && (continuing || resume < 0)) {
 					cancelled = true;
 				}
 			}
@@ -263,30 +353,60 @@ final class LmdbPostingRepair {
 
 		private boolean scan(LmdbLexicalAccumulator reader) throws IOException {
 			// Feature selection depends on the size of the whole predicate, including when split.
-			postings = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, owner.keys, alphabet, true);
 			if (postings == null) {
-				return false;
+				postings = LmdbTrigramIndex.create(account, sampling, owner.keys, alphabet, true);
+				if (postings == null) {
+					return false;
+				}
 			}
-			var rows = owner.domain.cursor(from, to);
+			long position = resume < 0 ? from : resume;
+			var rows = owner.domain.cursor(position, to);
+			// Only a stop requested by this reader is a normal partial result. Let poll failures propagate.
+			class Stopped extends RuntimeException {
+				private static final long serialVersionUID = 1L;
+			}
+			rows.setCancellationPoll(() -> {
+				if (reader.stopped()) {
+					throw new Stopped();
+				}
+			});
+			long[] batch = new long[2 * BATCH];
 			long pending = 0;
-			long position = from;
-			while (rows.advance()) {
-				long id = rows.key();
-				long count = rows.edgeCount();
-				if (count <= 0 || count > Long.MAX_VALUE - weight
-						|| ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+			while (position < to) {
+				int size;
+				try {
+					// Use the page rank interval for long continuations instead of decoding every fragment.
+					size = rows.fillRootCounts(batch, 0, batch, BATCH, BATCH);
+				} catch (Stopped stopped) {
 					return false;
 				}
-				int points = reader.collectPostings(id, count, postings);
-				if (points < 0 || (Long.MAX_VALUE - length) / count < points) {
+				if (size == 0) {
 					return false;
 				}
-				weight += count;
-				length += count * points;
-				position++;
-				if (++pending == 16384) {
-					progress(pending);
-					pending = 0;
+				for (int i = 0; i < size; i++) {
+					long id = batch[i];
+					long count = batch[BATCH + i];
+					if (count <= 0 || count > Long.MAX_VALUE - weight
+							|| ValueIds.termKind(id) != ValueIds.TERM_KIND_LITERAL) {
+						return false;
+					}
+					int points = reader.collectPostings(id, count, postings);
+					if (points < 0 && resume < 0 && reader.unavailable() && !reader.stopped()
+							&& snapshot.availableWorkers() == 0) {
+						progress(pending);
+						resume = position;
+						return false;
+					}
+					if (points < 0 || (Long.MAX_VALUE - length) / count < points) {
+						return false;
+					}
+					weight += count;
+					length += count * points;
+					position++;
+					if (++pending == 16384) {
+						progress(pending);
+						pending = 0;
+					}
 				}
 			}
 			progress(pending);

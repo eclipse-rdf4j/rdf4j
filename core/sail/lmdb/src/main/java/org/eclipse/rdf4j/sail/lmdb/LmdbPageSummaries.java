@@ -185,9 +185,28 @@ final class LmdbPageSummaries implements AutoCloseable {
 		out.writeInt(-1);
 	}
 
+	private boolean needsPostingRepair(int slot) {
+		return postingOwner(slot) && planes[slot].characters.needsPostings();
+	}
+
+	// Count physical owners before the first wave can consume headroom. A borrower may
+	// have different page cuts, but uses the same posting index.
+	LmdbPostingRepair.Demand postingRepairDemand(LmdbInMemoryAdjacencyIndex base) {
+		long keys = 0;
+		long lanes = 0;
+		for (int slot = 0; slot < planes.length; slot++) {
+			if (needsPostingRepair(slot)) {
+				long count = base.keyDomain(slot / 4, slot % 4).keyCount();
+				keys = Math.addExact(keys, count);
+				lanes += Math.max(1, count / LmdbPostingRepair.MIN_SLICE_KEYS);
+			}
+		}
+		return new LmdbPostingRepair.Demand(keys, (int) Math.min(Integer.MAX_VALUE, lanes));
+	}
+
 	boolean needsPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (postingOwner(slot) && planes[slot].characters.needsPostings()) {
+			if (needsPostingRepair(slot)) {
 				return true;
 			}
 		}
@@ -205,7 +224,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		try {
 			// Allocate only the original owners. Borrowers may have different page boundaries.
 			for (int slot = 0; slot < planes.length; slot++) {
-				if (!postingOwner(slot) || !planes[slot].characters.needsPostings()) {
+				if (!needsPostingRepair(slot)) {
 					continue;
 				}
 				var source = planes[slot];

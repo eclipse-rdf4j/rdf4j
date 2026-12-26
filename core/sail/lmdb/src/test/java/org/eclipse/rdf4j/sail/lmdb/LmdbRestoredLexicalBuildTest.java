@@ -32,12 +32,13 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
-@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 class LmdbRestoredLexicalBuildTest {
+	private static final String WORKERS = "rdf4j.lmdb.adjacency.lexicalWorkers";
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LABEL = VF.createIRI("urn:label");
 	private static final IRI OTHER = VF.createIRI("urn:other");
@@ -45,6 +46,35 @@ class LmdbRestoredLexicalBuildTest {
 	private static final int ROWS = 2048;
 
 	@Test
+	@ClearSystemProperty(key = WORKERS)
+	void restoredBaseUsesAvailableReadersAfterStructuralPublication(@TempDir File directory) throws Exception {
+		saveStructuralBase(directory);
+		int expected = Math.min(5,
+				LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors()));
+		var started = new CountDownLatch(expected);
+		var release = new CountDownLatch(1);
+		var store = gated(directory, started, release);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var base = direct.publishedStateForTest().base();
+			started.await(10, TimeUnit.SECONDS);
+			assertThat(expected - started.getCount()).as("concurrent restored lexical readers").isEqualTo(expected);
+			assertThat(base.lexicalPending()).isTrue();
+			release.countDown();
+			base.awaitLexicalForTest();
+			assertThat(base.lacksSummaries()).as(base.lexicalDiagnostics()).isFalse();
+			assertEnglish(connection, 2560);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		} finally {
+			release.countDown();
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = WORKERS, value = "2")
 	void mappedBaseServesWhileRebuildingWeightedLanguageFacts(@TempDir File directory) throws Exception {
 		saveStructuralBase(directory);
 		var started = new CountDownLatch(1);
@@ -92,6 +122,7 @@ class LmdbRestoredLexicalBuildTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = WORKERS, value = "2")
 	void repairUsesOriginalDictionaryAndWeightsAcrossAReplacement(@TempDir File directory) throws Exception {
 		saveStructuralBase(directory);
 		var started = new CountDownLatch(1);
@@ -141,6 +172,7 @@ class LmdbRestoredLexicalBuildTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = WORKERS, value = "2")
 	void cancellationReleasesBlockedRepairWorkersBeforeUnmapping(@TempDir File directory) throws Exception {
 		saveStructuralBase(directory);
 		var started = new CountDownLatch(1);
