@@ -1450,7 +1450,61 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return fallback;
 		}
 		var packed = packedChoice(keys, Long.MAX_VALUE);
-		return packed == null ? null : packed.profile;
+		if (packed != null) {
+			return packed.profile;
+		}
+		return unicode() ? regionProfile(keys) : null;
+	}
+
+	// Small Unicode domains often cannot amortize the feature-first directory. Price their
+	// existing segment streams with a bounded number of lookups. Saturation counters begin
+	// after promotion and can clamp during merge, so they cannot bound candidate storage.
+	private LexicalPostingProfile regionProfile(int[] keys) {
+		if (runs != null || groups.isEmpty() || groups.size() > MAX_RESIDUAL_CHECKS) {
+			return null;
+		}
+		int complete = keys.length - (partialLast(keys) ? 1 : 0);
+		if (complete == 0) {
+			return null;
+		}
+		int remaining = MAX_RESIDUAL_CHECKS;
+		int segments = 0;
+		long maximum = 0;
+		long steps = 0;
+		int[] population = new int[complete];
+		for (var head : groups.values()) {
+			Arrays.fill(population, 0);
+			for (var part = head; part != null; part = part.next) {
+				if (++segments > 4 * MAX_RESIDUAL_CHECKS) {
+					return null;
+				}
+				if (!part.sealed) {
+					remaining -= part.size;
+					if (remaining < 0) {
+						return null;
+					}
+				}
+				int lookup = part.sealed ? 1 + Integer.SIZE - Integer.numberOfLeadingZeros(part.size) : part.size;
+				steps += (long) keys.length * lookup;
+				for (int i = 0; i < complete; i++) {
+					int entries = part.occurrences(keys[i]);
+					population[i] += entries;
+					steps += entries;
+				}
+				if (complete < keys.length) {
+					steps += part.size;
+				}
+			}
+			// Union all segments within this group before intersecting complete features.
+			// Partial features can only prune. Include their cost but never lower the bound.
+			int bound = MASK + 1;
+			for (int n : population) {
+				bound = Math.min(bound, n);
+			}
+			maximum += bound;
+			steps += (2L * keys.length - 1) * ((MASK + 1) / Long.SIZE);
+		}
+		return new LexicalPostingProfile(maximum, segments, 0, 0, steps, false);
 	}
 
 	private int[] selectKeys(String needle, Runnable checkpoint) {
@@ -2288,6 +2342,50 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
 
+		private int occurrences(int key) {
+			key &= ~MASK;
+			if (!sealed) {
+				int n = 0;
+				for (int i = 0; i < size; i++) {
+					if ((ids[i] & ~MASK) == key) {
+						n++;
+					}
+				}
+				return n;
+			}
+			int from = 0;
+			int limit = size;
+			if (ids == null) {
+				int prefix = (key >>> 24) ^ 128;
+				from = prefix == 0 ? 0 : end(prefix - 1);
+				limit = end(prefix);
+				key &= 0xffffff;
+			}
+			int first = lowerBound(from, limit, key);
+			int lo = first;
+			while (lo < limit) {
+				int mid = (lo + limit) >>> 1;
+				if ((ids != null ? ids[mid] : suffix(mid)) <= (key | MASK)) {
+					lo = mid + 1;
+				} else {
+					limit = mid;
+				}
+			}
+			return lo - first;
+		}
+
+		private int lowerBound(int from, int limit, int key) {
+			while (from < limit) {
+				int mid = (from + limit) >>> 1;
+				if ((ids != null ? ids[mid] : suffix(mid)) < key) {
+					from = mid + 1;
+				} else {
+					limit = mid;
+				}
+			}
+			return from;
+		}
+
 		boolean collect(int key, long[] bits, Witnesses witnesses) {
 			boolean accepted = false;
 			int required = key & MASK;
@@ -2301,15 +2399,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				key &= 0xffffff;
 			}
 			if (sealed) {
-				int end = limit;
-				while (from < end) {
-					int mid = (from + end) >>> 1;
-					if ((ids != null ? ids[mid] : suffix(mid)) < key) {
-						from = mid + 1;
-					} else {
-						end = mid;
-					}
-				}
+				from = lowerBound(from, limit, key);
 			}
 			for (int i = from; i < limit; i++) {
 				int offset = (ids != null ? ids[i] : suffix(i)) ^ key;
