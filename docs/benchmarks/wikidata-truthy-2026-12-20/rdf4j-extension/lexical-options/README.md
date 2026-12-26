@@ -1,5 +1,10 @@
 # Substring access under memory pressure
 
+The [write and fold comparison](write-fold/README.md) follows 9,600 graph edits
+through pinned readers, consolidation and checkpoint recovery. Six of 24 JVMs
+changed the amount of work done during the run. The tables include those cases
+and the memory cost of the added postings.
+
 The [Unicode substring study](unicode-precision.md) compares fingerprint width, the
 number of object IDs represented by a posting and longer anchors. For `helmet` on a
 10% label replay, two five-character windows eliminated only 26 more candidates than
