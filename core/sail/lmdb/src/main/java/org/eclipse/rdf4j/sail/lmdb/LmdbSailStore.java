@@ -3296,6 +3296,8 @@ class LmdbSailStore implements SailStore {
 	private volatile FrontierStatisticsHeapGovernor statisticsHeapGovernor;
 	private long frontierMutationTailSequence;
 	private final Object frontierMutationTailMonitor = new Object();
+	/** No tail reaches {@link #frontierMutationTailSequence}, so the next one starts at the published coverage. */
+	private boolean frontierMutationTailDiscarded = true;
 	private final ReentrantLock frontierRebuildLock = new ReentrantLock();
 	private final Object frontierReaderAdmissionMonitor = new Object();
 	private final Set<Thread> frontierReaderWaiters = new HashSet<>();
@@ -12589,42 +12591,53 @@ class LmdbSailStore implements SailStore {
 		installCurrentFrontierMutationTail(service, latestSequence, null);
 	}
 
-	private void installCurrentFrontierMutationTail(LmdbStatisticsService service, long latestSequence, Txn reader)
+	/**
+	 * Installs the journal entries after the published coverage as the mutation tail. Foreground commits do not wait
+	 * for this, so one may be visible in the journal before the service knows it, or the other way round.
+	 *
+	 * @return {@code false} when such a commit made the service refuse the tail; the commit completes the tail itself
+	 */
+	private boolean installCurrentFrontierMutationTail(LmdbStatisticsService service, long latestSequence, Txn reader)
 			throws IOException {
 		synchronized (frontierMutationTailMonitor) {
 			if (service == null) {
-				return;
+				return true;
 			}
 			FrontierStatisticsStatus status = service.status();
 			if (status.availability() != FrontierStatisticsAvailability.READY) {
-				service.clearMutationTail();
-				frontierMutationTailSequence = latestSequence;
-				return;
+				discardFrontierMutationTail(service, latestSequence);
+				return true;
 			}
 			long coveredSequence = status.coveredSequence();
 			TripleStore.FrontierMutationJournalState journalState = reader == null
 					? tripleStore.frontierMutationJournalState()
 					: tripleStore.frontierMutationJournalState(reader);
 			if (journalState.requiresBaseRebuildAfter(coveredSequence)) {
-				service.clearMutationTail();
-				frontierMutationTailSequence = latestSequence;
-				return;
+				discardFrontierMutationTail(service, latestSequence);
+				return true;
 			}
-			if (latestSequence <= coveredSequence) {
-				service.installMutationTail(List.of());
-				frontierMutationTailSequence = latestSequence;
-				return;
-			}
+			// Read even when nothing was newer than the coverage: a commit may have arrived since, and the service
+			// decides whether these entries reach the latest one it knows.
 			List<FrontierMutation> mutations = tripleStore.readFrontierMutationsAfter(
 					coveredSequence, LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS + 1, reader);
-			if (mutations.size() <= LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS
-					&& !mutations.isEmpty() && mutations.getLast().sequence() == latestSequence) {
-				service.installMutationTail(mutations);
-			} else {
-				service.clearMutationTail();
+			if (mutations.size() > LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS
+					|| mutations.isEmpty() && latestSequence > coveredSequence) {
+				discardFrontierMutationTail(service, latestSequence);
+				return true;
 			}
-			frontierMutationTailSequence = latestSequence;
+			if (!service.installMutationTail(mutations)) {
+				return false;
+			}
+			frontierMutationTailSequence = mutations.isEmpty() ? latestSequence : mutations.getLast().sequence();
+			frontierMutationTailDiscarded = false;
+			return true;
 		}
+	}
+
+	private void discardFrontierMutationTail(LmdbStatisticsService service, long latestSequence) {
+		service.clearMutationTail();
+		frontierMutationTailSequence = latestSequence;
+		frontierMutationTailDiscarded = true;
 	}
 
 	private void appendCurrentFrontierMutationTail(long latestSequence) throws IOException {
@@ -12635,25 +12648,52 @@ class LmdbSailStore implements SailStore {
 			}
 			FrontierStatisticsStatus status = service.status();
 			if (status.availability() != FrontierStatisticsAvailability.READY) {
-				service.clearMutationTail();
-				frontierMutationTailSequence = latestSequence;
+				discardFrontierMutationTail(service, latestSequence);
 				return;
 			}
+			long coveredSequence = status.coveredSequence();
 			TripleStore.FrontierMutationJournalState journalState = tripleStore.tryFrontierMutationJournalState();
-			if (journalState == null || journalState.requiresBaseRebuildAfter(status.coveredSequence())) {
-				service.clearMutationTail();
-				frontierMutationTailSequence = latestSequence;
+			if (journalState == null || journalState.requiresBaseRebuildAfter(coveredSequence)) {
+				discardFrontierMutationTail(service, latestSequence);
 				return;
 			}
-			List<FrontierMutation> mutations = tripleStore.tryReadFrontierMutationsAfter(
-					frontierMutationTailSequence, LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS + 1);
+			if (latestSequence <= coveredSequence) {
+				// A refresh published this commit before it got here, and with that trimmed the tail to nothing.
+				frontierMutationTailSequence = latestSequence;
+				frontierMutationTailDiscarded = false;
+				return;
+			}
+			// A discarded tail has nothing to extend. Starting again at the published coverage restores it with this
+			// commit; a refresh alone could not, because under steady writes each one publishes behind a newer commit.
+			long readAfter = frontierMutationTailDiscarded
+					? coveredSequence
+					: Math.max(coveredSequence, frontierMutationTailSequence);
+			if (latestSequence - readAfter > LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS) {
+				// The range cannot fit, so the commit does not pay for reading it; a publication has to shorten it.
+				discardFrontierMutationTail(service, latestSequence);
+				return;
+			}
+			List<FrontierMutation> mutations;
+			try {
+				mutations = tripleStore.tryReadFrontierMutationsAfter(
+						readAfter, LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS + 1);
+			} catch (IOException failure) {
+				if (service.status().coveredSequence() == coveredSequence) {
+					throw failure;
+				}
+				// A publication acknowledged the start of the range in the meantime; the next commit starts behind it.
+				discardFrontierMutationTail(service, latestSequence);
+				return;
+			}
 			boolean completeRange = mutations != null
 					&& mutations.size() <= LmdbStatisticsService.MAXIMUM_IN_MEMORY_MUTATIONS
 					&& !mutations.isEmpty() && mutations.getLast().sequence() == latestSequence;
 			if (!completeRange || !service.appendMutationTail(mutations)) {
-				service.clearMutationTail();
+				discardFrontierMutationTail(service, latestSequence);
+				return;
 			}
 			frontierMutationTailSequence = latestSequence;
+			frontierMutationTailDiscarded = false;
 		}
 	}
 
@@ -12777,7 +12817,7 @@ class LmdbSailStore implements SailStore {
 			Txn metadataReader = readers.readers[1];
 			acknowledgeFrontierCoverage(manifest.coveredSequence(), metadataReader);
 			long latestSequence = currentStoreSnapshotCoordinates(metadataReader).statementMutationStamp();
-			installCurrentFrontierMutationTail(service, latestSequence, metadataReader);
+			boolean tailInstalled = installCurrentFrontierMutationTail(service, latestSequence, metadataReader);
 			long elapsedNanos = Math.max(1L, System.nanoTime() - started);
 			double rowsPerSecond = 2.0d * totalRows(manifest) * 1_000_000_000.0d / elapsedNanos;
 			service.recordBuildProgress(FrontierStatisticsBuildPhase.IDLE, rowsPerSecond, 0L,
@@ -12786,7 +12826,12 @@ class LmdbSailStore implements SailStore {
 					+ "statementVisits={}, elapsedMillis={}, averageStatementsPerSecond={}, configuredWorkers={}",
 					manifest.generationId(), totalRows(manifest), saturatedTwice(totalRows(manifest)),
 					elapsedNanos / 1_000_000L, rowsPerSecond, derivedStateBuildExecutor.configuredThreads());
-			return true;
+			if (!tailInstalled) {
+				logger.info("Frontier Statistics V2 generation {} is published, but its in-memory mutation tail was "
+						+ "refused because a commit arrived while the journal was read; a refresh is scheduled again",
+						manifest.generationId());
+			}
+			return tailInstalled;
 		} catch (IOException | RuntimeException failure) {
 			service.recordBuildProgress(FrontierStatisticsBuildPhase.FAILED, 0.0d, -1L,
 					0.0d, Double.NaN, Double.NaN);

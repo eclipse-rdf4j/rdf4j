@@ -796,8 +796,13 @@ public final class LmdbStatisticsService implements AutoCloseable {
 						: manifest.coveredEpoch();
 	}
 
-	/** Replaces the fixed-size committed overlay used until the next immutable delta publication. */
-	public synchronized void installMutationTail(List<FrontierMutation> mutations) {
+	/**
+	 * Replaces the fixed-size committed overlay used until the next immutable delta publication. Commits do not wait
+	 * for the caller's journal read, so the store may have moved on since; the present overlay is then left as it is.
+	 *
+	 * @return {@code true} when the overlay exactly covers the current mapped base through the latest store sequence
+	 */
+	public synchronized boolean installMutationTail(List<FrontierMutation> mutations) {
 		requireOpen();
 		Objects.requireNonNull(mutations, "mutations");
 		if (mutations.size() > MAXIMUM_IN_MEMORY_MUTATIONS) {
@@ -806,16 +811,17 @@ public final class LmdbStatisticsService implements AutoCloseable {
 		long baseSequence = current == null ? 0L : current.manifest().coveredSequence();
 		if (mutations.isEmpty()) {
 			if (latestStoreSequence > baseSequence) {
-				throw new IllegalArgumentException("Frontier mutation tail does not cover the committed journal");
+				return false;
 			}
 			mutationTail = FrontierMutationTail.EMPTY;
-			return;
+			return true;
 		}
 		FrontierMutationTail candidate = new FrontierMutationTail(mutations, MAXIMUM_IN_MEMORY_MUTATIONS);
 		if (!candidate.covers(baseSequence, latestStoreSequence)) {
-			throw new IllegalArgumentException("Frontier mutation tail does not exactly cover the committed journal");
+			return false;
 		}
 		mutationTail = candidate;
+		return true;
 	}
 
 	/**
