@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
+import static java.lang.foreign.ValueLayout.JAVA_CHAR;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
@@ -19,10 +20,10 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -39,20 +40,32 @@ final class LmdbSnapshotFileKey {
 	static Object read(Path path) throws IOException {
 		var attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
 		LmdbSnapshotCodec.check(attributes.isRegularFile());
-		Object key = attributes.fileKey();
-		if (key != null) {
-			return key;
+		if (nativeWindows(path)) {
+			return WindowsKey.withFile(path, 0, (arena, kernel, handle, identity) -> identity);
 		}
-		// Windows NIO leaves fileKey null. A path, timestamp or size cannot distinguish a replacement
-		// native file with the same transaction numbers. Decline the cache if we cannot identify it.
-		if (Platform.get() != Platform.WINDOWS || path.getFileSystem() != FileSystems.getDefault()
-				|| ADDRESS.byteSize() != Long.BYTES) {
+		// A path, timestamp or size cannot distinguish a replacement with the same transaction numbers.
+		Object key = attributes.fileKey();
+		if (key == null) {
 			throw new IOException("No stable checkpoint file identity for " + path);
 		}
-		return WindowsKey.read(path);
+		return key;
+	}
+
+	private static boolean nativeWindows(Path path) {
+		// Windows NIO can return a null fileKey. Use the same identity to check the staged file and
+		// the handle used to rename it, even on a JDK that supplies its own key.
+		return Platform.get() == Platform.WINDOWS && ADDRESS.byteSize() == Long.BYTES
+				&& path.getFileSystem() == FileSystems.getDefault();
+	}
+
+	static void replaceMapped(Path source, Object expected, Path target) throws IOException {
+		LmdbSnapshotCodec.check(nativeWindows(source) && target.getFileSystem() == source.getFileSystem());
+		WindowsKey.replace(source, expected, target);
 	}
 
 	private record WindowsKey(long volume, long first, long second) {
+		private static final int DELETE = 0x00010000;
+		private static final int FILE_READ_ATTRIBUTES = 0x80;
 		private static final int OPEN_EXISTING = 3;
 		private static final int FILE_SHARE_READ_WRITE_DELETE = 7;
 		private static final int FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
@@ -60,11 +73,15 @@ final class LmdbSnapshotFileKey {
 		private static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
 		private static final int FILE_ATTRIBUTE_TAG_INFO = 9;
 		private static final int FILE_ID_INFO = 18;
+		private static final int FILE_RENAME_INFO_EX = 22;
+		private static final int FILE_RENAME_REPLACE_IF_EXISTS = 1;
+		private static final int FILE_RENAME_POSIX_SEMANTICS = 2;
 
-		private static MethodHandle function(SymbolLookup library, String name, FunctionDescriptor descriptor)
+		private static MethodHandle function(SymbolLookup library, String name, FunctionDescriptor descriptor,
+				Linker.Option... options)
 				throws IOException {
 			var address = library.find(name).orElseThrow(() -> new IOException("Missing Windows function " + name));
-			return Linker.nativeLinker().downcallHandle(address, descriptor);
+			return Linker.nativeLinker().downcallHandle(address, descriptor, options);
 		}
 
 		private static String nativeName(Path path) {
@@ -76,7 +93,38 @@ final class LmdbSnapshotFileKey {
 			return absolute.startsWith("\\\\") ? "\\\\?\\UNC\\" + absolute.substring(2) : "\\\\?\\" + absolute;
 		}
 
-		static WindowsKey read(Path path) throws IOException {
+		@FunctionalInterface
+		private interface FileAction<T> {
+			T apply(Arena arena, SymbolLookup kernel, MemorySegment handle, WindowsKey identity) throws Throwable;
+		}
+
+		private static void replace(Path source, Object expected, Path target) throws IOException {
+			withFile(source, DELETE | FILE_READ_ATTRIBUTES, (arena, kernel, handle, identity) -> {
+				LmdbSnapshotCodec.check(identity.equals(expected));
+				// FILE_RENAME_INFO on Win64 has a null root at offset 8 and a trailing WCHAR array
+				// at offset 20. FileNameLength excludes its terminator. Keep all UTF-16 units intact.
+				char[] name = nativeName(target).toCharArray();
+				int bytes = Math.multiplyExact(name.length, Character.BYTES);
+				var rename = arena.allocate(24L + bytes, Long.BYTES);
+				rename.set(JAVA_INT, 0, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS);
+				rename.set(JAVA_INT, 16, bytes);
+				MemorySegment.copy(name, 0, rename, JAVA_CHAR, 20, name.length);
+				var update = function(kernel, "SetFileInformationByHandle",
+						FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT),
+						Linker.Option.captureCallState("GetLastError"));
+				var layout = Linker.Option.captureStateLayout();
+				var state = arena.allocate(layout);
+				int size = Math.toIntExact(rename.byteSize());
+				if ((int) update.invokeExact(state, handle, FILE_RENAME_INFO_EX, rename, size) == 0) {
+					long offset = layout.byteOffset(MemoryLayout.PathElement.groupElement("GetLastError"));
+					throw new IOException("Cannot replace mapped checkpoint " + target + " (Windows error "
+							+ state.get(JAVA_INT, offset) + ")");
+				}
+				return null;
+			});
+		}
+
+		private static <T> T withFile(Path path, int access, FileAction<T> action) throws IOException {
 			try (var arena = Arena.ofConfined()) {
 				SymbolLookup kernel;
 				try {
@@ -90,9 +138,12 @@ final class LmdbSnapshotFileKey {
 				var info = function(kernel, "GetFileInformationByHandleEx",
 						FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT));
 				var close = function(kernel, "CloseHandle", FunctionDescriptor.of(JAVA_INT, ADDRESS));
-				var name = arena.allocateFrom(nativeName(path), StandardCharsets.UTF_16LE);
-				// Metadata access only. Never acquire a lock or follow a reparse point in the final component.
-				var handle = (MemorySegment) open.invokeExact(name, 0, FILE_SHARE_READ_WRITE_DELETE, MemorySegment.NULL,
+				char[] units = nativeName(path).toCharArray();
+				var name = arena.allocate(JAVA_CHAR, units.length + 1L);
+				MemorySegment.copy(units, 0, name, JAVA_CHAR, 0, units.length);
+				// Only the staged file needs DELETE access. Never follow a reparse point in the final component.
+				var handle = (MemorySegment) open.invokeExact(name, access, FILE_SHARE_READ_WRITE_DELETE,
+						MemorySegment.NULL,
 						OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, MemorySegment.NULL);
 				if (handle.address() == -1L) {
 					throw new IOException("Cannot open checkpoint file for identification " + path);
@@ -109,7 +160,7 @@ final class LmdbSnapshotFileKey {
 					var key = new WindowsKey(buffer.get(JAVA_LONG, 0), buffer.get(JAVA_LONG, 8),
 							buffer.get(JAVA_LONG, 16));
 					LmdbSnapshotCodec.check((key.first | key.second) != 0);
-					return key;
+					return action.apply(arena, kernel, handle, key);
 				} finally {
 					if ((int) close.invokeExact(handle) == 0) {
 						throw new IOException("Cannot close checkpoint identity handle for " + path);

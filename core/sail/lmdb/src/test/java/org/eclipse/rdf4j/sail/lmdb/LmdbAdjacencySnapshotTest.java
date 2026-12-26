@@ -27,16 +27,23 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -183,6 +190,63 @@ class LmdbAdjacencySnapshotTest {
 		try (var r = c.prepareTupleQuery("SELECT (SUM(?o) AS ?n) WHERE {?s <" + RDF.VALUE + "> ?o}").evaluate()) {
 			assertThat(r.next().getValue("n").stringValue()).isEqualTo(Long.toString(value));
 			assertThat(r.hasNext()).isFalse();
+		}
+	}
+
+	@Test
+	void failedInitializationReleasesCheckpointOwnersBeforeReopen(@TempDir File directory) throws Exception {
+		create(directory);
+		verifyOpen(directory, config(true), true, 12291, 8390656);
+		var payload = image(directory);
+		var original = fileIdentity(payload);
+		var injected = new IllegalStateException("failure before native provider discovery");
+		var failed = new LmdbStore(directory, config(true)) {
+			@Override
+			public synchronized boolean isNativeQueryEngineEnabled() {
+				// The backing store has been assigned. Background work starts only after super.init() returns.
+				if (getBackingStore() != null) {
+					throw injected;
+				}
+				return super.isNativeQueryEngineEnabled();
+			}
+		};
+		try {
+			assertThatThrownBy(failed::init).isInstanceOf(SailException.class).hasCause(injected);
+			assertThat(injected.getSuppressed()).isEmpty();
+			var backing = failed.getBackingStore();
+			assertThat(backing.nativeStoresClosed()).isTrue();
+			assertThat(backing.adjacencyClosePending()).isFalse();
+			var retired = backing.directAdjacencyStore();
+			assertThat(retired.stopped()).isTrue();
+			var metrics = retired.snapshotMetrics();
+			assertThat(metrics.buildsStarted).isZero();
+			assertThat(metrics.activeViews).isZero();
+			assertThat(metrics.totalChargedBytes).isZero();
+			assertThat(fileIdentity(payload)).isEqualTo(original);
+
+			// Reopen before any explicit shutdown of the failed instance can mask a leaked directory lock.
+			var store = new LmdbStore(directory, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				direct = ready(store);
+				assertThat(direct.snapshotMetrics().buildsStarted).isOne();
+				assertThat(c.size()).isEqualTo(12291);
+				assertSum(c, 8390656);
+				if (direct.snapshotMetrics().pass3SourceVisits > 0) {
+					// A new clean marker can expire the prior seal. Wait for its replacement before close.
+					assertThat(ApplierStepping.awaitCondition(() -> !original.equals(fileIdentity(payload)), 10,
+							TimeUnit.SECONDS)).as("replacement checkpoint published").isTrue();
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			var sealed = fileIdentity(payload);
+			verifyOpen(directory, config(true), true, 12291, 8390656);
+			assertThat(fileIdentity(payload)).isEqualTo(sealed);
+		} finally {
+			failed.shutDown();
 		}
 	}
 
@@ -882,6 +946,103 @@ class LmdbAdjacencySnapshotTest {
 			}
 		}).isInstanceOfAny(IOException.class, LmdbAdjacencyMemoryRefusedException.class);
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void dictionaryCommitBeforeTripleAbortCannotPoisonCheckpointReplay(@TempDir File directory) throws Exception {
+		create(directory);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:s:0");
+		var original = vf.createStatement(subject, RDF.FIRST, vf.createLiteral("Helmet 0", "en"), RDF.BAG);
+		var aborted = vf.createStatement(subject, RDF.FIRST, vf.createLiteral("unpublished dictionary label", "en"),
+				RDF.BAG);
+		var committed = vf.createStatement(subject, RDF.FIRST, vf.createLiteral("published replacement label", "en"),
+				RDF.BAG);
+		boolean eligible;
+		try (var old = repo.getConnection(); var writer = repo.getConnection()) {
+			var direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var backing = store.getBackingStore();
+			var triples = backing.getTripleStore();
+			var values = backing.valueStore();
+			var log = triples.adjacencyCommitLog();
+			long revision = triples.getDataRevision();
+			long tripleTxn = triples.trustedTransactionId();
+			old.begin(IsolationLevels.SNAPSHOT);
+			assertLabel(old, original);
+			assertThat(values.getId(aborted.getObject())).isEqualTo(LmdbValue.UNKNOWN_ID);
+			long valueTxn = values.lastTransactionId();
+			long generation = values.nativeCommitGeneration();
+			var calls = new AtomicInteger();
+			try (var failed = repo.getConnection()) {
+				failed.begin();
+				failed.remove(original);
+				failed.add(aborted);
+				triples.beforePhysicalCommitForTest = () -> {
+					calls.incrementAndGet();
+					assertThat(log.hasStaged()).isTrue();
+					assertThat(log.record(revision + 1)).isNull();
+					assertThat(values.nativeCommitGeneration()).isGreaterThan(generation);
+					try {
+						assertThat(values.lastTransactionId()).isGreaterThan(valueTxn);
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+					throw new SailException("abort after dictionary commit");
+				};
+				try {
+					assertThatThrownBy(failed::commit).isInstanceOf(RepositoryException.class)
+							.hasRootCauseMessage("abort after dictionary commit");
+				} finally {
+					triples.beforePhysicalCommitForTest = null;
+				}
+			}
+			assertThat(calls.get()).isOne();
+			assertThat(triples.trustedTransactionId()).isEqualTo(tripleTxn);
+			assertThat(triples.getDataRevision()).isEqualTo(revision);
+			assertThat(log.headRevision()).isEqualTo(revision);
+			assertThat(log.hasStaged()).isFalse();
+			assertLabel(writer, original);
+			writer.begin();
+			writer.remove(original);
+			writer.add(committed);
+			writer.commit();
+			direct.awaitCommitCleanupForTest();
+			assertThat(log.headRevision()).isEqualTo(revision + 1);
+			assertLabel(old, original);
+			assertLabel(writer, committed);
+			old.rollback();
+			eligible = values.allowsAdjacencyCheckpoint();
+		} finally {
+			repo.shutDown();
+		}
+
+		var reopened = new LmdbStore(directory, config(true));
+		var fresh = new SailRepository(reopened);
+		try (var c = fresh.getConnection()) {
+			var direct = ready(reopened);
+			if (eligible) {
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(direct.applierStateForTest().base().lexicalDiagnostics()).contains("restored+replay");
+			} else {
+				// Even aborted ID reuse conservatively invalidates the physical-ID journal.
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isPositive();
+			}
+			assertThat(c.size()).isEqualTo(12291L);
+			assertLabel(c, committed);
+			assertThat(c.hasStatement(aborted, false)).isFalse();
+		} finally {
+			fresh.shutDown();
+		}
+	}
+
+	private static void assertLabel(RepositoryConnection c, Statement expected) {
+		try (var rows = c.getStatements(expected.getSubject(), RDF.FIRST, null, false, RDF.BAG)) {
+			assertThat(rows.next()).isEqualTo(expected);
+			assertThat(rows.hasNext()).isFalse();
+		}
 	}
 
 	@Test

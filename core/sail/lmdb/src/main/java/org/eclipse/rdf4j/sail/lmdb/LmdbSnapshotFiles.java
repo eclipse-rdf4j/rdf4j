@@ -22,6 +22,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -35,6 +36,7 @@ import java.util.Objects;
 import java.util.Properties;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.lwjgl.system.Platform;
 
 /**
  * Disposable files owned by a repository. Never write an inode which might still be mapped by a reader. A move of one
@@ -354,10 +356,29 @@ final class LmdbSnapshotFiles {
 			return channel.position(0);
 		}
 
-		private void publish() throws IOException {
+		private void checkOwnership() throws IOException {
 			LmdbSnapshotCodec.check(created.equals(existingKey(temporary, false))
 					&& Objects.equals(previous, existingKey(target, false)));
-			Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+		}
+
+		private void publish() throws IOException {
+			checkOwnership();
+			try {
+				Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+			} catch (AccessDeniedException denied) {
+				if (role != Role.PAYLOAD || previous == null || Platform.get() != Platform.WINDOWS) {
+					throw denied;
+				}
+				// MoveFileEx cannot replace a mapped destination. POSIX rename keeps pinned readers
+				// on their original file without ever unlinking the target ahead of publication.
+				try {
+					checkOwnership();
+					LmdbSnapshotFileKey.replaceMapped(temporary, created, target);
+				} catch (IOException failed) {
+					failed.addSuppressed(denied);
+					throw failed;
+				}
+			}
 			created = null;
 		}
 

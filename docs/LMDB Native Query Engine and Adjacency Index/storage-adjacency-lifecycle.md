@@ -80,8 +80,8 @@ coverage, private temporary repositories and overflow stores skip checkpointing.
 
 The identities of both `triples/data.mdb` and `values/data.mdb` must match the saved
 generation. Replacing either file or restoring a backup under new file identities requires
-a new checkpoint, even if the paths and statement counts match. On Windows the store can
-use the volume serial number and 128-bit file ID when Java supplies no file key. If the
+a new checkpoint, even if the paths and statement counts match. On 64-bit Windows the store
+identifies files by the volume serial number and 128-bit file ID. If the
 filesystem or runtime cannot provide a stable identity, the store rebuilds adjacency
 from LMDB and skips checkpointing. Changes to the Java runtime
 version, default locale, effective adjacency limit, maximum heap, lexical heap reserve or
@@ -96,6 +96,17 @@ so the writer can atomically rename each staged file from `triples/`. A conflict
 file with an unrecognized header can block a save. Leave disk space for the new generation,
 the previous generation held by readers and ongoing LMDB growth. Mapped extents remain
 charged to the shared adjacency memory account until their last owner releases them.
+
+On Windows a reader can keep an earlier image mapped during a refresh. If the normal
+atomic move is denied, the writer requests a replacement that leaves existing handles
+on the old file. If the filesystem does not support this operation, the writer logs the
+failure and skips the refresh. The next open may need to rebuild the index from LMDB.
+
+Restore a complete, consistent backup in a fresh directory while the repository is
+closed. Never overwrite a native file in place or mix files from separate backups.
+An in-place rewrite can preserve a file identity and transaction number even when
+the statements have changed. Those checks cannot establish consistency after such
+an external edit.
 
 For a restore benchmark, build the image on the disposable repository used for that arm,
 wait for the save to finish and close cleanly. Reopen **the same repository** without

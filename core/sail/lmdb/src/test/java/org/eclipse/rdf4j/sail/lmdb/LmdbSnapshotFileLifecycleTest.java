@@ -72,10 +72,15 @@ class LmdbSnapshotFileLifecycleTest {
 	}
 
 	private static LmdbInMemoryAdjacencyIndex build(Path root, LmdbAdjacencyMemoryAccount account) throws IOException {
+		return build(root, account, 1);
+	}
+
+	private static LmdbInMemoryAdjacencyIndex build(Path root, LmdbAdjacencyMemoryAccount account, long subject)
+			throws IOException {
 		var directory = Files.createDirectory(root.resolve("triples"));
 		try (var store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
 			store.startTransaction();
-			store.storeTriple(ValueIds.createId(ValueIds.T_URI, 1), ValueIds.createId(ValueIds.T_URI, 2),
+			store.storeTriple(ValueIds.createId(ValueIds.T_URI, subject), ValueIds.createId(ValueIds.T_URI, 2),
 					ValueIds.createId(ValueIds.T_URI, 3), 0, true);
 			store.commit();
 			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 1)) {
@@ -117,6 +122,40 @@ class LmdbSnapshotFileLifecycleTest {
 			assertThat(stage).doesNotExist();
 			assertThat(LmdbSnapshotFiles.owned(target)).isTrue();
 		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void replaceMappedPayloadKeepsBothGenerationsReadable(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var repository = Files.createDirectory(root.resolve("søkeindeks"));
+		var files = new LmdbSnapshotFiles(repository, account);
+		var payload = repository.resolve("adjacency.snapshot");
+		long original = ValueIds.createId(ValueIds.T_URI, 1);
+		long replacement = ValueIds.createId(ValueIds.T_URI, 4);
+		byte[] digest;
+		try (var base = build(repository, account)) {
+			digest = files.save(base, CONFIGURATION);
+		}
+		var identity = LmdbSnapshotFileKey.read(payload);
+		try (var pinned = files.load(digest, CONFIGURATION, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.DISABLED)) {
+			long reference = pinned.csfBase().findLocalReference(0, 0, original);
+			assertThat(reference).isNotZero();
+			try (var changed = build(Files.createDirectory(root.resolve("changed")), account, 4)) {
+				digest = files.save(changed, CONFIGURATION);
+			}
+			assertThat(LmdbSnapshotFileKey.read(payload)).isNotEqualTo(identity);
+			assertThat(repository.resolve("triples/.adjacency.snapshot.part")).doesNotExist();
+			try (var fresh = files.load(digest, CONFIGURATION, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				assertThat(fresh.csfBase().findLocalReference(0, 0, original)).isZero();
+				assertThat(fresh.csfBase().findLocalReference(0, 0, replacement)).isNotZero();
+				assertThat(pinned.csfBase().findLocalReference(0, 0, original)).isEqualTo(reference);
+				assertThat(pinned.csfBase().findLocalReference(0, 0, replacement)).isZero();
+			}
+		}
+		renameAndDelete(payload);
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
