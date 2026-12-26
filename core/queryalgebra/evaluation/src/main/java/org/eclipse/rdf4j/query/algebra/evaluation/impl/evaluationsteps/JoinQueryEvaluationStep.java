@@ -268,8 +268,10 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 					QueryEvaluationStep witnessed = null;
 					if (leftRaw.getClass() == StatementPatternQueryEvaluationStep.class
 							&& join.getLeftArg().getClass() == StatementPattern.class
-							&& rightRaw instanceof NativeTripleTermQueryEvaluationStep term) {
-						witnessed = term.withStatementObject((StatementPattern) join.getLeftArg());
+							&& rightRaw.getClass() == NativeTripleTermQueryEvaluationStep.class) {
+						var term = (NativeTripleTermQueryEvaluationStep) rightRaw;
+						witnessed = term.withStatementObject((StatementPatternQueryEvaluationStep) leftRaw,
+								(StatementPattern) join.getLeftArg());
 					}
 					if (witnessed != null) {
 						QueryEvaluationStep receiver = JoinMetricsTracking.wrapRightInput(witnessed, join,
