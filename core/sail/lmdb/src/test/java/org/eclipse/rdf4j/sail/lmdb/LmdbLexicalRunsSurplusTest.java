@@ -113,6 +113,21 @@ class LmdbLexicalRunsSurplusTest {
 		assertThat(competing.runBytes).isLessThanOrEqualTo(room / 32 + 80 + 8 * competing.pages);
 	}
 
+	@Test
+	void competingRunsRespectLateParentReservation(@TempDir File directory, TestInfo test) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
+		long initial = 128L << 20;
+		long room = 16L << 20;
+		var early = build(new File(directory, "early"), 262144, room, 0, true);
+		var late = build(new File(directory, "late"), 262144, initial, 0, true, initial - room);
+		assertThat(early.runPages).isPositive().isLessThan(early.pages);
+		assertThat(early.runBytes).isLessThanOrEqualTo(room / 32 + 80 + 8 * early.pages);
+		assertThat(late.runBytes).as("late %s, early %s", late, early).isEqualTo(early.runBytes);
+		assertThat(late.runPages).isEqualTo(early.runPages);
+	}
+
 	private record Coverage(long pages, long runPages, long runBytes, long peak) {
 	}
 
@@ -121,6 +136,11 @@ class LmdbLexicalRunsSurplusTest {
 	}
 
 	private static Coverage build(File directory, int count, long room, long held, boolean nested)
+			throws Exception {
+		return build(directory, count, room, held, nested, 0);
+	}
+
+	private static Coverage build(File directory, int count, long room, long held, boolean nested, long lateHold)
 			throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueDBSize(128L << 20);
 		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
@@ -154,6 +174,11 @@ class LmdbLexicalRunsSurplusTest {
 				long pages = index.keyDomain(0, INCOMING).pageCount();
 				coordinator.completed(0, INCOMING, index, 0, System.nanoTime(), 0, count, count, count, 0, 0);
 				coordinator.transferTo(base);
+				// The parent can spend headroom after structural publication, before deferred readers start.
+				if (lateHold > 0) {
+					assertThat(existing.adjustTo(retained + lateHold)).isTrue();
+					assertThat(account.availableBytes()).isEqualTo(root.availableBytes());
+				}
 				coordinator.start(base);
 				coordinator.awaitForTest();
 				var attached = ArgumentCaptor.forClass(LmdbPageSummaries.class);

@@ -35,7 +35,8 @@ final class LmdbLexicalRuns {
 		static final int DIRECTORY_BYTES = 640;
 		private final LmdbAdjacencyMemoryAccount account;
 		private static final int ESTIMATED_BYTES_PER_KEY = 32;
-		private final long limit;
+		private static final int RUN_SHARE_DIVISOR = 32;
+		private long limit;
 		private long remaining;
 		private boolean surplus;
 
@@ -51,7 +52,14 @@ final class LmdbLexicalRuns {
 			this.account = account;
 			Runtime vm = Runtime.getRuntime();
 			long heap = vm.maxMemory() - vm.totalMemory() + vm.freeMemory();
-			limit = Math.min(heap, account.availableBytes()) / 32;
+			limit = Math.min(heap, account.availableBytes()) / RUN_SHARE_DIVISOR;
+			remaining = limit;
+		}
+
+		// Posting priority used the original estimate. Before submitting the first worker, tighten
+		// both page workspace and retained runs if the store or a parent has since spent headroom.
+		void restrictForPostings() {
+			limit = Math.min(limit, account.availableBytes() / RUN_SHARE_DIVISOR);
 			remaining = limit;
 		}
 

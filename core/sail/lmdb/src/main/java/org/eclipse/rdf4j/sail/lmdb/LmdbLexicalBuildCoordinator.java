@@ -253,8 +253,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			target--;
 		}
 		limit = target;
-		if (noPostingDemand && launched == 0 && !mapIncomplete) {
-			runsBudget.allowSurplus();
+		if (launched == 0 && !mapIncomplete) {
+			if (noPostingDemand) {
+				runsBudget.allowSurplus();
+			} else {
+				runsBudget.restrictForPostings();
+			}
 		}
 		while (launched < limit) {
 			launchWorker();
