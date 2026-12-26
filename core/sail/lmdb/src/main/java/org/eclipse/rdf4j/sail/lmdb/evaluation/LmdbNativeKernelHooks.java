@@ -72,6 +72,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final NativeLmdbQuerySource source;
 	private final RowState scratch;
 	private final KernelScalarInput scalarInput;
+	private boolean samplePairs;
+	private int sampledPairs;
+	private long pairSketch;
+	private long[] pairAnswers;
 	/** Lazy and worker-local. A query owns every matcher and its reservation. */
 	private LmdbNativeStringMatcher[][] storedMatchers;
 	private final KernelArithmetic.Operand[] arithmetic;
@@ -209,6 +213,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scalarInput = new KernelScalarInput(scratch);
 			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
+			this.samplePairs = filterHooks.length == 1 && pairCandidate(filterHooks[0], liveRow);
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
@@ -707,10 +712,47 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return testFilter(filterId, a0, a1, a2);
 		}
 		try {
+			if (samplePairs && a0 != UNKNOWN && a1 != UNKNOWN) {
+				return testPair(hook, a0, a1);
+			}
 			return hook.scalar.evaluate().test(scalarInput);
 		} finally {
 			scalarInput.leave();
 		}
+	}
+
+	private static boolean pairCandidate(LmdbNativeKernelBindings.FilterHook hook, RowState row) {
+		if (hook.scalar == null || hook.argSlots.length != 2 || row.encounterOrderRequired
+				|| row.hashedExpressionDomains || row.remainingDemand().bounded()
+				|| !(LmdbNativeStructuralPlan
+						.inspect(hook.source.filter) instanceof LmdbNativeCompiledBoolean scalar)) {
+			return false;
+		}
+		long reads = scalar.lexicalPairMask();
+		int first = hook.argSlots[0];
+		int second = hook.argSlots[1];
+		return reads != 0 && reads == hook.source.mask && reads == (1L << first | 1L << second)
+				&& row.summaryCell(first) == null && row.summaryCell(second) == null;
+	}
+
+	// Only one scalar site is admitted. Register IDs and outcomes never cross workers or evaluations.
+	private boolean testPair(LmdbNativeKernelBindings.FilterHook hook, long left, long right) {
+		int bucket = LmdbNativeCompiledBoolean.pairBucket(left, right);
+		if (pairAnswers == null) {
+			if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+				pairSketch |= 1L << bucket;
+				samplePairs = LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch);
+				return hook.scalar.evaluate().test(scalarInput);
+			}
+			if (!memory.tryGrowIfAvailable(NativeLexicalPairMemo.BYTES)) {
+				samplePairs = false;
+				return hook.scalar.evaluate().test(scalarInput);
+			}
+			pairAnswers = new long[NativeLexicalPairMemo.WORDS];
+		}
+		int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, left, right);
+		return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, scalarInput, hook.source.filter)
+				: NativeLexicalPairMemo.store(pairAnswers, at, left, right, hook.scalar.evaluate().test(scalarInput));
 	}
 
 	@Override
@@ -1790,6 +1832,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 		}
 
+		private boolean tryGrowIfAvailable(long bytes) {
+			return reservation != null && reservation.tryGrowIfAvailable(bytes);
+		}
+
 		private void reserveOrThrow(long bytes, String reason) {
 			if (!tryReserve(bytes)) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory(reason);
@@ -1811,6 +1857,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	/** Releases state owned by this hook set without closing the query-plan filter instances. */
 	void closeState() {
 		stringExtremaIncumbent = null;
+		pairAnswers = null;
+		samplePairs = false;
 		Throwable failure = null;
 		try {
 			scratch.closeDecodedInputs();

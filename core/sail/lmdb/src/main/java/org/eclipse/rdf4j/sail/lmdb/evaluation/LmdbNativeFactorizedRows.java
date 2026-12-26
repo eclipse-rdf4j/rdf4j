@@ -1805,30 +1805,16 @@ final class LmdbNativeFactorizedRows {
 					return filter.accept(row);
 				}
 				pairMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserveIfAvailable(32L + 3L * Long.SIZE * Long.BYTES);
+						.reserveIfAvailable(NativeLexicalPairMemo.BYTES);
 				if (pairMemory == null) {
 					pairMask = 0;
 					return filter.accept(row);
 				}
-				pairAnswers = new long[3 * Long.SIZE];
+				pairAnswers = new long[NativeLexicalPairMemo.WORDS];
 			}
-			for (int probe = 1; pairAnswers[3 * bucket + 2] != 0; probe++) {
-				if (pairAnswers[3 * bucket] == x && pairAnswers[3 * bucket + 1] == y) {
-					NativeExpressionDomain.checkReader(row);
-					boolean accepted = pairAnswers[3 * bucket + 2] > 0;
-					filter.recordPageOutcome(accepted, 1);
-					return accepted;
-				}
-				if (probe == 4) {
-					break;
-				}
-				bucket = (bucket + 1) & (Long.SIZE - 1);
-			}
-			boolean accepted = filter.accept(row);
-			pairAnswers[3 * bucket] = x;
-			pairAnswers[3 * bucket + 1] = y;
-			pairAnswers[3 * bucket + 2] = accepted ? 1 : -1;
-			return accepted;
+			int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, x, y);
+			return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, row, filter)
+					: NativeLexicalPairMemo.store(pairAnswers, at, x, y, filter.accept(row));
 		}
 
 		private void dropEnumScratch() {
