@@ -833,6 +833,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 	}
 
+	private Chunk claim(Window window, LmdbLanguageHistogram.Worker languages) throws InterruptedException {
+		Chunk result = claim(window);
+		if (!window.paused) {
+			return result;
+		}
+		// Only this writer can mutate its heads. Never hold the claim lock while
+		// copying them. The next claim waits for capacity or exits on shutdown.
+		languages.trimPausedPostings();
+		return claim(window);
+	}
+
 	private synchronized Chunk claim(Window window) throws InterruptedException {
 		while (!stop && !reducing) {
 			// A forecast is advisory. Size it for the peers currently writing, so a
@@ -848,7 +859,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					if (forecast > minimum && account.fitsSearchGrowth(minimum)) {
 						if (!window.paused) {
 							window.pause();
-							continue;
+							return null;
 						}
 						wait(350);
 						continue;
@@ -1033,7 +1044,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			var languages = newLanguageWorker();
 			acc.collectRuns(runs);
 			Chunk chunk;
-			while ((chunk = claim(window)) != null) {
+			while ((chunk = claim(window, languages)) != null) {
 				long begin = System.nanoTime();
 				if (window.size > 1) {
 					boolean available = window.reducePages(acc, languages);

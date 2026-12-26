@@ -103,3 +103,36 @@ rechecking after a retiring writer has sealed and refunded its workspace. Compar
 pauses that retain only bounded state and allow recovery. Retain the independent allocation checks,
 including the last reader's publication space. Record the deciding check, free heap, pending
 publication and actual per-worker allocation deltas at each decision.
+
+## Reversible worker trial on 26 December
+
+Revision `32dfac3b96` allowed paused writers to resume but kept their posting arrays at full capacity.
+The fresh format-10 run used the same JDK, CPU, heap and adjacency settings as retire302, without
+attaching a profiler. Local evidence is in `d4-format10-32dfac3b96-resume303/control/` under the
+same semantic benchmark directory. The run stopped early after a slow extension request.
+
+| Observation | retire302 | resume303 |
+| --- | ---: | ---: |
+| Structural publication, s | 492.208 | 504.315 |
+| First billion literal rows after publication, s | 383.05 | 242.59 |
+| Lexical summary after publication, s | 917.970 | 1,087.375 |
+| Anchor slack, bytes | 19,059,192 | 553,680,716 |
+| Incomplete buckets | 85 | 1,278,036 |
+| Heap refusals | 5,816 | 1,403,738 |
+| Adjacency retained / peak, MiB | 84,910 / 88,632 | 84,191 / 88,966 |
+| First helmet SELECT, ms | 3,257.349 | 111,336.178 |
+
+There were 351 pauses and 340 resumptions. Between 00:45:06.271 and 00:45:06.274 CET the
+remaining worker limit dropped from 12 to 1. All 6,707,008 eligible pages installed, but 128
+posting blocks were missing. Sampling thresholds differed (3,188 versus 3,262 of 65,536).
+The early lead disappeared by 1.83 billion literal rows. This trial failed the coverage and
+latency goals. It cannot isolate the effects of heap occupancy, sampling and writer scheduling.
+
+All 420 upstream requests completed. First-pass times summed to 31.871 s. Warm medians
+summed to 13.390 s with arithmetic and geometric means of 127.526 and 14.744 ms.
+The first helmet request returned 8,740 rows with a different raw response hash from retire302.
+Its process counters increased by 130,750,214,144 read bytes and 7,854,710 page-ins.
+The supervisor stopped further measurement. A repeat was in flight and the JVM shutdown
+watchdog fired, so there is no clean shutdown result or complete extension comparison.
+The temporary store was removed. Reclaiming unused capacity on pause requires separate
+measurement. None of the results above include that change.

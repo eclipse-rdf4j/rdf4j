@@ -450,6 +450,16 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			return characters[slot];
 		}
 
+		void trimPausedPostings() {
+			if (characters != null) {
+				for (var summary : characters) {
+					if (summary != null) {
+						summary.trimPausedPostings();
+					}
+				}
+			}
+		}
+
 		void sealPostings() {
 			if (characters != null) {
 				for (var summary : characters) {

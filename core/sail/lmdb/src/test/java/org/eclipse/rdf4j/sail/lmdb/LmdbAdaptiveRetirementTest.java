@@ -105,10 +105,23 @@ class LmdbAdaptiveRetirementTest {
 		var opened = new AtomicInteger();
 		var visited = new AtomicInteger();
 		var reduced = new AtomicInteger();
+		var summaries = new LmdbCharacterSummary[2];
 		when(snapshot.openWorker(any())).thenAnswer(open -> {
 			int lane = opened.getAndIncrement();
 			var acc = mock(LmdbLexicalAccumulator.class);
 			var last = new long[1];
+			doAnswer(call -> {
+				LmdbCharacterSummary part = call.getArgument(0);
+				if (part != null) {
+					if (summaries[lane] == null) {
+						part.enableTrigrams(account);
+						summaries[lane] = part;
+					} else {
+						assertThat(part).isSameAs(summaries[lane]);
+					}
+				}
+				return null;
+			}).when(acc).collectCharacters(any());
 			if (lane == 1) {
 				// Hold the continuing writer between completion accounting and its next claim.
 				var completed = new AtomicInteger();
@@ -132,6 +145,7 @@ class LmdbAdaptiveRetirementTest {
 					return true;
 				}
 				last[0] = call.getArgument(0);
+				summaries[lane].add(last[0], WORD, WORD.length, WORD.length, (long) call.getArgument(1));
 				visited.incrementAndGet();
 				if (ValueIds.getValue(last[0]) / 2 % ROWS == 0) {
 					events.add("page " + lane);
@@ -161,7 +175,10 @@ class LmdbAdaptiveRetirementTest {
 			try {
 				assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
 						.containsExactlyInAnyOrder("page 0", "page 1");
-				// A 4 MiB forecast fails while the two workers' 256 KiB scratch still fits.
+				long slack = (1024 - ROWS) * Integer.BYTES;
+				assertTail(summaries[0], slack);
+				long before = summaries[0].anchorBytes();
+				// The forecast exceeds 4 MiB while the two workers' 256 KiB scratch still fits.
 				try (var postings = account.tryChargeSearch(8L << 20);
 						var hold = account.tryCharge(MemoryKind.BASE,
 								account.availableBytes() - account.lexicalPublicationBytes() - (2L << 20))) {
@@ -172,6 +189,9 @@ class LmdbAdaptiveRetirementTest {
 					await(pressureSeen);
 					proceed[1].release();
 					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("still paused");
+					assertTail(summaries[0], 0);
+					assertThat(summaries[0].anchorBytes()).isEqualTo(before - slack);
+					assertTail(summaries[1], slack);
 					resumeClaim.countDown();
 					assertThat(events.poll(15, TimeUnit.SECONDS)).isEqualTo("page 1");
 					hold.close();
@@ -180,6 +200,11 @@ class LmdbAdaptiveRetirementTest {
 					proceed[1].release();
 					assertThat(new String[] { events.poll(15, TimeUnit.SECONDS), events.poll(15, TimeUnit.SECONDS) })
 							.containsExactlyInAnyOrder("page 0", "page 1");
+					var resumed = new LmdbLexicalAnchors.Layout();
+					summaries[0].recordAnchorLayout(resumed);
+					assertThat(resumed.events).isEqualTo(2L * ROWS);
+					assertThat(resumed.incompleteBuckets()).isZero();
+					assertThat(summaries[0].covers(2L * ROWS)).isTrue();
 				}
 				assertThat(visited.get()).isEqualTo(pages * ROWS);
 				assertThat(reduced.get()).isZero();

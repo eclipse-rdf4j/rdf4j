@@ -537,7 +537,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 			resize = false;
 		}
-		int capacity = resize ? old.size * 2 : INITIAL_CAPACITY;
+		// A paused writer may have trimmed to a non-power-of-two size.
+		int capacity = resize ? Math.min(CAPACITY, Math.max(INITIAL_CAPACITY, old.size * 2)) : INITIAL_CAPACITY;
 		long baseBytes = 256L + (long) capacity * Integer.BYTES;
 		int bits = rollover ? 0 : resize ? old.bits() : successorBits;
 		var charge = reserveSegment(baseBytes, capacity, bits);
@@ -733,6 +734,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return true;
 	}
 
+	// Keep heads writable and in insertion order. The owning worker has finished its
+	// page and cannot resume until the copy and refund are complete.
+	void trimPausedPostings() {
+		for (var entry : groups.entrySet()) {
+			checkBuild();
+			Segment head = entry.getValue();
+			if (!head.sealed && head.slack() >= 256 && !trimHead(entry)) {
+				return;
+			}
+		}
+	}
+
 	void sealWorker() {
 		writerSlab = null;
 		// A small replacement can release an entire rollover buffer. Bootstrap with
@@ -765,6 +778,11 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		if (!trim || head.slack() < 256) {
 			return trim;
 		}
+		return trimHead(entry);
+	}
+
+	private boolean trimHead(Map.Entry<Long, Segment> entry) {
+		Segment head = entry.getValue();
 		var charge = LmdbTrigramIndex.reserve(account, head.trimBytes());
 		if (charge == null) {
 			return false;
@@ -775,14 +793,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				trimmed.successors = head.successors.resize(head.size);
 			}
 			trimmed.size = head.size;
-			trimmed.sealed = true;
+			trimmed.sealed = head.sealed;
 			entry.setValue(trimmed);
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
 		}
 		bytes -= head.charge.bytes() - charge.bytes();
-		packedSavings += head.slack();
+		if (head.sealed) {
+			packedSavings += head.slack();
+		}
 		head.charge.close();
 		return true;
 	}

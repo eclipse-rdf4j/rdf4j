@@ -1150,6 +1150,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	void trimPausedPostings() {
+		anchors.trimPausedPostings();
+		if (mixedRegions != null) {
+			mixedRegions.trimPausedPostings();
+		}
+	}
+
 	void sealWorker() {
 		if (digitSample != null) {
 			discardDigits();
