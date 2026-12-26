@@ -339,6 +339,35 @@ class LmdbDirectAdjacencySnapshotTest {
 	}
 
 	@Test
+	void objectOnlySelectionStaysCoveredWhenItBecomesAPredicate() throws IOException {
+		// O1 has a dictionary ID, but the initial statement set contains no selected predicate.
+		openStore(DirectAdjacencyCoverage.SELECTED, List.of(O1));
+		var before = dataset();
+		try {
+			long predicate = before.idOf(O1);
+			long subject = before.idOf(S1);
+			assertThat(predicate).isPositive();
+			assertThat(collect(before.statements(subject, predicate, -1, -1))).isEmpty();
+			try (var conn = repo.getConnection()) {
+				conn.add(S1, O1, O2);
+			}
+			direct.pauseApplierForTest(false);
+			var after = dataset();
+			try {
+				long hits = direct.snapshotMetrics().lookupHits;
+				assertThat(collect(after.statements(subject, predicate, -1, -1)))
+						.containsExactly(new long[] { subject, predicate, after.idOf(O2), 0 });
+				assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hits);
+				assertThat(collect(before.statements(subject, predicate, -1, -1))).isEmpty();
+			} finally {
+				((org.eclipse.rdf4j.sail.base.SailDataset) after).close();
+			}
+		} finally {
+			((org.eclipse.rdf4j.sail.base.SailDataset) before).close();
+		}
+	}
+
+	@Test
 	void selectedPredicateAbsentAtBaseClassifiesOnFirstCommit() throws IOException {
 		openStore(DirectAdjacencyCoverage.SELECTED, List.of(P1, P_NEW));
 

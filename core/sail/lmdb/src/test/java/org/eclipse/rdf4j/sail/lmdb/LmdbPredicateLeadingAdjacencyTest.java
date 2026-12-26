@@ -183,6 +183,44 @@ class LmdbPredicateLeadingAdjacencyTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(strings = { "posc,psoc", "spoc,posc" })
+	void buildsSelectedCoverageWhenOneIriOnlyOccursAsAnObject(String indexes, @TempDir File dir)
+			throws Exception {
+		long objectOnly = uri(15);
+		var coverage = LmdbAdjacencyCoverage.selected(new long[] { objectOnly, Q }, Set.of());
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var store = new TripleStore(dir, new LmdbStoreConfig(indexes), null)) {
+			store.startTransaction();
+			store.storeTriple(subject(0, 0), P, objectOnly, 0, true);
+			store.storeTriple(subject(0, 0), Q, object(0), 0, true);
+			store.storeTriple(subject(2, 0), Q, object(1), CONTEXTS[1], false);
+			store.commit();
+
+			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 4);
+					var index = LmdbPagedCsfBaseBuilder.build(family, coverage, account, 1L << 20, 1L << 16, 4, null)) {
+				assertThat(index.statementCount()).isEqualTo(2L);
+				assertThat(index.coverage().covers(P)).isFalse();
+				assertThat(index.coverage().covers(objectOnly)).isTrue();
+				assertThat(index.coverage().covers(Q)).isTrue();
+				for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+					assertThat(index.planeStatistics().quadCount(P, plane)).isZero();
+					assertThat(index.planeStatistics().quadCount(objectOnly, plane)).isZero();
+					assertThat(index.planeStatistics().quadCount(Q, plane)).isOne();
+					boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+					int offset = LmdbAdjacencyPlane.isExplicit(plane) ? 0 : 1;
+					long run = index.findRun(outgoing ? subject(plane, 0) : object(offset), plane, Q);
+					assertThat(run).isPositive();
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(index.arenaCatalog(), run, 0))
+							.isEqualTo(outgoing ? object(offset) : subject(plane, 0));
+					assertThat(LmdbAdjacencyRunCodec.contextAt(index.arenaCatalog(), index.contextCatalog(), run, 0))
+							.isEqualTo(CONTEXTS[offset]);
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void buildsEmptyAndInferredOnlyWithMisleadingPrefixes(boolean inferred, @TempDir File dir)
 			throws Exception {

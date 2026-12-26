@@ -80,8 +80,6 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private long[] inferredWeights;
 	private boolean explicitWeightsResolved;
 	private boolean inferredWeightsResolved;
-	private LmdbAdjacencyCoverage weighedCoverage;
-	private long[] weighedCoveragePredicates;
 
 	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision) {
 		this(tripleStore, txn, snapshotRevision, false);
@@ -183,7 +181,9 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				: INCOMING_PREDICATE_ROW_FIELDS;
 		var prefixPlan = new LmdbPrefixRunPlan(outgoing ? outgoingIndex : incomingIndex, fields, fields.length);
 		if (!coverage.isFull()) {
-			return planSelectedPredicateRanges(prefixPlan, coverage, explicit, outgoing, targetRanges);
+			// A configured IRI can already have an ID as an object but no predicate ordinal in this snapshot.
+			// Plan only the observed, covered predicates. Keep the full selection for later commits.
+			return planSelectedPredicateRanges(prefixPlan, sortedPredicates, explicit, outgoing, targetRanges);
 		}
 		// A predicate-leading plan means the predicate is the index's first key field, so a predicate boundary is a
 		// raw key boundary and the work can be cut by statement count instead of by interpolated key space. This is
@@ -332,14 +332,13 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		return planned;
 	}
 
-	private ScanRange[] planSelectedPredicateRanges(LmdbPrefixRunPlan prefixPlan, LmdbAdjacencyCoverage coverage,
+	private ScanRange[] planSelectedPredicateRanges(LmdbPrefixRunPlan prefixPlan, long[] selected,
 			boolean explicit, boolean outgoing, int targetRanges) throws IOException {
-		int predicateCount = coverage.selectedPredicateCount();
+		int predicateCount = selected == null ? 0 : selected.length;
 		if (predicateCount == 0 || predicateCount > targetRanges || prefixPlan == null
 				|| !prefixPlan.index().toString().startsWith("p")) {
 			return NO_SCAN_RANGES;
 		}
-		long[] selected = selectedPredicateCatalog(coverage);
 		// Spread the range budget over the selected predicates by statement count. Splitting it evenly hands a
 		// predicate with a handful of statements as many workers as one with millions.
 		long[] weights = predicateWeights(explicit, selected);
@@ -352,23 +351,6 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 					partitionsPerPredicate[ordinal]);
 		}
 		return ranges.toArray(ScanRange[]::new);
-	}
-
-	/**
-	 * Materializes a SELECTED coverage's predicate list once. The array identity is what keys the weight cache, so
-	 * rebuilding it per plane would recompute the estimate four times over.
-	 */
-	private long[] selectedPredicateCatalog(LmdbAdjacencyCoverage coverage) {
-		if (weighedCoverage != coverage) {
-			int predicateCount = coverage.selectedPredicateCount();
-			long[] selected = new long[predicateCount];
-			for (int ordinal = 0; ordinal < predicateCount; ordinal++) {
-				selected[ordinal] = coverage.selectedPredicateAt(ordinal);
-			}
-			weighedCoverage = coverage;
-			weighedCoveragePredicates = selected;
-		}
-		return weighedCoveragePredicates;
 	}
 
 	private static int[] evenPartitions(int predicateCount, int targetRanges) {
