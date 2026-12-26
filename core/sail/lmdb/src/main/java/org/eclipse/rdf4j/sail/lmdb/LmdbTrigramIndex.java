@@ -246,6 +246,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return blocks.length != 0;
 	}
 
+	boolean collectingDigits() {
+		return digitWidth != 0;
+	}
+
 	boolean hasCoverage() {
 		return compatible && (hasText() || digits != null);
 	}
@@ -257,7 +261,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				: null;
 	}
 
-	// Called on a fresh fold copy only after the page merger has verified every object identity.
+	// Only on a private index after a complete pass over the same objects or an identity-preserving fold.
 	void retainReweightedDigits(LmdbTrigramIndex source) {
 		if (compatible && source.compatible && digits == null && source.digits != null
 				&& source.digits.retainSealed()) {
@@ -863,6 +867,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (anchors == 0 && longer == null && tryMixedRegion(needle)) {
 				return mixedRegions.candidates(needle, checkpoint);
 			}
+			if (anchors == 0 && longer == null && digits != null) {
+				var fallback = digits.large(needle);
+				if (fallback != null && !excludesFiveDigitRun(needle) && digitProbe(needle, null) == null) {
+					return fallback.open(checkpoint);
+				}
+			}
 			if (longer != null || anchors == 0) {
 				return longer;
 			}
@@ -953,6 +963,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// With fewer than two lists the longer-window index may take precedence at open.
 		int anchors = sealedAnchors(needle, large);
 		if (anchors == 0) {
+			// A sealed digit supplement can supply a stream when every text anchor declined.
+			// Preserve the priority of even unpriced longer windows, as at open.
+			var fallback = digits == null ? null : digits.large(needle);
+			if (fallback != null) {
+				return this.anchors.packedProfile(needle, fallback.profile());
+			}
 			// An unpriced Han pair still wins at open, even if the region is fully packed.
 			return tryMixedRegion(needle)
 					? this.anchors.packedProfile(needle, mixedRegions.packedProfile(needle))

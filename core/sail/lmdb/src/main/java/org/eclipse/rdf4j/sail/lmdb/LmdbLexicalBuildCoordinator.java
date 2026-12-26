@@ -1586,6 +1586,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 		}
+		if (table != null && transferred && minimumDigitKeys > MIN_POSTING_KEYS && LmdbTrigramIndex.digitsEnabled()) {
+			trigramIndexes += completeDeferredDigits(base, table, predicateCount);
+		}
 		for (int i = 0; i < planes.length; i++) {
 			Plane plane = planes[i];
 			if (plane.pairs >= 1000000 || logger.isDebugEnabled()) {
@@ -1658,6 +1661,95 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				scanWork.starts, scanWork.rewinds, scanWork.warmup, scanWork.backoff, scanWork.misses, scanWork.hits,
 				scanWork.failedAdvances, scanWork.namespaceReads, scanWork.overlayHits, layout.saturatedBuckets,
 				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, sharedLiteralPages, literalRows);
+	}
+
+	// The unsampled sibling forecast protects text during parallel construction. Only now,
+	// after all incumbent merges and installations, spend actual spare capacity on digits.
+	// The table is still private. Reuse one drained worker's scratch and the same ID guard.
+	private long completeDeferredDigits(LmdbInMemoryAdjacencyIndex base, LmdbPageSummaries table, int predicateCount) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long started = System.nanoTime();
+		long indexes = 0;
+		long added = 0;
+		long attempts = 0;
+		long reads = 0;
+		for (int p = 0; p < predicateCount && !stop && !Thread.currentThread().isInterrupted(); p++) {
+			int slot = p * 4 + plane;
+			var domain = table.plane(slot);
+			if (domain == null || literalSource(p, plane) != 0 || characterSource(p, plane) != 0) {
+				continue;
+			}
+			var characters = LmdbLexicalChanges.postings(domain);
+			var incoming = base.keyDomain(p, plane);
+			long count = incoming.keyCount();
+			if (count < MIN_POSTING_KEYS || count >= minimumDigitKeys || domain.known != domain.pages
+					|| domain.literals == 0 || domain.pages - domain.literals > LmdbLexicalChanges.BATCH_SIZE
+					|| (characters == null ? domain.literals == domain.pages : !characters.mayHaveDenseDigits())) {
+				continue;
+			}
+			// Forecast one ID per root. Multi-window values can still exhaust the account.
+			// Every actual allocation, including the temporary sample, remains charged.
+			long spare = searchHeadroom(account.availableBytes(), account.searchForecastHeap(),
+					account.lexicalPublicationBytes());
+			if (count > spare / Long.BYTES || !account.fitsSearchGrowth(count * Long.BYTES)) {
+				continue;
+			}
+			if (snapshot.availableWorkers() == 0) {
+				break;
+			}
+			boolean hadText = characters != null && characters.hasTrigrams();
+			try (var reader = snapshot.openWorker(() -> stop)) {
+				if (reader == null) {
+					break;
+				}
+				attempts++;
+				long delta = collectDeferredDigits(domain, incoming, reader, characters);
+				reads += reader.dictionaryReads();
+				if (reader.unavailable()) {
+					break;
+				}
+				if (delta > 0) {
+					domain.bytes += delta;
+					table.bytes += delta;
+					added += delta;
+					if (!hadText) {
+						indexes++;
+					}
+					// Differently paged aliases own separate plane totals but share the same charge.
+					for (int q = p + 1; characters != null && characterSources != null && q < predicateCount; q++) {
+						if (characterSources[q] == slot) {
+							var alias = table.plane(q * 4 + plane);
+							if (alias != null && alias.characters == characters) {
+								alias.bytes += delta;
+							}
+						}
+					}
+				}
+			} catch (IOException failure) {
+				logger.warn("Stopping supplemental digit scan at predicate ordinal {}", p, failure);
+				break;
+			}
+		}
+		logger.info("Adjacency deferred digits: attempted={} dictionaryReads={} addedBytes={} millis={}", attempts,
+				reads, added, millis(System.nanoTime() - started));
+		return indexes;
+	}
+
+	private long collectDeferredDigits(LmdbPageSummaries.Plane plane, ImmutablePagedQuadCsfIndex.KeyDomain incoming,
+			LmdbLexicalAccumulator reader, LmdbCharacterSummary characters) throws IOException {
+		try (var pending = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			if (pending == null || !pending.collectDigits(account, incoming, reader)) {
+				return 0;
+			}
+			if (characters != null) {
+				return characters.takeDigits(pending);
+			}
+			// With no incumbent text index the workers didn't collect mixed pages. Verify
+			// all literal weight independently and keep every other key in the residual.
+			plane.changes = LmdbLexicalChanges.mixedPages(plane, incoming, account,
+					covered -> pending.covers(covered) ? pending.retain() : null);
+			return plane.changes == null ? 0 : plane.changes.bytes();
+		}
 	}
 
 	private static long millis(long nanos) {

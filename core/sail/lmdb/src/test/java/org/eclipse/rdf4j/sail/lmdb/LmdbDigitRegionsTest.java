@@ -124,6 +124,30 @@ class LmdbDigitRegionsTest {
 		assertEquals(ids.length, seen);
 	}
 
+	@Test
+	void textIndexCanOpenRetainedDigitOverflow() {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		long[] ids = LongStream.rangeClosed(1, 4097).toArray();
+		try (var text = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 65_536,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			assertNotNull(text);
+			try (var digits = index(account)) {
+				char[] label = "helmet".toCharArray();
+				for (var target : new LmdbTrigramIndex[] { text, digits }) {
+					target.add(5001, label, label.length, 1);
+					fill(target, ids);
+					target.finishPublication();
+				}
+				assertStream(digits, ids);
+				text.retainReweightedDigits(digits);
+			}
+			assertEquals(text.bytes(), account.totalChargedBytes());
+			assertArrayEquals(new long[] { 5001 }, text.candidates("helmet", false));
+			assertStream(text, ids);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 2049, 4097 })
 	void mergesOverlappingWorkersWithOrWithoutLocalPromotion(int perWorker) {

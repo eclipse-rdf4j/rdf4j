@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
 import java.util.concurrent.CancellationException;
+import java.util.function.LongFunction;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -172,6 +173,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Only the candidate stream can use the result. Counts still require complete coverage.
 	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbLanguageHistogram.Worker workers,
 			int slot, LmdbAdjacencyMemoryAccount account) {
+		return mixedPages(plane, domain, account, covered -> workers.combineCharacters(slot, covered));
+	}
+
+	static LmdbLexicalChanges mixedPages(Plane plane, KeyDomain domain, LmdbAdjacencyMemoryAccount account,
+			LongFunction<LmdbCharacterSummary> completeLiterals) {
 		if (plane.literals == 0 || plane.pages - plane.literals > BATCH_SIZE || plane.known != plane.pages) {
 			return null;
 		}
@@ -210,7 +216,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					keys[used++] = id;
 				}
 			}
-			try (var index = workers.combineCharacters(slot, covered)) {
+			try (var index = completeLiterals.apply(covered)) {
 				if (index == null || !index.hasTrigrams()) {
 					return null;
 				}
