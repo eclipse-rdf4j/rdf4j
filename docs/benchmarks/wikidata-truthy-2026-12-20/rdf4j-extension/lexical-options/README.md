@@ -1,5 +1,11 @@
 # Substring access under memory pressure
 
+The [twelve-worker pressure replay](digit-pressure/README.md) tests whether optional
+four-digit postings displace label searches. The later build preserved the work
+of all 19 label probes with digits enabled. In the mixed 10% identifier sample,
+the `08020` search on P528 verified 331 candidates for 257 hits. The label
+population stayed at 1% throughout this experiment.
+
 The [enabled-first run](feature-first-06e42de7.md) and
 [control-first run](feature-first-46b2d642.md) each cover 564 matched requests per process
 on the same format-10 store. Compare the two layouts within each run, since the two
