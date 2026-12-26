@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -383,34 +384,43 @@ class CancellableOperationCoordinatorTest {
 		CountDownLatch remoteStarted = new CountDownLatch(1);
 		CountDownLatch releaseRemote = new CountDownLatch(1);
 		AtomicInteger remoteCalls = new AtomicInteger();
+		AtomicReference<Thread> remoteWorker = new AtomicReference<>();
+		AssertionError fatalFailure = new AssertionError("remote cancellation failed fatally");
 		CancellableOperationCoordinator.Handle handle = coordinator.register("request-error", () -> {
+			remoteWorker.set(Thread.currentThread());
 			remoteCalls.incrementAndGet();
 			remoteStarted.countDown();
 			try {
-				releaseRemote.await(5, TimeUnit.SECONDS);
+				// Bound even an inline cancelAsync regression; allow time for both waiters.
+				if (!releaseRemote.await(20, TimeUnit.SECONDS)) {
+					throw new AssertionError("Timed out waiting to release the remote callback");
+				}
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
+				throw new AssertionError(e);
 			}
-			throw new AssertionError("remote cancellation failed fatally");
+			throw fatalFailure;
 		});
-		ExecutorService executor = Executors.newFixedThreadPool(2);
 
 		try {
 			assertThat(coordinator.cancelAsync(handle)).isTrue();
 			assertThat(remoteStarted.await(5, TimeUnit.SECONDS)).isTrue();
-			Future<Boolean> waiter = executor.submit(() -> coordinator.cancel("request-error"));
-			Future<?> shutdown = executor.submit(coordinator::shutdown);
+			FutureTask<Boolean> waiter = new FutureTask<>(() -> coordinator.cancel("request-error"));
+			FutureTask<Void> shutdown = new FutureTask<>(coordinator::shutdown, null);
+			awaitCancellationWaiter(Thread.ofPlatform().daemon().start(waiter));
+			awaitCancellationWaiter(Thread.ofPlatform().daemon().start(shutdown));
 			releaseRemote.countDown();
 
 			assertThatThrownBy(() -> waiter.get(5, TimeUnit.SECONDS))
 					.isInstanceOf(java.util.concurrent.ExecutionException.class)
-					.hasCauseInstanceOf(AssertionError.class);
+					.cause()
+					.isSameAs(fatalFailure);
 			assertThat(shutdown.get(5, TimeUnit.SECONDS)).isNull();
-			assertThat(remoteCalls).hasValue(1);
+			awaitCallbackWorker(remoteWorker);
 			assertThat(coordinator.cancel("request-error")).isFalse();
+			assertThat(remoteCalls).hasValue(1);
 		} finally {
 			releaseRemote.countDown();
-			executor.shutdownNow();
 		}
 	}
 
@@ -532,6 +542,21 @@ class CancellableOperationCoordinatorTest {
 		CancellableOperationCoordinator.Handle replacement = coordinator.register("request-async");
 		assertThat(replacement).isNotSameAs(handle);
 		coordinator.complete(replacement);
+	}
+
+	private static void awaitCancellationWaiter(Thread caller) throws InterruptedException {
+		// After cleanup a late caller returns false. Wait until this caller holds the attempt.
+		long start = System.nanoTime();
+		while (caller.isAlive() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+			for (StackTraceElement frame : caller.getStackTrace()) {
+				if (frame.getClassName().equals(CancellableOperationCoordinator.Handle.class.getName())
+						&& frame.getMethodName().equals("awaitCancellation")) {
+					return;
+				}
+			}
+			Thread.sleep(1);
+		}
+		throw new AssertionError("Caller did not join the in-flight cancellation: " + caller.getState());
 	}
 
 	private static void awaitCallbackWorker(AtomicReference<Thread> remoteWorker) throws InterruptedException {
