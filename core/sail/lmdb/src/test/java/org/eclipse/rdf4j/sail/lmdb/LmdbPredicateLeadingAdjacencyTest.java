@@ -156,6 +156,72 @@ class LmdbPredicateLeadingAdjacencyTest {
 			scanner.scanRange(plane, coverage, range, split);
 		}
 		assertThat(split.edges).isEqualTo(expected);
+
+		// An absent predicate between P and Q must stop before Q, even when seeking its first row.
+		for (long predicate : new long[] { Q, uri(15) }) {
+			long[] predicates = { predicate };
+			var selection = LmdbAdjacencyCoverage.selected(predicates, Set.of());
+			var selectedRanges = scanner.planRanges(plane, selection, predicates, 4);
+			assertThat(selectedRanges).isNotEmpty();
+			if (predicate == Q) {
+				assertThat(selectedRanges.length).isGreaterThan(1);
+			}
+			var captured = new Capture();
+			for (var range : selectedRanges) {
+				assertThat(range.keyRange().indexFieldSeq()).isEqualTo(outgoing ? "psoc" : "posc");
+				assertThat(range.predicateConstrained()).isTrue();
+				assertThat(range.constrainedPredicate()).isEqualTo(predicate);
+				scanner.scanRange(plane, selection, range, captured);
+			}
+			if (predicate == Q) {
+				assertThat(captured.edges).isEqualTo(subset.edges);
+			} else {
+				assertThat(captured.groups).isZero();
+				assertThat(captured.edges).isEmpty();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void buildsEmptyAndInferredOnlyWithMisleadingPrefixes(boolean inferred, @TempDir File dir)
+			throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var store = new TripleStore(dir, new LmdbStoreConfig("psco,pocs,psoc,posc"), null)) {
+			long subject = subject(LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED, 0);
+			if (inferred) {
+				store.startTransaction();
+				for (long context : CONTEXTS) {
+					store.storeTriple(subject, P, object(0), context, false);
+				}
+				store.commit();
+			}
+			try (var family = new LmdbAdjacencyBuildTxnFamily(store, 4);
+					var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(),
+							account, 1L << 20, 1L << 16, 4, null)) {
+				assertThat(index.statementCount()).isEqualTo(inferred ? CONTEXTS.length : 0L);
+				for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+					boolean active = inferred && !LmdbAdjacencyPlane.isExplicit(plane);
+					assertThat(family.isPlaneActive(plane)).isEqualTo(active);
+					assertThat(index.planeStatistics().keyCount(P, plane)).isEqualTo(active ? 1L : 0L);
+					assertThat(index.planeStatistics().quadCount(P, plane)).isEqualTo(active ? CONTEXTS.length : 0L);
+					if (active) {
+						boolean outgoing = LmdbAdjacencyPlane.isOutgoing(plane);
+						long run = index.findRun(outgoing ? subject : object(0), plane, P);
+						assertThat(run).isPositive();
+						assertThat(LmdbAdjacencyRunCodec.edgeCount(index.arenaCatalog(), run))
+								.isEqualTo(CONTEXTS.length);
+						for (int i = 0; i < CONTEXTS.length; i++) {
+							assertThat(LmdbAdjacencyRunCodec.neighborAt(index.arenaCatalog(), run, i))
+									.isEqualTo(outgoing ? object(0) : subject);
+							assertThat(LmdbAdjacencyRunCodec.contextAt(index.arenaCatalog(), index.contextCatalog(),
+									run, i)).isEqualTo(CONTEXTS[i]);
+						}
+					}
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	@ParameterizedTest
