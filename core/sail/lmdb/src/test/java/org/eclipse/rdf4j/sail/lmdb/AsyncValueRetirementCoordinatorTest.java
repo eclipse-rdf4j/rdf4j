@@ -158,6 +158,129 @@ class AsyncValueRetirementCoordinatorTest {
 		}
 	}
 
+	/**
+	 * Cancellation is when a transaction rolls back. Neither an interrupt that arrives while a later spill is being
+	 * written nor one that is still pending at rollback may cost the producer its spill file handle.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rollbackOnAnInterruptedThreadRestoresTheCommittedSpillPrefix(boolean interruptedBeforeLaterSpill)
+			throws Exception {
+		int committed = 100;
+		List<Long> processed = new CopyOnWriteArrayList<>();
+		try (Fixture fixture = new Fixture(directory, config(), collecting(processed))) {
+			Object owner = new Object();
+			fixture.cleanup.admit(owner, true);
+			Set<Long> candidates = fixture.cleanup.candidates(owner);
+			for (int i = 1; i <= committed; i++) {
+				candidates.add(candidate(i));
+			}
+			fixture.cleanup.recordBeforePublication(candidates, 0L);
+			fixture.cleanup.published(owner);
+			List<Path> streams = streamFiles(directory);
+			assertEquals(1, streams.size(), "the committed prefix must already be past its first spill");
+			Path stream = streams.get(0);
+			assertEquals(range(1, committed), readStream(stream));
+			long spilledBefore = fixture.cleanup.metrics().spilledCandidates();
+
+			AtomicReference<Throwable> spillFailure = new AtomicReference<>();
+			AtomicReference<Throwable> rollbackFailure = new AtomicReference<>();
+			AtomicLong spilledByWriter = new AtomicLong();
+			AtomicBoolean interruptedAfterSpill = new AtomicBoolean();
+			AtomicBoolean interruptedAfterRollback = new AtomicBoolean();
+			Thread writer = Thread.ofPlatform().start(() -> {
+				if (interruptedBeforeLaterSpill) {
+					Thread.currentThread().interrupt();
+				}
+				try {
+					for (int i = committed + 1; i <= committed + 50; i++) {
+						candidates.add(candidate(i));
+					}
+				} catch (Throwable failure) {
+					spillFailure.set(failure);
+				}
+				spilledByWriter.set(fixture.cleanup.metrics().spilledCandidates() - spilledBefore);
+				interruptedAfterSpill.set(Thread.currentThread().isInterrupted());
+				Thread.currentThread().interrupt();
+				try {
+					fixture.cleanup.rollback(owner);
+				} catch (Throwable failure) {
+					rollbackFailure.set(failure);
+				}
+				interruptedAfterRollback.set(Thread.currentThread().isInterrupted());
+			});
+			writer.join(10_000L);
+			assertFalse(writer.isAlive());
+
+			if (rollbackFailure.get() != null) {
+				throw new AssertionError("rollback must discard the unpublished suffix of an interrupted writer",
+						rollbackFailure.get());
+			}
+			if (spillFailure.get() != null) {
+				throw new AssertionError("a bounded local spill is not a cancellation point", spillFailure.get());
+			}
+			assertTrue(spilledByWriter.get() > 0, "the unpublished suffix must have reached a later spill");
+			assertEquals(interruptedBeforeLaterSpill, interruptedAfterSpill.get(),
+					"spilling must neither consume nor raise the caller's interrupt");
+			assertTrue(interruptedAfterRollback.get(), "rollback must leave the interrupt for the caller to observe");
+			assertTrue(candidates.isEmpty(), "the producer must be back at its committed count");
+			assertEquals(range(1, committed), readStream(stream), "only the committed prefix may remain spilled");
+
+			// The worker validates the whole stream against the published checksum, so a producer that kept either
+			// a dead file handle or the rolled back checksum state cannot deliver its next publication.
+			for (int i = 0; i < 10; i++) {
+				candidates.add(candidate(200 + i));
+			}
+			fixture.cleanup.recordBeforePublication(candidates, 1L);
+			fixture.cleanup.published(owner);
+			fixture.cleanup.complete(owner);
+			fixture.cleanup.start();
+			assertTrue(fixture.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			List<Long> expected = range(1, committed);
+			expected.addAll(range(200, 10));
+			assertEquals(expected, processed);
+			assertEquals(0L, fixture.cleanup.metrics().failedBatches());
+		}
+	}
+
+	@Test
+	void firstSpillOnAnInterruptedThreadKeepsEveryCandidate() throws Exception {
+		int count = 100;
+		List<Long> processed = new CopyOnWriteArrayList<>();
+		try (Fixture fixture = new Fixture(directory, config(), collecting(processed))) {
+			Object owner = new Object();
+			fixture.cleanup.admit(owner, true);
+			Set<Long> candidates = fixture.cleanup.candidates(owner);
+			AtomicReference<Throwable> failure = new AtomicReference<>();
+			AtomicBoolean interrupted = new AtomicBoolean();
+			Thread writer = Thread.ofPlatform().start(() -> {
+				Thread.currentThread().interrupt();
+				try {
+					for (int i = 1; i <= count; i++) {
+						candidates.add(candidate(i));
+					}
+					fixture.cleanup.recordBeforePublication(candidates, 0L);
+					fixture.cleanup.published(owner);
+				} catch (Throwable caught) {
+					failure.set(caught);
+				}
+				interrupted.set(Thread.currentThread().isInterrupted());
+			});
+			writer.join(10_000L);
+			assertFalse(writer.isAlive());
+			if (failure.get() != null) {
+				throw new AssertionError("a bounded local spill is not a cancellation point", failure.get());
+			}
+			assertTrue(interrupted.get(), "spilling must leave the interrupt for the caller to observe");
+			assertEquals(count, fixture.cleanup.metrics().spilledCandidates());
+			assertEquals(range(1, count), readStream(streamFiles(directory).get(0)));
+			fixture.cleanup.complete(owner);
+			fixture.cleanup.start();
+			assertTrue(fixture.cleanup.awaitEmpty(10, TimeUnit.SECONDS));
+			assertEquals(range(1, count), processed);
+		}
+	}
+
 	@Test
 	void fullAdmissionIsInterruptibleAndRollbackReleasesCapacity() throws Exception {
 		try (Fixture fixture = new Fixture(directory, smallestConfig(), collecting(new ArrayList<>()))) {
@@ -920,6 +1043,16 @@ class AsyncValueRetirementCoordinatorTest {
 		try (var files = Files.list(cleanupDirectory(directory))) {
 			return files.filter(path -> path.getFileName().toString().endsWith(".ids")).toList();
 		}
+	}
+
+	private static List<Long> readStream(Path stream) throws IOException {
+		ByteBuffer bytes = ByteBuffer.wrap(Files.readAllBytes(stream));
+		assertEquals(0, bytes.remaining() % Long.BYTES, "a spill stream holds whole candidate IDs");
+		List<Long> result = new ArrayList<>(bytes.remaining() / Long.BYTES);
+		while (bytes.hasRemaining()) {
+			result.add(bytes.getLong());
+		}
+		return result;
 	}
 
 	private static void writeManifestChecksum(byte[] bytes) {

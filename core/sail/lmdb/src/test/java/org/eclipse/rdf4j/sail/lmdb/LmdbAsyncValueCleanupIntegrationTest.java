@@ -21,9 +21,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -941,6 +949,80 @@ class LmdbAsyncValueCleanupIntegrationTest {
 		}
 	}
 
+	/**
+	 * A commit cancelled while its retirement candidates are past their first spill. Whether the commit itself then
+	 * completes is decided by its real cancellation points; the spill file must never be the casualty.
+	 */
+	@Test
+	void commitInterruptedWhileSpillingCandidatesLeavesTheStoreUsable(@TempDir File directory) throws Exception {
+		int statements = 128;
+		LmdbStoreConfig config = configuration(true).setAsyncValueCleanupMaxCandidates(16)
+				.setAsyncValueCleanupMaxBytes(4096)
+				.setAsyncValueCleanupBatchSize(1)
+				.setAsyncValueCleanupMaxPendingProducers(1);
+		ObservedStore store = new ObservedStore(directory, config);
+		store.init();
+		try {
+			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			addUnshared(store, statements, "first");
+			AsyncValueRetirementCoordinator coordinator = store.getBackingStore().asyncValueCleanupCoordinator();
+			assertTrue(coordinator.awaitEmpty(20, TimeUnit.SECONDS));
+			long spilledBefore = coordinator.metrics().spilledCandidates();
+			Thread committer = Thread.currentThread();
+			AtomicBoolean interruptOnce = new AtomicBoolean(true);
+			// Read on the committing thread immediately before the candidates' final pre-publication spill.
+			store.beforeDataRevision = () -> {
+				if (Thread.currentThread() == committer && coordinator.metrics().spilledCandidates() > spilledBefore
+						&& interruptOnce.compareAndSet(true, false)) {
+					committer.interrupt();
+				}
+			};
+			SailException commitFailure = null;
+			boolean interrupted;
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.clear();
+				try {
+					writer.commit();
+				} catch (SailException failure) {
+					commitFailure = failure;
+				} finally {
+					interrupted = Thread.interrupted();
+					store.beforeDataRevision = () -> {
+					};
+				}
+				assertFalse(interruptOnce.get(), "the commit must have been interrupted after its first spill");
+				assertTrue(interrupted, "cancellation must stay visible to the committing thread");
+				if (commitFailure != null) {
+					assertNoClosedChannel(commitFailure);
+					assertEquals(0, commitFailure.getSuppressed().length,
+							"the cancelled commit must roll back without a secondary failure");
+					writer.rollback();
+				}
+				writer.begin(IsolationLevels.SNAPSHOT);
+				assertEquals(commitFailure == null ? 0 : statements, writer.size(),
+						"a cancelled commit publishes everything or nothing");
+				writer.clear();
+				writer.commit();
+				assertEquals(0, writer.size());
+			}
+			addUnshared(store, statements, "second");
+			try (SailConnection writer = store.getConnection()) {
+				writer.begin(IsolationLevels.SNAPSHOT);
+				writer.clear();
+				writer.commit();
+			}
+			try (SailConnection reader = store.getConnection()) {
+				assertEquals(0, reader.size());
+			}
+			assertTrue(coordinator.awaitEmpty(20, TimeUnit.SECONDS));
+			assertEquals(0L, coordinator.metrics().failedBatches());
+			assertWithinBounds(coordinator, config);
+		} finally {
+			store.shutDown();
+		}
+	}
+
 	@Test
 	void committedBatchCanBeReplayedBeforeAcknowledgement(@TempDir File directory) throws Exception {
 		ObservedStore store = new ObservedStore(directory, configuration(true));
@@ -1238,6 +1320,36 @@ class LmdbAsyncValueCleanupIntegrationTest {
 				.setAsyncValueCleanupMaxPendingProducers(4);
 	}
 
+	private static void addUnshared(LmdbStore store, int statements, String generation) {
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT);
+			for (int i = 0; i < statements; i++) {
+				writer.addStatement(VF.createIRI("urn:interrupted-spill:" + generation + ":" + i), PREDICATE,
+						VF.createLiteral("unshared " + generation + " object " + i));
+			}
+			writer.commit();
+		}
+	}
+
+	/** An interrupt closes an interruptible channel; no part of a commit or its rollback may depend on one. */
+	private static void assertNoClosedChannel(Throwable failure) {
+		Deque<Throwable> pending = new ArrayDeque<>(List.of(failure));
+		Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+		while (!pending.isEmpty()) {
+			Throwable next = pending.removeFirst();
+			if (!seen.add(next)) {
+				continue;
+			}
+			if (next instanceof ClosedChannelException) {
+				throw new AssertionError("an interrupted commit lost a file channel", failure);
+			}
+			if (next.getCause() != null) {
+				pending.add(next.getCause());
+			}
+			pending.addAll(Arrays.asList(next.getSuppressed()));
+		}
+	}
+
 	private static void add(LmdbStore store) {
 		try (SailConnection writer = store.getConnection()) {
 			writer.begin(IsolationLevels.SNAPSHOT);
@@ -1369,6 +1481,8 @@ class LmdbAsyncValueCleanupIntegrationTest {
 		};
 		volatile Consumer<Object> afterCleanupAdmission = owner -> {
 		};
+		volatile Runnable beforeDataRevision = () -> {
+		};
 
 		ObservedStore(File directory, LmdbStoreConfig config) {
 			super(directory, config);
@@ -1418,7 +1532,14 @@ class LmdbAsyncValueCleanupIntegrationTest {
 							valuesClosed.set(true);
 							super.close();
 						}
-					}, TripleStore::new) {
+					}, (tripleDirectory, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDirectory,
+							tripleProperties, tripleConfig, values) {
+						@Override
+						long getDataRevision() {
+							beforeDataRevision.run();
+							return super.getDataRevision();
+						}
+					}) {
 				@Override
 				void rollbackInitialRunImport(Object owner) {
 					noneCleanupCalls.incrementAndGet();
