@@ -890,6 +890,192 @@ class LmdbLexicalAccumulatorTest {
 	}
 
 	@Test
+	void sparseLiteralBlockPreservesExactIdsUnderPressure() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'B' << 21 | 'c') + 1;
+		char[] variant = "aBc".toCharArray();
+		long first = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long second = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		try (var writer = LmdbTrigramIndex.create(account, 0)) {
+			writer.add(first, "abc".toCharArray(), 3, 2);
+			// Only the case-sensitive literal block is new. The dot, folded and positional pairs all exist.
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - 4096)) {
+				assertNotNull(held);
+				writer.add(second, variant, 3, 3);
+				assertEquals(3, writer.count(key));
+				assertEquals(0, writer.missingBlocks());
+				assertEquals(0, account.searchBudgetRefusals());
+				assertEquals(0, account.searchHeapRefusals());
+			}
+			writer.finishPublication();
+			long[] ids = new long[4];
+			assertEquals(1, writer.candidates(key, ids));
+			assertEquals(second, ids[0]);
+			try (var fold = writer.emptyForFold(account)) {
+				fold.merge(writer);
+				fold.adjust(second, variant, 3, 1, false);
+				long far = ValueIds.createId(ValueIds.T_LITERAL, (1L << 33) + 2);
+				fold.add(far, variant, 3, 5);
+				assertEquals(9, fold.count(key));
+				assertEquals(2, fold.candidates(key, ids));
+				assertArrayEquals(new long[] { second, far }, Arrays.copyOf(ids, 2));
+				assertEquals(1, writer.candidates(key, ids));
+				assertEquals(second, ids[0]);
+				assertEquals(3, writer.count(key));
+			}
+			assertEquals(writer.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void shortPrivateTailUsesAvailableGrowthBeforeLosingMembership() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		char[] abc = "abc".toCharArray();
+		try (var writer = LmdbTrigramIndex.create(account, 0)) {
+			for (int id = 1; id <= 128; id++) {
+				writer.add(id, abc, 3, 2);
+			}
+			// Expand each positional pair separately so only the folded tail needs room at ID 132.
+			writer.add(129, "abd".toCharArray(), 3, 1);
+			writer.add(130, "adc".toCharArray(), 3, 1);
+			writer.add(131, "dbc".toCharArray(), 3, 1);
+			assertEquals(128, writer.candidates("abc", false).length);
+			long[] expected = LongStream.rangeClosed(1, 129).toArray();
+			expected[128] = 132;
+			// Room for a 192-entry replacement while 128 old entries are still live.
+			long room = 256L + 192L * Long.BYTES;
+			try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes() - room)) {
+				assertNotNull(held);
+				writer.add(132, abc, 3, 3);
+				assertEquals(259, writer.count(0x5000_0000_0061_6263L));
+				assertArrayEquals(expected, writer.candidates("abc", false));
+				assertEquals(0, account.searchBudgetRefusals());
+				assertEquals(0, account.searchHeapRefusals());
+			}
+			writer.finishPublication();
+			try (var fold = writer.emptyForFold(account)) {
+				fold.merge(writer);
+				fold.add(133, abc, 3, 4);
+				assertEquals(263, fold.count(0x5000_0000_0061_6263L));
+				long[] updated = Arrays.copyOf(expected, 130);
+				updated[129] = 133;
+				assertArrayEquals(updated, fold.candidates("abc", false));
+				assertArrayEquals(expected, writer.candidates("abc", false));
+			}
+			assertEquals(writer.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void exactInlineIdsRetainUnsignedOffsetsAcrossWorkerMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		long low = 0x7fff_ffffL;
+		long high = 0x8000_0001L;
+		for (long[] pair : new long[][] {
+				{ low, high },
+				{ ValueIds.createId(ValueIds.T_LITERAL, low), ValueIds.createId(ValueIds.T_LITERAL, high) },
+				{ ValueIds.createCoreLiteralReferenceId(low, CoreDatatype.XSD.STRING),
+						ValueIds.createCoreLiteralReferenceId(high, CoreDatatype.XSD.STRING) },
+				{ Long.MAX_VALUE, Long.MIN_VALUE + 1 }
+		}) {
+			try (var left = LmdbTrigramIndex.create(account, 0);
+					var right = LmdbTrigramIndex.create(account, 0)) {
+				left.add(pair[0], text, 3, 2);
+				right.add(pair[1], text, 3, 3);
+				left.sealWorker();
+				right.sealWorker();
+				long[] ids = new long[4];
+				assertEquals(1, right.candidates(key, ids));
+				assertEquals(pair[1], ids[0]);
+				left.absorbWorker(right);
+				assertEquals(5, left.count(key));
+				assertEquals(2, left.candidates(key, ids));
+				assertArrayEquals(pair, Arrays.copyOf(ids, 2));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void exactInlineIdsWidenAfterOriginalCloses() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		char[] text = "abc".toCharArray();
+		long low = ValueIds.createId(ValueIds.T_LITERAL, 9);
+		long high = ValueIds.createId(ValueIds.T_LITERAL, (1L << 32) + 9);
+		try (var fold = LmdbTrigramIndex.create(account, 0)) {
+			try (var base = LmdbTrigramIndex.create(account, 0)) {
+				base.add(low, text, 3, 2);
+				base.finishPublication();
+				fold.merge(base);
+				fold.adjust(low, text, 3, -1, false);
+			}
+			assertEquals(fold.bytes(), account.totalChargedBytes());
+			fold.add(high, text, 3, 3);
+			long[] ids = new long[4];
+			assertEquals(2, fold.candidates(key, ids));
+			assertArrayEquals(new long[] { low, high }, Arrays.copyOf(ids, 2));
+			assertEquals(4, fold.count(key));
+			assertEquals(fold.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void refusedTagPromotionPreservesPinnedIdsAndSiblingMembership() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		long abc = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;
+		long abd = abc + 1;
+		char[] text = "abc".toCharArray();
+		char[] sibling = "abd".toCharArray();
+		long first = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.STRING);
+		long peer = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.STRING);
+		long next = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.STRING);
+		long other = ValueIds.createCoreLiteralReferenceId(3, CoreDatatype.XSD.TOKEN);
+		long taggedPeer = ValueIds.createCoreLiteralReferenceId(2, CoreDatatype.XSD.TOKEN);
+		long[] ids = new long[4];
+		try (var base = LmdbTrigramIndex.create(account, 0)) {
+			base.add(first, text, 3, 2);
+			base.add(peer, sibling, 3, 3);
+			base.finishPublication();
+			try (var fold = base.emptyForFold(account)) {
+				fold.merge(base);
+				// Detach every affected array before refusing just the incompatible tag on the same ordinal.
+				fold.add(next, text, 3, 5);
+				assertEquals(2, fold.candidates(abc, ids));
+				assertArrayEquals(new long[] { first, next }, Arrays.copyOf(ids, 2));
+				try (var held = LmdbTrigramIndex.reserve(account, account.availableBytes())) {
+					assertNotNull(held);
+					fold.add(other, text, 3, 7);
+					assertEquals(14, fold.count(abc));
+					assertEquals(-1, fold.candidates(abc, ids));
+					assertEquals(1, account.searchBudgetRefusals());
+					assertEquals(0, fold.missingBlocks());
+					assertArrayEquals(new long[] { first, next, other }, fold.candidates("abc", false));
+					assertEquals(1, fold.candidates(abd, ids));
+					assertEquals(peer, ids[0]);
+				}
+				// A later successful promotion must not revive the incomplete slot.
+				fold.add(taggedPeer, sibling, 3, 11);
+				assertEquals(14, fold.count(abd));
+				assertEquals(2, fold.candidates(abd, ids));
+				assertArrayEquals(new long[] { peer, taggedPeer }, Arrays.copyOf(ids, 2));
+				assertEquals(-1, fold.candidates(abc, ids));
+				assertEquals(1, base.candidates(abc, ids));
+				assertEquals(first, ids[0]);
+				assertEquals(1, base.candidates(abd, ids));
+				assertEquals(peer, ids[0]);
+			}
+			assertEquals(base.bytes(), account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void reweightRetainsInlinePostingIdsUnderPressure() {
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;

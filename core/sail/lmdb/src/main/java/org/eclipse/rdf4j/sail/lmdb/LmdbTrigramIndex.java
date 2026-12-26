@@ -52,6 +52,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int LIMIT = 4;
 	private static final long BLOCK_PAYLOAD = 384L + WIDTH * (Short.BYTES + 1);
 	private static final long INLINE_BYTES = 128L + WIDTH * Long.BYTES * LIMIT;
+	private static final long COMPACT_BYTES = 128L + WIDTH * Integer.BYTES * LIMIT;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
 	private final Block[] blocks;
@@ -340,7 +341,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		for (Block block : blocks) {
 			if (block != null) {
-				retained += block.postingBytes;
+				retained += block.inlineBytes() + block.postingBytes;
 			}
 		}
 		return retained;
@@ -433,7 +434,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (size <= 0 || size > output.length) {
 			return -1;
 		}
-		System.arraycopy(block.ids, slot * LIMIT, output, 0, size);
+		for (int i = 0; i < size; i++) {
+			output[i] = block.inlineId(slot * LIMIT + i);
+		}
 		return size;
 	}
 
@@ -1245,7 +1248,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private void discard(int b) {
 		missing[b] = true;
 		if (blocks[b] != null) {
-			bytes -= blocks[b].bytes();
+			bytes -= blocks[b].charge.bytes();
 			blocks[b].release();
 			blocks[b] = null;
 		}
@@ -1265,7 +1268,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// for the entire block containing the first folded slot, even if it starts with dots.
 		boolean expandable = b >= (foldedBase >>> SHIFT);
 		long payload = BLOCK_PAYLOAD + (weighted ? WIDTH * Long.BYTES : 0) + (expandable ? WIDTH * Long.BYTES : 0);
-		var charge = reserve(account, old == null ? payload + INLINE_BYTES : payload);
+		long inline = expandable ? INLINE_BYTES : COMPACT_BYTES;
+		var charge = reserve(account, old == null ? payload + inline : payload);
 		if (charge == null) {
 			discard(b);
 			return null;
@@ -1280,7 +1284,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (old != null) {
 			old.release();
 		} else {
-			bytes += blocks[b].bytes();
+			bytes += blocks[b].charge.bytes();
 		}
 		return blocks[b];
 	}
@@ -1407,7 +1411,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					source.charge.retain();
 					blocks[b] = source;
 					borrowed[b] = true;
-					bytes += source.bytes();
+					bytes += source.charge.bytes();
 				} else {
 					Block dest = writable(b);
 					if (dest != null) {
@@ -1490,6 +1494,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		// Multiplicity changes copy counts and stamps, but the inline candidate IDs stay immutable
 		// across generations until a previously unseen ID actually needs a slot.
 		private long[] ids;
+		// Exact case-sensitive blocks never grow a posting beyond the four inline slots.
+		// Keep the varying 32 bits of the reference here and all other bits in the block.
+		// The first incompatible ID promotes the private array without changing a pinned copy.
+		private int[] ordinals;
+		private long common;
+		private int shift = -1;
 		private LmdbAdjacencySharedCharge idCharge;
 		private boolean borrowedIds;
 
@@ -1501,10 +1511,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			counts = weighted ? (original == null ? new long[WIDTH] : original.counts.clone()) : null;
 			sizes = original == null ? new byte[WIDTH] : original.sizes.clone();
 			if (original == null) {
-				ids = new long[WIDTH * LIMIT];
-				idCharge = new LmdbAdjacencySharedCharge(reservation, INLINE_BYTES);
+				if (expandable) {
+					ids = new long[WIDTH * LIMIT];
+				} else {
+					ordinals = new int[WIDTH * LIMIT];
+				}
+				idCharge = new LmdbAdjacencySharedCharge(reservation, expandable ? INLINE_BYTES : COMPACT_BYTES);
 			} else {
 				ids = original.ids;
+				ordinals = original.ordinals;
+				common = original.common;
+				shift = original.shift;
 				idCharge = original.idCharge;
 				idCharge.retain();
 				borrowedIds = true;
@@ -1519,23 +1536,49 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		long bytes() {
-			return charge.bytes() + INLINE_BYTES;
+		private long inlineBytes() {
+			return ordinals == null ? INLINE_BYTES : COMPACT_BYTES;
 		}
 
-		private boolean writableIds() {
-			if (!borrowedIds) {
+		private long inlineId(int index) {
+			return ordinals == null ? ids[index] : common | (Integer.toUnsignedLong(ordinals[index]) << shift);
+		}
+
+		private boolean writableIds(long id) {
+			if (ordinals != null && shift < 0) {
+				// The choice of bits only affects compression. Compare every bit outside that window.
+				shift = switch (ValueIds.getIdType(id)) {
+				case ValueIds.T_LITERAL -> 7;
+				case ValueIds.T_CORE_LITERAL -> ValueIds.CORE_LITERAL_ORDINAL_SHIFT;
+				default -> 0;
+				};
+				common = id & ~(0xffff_ffffL << shift);
+			}
+			boolean promote = ordinals != null && (id & ~(0xffff_ffffL << shift)) != common;
+			if (!borrowedIds && !promote) {
 				return true;
 			}
-			var reservation = reserve(account, INLINE_BYTES);
+			// Account for the overlap with the old array through the end of the copy.
+			var reservation = reserve(account, promote ? INLINE_BYTES : inlineBytes());
 			if (reservation == null) {
 				return false;
 			}
 			var previous = idCharge;
 			try {
-				var copy = ids.clone();
-				idCharge = new LmdbAdjacencySharedCharge(reservation);
-				ids = copy;
+				var next = new LmdbAdjacencySharedCharge(reservation);
+				if (promote) {
+					long[] full = new long[ordinals.length];
+					for (int i = 0; i < full.length; i++) {
+						full[i] = inlineId(i);
+					}
+					ids = full;
+					ordinals = null;
+				} else if (ordinals != null) {
+					ordinals = ordinals.clone();
+				} else {
+					ids = ids.clone();
+				}
+				idCharge = next;
 				borrowedIds = false;
 			} catch (RuntimeException | Error failure) {
 				reservation.close();
@@ -1640,7 +1683,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					capacity = LIMIT * 2;
 				}
-				if (!resize(slot, old, size, Math.min(capacity, POSTING_LIMIT), seal)) {
+				capacity = Math.min(capacity, POSTING_LIMIT);
+				// The private tail stays charged until the replacement is populated. Preserve a
+				// complete list if half a batch of growth fits where doubling would drop it.
+				if (!seal && old != null && old.owner == owner && capacity > size + size / 2
+						&& !account.fitsSearchGrowth(256L + capacity * Long.BYTES)) {
+					capacity = size + size / 2;
+				}
+				if (!resize(slot, old, size, capacity, seal)) {
 					invalidate(slot);
 					return;
 				}
@@ -1664,16 +1714,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			int base = slot * LIMIT;
 			for (int i = 0; i < size; i++) {
-				if (ids[base + i] == id) {
+				if (inlineId(base + i) == id) {
 					return;
 				}
 			}
 			if (size == LIMIT && id != 0 && batches > 0) {
 				append(slot, id, batches, shared, position);
-			} else if (size == LIMIT || id == 0 || !writableIds()) {
+			} else if (size == LIMIT || id == 0 || !writableIds(id)) {
 				invalidate(slot);
 			} else {
-				ids[base + size] = id;
+				if (ordinals == null) {
+					ids[base + size] = id;
+				} else {
+					ordinals[base + size] = (int) (id >>> shift);
+				}
 				sizes[slot]++;
 			}
 		}
@@ -1702,7 +1756,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					}
 					int length = list == null ? source.sizes[i] : list.size;
 					for (int j = 0; j < length && sizes[i] >= 0; j++) {
-						record(i, list == null ? source.ids[i * LIMIT + j] : list.ids[j],
+						record(i, list == null ? source.inlineId(i * LIMIT + j) : list.ids[j],
 								i < firstFolded ? 0 : i < firstWildcard ? batches : 1);
 					}
 				}
