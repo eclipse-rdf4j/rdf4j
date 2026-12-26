@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -34,6 +35,9 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -45,6 +49,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -166,6 +171,117 @@ class LmdbAdjacencySnapshotTest {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "mapOnSave", value = "false")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
+	void mappedNumericProofsServeWeightedRangesAndRetireOnInvalidData(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var expected = oracle.getConnection()) {
+			var vf = expected.getValueFactory();
+			var integer = vf.createIRI("urn:integer");
+			var mixed = vf.createIRI("urn:mixed");
+			var calendar = vf.createIRI("urn:calendar");
+			try (var writer = seed.getConnection()) {
+				for (var c : List.of(writer, expected)) {
+					c.begin();
+					for (int i = -2048; i <= 2048; i++) {
+						var term = vf.createLiteral(i);
+						c.add(RDF.FIRST, integer, term);
+						if (i % 4 == 0) {
+							c.add(RDF.FIRST, integer, term, RDF.BAG);
+						}
+					}
+					c.add(RDF.FIRST, mixed, vf.createLiteral(-5));
+					c.add(RDF.FIRST, mixed, vf.createLiteral(new BigDecimal("1.20")));
+					c.add(RDF.FIRST, mixed, vf.createLiteral(new BigDecimal("1.20")), RDF.BAG);
+					c.add(RDF.REST, mixed, vf.createLiteral(new BigDecimal("1.2000")));
+					var time = vf.createLiteral("2020-01-01T00:05:00.999+14:00", XSD.DATETIME);
+					c.add(RDF.FIRST, calendar, time);
+					c.add(RDF.FIRST, calendar, time, RDF.BAG);
+					c.add(RDF.REST, calendar, vf.createLiteral("2024-02-29", XSD.DATE));
+					c.commit();
+				}
+			} finally {
+				seed.shutDown();
+			}
+			String range = "SELECT (SUM(?o) AS ?n) (AVG(?o) AS ?a) (COUNT(*) AS ?c) WHERE { "
+					+ "?s <urn:integer> ?o FILTER (?o >= -1793 && ?o < 1977) }";
+			String mixedSum = "SELECT (SUM(?o) AS ?n) (SUM(DISTINCT ?o) AS ?d) WHERE { ?s <urn:mixed> ?o }";
+			String years = "SELECT (SUM(YEAR(?o)) AS ?n) WHERE { ?s <urn:calendar> ?o }";
+			for (boolean restored : List.of(false, true)) {
+				var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+				var repo = new SailRepository(store);
+				LmdbDirectAdjacencyStore direct;
+				try (var c = repo.getConnection(); var pinned = repo.getConnection()) {
+					direct = store.getBackingStore().directAdjacencyStore();
+					var routing = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC);
+					if (restored) {
+						direct.snapshotRouting(routing);
+					}
+					direct.triggerBuild();
+					ready(store);
+					long visits = restored ? 0 : 2 * expected.size();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(visits);
+					if (restored) {
+						assertThat(routing.latest().state()).isIn(LmdbSnapshotRouting.State.GUARANTEED,
+								LmdbSnapshotRouting.State.BEST_EFFORT);
+					}
+					var original = numericProof(c, expected, range, "integerRangeSumsActual=1");
+					numericProof(c, expected, mixedSum, "decimalSummariesActual=1");
+					numericProof(c, expected, years, "calendarSummariesActual=1");
+					if (restored) {
+						AdjacencyEngagementTestAccess.eagerFolding(store, false);
+						pinned.begin(IsolationLevels.SNAPSHOT);
+						assertThat(singleResult(pinned, range)).isEqualTo(original);
+						for (var con : List.of(c, expected)) {
+							con.add(RDF.REST, integer, vf.createLiteral(1976));
+						}
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+						assertThat(numericProof(c, expected, range, "integerRangeSumsActual=1")).isNotEqualTo(original);
+						for (var con : List.of(c, expected)) {
+							con.add(RDF.REST, integer, vf.createLiteral("broken", XSD.INTEGER));
+						}
+						AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+						assertThat(singleResult(c, range)).isEqualTo(singleResult(expected, range));
+						assertThat(c.prepareTupleQuery(range).explain(Explanation.Level.Telemetry).toString())
+								.doesNotContain("integerRangeSumsActual=");
+						assertThat(singleResult(pinned, range)).isEqualTo(original);
+						pinned.commit();
+					} else {
+						assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image(directory)),
+								10, TimeUnit.SECONDS)).isTrue();
+					}
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(visits);
+					assertThat(direct.snapshotMetrics().buildCounterBytes).isZero();
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			}
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	private static BindingSet numericProof(RepositoryConnection c, RepositoryConnection oracle, String query,
+			String metric) {
+		var actual = singleResult(c, query);
+		assertThat(actual).as(query).isEqualTo(singleResult(oracle, query));
+		assertThat(c.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString()).as(query)
+				.contains(metric)
+				.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+		return actual;
+	}
+
+	private static BindingSet singleResult(RepositoryConnection c, String query) {
+		try (var rows = c.prepareTupleQuery(query).evaluate()) {
+			var result = rows.next();
+			assertThat(rows.hasNext()).isFalse();
+			return result;
+		}
 	}
 
 	private static void verifyOpen(File directory, LmdbStoreConfig config, boolean restored, long statements,
