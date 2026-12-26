@@ -14,9 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
+import java.util.stream.LongStream;
 
 import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -149,6 +153,141 @@ class LmdbNativeLimitedInputTest {
 		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(plan, row, false);
 		assertThat(input.price(loop)).isSameAs(loop);
 		assertThat(input.grouped(loop).forSlice(3D).expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(LEG);
+	}
+
+	@Test
+	void aJoinBelowOperatorsThatCanDropARowIsReadAhead() {
+		SoftAssertions.assertSoftly(softly -> {
+			softly.assertThat(readAhead(filter(optional(star())))).as("FILTER above an OPTIONAL").isTrue();
+			softly.assertThat(readAhead(optional(filter(optional(star()))))).as("FILTER below an OPTIONAL").isTrue();
+			softly.assertThat(readAhead(new UnionPlan(filter(optional(star())), leg(4L, D))))
+					.as("FILTER in a UNION")
+					.isTrue();
+			softly.assertThat(readAhead(new JoinPlan(bind(star(), D, A), leg(4L, D)))).as("BIND below a join").isTrue();
+			softly.assertThat(readAhead(bind(star(), A, B))).as("BIND to an assigned variable").isTrue();
+		});
+	}
+
+	@Test
+	void nothingElseIsReadAhead() {
+		SoftAssertions.assertSoftly(softly -> {
+			softly.assertThat(readAhead(optional(star()))).as("no row is dropped").isFalse();
+			softly.assertThat(readAhead(new MinusPlan(optional(star()), leg(4L, D), 1L << S))).as("MINUS").isFalse();
+			softly.assertThat(readAhead(new RowDistinctPlan(optional(star()), new int[] { A })))
+					.as("DISTINCT below")
+					.isFalse();
+			row.demand = new NativeRowDemand(3L).ofDistinctRows();
+			softly.assertThat(readAhead(filter(optional(star())))).as("DISTINCT above").isFalse();
+			row.demand = new NativeRowDemand(NativeBatch.configuredRows() + 1L);
+			softly.assertThat(readAhead(filter(optional(star())))).as("more than one batch").isFalse();
+		});
+	}
+
+	@Test
+	void resultsFoundAheadAreGivenOnceAndTheRestFollows() throws IOException {
+		Numbers numbers = new Numbers(1_000, number -> number % 2 == 0);
+		try (RowCursor rows = openAhead(numbers)) {
+			assertThat(numbers.read).as("rows read for three results").isEqualTo(5);
+			assertThat(row.slots[A]).isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+			List<Long> found = new ArrayList<>();
+			while (rows.next()) {
+				found.add(row.slots[A]);
+			}
+			// More rows are read than may be read ahead: the bound ends with the first result.
+			assertThat(found).isEqualTo(LongStream.range(0L, 1_000L).filter(n -> n % 2 == 0).boxed().toList());
+		}
+		assertThat(numbers.closed).isTrue();
+		assertThat(row.slots[A]).isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+	}
+
+	@Test
+	void tooFewResultsGiveNothingAndLeaveNothingOpen() throws IOException {
+		int buffer = LmdbNativeKernelExecution.rowFillSize(true);
+		Numbers numbers = new Numbers(10_000, number -> number < 2 || number >= buffer);
+		assertThat(openAhead(numbers)).isNull();
+		assertThat(numbers.read).isEqualTo(buffer);
+		assertThat(numbers.closed).isTrue();
+		assertThat(numbers.exhausted).isFalse();
+		assertThat(row.slots[A]).isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+	}
+
+	@Test
+	void anInputThatEndsWithTooFewResultsIsComplete() throws IOException {
+		for (int results : new int[] { 0, 2 }) {
+			Numbers numbers = new Numbers(100, number -> number < results);
+			try (RowCursor rows = openAhead(numbers)) {
+				for (int result = 0; result < results; result++) {
+					assertThat(rows.next()).isTrue();
+					assertThat(row.slots[A]).isEqualTo(result);
+				}
+				assertThat(rows.next()).isFalse();
+			}
+			assertThat(numbers.exhausted).isTrue();
+		}
+	}
+
+	private RowCursor openAhead(Numbers numbers) throws IOException {
+		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(filter(optional(star())), row, false);
+		return input.openAhead(new FilterPlan(numbers, numbers.filter(), 1L << A), row);
+	}
+
+	/** Gives the numbers from zero in ?a, and counts how many were read. */
+	private static final class Numbers implements SlotPlan {
+		private final int size;
+		private final IntPredicate accepted;
+		private int read;
+		private boolean closed;
+		/** Whether the filter was told that it saw its complete input. */
+		private boolean exhausted;
+
+		private Numbers(int size, IntPredicate accepted) {
+			this.size = size;
+			this.accepted = accepted;
+		}
+
+		private NativeBooleanFilter filter() {
+			return new NativeBooleanFilter() {
+				@Override
+				public boolean accept(RowState row) {
+					return accepted.test((int) row.slots[A]);
+				}
+
+				@Override
+				public void inputExhausted() {
+					exhausted = true;
+				}
+			};
+		}
+
+		@Override
+		public RowCursor open(RowState row) {
+			return new RowCursor() {
+				@Override
+				public boolean next() {
+					boolean found = read < size;
+					row.slots[A] = found ? read++ : LmdbNativeAggregateCompiler.UNKNOWN;
+					row.recomputeBoundMask();
+					return found;
+				}
+
+				@Override
+				public void close() {
+					closed = true;
+					row.slots[A] = LmdbNativeAggregateCompiler.UNKNOWN;
+					row.recomputeBoundMask();
+				}
+			};
+		}
+
+		@Override
+		public long producedMask() {
+			return 1L << A;
+		}
+	}
+
+	private boolean readAhead(SlotPlan plan) {
+		LmdbNativeLimitedInput input = LmdbNativeLimitedInput.of(plan, row, false);
+		return input != null && input.readAhead();
 	}
 
 	private boolean rowAtATime(SlotPlan plan) {

@@ -58,6 +58,8 @@ public final class LmdbNativeAttemptMetrics {
 	static final String PATH_PACKED_FTREE_AGGREGATE = "packedFtreeAggregate";
 	static final String PATH_ADAPTIVE_FILTER_PLACEMENT = "adaptiveFilterPlacement";
 	static final String PATH_NESTED_LOOP = "nestedLoop";
+	/** The nested loop of a bounded consumer below which rows can be dropped; see {@link LmdbNativeLimitedInput}. */
+	static final String PATH_NESTED_LOOP_READ_AHEAD = PATH_NESTED_LOOP + "(readAhead)";
 	static final String PATH_WCOJ = "wcoj";
 	static final String PATH_JANINO_AGGREGATE = "janinoAggregate";
 	static final String PATH_JANINO_AGGREGATE_INTERPRETED = "janinoAggregateInterpreted";

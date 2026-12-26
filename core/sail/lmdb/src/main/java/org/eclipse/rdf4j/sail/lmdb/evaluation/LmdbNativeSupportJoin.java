@@ -212,6 +212,11 @@ final class LmdbNativeSupportJoin {
 		return 1024L + 128L * row.slots.length + WINDOW_ROWS * (256L + 8L * keyWidth);
 	}
 
+	/** Whether the shape of this join allows a support join, which reads its left side in windows of rows. */
+	static boolean candidate(SlotPlan left, SlotPlan right, RowState row) {
+		return supportKeySlots(left, right, row) != null;
+	}
+
 	private static int[] supportKeySlots(SlotPlan left, SlotPlan right, RowState row) {
 		if (!LmdbNativeFactorAlgebra.enabled()
 				|| !Boolean.parseBoolean(System.getProperty(LEFTJOIN_MEMO_ENABLED, "true"))

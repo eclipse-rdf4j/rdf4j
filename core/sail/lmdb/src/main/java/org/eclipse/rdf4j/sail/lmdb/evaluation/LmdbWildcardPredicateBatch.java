@@ -567,6 +567,24 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/**
+	 * As {@link #asRows}, with the first batch filled now. {@code cursor} is closed and {@code row} is as it was when
+	 * that fill fails.
+	 */
+	static RowCursor asRowsAhead(BatchCursor cursor, RowState row, int capacity) throws IOException {
+		RowCursor rows = asRows(cursor, row, capacity);
+		if (rows == null) {
+			return null;
+		}
+		try {
+			((BatchRowCursor) rows).fillFirst();
+			return rows;
+		} catch (IOException | RuntimeException | Error failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(rows, failure), failure);
+			throw failure;
+		}
+	}
+
+	/**
 	 * General PAYLOAD entry point for a wildcard statement pattern at any batch-capable algebra boundary. Reduced
 	 * demands are selected by consumers with stronger proofs; this method is deliberately bag-preserving and therefore
 	 * safe below FILTER, UNION, subquery, and other wrappers which simply delegate {@link SlotPlan#openBatch}.
@@ -1209,6 +1227,11 @@ final class LmdbWildcardPredicateBatch {
 					memory.release(claimedBytes);
 				}
 			}
+		}
+
+		private void fillFirst() throws IOException {
+			cursor.fill(batch);
+			restoreEntryRow();
 		}
 
 		private void restoreEntryRow() {

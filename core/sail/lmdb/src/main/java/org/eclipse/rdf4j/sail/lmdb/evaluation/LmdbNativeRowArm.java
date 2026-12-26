@@ -44,6 +44,8 @@ enum LmdbNativeRowArm implements LmdbNativeRegisteredStrategy<LmdbNativeRowArm.S
 	ADAPTIVE_FILTER(LmdbNativeAttemptMetrics.PATH_ADAPTIVE_FILTER_PLACEMENT, "placeable filters and join bindings"),
 	NESTED(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, "scalar producer in the lexical input frame",
 			Feature.INTERPRETED_ROW),
+	NESTED_READ_AHEAD(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP_READ_AHEAD,
+			"bounded demand above operators that can drop rows"),
 	EXPRESSION_HASH(NativeExpressionDomainPolicy.HASHED_TAG, "expression-domain materialization");
 
 	static final List<LmdbNativeRowArm> REGISTERED = List.of(values());

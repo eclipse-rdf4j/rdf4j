@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.select.ExplainPath;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -88,6 +89,12 @@ class LmdbNativeLimitOverJoinInputTest {
 	/** Queries in which a row of the star can give no result, or in which a result is not a row of the star. */
 	enum Restricting {
 		FILTER("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l } FILTER(!BOUND(?l) || ?l = \"label 1999\") }"),
+		FILTER_ABOVE_BIND("SELECT * WHERE { " + STAR + " BIND(STR(?b) AS ?x) FILTER(REGEX(?x, \"[13579]$\")) }"),
+		/** Eight rows of the 8,000 pass, those of two subjects near the end. */
+		FILTER_THAT_REJECTS("SELECT * WHERE { " + STAR
+				+ " OPTIONAL { ?s ex:label ?l } FILTER(COALESCE(?l, \"none\") IN (\"label 1997\", \"label 1999\")) }"),
+		JOIN_ABOVE_BIND("SELECT * WHERE { " + STAR + " BIND(STR(?a) AS ?x) ?s ex:rank ?r }"),
+		UNION_OF_BINDS("SELECT * WHERE { " + STAR + " { BIND(1 AS ?u) } UNION { BIND(2 AS ?u) } }"),
 		JOIN("SELECT * WHERE { { " + STAR + " OPTIONAL { ?s ex:label ?l } } ?m ex:marks ?s }"),
 		MINUS("SELECT * WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l } MINUS { ?s ex:rank ?r } }"),
 		DISTINCT("SELECT DISTINCT ?a WHERE { " + STAR + " OPTIONAL { ?s ex:label ?l } }"),
@@ -221,6 +228,23 @@ class LmdbNativeLimitOverJoinInputTest {
 		Explanation plan = explain(input.query + " LIMIT 3");
 		assertThat(rowsRead(plan)).as("rows read by %s", paths(plan)).isBetween(3L, SMALLEST_LEG - 1L);
 		assertThat(paths(plan)).doesNotContain("nestedLoop");
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = Restricting.class, names = { "FILTER", "FILTER_ABOVE_BIND", "JOIN_ABOVE_BIND",
+			"UNION_OF_BINDS" })
+	void threeRowsThatPassAreFoundInAFewRowsOfTheJoin(Restricting input) {
+		Explanation plan = explain(input.query + " LIMIT 3");
+		assertThat(rowsRead(plan)).as("rows read for three results by %s", paths(plan)).isBetween(3L, 60L);
+	}
+
+	/** More rows are asked for than there are, so that the join is read to its end whatever was expected of it. */
+	@Test
+	void rowsThatNeverPassDoNotMakeTheJoinReadTwice() {
+		long complete = rowsRead(explain(Restricting.FILTER_THAT_REJECTS.query));
+		Explanation plan = explain(Restricting.FILTER_THAT_REJECTS.query + " LIMIT 9");
+		assertThat(rowsRead(plan)).as("rows read by %s, %d without a limit", paths(plan), complete)
+				.isLessThan(complete + SMALLEST_LEG);
 	}
 
 	@ParameterizedTest

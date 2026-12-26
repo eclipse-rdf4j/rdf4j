@@ -1719,6 +1719,20 @@ final class JoinPlan implements SlotPlan {
 		}
 	}
 
+	/** The row cursor of this join over {@code left} opened as it opens itself, without a decision for its paths. */
+	RowCursor openRows(SlotPlan left, RowState row) throws IOException {
+		JoinSweepEstimates estimates = JoinSweepEstimates.forPlans(left, right, row);
+		RowCursor leftCursor = left.open(row);
+		try {
+			return new JoinCursor(leftCursor, right, row, left.producedMask(), null, false,
+					estimates.entryBoundMask(), estimates.expectedProbes(), estimates.perProbeRows(),
+					estimates.sweepEstimate());
+		} catch (RuntimeException | Error problem) {
+			closeSuppressing(leftCursor, problem);
+			throw problem;
+		}
+	}
+
 	private static void closeSuppressing(RowCursor cursor, Throwable failure) {
 		try {
 			cursor.close();

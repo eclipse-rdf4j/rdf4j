@@ -3132,6 +3132,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 							arm.id(), arg, row);
 			case NESTED -> () -> proposeNested(row, serialInput, direct, multiJoin,
 					program != null && program.union != null);
+			case NESTED_READ_AHEAD -> {
+				LmdbNativeLimitedInput limited = program != null && program.union != null ? null
+						: LmdbNativeLimitedInput.of(serialInput, row, distinct || consumerDistinct);
+				yield limited == null || !limited.readAhead() ? null
+						: () -> proposeNestedReadAhead(row, serialInput, direct, multiJoin, limited);
+			}
 			case EXPRESSION_HASH ->
 				NativeExpressionDomainPolicy.hasCarrier(arg) && SlotPlan.encounterOrderReplaySafe(arg)
 						? () -> groupedInput(proposeExpressionHash(row, multiJoin), row)
@@ -3163,6 +3169,30 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 		}, LmdbNativeRowArm.NESTED.id(), input, row), direct, row);
 		return withOrdinaryRootDistinctTracker(
 				limited == null ? proposal : proposal.withCostQuote(limited.price(proposal.costQuote())), row);
+	}
+
+	/**
+	 * The nested loop with row cursors below operators that can drop rows. It declines when the rows it may read before
+	 * the first result do not give the results asked for. Nothing has been given then, and the next strategy starts
+	 * from the beginning.
+	 */
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeNestedReadAhead(RowState row, SlotPlan input,
+			SlotPlan direct, MultiJoinPlan multiJoin, LmdbNativeLimitedInput limited) {
+		return directQuote(planProposal(filters -> {
+			SlotPlan execution = filters.borrow(input);
+			LmdbNativeInteriorPlans.Selection selected = consumerInput == null ? null : consumerInput.borrow(filters);
+			if (selected != null) {
+				selected.validate(row, execution);
+			}
+			RowCursor rows = limited.openAhead(execution, row);
+			if (rows == null) {
+				LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeRowArm.NESTED_READ_AHEAD.id(),
+						"too few results in the rows read ahead, or no memory for them");
+				return null;
+			}
+			return acceptNested(row, selected == null ? rows : selected.observed(row, execution, rows), multiJoin,
+					LmdbNativeRowArm.NESTED_READ_AHEAD.id());
+		}, LmdbNativeRowArm.NESTED_READ_AHEAD.id(), input, row), direct, row);
 	}
 
 	/** Charges a strategy that opens every join of its input as a packed f-tree with what that builds first. */
@@ -3705,8 +3735,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	}
 
 	private NativeUnorderedInput acceptNested(RowState row, RowCursor cursor, MultiJoinPlan multiJoin) {
-		LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
-		activateOrder(row, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, multiJoin);
+		return acceptNested(row, cursor, multiJoin, LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+	}
+
+	private NativeUnorderedInput acceptNested(RowState row, RowCursor cursor, MultiJoinPlan multiJoin,
+			String strategy) {
+		LmdbNativeExplain.recordExecutionPath(originalExpr, strategy);
+		activateOrder(row, strategy, multiJoin);
 		return NativeUnorderedInput.rows(row, cursor);
 	}
 
