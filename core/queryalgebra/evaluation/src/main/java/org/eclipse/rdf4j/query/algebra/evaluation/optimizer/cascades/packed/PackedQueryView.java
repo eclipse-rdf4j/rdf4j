@@ -1169,6 +1169,11 @@ public final class PackedQueryView {
 		return (statementPatternTermFlags(relationId, component) & PackedQuery.TERM_ANONYMOUS) != 0;
 	}
 
+	/** The mask of this query for a variable set of another invocation of the same query family. */
+	int maskOf(PackedQuery other, int otherMaskId) {
+		return query.maskOf(other, otherMaskId);
+	}
+
 	/** Returns the deterministic binding names represented by one query-local planner mask. */
 	public List<String> bindingNames(int maskId) {
 		if (maskId >= 0 && maskId < materializedBindingNamesByMask.length) {

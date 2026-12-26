@@ -412,6 +412,10 @@ final class PackedQuery {
 		return bindingFacts.union(leftMaskId, rightMaskId);
 	}
 
+	int maskOf(PackedQuery other, int otherMaskId) {
+		return bindingFacts.maskOf(other.bindingFacts, otherMaskId);
+	}
+
 	int intersectMasks(int leftMaskId, int rightMaskId) {
 		return bindingFacts.intersection(leftMaskId, rightMaskId);
 	}

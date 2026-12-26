@@ -22,6 +22,9 @@ public final class PackedPlanValidationRequest {
 	private static final PackedPlanCache.Context DETACHED_CONTINUATION_CONTEXT = new PackedPlanCache.Context(
 			0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
 
+	private static final PackedPlanCache.Context OTHER_INVOCATION_CONTEXT = new PackedPlanCache.Context(
+			0L, 0L, 1L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+
 	private final PackedQueryView query;
 	private final FrontierEvidenceBundle evidenceBundle;
 	private final PackedPlanCache.Context cachedContext;
@@ -54,6 +57,13 @@ public final class PackedPlanValidationRequest {
 		recipe.costingTrace().validateReplayInputs();
 		return new PackedPlanValidationRequest(query, recipe, DETACHED_CONTINUATION_CONTEXT,
 				DETACHED_CONTINUATION_CONTEXT);
+	}
+
+	/** The recipe was made for other parameter values, so nothing it recorded counts as made for this invocation. */
+	static PackedPlanValidationRequest otherInvocation(PackedQueryView query, PackedPlanRecipe recipe) {
+		recipe.costingTrace().validateReplayInputs();
+		return new PackedPlanValidationRequest(query, recipe, DETACHED_CONTINUATION_CONTEXT,
+				OTHER_INVOCATION_CONTEXT);
 	}
 
 	PackedPlanValidationRequest(PackedQueryView query, PackedPlanRecipe recipe,

@@ -398,12 +398,14 @@ public final class PackedCascadesPlanner {
 					supportsProjectedWitness(costModel));
 		}
 		PackedPlanCache.PlanEntry familyHit = detachedRefresh ? null
-				: cache.findFamilyPlan(fingerprint, context, familyIdentity, limits);
+				: findPricedFamilyPlan(cache, fingerprint, context, familyIdentity, limits, costModel);
 		if (familyHit != null) {
 			return cachedResult(familyHit, familyIdentity.concreteQuery(), System.nanoTime() - cacheStart, false);
 		}
 		// A flight this request owns carries its hard stop; a flight it joins carries the owner's.
 		long hardStopNanos = budget.hardStopNanos();
+		// The flight is for these constants alone: the plan of a family member with other constants was checked above,
+		// and waiting for the planning of other constants would only postpone the same check.
 		PackedPlanCache.FlightClaim claim = cache.beginFlight(fingerprint, context, tupleExpr, sourceIdentity,
 				familyIdentity, limits, hardStopNanos);
 		for (int abandonedFlights = 0;; abandonedFlights++) {
@@ -413,7 +415,7 @@ public final class PackedCascadesPlanner {
 			}
 			if (claim.hit() != null) {
 				PackedPlanningResult replay = detachedRefresh ? null
-						: claimedCachedResult(claim.hit(), tupleExpr, sourceIdentity, familyIdentity, context,
+						: claimedCachedResult(claim.hit(), tupleExpr, sourceIdentity, context,
 								System.nanoTime() - cacheStart);
 				return replay != null ? replay
 						: optimize(executionSource, independentAttempt(budget, limits), exploreReorderings, costModel,
@@ -427,7 +429,7 @@ public final class PackedCascadesPlanner {
 			PackedPlanCache.PlanEntry awaited = waited.plan();
 			if (awaited != null) {
 				PackedPlanningResult replay = detachedRefresh ? null
-						: claimedCachedResult(awaited, tupleExpr, sourceIdentity, familyIdentity, context,
+						: claimedCachedResult(awaited, tupleExpr, sourceIdentity, context,
 								System.nanoTime() - cacheStart);
 				return replay != null ? replay
 						: optimize(executionSource, independentAttempt(budget, limits), exploreReorderings, costModel,
@@ -2007,19 +2009,98 @@ public final class PackedCascadesPlanner {
 		}
 	}
 
-	/**
-	 * A flight may finish with either an exact-source or family entry; authenticate the actual recipe owner for each.
-	 */
+	/** A flight is claimed for one source; authenticate the owner of the recipe it finished with. */
 	private static PackedPlanningResult claimedCachedResult(PackedPlanCache.PlanEntry entry, TupleExpr source,
-			PackedQueryCacheIdentity sourceIdentity, PackedQueryFamilyIdentity familyIdentity,
-			PackedPlanCache.Context context, long cacheNanos) {
-		if (entry.matchesSource(source, sourceIdentity, context)) {
-			return cachedResult(entry, source, cacheNanos);
+			PackedQueryCacheIdentity sourceIdentity, PackedPlanCache.Context context, long cacheNanos) {
+		return entry.matchesSource(source, sourceIdentity, context) ? cachedResult(entry, source, cacheNanos) : null;
+	}
+
+	/**
+	 * A cached plan of this query with other constants, provided that its prices hold for the constants of this query.
+	 * The family of a query says that the plan can be executed for other constants. It does not say that the plan was a
+	 * good choice for them: a predicate can have three rows or three million. So the recorded prices are asked again
+	 * for the constants of this query, and the plan is taken only when each of them is the same.
+	 */
+	private static PackedPlanCache.PlanEntry findPricedFamilyPlan(PackedPlanCache cache,
+			PackedPlanCache.Fingerprint fingerprint, PackedPlanCache.Context context,
+			PackedQueryFamilyIdentity familyIdentity, PackedPlannerLimits limits, PackedCostModel costModel) {
+		List<PackedPlanCache.PlanEntry> candidates = cache.familyPlans(fingerprint, context, familyIdentity, limits);
+		if (candidates.isEmpty()) {
+			return null;
 		}
-		if (entry.matchesFamily(familyIdentity)) {
-			return cachedResult(entry, familyIdentity.concreteQuery(), cacheNanos, false);
+		PackedQuery query = familyIdentity.concreteQuery();
+		// Without a price source, or with a single relation, there is no choice that a constant could change.
+		PackedPlanCache.PlanEntry reusable = costModel == null || query.relationCount() == 1
+				? candidates.get(0)
+				: firstWithRecordedPrices(candidates, query, limits, costModel);
+		if (reusable != null) {
+			cache.recordFamilyUse(fingerprint, context, reusable);
 		}
-		return null;
+		return reusable;
+	}
+
+	/**
+	 * The first candidate whose recorded prices hold for the query, or null. The prices are asked in a session and on a
+	 * budget of their own, so a refused candidate takes no work units from the search that follows. The time it takes
+	 * is planning time of this query and counts against the same time limits.
+	 */
+	private static PackedPlanCache.PlanEntry firstWithRecordedPrices(List<PackedPlanCache.PlanEntry> candidates,
+			PackedQuery query, PackedPlannerLimits limits, PackedCostModel costModel) {
+		PackedSearchBudget budget = new PackedSearchBudget(limits);
+		PackedQueryView queryView = new PackedQueryView(query);
+		try (ProviderMemoryBinding providerMemory = new ProviderMemoryBinding(budget);
+				ProviderWorkBinding providerWork = new ProviderWorkBinding(budget, providerMemory)) {
+			providerWork.require(1L);
+			try (PackedCostSession openedSession = Objects.requireNonNull(
+					costModel.openSession(queryView, providerWork, providerMemory), "packed cost session")) {
+				openedSession.bindProviderMemory(providerMemory);
+				openedSession.bindProviderWork(providerWork);
+				PackedCostSession admitted = new WorkAdmittedPackedCostSession(openedSession, providerWork);
+				PackedCostSession costSession = new EventSourcingPackedCostSession(
+						new ProofAwarePackedCostSession(query, admitted), query, budget);
+				PackedMemo memo = newQueryLocalMemo(query, budget, costSession, query.relationCount(), false);
+				try {
+					openedSession
+							.bindPhysicalRegions(providerWork.bindRegionGeneration(queryView, memo, providerMemory));
+					for (PackedPlanCache.PlanEntry candidate : candidates) {
+						if (hasRecordedPrices(candidate, queryView, costSession)) {
+							return candidate;
+						}
+					}
+					return null;
+				} finally {
+					memo.close();
+				}
+			}
+		} catch (ReplayProviderFailure providerFailure) {
+			for (Throwable cleanupFailure : providerFailure.getSuppressed()) {
+				if (cleanupFailure != providerFailure.failure) {
+					providerFailure.failure.addSuppressed(cleanupFailure);
+				}
+			}
+			throw providerFailure.failure;
+		} catch (RuntimeException providerFailure) {
+			if (!acceptTypedProviderStop(providerFailure, budget)) {
+				throw providerFailure;
+			}
+			return null;
+		}
+	}
+
+	private static boolean hasRecordedPrices(PackedPlanCache.PlanEntry candidate, PackedQueryView query,
+			PackedCostSession costSession) {
+		PackedPlanRecipe recipe = candidate.recipe();
+		if (recipe.costingTrace().eventCount() == 0) {
+			// The cache gave up the recorded prices of this plan to stay within its size.
+			return false;
+		}
+		try {
+			PackedCostingReplay.requireRecordedPrices(PackedPlanValidationRequest.otherInvocation(query, recipe),
+					new ReplayProviderBoundary(costSession), candidate.query());
+			return true;
+		} catch (PackedCheckpointRejectedException otherPrice) {
+			return false;
+		}
 	}
 
 	private static PackedPlanningResult cachedResult(PackedPlanCache.PlanEntry entry, TupleExpr source,

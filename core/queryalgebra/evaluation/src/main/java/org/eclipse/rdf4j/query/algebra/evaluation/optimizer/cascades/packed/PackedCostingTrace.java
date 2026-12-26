@@ -1084,7 +1084,8 @@ final class PackedCostingTrace {
 		return (outputFlags[eventId] & 1) != 0;
 	}
 
-	boolean sameIndependentRightProducer(int eventId, PackedCostEstimate estimate, double objective) {
+	/** Whether an estimate made now equals the recorded one in its price, its rows and every axis of its work. */
+	boolean sameRecordedPrice(int eventId, PackedCostEstimate estimate, double objective) {
 		return Double.compare(objectiveCosts[eventId], objective) == 0
 				&& Double.compare(outputRows[eventId], estimate.outputRows()) == 0
 				&& Double.compare(workRows[eventId], estimate.workRows()) == 0

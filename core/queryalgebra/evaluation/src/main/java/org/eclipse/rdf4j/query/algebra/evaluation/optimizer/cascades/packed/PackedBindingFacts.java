@@ -171,6 +171,13 @@ final class PackedBindingFacts {
 		return masks.intern(scratch, 0);
 	}
 
+	/** This query's mask for a variable set of another query with the same symbols. */
+	int maskOf(PackedBindingFacts other, int otherMaskId) {
+		clearScratch();
+		other.masks.orInto(otherMaskId, scratch, 0);
+		return masks.intern(scratch, 0);
+	}
+
 	int intersection(int leftMaskId, int rightMaskId) {
 		clearScratch();
 		for (int symbolId = 1; symbolId <= symbolCount; symbolId++) {

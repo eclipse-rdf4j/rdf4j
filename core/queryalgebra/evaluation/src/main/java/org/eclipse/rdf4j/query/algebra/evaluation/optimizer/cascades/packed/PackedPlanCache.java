@@ -156,6 +156,22 @@ public final class PackedPlanCache {
 				: segment(fingerprint, context).findFamilyPlan(fingerprint, context, familyIdentity, limits);
 	}
 
+	/**
+	 * Every retained plan of the invocation's family, complete searches first. The plans were made for other parameter
+	 * values: that they can be executed for this invocation says nothing about their prices.
+	 */
+	List<PlanEntry> familyPlans(Fingerprint fingerprint, Context context, PackedQueryFamilyIdentity familyIdentity,
+			PackedPlannerLimits limits) {
+		return familyIdentity == null
+				? List.of()
+				: segment(fingerprint, context).familyPlans(fingerprint, context, familyIdentity, limits);
+	}
+
+	/** Counts a use of a plan that {@link #familyPlans} returned. */
+	void recordFamilyUse(Fingerprint fingerprint, Context context, PlanEntry entry) {
+		segment(fingerprint, context).recordUse(entry);
+	}
+
 	QueryEntry findQuery(Fingerprint fingerprint, Context context, TupleExpr source,
 			PackedQueryCacheIdentity sourceIdentity) {
 		return segment(fingerprint, context).findQuery(fingerprint, context, source, sourceIdentity);
@@ -181,7 +197,10 @@ public final class PackedPlanCache {
 	/**
 	 * Claims the flight of a key, or joins the in-flight planning of the same key and limits. A new flight records
 	 * {@code ownerHardStopNanos}, the instant by which its owner's planning stops at the latest (fixed when the owner's
-	 * budget was created, never extended); its waiters wait for the owner's result until then.
+	 * budget was created, never extended); its waiters wait for the owner's result until then. The claim is about this
+	 * source alone: the plan of other parameter values has other prices, which the caller checks with
+	 * {@link #familyPlans}. The flight keeps the {@code familyIdentity} only for the plan it will publish, so that the
+	 * memory of both is one reservation.
 	 */
 	FlightClaim beginFlight(Fingerprint fingerprint, Context context, TupleExpr source,
 			PackedQueryCacheIdentity sourceIdentity, PackedQueryFamilyIdentity familyIdentity,
@@ -858,16 +877,10 @@ public final class PackedPlanCache {
 		}
 
 		private boolean matches(Fingerprint candidateFingerprint, Context candidateContext, TupleExpr source,
-				PackedQueryCacheIdentity candidateIdentity, PackedQueryFamilyIdentity candidateFamilyIdentity,
-				PackedPlannerLimits candidateLimits) {
-			// A family waiter may only merge into a flight for the same concrete invocation: another constant of
-			// the same family plans with different codec-seeded facts (an out-of-range constant is proven empty),
-			// and materializing that owner's recipe over this constant would apply the proof to the wrong value.
+				PackedQueryCacheIdentity candidateIdentity, PackedPlannerLimits candidateLimits) {
 			return fingerprint.equals(candidateFingerprint) && context.equals(candidateContext)
 					&& planningLimits.equals(candidateLimits)
-					&& (sameSource(sourceSnapshot, sourceIdentity, source, candidateIdentity, candidateContext)
-							|| PackedQueryFamilyIdentity.sameConcreteInvocation(familyIdentity,
-									candidateFamilyIdentity));
+					&& sameSource(sourceSnapshot, sourceIdentity, source, candidateIdentity, candidateContext);
 		}
 	}
 
@@ -1023,6 +1036,27 @@ public final class PackedPlanCache {
 			return best;
 		}
 
+		private synchronized List<PlanEntry> familyPlans(Fingerprint fingerprint, Context context,
+				PackedQueryFamilyIdentity familyIdentity, PackedPlannerLimits limits) {
+			List<PlanEntry> matching = new ArrayList<>();
+			int complete = 0;
+			for (PlanEntry entry : plans) {
+				if (entry != null && entry.familyMatches(fingerprint, context, familyIdentity)
+						&& entry.reusableFor(limits)) {
+					matching.add(entry.exactComplete() ? complete++ : matching.size(), entry);
+				}
+			}
+			return matching;
+		}
+
+		private synchronized void recordUse(PlanEntry used) {
+			for (int index = 0; index < plans.length; index++) {
+				if (plans[index] == used) {
+					planFrequencies[index] = increment(planFrequencies[index]);
+				}
+			}
+		}
+
 		private synchronized QueryEntry findQuery(Fingerprint fingerprint, Context context, TupleExpr source,
 				PackedQueryCacheIdentity sourceIdentity) {
 			int start = slot(fingerprint.high() ^ context.queryHash(), queries.length);
@@ -1042,9 +1076,6 @@ public final class PackedPlanCache {
 				PackedPlannerLimits limits, long ownerHardStopNanos) {
 			while (true) {
 				PlanEntry hit = findPlanLocked(fingerprint, context, source, sourceIdentity, limits);
-				if (hit == null && familyIdentity != null) {
-					hit = findFamilyPlan(fingerprint, context, familyIdentity, limits);
-				}
 				if (hit != null) {
 					return new FlightClaim(this, null, false, hit);
 				}
@@ -1053,7 +1084,7 @@ public final class PackedPlanCache {
 					Flight flight = flights[index];
 					if (flight == null) {
 						empty = empty < 0 ? index : empty;
-					} else if (flight.matches(fingerprint, context, source, sourceIdentity, familyIdentity, limits)) {
+					} else if (flight.matches(fingerprint, context, source, sourceIdentity, limits)) {
 						return new FlightClaim(this, flight, false, null);
 					}
 				}

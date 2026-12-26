@@ -31,6 +31,24 @@ public final class PackedCostingReplay {
 	 *                                   decline reuse and may start a fresh search
 	 */
 	public static Result replay(PackedPlanValidationRequest request, PackedCostSession currentSession) {
+		return replay(request, currentSession, null);
+	}
+
+	/**
+	 * Asks the prices of a plan that was made for other parameter values again, and stops at the first one that differs
+	 * from the recorded price.
+	 *
+	 * @param plannedQuery the query the plan was made for; the variable sets of the recorded events belong to it
+	 * @throws PackedCheckpointRejectedException if a recorded price does not hold for the current invocation
+	 */
+	static void requireRecordedPrices(PackedPlanValidationRequest request, PackedCostSession currentSession,
+			PackedQuery plannedQuery) {
+		replay(request, currentSession, Objects.requireNonNull(plannedQuery, "plannedQuery"));
+	}
+
+	/** With a {@code plannedQuery} the recorded prices are only compared, and there is no result. */
+	private static Result replay(PackedPlanValidationRequest request, PackedCostSession currentSession,
+			PackedQuery plannedQuery) {
 		Objects.requireNonNull(request, "request");
 		Objects.requireNonNull(currentSession, "currentSession");
 		PackedCostingTrace trace = request.costingTrace();
@@ -98,9 +116,12 @@ public final class PackedCostingReplay {
 				context.setPrefixRelationsDescribeRows(trace.prefixRelationsDescribeRows(eventId));
 				context.setUnrelatedPrefixRows(trace.unrelatedPrefixRows(eventId));
 				context.setAssuredBindingRelationId(trace.assuredBindingRelationId(eventId));
-				context.setEvidenceIdentity(trace.bindingLayoutId(eventId), trace.correlationMaskId(eventId),
+				PackedQueryView query = request.query();
+				context.setEvidenceIdentity(currentMask(query, plannedQuery, trace.bindingLayoutId(eventId)),
+						currentMask(query, plannedQuery, trace.correlationMaskId(eventId)),
 						trace.semanticScopeMaskId(eventId));
-				context.setHashJoinMasks(trace.hashLookupMaskId(eventId), trace.hashCompatibilityMaskId(eventId));
+				context.setHashJoinMasks(currentMask(query, plannedQuery, trace.hashLookupMaskId(eventId)),
+						currentMask(query, plannedQuery, trace.hashCompatibilityMaskId(eventId)));
 				context.setOperatorInputs(leftRows, rightRows, leftStateId, rightStateId);
 				PackedPhysicalInput selected = trace.selectedInput(eventId);
 				context.setSelectedInput(
@@ -127,6 +148,10 @@ public final class PackedCostingReplay {
 				case PHYSICAL_JOIN -> replaySession.refinePhysicalJoin(trace.relationId(eventId), context, estimate);
 				}
 				double objective = replaySession.objectiveScore(estimate);
+				if (plannedQuery != null && !trace.sameRecordedPrice(eventId, estimate, objective)) {
+					throw new PackedCheckpointRejectedException(
+							"the recorded price of costing event " + eventId + " does not hold for this invocation");
+				}
 				boolean measured = finiteNonNegative(objective) && finiteNonNegative(estimate.outputRows());
 				boolean originallyUnmeasured = !finiteNonNegative(trace.outputRows(eventId))
 						&& !finiteNonNegative(trace.workRows(eventId));
@@ -163,6 +188,9 @@ public final class PackedCostingReplay {
 						currentStateByCachedOrdinal, currentRowsByCachedOrdinal, eventId);
 			}
 
+			if (plannedQuery != null) {
+				return null;
+			}
 			double[] candidateCosts = new double[request.candidateCount()];
 			Arrays.fill(candidateCosts, Double.NaN);
 			byte[] candidateStates = new byte[candidateCosts.length];
@@ -226,6 +254,11 @@ public final class PackedCostingReplay {
 		}
 	}
 
+	/** A search numbers the variable sets as it meets them, so a number is only valid for the query it was made for. */
+	private static int currentMask(PackedQueryView query, PackedQuery plannedQuery, int maskId) {
+		return plannedQuery == null ? maskId : query.maskOf(plannedQuery, maskId);
+	}
+
 	private static void requireUnchangedIndependentRight(PackedCostingTrace trace, int event,
 			PackedPhysicalInput producer, double[] costs, PackedCostEstimate[] estimates, boolean sameGeneration) {
 		// A compound planner quote also contains scope corrections that cannot be derived from a local event price.
@@ -242,7 +275,7 @@ public final class PackedCostingReplay {
 				continue;
 			}
 			if (previous <= 0 || previous >= event || estimates[previous] == null
-					|| !trace.sameIndependentRightProducer(previous, estimates[previous], costs[previous])) {
+					|| !trace.sameRecordedPrice(previous, estimates[previous], costs[previous])) {
 				throw new UnavailablePriceException("independent right cost changed for replay event " + event);
 			}
 		}
