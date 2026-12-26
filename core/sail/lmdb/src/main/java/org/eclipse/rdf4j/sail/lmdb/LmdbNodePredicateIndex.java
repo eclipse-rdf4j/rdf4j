@@ -431,9 +431,9 @@ final class LmdbNodePredicateIndex implements AutoCloseable {
 		}
 		var budget = new ProjectionBudget(account, ignored -> {
 		});
-		var routed = routing == null ? null : routing.projection(budget.incremental, budget);
+		var routed = routing == null ? budget : routing.projection(budget.incremental, budget);
 		var index = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, routed)
-				: ImmutablePagedQuadCsfIndex.readSnapshot(in, routed == null ? budget : routed);
+				: ImmutablePagedQuadCsfIndex.readSnapshot(in, routed);
 		try {
 			return new LmdbNodePredicateIndex(index, mask, budget.nativeBytes.get(),
 					Math.addExact(index.modeledJavaBytes(), budget.shardMetadataBytes));

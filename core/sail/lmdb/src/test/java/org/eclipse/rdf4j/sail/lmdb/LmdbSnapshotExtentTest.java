@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
@@ -21,9 +23,11 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbSnapshotExtentTest {
 	private int rows;
@@ -108,6 +112,77 @@ class LmdbSnapshotExtentTest {
 							.isEqualTo(id(offset + rows - 1 - i));
 				}
 			}
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void sealedSplitAvoidsSecondPayloadWhileStillVerifyingBothExtents(@TempDir Path root) throws Exception {
+		rows = 16384;
+		predicates = 4;
+		var writer = new LmdbAdjacencyMemoryAccount(256L << 20);
+		byte[] key = new byte[32];
+		var canonical = Files.createDirectory(root.resolve("canonical"));
+		var split = Files.createDirectory(root.resolve("split"));
+		byte[] inline;
+		byte[] sealed;
+		try (var source = LmdbPagedCsfBaseBuilder.build(new Source(), LmdbAdjacencyCoverage.full(), writer,
+				1L << 20, 65536)) {
+			checkRows(source);
+			inline = new LmdbSnapshotFiles(canonical, writer).save(source, key);
+			var files = new LmdbSnapshotFiles(split, writer);
+			files.routing = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC, null);
+			sealed = files.save(source, key);
+		}
+		assertThat(writer.totalChargedBytes()).isZero();
+		var path = split.resolve("adjacency.snapshot");
+		byte[] good = Files.readAllBytes(path);
+		assertThat(sealed).isNotEqualTo(inline);
+		long original = peak(canonical, inline, true);
+		long routed = peak(split, sealed, true);
+		long ordinary = peak(split, sealed, false);
+		// Make any creation of the optional projection file refuse, including a one-byte request.
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "minFreeBytes", Long.toString(Long.MAX_VALUE));
+		assertThat(peak(split, sealed, true)).isEqualTo(routed);
+		assertThatThrownBy(() -> peak(canonical, inline, true)).isInstanceOf(LmdbRoutingResidency.Refused.class);
+		System.out.printf("SPLIT payload=%d inline=%d projectedPeak=%d splitPeak=%d ordinaryPeak=%d%n",
+				good.length, Files.size(canonical.resolve("adjacency.snapshot")), original, routed, ordinary);
+		assertThat(routed).isLessThan(original);
+		assertThat(ordinary).isLessThan(original);
+		for (int offset : new int[] { LmdbSnapshotFiles.HEADER, good.length - 1 }) {
+			var damaged = good.clone();
+			damaged[offset] ^= 1;
+			Files.write(path, damaged);
+			try {
+				assertThatThrownBy(() -> peak(split, sealed, false)).isInstanceOf(IOException.class);
+			} finally {
+				Files.write(path, good);
+			}
+		}
+		assertThatThrownBy(() -> peak(split, inline, false)).isInstanceOf(IOException.class);
+		assertThat(peak(split, sealed, false)).isEqualTo(ordinary);
+	}
+
+	private long peak(Path root, byte[] seal, boolean protect) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		if (protect) {
+			// Force a portable retry with pre-touch only. Both layouts must use the same placement policy.
+			files.routing = new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC, null);
+		}
+		try (var restored = files.load(seal, new byte[32], 7, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.OUTGOING)) {
+			checkRows(restored);
+			assertThat(restored.nodePredicateIndexOrNull()).isNotNull();
+			if (protect) {
+				var attempt = files.routing.latest();
+				assertThat(attempt.primary.usage().bestEffort()).isPositive();
+				assertThat(attempt.projection().usage().bestEffort()).isPositive();
+				assertThat(files.routing.denied().primary.usage().mapped()).isZero();
+			}
+			return account.highWaterBytes();
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
 		}
 	}
 

@@ -164,10 +164,11 @@ final class LmdbSnapshotCodec {
 
 	static LmdbInMemoryAdjacencyIndex read(LmdbSnapshotInput in, long revision, LmdbAdjacencyCoverage coverage,
 			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection,
-			LmdbSnapshotRouting.Attempt routing, boolean independentProjection) throws IOException {
+			LmdbSnapshotRouting.Attempt routing, boolean independentProjection, boolean split) throws IOException {
 		int encoded = in.readInt();
 		boolean direct = encoded < 0;
-		check(!direct || routing != null);
+		// Older experimental split snapshots were explicitly routed only.
+		check(split ? direct : !direct || routing != null);
 		int np = direct ? ~encoded : encoded;
 		int nc = in.readInt();
 		check(coverage.isFull() && np >= 0 && nc >= 0);
@@ -177,13 +178,12 @@ final class LmdbSnapshotCodec {
 			read(in, rawPredicates);
 			read(in, rawContexts);
 			var plan = LmdbPagedCsfBaseBuilder.dictionaryPlan(regionBytes, rawPredicates, rawContexts);
+			var budget = routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account) : routing.primary;
 			try (var dictionary = charge(account, MemoryKind.BASE, plan.capacityBytes());
 					var wrapper = charge(account, MemoryKind.JAVA_METADATA,
 							LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(np));
-					var csf = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, routing.primary)
-							: ImmutablePagedQuadCsfIndex.readSnapshot(in,
-									routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account)
-											: routing.primary)) {
+					var csf = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, budget)
+							: ImmutablePagedQuadCsfIndex.readSnapshot(in, budget)) {
 				check(csf.predicateCount() == np && csf.totalQuadCount(0) == csf.totalQuadCount(1)
 						&& csf.totalQuadCount(2) == csf.totalQuadCount(3));
 				var stats = LmdbAdjacencyPlaneStatistics.readSnapshot(in, rawPredicates, csf, wrapper);

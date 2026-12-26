@@ -274,10 +274,11 @@ class LmdbPostingSectionTest {
 				var meta = root.resolve("adjacency.snapshot.meta");
 				if (changedSemantics) {
 					byte[] digest = files.saveCurrent(base, lineage, new LmdbSnapshotFiles.Work());
-					byte[] parent = differentPostings(meta, digest, true);
+					int format = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting") ? 5 : 4;
+					byte[] parent = differentPostings(meta, digest, true, format);
 					byte[] companion = files.saveRecovered(base, parent);
 					byte[] changed = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion,
-							true);
+							true, 4);
 					byte[] reference = files.saveReference(changed);
 					assertFalse(Arrays.equals(reference, new byte[32]));
 					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
@@ -294,15 +295,16 @@ class LmdbPostingSectionTest {
 	}
 
 	static byte[] otherVersion(Path file, byte[] digest) throws IOException {
-		return differentPostings(file, digest, false);
+		return differentPostings(file, digest, false, 4);
 	}
 
-	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics) throws IOException {
+	private static byte[] differentPostings(Path file, byte[] digest, boolean semantics, int format)
+			throws IOException {
 		final int frame = 1 << 20;
 		final int hash = 32;
 		byte[] bytes = Files.readAllBytes(file);
 		var data = ByteBuffer.wrap(bytes);
-		assertEquals(4, data.getInt(Long.BYTES));
+		assertEquals(format, data.getInt(Long.BYTES));
 		int trailer = hash * Math.ceilDiv(bytes.length, frame + hash);
 		int length = bytes.length - trailer;
 		var sha = LmdbSnapshotCodec.sha256();
@@ -813,13 +815,31 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void mismatchedPrimaryAndCompanionSemanticsRepairOnlyPostings() throws Exception {
+		checkPostingRepair(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", value = "true")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, value = "true")
+	void splitImageAndCanonicalCompanionRepairWithChangedProjection() throws Exception {
+		checkPostingRepair(true);
+	}
+
+	private void checkPostingRepair(boolean split) throws Exception {
 		seed();
 		writeImageForStore(dir, false, N + 3, 1, true, true);
+		assertEquals(split ? 5 : 4, format());
+		if (split) {
+			System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting");
+			System.setProperty(LmdbDirectAdjacencyOptions.NODE_PREDICATE_PROJECTION_INCOMING_PROPERTY, "false");
+		}
 		var root = dir.toPath();
 		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
 		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
 		repairDeclinedPostings();
+		var replacement = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
 		open(false, true);
+		assertEquals(replacement, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
 		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
 		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
 	}

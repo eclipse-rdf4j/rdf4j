@@ -2484,7 +2484,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	/** Read one independently authenticated image with the complete region charged through the last release. */
 	@InternalUseOnly
-	public static ImmutablePagedQuadCsfIndex readRoutingSnapshot(LmdbSnapshotInput input, RoutingBudget budget)
+	public static ImmutablePagedQuadCsfIndex readRoutingSnapshot(LmdbSnapshotInput input, MemoryBudget budget)
 			throws IOException {
 		return readSnapshot(input, budget, true);
 	}

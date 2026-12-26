@@ -58,6 +58,8 @@ final class LmdbSnapshotFiles {
 	// Bump when any logical proof, lexical transformation or physical encoding changes.
 	private static final int LEGACY_FORMAT = 3;
 	private static final int FORMAT = 4;
+	// A split descriptor is independently readable without locks. Canonical and posting images stay at 4.
+	private static final int SPLIT_FORMAT = 5;
 	// Change only when the posting codec changes independently of its enclosing section or facts.
 	private static final int LEGACY_POSTING_VERSION = 1;
 	private static final int POSTING_VERSION = 2;
@@ -118,6 +120,7 @@ final class LmdbSnapshotFiles {
 
 	private final Path payload;
 	volatile LmdbSnapshotRouting routing;
+	private final boolean splitRouting = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting");
 	private final Path descriptor;
 	private final Path changes;
 	private final LmdbAdjacencyMemoryAccount account;
@@ -127,6 +130,10 @@ final class LmdbSnapshotFiles {
 		payload = directory.resolve(Role.PAYLOAD.name);
 		descriptor = directory.resolve(Role.DESCRIPTOR.name);
 		changes = directory.resolve(Role.REDO.name);
+	}
+
+	boolean writesSplit() {
+		return splitRouting || routing != null;
 	}
 
 	static boolean owned(Path path) throws IOException {
@@ -366,7 +373,8 @@ final class LmdbSnapshotFiles {
 				var frames = new FrameWriter(disk.output(index));
 				var output = new LmdbSnapshotOutput(frames, buffer);
 				output.writeLong(metadata.marker);
-				output.writeInt(FORMAT);
+				boolean split = metadata == Role.DESCRIPTOR && writesSplit();
+				output.writeInt(split ? SPLIT_FORMAT : FORMAT);
 				output.writeLong(account.maxBytes());
 				output.write(configuration);
 				boolean stamped = work.stamped || metadata == Role.POSTING_META;
@@ -377,7 +385,7 @@ final class LmdbSnapshotFiles {
 					}
 					output.postings = postings;
 					if (metadata == Role.DESCRIPTOR) {
-						LmdbSnapshotCodec.write(base, output, work.handover, routing != null);
+						LmdbSnapshotCodec.write(base, output, work.handover, split);
 					} else {
 						base.summaries().writeRecovered(output);
 					}
@@ -501,21 +509,22 @@ final class LmdbSnapshotFiles {
 				var input = new LmdbSnapshotInput(frames, data, work.lexical);
 				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker);
 				int format = input.readInt();
-				LmdbSnapshotCodec.check(format == FORMAT || format == LEGACY_FORMAT);
-				long writerMaxBytes = format == FORMAT ? input.readLong() : account.maxBytes();
+				boolean split = format == SPLIT_FORMAT;
+				LmdbSnapshotCodec.check(split || format == FORMAT || format == LEGACY_FORMAT);
+				long writerMaxBytes = format != LEGACY_FORMAT ? input.readLong() : account.maxBytes();
 				var stored = input.readNBytes(HASH);
 				LmdbSnapshotCodec.check(stored.length == HASH);
 				work.phase = "configuration";
 				var keys = configuration.atLimit(writerMaxBytes, account.maxBytes());
-				work.stamped = format == FORMAT && keys.structural() != null
+				work.stamped = format != LEGACY_FORMAT && keys.structural() != null
 						&& MessageDigest.isEqual(stored, keys.structural());
-				boolean independentProjection = work.stamped || format == FORMAT && keys.core() != null
+				boolean independentProjection = work.stamped || format != LEGACY_FORMAT && keys.core() != null
 						&& MessageDigest.isEqual(stored, keys.core());
 				LmdbSnapshotCodec.check(independentProjection || MessageDigest.isEqual(stored, keys.scoped())
 						|| writerMaxBytes == account.maxBytes() && MessageDigest.isEqual(stored, keys.legacy()));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
-				if (routing != null && work.preferred != null) {
+				if (!split && routing != null && work.preferred != null) {
 					// Compressed neighbours are still copied into the aligned routing layout. Recheck each
 					// extent's exact length before writing it, since alignment and concurrent usage vary.
 					requireProjectionSpace(payload.getParent(), data.size());
@@ -526,14 +535,14 @@ final class LmdbSnapshotFiles {
 					LmdbSnapshotCodec.check(value == 0);
 				}
 				work.phase = "decode";
-				try (var postings = format == FORMAT
+				try (var postings = format != LEGACY_FORMAT
 						? new LmdbSnapshotSection.Reader(input, budget,
 								version -> compatible(input, version, work.stamped, false))
 						: null) {
 					input.postings = postings;
 					work.stalePostings = input.declinePostings();
 					result = LmdbSnapshotCodec.read(input, revision, coverage, budget, regionBytes, projection, routing,
-							independentProjection);
+							independentProjection, split);
 					if (work.stalePostings && work.hasReplay && result.summaries() != null) {
 						// The codec has authenticated even the skipped posting bytes. Never carry
 						// parent lexical positions through replay. The final geometry gets fresh facts.

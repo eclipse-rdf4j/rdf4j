@@ -246,7 +246,8 @@ final class CsfCheckpoint {
 				byte[] expected = new byte[32];
 				descriptor.readFully(expected);
 				long metadata = 512L + size * CsfShard.MODELED_JAVA_BYTES;
-				var reservation = direct ? ((RoutingBudget) budget).reserveRouting(bytes, metadata)
+				var reservation = direct && budget instanceof RoutingBudget routing
+						? routing.reserveRouting(bytes, metadata)
 						: reserve(bytes, metadata);
 				if (reservation == null) {
 					throw new IOException("CSF routing budget refused");
@@ -259,8 +260,11 @@ final class CsfCheckpoint {
 							shards[first + i] = CsfShard.readSeparated(spans, low[i], high[i], roots[i], region);
 						}
 						spans.finish();
-						region.protection = (ProtectedReservation) reservation;
-						region.protection.protect(extent.asSlice(0, prefix));
+						region.split = true;
+						if (budget instanceof RoutingBudget) {
+							region.protection = (ProtectedReservation) reservation;
+							region.protection.protect(extent.asSlice(0, prefix));
+						}
 						first += size;
 						continue;
 					}
@@ -489,6 +493,7 @@ final class CsfCheckpoint {
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private Arena arena;
 		private ProtectedReservation protection;
+		private boolean split;
 
 		Region(ImmutablePagedQuadCsfIndex.MemoryReservation reservation) {
 			this.reservation = reservation;
@@ -520,7 +525,7 @@ final class CsfCheckpoint {
 		}
 
 		boolean separated() {
-			return protection != null;
+			return split || protection != null;
 		}
 
 		void retain() {

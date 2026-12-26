@@ -84,6 +84,24 @@ class LmdbSnapshotHandoverTest {
 		startupMapping(true, reduced);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "mapOnSave", value = "true")
+	void splitImageExchangesOnlyWithFullHeadroom(boolean reduced) throws Exception {
+		// The canonical receipts cannot describe a split mapping. Under pressure, keep the scan and seal.
+		String key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting";
+		String previous = System.setProperty(key, "true");
+		try {
+			startupMapping(!reduced, reduced);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(key);
+			} else {
+				System.setProperty(key, previous);
+			}
+		}
+	}
+
 	private void startupMapping(boolean enabled, boolean reduced) throws Exception {
 		seedLarge();
 		var sail = store(true);

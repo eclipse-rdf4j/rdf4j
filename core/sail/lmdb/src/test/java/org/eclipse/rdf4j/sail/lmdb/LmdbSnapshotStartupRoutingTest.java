@@ -50,7 +50,22 @@ class LmdbSnapshotStartupRoutingTest {
 		child(root, false, false);
 	}
 
+	@Test
+	void splitWriterMapsWithoutProjectionFileBeforeReplay(@TempDir Path root) throws Exception {
+		child(root, false, true, true);
+	}
+
+	@Test
+	void splitWriterSurvivesZeroQuotaAndReplay(@TempDir Path root) throws Exception {
+		LmdbRoutingTestSupport.requireLocking();
+		child(root, true, true, true);
+	}
+
 	private void child(Path root, boolean zeroQuota, boolean explicitGrant) throws Exception {
+		child(root, zeroQuota, explicitGrant, false);
+	}
+
+	private void child(Path root, boolean zeroQuota, boolean explicitGrant, boolean split) throws Exception {
 		var output = root.resolve("startup.log");
 		var process = new ProcessBuilder();
 		var command = process.command();
@@ -63,6 +78,9 @@ class LmdbSnapshotStartupRoutingTest {
 			command.add("--enable-native-access=ALL-UNNAMED");
 		} else {
 			command.add("--illegal-native-access=warn");
+		}
+		if (split) {
+			command.add("-D" + PREFIX + "splitRouting=true");
 		}
 		command.addAll(List.of("-Xmx1g", "-XX:ActiveProcessorCount=2", "-Djava.io.tmpdir=" + root,
 				"-D" + PREFIX + "protectRouting=true", "-D" + PREFIX + "mapOnSave=true", "-cp",
@@ -90,7 +108,17 @@ class LmdbSnapshotStartupRoutingTest {
 		}
 		assertThat(text).contains("SC7 complete", "Published mapped LMDB adjacency checkpoint",
 				locked ? "Checkpoint routing protected" : "Checkpoint routing unavailable",
-				"Checkpoint routing skipped for replay", "Checkpoint routing unavailable");
+				"Checkpoint routing skipped for replay");
+		if (split) {
+			assertThat(text).contains("SC7 split bytes=81920");
+			if (locked) {
+				assertThat(text).doesNotContain("Checkpoint routing unavailable");
+				assertThat(text.lines().filter(line -> line.contains("Checkpoint routing protected")).count())
+						.isEqualTo(2);
+			}
+		} else {
+			assertThat(text).contains("Checkpoint routing unavailable", "SC7 canonical bytes=49152");
+		}
 		if (!locked) {
 			assertThat(text).doesNotContain("Checkpoint routing protected");
 		}
@@ -120,7 +148,10 @@ class LmdbSnapshotStartupRoutingTest {
 		}
 		System.out.println("SC7 host available=" + available);
 		check(directory, 4, false, false);
-		System.out.println("SC7 canonical bytes=" + Files.size(directory.toPath().resolve("adjacency.snapshot")));
+		boolean split = Boolean.getBoolean(PREFIX + "splitRouting");
+		System.out.println((split ? "SC7 split bytes=" : "SC7 canonical bytes=")
+				+ Files.size(directory.toPath().resolve("adjacency.snapshot")));
+		System.clearProperty(PREFIX + "splitRouting");
 		System.setProperty(PREFIX + "minFreeBytes", Long.toString(Long.MAX_VALUE));
 		check(directory, 0, false, false);
 		System.clearProperty(PREFIX + "minFreeBytes");

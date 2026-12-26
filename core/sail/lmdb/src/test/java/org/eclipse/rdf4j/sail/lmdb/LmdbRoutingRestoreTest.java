@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -70,6 +71,64 @@ class LmdbRoutingRestoreTest {
 			c.commit();
 		} finally {
 			repo.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "protectRouting", value = "true")
+	void preferredReaderReplaysEditAgainstSealedSplitAcrossReopens() throws Exception {
+		splitEditAndReopen();
+	}
+
+	@Test
+	void plainReaderReplaysEditAgainstSealedSplitAcrossReopens() throws Exception {
+		splitEditAndReopen();
+	}
+
+	private void splitEditAndReopen() throws Exception {
+		checkpoint(true);
+		var payload = directory.resolve("adjacency.snapshot");
+		var metadata = directory.resolve("adjacency.snapshot.meta");
+		byte[] bytes = Files.readAllBytes(payload);
+		byte[] descriptor = Files.readAllBytes(metadata);
+		for (boolean edited : new boolean[] { false, true }) {
+			var sail = store(true);
+			var repo = new SailRepository(sail);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				direct = sail.getBackingStore().directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
+				assertThat(direct.buildNowForTest()).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).as("ordinary split reopen, edited=%s", edited)
+						.isZero();
+				long predicate = sail.getBackingStore().valueStore().getId(RDF.TYPE);
+				if (!edited) {
+					oracle(c);
+					try (var old = direct.acquire(0)) {
+						assertThat(old.servesSnapshot()).isTrue();
+						assertThat(old.base().nodePredicateIndexOrNull()).isNotNull();
+						c.add(RDF.REST, RDF.TYPE, RDF.SEQ, RDF.ALT);
+						assertThat(direct.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+						assertThat(old.state().planeStatistics().quadCount(predicate, 0)).isEqualTo(3);
+						try (var fresh = direct.acquire(1)) {
+							assertThat(fresh.servesSnapshot()).isTrue();
+							assertThat(fresh.base()).isSameAs(old.base());
+							assertThat(fresh.state().planeStatistics().quadCount(predicate, 1)).isEqualTo(4);
+						}
+					}
+				}
+				assertThat(c.size()).isEqualTo(5);
+				assertThat(c.hasStatement(RDF.REST, RDF.TYPE, RDF.SEQ, false, RDF.ALT)).isTrue();
+				assertThat(c.hasStatement(RDF.REST, RDF.TYPE, RDF.SEQ, false, (Resource) null)).isFalse();
+				assertThat(direct.applierStateForTest().base().nodePredicateIndexOrNull()).isNotNull();
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			assertThat(Files.readAllBytes(payload)).isEqualTo(bytes);
+			assertThat(Files.readAllBytes(metadata)).isEqualTo(descriptor);
+			assertThat(Files.size(directory.resolve("adjacency.snapshot.redo")))
+					.isEqualTo(Long.BYTES + LmdbSnapshotJournal.EVENT);
 		}
 	}
 
