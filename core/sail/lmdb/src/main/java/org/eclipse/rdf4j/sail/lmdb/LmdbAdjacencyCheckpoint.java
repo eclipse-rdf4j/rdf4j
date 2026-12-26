@@ -178,6 +178,7 @@ final class LmdbAdjacencyCheckpoint {
 			if (work.stalePostings && reference != null && index.summaries() != null) {
 				try {
 					files.loadRecovered(digest, reference, index.summaries(), work);
+					logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
@@ -523,6 +524,9 @@ final class LmdbAdjacencyCheckpoint {
 		try (var pin = new WriterPin(base); var receipts = target == null ? null : plan(pin, work, target)) {
 			if (parent != null) {
 				written = files.saveRecovered(base, parent);
+				logger.info("Saved LMDB adjacency posting repair for {} at revision {} in {} ms{}, {}",
+						account.repositoryId(), base.baseRevision(), elapsed(start), base.lexicalDiagnostics(),
+						account.memoryUsageSummary());
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);

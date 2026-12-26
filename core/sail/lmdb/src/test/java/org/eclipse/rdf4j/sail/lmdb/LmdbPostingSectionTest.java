@@ -52,6 +52,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
@@ -844,12 +850,34 @@ class LmdbPostingSectionTest {
 		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
 		var descriptor = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta"));
 		System.setProperty("rdf4j.lmdb.adjacency.unicodePostings", "true");
-		repairDeclinedPostings();
-		var postings = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
-		open(false, true);
-		assertEquals(postings, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		try {
+			logger.setLevel(Level.INFO);
+			repairDeclinedPostings();
+			var postings = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings"));
+			open(false, true);
+			assertEquals(postings, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+		}
 		assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
 		assertEquals(descriptor, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.meta")));
+		var messages = events.list.stream()
+				.map(ILoggingEvent::getFormattedMessage)
+				.filter(line -> line.contains("LMDB adjacency posting repair for " + dir.getAbsolutePath()))
+				.toList();
+		assertEquals(2, messages.size(), messages::toString);
+		var saved = messages.getFirst();
+		assertTrue(saved.startsWith("Saved ") && saved.contains("lexical=ready")
+				&& saved.contains("postingRepairKeys=") && saved.contains("postingRepairReads=")
+				&& saved.contains("memoryUsedBytes="), saved);
+		assertTrue(messages.getLast().startsWith("Restored "), messages::toString);
 	}
 
 	@Test
