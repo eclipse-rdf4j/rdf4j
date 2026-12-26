@@ -169,3 +169,42 @@ store was removed. This is a failed performance trial despite lower slack. The n
 should isolate the cost of reopening writers, use separate heap and native growth estimates
 and verify the recovery margin before admitting another writer. Keep retire302 as the comparison
 for posting coverage and first-use search time.
+
+## Replaying label samples through the deferred coordinator
+
+On 26 December 2026 we compared `2d72f39c2b` with `5dd689a8ab`. The candidate protects
+heap reserves in the sampling forecast, trims large private trigram tails on pause and
+serializes emergency retirement. Both used Zulu 27.0.1+9, 16 visible CPUs, 12 lexical
+workers, three structural workers, a 16 GiB heap and a shared 90 GiB adjacency limit.
+Native posting slabs were enabled, digit and feature-first postings disabled.
+
+We scanned format-10 POSC for the 695,154,989 distinct label IDs. For stratum
+`i = 0..99`, we took 69,515 or 695,155 consecutive IDs starting at zero-based rank
+`floor(i × 695154989 / 100)`. We kept the original dictionary, object IDs and statement
+weights. Synthetic unique blank-node subjects reproduced the weights without other
+predicates or cross-subject joins. Each pair used a fresh APFS clone, with both orders
+tested in fresh JVMs. Elapsed time covers deferred lexical start through its completion
+callback. An exhaustive dictionary scan checked lowercase `helmet` matches after each
+build, which could warm the following run. Neither position is a controlled cold start.
+
+| Sample | Revision | First in pair | Second in pair | Peak charged MiB, first / second |
+| --- | --- | ---: | ---: | ---: |
+| 1% | Control | 3.503 s | 3.177 s | 1,440 / 1,438 |
+| 1% | Candidate | 3.557 s | 3.169 s | 1,440 / 1,439 |
+| 10% | Control | 19.872 s | 15.804 s | 6,266 / 6,299 |
+| 10% | Candidate | 19.991 s | 15.806 s | 6,316 / 6,243 |
+
+All eight builds reached 12 active workers, installed every eligible page, used the
+posting stream, matched the independent ID and weight digests and refunded all charges
+after close. The smaller sample selected 298 candidates for 85 matching IDs and 85 rows.
+The larger selected 787 candidates for 787 matching IDs and 803 rows. It had one saturated
+bucket in each run. No heap or budget refusals occurred. Workers paused and resumed on
+10%, but none retired. Run order mattered more than revision. These samples do not
+establish an improvement under full-store pressure, measure SELECT latency or exercise
+the later split between heap and native growth forecasts.
+
+Local evidence is under `logs/helmet-frequencies/worker307/` in `WorkerReplay.java`,
+`live1/`, `live2/`, `summary1`, `summary2` and `host.jsonl`. The sample digests are
+`f70d5ed4f28e86e70ccf60a95639857d3a561e8bb142e91a32b0efe1c9fafa81` and
+`e572e932f1081862ca5512e007d17e933d2cd899e5cf6a7ca421c7f12e994ffa`
+for SHA-256 over consecutive big-endian 64-bit ID and weight pairs.
