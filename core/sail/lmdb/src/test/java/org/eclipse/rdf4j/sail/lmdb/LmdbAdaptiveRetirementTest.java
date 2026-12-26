@@ -387,6 +387,7 @@ class LmdbAdaptiveRetirementTest {
 		when(sealed.quadCount(0, IN)).thenReturn((long) pages * ROWS);
 
 		var firstWave = new CountDownLatch(width);
+		var secondClaims = new CountDownLatch(survivors);
 		var secondWave = new CountDownLatch(survivors);
 		var releaseSurvivors = new CountDownLatch(1);
 		var releaseLast = new CountDownLatch(1);
@@ -423,6 +424,12 @@ class LmdbAdaptiveRetirementTest {
 					// Use actual worker-owned postings without needing a 262144-key domain.
 					part.enableTrigrams(account);
 					summaries[lane] = part;
+				} else if (part != null && lane >= retiring && !heapPressure) {
+					// The shared hold remains in place. Growing one survivor's postings can consume
+					// more than the half-worker slack and legitimately retire the other. Let both
+					// claim their second page before either appends to its private postings.
+					secondClaims.countDown();
+					await(secondClaims);
 				}
 				return null;
 			}).when(acc).collectCharacters(any());
