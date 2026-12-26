@@ -208,3 +208,54 @@ Local evidence is under `logs/helmet-frequencies/worker307/` in `WorkerReplay.ja
 `f70d5ed4f28e86e70ccf60a95639857d3a561e8bb142e91a32b0efe1c9fafa81` and
 `e572e932f1081862ca5512e007d17e933d2cd899e5cf6a7ca421c7f12e994ffa`
 for SHA-256 over consecutive big-endian 64-bit ID and weight pairs.
+
+### Worker heap stress on the format-10 label replay
+
+We repeated the label replay with `5dd689a8ab` as control and `c7fd2470f3` as candidate.
+The latter deducts native slabs from the Java heap forecast while charging them to the shared
+adjacency account. Both JVMs saw 16 processors, ran up to 12 workers on Zulu 27.0.1+9,
+and used a 16 GiB heap and a 90 GiB adjacency limit. Setting
+`rdf4j.query.breaker.warn.free.mb=9216` left 7 GiB before publication and scratch reservations.
+This deliberately stresses the heap. The replay retains about 796 MiB of input ID and weight
+arrays at 10% that the live transaction scanner does not require.
+
+The 1% runs all returned 298 candidates and 85 matching IDs. The control took 3.620 s
+first and 3.174 s second. The candidate took 3.510 s first and 2.901 s second. At 10%,
+the 69,515,500 IDs carried 74,270,839 statements. Build time ends before the oracle scan.
+
+| 10% order | Version | Build | Charged peak MiB | Workers retired | Heap refusals | Refused buckets | Helmet candidates |
+|---|---|---:|---:|---:|---:|---:|---:|
+| First pair, first | Candidate | 37.109 s | 4,014 | 11 | 314,217 | 261,975 | 69,515,500 |
+| First pair, second | Control | 26.790 s | 4,367 | 0 | 26,484 | 0 | 787 |
+| Second pair, first | Control | 37.461 s | 4,154 | 11 | 310,553 | 260,907 | 69,515,500 |
+| Second pair, second | Candidate | 27.515 s | 4,260 | 11 | 293,879 | 259,136 | 69,515,500 |
+
+Every 10% build installed 140,432 pages. Sampling ranged from 36,277 to 36,279 out
+of 65,536. The first candidate had already refused 111,584 heap allocations before the
+first retirement. Its eleven retirements spanned 551 ms. The G1 log shows 19.48 s between
+young collections around that period. Neither the amount of reclaimable memory nor its contribution
+to the failures can be determined from those collections alone. No search allocation failed
+the shared adjacency budget. Coverage varied within the control, and the forecast change
+alone did not protect posting coverage. These timings cannot establish a speedup.
+
+All eight checks matched the source oracle, including 787 distinct IDs and 803 weighted
+rows in each 10% arm. All charges returned to zero. Both disposable clones were removed
+and the guard recorded 258 samples. Local receipts are in
+`logs/helmet-frequencies/worker309/{live1,live2}.summary` with worker logs and G1 traces
+in the corresponding directories.
+
+### Rejected attempt to recycle short posting buffers
+
+Against the same `c7fd2470f3` code and stress configuration we tried retaining one charged
+buffer per power of two from 8 through 2,048 IDs per large private builder. A focused test
+confirmed fewer growth allocations. The 1% builds still selected the same 298 IDs.
+The 10% builds all retired eleven workers and all four fell back to all 69,515,500 IDs.
+
+| 10% version | First | Second | Incomplete buckets first / second |
+|---|---:|---:|---:|
+| Control | 39.090 s | 27.927 s | 183,335 / 260,703 |
+| Buffer reuse | 35.171 s | 28.432 s | 261,610 / 261,865 |
+
+All eight answers matched, all charges were refunded and both clones were removed. The
+experiment failed to preserve the access path. We dropped the change. Local evidence
+and the isolated patch are in `logs/helmet-frequencies/worker311`.
