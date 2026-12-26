@@ -920,6 +920,101 @@ final class LmdbNativeLexicalCandidates {
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
 	// The object filter runs once before the check. Neither the cached order nor its placement is mutated.
 	record Start(PatternPlan labels, NativeBooleanFilter filter, long mask, PatternPlan check, Probe probe) {
+		// Checking the root avoids collecting another set of anchors for a single needle.
+		private static boolean conjunction(NativeBooleanFilter filter) {
+			filter = LmdbNativeStructuralPlan.inspect(filter);
+			if (filter instanceof FragmentTruthFilter fragment) {
+				filter = fragment.exactFilter();
+			}
+			return filter instanceof BooleanCombinationFilter both && both.conjunction
+					|| filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
+							&& scalar.scalarPlan().expression() instanceof And;
+		}
+
+		static Start countDriver(FilterPlan input) {
+			return conjunction(input.filter) ? match(input) : null;
+		}
+
+		// The winning driver is already paid for. Only an unbounded, independent drain can
+		// amortize another complete posting before resolving handles and the full residual.
+		private long[] narrow(NativeAdjacency view, RowState row, Recipe driver, long[] ids) {
+			if (probe != Probe.NONE || !conjunction(filter) || row.remainingDemand().bounded()
+					|| row.encounterOrderRequired || !filter.capabilities().replaySafe()
+					|| filter.capabilities().effects() != EffectClass.PURE) {
+				return ids;
+			}
+			var choices = anchors(filter, labels.o.slot);
+			if (choices == null || choices.size != 2) {
+				return ids;
+			}
+			var peer = choices.options[0].needle().equals(driver.needle()) ? choices.options[1] : choices.options[0];
+			if (driver.mode() != peer.mode() || driver.needle().contains(peer.needle())
+					|| peer.needle().contains(driver.needle())) {
+				return ids;
+			}
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return ids;
+			}
+			boolean lower = peer.mode() == CaseMode.LOWER;
+			var profile = metadata.lexicalPostings(labels.p.constant, peer.needle(), lower);
+			if (!smallPosting(profile) || !Union.valid(profile) || !worthIntersecting(row, ids.length, profile)) {
+				return ids;
+			}
+			// Hold a private driver across the second provider call, which can reuse its buffer.
+			try (var scratch = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+					.reserveIfAvailable(Union.BYTES)) {
+				if (scratch == null) {
+					return ids;
+				}
+				var cancellation = row.cursorCancellation();
+				cancellation.checkpointNow();
+				long[] kept = ids.clone();
+				long[] other = view.lexicalCandidates(peer.needle(), lower);
+				cancellation.checkpointNow();
+				if (other == null || other.length > profile.maximumIds()) {
+					return kept;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionInputIdsActual",
+						kept.length + other.length);
+				long[] sorted = other.clone();
+				Arrays.sort(sorted);
+				cancellation.checkpointNow();
+				int count = 0;
+				for (int i = 0; i < kept.length; i++) {
+					row.cancellation.poll(i);
+					if (Arrays.binarySearch(sorted, kept[i]) >= 0) {
+						kept[count++] = kept[i];
+					}
+				}
+				if (count == kept.length) {
+					return kept;
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIntersectionPrunedIdsActual",
+						kept.length - count);
+				return Arrays.copyOf(kept, count);
+			}
+		}
+
+		private boolean worthIntersecting(RowState row, int candidates, LexicalPostingProfile peer) {
+			long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
+			long n = peer.maximumIds();
+			if (objects <= n) {
+				return false;
+			}
+			// Independence is only a cost estimate. Every surviving driver ID still needs verification.
+			double saved = candidates * (1D - (double) n / objects);
+			int depth = Long.SIZE - Long.numberOfLeadingZeros(n);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double avoided = saved * (prior.coefficient(Feature.ADJACENCY_PROBE)
+					+ prior.coefficient(Feature.INTERPRETED_ROW)
+					+ prior.expected(NativeScalarCosts.additionalFilter(filter)));
+			double setup = (peer.smallListEntries() + n + candidates) * prior.coefficient(Feature.SCANNED_ROW)
+					+ (peer.sortUnits() + (double) n * depth) * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ (peer.searchSteps() + (double) candidates * depth) * prior.coefficient(Feature.MEMBERSHIP_TEST);
+			return setup < avoided;
+		}
+
 		// Compare the incremental posting open with driving the fixed object and probing labels.
 		// Both alternatives still pay for the result rows. Leave uncertain cases to the existing
 		// posting path. The mean fanout is a price only and never excludes a binding.
@@ -1982,6 +2077,10 @@ final class LmdbNativeLexicalCandidates {
 			count = ids.length;
 			if (count > LIMIT) {
 				return null;
+			}
+			if (start != null && joinMemory == null && count > 1) {
+				ids = start.narrow(view, row, recipe, ids);
+				count = ids.length;
 			}
 		}
 		return resolveHandles(view, row, ids, count, limit, joinMemory != null);

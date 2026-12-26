@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -812,6 +813,88 @@ final class LmdbNativePageFilterCursorTest {
 			verify(probe, never()).adjacency(55, false);
 		} else if (!path.equals("absent")) {
 			verify(view).close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "reuse", "missing", "oversized", "cancel", "cancelReturned", "refused", "bounded",
+			"joined", "empty" })
+	void optionalConjunctKeepsDriverOwnershipAndOrder(String path) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		var view = mock(NativeAdjacency.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(source.adjacencyKeyDomainCardinality(11, false)).thenReturn(OptionalLong.of(1000));
+		when(metadata.lexicalPostings(11, "widget", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(4, 0, 4, 8, 0));
+		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
+		layout.freeze(List.of("s", "o"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		long[] borrowed = { 8, 4, 9, 2 };
+		when(view.lexicalCandidates("helmet", false)).thenReturn(borrowed);
+		when(view.lexicalCandidates("widget", false)).thenAnswer(call -> {
+			System.arraycopy(new long[] { 7, 9, 8, 5 }, 0, borrowed, 0, 4);
+			return switch (path) {
+			case "cancel" -> throw new CancellationException();
+			case "cancelReturned" -> {
+				row.cancellation.requestCancellation();
+				yield borrowed;
+			}
+			case "missing" -> null;
+			case "oversized" -> new long[5];
+			case "empty" -> new long[0];
+			default -> borrowed;
+			};
+		});
+		var seen = new ArrayList<Long>();
+		when(view.find(anyLong())).thenAnswer(call -> {
+			seen.add(call.getArgument(0));
+			return NativeAdjacency.NOT_FOUND;
+		});
+		if (path.equals("bounded")) {
+			row.demand = NativeRowDemand.FIRST;
+		}
+		var scalar = NativeScalarPlan.create(new And(containsExpr("helmet"), containsExpr("widget")), name -> 1,
+				NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false, false);
+		var filter = new LmdbNativeCompiledBoolean(2L, input -> LmdbNativeTruth.FALSE, scalar);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(11), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 5000D, null,
+				new PatternPlan.Population(5000, -1, -1));
+		var start = new LmdbNativeLexicalCandidates.Start(pattern, filter, 2L, null, path.equals("joined")
+				? LmdbNativeLexicalCandidates.Probe.JOIN
+				: LmdbNativeLexicalCandidates.Probe.NONE);
+		var driver = LmdbNativeLexicalCandidates.recipe(filter, 1);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			if (path.equals("refused")) {
+				LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+			}
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			if (path.equals("cancel")) {
+				assertThatThrownBy(() -> LmdbNativeLexicalCandidates.resolve(view, driver, row, null, 0, start))
+						.isInstanceOf(CancellationException.class);
+			} else if (path.equals("cancelReturned")) {
+				assertThatThrownBy(() -> LmdbNativeLexicalCandidates.resolve(view, driver, row, null, 0, start))
+						.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+								signal -> assertThat(row.cancellation.owns(signal)).isTrue());
+				verify(view, never()).find(anyLong());
+			} else {
+				assertThat(LmdbNativeLexicalCandidates.resolve(view, driver, row, null, 0, start)).isNotNull();
+			}
+			assertThat(ledger.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		boolean bypass = List.of("bounded", "joined", "refused").contains(path);
+		verify(view, times(bypass ? 0 : 1)).lexicalCandidates("widget", false);
+		assertThat(borrowed).containsExactly(bypass ? new long[] { 8, 4, 9, 2 } : new long[] { 7, 9, 8, 5 });
+		if (path.equals("reuse")) {
+			assertThat(seen).containsExactly(8L, 9L);
+		} else if (path.equals("cancel") || path.equals("cancelReturned") || path.equals("empty")) {
+			assertThat(seen).isEmpty();
+		} else {
+			assertThat(seen).containsExactly(8L, 4L, 9L, 2L);
 		}
 	}
 

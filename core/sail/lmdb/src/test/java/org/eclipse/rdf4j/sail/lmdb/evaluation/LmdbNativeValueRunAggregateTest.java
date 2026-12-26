@@ -30,7 +30,9 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -2458,6 +2460,114 @@ class LmdbNativeValueRunAggregateTest {
 			}
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	@DefaultLocale("en")
+	void intersectsIndependentSmallPostingsBeforeVerification(boolean counted, @TempDir File dir) {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repository = new SailRepository(store);
+		try (var actual = repository.getConnection()) {
+			var vf = actual.getValueFactory();
+			var p = vf.createIRI("urn:gram");
+			var other = vf.createIRI("urn:other");
+			var match = vf.createLiteral("Helmet Quartz", "en");
+			actual.begin();
+			for (int i = 0; i < 262144; i++) {
+				String suffix = i < 128 ? "helmet" : i < 256 ? "quartz" : "ordinary";
+				actual.add(vf.createIRI("urn:s" + (i % 100)), p, vf.createLiteral(i + suffix, "en"));
+			}
+			// One shared ID contributes three rows. The other shares every gram but fails the full filter.
+			actual.add(p, p, match);
+			actual.add(p, p, match, p);
+			actual.add(other, p, match);
+			actual.add(other, p, vf.createLiteral("hel elm lme met quartz", "en"));
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+
+			String a = "CONTAINS(LCASE(STR(?o)), 'helm')";
+			String b = "CONTAINS(LCASE(STR(?o)), 'quar')";
+			String select = counted ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?o";
+			for (String condition : List.of(a + " && " + b, b + " && " + a)) {
+				String query = select + " WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }";
+				if (counted) {
+					assertThat(languageCount(actual, query)).as(condition).isEqualTo(3);
+				} else {
+					try (var rows = actual.prepareTupleQuery(query).evaluate()) {
+						var result = QueryResults.asList(rows);
+						assertThat(result).extracting(row -> row.getValue("s"))
+								.containsExactlyInAnyOrder(p, p, other);
+						assertThat(result).extracting(row -> row.getValue("o")).containsOnly(match);
+					}
+				}
+				String work = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+				assertThat(work).as(condition)
+						.contains(counted ? "predicatePostingCountsActual=1"
+								: "LEXICAL_CANDIDATES[direction=object-to-subject]")
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalIntersectionInputIdsActual=260\\b")
+						.containsPattern("lexicalIntersectionPrunedIdsActual=128\\b")
+						.containsPattern("lexicalCandidateIdsActual=2\\b");
+			}
+			// Neither OR nor a bound needle must use postings. Check answers on whichever path wins.
+			var slots = List.of("s", "o");
+			var shared = new ListBindingSet(slots, p, match);
+			var both = List.<BindingSet>of(shared, shared, new ListBindingSet(slots, other, match));
+			var extra = new ListBindingSet(slots, vf.createIRI("urn:s27"), vf.createLiteral("127helmet", "en"));
+			var either = new ArrayList<>(both);
+			either.add(extra);
+			assertPostingBag(actual, select, counted, a + " && (" + b + " || CONTAINS(STR(?o), '127h'))", either);
+			var outside = new ArrayList<>(both);
+			outside.add(new ListBindingSet(slots, vf.createIRI("urn:s55"), vf.createLiteral("255quartz", "en")));
+			assertPostingBag(actual, select, counted, "(" + a + " && " + b + ") || CONTAINS(STR(?o), '255q')",
+					outside);
+
+			// All labels are English. COALESCE distinguishes an incompatible language error from false.
+			String error = "CONTAINS(?o, 'Quartz'@fr)";
+			String pair = a + " && " + b;
+			assertPostingBag(actual, select, counted, pair + " && " + error, List.of());
+			assertPostingBag(actual, select, counted, pair + " && COALESCE(" + error + ", true)", both);
+			assertPostingBag(actual, select, counted, a + " && (" + error + " || " + b + ")", both);
+
+			// The two windows occur together on every true helmet label.
+			var correlated = new ArrayList<>(both);
+			for (int i = 0; i < 128; i++) {
+				correlated.add(new ListBindingSet(slots, vf.createIRI("urn:s" + (i % 100)),
+						vf.createLiteral(i + "helmet", "en")));
+			}
+			assertPostingBag(actual, select, counted, a + " && CONTAINS(LCASE(STR(?o)), 'lmet')", correlated);
+
+			var bound = actual.prepareTupleQuery(select + " WHERE { ?s <urn:gram> ?o FILTER(" + a
+					+ " && CONTAINS(LCASE(STR(?o)), ?needle)) }");
+			for (String needle : List.of("quar", "127h", "quar")) {
+				bound.setBinding("needle", vf.createLiteral(needle));
+				assertPostingResult(bound, counted, needle.equals("quar") ? both : List.of(extra));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertPostingBag(SailRepositoryConnection actual, String select, boolean counted,
+			String condition, List<BindingSet> expected) {
+		var query = actual.prepareTupleQuery(select + " WHERE { ?s <urn:gram> ?o FILTER(" + condition + ") }");
+		assertPostingResult(query, counted, expected);
+	}
+
+	private static void assertPostingResult(TupleQuery query, boolean counted, List<BindingSet> expected) {
+		try (var rows = query.evaluate()) {
+			if (counted) {
+				assertThat(Long.parseLong(rows.next().getValue("n").stringValue())).isEqualTo(expected.size());
+				assertThat(rows.hasNext()).isFalse();
+			} else {
+				assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+			}
 		}
 	}
 

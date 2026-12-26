@@ -712,7 +712,8 @@ final class LmdbNativeLexicalPageBounds {
 					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
-								: LmdbNativeLexicalCandidates.resolve(view, recipe, row);
+								: LmdbNativeLexicalCandidates.resolve(view, recipe, row, null, 0,
+										LmdbNativeLexicalCandidates.Start.countDriver(input));
 						if (candidates != null) {
 							long total = 0;
 							while (candidates.advance(view, row, slot, input.filter)) {
