@@ -54,8 +54,12 @@ which artifacts RDF4J provides.
 
 ### RDF4J 5.3
 
-- [RDF4J 5.3.2 SDK (zip)](http://www.eclipse.org/downloads/download.php?file=/rdf4j/eclipse-rdf4j-5.3.2-sdk.zip)
-- [RDF4J 5.3.2 onejar](http://www.eclipse.org/downloads/download.php?file=/rdf4j/eclipse-rdf4j-5.3.2-onejar.jar)
+RDF4J 5.3.3 supports Java 11 or later and fixes a NativeStore triple-index corruption bug in 5.3.0 through 5.3.2.
+Before upgrading NativeStore, stop RDF4J and back up the full repository directory. If an index is already damaged,
+see the [NativeStore recovery guidance](/release-notes/5.3.3/#upgrading-nativestore).
+
+- [RDF4J 5.3.3 SDK (zip)](https://download.eclipse.org/rdf4j/eclipse-rdf4j-5.3.3-sdk.zip)
+- [RDF4J 5.3.3 onejar](https://download.eclipse.org/rdf4j/eclipse-rdf4j-5.3.3-onejar.jar)
 
 ### RDF4J 5.2.2
 
