@@ -738,6 +738,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	/**
 	 * Condition input columns must survive argument folding even when their only read is implicit VALUES correlation.
 	 */
+	@Override
 	Set<String> filterConditionInputNames(Filter filter) {
 		var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
 		if (reads.complete()) {

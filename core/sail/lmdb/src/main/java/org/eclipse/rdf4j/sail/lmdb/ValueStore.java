@@ -6223,7 +6223,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private int getStoredHashUnchecked(long id) {
-		if (!valueHashCacheEnabled) {
+		// The hash file is addressed by dictionary ID. An inlined ID carries the value itself, not a position.
+		if (!valueHashCacheEnabled || ValueIds.isInlined(id)) {
 			return 0;
 		}
 		Integer pendingHash;
@@ -6271,7 +6272,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void storeHashUnchecked(long id, int hash) {
-		if (!valueHashCacheEnabled) {
+		if (!valueHashCacheEnabled || ValueIds.isInlined(id)) {
 			return;
 		}
 		if (id == LmdbValue.UNKNOWN_ID) {

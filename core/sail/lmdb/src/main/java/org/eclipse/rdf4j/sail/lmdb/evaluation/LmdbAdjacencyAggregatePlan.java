@@ -953,7 +953,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 						if (counts == null) {
 							return null;
 						}
-						if (counts.rows > 0L) {
+						if (counts.hasInput()) {
 							results.add(row(owner, catalog.predicates[i], counts));
 						}
 					}
