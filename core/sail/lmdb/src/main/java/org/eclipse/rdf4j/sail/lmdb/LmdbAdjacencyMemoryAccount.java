@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.StringJoiner;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -85,6 +86,8 @@ final class LmdbAdjacencyMemoryAccount {
 	private long nativeSearchBytes;
 	// Logical owners have gone, but these bytes still occupy native memory until physical close succeeds.
 	private long retiringDeltaBytes;
+	private SailShutdownProgress shutdownProgress;
+	private long shutdownLowWater;
 
 	private long highWaterBytes;
 	private long unpublishedHighWaterBytes;
@@ -762,6 +765,20 @@ final class LmdbAdjacencyMemoryAccount {
 		return Admission.GRANTED;
 	}
 
+	synchronized void trackShutdown(SailShutdownProgress progress) {
+		shutdownProgress = progress;
+		shutdownLowWater = totalChargedBytes + retiringDeltaBytes;
+	}
+
+	// Called under the existing refund monitor. Neither reallocation churn nor a handoff to the reaper
+	// extends the deadline. The watchdog itself never needs the account monitor.
+	private void reportShutdownProgress() {
+		if (shutdownProgress != null && totalChargedBytes + retiringDeltaBytes < shutdownLowWater) {
+			shutdownLowWater = totalChargedBytes + retiringDeltaBytes;
+			shutdownProgress.advanced();
+		}
+	}
+
 	void release(MemoryKind kind, long bytes) {
 		release(kind, bytes, 0, 0);
 	}
@@ -777,6 +794,7 @@ final class LmdbAdjacencyMemoryAccount {
 		nativeSearchBytes -= nativeBytes;
 		totalChargedBytes -= bytes;
 		retiringDeltaBytes += retiring;
+		reportShutdownProgress();
 		if (parent != null) {
 			parent.release(kind, bytes, retiring, nativeBytes);
 		}
@@ -787,6 +805,7 @@ final class LmdbAdjacencyMemoryAccount {
 			throw new IllegalStateException("invalid delta refund " + bytes + " for pending " + retiringDeltaBytes);
 		}
 		retiringDeltaBytes -= bytes;
+		reportShutdownProgress();
 		if (parent != null) {
 			parent.deltaFreed(bytes);
 		}

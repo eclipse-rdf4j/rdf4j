@@ -144,6 +144,7 @@ import org.eclipse.rdf4j.sail.base.SailWriteContinuation;
 import org.eclipse.rdf4j.sail.base.StableStatementSailDataset;
 import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.eclipse.rdf4j.sail.base.StreamingWritePreflight;
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.Decision;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.ReusableMeasurement;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiter.Source;
@@ -9736,11 +9737,21 @@ class LmdbSailStore implements SailStore {
 	public void close() throws SailException {
 		PendingAdjacencyClose retry = pendingAdjacencyClose;
 		Throwable failure = retry == null ? prepareToClose() : retry.failure();
+		SailShutdownProgress progress = SailShutdownProgress.current();
+		if (progress != null && retry == null && failure == null) {
+			progress.advanced();
+		}
 		if (directAdjacency != null) {
 			// Never put this in attemptClose. A late worker can still be using either environment.
 			pendingAdjacencyClose = new PendingAdjacencyClose(failure);
+			if (progress != null) {
+				directAdjacency.memoryAccount().trackShutdown(progress);
+			}
 			try {
 				directAdjacency.close();
+				if (progress != null) {
+					progress.advanced();
+				}
 			} catch (RuntimeException | Error releaseFailure) {
 				if (!directAdjacency.stopped()) {
 					throw releaseFailure;
@@ -9750,6 +9761,10 @@ class LmdbSailStore implements SailStore {
 					failure = releaseFailure;
 				} else if (failure != releaseFailure) {
 					failure.addSuppressed(releaseFailure);
+				}
+			} finally {
+				if (progress != null) {
+					directAdjacency.memoryAccount().trackShutdown(null);
 				}
 			}
 			pendingAdjacencyClose = null;
@@ -9813,6 +9828,9 @@ class LmdbSailStore implements SailStore {
 				failure = attemptClose(failure, () -> {
 					valueStore.close();
 					valueStoreClosed = true;
+					if (progress != null) {
+						progress.advanced();
+					}
 				});
 				if (asyncValueCleanupCoordinator != null) {
 					asyncValueCleanupCoordinator.finishSpool(failure == null
@@ -9824,6 +9842,9 @@ class LmdbSailStore implements SailStore {
 				failure = attemptClose(failure, () -> {
 					tripleStore.close();
 					tripleStoreClosed = true;
+					if (progress != null) {
+						progress.advanced();
+					}
 				});
 			}
 			PersistentSetFactory<Long> factory = setFactory;
