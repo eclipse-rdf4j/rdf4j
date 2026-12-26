@@ -80,7 +80,10 @@ coverage, private temporary repositories and overflow stores skip checkpointing.
 
 The identities of both `triples/data.mdb` and `values/data.mdb` must match the saved
 generation. Replacing either file or restoring a backup under new file identities requires
-a new checkpoint, even if the paths and statement counts match. Changes to the Java runtime
+a new checkpoint, even if the paths and statement counts match. On Windows the store can
+use the volume serial number and 128-bit file ID when Java supplies no file key. If the
+filesystem or runtime cannot provide a stable identity, the store rebuilds adjacency
+from LMDB and skips checkpointing. Changes to the Java runtime
 version, default locale, effective adjacency limit, maximum heap, lexical heap reserve or
 adjacency tuning properties can also invalidate an image.
 

@@ -28,7 +28,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
@@ -119,10 +118,7 @@ final class LmdbSnapshotFiles {
 				System.getProperty("rdf4j.query.breaker.warn.free.mb"))));
 		for (String name : new String[] { "triples", "values" }) {
 			var db = payload.getParent().resolve(name).resolve("data.mdb");
-			var attributes = Files.readAttributes(db, BasicFileAttributes.class, NO_LINKS);
-			var key = attributes.fileKey();
-			LmdbSnapshotCodec.check(attributes.isRegularFile() && key != null);
-			add(digest, key.toString());
+			add(digest, LmdbSnapshotFileKey.read(db).toString());
 		}
 		return digest.digest();
 	}
@@ -337,28 +333,22 @@ final class LmdbSnapshotFiles {
 			}
 		}
 
-		private static Object fileKey(Path path) throws IOException {
-			var attributes = Files.readAttributes(path, BasicFileAttributes.class, NO_LINKS);
-			LmdbSnapshotCodec.check(attributes.isRegularFile() && attributes.fileKey() != null);
-			return attributes.fileKey();
-		}
-
 		private Object existingKey(Path path, boolean partial) throws IOException {
 			if (Files.notExists(path, NO_LINKS)) {
 				return null;
 			}
-			var key = fileKey(path);
+			var key = LmdbSnapshotFileKey.read(path);
 			try (var existing = open(path)) {
 				LmdbSnapshotCodec.check(role.matches(existing, partial));
 			}
-			LmdbSnapshotCodec.check(key.equals(fileKey(path)));
+			LmdbSnapshotCodec.check(key.equals(LmdbSnapshotFileKey.read(path)));
 			return key;
 		}
 
 		private FileChannel output() throws IOException {
 			previous = existingKey(target, false);
 			channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, NO_LINKS);
-			created = fileKey(temporary);
+			created = LmdbSnapshotFileKey.read(temporary);
 			// Make even an interrupted write recognizable before buffering the first complete frame.
 			write(channel, ByteBuffer.allocate(Long.BYTES).putLong(role.marker).flip());
 			return channel.position(0);
@@ -379,7 +369,7 @@ final class LmdbSnapshotFiles {
 				}
 			} finally {
 				if (created != null && !Files.notExists(temporary, NO_LINKS)
-						&& created.equals(fileKey(temporary))) {
+						&& created.equals(LmdbSnapshotFileKey.read(temporary))) {
 					Files.delete(temporary);
 				}
 			}

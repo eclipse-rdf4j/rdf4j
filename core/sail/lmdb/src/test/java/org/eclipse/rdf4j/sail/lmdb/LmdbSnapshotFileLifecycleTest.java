@@ -22,6 +22,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -35,6 +36,40 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minFreeBytes", value = "0")
 class LmdbSnapshotFileLifecycleTest {
 	private static final byte[] CONFIGURATION = new byte[32];
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void bindFilesDistinguishesEachReplacementFromTheRenamedOriginal(boolean longPath, @TempDir Path root)
+			throws IOException {
+		if (longPath) {
+			String part = "søkeindeks-".repeat(8);
+			root = Files.createDirectories(root.resolve(part).resolve(part).resolve(part));
+			assertThat(root.toAbsolutePath().toString().length()).isGreaterThan(260);
+		}
+		var files = new LmdbSnapshotFiles(root, new LmdbAdjacencyMemoryAccount(256L << 20));
+		var triples = Files.createDirectory(root.resolve("triples")).resolve("data.mdb");
+		var values = Files.createDirectory(root.resolve("values")).resolve("data.mdb");
+		Files.write(triples, new byte[] { 1, 2, 3 });
+		Files.write(values, new byte[] { 4, 5, 6 });
+		var modified = FileTime.fromMillis(1_700_000_000_000L);
+		Files.setLastModifiedTime(triples, modified);
+		Files.setLastModifiedTime(values, modified);
+		byte[] original = files.bindFiles(CONFIGURATION);
+		for (Path db : new Path[] { triples, values }) {
+			// Keep the old file alive so the filesystem cannot recycle its identity.
+			var retained = Files.move(db, db.resolveSibling("retained.mdb"));
+			Files.copy(retained, db);
+			Files.setLastModifiedTime(db, Files.getLastModifiedTime(retained));
+			assertThat(Files.isSameFile(db, retained)).isFalse();
+			assertThat(Files.size(db)).isEqualTo(Files.size(retained));
+			assertThat(Files.mismatch(db, retained)).isEqualTo(-1L);
+			assertThat(Files.getLastModifiedTime(db)).isEqualTo(Files.getLastModifiedTime(retained));
+			assertThat(Arrays.equals(files.bindFiles(CONFIGURATION), original)).as("replaced %s", db).isFalse();
+			Files.delete(db);
+			Files.move(retained, db);
+			assertThat(files.bindFiles(CONFIGURATION)).as("restored %s", db).containsExactly(original);
+		}
+	}
 
 	private static LmdbInMemoryAdjacencyIndex build(Path root, LmdbAdjacencyMemoryAccount account) throws IOException {
 		var directory = Files.createDirectory(root.resolve("triples"));

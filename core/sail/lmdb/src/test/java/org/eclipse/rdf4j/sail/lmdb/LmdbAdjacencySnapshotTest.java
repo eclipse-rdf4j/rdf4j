@@ -25,7 +25,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -365,7 +364,7 @@ class LmdbAdjacencySnapshotTest {
 
 	private static Object fileIdentity(Path path) {
 		try {
-			return Files.readAttributes(path, BasicFileAttributes.class).fileKey();
+			return LmdbSnapshotFileKey.read(path);
 		} catch (IOException failure) {
 			throw new UncheckedIOException(failure);
 		}
