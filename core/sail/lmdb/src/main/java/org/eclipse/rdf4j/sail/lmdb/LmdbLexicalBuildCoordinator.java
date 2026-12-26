@@ -1633,6 +1633,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				+ "incompleteBuckets={} searchHeapRefusals={} searchBudgetRefusals={} "
 				+ "anchorGroups={} anchorEvents={} anchorPackedSegments={} anchorPackedBytes={} anchorArrayBytes={} "
 				+ "anchorSlackBytes={} anchorNativeBytes={} anchorNativeReserved={} "
+				+ "anchorFeatureBlocks={} anchorFeatureGroups={} anchorFeatureEvents={} "
+				+ "anchorResidualGroups={} anchorResidualEvents={} "
 				+ "seekStarts={} seekRewinds={} seekWarmup={} seekBackoff={} seekMisses={} advanceHits={} "
 				+ "failedAdvances={} namespaceReads={} overlayHits={} "
 				+ "saturatedBuckets={} refusedBuckets={} bothCauses={} discardedBuckets={} sharedLiteralPages={} literalRows={}",
@@ -1651,6 +1653,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				account.searchBudgetRefusals() - initialSearchBudgetRefusals,
 				layout.groups, layout.events, layout.packedSegments, layout.packedBytes, layout.arrayBytes,
 				layout.slackBytes, layout.nativeBytes, layout.nativeReserved,
+				layout.featureBlocks, layout.featureGroups, layout.featureEvents, layout.residualGroups(),
+				layout.residualEvents(),
 				scanWork.starts, scanWork.rewinds, scanWork.warmup, scanWork.backoff, scanWork.misses, scanWork.hits,
 				scanWork.failedAdvances, scanWork.namespaceReads, scanWork.overlayHits, layout.saturatedBuckets,
 				layout.refusedBuckets, layout.bothCauses, layout.discardedBuckets, sharedLiteralPages, literalRows);

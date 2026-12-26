@@ -139,6 +139,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	static final class Layout {
 		long groups;
 		long events;
+		long featureBlocks;
+		long featureGroups;
+		long featureEvents;
 		long packedSegments;
 		long packedBytes;
 		long nativeBytes;
@@ -150,6 +153,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		long bothCauses;
 		long discardedBuckets;
 
+		// Count physical groups, including array-only delta heads overlapping an immutable run.
+		long residualGroups() {
+			return groups - featureGroups;
+		}
+
+		long residualEvents() {
+			return events - featureEvents;
+		}
+
 		long incompleteBuckets() {
 			return saturatedBuckets + refusedBuckets - bothCauses + discardedBuckets;
 		}
@@ -160,6 +172,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		for (var run = runs; run != null; run = run.next) {
 			for (var block = run.first; block != null; block = block.next) {
 				checkBuild();
+				layout.featureBlocks++;
+				layout.featureGroups += block.bases.length;
+				layout.featureEvents += block.ends[BUCKETS - 1];
 				layout.groups += block.bases.length;
 				layout.events += block.ends[BUCKETS - 1];
 				if (block.nativeOffsets == null) {

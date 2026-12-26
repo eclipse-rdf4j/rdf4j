@@ -1847,6 +1847,13 @@ class LmdbLexicalAccumulatorTest {
 			try (var delta = worker.retain().writable()) {
 				delta.add(777, "helmet".toCharArray(), 6);
 				assertNull(delta.packedProfile("helmet"));
+				var mixed = new LmdbLexicalAnchors.Layout();
+				delta.recordLayout(mixed);
+				assertEquals(0, mixed.packedSegments);
+				assertEquals(blocks.featureBlocks, mixed.featureBlocks);
+				assertEquals(blocks.events, mixed.featureEvents);
+				assertEquals(1, mixed.residualGroups());
+				assertTrue(mixed.residualEvents() > 0);
 				assertSuccessorIds(delta, "helmet", 265, 521, 777);
 				assertSuccessorIds(delta, "helmer", 9, 521);
 				assertSuccessorIds(worker, "helmet", 265, 521);
@@ -1871,6 +1878,10 @@ class LmdbLexicalAccumulatorTest {
 			worker.recordLayout(layout);
 			assertEquals(0, layout.packedSegments, "native groups still stored as segments");
 			assertEquals(1024, layout.groups);
+			assertEquals(1, layout.featureBlocks);
+			assertEquals(1024, layout.featureGroups);
+			assertEquals(0, layout.residualGroups());
+			assertEquals(0, layout.residualEvents());
 			assertEquals(1024L * 4097, layout.events);
 			assertEquals(3 * layout.events, layout.nativeBytes);
 			assertTrue(layout.nativeReserved >= layout.nativeBytes);
@@ -1913,6 +1924,11 @@ class LmdbLexicalAccumulatorTest {
 				assertEquals(2, layout.packedSegments);
 				assertEquals(1025, layout.groups);
 				assertEquals(1025L * 4097, layout.events);
+				assertEquals(1, layout.featureBlocks);
+				assertEquals(1024, layout.featureGroups);
+				assertEquals(1024L * 4097, layout.featureEvents);
+				assertEquals(1, layout.residualGroups());
+				assertEquals(4097, layout.residualEvents());
 				assertEquals(worker.bytes(), account.totalChargedBytes());
 				pin.merge(worker);
 			}
@@ -1949,6 +1965,9 @@ class LmdbLexicalAccumulatorTest {
 				var layout = new LmdbLexicalAnchors.Layout();
 				worker.recordLayout(layout);
 				assertEquals(2048, layout.packedSegments);
+				assertEquals(0, layout.featureBlocks);
+				assertEquals(1024, layout.residualGroups());
+				assertEquals(1024L * 4097, layout.residualEvents());
 				assertEquals(4097, worker.candidates("東一", null).applyAsInt(new long[4098]));
 			}
 			worker.finishPublication();

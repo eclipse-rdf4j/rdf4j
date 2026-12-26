@@ -363,3 +363,47 @@ Local receipts are in `logs/helmet-frequencies/d4-supervisor-format10-a8d7d4adb2
 (`timed.log`, `offline313.log`, `replay313.py`, `supplement313.py`, `replay313.log`).
 The raw run directories under `logs/truthy-sparqloscope-20261220/semantic` are
 `d4-format10-280044d591-retire302/control` and `d4-format10-a8d7d4adb2-safe313/control`.
+
+## Isolated layout comparison on format-10 labels
+
+The feature-first layout reduced the median time to retrieve candidate IDs for
+`helmet` from **7.37 ms to 12.94 µs** on the 10% sample. Both returned the same
+3,272 IDs, including all 787 matches representing 803 statements. The remaining
+candidates still require exact lexical verification. These figures cover the
+anchor cursor alone. They exclude dictionary access, lexical verification,
+subject expansion and HTTP. The full engine can choose another access path.
+
+| Label sample | 1% | 10% |
+| --- | ---: | ---: |
+| Physical IDs | 6,951,500 | 69,515,500 |
+| Range-first median per round (ms) | 3.833 | 109.503 |
+| Feature-first median per round (ms) | 0.069 | 0.296 |
+| Extra publication time (ms) | 127 | 917 |
+| Range-first retained bytes | 32,462,208 | 244,172,332 |
+| Feature-first retained bytes | 20,162,040 | 180,831,314 |
+| Feature-first wins | 12/12 | 12/12 |
+
+Each of 100 evenly spaced POSC strata contributed its first 69,515 or 695,155
+distinct label IDs and their original weights. A single thread replayed successive
+1,024-ID slices round-robin to 12 logical writers in each of two indexes.
+Both received identical features at the full run's admission parameter of 2,065
+out of 65,536. We enabled native storage for both, then converted one at publication
+with `rdf4j.lmdb.adjacency.featureFirstPostings=true`. The 10% sample started
+with 57,815,460 posting events across 5,975 groups in each copy. Sorting and
+deduplication left 57,812,316 events in the converted copy.
+
+The same Zulu 27 build, saturation candidate, 16 GiB heap and 90 GiB shared
+account as above ran one JVM per sample. Each JVM ran six warm-up rounds and
+12 measured rounds, rotating the needles and alternating which layout ran
+first. Opening and draining the cursor included an ID checksum. Fourteen of
+19 probes used Matches versus PackedChoice. Five declined in both layouts.
+The panel includes related helmet variants and deliberately repeated terms.
+All ordered candidate hashes agreed. The independent oracle agreed on all
+weighted and distinct matches, and the account returned to zero after close.
+At 10%, the helmet checkpoint callback ran 66,608 times versus 12. Callback
+counts reflect traversal and polling granularity, not comparable instruction counts.
+
+These results justify a full execution comparison. They do not establish why
+the previous full runs differed. Check for residual groups, the selected driver
+and concurrent update costs first. Local receipts in `logs/helmet-frequencies/layout314`
+include `protocol.md`, `LabelStudy.java`, `verify.py`, `live1` and `result.txt`.

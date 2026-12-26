@@ -170,6 +170,8 @@ class LmdbLexicalReadinessTest {
 					.orElseThrow();
 			assertThat(summary).contains(" seekStarts=", " seekRewinds=", " seekWarmup=", " seekBackoff=",
 					" seekMisses=", " advanceHits=", " failedAdvances=", " namespaceReads=", " overlayHits=");
+			assertThat(summary).contains(" anchorFeatureBlocks=0 anchorFeatureGroups=0 anchorFeatureEvents=0 ",
+					"anchorResidualGroups=0 anchorResidualEvents=0 ");
 			long starts = metric(summary, "seekStarts");
 			long hits = metric(summary, "advanceHits");
 			long misses = metric(summary, "seekMisses");
