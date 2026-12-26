@@ -31,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -134,6 +135,47 @@ class LmdbPostingRepairRaceTest {
 	@Test
 	void commitDuringRepairPreservesBothViewsAndReplays() throws Exception {
 		writeImage(true);
+		commitDuringRepair(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", value = "true")
+	void rejectedCompanionCannotMaskSplitReplay() throws Exception {
+		var fixture = new LmdbPostingSectionTest();
+		fixture.dir = dir;
+		fixture.splitImageWithUnsupportedCompanion();
+		var root = dir.toPath();
+		var files = List.of("adjacency.snapshot", "adjacency.snapshot.meta", "adjacency.snapshot.postings",
+				"adjacency.snapshot.postings.meta");
+		var keys = new ArrayList<Object>();
+		for (var name : files) {
+			keys.add(LmdbSnapshotFileKey.read(root.resolve(name)));
+		}
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var events = new ListAppender<ILoggingEvent>();
+		var previous = logger.getLevel();
+		events.start();
+		logger.addAppender(events);
+		logger.setLevel(Level.INFO);
+		try {
+			commitDuringRepair(true);
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+		}
+		// Only the first open has a reference. Real edits replace it with a journal on both replays.
+		assertEquals(1, events.list.stream()
+				.map(ILoggingEvent::getFormattedMessage)
+				.filter(line -> line.startsWith("Declining optional recovered postings for ")
+						&& line.contains(dir.getAbsolutePath()))
+				.count());
+		for (int i = 0; i < files.size(); i++) {
+			assertEquals(keys.get(i), LmdbSnapshotFileKey.read(root.resolve(files.get(i))));
+		}
+	}
+
+	private void commitDuringRepair(boolean split) throws Exception {
 		var side = dir.toPath().resolve("adjacency.snapshot.postings");
 		var started = new CountDownLatch(1);
 		var release = new CountDownLatch(1);
@@ -149,6 +191,11 @@ class LmdbPostingRepairRaceTest {
 			assertEquals(0, direct.snapshotMetrics().pass3SourceVisits);
 			var base = direct.publishedStateForTest().base();
 			var original = base.summaries();
+			if (split) {
+				long label = store.getBackingStore().valueStore().getId(old.getValueFactory().createIRI("urn:label"));
+				assertEquals(257, base.keyDomain(base.bindPredicate(label), 1).pageCount());
+				assertTrue(base.eager(base.bindPredicate(label), 1).languages.covers(N + 3));
+			}
 			assertTrue(original.needsPostings());
 			assertTrue(base.lexicalPending());
 			old.begin(IsolationLevels.SNAPSHOT);
@@ -164,7 +211,7 @@ class LmdbPostingRepairRaceTest {
 				release.countDown();
 				base.awaitLexicalForTest();
 				assertSame(original, base.summaries());
-				assertFalse(Files.exists(side));
+				assertEquals(split, Files.exists(side));
 				bindings(writer, true);
 				bindings(old, false);
 			}
@@ -174,9 +221,9 @@ class LmdbPostingRepairRaceTest {
 			repo.shutDown();
 		}
 		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
-		assertFalse(Files.exists(side));
+		assertEquals(split, Files.exists(side));
 		assertEdits();
-		replayTwice();
+		replayTwice(split);
 	}
 
 	private void assertEdits() throws IOException {
@@ -288,13 +335,13 @@ class LmdbPostingRepairRaceTest {
 			fixture.corruptNativeTail();
 			restart(Restart.CORRUPT);
 		} else if (stale) {
-			replayTwice();
+			replayTwice(false);
 		} else {
 			restart(Restart.CURRENT_WITH_EDITS);
 		}
 	}
 
-	private void replayTwice() throws Exception {
+	private void replayTwice(boolean split) throws Exception {
 		var root = dir.toPath();
 		var image = root.resolve("adjacency.snapshot");
 		var meta = root.resolve("adjacency.snapshot.meta");
@@ -335,15 +382,20 @@ class LmdbPostingRepairRaceTest {
 				assertTrue(status.contains("lexical=unavailable, lexicalBytes=0,"), status);
 				var projection = base.nodePredicateIndexOrNull();
 				assertNotNull(projection);
-				assertEquals(3, projection.incidenceCount(0));
-				assertEquals(N + 3, projection.incidenceCount(1));
+				assertEquals(split ? 4 : 3, projection.incidenceCount(0));
+				assertEquals(split ? N + 4 : N + 3, projection.incidenceCount(1));
 				var values = store.getBackingStore().valueStore();
 				var factory = c.getValueFactory();
 				long predicate = values.getId(factory.createIRI("urn:label"));
 				long next = values.getId(factory.createLiteral("新東京!", "ja"));
 				long prior = values.getId(factory.createLiteral("東京!", "ja"));
 				checkProjectedLabel(projection, 0, values.getId(factory.createIRI("urn:new")), predicate);
-				checkProjectedLabel(projection, 1, next, predicate);
+				if (split) {
+					assertEquals(258, base.keyDomain(base.bindPredicate(predicate), 1).pageCount());
+					checkProjectedLabel(projection, 1, next, predicate, values.getId(factory.createIRI("urn:keep")));
+				} else {
+					checkProjectedLabel(projection, 1, next, predicate);
+				}
 				bindings(c, true);
 				release.countDown();
 				base.awaitLexicalForTest();
@@ -364,6 +416,22 @@ class LmdbPostingRepairRaceTest {
 					assertEquals(1, rows.size(rows.find(next)));
 				}
 				bindings(c, true);
+				if (split) {
+					var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:label> ?o "
+							+ "FILTER(CONTAINS(STR(?o),'東京')) }");
+					query.setLmdbResultCacheRequested(false);
+					query.setIncludeInferred(false);
+					try (var result = query.evaluate()) {
+						assertEquals(List.of("urn:hit", "urn:new"),
+								result.stream().map(r -> r.getValue("s").stringValue()).sorted().toList());
+					}
+					String work = query.explain(Explanation.Level.Telemetry).toString();
+					assertTrue(work.contains("LEXICAL_CANDIDATES"), work);
+					// Fingerprint collisions add candidates. Compare to the complete stream, not the result count.
+					assertEquals(0, stream.applyAsInt(ids));
+					assertTrue(work.matches("(?s).*lexicalCandidateIdsActual=" + count + "(?![0-9]).*"), work);
+					assertTrue(work.matches("(?s).*lexicalSegmentPostingIdsActual=" + count + "(?![0-9]).*"), work);
+				}
 			} finally {
 				logger.detachAppender(events);
 				logger.setLevel(priorLevel);
@@ -379,14 +447,16 @@ class LmdbPostingRepairRaceTest {
 		}
 	}
 
-	private static void checkProjectedLabel(LmdbNodePredicateIndex projection, int plane, long id, long predicate) {
+	private static void checkProjectedLabel(LmdbNodePredicateIndex projection, int plane, long id, long... predicates) {
 		long reference = projection.findLocalReference(plane, id, new ImmutablePagedQuadCsfIndex.LookupCursor());
 		assertTrue(reference != 0);
 		var row = new ImmutablePagedQuadCsfIndex.RowCursor();
 		projection.resolve(reference, row);
-		assertEquals(1, row.edgeCount());
-		long[] ids = new long[1];
-		assertEquals(1, row.copy(0, 1, ids, 0, null, 0));
-		assertEquals(predicate, ids[0]);
+		assertEquals(predicates.length, row.edgeCount());
+		long[] ids = new long[predicates.length];
+		assertEquals(ids.length, row.copy(0, ids.length, ids, 0, null, 0));
+		Arrays.sort(predicates);
+		Arrays.sort(ids);
+		assertArrayEquals(predicates, ids);
 	}
 }

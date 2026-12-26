@@ -82,6 +82,10 @@ class LmdbPostingSectionTest {
 	}
 
 	void seed() {
+		seed(false);
+	}
+
+	private void seed(boolean reserve) {
 		var repo = new SailRepository(new LmdbStore(dir, config(false)));
 		try (var c = repo.getConnection()) {
 			c.begin();
@@ -89,6 +93,10 @@ class LmdbPostingSectionTest {
 			var p = vf.createIRI("urn:label");
 			var s = vf.createIRI("urn:other");
 			for (int i = 0; i < N; i++) {
+				if (reserve && i == 1250) {
+					// Reserve the future label inside a full incoming page, also keeping its ID alive.
+					c.add(s, vf.createIRI("urn:keep"), vf.createLiteral("新東京!", "ja"));
+				}
 				c.add(s, p, vf.createLiteral(letters(i), "en"));
 			}
 			for (String g : List.of("urn:g1", "urn:g2")) {
@@ -245,6 +253,12 @@ class LmdbPostingSectionTest {
 		writeImageForStore(dir, stale, N + 3, 1);
 	}
 
+	void splitImageWithUnsupportedCompanion() throws Exception {
+		seed(true);
+		writeImageForStore(dir, true, N + 4, 1, true, true);
+		assertEquals(5, format());
+	}
+
 	static void writeImageForStore(File dir, boolean stale, int expected, int workers) throws Exception {
 		writeImageForStore(dir, stale, expected, workers, false, false);
 	}
@@ -278,7 +292,7 @@ class LmdbPostingSectionTest {
 					byte[] parent = differentPostings(meta, digest, true, format);
 					byte[] companion = files.saveRecovered(base, parent);
 					byte[] changed = differentPostings(root.resolve("adjacency.snapshot.postings.meta"), companion,
-							true, 4);
+							!stale, 4);
 					byte[] reference = files.saveReference(changed);
 					assertFalse(Arrays.equals(reference, new byte[32]));
 					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(reference).array());
